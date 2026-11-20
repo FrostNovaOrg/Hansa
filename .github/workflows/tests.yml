@@ -47,7 +47,7 @@ jobs:
   test:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 110  # the macOS jobs took 51 to 72 minutes and grow with the suite; a job cancelled here fails the push's check
     strategy:
       fail-fast: false
       matrix:
