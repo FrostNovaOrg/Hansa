@@ -70,8 +70,7 @@ FIXED_DISABLE = ("memories", "external_agent_memory_import")
 HOME_DENY = ("AGENTS.md", "AGENTS.override.md", "config.toml", "environments.toml", "hooks.json", "rules")
 HOME_INSTRUCTIONS = ("AGENTS.md", "AGENTS.override.md")  # read on every run; empty Linux placeholders are harmless
 HOME_SKILLS, SYSTEM_SKILLS = "skills", ".system"  # skills/ may hold Codex's own .system, nothing else
-# What a provider check may not read in the user's home (hansa gives a check no sandbox, so no no-read list): the
-# logins of Claude, Codex and other AI tools, and the common credentials (a part of hansa's HOME_SECRETS)
+# Home logins and common credentials that the adapter adds to a provider check's read denials.
 CHECK_HOME_SECRETS = (".ssh", ".aws", ".config/gh", ".claude", ".claude.json", ".netrc", ".gnupg", ".docker",
                       ".kube", ".npmrc", ".pypirc", ".codex", ".gemini", ".config/openai", ".openai", ".anthropic",
                       ".config/anthropic", ".git-credentials", ".config/git/credentials", ".config/gcloud", ".azure")
@@ -545,15 +544,13 @@ def srt_settings(box: dict, wt: str, tmp: str, codex_home: str, codex_bin: str =
                                          *(both([os.path.join(account_home, ".codex")]) if packages else []), *packages]))}}
 
 
-def check_deny_read(home: str, cwd: str) -> list:
-    """srt's denyRead for a provider check, which hansa gives no sandbox: CHECK_HOME_SECRETS in the user's home,
-    the folder hansa ran the check in and, when that is hansa's <desk>/.hansa/check, the desk's .hansa (its keys
-    and state)."""
+def check_deny_read(home: str, cwd: str, worker_denied=()) -> list:
+    """Combine the worker list with home credentials, the check's launch folder and desk state."""
     paths = [os.path.join(home, n) for n in CHECK_HOME_SECRETS] if home else []
     paths.append(cwd)
     if os.path.basename(cwd) == "check" and os.path.basename(os.path.dirname(cwd)) == ".hansa":
         paths.append(os.path.dirname(cwd))
-    return both(paths)
+    return both([*paths, *worker_denied])
 
 
 def check_settings(folder: str, codex_home: str, deny_read: list, codex_bin: str = "",
@@ -1014,8 +1011,10 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
         policy = json.loads(env.get(READ_POLICY, "{}"))
         account_home = policy.get("home", env.get("HOME") or "")
         principal_denied = policy.get("denied", [])
-        if (not isinstance(account_home, str) or not isinstance(principal_denied, list)
-                or not all(isinstance(p, str) and p.startswith("/") for p in principal_denied)):
+        check_denied = policy.get("check_denied", [])
+        if not isinstance(account_home, str) or any(
+                not isinstance(paths, list) or not all(isinstance(p, str) and p.startswith("/") for p in paths)
+                for paths in (principal_denied, check_denied)):
             raise ValueError("invalid paths")
     except (ValueError, AttributeError, TypeError):
         return failed("invalid read policy from hansa")
@@ -1039,7 +1038,7 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
             Run.mine = mine = wt = os.path.realpath(tempfile.mkdtemp(prefix="codex-check-", dir=tmp))
         except OSError as e:
             return failed(str(e))
-        deny_read = check_deny_read(account_home, os.getcwd())
+        deny_read = check_deny_read(account_home, os.getcwd(), check_denied)
         box_srt = check_settings(mine, home, deny_read, codex, account_home, principal_denied)
         why = paths_problem(box_srt["filesystem"], wt, home, codex, ca, account_home, principal_denied)
     else:
