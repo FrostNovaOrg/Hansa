@@ -1146,6 +1146,17 @@ def review_state(desk: Desk, waiting=None) -> dict:
         return state
 
 
+def inbox_gone_text(who: str, path: str, minutes: int, *, zh: bool = False) -> str:
+    """The session restarted in place (Claude Code's /restart) and its old inbox is gone: one line, used by
+    hansa status and by the principal's coordinator alert, with what to run to post to the new inbox."""
+    if zh:
+        return (f"协调员会话 {who} 的收件箱 {path} 已消失 {minutes} 分钟（/restart 会换收件箱）；"
+                "消息已保留，请在那个会话中运行 hansa notify on")
+    return (f"the coordinator's session {who} cannot be reached: its inbox {path} is gone (no such file) for "
+            f"{minutes} min, as after a restart of the session in place (Claude Code's /restart gives it a new "
+            "inbox); hansa keeps the lines · next: hansa notify on, from that session")
+
+
 def from_follower(desk: Desk, me: dict, req: dict) -> str:
     """A follower's case of the `coordinator` alert (notify.Watch), queued in words: the session (its pid, and its name
     when known), the case, and what waits. The third case goes once per stretch across the desk, however many
@@ -1158,11 +1169,16 @@ def from_follower(desk: Desk, me: dict, req: dict) -> str:
     t = time.time()
     if req.get("case") == "inbox":
         since = req["since"] if _at(req.get("since")) else t
-        text = (f"the coordinator's session {who} cannot be reached: its inbox refuses posts for "
-                f"{_mins(t - since)} min · hansa keeps the lines and tries again · next: if it lasts, quit that session, "
-                f"then {up_step(desk)[0]}")
-        text_zh = (f"协调员未收到：会话 {who_zh} 的收件箱已拒收 {_mins(t - since)} 分钟 · Hansa 保留消息并重试"
-                   f" · 下一步：如果一直这样，请退出那个会话，再{up_step(desk)[1]}")
+        lp = me.get("last_post") if isinstance(me.get("last_post"), dict) else {}
+        if lp.get("gone"):  # the path is no more: the session's restart in place gave it a new inbox
+            text = inbox_gone_text(who, str(me.get("socket") or ""), _mins(t - since))
+            text_zh = inbox_gone_text(who_zh, str(me.get("socket") or ""), _mins(t - since), zh=True)
+        else:
+            text = (f"the coordinator's session {who} cannot be reached: its inbox refuses posts for "
+                    f"{_mins(t - since)} min · hansa keeps the lines and tries again · next: if it lasts, quit that "
+                    f"session, then {up_step(desk)[0]}")
+            text_zh = (f"协调员未收到：会话 {who_zh} 的收件箱已拒收 {_mins(t - since)} 分钟 · Hansa 保留消息并重试"
+                       f" · 下一步：如果一直这样，请退出那个会话，再{up_step(desk)[1]}")
     elif req.get("case") == "window":
         since = req["since"] if _at(req.get("since")) else t
         posted = req["posted"] if _at(req.get("posted")) and req["posted"] else since  # the first thing's post
@@ -1290,9 +1306,10 @@ def principal_turn_text(error: str, at: str, zh: bool = False, count: int = 0) -
 
 
 def coordinator_lines(desk: Desk, s: dict, t: float | None = None) -> list:
-    """For hansa status: one line for each case of the `coordinator` alert that holds now, alerted or not (the second
-    and third as the followers last recorded them; they look only while an alert channel is set up), and one for
-    each session whose turns keep ending in API errors (notify.Turns), alert or no alert."""
+    """For hansa status: one line for each case of the `coordinator` alert that holds now, alerted or not (the
+    second and third as the followers last recorded them; they look only while an alert channel is set up), the
+    missing inbox as soon as a live follower records its failed batch, and one for each session whose turns keep
+    ending in API errors (notify.Turns), alert or no alert."""
     from . import notify
     from .desk import coordinator_alert_settings
     t = time.time() if t is None else t
@@ -1309,11 +1326,9 @@ def coordinator_lines(desk: Desk, s: dict, t: float | None = None) -> list:
         who = notify.who((r.get("session") or {}).get("pid"), r.get("name") or "")
         since = holds.get("inbox")
         lp = r.get("last_post") if isinstance(r.get("last_post"), dict) else {}
-        if mins["no_session_min"] and _at(since) and t - since >= mins["no_session_min"] * 60 and lp.get("gone"):
-            out.append(f"the coordinator's session {who} cannot be reached: its inbox {r.get('socket')} is gone (no "
-                       f"such file) for {_mins(t - since)} min, as after a restart of the session in place (Claude "
-                       "Code's /restart gives it a new inbox); hansa keeps the lines · next: hansa notify on, from "
-                       "that session")
+        gone_since = lp.get("since") if lp.get("gone") and _at(lp.get("since")) else None
+        if gone_since is not None:  # the failed batch itself says it, before the alert's minutes, alerts or none
+            out.append(inbox_gone_text(who, str(r.get("socket") or ""), _mins(t - gone_since)))
         elif mins["no_session_min"] and _at(since) and t - since >= mins["no_session_min"] * 60:
             out.append(f"the coordinator's session {who} cannot be reached: its inbox refuses posts for "
                        f"{_mins(t - since)} min; hansa keeps the lines and tries again")

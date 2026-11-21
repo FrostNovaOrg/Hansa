@@ -1963,10 +1963,12 @@ the next follower's catch-up includes what was not posted. While it tries, the f
 and `hansa status` still show the session as heard.
 
 A session restarted in place (Claude Code's `/restart`, as after an update) keeps its process but gets a new
-inbox, and the old one is gone. The follower cannot learn the new one: it keeps the lines, and `hansa status`
-says the inbox is gone (no such file) and to run `hansa notify on` from that session. Run from the session,
-`hansa notify on` stops the follower that posts to the old inbox and starts one for the new, which first posts
-what the old one could not.
+inbox, and the old one is gone. The follower cannot learn the new one: it keeps the lines. A failed batch that
+ended with no such file records the old path, and `hansa status` says the inbox is gone (no such file) and to run
+`hansa notify on` from that session as soon as a live follower has recorded that batch: before the coordinator
+alert's minutes, and with alerts off too. The `coordinator` alert says the same line when those minutes pass with
+work waiting. Run from the session, `hansa notify on` stops the follower that posts to the old inbox and starts
+one for the new, which first posts what the old one could not.
 
 Which session hears what: a task or request goes to the session that made it
 (`hansa add`, `retry`, `verify`, `merge` and `ask` record it) while

@@ -808,9 +808,12 @@ the minutes the principal sets on the page (Settings, Alerts: whole minutes from
   ask the coordinator in that session to run `hansa notify on`. In Chinese it says the oldest thing in Chinese: a task
   by its ID, its title (quoted) and its state.
   A session that starts hearing still first gets what was missed, as before.
-  The same minutes also cover a running session whose inbox refuses posts: its follower alerts once, saying that
-  the inbox refuses posts, and keeps the lines to try again; its next step is, if it lasts, to quit that session and
-  run `hansa up` in a terminal on the desk's machine. A successful post ends that stretch; a later stretch
+  The same minutes also cover a running session whose inbox cannot take posts: its follower alerts once and keeps
+  the lines to try again. A post a socket that is there refuses has the next step, if it lasts, to quit that session
+  and run `hansa up` in a terminal on the desk's machine; when the path itself is gone (no such file, as after the
+  session's restart in place), it says the inbox is gone and to run `hansa notify on` from that session. `hansa
+  status` says the missing inbox as soon as a live follower records that failed batch, before these minutes and
+  with alerts off. A successful post ends that stretch; a later stretch
   counts from its own first refusal. A failed startup summary also waits for a successful post before it counts
   as caught up. The refusal's wait and whether it was alerted survive a follower's restart on new code. Only
   refusals while lines wait count; a failed post an older hansa recorded starts none. While its follower tries

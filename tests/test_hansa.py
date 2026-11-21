@@ -64297,6 +64297,133 @@ else:
         self.assertEqual([("Posted to a gone inbox" in text) for _, text in got["posts"] if "\n- t" in text], [True])
         self.assertNotIn("gone", got["requests"][-1]["me"]["last_post"])  # posted since: no longer gone
 
+    def test_status_keeps_the_posts_line_until_a_failed_batch_is_recorded(self):
+        # Row 1: a live follower still trying its first batch has recorded nothing yet: the normal line, no warning.
+        # Once that batch fails with the path gone, status says so (row 2 covers the minutes and alerts off).
+        self.coordinator_desk("inbox-recorded", no_session_min=0, window_min=0, review_min=0)
+        statuses = {}
+        at = {1: lambda: self.coordinator_task_ended("Posted to a gone inbox"),
+              30: lambda: statuses.setdefault("trying", self.hansa_out("status")),
+              70: lambda: statuses.setdefault("failed", self.hansa_out("status")),
+              200: lambda: statuses.setdefault("posted", self.hansa_out("status"))}
+        self.follow_with_refusing_inbox(240, lambda t: t >= 150, at=at,
+                                        error=lambda: FileNotFoundError(2, "No such file or directory"))
+        self.assertIn("hansa posts to: pid 4242 (desk-test)", statuses["trying"])
+        self.assertNotIn("is gone (no such file)", statuses["trying"])
+        self.assertNotIn("inbox refuses posts", statuses["trying"])
+        self.assertRegex(statuses["failed"], r"its inbox fake-inbox is gone \(no such file\) for \d+ min")
+        self.assertNotIn("inbox refuses posts", statuses["failed"])
+        self.assertIn("hansa posts to: pid 4242 (desk-test)", statuses["posted"])
+        self.assertNotIn("is gone (no such file)", statuses["posted"])  # posted since: the warning went
+        self.assertEqual(self.coordinator_alerts(), [])
+
+    def test_status_says_a_gone_inbox_below_the_alert_minutes_and_with_alerts_off(self):
+        # Row 2: the failed batch says it long before the alert's minutes, and with no alert channel at all.
+        for name, command, minutes in (("below", True, 10), ("off", False, 0)):
+            with self.subTest(name):
+                self.coordinator_desk(f"inbox-early-{name}", command=command, no_session_min=minutes,
+                                      window_min=0, review_min=0)
+                statuses = []
+                at = {1: lambda: self.coordinator_task_ended("Waiting in a gone inbox"),
+                      70: lambda: statuses.append(self.hansa_out("status"))}
+                self.follow_with_refusing_inbox(120, lambda _: False, at=at,
+                                                error=lambda: FileNotFoundError(2, "No such file or directory"))
+                self.assertRegex(statuses[0], r"its inbox fake-inbox is gone \(no such file\) for [01] min")
+                self.assertIn("next: hansa notify on, from that session", statuses[0])
+                self.assertIn("hansa posts to: pid 4242 (desk-test)", statuses[0])
+                self.assertEqual(self.coordinator_alerts(), [])
+
+    def test_a_gone_inbox_alert_says_run_hansa_notify_on_from_that_session(self):
+        # Row 3: the missing path reaches the alert's minutes with work waiting: one alert for the stretch, in the
+        # alert's language, with the same wording and advice as the status line.
+        self.coordinator_desk("inbox-gone-alert", no_session_min=2, window_min=0, review_min=0)
+        statuses = []
+        at = {1: lambda: self.coordinator_task_ended("Posted to a gone inbox"),
+              200: lambda: statuses.append(self.hansa_out("status"))}
+        self.follow_with_refusing_inbox(240, lambda t: t >= 230, at=at,
+                                        error=lambda: FileNotFoundError(2, "No such file or directory"))
+        [entry] = [x for x in alert.queued(self.desk) if x["kind"] == "coordinator"]
+        line = (r"the coordinator's session pid 4242 \(desk-test\) cannot be reached: its inbox fake-inbox is gone "
+                r"\(no such file\) for \d+ min, as after a restart of the session in place \(Claude Code's /restart "
+                r"gives it a new inbox\); hansa keeps the lines · next: hansa notify on, from that session")
+        self.assertRegex(entry["translations"]["en"], line)
+        self.assertNotIn("inbox refuses posts", entry["translations"]["en"])
+        self.assertNotIn("quit that session", entry["translations"]["en"])
+        [shown] = [x for x in statuses[0].splitlines() if "cannot be reached" in x]
+        normalize = lambda x: re.sub(r"for \d+ min", "for N min", x)
+        self.assertEqual(normalize(entry["translations"]["en"]), normalize(shown))
+        self.assertRegex(entry["translations"]["zh"],
+                         r"协调员会话 pid 4242 \(desk-test\) 的收件箱 fake-inbox 已消失 \d+ 分钟"
+                         r"（/restart 会换收件箱）；消息已保留，请在那个会话中运行 hansa notify on")
+        self.assertNotIn("请退出那个会话", entry["translations"]["zh"])
+        self.assertNotIn("拒收", entry["translations"]["zh"])
+
+    def test_a_refused_inbox_keeps_the_generic_way_until_its_path_is_gone(self):
+        # Row 4: a socket that exists but refuses posts keeps the generic behavior: quiet below the alert's minutes,
+        # and hansa notify on with the same socket does not replace its follower. Once the path itself is gone,
+        # status says so at once, below those minutes too.
+        self.coordinator_desk("inbox-refused-gone", no_session_min=10, window_min=0, review_min=0)
+        p, _ = self.session()
+        sess = {"pid": p.pid, "start": notify.proc_start(p.pid)}
+        key = notify.key_of(sess)
+        gone, statuses, said = [False], {}, []
+
+        def error():
+            return (FileNotFoundError(2, "No such file or directory") if gone[0]
+                    else ConnectionRefusedError("test inbox refuses posts"))
+
+        at = {1: lambda: self.coordinator_task_ended("Waiting in the refused inbox"),
+              200: lambda: statuses.setdefault("refused", self.hansa_out("status")),
+              201: lambda: said.append(self.hansa_out("notify", "on")),
+              210: lambda: gone.__setitem__(0, True),
+              330: lambda: statuses.setdefault("gone", self.hansa_out("status"))}
+        with self.in_session(p, "fake-inbox"):  # the helper's inbox is the one it posts to
+            self.follow_with_refusing_inbox(400, lambda t: t >= 360, at=at, sess=sess, error=error)
+        self.assertIn("already notifies this session", said[0])
+        self.assertEqual(notify.read_json(notify.private_dir(self.desk) / f"{key}.state.json")["socket"], "fake-inbox")
+        self.assertNotIn("inbox refuses posts", statuses["refused"])  # below the 10 minutes: quiet, as before
+        self.assertNotIn("is gone (no such file)", statuses["refused"])
+        self.assertRegex(statuses["gone"], r"its inbox fake-inbox is gone \(no such file\) for \d+ min")
+        self.assertIn("next: hansa notify on, from that session", statuses["gone"])
+        self.assertNotIn("inbox refuses posts", statuses["gone"])
+        self.assertEqual(self.coordinator_alerts(), [])
+
+    def test_notify_on_moves_a_gone_inbox_and_clears_the_status_warning(self):
+        # Row 5: hansa notify on run from the session with its new inbox replaces the follower of the old one; the
+        # new follower first posts what the old could not, and status stops saying the inbox is gone.
+        self.coordinator_desk("inbox-moved", command=False)
+        a, sa = self.session()
+        new = sa.replace(".sock", "-restarted.sock")
+        sess = {"pid": a.pid, "start": notify.proc_start(a.pid)}
+        key = notify.key_of(sess)
+        old, _ = self.session()  # the follower of the old inbox: a process hansa notify on can stop
+        write_json(notify.private_dir(self.desk) / f"{key}.state.json",
+                   {"pid": old.pid, "start": notify.proc_start(old.pid), "nonce": "old", "session": sess,
+                    "socket": sa, "since": time.time() - 700})
+        pos = notify.log_end(self.desk)
+        notify._write_record(self.desk, key, {
+            "key": key, "session": sess, "name": "desk-test", "socket": sa, "uid": os.getuid(), "pos": pos,
+            "seen": time.time(), "ended": None, "follower": {"pid": old.pid, "start": notify.proc_start(old.pid)},
+            "last_post": {"at": time.time() - 400, "text": "could not post: no such file", "failed": True,
+                          "since": time.time() - 700, "gone": True},
+            "coordinator": {}})
+        tid = self.coordinator_task_ended("Missed while the inbox was gone")
+        before = self.hansa_out("status")
+        self.assertIn(f"hansa posts to: pid {a.pid} (desk-test)", before)
+        self.assertRegex(before, rf"its inbox {re.escape(sa)} is gone \(no such file\) for 11 min")
+        self.assertIn("next: hansa notify on, from that session", before)
+        threading.Thread(target=old.wait, daemon=True).start()  # reaped when its SIGTERM comes, so alive() says gone
+        with self.in_session(a, new):
+            said = self.hansa_out("notify", "on")
+        self.assertIn(f"earlier inbox, {sa}, which it no longer has", said)
+        self.assertIn(f"it posts to {new} now", said)
+        self.assertIn("what the earlier one could not post", said)
+        self.assertIn(f"- {tid} done: Missed while the inbox was gone",
+                      self.soon(lambda: [x for x in self.posts(new) if tid in x], timeout=60)[0])
+        after = self.hansa_out("status")
+        self.assertIn(f"hansa posts to: pid {a.pid} ", after)
+        self.assertNotIn("is gone (no such file)", after)
+
     def follow_on_a_clock(self, minutes, at=None, start=None, restart_at=None, resume=None, step=10.0, namer=False,
                           also=()) -> tuple:
         """Run a follower of the stand-in session WATCHED (named desk-4242) in this process, on a clock the test moves
