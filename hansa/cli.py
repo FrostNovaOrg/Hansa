@@ -2008,6 +2008,9 @@ def cmd_release(a):
         count += f" since release #{r['since_release']}"
     elif r.get("push_destination"):
         count += f" going to {r['push_destination']}"
+        remote = r["push_destination"].split(":", 1)[0]
+        if (r.get("push_to") or {}).get(remote):
+            count += f" ({', '.join(r['push_to'][remote])})"
     elif r.get("remote_counts"):
         remotes = ", ".join(f"{n} not on remote {remote}" for remote, n in r["remote_counts"].items())
         count += f" missing from at least one remote ({remotes}"
@@ -2020,7 +2023,7 @@ def cmd_release(a):
             + (f" by target {r['target']}" if r.get("target") else "") + f", {count}"
             + f", {r['files_count']} file(s) changed; {release.checked_text(r)}; command: {r['command']} "
             f"({release.runs_text(r)})")
-    details = "".join("\n" + x for x in [*release.outside.lines(r), *release.direct_lines(r)])
+    details = "".join("\n" + x for x in [*release.push_lines(r), *release.outside.lines(r), *release.direct_lines(r)])
     if r["state"] != "forbidden" and r.get("since_release") and r["since"] == r["commit"]:
         head = (f"Nothing new on {who}: same commit as release #{r['since_release']}, asked to run again.\n"
                 + head)
