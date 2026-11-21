@@ -395,12 +395,11 @@ hansa acts only on how the run ends. Setting its output aside guards against rea
 
 `hansa show ID` gives a failed check's failing tests and its last lines. `hansa show ID --check` gives the task's
 last check and its last merge check apart, each under a line of its own (`== check ...`, `== merge check ...`):
-how it ended, the file in the task's folder with its whole output (`check.log`, `merge-check.log`, or
-`merge-setup.log` when the lane's setup failed before the merge check) with its lines and bytes, and up to its
+how it ended, the file in the task's folder with its saved output (`check.log`, `merge-check.log`, or
+`merge-setup.log` when the lane's setup failed before the merge check) with line and byte counts, and up to its
 last 20 lines, indented and with terminal escape sequences stripped.
-Its first line says which of the two follow and how to print each whole: `hansa show ID --check-log` and
-`hansa show ID --merge-check-log` print one output whole, keys removed, under a line that names it, its length
-and its file.
+`hansa show ID --check-log` and `hansa show ID --merge-check-log` print the saved output with keys removed.
+For large logs, hansa keeps about 2 MiB from each end and adds a line saying how many bytes it left out.
 For setups and checks, a command killed by a signal exits with 128 plus the signal number on both Linux
 and macOS. On Linux, a failed check or merge check runs once more only when hansa could read `oom_kill`
 at both ends and its count rose, and hansa did not stop the run itself. Any failing exit, or no exit code,

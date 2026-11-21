@@ -4338,10 +4338,11 @@ def main(argv=None):
     g.add_argument("--report", action="store_true", help="the report alone, whole (for a verification, its verdict "
                                                          "and its report)")
     g.add_argument("--check", action="store_true", help="the task's last check and its last merge check, each apart: "
-                   "how it ended, the file with its whole output and its size, and its last lines, keys removed")
-    g.add_argument("--check-log", action="store_true", help="the whole output of the task's last check, keys removed")
-    g.add_argument("--merge-check-log", action="store_true", help="the whole output of the task's last merge check, "
-                                                                  "keys removed")
+                   "how it ended, the file with its saved output and its size, and its last lines, keys removed")
+    g.add_argument("--check-log", action="store_true", help="the saved output of the task's last check, keys removed. "
+                   "Large logs keep about 2 MiB from each end")
+    g.add_argument("--merge-check-log", action="store_true", help="the saved output of the task's last merge check, "
+                   "keys removed. Large logs keep about 2 MiB from each end")
     p.epilog = see_more("check-output")
     p = add("diff", cmd_diff, "a task's changes against its base")
     p.add_argument("id")

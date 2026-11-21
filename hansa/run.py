@@ -3742,6 +3742,9 @@ def markers_text(markers: dict, *, name_text=str) -> str:
 
 
 OUTPUT_MARGIN = 4096  # bytes dropped around a cut inside a line, longer than any key
+OUTPUT_OMISSION = r"\[hansa: ([0-9]{1,20}) bytes left out here(?:, [^\]\n]+)?\]"
+_OUTPUT_OMISSION_BYTES = re.compile(rb"^" + OUTPUT_OMISSION.encode("ascii") + rb"\n", re.M)
+TASK_LOG_SLACK = 4096  # room for the omission line and changes in size from decoding or redaction
 
 
 def margin_said(margin: bool) -> str:
@@ -3750,25 +3753,31 @@ def margin_said(margin: bool) -> str:
             if margin else "")
 
 
-def read_bounded(path: Path, head: int, tail: int) -> str:
+def read_bounded(path: Path, head: int, tail: int, *, errors: str = "surrogateescape", slack: int = 0) -> str:
     """A file's text, or of a longer one its first `head` and last `tail` bytes, cut at whole lines, with a line
-    in between saying how much was left out: never more of it read than that. A cut that falls inside a line drops
-    OUTPUT_MARGIN bytes more on its side, so no key is left there in part (desk.redact replaces whole keys only).
-    Bytes that are not UTF-8 stay one character each (surrogateescape): written back with errors="replace", each is
-    one byte again."""
+    in between saying how much was left out. Slack allows a saved log's cut line to fit without cutting it again.
+    A cut that falls inside a line drops OUTPUT_MARGIN bytes more on its side, so no key is left there in part.
+    The default decoding keeps bytes that are not UTF-8 as one character each: written back with errors="replace",
+    each is one byte again."""
     with open(path, "rb") as f:
         size = os.fstat(f.fileno()).st_size
-        if size <= head + tail:
-            return f.read().decode("utf-8", errors="surrogateescape")
+        if size <= head + tail + slack:
+            return f.read(size).decode("utf-8", errors=errors)
         first = f.read(head)
         f.seek(size - tail)
         last = f.read(tail)
     a, b = first.rfind(b"\n"), last.find(b"\n")
     first = first[:a + 1] if a >= 0 else first[:max(0, len(first) - OUTPUT_MARGIN)]
     last = last[b + 1:] if b >= 0 else last[OUTPUT_MARGIN:]
-    return (first.decode("utf-8", errors="surrogateescape")
+    return (first.decode("utf-8", errors=errors)
             + f"\n[hansa: {size - len(first) - len(last)} bytes left out here{margin_said(a < 0 or b < 0)}]\n"
-            + last.decode("utf-8", errors="surrogateescape"))
+            + last.decode("utf-8", errors=errors))
+
+
+def read_task_log(path: Path, *, saved: bool = True) -> str:
+    """Read a task log with UTF-8 replacement and universal newlines, keeping both ends of a large log."""
+    text = read_bounded(path, TRY_KEEP // 2, TRY_KEEP // 2, errors="replace", slack=TASK_LOG_SLACK if saved else 0)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 # What a failed step's output says about the machine or the build script rather than the change: (the pattern,
@@ -3818,36 +3827,70 @@ def output_hints(text: str, platform: str = "") -> list:
     return out
 
 
-def cut_redacted(data: bytes, most: int) -> bytes:
+def cut_redacted(data: bytes, most: int, *, combine_omissions: bool = False) -> bytes:
     """Text with keys already removed, cut again to at most `most` bytes when a key's longer [key of NAME] label
     made it longer: its start and end, at whole lines where there are some, with a line in between saying how much
-    was left out. No margin is needed here: no key is left to split, and a character a cut splits is dropped."""
+    was left out. No margin is needed here: no key is left to split, and a character a cut splits is dropped.
+    For a task log, combine_omissions includes the first cut in the new omission line."""
     if len(data) <= most:
         return data
     half = max(0, most // 2 - 128)  # 128: room for the line in between
     first, last = data[:half], data[len(data) - half:]
     a, b = first.rfind(b"\n"), last.find(b"\n")
     first, last = (first[:a + 1] if a >= 0 else first), (last[b + 1:] if b >= 0 else last)
-    note = f"\n[hansa: {len(data) - len(first) - len(last)} bytes left out here, after keys were removed]\n"
+    previous = _OUTPUT_OMISSION_BYTES.search(data) if combine_omissions else None
+    if previous:
+        first = _OUTPUT_OMISSION_BYTES.sub(b"", first, count=1)
+        last = _OUTPUT_OMISSION_BYTES.sub(b"", last, count=1)
+    omitted = len(data) - len(first) - len(last)
+    if previous:
+        omitted += int(previous[1]) - len(previous[0])
+    note = f"\n[hansa: {omitted} bytes left out here, after keys were removed]\n"
     return (first.decode("utf-8", errors="ignore") + note + last.decode("utf-8", errors="ignore")).encode("utf-8")
 
 
 def publish(desk: Desk, tid: str, *names: str) -> None:
-    """Move what a task's processes wrote from .hansa/runs/<id>/ into its folder, keys removed."""
+    """Move the output into the task's folder, keys removed. Read the logs outside the lock and keep both ends."""
+    from .disk import TRIMMED
     raw, d = desk.state_dir / "runs" / tid, desk.tasks_dir / tid
-    with desk.lock():  # a key saved meanwhile is either known here or scrubbed from it after (Desk.scrub)
-        for name in names:
-            src = raw / name if (raw / name).exists() else d / name  # in d: started before hansa kept them apart
-            if src.exists():
-                text = src.read_text(encoding="utf-8", errors="replace")
+    for name in names:
+        pending, dst = raw / name, d / name
+        is_log = name in TRIMMED
+        while True:
+            if is_log:
+                src = pending if pending.exists() else dst  # in d: a retry, or a run started before separation
+                try:
+                    before = src.stat()
+                    text = read_task_log(src, saved=src == dst)
+                except FileNotFoundError:
+                    if src == pending:
+                        continue
+                    break
+            with desk.lock():  # a key saved meanwhile is either known here or scrubbed from it after (Desk.scrub)
+                if is_log:
+                    # Start over if another writer replaced the file, as a key scrub or trim can do.
+                    try:
+                        same = os.path.samestat(before, src.stat())
+                    except FileNotFoundError:
+                        continue
+                    if not same or (src == dst and pending.exists()):
+                        continue
+                else:
+                    src = pending if pending.exists() else dst
+                    if not src.exists():
+                        break
+                    text = src.read_text(encoding="utf-8", errors="replace")
                 data = desk.redact(text).encode("utf-8", errors="replace")
-                write_bytes(d / name, data)
-                if src.parent == raw:
+                if is_log:
+                    data = cut_redacted(data, TRY_KEEP + TASK_LOG_SLACK, combine_omissions=True)
+                write_bytes(dst, data)
+                if src == pending:
                     src.unlink()
-        try:
-            raw.rmdir()
-        except OSError:
-            pass
+                break
+    try:
+        raw.rmdir()
+    except OSError:
+        pass
 
 
 # macOS has no /proc, and Claude Code's sandbox there will not start ps: these ask the kernel with
@@ -6329,7 +6372,14 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
     # (a changed .git file, cancel, sandbox_failed, timed_out) keep their branches, which come first.
     # Then the kill, before its stderr is read for the provider's quota, key or login (unusable_reason)
     killed = not run and set_up and returncode in KILLED_EXITS
-    err = (d / "run.err").read_text(encoding="utf-8", errors="replace")[-3000:] if (d / "run.err").exists() else ""
+    try:
+        with (d / "run.err").open("rb") as f:
+            # UTF-8 can use four bytes per character. Leave room for a character at the seek boundary.
+            limit = 4 * 3001
+            f.seek(max(0, os.fstat(f.fileno()).st_size - limit))
+            err = f.read(limit).decode("utf-8", errors="replace")[-3000:]
+    except FileNotFoundError:
+        err = ""
     setup = SETUP_FAILED.search(err)  # then the worker never started: nothing here is the provider's doing
     result = (run.get("result") or "") if wrote or not wu else ""  # a failed continuation's words are no report
     report = result
