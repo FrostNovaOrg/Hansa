@@ -194,7 +194,8 @@ class Packages(Scratch):
 
     def test_internal_read_policy_is_validated_and_is_not_an_adapter_setting(self):
         self.assertNotIn(shim.READ_POLICY, shim.SETTINGS)
-        for policy in ("{", "[]", '{"denied":"/private"}', '{"home":42}', '{"denied":[42]}'):
+        for policy in ("{", "[]", '{"denied":"/private"}', '{"home":42}', '{"denied":[42]}',
+                       '{"check_denied":"/private"}', '{"check_denied":[42]}', '{"check_denied":["private"]}'):
             with self.subTest(policy=policy):
                 run, code = self.run_worker(HANSA_CODEX_READ_POLICY=policy)
                 self.assertEqual((code, run["subtype"]), (1, "error_during_execution"))

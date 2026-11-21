@@ -2030,11 +2030,11 @@ def progress_of(desk: Desk, m: dict) -> dict:
                if wu and m.get("state") == "running" else {})}
 
 
-def provider_env(desk: Desk, name: str, p: dict, run: bool = True) -> dict:
+def provider_env(desk: Desk, name: str, p: dict, run: bool = True, *, check: bool = False) -> dict:
     """Environment for one run on this provider. Starts clean, so a
     worker never inherits keys that are not its own. A run (run=False only for the coordinator's own
     session) has Claude Code's auto memory off, so it starts with nothing an earlier run in its project
-    folder remembered (isolated says so too)."""
+    folder remembered (isolated says so too). Codex checks also get the worker read denials for their sandbox."""
     env = {k: os.environ[k] for k in BASE_ENV if k in os.environ}
     env["TERM"] = "dumb"
     if run:
@@ -2046,15 +2046,17 @@ def provider_env(desk: Desk, name: str, p: dict, run: bool = True) -> dict:
     # check_provider, which must answer at once, sets 0.
     env["CLAUDE_CODE_MAX_RETRIES"] = "8"
     if p["kind"] == "codex" or old_codex_provider(p):
-        # Internal context for the adapter's package exception, also on provider checks (which have no
-        # worker sandbox). Preserve the saved entries: a built-in denial must never hide the principal's.
+        # Preserve the saved entries for the package exception, even when a built-in denial names the same path.
         own = account_home()
         packages = os.path.join(own, ".codex", "packages")
+        denied = worker_read_denials(desk, account_codex=False)
         # Keep another denial's identity when a link makes it equal the resolved .codex deny.
-        aliases = [x for x in [*worker_read_denials(desk, account_codex=False), *full_paths([desk.root])]
+        aliases = [x for x in [*denied, *full_paths([desk.root])]
                    if _above(x, packages) or _above(packages, x)]
-        env["HANSA_CODEX_READ_POLICY"] = json.dumps({"home": own,
-                                                   "denied": [*desk.settings().get("workers_may_not_read", []), *aliases]})
+        policy = {"home": own, "denied": [*desk.settings().get("workers_may_not_read", []), *aliases]}
+        if check:
+            policy["check_denied"] = denied  # the adapter builds the check's sandbox
+        env["HANSA_CODEX_READ_POLICY"] = json.dumps(policy)
     if p["kind"] == "subscription":
         if p.get("config_dir"):
             env["CLAUDE_CONFIG_DIR"] = p["config_dir"]
@@ -9324,7 +9326,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         # no tools: a model behind a compatible endpoint often calls one before it answers, and one turn ends there
         argv = [provider_program(p, claude), "-p", "--output-format", "json", "--max-turns", "1", "--model", p["model"], "--tools", ""]
         argv += isolated(tmp)
-        env = {**provider_env(desk, name, p), "CLAUDE_CODE_MAX_RETRIES": "0"}
+        env = {**provider_env(desk, name, p, check=True), "CLAUDE_CODE_MAX_RETRIES": "0"}
         r = subprocess.run(argv, cwd=str(tmp), env=env, input="Reply with the single word OK.",
                            capture_output=True, text=True, timeout=timeout)
         run = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}

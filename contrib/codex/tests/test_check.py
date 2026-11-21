@@ -12,7 +12,9 @@ from pathlib import Path
 
 from .codexkit import FAKES, Scratch, WRAPPER, hansa_run, shim
 
+from hansa import up  # noqa: E402
 from hansa.cli import init_desk  # noqa: E402
+from hansa.desk import desks_file, write_json  # noqa: E402
 
 
 class ProviderCheck(Scratch):
@@ -40,7 +42,8 @@ class ProviderCheck(Scratch):
         given = hansa_run.provider_env
         isolated = hansa_run.isolated
         with unittest.mock.patch.dict(os.environ, {"HANSA_CLAUDE": str(WRAPPER), "TMPDIR": str(self.tmp)}), \
-                unittest.mock.patch.object(hansa_run, "provider_env", lambda *a: {**given(*a), **given_settings}), \
+                unittest.mock.patch.object(hansa_run, "provider_env",
+                                           lambda *a, **kw: {**given(*a, **kw), **given_settings}), \
                 unittest.mock.patch.object(hansa_run, "isolated",
                                            lambda *a: isolated(*a) + ([] if tools is None else ["--tools", tools])):
             return hansa_run.check_provider(self.desk, "codex", timeout=60)
@@ -75,6 +78,85 @@ class ProviderCheck(Scratch):
         self.assert_codex_ran()
         self.assertFalse(self.logs.exists())
         self.assertTrue(self.desk.provider_state()["codex"]["check"]["ok"])
+
+    def test_check_denies_the_desks_keys(self):
+        self.assertTrue(self.desk.key_file("codex").is_file())
+        result = self.check()
+        self.assertTrue(result["ok"], result)
+        self.assertIn(str(self.desk.secrets_dir), self.srt_called()["settings"]["filesystem"]["denyRead"])
+
+    def test_check_denies_the_principals_paths(self):
+        link = self.root / "private-link"
+        link.symlink_to(self.secret, target_is_directory=True)
+        s = self.desk.settings()
+        s["workers_may_not_read"] = ["/x/private", str(link)]
+        self.assertEqual(self.desk.save_settings(s), [])
+        result = self.check()
+        self.assertTrue(result["ok"], result)
+        fs = self.srt_called()["settings"]["filesystem"]
+        self.assertEqual([p for p in fs["denyRead"] if p in ("/x/private", str(link), str(self.secret))],
+                         ["/x/private", str(link), str(self.secret)])
+
+    def test_check_denies_notes_card_other_desks_and_provider_homes(self):
+        other = init_desk(self.root / "other-desk")
+        listed = desks_file()
+        listed.parent.mkdir(parents=True, exist_ok=True)
+        write_json(listed, [{"desk": str(other.root)}])
+        folder = self.root / "coordinator-session"
+        folder.mkdir()
+        self.assertEqual(up.record_session(self.desk, {"pid": 7, "start": "s"}, ["claude"], str(folder)), "")
+        provider_home = self.root / "other-provider-home"
+        provider_home.mkdir()
+        s = self.desk.settings()
+        s["providers"]["claude"]["config_dir"] = str(provider_home)
+        self.assertEqual(self.desk.save_settings(s), [])
+        result = self.check()
+        self.assertTrue(result["ok"], result)
+        denied = self.srt_called()["settings"]["filesystem"]["denyRead"]
+        for path in (self.desk.notes_dir, self.desk.root / "CLAUDE.md", other.root, provider_home,
+                     folder / ".claude", folder / "CLAUDE.md", folder / "CLAUDE.local.md"):
+            with self.subTest(path=path):
+                self.assertIn(str(path), denied)
+
+    def test_check_opens_the_listed_codex_home_and_reports_it(self):
+        s = self.desk.settings()
+        entry = self.home / "auth.json"
+        s["workers_may_not_read"] = [str(self.home), str(entry)]
+        self.assertEqual(self.desk.save_settings(s), [])
+        run, stderr = subprocess.run, []
+
+        def capture(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if argv[0] == str(WRAPPER):
+                stderr.append(result.stderr)
+            return result
+
+        with unittest.mock.patch.object(hansa_run.subprocess, "run", capture):
+            result = self.check()
+        self.assertTrue(result["ok"], result)
+        [message] = stderr
+        self.assertIn("left out of srt's denyRead", message)
+        self.assertIn(f"{self.home}, {entry}", message)
+        fs = self.srt_called()["settings"]["filesystem"]
+        self.assertNotIn(str(self.home), fs["denyRead"])
+        self.assertNotIn(str(entry), fs["denyRead"])
+
+    def test_check_reports_the_same_no_read_refusal_as_a_worker(self):
+        link = self.root / "private-link"
+        link.symlink_to(self.secret, target_is_directory=True)
+        s = self.desk.settings()
+        s["workers_may_not_read"] = [str(link)]
+        self.assertEqual(self.desk.save_settings(s), [])
+        link.unlink()
+        link.symlink_to(self.root / "private[old]", target_is_directory=True)
+        with self.assertRaises(RuntimeError) as refused:
+            hansa_run.sandbox_settings(self.desk, {}, "codex", s["providers"]["codex"], self.wt)
+        result = self.check()
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["detail"], str(refused.exception))
+        self.assertIn(str(link), result["detail"])
+        self.assertFalse(self.srt_record.exists())
+        self.assertFalse(self.codex_record.exists())
 
     def test_provider_check_writes_no_progress(self):
         r = self.check()

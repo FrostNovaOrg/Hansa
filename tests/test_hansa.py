@@ -25373,13 +25373,17 @@ def save():'''))
         s["workers_may_not_read"] = [str(self.tmp / "private")]
         self.desk.write_key("legacy", "placeholder")
         self.assertEqual(self.desk.save_settings(s), [])
-        for name in ("codex", "legacy", "claude"):
-            env = run.provider_env(self.desk, name, self.desk.settings()["providers"][name])
-            if name == "claude":
-                self.assertNotIn("HANSA_CODEX_READ_POLICY", env)
-            else:
-                self.assertEqual(json.loads(env["HANSA_CODEX_READ_POLICY"]),
-                                 {"home": run.account_home(), "denied": s["workers_may_not_read"]})
+        for check in (False, True):
+            for name in ("codex", "legacy", "claude"):
+                with self.subTest(check=check, name=name):
+                    env = run.provider_env(self.desk, name, self.desk.settings()["providers"][name], check=check)
+                    if name == "claude":
+                        self.assertNotIn("HANSA_CODEX_READ_POLICY", env)
+                    else:
+                        expected = {"home": run.account_home(), "denied": s["workers_may_not_read"]}
+                        if check:
+                            expected["check_denied"] = run.worker_read_denials(self.desk, account_codex=False)
+                        self.assertEqual(json.loads(env["HANSA_CODEX_READ_POLICY"]), expected)
 
     def test_codex_save_refuses_package_links_opening_other_codex_entries(self):
         s = self.codex_settings()
@@ -26139,10 +26143,12 @@ def save():'''))
         from hansa import run
         env, argv = call["env"], call["argv"]
         self.assertIn(str(run.CODEX_ADAPTER), argv)
+        policy = {"home": run.account_home(), "denied": self.desk.settings()["workers_may_not_read"]}
+        if check:
+            policy["check_denied"] = run.worker_read_denials(self.desk, account_codex=False)
         self.assertEqual({k: env[k] for k in env if k.startswith("HANSA_CODEX_")},
                          {"HANSA_CODEX_RUN": "1", "HANSA_CODEX_BIN": p["codex_path"],
-                          "HANSA_CODEX_READ_POLICY": json.dumps({"home": run.account_home(),
-                                                                "denied": self.desk.settings()["workers_may_not_read"]}),
+                          "HANSA_CODEX_READ_POLICY": json.dumps(policy),
                           "HANSA_CODEX_HOME": p["codex_home"], "HANSA_CODEX_SRT": run.srt_bin(),
                           "HANSA_CODEX_WEB_SEARCH": p["web_search"],
                           "HANSA_CODEX_DISABLE": " ".join(p["disabled_features"]),
@@ -26163,6 +26169,7 @@ def save():'''))
         return run.finish(self.desk, tid, code)
 
     def test_codex_queued_worker_uses_own_adapter_and_provider_environment(self):
+        from hansa import run
         s = self.codex_runtime_settings(web_search="cached", disabled_features=["apps", "hooks"])
         os.environ.update(HANSA_CLAUDE=str(self.tmp / "missing-claude"), ANTHROPIC_API_KEY="not-for-codex",
                           HANSA_CODEX_BIN="ignored", HANSA_CODEX_CA_FILE="ignored",
@@ -26173,9 +26180,33 @@ def save():'''))
         self.assertEqual((m["state"], m["provider"]), ("done", "codex"), m)
         self.assertEqual(len(calls), 1)
         self.assert_codex_adapter_env(calls[0], s["providers"]["codex"])
-        self.assertEqual(json.loads(record.read_text())["env"]["CODEX_HOME"], s["providers"]["codex"]["codex_home"])
+        home = s["providers"]["codex"]["codex_home"]
+        self.assertEqual(json.loads(record.read_text())["env"]["CODEX_HOME"], home)
+        argv = calls[0]["argv"]
+        worker_fs = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]
+        adapter_fs = self.srt_calls()[-1]["settings"]["filesystem"]
+        self.assertEqual(adapter_fs["denyRead"], [p for p in worker_fs["denyRead"] if p not in run.full_paths([home])])
         self.assertTrue((self.desk.tasks_dir / tid / "result.md").read_text().strip())
         self.assertTrue(m["usage"])
+
+    def test_codex_provider_check_opens_only_packages_with_the_worker_read_rules(self):
+        from hansa import run
+        s = self.codex_runtime_settings()
+        own = self.tmp / "account"
+        packages = own / ".codex" / "packages"
+        packages.mkdir(parents=True)
+        program = packages / "codex"
+        shutil.copy2(s["providers"]["codex"]["codex_path"], program)
+        s["providers"]["codex"]["codex_path"] = str(program)
+        with as_home(own):
+            self.assertEqual(self.desk.save_settings(s), [])
+            with self.codex_runtime("check_ok.jsonl"):
+                result = run.check_provider(self.desk, "codex")
+        self.assertTrue(result["ok"], result)
+        fs = self.srt_calls()[-1]["settings"]["filesystem"]
+        self.assertEqual(fs["allowRead"], run.full_paths([packages]))
+        for path in run.full_paths([own / ".codex", self.desk.secrets_dir]):
+            self.assertIn(path, fs["denyRead"])
 
     def test_codex_checks_use_own_adapter_for_ping_page_and_automatic_probe(self):
         from hansa import run, up

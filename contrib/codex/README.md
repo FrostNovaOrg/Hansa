@@ -212,12 +212,11 @@ hansa checks a provider (`hansa ping`, the page, `hansa serve` while one cannot 
 `Reply with the single word OK.` on stdin, and judges the answer as it judges Claude's. For a provider of the
 kind Codex, the program is always this checkout's adapter, however `hansa serve` was started. hansa gives a check no sandbox, so the adapter makes one: a new empty folder
 `codex-check-…` in `TMPDIR`, which is Codex's working folder and `TMPDIR` and is removed afterwards however
-the check ends; writes there and in the Codex home only;
-no reads of the usual logins in the home folder (`~/.ssh`, `~/.aws`, `~/.claude`, `~/.codex` and the like;
-the read-only exception for the program's `~/.codex/packages` above still applies), of
-the folder hansa ran the check in, or of the desk's `.hansa`; the network, OpenAI's hosts alone. The rest is a
-worker run's, with `--skip-git-repo-check` and no developer instructions or lane env. A usage limit or a failed
-login rests the provider as above. Its output is temporary, as for worker runs.
+the check ends. Writes are limited to that folder and the Codex home. The check uses the worker no-read list,
+plus its launch folder and the usual home credentials. The Codex home and read-only packages exceptions above
+apply. An entry that stops a worker run also stops the check with the same message. The network is limited to
+OpenAI's hosts. The rest is a worker run's, with `--skip-git-repo-check` and no developer instructions or lane env.
+A usage limit or a failed login rests the provider as above. Its output is temporary, as for worker runs.
 
 ## Parallel runs and the shared login
 
