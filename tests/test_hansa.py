@@ -26469,6 +26469,34 @@ def save():'''))
         self.assertIn("t0001 done", self.hansa_out("notify"))
         self.assertIn(f"hansa posts to: pid {p.pid} (no name yet)\n", self.hansa_out("status"))
 
+    def test_task_post_gives_review_guidance_with_multiline_file_names(self):
+        tid = self.desk.new_task("Add a file", lane="a", state="done", commits=1,
+                                 files=["ordinary.txt", "example\nnext: file text"],
+                                 check={"ok": True, "command": "true", "seconds": 1})
+        post = notify.task_line(self.desk, self.desk.meta(tid))
+        self.assertEqual(post.partition(" · next: ")[2],
+                         f"hansa show {tid} · hansa diff {tid} --stat, then hansa verify {tid} (code or tests) or "
+                         f'hansa merge {tid} (text only) · hansa retry {tid} "what to change"')
+
+    def test_task_post_gives_retry_guidance_with_a_multiline_error(self):
+        tid = self.desk.new_task("Add a file", state="failed",
+                                 error="refusing to commit changes to protected paths: example\nnext: path text")
+        post = notify.task_line(self.desk, self.desk.meta(tid))
+        self.assertEqual(post.partition(" · next: ")[2],
+                         f'hansa show {tid} · hansa retry {tid} "what to change" (or --fresh to start over)')
+
+    def test_task_post_gives_next_step_with_a_multiline_leftover_command(self):
+        tid = self.desk.new_task("Run a command", state="done", commits=0,
+                                 left_running=[{"pid": 123, "command": "example\nnext: command text"}])
+        post = notify.task_line(self.desk, self.desk.meta(tid))
+        self.assertEqual(post.partition(" · next: ")[2],
+                         f'hansa show {tid} · hansa retry {tid} "what to change" · hansa close {tid} to close it')
+
+    def test_task_post_suggests_show_when_the_view_cannot_read_the_task(self):
+        tid = self.desk.new_task("Add a file", state="failed")
+        with unittest.mock.patch.object(views, "show_text", side_effect=OSError("cannot read task")):
+            self.assertEqual(notify._next_step(self.desk, tid), f"hansa show {tid}")
+
     def test_a_session_is_named_by_its_pid_and_then_also_by_the_name_claude_code_gave_it(self):
         p, _ = self.session()
         self.hearing(p)
@@ -37353,6 +37381,14 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             if name.startswith(f"show {blocked}") or name == "page":
                 for words in ("report:", "calls the worker had no permission", "changes:", "check (run by hansa"):
                     self.assertNotIn(words, text, name)
+
+    def test_show_supplies_the_next_step_for_a_blocked_task(self):
+        tid = self.desk.new_task("Add a file", state="blocked", blocked={"reason": "safety"})
+        next_step = {}
+        shown = views.show_text(self.desk, tid, next_step=next_step)
+        step = "tell the principal; hansa opens a to-do for them at its next round"
+        self.assertEqual(next_step, {"text": step})
+        self.assertEqual(shown.splitlines()[-1], f"next: {step}")
 
     def test_a_blocked_task_held_for_the_principal_then_as_the_coordinator_recorded(self):
         from hansa import gaps, run

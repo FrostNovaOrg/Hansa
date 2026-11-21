@@ -1786,7 +1786,7 @@ def blocked_no_commit(m: dict) -> str:
             f"that run in git (hansa show {m['id']})")
 
 
-def blocked_show_text(desk: Desk, m: dict, page_messages=None) -> str:
+def blocked_show_text(desk: Desk, m: dict, page_messages=None, *, next_step=None) -> str:
     """hansa show for a blocked task or verification, the same in every form (--report, --full, --check ...): who,
     when, the task's own text, hansa's sentence, the to-do and what to do. Nothing of the run, nor why."""
     from .run import blocked_held, blocked_next, blocked_outcome
@@ -1816,6 +1816,8 @@ def blocked_show_text(desk: Desk, m: dict, page_messages=None) -> str:
     nxt = blocked_next(desk, m)
     if nxt:
         out.append("next: " + nxt)
+    if next_step is not None:
+        next_step["text"] = nxt
     if page_messages is not None:
         page_messages["parts"] = list(out)
     return "\n".join(out)
@@ -1861,12 +1863,12 @@ def project_files_line(cleared: dict) -> str:
             ".mcp.json), before it started: " + "; ".join(parts)) if parts else ""
 
 
-def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_messages=None) -> str:
+def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_messages=None, *, next_step=None) -> str:
     """hansa show. full: the whole text and report. heard: whether the session it is for hears from hansa
-    (default: the session this command runs in)."""
+    (default: the session this command runs in). If given, next_step["text"] receives the next step or an empty string."""
     from .page_messages import describe, message
     if desk.meta(tid).get("blocked"):  # run.block: hansa's own words only, nothing of the run
-        return blocked_show_text(desk, desk.meta(tid), page_messages)
+        return blocked_show_text(desk, desk.meta(tid), page_messages, next_step=next_step)
     m = as_closed_now(desk.meta(tid))
     m["markers"] = markers_of(desk, m)
     d = desk.tasks_dir / tid
@@ -2230,8 +2232,11 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     from .run import blocked_held, blocked_next
     if m["state"] == "done" and held_by.get("state") == "blocked" and blocked_held(desk, held_by):
         nxt["done"] = blocked_next(desk, held_by) + f" (hansa merge {tid} and hansa verify {tid} wait for it)"
-    if m["state"] in nxt:
-        out.append("next: " + nxt[m["state"]])
+    step = nxt.get(m["state"])
+    if step is not None:
+        out.append("next: " + step)
+    if next_step is not None:
+        next_step["text"] = step or ""
     if page_messages is not None:
         page_messages["parts"] = [page_messages.get(str(i), line) for i, line in enumerate(out)]
     return "\n".join(out)
