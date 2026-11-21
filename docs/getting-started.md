@@ -204,7 +204,7 @@ autossh -M 0 -N -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForw
 
 | What you see | Why | Fix |
 |---|---|---|
-| `doctor`: `invalid choice` / another installation | Earlier `hansa` on PATH | Remove its folder from PATH in your shell profile, or put `~/.local/bin` first; open a new terminal. |
+| `doctor`: `invalid choice` / another installation | Earlier `hansa` on PATH | Listed desk: supported. Unlisted link: repoint or remove it. Unlisted file: remove its folder from PATH. |
 | `No module named hansa` | Unreadable checkout | Ensure the desk account can read the checkout. |
 | Init refuses the repository | Files not committed, or a missing folder inside a checkout | Commit the files first, or use the existing checkout's path. |
 | Server runs, no coordinator | tmux absent | Install tmux and rerun `hansa up`, or run `hansa coordinator`. |

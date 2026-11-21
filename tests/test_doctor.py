@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from hansa import cli, doctor
-from hansa.desk import Desk, program
+from hansa.desk import Desk, desks_file, program
 
 
 class DoctorTest(unittest.TestCase):
@@ -133,7 +133,7 @@ with open({str(self.calls)!r}, 'a') as out:
         with patch.object(doctor.sys, "version_info", (3, 8, 20)):
             self.assertEqual(self.rows(platform="linux")["Python"]["fix"], "sudo apt-get install python3")
 
-    def test_other_hansa_on_path_fails_in_text_and_json_without_running_it(self):
+    def test_unlisted_other_hansa_on_path_fails_in_text_and_json_without_running_it(self):
         other = self.tool("hansa", "raise SystemExit('must not run')", self.tmp / "old tools/hansa")
         target = Path(doctor.__file__).resolve().parent.parent / "bin/hansa"
         local = self.tmp / ".local/bin/hansa"
@@ -152,6 +152,18 @@ with open({str(self.calls)!r}, 'a') as out:
                 path = os.path.relpath(first.parent) if kind == "relative" else str(first.parent)
                 with patch.dict(os.environ, PATH=os.pathsep.join((path, str(self.bin), str(local.parent)))):
                     for lang in ("en", "zh"):
+                        found = (f"{first} comes first on PATH and is another installation" if lang == "en"
+                                 else f"{first} 在 PATH 中优先找到，指向另一处安装")
+                        need = (f"hansa on PATH resolves to {target}" if lang == "en"
+                                else f"PATH 中的 hansa 指向 {target}")
+                        if kind == "file":
+                            repair = (f"Remove {first.parent} from PATH in your shell profile, or put ~/.local/bin "
+                                      "before it, then open a new terminal." if lang == "en" else
+                                      f"请在 shell 配置文件中从 PATH 移除 {first.parent}，或将 ~/.local/bin 放在它前面，"
+                                      "然后打开新终端。")
+                        else:
+                            repair = (f"Point the link {first} at {target} or remove the link, then open a new terminal."
+                                      if lang == "en" else f"请将链接 {first} 指向 {target}，或删除该链接，然后打开新终端。")
                         for output_type in ((), ("--json",)):
                             with self.subTest(lang=lang, output_type=output_type):
                                 code, output = self.command(*output_type, "--lang", lang)
@@ -161,16 +173,89 @@ with open({str(self.calls)!r}, 'a') as out:
                                     self.assertFalse(result["ok"])
                                     row = next(r for r in result["rows"] if r["name"] == "hansa PATH")
                                     self.assertEqual(row["state"], "fails")
-                                    self.assertIn(str(first), row["found"])
-                                    self.assertIn(str(target), row["need"])
+                                    self.assertEqual(row["found"], found)
+                                    self.assertEqual(row["need"], need)
+                                    self.assertEqual(row["fix"], repair)
                                     self.assertTrue(all(r["state"] == "ok" for r in result["rows"]
                                                         if r["name"] != "hansa PATH"))
-                                self.assertIn(str(first), output)
-                                self.assertIn("~/.local/bin", output)
-                                for words in (("another installation", "first", "shell profile", "Remove", "new terminal")
-                                              if lang == "en" else ("另一处安装", "优先", "配置文件", "移除", "新终端")):
-                                    self.assertIn(words, output)
+                                self.assertIn(found, output)
+                                self.assertIn(repair, output)
+                                if kind != "file":
+                                    self.assertNotIn("shell profile" if lang == "en" else "配置文件", repair)
                 first.unlink()
+        self.assertFalse(any(c["name"] == "hansa" for c in self.recorded()))
+
+    def test_other_hansa_used_by_listed_desks_is_a_note_not_a_failure(self):
+        other = self.tool("hansa", "raise SystemExit('must not run')", self.tmp / "other installation/bin/hansa")
+        alias = self.tmp / "shared bin/hansa"
+        alias.parent.mkdir()
+        alias.symlink_to(other)
+        first = self.tmp / "package-manager/bin/hansa"
+        first.parent.mkdir(parents=True)
+        first.symlink_to(alias)
+        target = Path(doctor.__file__).resolve().parent.parent / "bin/hansa"
+        desks = (self.tmp / "desk one", self.tmp / "desk two")
+        listed = desks_file()
+        listed.parent.mkdir(parents=True)
+        listed.write_text(json.dumps([
+            {"desk": str(desks[0]), "hansa": str(other), "at": "earlier"},
+            {"desk": str(desks[1]), "hansa": str(alias), "at": "later"},
+            {"desk": str(self.tmp / "another desk"), "hansa": str(target), "at": "then"},
+        ]), encoding="utf-8")
+        folders = ", ".join(str(desk) for desk in desks)
+        with patch.dict(os.environ, PATH=os.pathsep.join((str(first.parent), str(self.bin)))):
+            for lang in ("en", "zh"):
+                found = (f"{first} comes first on PATH; it is the installation of desk {folders}" if lang == "en"
+                         else f"{first} 在 PATH 中优先找到；它是工作台 {folders} 的安装")
+                need = (f"hansa on PATH resolves to {target}" if lang == "en"
+                        else f"PATH 中的 hansa 指向 {target}")
+                repair = (f"Plain hansa runs that installation; run this one by its full path {target}; hansa up --all "
+                          "and the menu start each desk with its own installation." if lang == "en" else
+                          f"直接运行 hansa 会使用该安装；请通过完整路径 {target} 运行当前安装；hansa up --all 和菜单会使用"
+                          "各自的安装启动每个工作台。")
+                for output_type in ((), ("--json",)):
+                    with self.subTest(lang=lang, output_type=output_type):
+                        code, output = self.command(*output_type, "--lang", lang)
+                        self.assertEqual(code, 0, output)
+                        if output_type:
+                            result = json.loads(output)
+                            self.assertTrue(result["ok"], result)
+                            row = next(r for r in result["rows"] if r["name"] == "hansa PATH")
+                            self.assertEqual(row, {"name": "hansa PATH", "state": "note", "found": found,
+                                                   "need": need, "fix": repair})
+                            self.assertTrue(all(r["state"] == "ok" for r in result["rows"]
+                                                if r["name"] != "hansa PATH"))
+                        self.assertIn(found, output)
+                        self.assertIn(repair, output)
+                        self.assertNotIn("shell profile" if lang == "en" else "配置文件", output)
+        self.assertFalse(any(c["name"] == "hansa" for c in self.recorded()))
+
+    def test_unreadable_desk_list_keeps_unlisted_hansa_link_diagnosis(self):
+        other = self.tool("hansa", "raise SystemExit('must not run')", self.tmp / "other/hansa")
+        first = self.tmp / "first/hansa"
+        first.parent.mkdir()
+        first.symlink_to(other)
+        target = Path(doctor.__file__).resolve().parent.parent / "bin/hansa"
+        listed = desks_file()
+        listed.parent.mkdir(parents=True)
+        with patch.dict(os.environ, PATH=os.pathsep.join((str(first.parent), str(self.bin)))):
+            for problem in ("not JSON", "directory"):
+                with self.subTest(problem=problem):
+                    if listed.is_dir():
+                        listed.rmdir()
+                    elif listed.exists():
+                        listed.unlink()
+                    if problem == "directory":
+                        listed.mkdir()
+                    else:
+                        listed.write_text("not JSON", encoding="utf-8")
+                    result = self.check()
+                    row = next(r for r in result["rows"] if r["name"] == "hansa PATH")
+                    self.assertEqual(row["state"], "fails")
+                    self.assertEqual(row["found"], f"{first} comes first on PATH and is another installation")
+                    self.assertEqual(row["fix"], f"Point the link {first} at {target} or remove the link, "
+                                                   "then open a new terminal.")
+                    self.assertTrue(all(r["state"] == "ok" for r in result["rows"] if r["name"] != "hansa PATH"))
         self.assertFalse(any(c["name"] == "hansa" for c in self.recorded()))
 
     def test_hansa_path_matching_installation_or_missing_adds_no_row(self):
