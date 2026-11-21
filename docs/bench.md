@@ -149,12 +149,16 @@ WenQuanYi Micro Hei. WenQuanYi Micro Hei supplies Simplified and Traditional Chi
 Japanese and Korean glyphs. Pages can render with different fonts than on a Mac.
 The copy has no git data; make a fresh repository if a command needs one.
 
-One request runs, four wait, and each worker may have one outstanding request;
-excess requests receive `busy`. Total time defaults to 300 seconds (maximum 900),
+Each poll scans up to 4,096 entries in each worker's temporary folder and reads
+up to four new requests from that worker. After 64 from one worker
+in an epoch, serve reports the limit once and skips that folder. Further requests
+there receive no reply. Of the requests read, one runs, four wait, and each worker
+may have one outstanding request. Excess requests receive `busy`.
+Total time defaults to 300 seconds (maximum 900),
 queue wait to 60 (maximum 300), bounded by the worker's remaining allowance.
 New requests while the bench is off receive `timeout` with a reason saying it is off.
-Malformed or unreadable requests receive one `refused` reply and are consumed for
-the epoch, so they cannot interrupt polling or repeatedly delay other workers.
+Malformed or unreadable requests count toward the same limits and receive one
+`refused` reply when read.
 The guest gets the request's timeout minus a 30-second allowance for SSH startup,
 teardown and return, so a timeout must be longer than the allowance.
 Queue, startup and transfer consume the deadline. Existing resource holds prevent

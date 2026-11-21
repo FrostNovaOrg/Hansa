@@ -1,10 +1,12 @@
 """Local queue: register only trusted run/worktree records; each broker needs a fresh epoch.
 Keep descriptor, link and epoch checks while workers can mutate the channel.
 """
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import threading
 import uuid
 
 from .archive import HEADER_BYTES as LIMIT, safe_open
@@ -30,7 +32,8 @@ def _read(directory, name):
     return json.loads(data, object_pairs_hook=_pairs)
 
 
-def _publish(directory, name, value):
+@contextmanager
+def _message(directory, value):
     data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(data) > LIMIT:
         raise ValueError("channel size limit")
@@ -39,9 +42,14 @@ def _publish(directory, name, value):
         try:
             stream.write(data)
             stream.flush()
-            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            yield temporary
         finally:
             os.unlink(temporary, dir_fd=directory)
+
+
+def _publish(directory, name, value):
+    with _message(directory, value) as temporary:
+        os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
 
 
 def _token(value):
@@ -81,6 +89,8 @@ class Channel:
     def __init__(self, temporary, run, worktree, epoch=None):
         self.run, self.epoch = run, epoch or uuid.uuid4().hex
         self.claimed, self.replied, self.directories = set(), set(), []
+        self.lock, self.revoked, self.entries = threading.Lock(), False, None
+        self.limit_reported = False
         try:
             for path in (temporary, worktree):
                 fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -98,25 +108,79 @@ class Channel:
                 raise ValueError("recorded directory replaced")
 
     def close(self):
-        for _, fd, _ in self.directories:
-            os.close(fd)
-        self.directories.clear()
+        with self.lock:
+            self.revoked = True
+            if self.entries is not None:
+                self.entries.close()
+                self.entries = None
+            for _, fd, _ in self.directories:
+                os.close(fd)
+            self.directories.clear()
+
+    @contextmanager
+    def directory_copy(self):
+        """Keep I/O bound to this folder if a revoke closes the channel during a poll."""
+        with self.lock:
+            if not self.directories:
+                raise ValueError("bench channel closed")
+            directory = os.dup(self.directory)
+        try:
+            yield directory
+        finally:
+            os.close(directory)
+
+    def request_ids(self, max_requests, max_entries):
+        """Resume the directory scan. A scan in progress owns its descriptor through teardown."""
+        with self.lock:
+            if self.revoked:
+                return []
+            entries, self.entries = self.entries, None
+            if entries is None:
+                fd = os.dup(self.directory)
+        if entries is None:
+            try:
+                entries = os.scandir(fd)
+            finally:
+                os.close(fd)
+        ids = []
+        try:
+            for _ in range(max_entries):
+                entry = next(entries, None)
+                if entry is None:
+                    return ids
+                if entry.name.endswith(".request"):
+                    rid = entry.name.removesuffix(".request")
+                    if rid and rid not in self.claimed and rid not in ids:
+                        ids.append(rid)
+                        if len(ids) == max_requests:
+                            break
+            with self.lock:
+                if not self.revoked:
+                    self.entries, entries = entries, None
+        finally:
+            if entries is not None:
+                entries.close()
+        return ids
 
 
 def claim(channel, request_id):
     channel.check()
     if not _token(request_id):
         raise ValueError("invalid request id")
-    request = _read(channel.directory, request_id + ".request")
+    with channel.directory_copy() as directory:
+        request = _read(directory, request_id + ".request")
     _validate(request)
     if request["id"] != request_id or request["epoch"] != channel.epoch:
         raise ValueError("stale epoch or mismatched request")
-    if request_id in channel.claimed:
-        raise ValueError("request already claimed")
-    # Exclusive marker covers competing claimers; memory also survives worker unlinking.
-    fd = safe_open(channel.directory, request_id + ".claimed", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-    os.close(fd)
-    channel.claimed.add(request_id)
+    with channel.lock:
+        if channel.revoked:
+            raise ValueError("bench channel revoked")
+        if request_id in channel.claimed:
+            raise ValueError("request already claimed")
+        # Exclusive marker covers competing claimers; memory also survives worker unlinking.
+        fd = safe_open(channel.directory, request_id + ".claimed", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        os.close(fd)
+        channel.claimed.add(request_id)
     return request
 
 
@@ -124,8 +188,13 @@ def reply(channel, request_id, result):
     channel.check()
     if request_id not in channel.claimed or request_id in channel.replied:
         raise ValueError("request is not awaiting a reply")
-    _publish(channel.directory, request_id + ".reply", dict(id=request_id, epoch=channel.epoch, result=result))
-    channel.replied.add(request_id)
+    value = dict(id=request_id, epoch=channel.epoch, result=result)
+    with channel.directory_copy() as directory, _message(directory, value) as temporary:
+        with channel.lock:
+            if not channel.directories or request_id in channel.replied:
+                raise ValueError("request is not awaiting a reply")
+            os.link(temporary, request_id + ".reply", src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            channel.replied.add(request_id)
 
 
 def command(args):

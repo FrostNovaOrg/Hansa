@@ -1,4 +1,4 @@
-"""Serialize poll/revoke off the serve thread; the caller owns channels and holds.
+"""Poll worker channels and cancel jobs before the caller closes their channels.
 Keep epochs, caps and stop-on-uncertainty while executing untrusted submissions.
 """
 from contextlib import ExitStack
@@ -7,6 +7,7 @@ import json
 import os
 import select
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,12 +19,16 @@ from .manage import Busy, exclusive
 
 
 RETURN_ALLOWANCE = 30  # SSH startup, guest teardown (5 s) and return (10 s).
+MAX_WAITING = 4
+SCAN_ENTRIES = 4096
+WORKER_REQUEST_LIMIT = 64
 
 
 class Broker:
     def __init__(self, desk, machine, *, clock=time.monotonic):
         self.desk, self.vm, self.clock = desk, machine, clock
         self.epoch = uuid.uuid4().hex
+        self.lock = threading.Lock()
         self.waiting, self.active, self.used = [], None, {}
         self.ready, self.closed, self.idle, self.vm.clean = False, False, clock(), False
         self.failure = ""
@@ -34,27 +39,86 @@ class Broker:
         except (OSError, ValueError):
             pass  # A replaced/removed worker directory must never redirect delivery.
 
-    def revoke(self, worker=None):
-        """Cancel and join before the caller closes channels or commits worker work."""
-        for job in list(self.waiting):
-            if worker is None or job.channel is worker:
-                self.reply(job, {"status": "cancelled"})
+    def revoke(self, worker=None, *, wait=True):
+        """Retire one channel, or cancel current jobs when switching the bench off."""
+        with self.lock:
+            if worker is not None:
+                worker.revoked = True  # A poll may already have a snapshot of this channel.
+            waiting = [j for j in self.waiting if worker is None or j.channel is worker]
+            for job in waiting:
+                job.cancel.set()
+            active = self.active
+            if active and (worker is None or active.channel is worker):
+                active.cancel.set()
+            else:
+                active = None
+        for job in waiting:
+            self._finish_waiting(job, {"status": "cancelled"})
+        if active:
+            if not wait and active.thread.is_alive():
+                return False
+            active.thread.join()
+            self.reply(active, active.result if self.closed else {"status": "cancelled"})
+            with self.lock:
+                if self.active is active:
+                    self.active, self.idle = None, self.clock()
+        return True
+
+    def _finish_waiting(self, job, result):
+        # Keep the job visible to a concurrent revoke until one reply has been published.
+        self.reply(job, result)
+        with self.lock:
+            if job in self.waiting:
                 self.waiting.remove(job)
-        job = self.active
-        if job and (worker is None or job.channel is worker):
-            job.cancel.set()
-            job.thread.join()
-            self.reply(job, job.result if self.closed else {"status": "cancelled"})
-            self.active, self.idle = None, self.clock()
+
+    def _expire_waiting(self):
+        with self.lock:
+            waiting = list(self.waiting)
+        for job in waiting:
+            if self.closed or self.clock() >= min(job.deadline, job.until):
+                result = {"status": "infrastructure", "error": self.failure} if self.closed else {"status": "timeout"}
+                self._finish_waiting(job, result)
+
+    def _request(self, worker, rid, deadline, enabled, held):
+        try:
+            request = channel.claim(worker, rid)
+        except (OSError, ValueError, RecursionError):
+            request = None
+        with self.lock:
+            if worker.revoked:
+                return
+            if request is None:
+                worker.claimed.add(rid)  # Consume even unreadable requests in this epoch.
+                job = SimpleNamespace(channel=worker, request={"id": rid})
+                result = {"status": "refused"}
+            else:
+                job = SimpleNamespace(channel=worker, request=request, cancel=threading.Event(),
+                                      deadline=min(deadline, self.clock() + request["timeout"]),
+                                      until=self.clock() + request["wait"])
+                outstanding = self.waiting + ([self.active] if self.active else [])
+                if not enabled:
+                    result = {"status": "timeout", "error": "bench is off"}
+                elif self.closed:
+                    result = {"status": "infrastructure", "error": self.failure}
+                elif (any(j.channel.run == worker.run for j in outstanding)
+                        or len(self.waiting) >= MAX_WAITING + int(self.active is None and not held)):
+                    result = {"status": "busy"}
+                elif self.clock() >= job.deadline:
+                    result = {"status": "timeout"}
+                else:
+                    self.waiting.append(job)
+                    return
+        self.reply(job, result)
 
     def poll(self, workers, *, enabled=False, held=False):
         """workers maps recorded Channel objects to absolute monotonic deadlines.
         held is serve's existing combined resource hold; no extra reservation.
         """
-        job = self.active
-        if job and not job.thread.is_alive():
-            job.thread.join()
-            self.active = None
+        with self.lock:
+            job = self.active
+            if job and not job.thread.is_alive():
+                job.thread.join()
+                self.active = None
         if not enabled:
             self.revoke()
             self.ready, self.closed, self.vm.clean, self.failure = False, False, False, ""
@@ -64,43 +128,26 @@ class Broker:
                         self.vm.stop(self.clock() + 30)
                 except Busy:
                     pass  # Management owns stopping; retry on the next off poll.
-        for job in list(self.waiting):
-            if self.closed or self.clock() >= min(job.deadline, job.until):
-                self.reply(job, {"status": "infrastructure", "error": self.failure} if self.closed else {"status": "timeout"})
-                self.waiting.remove(job)
+        self._expire_waiting()
         for worker, deadline in workers.items():
-            if worker.epoch != self.epoch:
+            if worker.epoch != self.epoch or worker.revoked or worker.limit_reported:
                 continue
-            with os.scandir(worker.directory) as entries:
-                for entry in entries:
-                    rid = entry.name.removesuffix(".request") if entry.name.endswith(".request") else ""
-                    if not rid or rid in worker.claimed:
-                        continue
-                    try:
-                        request = channel.claim(worker, rid)
-                    except (OSError, ValueError, RecursionError):
-                        worker.claimed.add(rid)  # Consume even unreadable requests in this epoch.
-                        self.reply(SimpleNamespace(channel=worker, request={"id": rid}), {"status": "refused"})
-                        continue
-                    job = SimpleNamespace(channel=worker, request=request, cancel=threading.Event(),
-                                          deadline=min(deadline, self.clock() + request["timeout"]),
-                                          until=self.clock() + request["wait"])
-                    outstanding = self.waiting + ([self.active] if self.active else [])
-                    if not enabled:
-                        self.reply(job, {"status": "timeout", "error": "bench is off"})
-                    elif self.closed:
-                        self.reply(job, {"status": "infrastructure", "error": self.failure})
-                    elif (any(j.channel.run == worker.run for j in outstanding)
-                            or len(self.waiting) >= 4 + int(self.active is None and not held)):
-                        self.reply(job, {"status": "busy"})
-                    elif self.clock() >= job.deadline:
-                        self.reply(job, {"status": "timeout"})
-                    else:
-                        self.waiting.append(job)
+            remaining = WORKER_REQUEST_LIMIT - len(worker.claimed)
+            if remaining > 0:
+                for rid in worker.request_ids(min(MAX_WAITING, remaining), SCAN_ENTRIES):
+                    if worker.revoked:
+                        break
+                    self._request(worker, rid, deadline, enabled, held)
+            if len(worker.claimed) >= WORKER_REQUEST_LIMIT:
+                worker.limit_reported = True
+                print(f"hansa bench: run {worker.run} reached its limit of {WORKER_REQUEST_LIMIT} requests."
+                      " Further requests from this run will be skipped for this epoch.", file=sys.stderr, flush=True)
         if not enabled:
             return
-        if not self.closed and (not self.ready or (
-                self.active is None and self.vm.port is not None and self.clock() - self.idle >= 60)):
+        with self.lock:
+            stop = not self.closed and (not self.ready or (
+                self.active is None and self.vm.port is not None and self.clock() - self.idle >= 60))
+        if stop:
             try:
                 with exclusive(self.desk):
                     self.vm.stop(self.clock() + 30)
@@ -109,13 +156,12 @@ class Broker:
                 return  # A management operation is temporary; retain queued requests.
             except Exception as error:
                 self.closed, self.failure = True, "bench closed: " + str(error)
-                for job in self.waiting:
-                    self.reply(job, {"status": "infrastructure", "error": self.failure})
-                self.waiting.clear()
-        if self.waiting and self.active is None and not held and not self.closed:
-            self.active = self.waiting.pop(0)
-            self.active.thread = threading.Thread(target=self.execute, args=(self.active,))
-            self.active.thread.start()
+                self._expire_waiting()
+        with self.lock:
+            if self.waiting and self.active is None and not held and not self.closed and not self.waiting[0].cancel.is_set():
+                self.active = self.waiting.pop(0)
+                self.active.thread = threading.Thread(target=self.execute, args=(self.active,))
+                self.active.thread.start()
 
     def execute(self, job):
         """One executor; SSH runs in a joined thread while pipes are pumped/capped."""

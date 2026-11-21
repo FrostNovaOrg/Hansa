@@ -1,12 +1,15 @@
 """Broker requests use real channel/archive code, pipes and a fake VM; no network."""
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import io
+from itertools import chain
 import json
 import os
 import select
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from hansa.bench import archive, channel, broker
 from hansa.bench.guest import _header
@@ -116,6 +119,133 @@ class BenchBrokerTest(unittest.TestCase):
             self.assertIn("bench is off", result["error"])
         self.assertEqual(self.vm.mock_calls, [])
         self.export.assert_not_called()
+
+    def test_poll_claims_four_requests_per_worker_and_resumes(self):
+        workers = [self.add_worker() for _ in range(2)]
+        for worker in workers:
+            for _ in range(9):
+                channel.submit(worker.directory, worker.epoch, "true")
+        for count in (4, 8, 9):
+            self.b.poll(self.workers)
+            for worker in workers:
+                self.assertEqual(len(worker.claimed), count)
+                self.assertEqual(worker.replied, worker.claimed)
+                for rid in worker.claimed:
+                    self.assertEqual(self.result(worker, rid), {"status": "timeout", "error": "bench is off"})
+
+    def test_poll_finds_a_request_after_plain_files(self):
+        for plain_files, polls in ((1_000, 1), (5_000, 2)):
+            with self.subTest(plain_files=plain_files):
+                worker = self.add_worker()
+                rid = channel.submit(worker.directory, worker.epoch, "true")
+                names = chain((f"file-{i}" for i in range(plain_files)), [rid + ".request"])
+                entries = (SimpleNamespace(name=name) for name in names)
+                with patch.object(os, "scandir", return_value=entries):
+                    for _ in range(polls):
+                        self.b.poll({worker: self.workers[worker]})
+                self.assertEqual(worker.claimed, {rid})
+
+    def test_poll_bounds_directory_entries_and_junk_requests(self):
+        worker = self.add_worker()
+        names = chain((f"file-{i}" for i in range(4096)), (f"junk-{i}.request" for i in range(20_000)))
+        entries = MagicMock()
+        entries.__enter__.return_value = entries
+        entries.__iter__.side_effect = lambda: entries
+        entries.__next__.side_effect = lambda: SimpleNamespace(name=next(names))
+        with patch.object(os, "scandir", return_value=entries) as scan:
+            for read, claimed in ((4096, 0), (4100, 4), (4104, 8)):
+                self.b.poll(self.workers)
+                self.assertEqual(entries.__next__.call_count, read)
+                self.assertEqual(worker.claimed, {f"junk-{i}" for i in range(claimed)})
+                self.assertEqual(worker.replied, worker.claimed)
+            scan.assert_called_once()
+
+    def test_epoch_limit_stops_reading_only_that_worker(self):
+        worker = self.add_worker()
+        folder = worker.directories[0][0]
+        for _ in range(3):
+            channel.submit(worker.directory, worker.epoch, "true")
+        self.b.poll(self.workers)
+        for i in range(65):
+            (folder / f"junk-{i}.request").touch()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            for _ in range(32):
+                self.b.poll(self.workers)
+            self.assertEqual(len(worker.claimed), 64)
+            self.assertEqual(worker.replied, worker.claimed)
+            fresh = channel.submit(worker.directory, worker.epoch, "true")
+            with patch.object(os, "scandir", side_effect=AssertionError("read a full worker folder")), \
+                    patch.object(channel, "claim") as claim:
+                self.b.poll(self.workers)
+                claim.assert_not_called()
+            self.assertIn("report", self.complete(self.add_worker()))
+        self.assertFalse((folder / (fresh + ".reply")).exists())
+        self.assertEqual(len(worker.claimed), 64)
+        self.assertEqual(errors.getvalue().count("64 requests"), 1)
+        self.assertIn(worker.run, errors.getvalue())
+
+    def test_worker_already_at_its_limit_is_reported_once_without_a_scan(self):
+        worker = self.add_worker()
+        worker.claimed.update(f"{i:032x}" for i in range(64))
+        with patch.object(os, "scandir") as scan, contextlib.redirect_stderr(io.StringIO()) as errors:
+            for _ in range(2):
+                self.b.poll(self.workers)
+            scan.assert_not_called()
+        self.assertEqual(errors.getvalue().count("64 requests"), 1)
+
+    def test_revoke_can_reply_while_poll_prepares_a_queue_timeout(self):
+        worker = self.add_worker()
+        rid = channel.submit(worker.directory, worker.epoch, "true", wait=1)
+        self.b.poll(self.workers, enabled=True, held=True)
+        self.now = 2
+        prepared, release = threading.Event(), threading.Event()
+        message = channel._message
+        @contextlib.contextmanager
+        def prepare(directory, value):
+            with message(directory, value) as temporary:
+                if value["result"]["status"] == "timeout":
+                    prepared.set()
+                    self.assertTrue(release.wait(30))
+                yield temporary
+        with patch.object(channel, "_message", prepare), ThreadPoolExecutor(max_workers=1) as pool:
+            poll = pool.submit(self.b.poll, self.workers, enabled=True)
+            try:
+                self.assertTrue(prepared.wait(10))
+                self.assertTrue(self.b.revoke(worker, wait=False))
+                self.assertEqual(self.result(worker, rid), {"status": "cancelled"})
+                reply = worker.directories[0][0] / (rid + ".reply")
+                reply.unlink()
+                worker.close()
+                self.assertFalse(poll.done())
+            finally:
+                release.set()
+            poll.result(timeout=10)
+        self.assertFalse(reply.exists())
+        self.assertEqual(self.b.waiting, [])
+
+    def test_revoke_keeps_the_guest_started_after_its_join(self):
+        first = self.add_worker()
+        self.complete(first)
+        thread = self.b.active.thread
+        second = self.add_worker()
+        channel.submit(second.directory, second.epoch, "true")
+        joined, release = threading.Event(), threading.Event()
+        join = thread.join
+        def finish_join(*args):
+            join(*args)
+            if not joined.is_set():
+                joined.set()
+                self.assertTrue(release.wait(30))
+        with patch.object(thread, "join", side_effect=finish_join), ThreadPoolExecutor(max_workers=1) as pool:
+            revoke = pool.submit(self.b.revoke, first)
+            try:
+                self.assertTrue(joined.wait(10))
+                self.b.poll(self.workers, enabled=True)
+                self.assertIs(self.b.active.channel, second)
+            finally:
+                release.set()
+            revoke.result(timeout=10)
+        self.assertIs(self.b.active.channel, second)
 
     def test_malformed_requests_are_refused_once_without_blocking_workers(self):
         for data in (b"[" * 4000 + b"]" * 4000, b"\xff", b"{}", b'{"id":0,"id":1}'):

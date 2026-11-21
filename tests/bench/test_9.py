@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -211,7 +212,9 @@ class BenchIntegrationTest(unittest.TestCase):
         self.dispatch.procs[tid] = proc
         folder = Path(self.desk.meta(tid)["worker_tmp"])
         entered, released = threading.Event(), threading.Event()
-        def revoke(worker):
+        def revoke(worker, *, wait=True):
+            if not wait:
+                return False
             entered.set()
             self.assertTrue(released.wait(15))
             self.assertTrue(folder.exists())
@@ -234,12 +237,99 @@ class BenchIntegrationTest(unittest.TestCase):
             commit.assert_called_once()
         self.assertFalse(self.bench.workers)
 
+    def test_ended_worker_commits_and_starts_check_while_its_folder_is_scanned(self):
+        from hansa.bench import channel
+        self.enable()
+        self.c.hansa("lane", "set", "a", "check", "test -f hello.txt")
+        tid = self.desk.new_task("finish and check hello.txt", lane="a")
+        proc = run.start(self.desk, tid, "a", "claude")
+        self.assertEqual(proc.wait(timeout=30), 0)
+        self.dispatch.procs[tid] = proc
+        worker = self.bench.workers[tid][0]
+        channel.submit(worker.directory, worker.epoch, "true")
+        directory = os.fstat(worker.directory)
+        entered, release = threading.Event(), threading.Event()
+        scandir = os.scandir
+        def scan(path):
+            if not entered.is_set() and isinstance(path, int) and os.path.samestat(os.fstat(path), directory):
+                entered.set()
+                self.assertTrue(release.wait(30))
+            return scandir(path)
+        with patch.object(os, "scandir", side_effect=scan):
+            self.bench.poll(True, False)
+            poll = self.bench.pending
+            try:
+                self.assertTrue(entered.wait(10))
+                self.dispatch.tick()
+                meta = self.desk.meta(tid)
+                self.assertEqual(meta["files"], ["hello.txt"])
+                self.assertEqual(meta["phase"], "checking")
+                self.assertEqual(worker.directories, [])
+                self.assertFalse(poll.done())
+                self.assertEqual(self.dispatch.procs[tid].wait(timeout=30), 0)
+                self.dispatch.tick()
+                self.assertTrue(self.desk.meta(tid)["check"]["ok"])
+            finally:
+                release.set()
+                poll.result(timeout=10)
+        self.assertEqual(worker.claimed, set())
+        self.bench.broker.vm.start.assert_not_called()
+
+    def test_active_guest_is_joined_while_poll_reads_another_request(self):
+        from hansa.bench import channel
+        self.enable()
+        tid = self.desk.new_task("run a bench check", lane="a")
+        self.desk.update(tid, started=time.time())
+        tmp = run.make_worker_tmp(self.desk, tid)
+        self.addCleanup(run.remove_sandbox_tmp, self.desk, tid)
+        self.bench.register(tid, {}, tmp, self.c.repo)
+        worker = self.bench.workers[tid][0]
+        folder = worker.directories[0][0]
+        first = channel.submit(worker.directory, worker.epoch, "true")
+        resetting, finish_reset = threading.Event(), threading.Event()
+        reading, finish_read = threading.Event(), threading.Event()
+        def reset(deadline):
+            resetting.set()
+            self.assertTrue(finish_reset.wait(30))
+        read = channel._read
+        def read_request(directory, name):
+            reading.set()
+            self.assertTrue(finish_read.wait(30))
+            return read(directory, name)
+        with patch.object(self.bench.broker.vm, "reset", side_effect=reset):
+            try:
+                self.bench.poll(True, False)
+                self.bench.pending.result(timeout=10)
+                self.assertTrue(resetting.wait(10))
+                job = self.bench.broker.active
+                second = channel.submit(worker.directory, worker.epoch, "true")
+                with patch.object(channel, "_read", side_effect=read_request):
+                    self.bench.poll(True, False)
+                    self.assertTrue(reading.wait(10))
+                    self.assertFalse(self.bench.revoke(tid))
+                    self.assertTrue(job.cancel.wait(10))
+                    finish_reset.set()
+                    self.bench.revoking[tid].result(timeout=10)
+                    self.assertFalse(job.thread.is_alive())
+                    self.assertEqual(worker.directories, [])
+                    self.assertFalse(self.bench.pending.done())
+            finally:
+                finish_reset.set()
+                finish_read.set()
+                self.bench.pending.result(timeout=10)
+        self.assertEqual(json.loads((folder / (first + ".reply")).read_text())["result"], {"status": "cancelled"})
+        self.assertEqual(worker.claimed, {first})
+        self.assertFalse((folder / (second + ".claimed")).exists())
+        self.assertFalse((folder / (second + ".reply")).exists())
+
     def test_cancel_before_start_defers_cleanup_without_bench_wait(self):
         self.enable()
         tid = self.desk.new_task("cancel while preparing", lane="a")
         entered, released = threading.Event(), threading.Event()
         self.addCleanup(released.set)
-        def revoke(worker):
+        def revoke(worker, *, wait=True):
+            if not wait:
+                return False
             entered.set()
             self.assertTrue(released.wait(15))
         def cancel(*args):
@@ -303,7 +393,9 @@ class BenchIntegrationTest(unittest.TestCase):
         self.bench.register(tid, {}, tmp, str(self.c.repo))
         worker = self.bench.workers[tid][0]
         entered, released = threading.Event(), threading.Event()
-        def revoke(w):
+        def revoke(w, *, wait=True):
+            if not wait:
+                return False
             entered.set()
             self.assertTrue(released.wait(15))
         self.addCleanup(released.set)
@@ -330,7 +422,9 @@ class BenchIntegrationTest(unittest.TestCase):
         self.desk.update(tid, cancel=True)
         self.dispatch.procs[tid] = proc  # reaped only after the guest is revoked, so the earlier branch skips it
         entered, released = threading.Event(), threading.Event()
-        def revoke(w):
+        def revoke(w, *, wait=True):
+            if not wait:
+                return False
             entered.set()
             self.assertTrue(released.wait(15))
         self.addCleanup(released.set)
@@ -346,28 +440,50 @@ class BenchIntegrationTest(unittest.TestCase):
     def test_serve_shutdown_closes_the_bench(self):
         import hansa.web as web
         machine = Mock(port=None, clean=False)
-        machine.stop.side_effect = lambda deadline: setattr(machine, "port", None)
         with patch("hansa.bench.manage.VM", return_value=machine):
             bench = run.WorkerBench(self.desk)
         self.addCleanup(bench.pool.shutdown, wait=False)
+        self.addCleanup(bench.revoke_pool.shutdown, wait=False)
         tid = self.desk.new_task("a guest at shutdown", lane="a")
         self.desk.update(tid, started=time.time())
         tmp = run.make_worker_tmp(self.desk, tid)
         self.addCleanup(run.remove_sandbox_tmp, self.desk, tid)
         bench.register(tid, {}, tmp, str(self.c.repo))
         worker = bench.workers[tid][0]
+        def stop(deadline):
+            self.assertFalse(bench.revoking)
+            self.assertEqual(worker.directories, [])
+            machine.port = None
+        machine.stop.side_effect = stop
         machine.port = 2200
+        joining = threading.Event()
+        self.addCleanup(joining.set)
+        revoke = bench.broker.revoke
+        def teardown(w=None, *, wait=True):
+            if w is worker:
+                if not wait:
+                    return False
+                self.assertTrue(joining.wait(30))
+            return revoke(w, wait=wait)
         class Once:  # one round, then Ctrl+C, as cmd_serve's shutdown path sees it
             def __init__(self, desk):
                 desk._bench = bench
 
             def tick(self):
                 raise KeyboardInterrupt
-        with patch.object(web, "start_web", return_value=Mock(server_address=("h", 1))), \
+        with patch.object(bench.broker, "revoke", side_effect=teardown), \
+                patch.object(web, "start_web", return_value=Mock(server_address=("h", 1))), \
                 patch.object(cli, "Dispatcher", Once), patch.object(cli, "try_srt_at_start", return_value={}), \
                 patch.object(cli.alert, "start_thread"), patch.object(cli.signal, "signal"), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            cli.main(["--desk", str(self.desk.root), "serve", "--port", "0"])
+            self.assertFalse(bench.revoke(tid))  # the run is already ending when serve shuts down
+            future = bench.revoking[tid]
+            result = future.result
+            def join():
+                joining.set()
+                return result(timeout=10)
+            with patch.object(future, "result", side_effect=join):
+                cli.main(["--desk", str(self.desk.root), "serve", "--port", "0"])
         self.assertNotIn(tid, bench.workers)
         self.assertEqual(worker.directories, [])  # closed after the guest was revoked
         machine.stop.assert_called_once()  # the off poll that close runs stops the VM

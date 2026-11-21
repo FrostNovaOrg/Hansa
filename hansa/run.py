@@ -8057,7 +8057,7 @@ Copy a screenshot the bench returns into `HANSA_PICTURES_DIR` to keep it with th
 
 
 class WorkerBench:
-    """Serialize broker control outside serve; retain teardown barriers until joined.
+    """Poll outside serve and join guest teardown before releasing each worker.
     Keep these barriers while the bench can deliver files into a worker's folder.
     """
     def __init__(self, desk):
@@ -8065,6 +8065,7 @@ class WorkerBench:
         from .bench.manage import managed_vm
         self.desk, self.broker = desk, Broker(desk, managed_vm(desk, desk.state_dir / "bench"))
         self.pool = ThreadPoolExecutor(max_workers=1)
+        self.revoke_pool = ThreadPoolExecutor(max_workers=1)
         self.workers, self.revoking, self.pending = {}, {}, None
         desk._bench_removing = set()
 
@@ -8093,11 +8094,15 @@ class WorkerBench:
 
     def revoke(self, tid, wait=False):
         if tid in self.workers:
-            worker, _ = self.workers.pop(tid)  # no later poll may admit this worker.
-            def end():
-                self.broker.revoke(worker)
+            worker, _ = self.workers[tid]
+            if self.broker.revoke(worker, wait=False):
                 worker.close()
-            self.revoking[tid] = self.pool.submit(end)
+            else:
+                def end():
+                    self.broker.revoke(worker)
+                    worker.close()
+                self.revoking[tid] = self.revoke_pool.submit(end)
+            del self.workers[tid]
         future = self.revoking.get(tid)
         if future and not wait and not future.done():
             return False
@@ -8114,6 +8119,7 @@ class WorkerBench:
                 remove_sandbox_tmp(self.desk, tid)
             self.pool.submit(self.broker.poll, {}, enabled=False).result()
         finally:
+            self.revoke_pool.shutdown(wait=True)
             self.pool.shutdown(wait=True)
 
 
