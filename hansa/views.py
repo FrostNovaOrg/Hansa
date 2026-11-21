@@ -506,9 +506,10 @@ def machine_hint(r: dict) -> str:
 WAITED = "it waited its turn (it needed no check, and none ran), then was not merged"
 
 
-def waited_text(r: dict) -> str:
+def waited_text(r: dict, *, describe=str) -> str:
     """Why a merge that waited its turn without a check was not merged (merge_check_result {waited: True})."""
-    return f"{WAITED}: {str(r.get('note') or 'it could not be made').removesuffix('; nothing was merged')}"
+    note = str(r.get('note') or 'it could not be made').removesuffix('; nothing was merged')
+    return f"{WAITED}: {describe(note)}"
 
 
 def merge_result_lines(m: dict, log: str = "") -> list:
@@ -1590,11 +1591,14 @@ def branch_moved(desk: Desk, m: dict) -> str:
     return branch_holds(repo, m)
 
 
-def background_note(m: dict, *, describe=str) -> str:
+def background_note(desk: Desk, m: dict) -> str:
     """The line for a worker that ended while background work it started still ran; empty otherwise."""
-    if not m.get("background_left"):
+    descriptions = m.get("background_left")
+    if not descriptions:
         return ""
-    return (f"the worker ended while its background work was still running ({'; '.join(map(describe, m['background_left']))}); "
+    said = "; ".join(Desk.display_text(desk.redact(x), width=100, quote=True) for x in descriptions)
+    label = "description" if len(descriptions) == 1 else "descriptions"
+    return (f"the worker ended while its background work was still running (worker's {label} {said}); "
             "its report may be incomplete: read the changes before merging")
 
 
@@ -2077,7 +2081,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
             out.append("  ... " + (f"{cut} more characters of this line" if cut else "")
                        + (" and " if cut and more else "") + (f"{more} more line{'s' if more > 1 else ''}" if more else "")
                        + f"; the whole report: hansa show {tid} --report")
-    if note := background_note(m, describe=Desk.display_text):
+    if note := background_note(desk, m):
         out.append(note)
     if m.get("replaced_by"):
         out.append(f"replaced by: {m['replaced_by']}")

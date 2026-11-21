@@ -250,6 +250,10 @@ class ProviderFailures(Scratch):
                 self.assertEqual((st["cool_until"], st["rest_how"]), (0, "credit"))
                 events = self.credit_events()
                 self.assertEqual(len(events), before + 1)
+                if fixture == "plan_upgrade.jsonl":
+                    quoted = f'"{run["plan_upgrade"]}"'
+                    self.assertEqual((st["credit_plan"], events[-1]["plan"]), (quoted, quoted))
+                    self.assertEqual(m["attempts"][0]["error"], f"provider message {quoted}")
                 shown = (self.problem(), events[-1]["text"], views.explain_text(self.desk, "provider", "adapter"),
                          next(x for x in views.status_text(views.status(self.desk)).splitlines()
                               if "adapter" in x and "rests until" in x))

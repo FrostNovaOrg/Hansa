@@ -433,11 +433,14 @@ def from_event(desk: Desk, kind: str, fields: dict) -> None:
         add(desk, "ask", f"to-do #{fields.get('id')} for you: {a.get('text', '')}", ask=fields.get("id"),
             zh=f"你的待办 #{fields.get('id')}：{a.get('text', '')}")
     elif kind == "provider_credit":
+        from .run import credit_plan_text, provider_credit_notice
         at = time.strftime('%H:%M', time.localtime(fields.get("since") or time.time()))
         others = [str(n) for n in fields.get("providers") or [] if n != fields.get("provider")]
-        add(desk, "credit", fields["text"],  # one alert for the connection, naming its entries (run.rest_provider)
-            zh=f"服务商 {fields.get('provider')}" + (f"（以及同一连接上的 {'、'.join(others)}）" if others else "") + "：" + (f"套餐无法使用它，需要升级（{fields['plan']}），自 {at} 起休息，等你在网页上确认已升级"
-                                                     if fields.get("plan") else f"余额不足，自 {at} 起休息，等你在网页上确认充值"))
+        plan = credit_plan_text(desk.redact(fields.get("plan") or ""), quoted=fields.get("plan_quoted", False))
+        head = f"服务商 {fields.get('provider')}" + (f"（以及同一连接上的 {'、'.join(others)}）" if others else "")
+        add(desk, "credit", provider_credit_notice(desk, fields),
+            zh=head + (f"：套餐无法使用它，需要升级（服务商消息 {plan}），自 {at} 起休息，等你在网页上确认已升级"
+                       if plan else f"：余额不足，自 {at} 起休息，等你在网页上确认充值"))
     elif kind == "provider_model":
         from .run import model_change_text
         at = time.strftime('%H:%M', time.localtime(fields.get("since") or time.time()))
