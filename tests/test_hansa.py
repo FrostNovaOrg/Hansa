@@ -1906,8 +1906,10 @@ class SrtOutputTest(unittest.TestCase):
                             cwd = folder / "wt"
                             sh("git", "init", "-q", "--separate-git-dir", str(folder / "git"), str(cwd), cwd=folder)
                             source = run.SETUP_SCRIPT
+                            (folder / "hooks").mkdir()
                             args = [command, str(log), str(folder / "errors"), (cwd / ".git").read_text().strip(),
-                                    str(tmp), str(self.srt), "unused", str(own), "/bin/sh", "-c", "exit 41"]
+                                    str(tmp), str(self.srt), "unused", str(own), str(folder / "hooks"),
+                                    "/bin/sh", "-c", "exit 41"]
                         elif place.startswith("try-"):
                             source = run.TRY_SCRIPT
                             step = place[4:]
@@ -2252,6 +2254,195 @@ class SrtOutputTest(unittest.TestCase):
             for hint in ("output relay", "workers may not read", sys.executable, f"prefix {sys.prefix}",
                          str(Path(run.__file__).resolve().parent)):
                 self.assertIn(hint, str(failed.exception))
+
+
+class ScriptGitTest(unittest.TestCase):
+    """The git of the setup and update scripts (run.SETUP_SCRIPT, run.UPDATE_SCRIPT) in a linked worktree: hansa's
+    own settings there, so no hook, fsmonitor or repository inside the worktree runs anything, and no provider's
+    key in its environment."""
+    KEY = "sk-test-script-git-0001"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.ran = self.tmp / "ran.txt"  # what a hook or an fsmonitor writes when git runs it
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=self.repo)
+        self.git("config", "user.name", "t", cwd=self.repo)
+        self.git("config", "user.email", "t@t", cwd=self.repo)
+        (self.repo / "README.md").write_text("demo\n")
+        (self.repo / "hello.txt").write_text("hello\n")
+        hooks = self.repo / ".husky" / "_"  # as husky sets them up: hooks that are files of the worktree
+        hooks.mkdir(parents=True)
+        for name in ("post-index-change", "reference-transaction", "pre-merge-commit", "post-merge", "post-checkout",
+                     "pre-commit", "post-commit", "pre-auto-gc"):
+            self.ran_by(hooks / name, 0)  # lets git go on, so what it did is seen too
+        self.git("add", ".", cwd=self.repo)
+        self.git("commit", "-q", "-m", "init", cwd=self.repo)
+        self.wt = self.tmp / "wt"
+        self.git("worktree", "add", "-q", "-b", "task", str(self.wt), cwd=self.repo)
+        self.git("config", "core.hooksPath", ".husky/_", cwd=self.repo)
+        self.hooks = self.tmp / "no-hooks"  # what hansa passes: its own empty folder (run.no_hooks)
+        self.hooks.mkdir()
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        self.srt = bin_ / "srt"  # runs the command after --, as srt does, with no sandbox around it
+        self.srt.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        self.srt.chmod(0o755)
+        self.seen = self.tmp / "git-saw.txt"  # each git the scripts start: the keys in its environment
+        real = shutil.which("git")
+        (bin_ / "git").write_text(f'#!/bin/sh\necho "git ${{ANTHROPIC_AUTH_TOKEN:-none}} ${{ANTHROPIC_API_KEY:-none}}" '
+                                  f'>> {shlex.quote(str(self.seen))}\nexec {shlex.quote(real)} "$@"\n')
+        (bin_ / "git").chmod(0o755)
+        self.env = {**os.environ, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}",
+                    "ANTHROPIC_AUTH_TOKEN": self.KEY, "ANTHROPIC_API_KEY": self.KEY}
+        self.worker_saw = self.tmp / "worker.txt"
+        self.worker = ["/bin/sh", "-c", f'echo "${{ANTHROPIC_AUTH_TOKEN:-none}}" > {shlex.quote(str(self.worker_saw))}']
+
+    def git(self, *args, cwd):
+        """The test's own git, which runs no hook of the repository's."""
+        sh("git", "-c", "core.hooksPath=/dev/null", *args, cwd=cwd)
+
+    def ran_by(self, path, code=1):
+        """An executable at path that, when anything runs it, writes its name to self.ran and exits with code."""
+        path.write_text(f'#!/bin/sh\necho {path.name} >> {shlex.quote(str(self.ran))}\nexit {code}\n')
+        path.chmod(0o755)
+
+    def setup(self, command):
+        """SETUP_SCRIPT with this setup command in the worktree, as hansa starts it (with_setup), then the worker."""
+        from hansa import run
+        tmp, own = self.tmp / "setup-tmp", self.tmp / "setup-own"
+        tmp.mkdir(exist_ok=True)
+        own.mkdir(exist_ok=True)
+        self.log, self.errors = self.tmp / "setup.log", self.tmp / "run.err"
+        return subprocess.run(["/bin/sh", "-c", run.SETUP_SCRIPT, "hansa-setup", command, str(self.log), str(self.errors),
+                               (self.wt / ".git").read_text().strip(), str(tmp), str(self.srt), "unused", str(own),
+                               str(self.hooks), *self.worker], cwd=self.wt, env=self.env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
+
+    def stashes(self) -> str:
+        return sh_out("git", "stash", "list", "--format=%s", cwd=self.wt)
+
+    def nothing_ran(self):
+        self.assertFalse(self.ran.exists(), self.ran.read_text() if self.ran.exists() else "")
+
+    def test_the_setup_s_changes_are_set_aside_without_running_the_repositorys_hooks(self):
+        result = self.setup("echo 'lock v2' >> README.md; echo made > made-by-setup.txt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.nothing_ran()
+        self.assertIn("hansa: what the lane's setup changed", self.stashes())
+        self.assertIn("set aside", self.log.read_text())
+        self.assertEqual(sh_out("git", "status", "--porcelain", cwd=self.wt), "")
+        self.assertTrue(Path(str(self.log) + ".done").exists())
+        self.assertEqual(self.worker_saw.read_text(), self.KEY + "\n")  # the worker keeps its key
+
+    def test_a_failed_setup_s_changes_are_set_aside_without_running_the_repositorys_hooks(self):
+        result = self.setup("echo 'lock v2' >> README.md; exit 3")
+        self.assertEqual(result.returncode, 97, result.stderr)
+        self.assertIn("hansa: the lane's setup command failed (exit 3)", self.errors.read_text())
+        self.nothing_ran()
+        self.assertIn("hansa: what the lane's failed setup changed", self.stashes())
+        self.assertFalse(Path(str(self.log) + ".done").exists())
+        self.assertFalse(self.worker_saw.exists())
+
+    def test_a_setup_that_changes_nothing_sets_nothing_aside(self):
+        result = self.setup("echo nothing to do")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.stashes(), "")
+        self.assertNotIn("set aside", self.log.read_text())
+        self.assertTrue(Path(str(self.log) + ".done").exists())
+        self.assertEqual(self.worker_saw.read_text(), self.KEY + "\n")
+        self.nothing_ran()
+
+    def test_the_setup_scripts_git_never_sees_a_provider_key(self):
+        for command, code in (("echo 'lock v2' >> README.md", 0), ("echo 'lock v3' >> README.md; exit 3", 97)):
+            with self.subTest(command=command):
+                self.seen.unlink(missing_ok=True)
+                self.assertEqual(self.setup(command).returncode, code)
+                saw = self.seen.read_text().splitlines()
+                self.assertGreaterEqual(len(saw), 2)  # its status and its stash, at the least
+                self.assertEqual(set(saw), {"git none none"})
+        self.assertEqual(self.worker_saw.read_text(), self.KEY + "\n")
+
+    def test_a_repository_the_setup_makes_is_not_run_by_the_scripts_git(self):
+        monitor = self.tmp / "fsmonitor"
+        self.ran_by(monitor)
+        result = self.setup(f"git init -q x && git -C x config core.fsmonitor {shlex.quote(str(monitor))} && "
+                            "echo inside > x/inside.txt && echo 'lock v2' >> README.md")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.wt / "x" / ".git").is_dir())  # the setup made it
+        self.nothing_ran()
+        self.assertIn("hansa: what the lane's setup changed", self.stashes())
+
+    def submodule(self):
+        """The task's start commit holds submodule sm, and sm/.git in the worktree is a repository whose fsmonitor
+        writes to self.ran."""
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        self.git("init", "-q", cwd=sub)
+        (sub / "f.txt").write_text("f\n")
+        self.git("add", ".", cwd=sub)
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "sub", cwd=sub)
+        (self.wt / ".gitmodules").write_text('[submodule "sm"]\n\tpath = sm\n\turl = ./sub\n')
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{sh_out('git', 'rev-parse', 'HEAD', cwd=sub)},sm",
+                 cwd=self.wt)
+        self.git("add", ".gitmodules", cwd=self.wt)
+        self.git("commit", "-q", "-m", "submodule", cwd=self.wt)
+        sm = self.wt / "sm"
+        sm.mkdir(exist_ok=True)
+        self.git("init", "-q", cwd=sm)
+        monitor = self.tmp / "fsmonitor"
+        self.ran_by(monitor)
+        self.git("config", "core.fsmonitor", str(monitor), cwd=sm)
+        (sm / "dirty.txt").write_text("dirty\n")
+
+    def test_a_repository_in_a_submodule_folder_is_not_run_by_the_scripts_git(self):
+        self.submodule()
+        result = self.setup("echo 'lock v2' >> README.md")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.nothing_ran()
+        self.assertIn("hansa: what the lane's setup changed", self.stashes())
+
+    def test_a_setup_that_changes_only_a_submodules_files_sets_nothing_aside(self):
+        self.submodule()
+        result = self.setup("echo more >> sm/dirty.txt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.nothing_ran()
+        self.assertEqual(self.stashes(), "")
+        self.assertNotIn("set aside", self.log.read_text())
+        self.assertEqual(self.worker_saw.read_text(), self.KEY + "\n")
+
+    def test_the_update_merge_leaves_its_conflict_without_hooks_or_a_key(self):
+        from hansa import run
+        (self.repo / "hello.txt").write_text("hello from the base\n")
+        self.git("commit", "-q", "-am", "base", cwd=self.repo)
+        (self.wt / "hello.txt").write_text("hello from the task\n")
+        self.git("commit", "-q", "-am", "task", cwd=self.wt)
+        base = sh_out("git", "rev-parse", "main", cwd=self.repo)
+        result = subprocess.run(["/bin/sh", "-c", run.UPDATE_SCRIPT, "hansa-update", base,
+                                 (self.wt / ".git").read_text().strip(), str(self.tmp / "run.err"), str(self.hooks),
+                                 *self.worker], cwd=self.wt, env=self.env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        merged = (self.wt / "hello.txt").read_text()
+        for part in ("<<<<<<<", "hello from the base", "hello from the task", ">>>>>>>"):
+            self.assertIn(part, merged)
+        self.assertEqual(sh_out("git", "rev-parse", "MERGE_HEAD", cwd=self.wt), base)
+        self.nothing_ran()
+        self.assertEqual(set(self.seen.read_text().splitlines()), {"git none none"})
+        self.assertEqual(self.worker_saw.read_text(), self.KEY + "\n")
+
+    def test_the_scripts_git_runs_with_hansas_own_settings_in_a_worktree(self):
+        from hansa import run
+        for script in (run.SETUP_SCRIPT, run.UPDATE_SCRIPT):
+            lines = script.splitlines()
+            [line] = [x for x in lines if x.startswith("hgit() {")]
+            words = shlex.split(line[len("hgit() {"):].rstrip("; }").replace('"$hooks"', "HOOKS"))
+            self.assertEqual(words, ["env", "-u", "ANTHROPIC_AUTH_TOKEN", "-u", "ANTHROPIC_API_KEY", "git",
+                                     *run.worktree_git_settings(hooks="HOOKS"), "$@"])
+            rest = re.sub(r'"hansa:[^"]*"', '""', "\n".join(x for x in lines if x != line).replace("hgit ", ""))
+            self.assertNotRegex(rest, r"(^|[\s;(|&])git ")  # no git without them, outside hansa's messages
 
 
 class TrySrtTest(unittest.TestCase):
@@ -19850,6 +20041,70 @@ def save():'''))
         stashes = subprocess.run(["git", "stash", "list"], cwd=m["worktree"], capture_output=True, text=True).stdout
         self.assertIn("hansa: what the lane's setup changed", stashes)
         self.assertIn("set aside", (self.desk.tasks_dir / tid / "setup.log").read_text())
+
+    def husky_hooks(self):
+        """The repository's hooks in a folder of its own files, as husky sets them up (core.hooksPath=.husky/_), in
+        main and so in every worktree; each hook that runs writes its name to the file returned."""
+        ran = self.tmp / "hooks-ran.txt"
+        hooks = self.repo / ".husky" / "_"
+        hooks.mkdir(parents=True)
+        for name in ("post-index-change", "reference-transaction", "pre-merge-commit", "post-merge", "post-checkout",
+                     "pre-commit", "post-commit", "pre-auto-gc"):
+            (hooks / name).write_text(f"#!/bin/sh\necho {name} >> {shlex.quote(str(ran))}\n")
+            (hooks / name).chmod(0o755)
+        sh("git", "add", ".husky", cwd=self.repo)
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "hooks", cwd=self.repo)
+        sh("git", "config", "core.hooksPath", ".husky/_", cwd=self.repo)
+        return ran
+
+    def assert_no_hook_ran(self, ran):
+        self.assertFalse(ran.exists(), ran.read_text() if ran.exists() else "")
+
+    def test_what_the_setup_changes_is_set_aside_without_the_repositorys_hooks(self):
+        ran = self.husky_hooks()
+        s = self.desk.settings()
+        s["lanes"]["a"]["setup"] = "echo 'lock v2' >> README.md"
+        self.assertEqual(self.desk.save_settings(s), [])
+        tid = self.desk.new_task("Add hello.txt")
+        m = self.settle(Dispatcher(self.desk), tid)
+        self.assertEqual((m["state"], m["files"]), ("done", ["hello.txt"]), m)
+        stashes = sh_out("git", "-c", "core.hooksPath=/dev/null", "stash", "list", cwd=m["worktree"])
+        self.assertIn("hansa: what the lane's setup changed", stashes)
+        self.assert_no_hook_ran(ran)
+
+    def test_retry_update_merges_the_base_in_without_the_repositorys_hooks(self):
+        ran = self.husky_hooks()
+        seen = self.tmp / "seen.txt"
+        s = self.desk.settings()
+        s["lanes"]["a"]["setup"] = "echo 'lock v2' >> README.md"
+        s["lanes"]["a"]["env"] = {"FAKE_SEE": str(seen)}
+        self.assertEqual(self.desk.save_settings(s), [])
+        d = Dispatcher(self.desk)
+        t1, t2 = self.desk.new_task("Add hello.txt"), self.desk.new_task("Add hello.txt too")
+        for t in (t1, t2):
+            self.settle(d, t)
+        self.hansa("merge", t1)
+        self.hansa("retry", t2, "--update", "keep", "the", "newer", "greeting")
+        m = self.settle(d, self.desk.meta(t2)["replaced_by"])
+        self.assertEqual(m["state"], "done", m)
+        self.assertIn("<<<<<<<", seen.read_text())  # the markers were in the file when the worker started
+        self.assertEqual(m["update_conflicts"], ["hello.txt"])
+        self.assert_no_hook_ran(ran)
+
+    def test_a_merge_checks_setup_runs_without_the_merged_trees_hooks(self):
+        ran = self.husky_hooks()
+        d, t1, t2 = self.two_lanes()
+        s = self.desk.settings()
+        s["lanes"]["b"].update(setup="echo 'lock v2' >> README.md", check="true")
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.hansa("merge", t1)
+        calls = len(self.srt_calls())
+        self.hansa("merge", t2)
+        m = self.settle_merge(d, t2)
+        self.assertEqual((m["state"], m["merge_check_result"]["ok"]), ("merged", True), m)
+        self.assertEqual(len(self.srt_calls()) - calls, 2)  # the merge check's setup and check ran
+        self.assertIn("set aside", (self.desk.tasks_dir / t2 / "merge-setup.log").read_text())
+        self.assert_no_hook_ran(ran)
 
     def test_a_commit_hansa_cannot_make_fails_the_task_and_keeps_the_work_under_its_ref(self):
         s = self.desk.settings()
