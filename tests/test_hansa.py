@@ -38669,8 +38669,19 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 own = self.hansa("retry", tid, *effort, "the same note").split()[0]
                 self.desk.update(tid, state="failed")
                 other = self.hansa("retry", tid, "--lane", "b", *effort, "the same note").split()[0]
-                self.assertEqual((self.desk.tasks_dir / own / "task.md").read_text(),
-                                 (self.desk.tasks_dir / other / "task.md").read_text())
+                texts, tokens = [], []
+                for t in (own, other):
+                    # each quote of a report has its own random token; the texts are the same apart from them
+                    text = (self.desk.tasks_dir / t / "task.md").read_text()
+                    found = re.findall(r"^BEGIN REPORT (.*)$", text, re.M)
+                    self.assertEqual(len(found), 2, text)  # the earlier worker's report and the verification's
+                    for i, token in enumerate(found):
+                        self.assertRegex(token, r"\A[0-9a-f]{16}\Z")
+                        text = text.replace(token, f"<token {i}>")
+                    texts.append(text)
+                    tokens += found
+                self.assertEqual(texts[0], texts[1])
+                self.assertEqual(len(set(tokens)), 4)  # no token is used twice
                 for field, expected in (("effort", "low" if effort else "high"), ("model", "earlier-model"),
                                         ):
                     self.assertEqual(self.desk.meta(own)[field], expected)
