@@ -14,10 +14,10 @@ from pathlib import Path
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
-from .run import (disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
+from .run import (disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
                   markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, standing_verification,
                   codex_login, credit_text, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
-                  lane_env, server_text, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
+                  lane_env, read_task_log, server_text, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
 
 STATES = {
     "queued": "waiting for a free lane and a ready provider",
@@ -203,11 +203,11 @@ def failure_spans(lines: list) -> list:
 
 def failed_check_lines(log: str, tail: list | None, tid: str, option: str = "--check-log") -> list:
     """For hansa show, a check or merge check that failed: the failing tests (or the errors that kept them from
-    running) lifted out of its whole output (failure_spans), those of their lines above its last TAIL_LINES lines
+    running) lifted out of its saved output (failure_spans), those of their lines above its last TAIL_LINES lines
     (a failure's message above them even when its marker is among them), each cut to BLOCK_LINES and all to
     FAILURE_LINES, then those last lines, always: never less than its last lines alone, which is all it gives
     when nothing in it is recognised, or when the output is not kept (tail: the last lines as recorded). Then a
-    line for each known cause its output shows (output_hints). option: the hansa show option that prints it whole."""
+    line for each known cause its output shows (output_hints). option: the hansa show option that prints the log."""
     tail = tail or []
     hints = ["  " + h for h in output_hints(log or "\n".join(tail))]
     lines = [plain(x, None) for x in log.rstrip().splitlines()]
@@ -215,7 +215,7 @@ def failed_check_lines(log: str, tail: list | None, tid: str, option: str = "--c
         lines.pop(0)
     if not lines:
         return [Desk.display_text(plain(x), indent="  ", width=None) for x in tail] + hints
-    whole = [f"  the whole output: hansa show {tid} {option}"]
+    saved = [f"  saved output: hansa show {tid} {option}"]
     last = max(0, len(lines) - TAIL_LINES)  # the lines from here are shown as its last lines
     picked, kinds = [], set()
     for kind, keep in failure_spans(lines):  # the lines above the last ones, a failure's message above them too
@@ -229,13 +229,13 @@ def failed_check_lines(log: str, tail: list | None, tid: str, option: str = "--c
     indent = "    " if picked else "  "
     rest = [Desk.display_text(x[:200], indent=indent, width=None) for x in lines[last:]]
     if not picked:
-        return rest + whole + hints
+        return rest + saved + hints
     what = {frozenset({"test"}): "the failing tests", frozenset({"error"}): "the errors"}.get(
         frozenset(kinds), "the failing tests and errors")
     out = [f"  {what}, from its output:"] + picked[:FAILURE_LINES]
     if len(picked) > FAILURE_LINES:
         out.append(f"    ... {len(picked) - FAILURE_LINES} more lines of them")
-    return out + ["  its last lines:"] + rest + whole + hints
+    return out + ["  its last lines:"] + rest + saved + hints
 
 
 def as_closed_now(m: dict) -> dict:
@@ -1631,8 +1631,10 @@ def report_of(desk: Desk, tid: str) -> str:
 
 
 def read_text(f: Path) -> str:
-    """A file's text, '' when it is not there."""
+    """A file's text, bounded for task logs, or '' when it cannot be read."""
     try:
+        if f.name in disk.TRIMMED:
+            return read_task_log(f)
         return f.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
@@ -1645,6 +1647,7 @@ def merge_log(m: dict) -> str:
 
 
 CHECK_LOG_TAIL = 20  # the last lines of each log hansa show ID --check gives
+CUT_LOG = re.compile(rf"^(?:{OUTPUT_OMISSION}$|\[hansa trimmed this log on )", re.M)
 
 
 def check_end_lines(record: dict, what: str) -> list:
@@ -1664,7 +1667,7 @@ def check_end_lines(record: dict, what: str) -> list:
 
 
 def _check_logs(desk: Desk, m: dict, *, note_text=str) -> list:
-    """The task's last check and last merge check, those that ran: (what, the option that prints it whole, its
+    """The task's last check and last merge check, those that ran: (what, the option that prints its output, its
     first line, its log file)."""
     d = desk.tasks_dir / m["id"]
     out = []
@@ -1692,19 +1695,20 @@ def _no_check_text(m: dict, what: str = "check") -> str:
 
 def check_output_text(desk: Desk, tid: str) -> str:
     """hansa show ID --check: for the task's last check and its last merge check, each apart: what ran and how it
-    ended, the file with its whole output and that file's size, and its last CHECK_LOG_TAIL lines, keys removed.
-    The first line says what follows; --check-log and --merge-check-log print one of them whole."""
+    ended, the file with its saved output and that file's size, and its last CHECK_LOG_TAIL lines, keys removed.
+    The first line says what follows and how to print either log."""
     m = desk.meta(tid)
     if m.get("blocked"):  # the same short text as hansa show (run.block)
         return blocked_show_text(desk, m)
     logs = _check_logs(desk, m, note_text=_error_text)
     if not logs:
         return _no_check_text(m)
-    out = [f"{tid}: its {' and its '.join(w for w, *_ in logs)}, each apart: how it ended, the file with its whole "
-           f"output, and its last {CHECK_LOG_TAIL} lines (keys removed). One of them whole: "
+    out = [f"{tid}: its {' and its '.join(w for w, *_ in logs)}, each apart: how it ended, the file with its saved "
+           f"output, and its last {CHECK_LOG_TAIL} lines (keys removed). To print a log: "
            + " or ".join(f"hansa show {tid} {opt}" for _, opt, *_ in logs)]
     for what, opt, head, f in logs:
-        lines = desk.redact(read_text(f)).rstrip().splitlines()
+        log = desk.redact(read_text(f)).rstrip()
+        lines = log.splitlines()
         out += ["", f"== {head}"]
         result = m.get("check" if what == "check" else "merge_check_result") or {}
         out += ["   " + x for x in check_end_lines(result, what)]
@@ -1712,18 +1716,20 @@ def check_output_text(desk: Desk, tid: str) -> str:
             out.append("   its output is not kept: hansa show has its last lines")
             continue
         size = f.stat().st_size
-        out.append(f"   whole output: {f} ({len(lines)} line{'s' if len(lines) != 1 else ''}, {size:,} bytes)")
+        cut = bool(CUT_LOG.search(log))
+        count = f"{len(lines)} {'shown ' if cut else ''}line{'s' if len(lines) != 1 else ''}"
+        out.append(f"   saved output: {f} ({count}, {size:,} bytes{' on disk' if cut else ''})")
         if not lines:
             out.append("   (it printed nothing)")
             continue
         last = lines[-CHECK_LOG_TAIL:]
-        out.append(f"   its last {len(last)} lines:" if len(last) < len(lines) else "   all of it:")
+        out.append(f"   its last {len(last)} lines:" if cut or len(last) < len(lines) else "   all of it:")
         out.append(Desk.display_text("\n".join(last), indent="     ", width=None, strip_escapes=True))
     return "\n".join(out)
 
 
 def check_log_text(desk: Desk, tid: str, merge: bool = False) -> str:
-    """hansa show ID --check-log / --merge-check-log: the whole output of the task's last check, or of its last
+    """hansa show ID --check-log / --merge-check-log: the saved output of the task's last check, or of its last
     merge check, keys removed, under a first line that says which it is and how long."""
     m = desk.meta(tid)
     if m.get("blocked"):  # the same short text as hansa show (run.block)
@@ -1737,7 +1743,8 @@ def check_log_text(desk: Desk, tid: str, merge: bool = False) -> str:
         return f"{head}\n(its output is not kept: hansa show has its last lines)"
     log = desk.redact(read_text(f)).rstrip()
     n = len(log.splitlines())
-    return (f"the whole output of {tid}'s {head} ({n} line{'s' if n != 1 else ''}, keys removed; from {f})\n"
+    how = "cut" if CUT_LOG.search(log) else "whole"
+    return (f"the {how} output of {tid}'s {head} ({n} line{'s' if n != 1 else ''}, keys removed; from {f})\n"
             + (log if log else "(it printed nothing)"))
 
 
@@ -2104,7 +2111,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                    f"in {markers_text(m['markers'], name_text=Desk.display_text)}; "
                    "hansa will not merge it until they are settled")
     if m.get("setup_exit") is not None and (d / "setup.log").exists():
-        tail = (d / "setup.log").read_text(encoding="utf-8", errors="replace").strip().splitlines()[-8:]
+        tail = read_text(d / "setup.log").strip().splitlines()[-8:]
         out += [f"setup (the lane's command that installs dependencies) failed with exit {m['setup_exit']}; "
                 "its last lines:"] + [Desk.display_text(plain(x), indent="  ", width=None) for x in tail]
     if m.get("denials"):
