@@ -5456,6 +5456,108 @@ class CoordinatorUpTest(unittest.TestCase):
         said, rec, _ = self.notify_on(again, folder, me)  # and recorded once more: still none in the record
         self.assertNotIn("--settings", rec["argv"])
 
+    def test_notify_on_omits_existing_and_deleted_copies_of_this_desks_mod(self):
+        folder = self.own_folder()
+        existing = self.desk.mod_dir / "plugin-current"
+        existing.mkdir(parents=True)
+        deleted = os.path.relpath(self.desk.mod_dir / "plugin-deleted", folder.resolve())
+        self.assertFalse((folder / deleted).exists())
+        kept = ["claude", "--name", "desk b"]
+        _, rec, _ = self.notify_on([*kept, "--plugin-dir", str(existing), "--plugin-dir", deleted], str(folder))
+        self.assertEqual(rec["argv"], kept)
+
+        said, calls, ok = self.coordinator_up()
+        self.assertTrue(ok, said)
+        pane = self.pane_words(calls[1])
+        with unittest.mock.patch.object(plugin, "folder_problem", return_value=""):
+            words = self.launch(*pane[pane.index("notify-launch") + 1:], version="2.1.306")
+        self.assertEqual(words.count("--plugin-dir"), 1)
+        fresh = Path(words[words.index("--plugin-dir") + 1])
+        self.assertEqual(fresh.parent, self.desk.mod_dir)
+        self.assertTrue(fresh.is_dir())
+        self.assertFalse(existing.exists())
+
+    def test_first_up_from_an_old_notify_record_cleans_the_launch_and_the_new_record(self):
+        from hansa import up
+        folder = self.own_folder()
+        kept = ["claude", "--allowed-tools", "Read", "--name", "desk b"]
+        old = [*kept, "--plugin-dir", str(self.desk.mod_dir / "plugin-gone"), "--allowed-tools", "Read",
+               "--plugin-dir", os.path.relpath(self.desk.mod_dir / "plugin-older", folder.resolve())]
+        said, calls, ok = self.coordinator_up({"kind": "notify", "argv": old, "folder": str(folder),
+                                              "conversation": None})
+        self.assertTrue(ok, said)
+        self.assertEqual(said.splitlines()[0].split(": ", 1)[1], shlex.join(kept))
+        pane = self.pane_words(calls[1])
+        launch = pane[pane.index("notify-launch") + 1:]
+        self.assertEqual(launch, kept)
+        with unittest.mock.patch.object(plugin, "folder_problem", return_value=""):
+            words = self.launch(*launch, version="2.1.306")
+        self.assertEqual((words.count("--plugin-dir"), words.count("--allowed-tools")), (1, 1))
+        self.assertEqual(up.read_coordinator(self.desk)["argv"], kept)
+
+    def test_24_allow_pairs_stay_in_first_seen_order_across_launches_with_the_mod(self):
+        from hansa import up
+        me = {"pid": os.getpid(), "start": hansa.run.proc_start(os.getpid())}
+        allows = [word for n in range(24) for word in
+                  ("--allowed-tools" if n % 2 else "--allowedTools", f"Bash(task-{n}:*)")]
+        with unittest.mock.patch.object(plugin, "folder_problem", return_value=""):
+            words = self.launch("claude", *(allows * 3), "--continue", version="2.1.306")
+            self.assertEqual(words.count("--allowed-tools") + words.count("--allowedTools"), 72)
+            for _ in range(2):
+                _, rec, _ = self.notify_on(words, sess=me)
+                self.assertEqual(rec["argv"], ["claude", *allows])
+                plan = up.restart_plan(self.desk, rec)
+                self.assertEqual(plan["hand"], ["claude", *allows, "--continue"])
+                words = self.launch(*plan["hand"], version="2.1.306")
+                self.assertEqual(words.count("--allowed-tools") + words.count("--allowedTools"), 24)
+                self.assertEqual(words.count("--plugin-dir"), 1)
+            _, rec, _ = self.notify_on(words, sess=me)
+            self.assertEqual(rec["argv"], ["claude", *allows])
+
+    def test_notify_keeps_external_plugins_distinct_allow_pairs_and_literal_text(self):
+        from hansa import up
+        folder = self.own_folder()
+        sibling = self.desk.mod_dir.with_name(self.desk.mod_dir.name + "-other") / "plugin-user"
+        sibling.mkdir(parents=True)
+        missing = "plugins/missing"
+        self.assertFalse((folder / missing).exists())
+        own_mod = "--plugin-dir=" + str(self.desk.mod_dir / "plugin-gone")
+        plugins = ["--plugin-dir=" + str(sibling), "--plugin-dir", missing]
+        allows = ["--allowed-tools", "Read", "--allowedTools", "Read", "--allowed-tools", "Edit"]
+        lists = ["--allowed-tools", "Glob", "Grep"] * 2
+        models = ["--model", "opus", "--model", "sonnet", "--model", "opus"]
+        tail = ["--", own_mod, "--plugin-dir", str(self.desk.mod_dir / "plugin-gone"), "--allowed-tools", "Read",
+                "--allowed-tools", "Read", "--continue"]
+        kept = ["claude", *plugins, *allows, *lists, *models, *tail]
+        _, rec, _ = self.notify_on(["claude", own_mod, *plugins, *allows, "--allowed-tools", "Read",
+                                    *lists, *models, *tail], str(folder))
+        self.assertEqual(rec["argv"], kept)
+        self.assertEqual(up.restart_plan(self.desk, rec)["hand"], kept)
+
+    def test_notify_keeps_launcher_metadata_and_the_callers_own_settings_and_denies(self):
+        from hansa import up
+        me = {"pid": os.getpid(), "start": hansa.run.proc_start(os.getpid())}
+        rules = cli.launch_rules(self.desk, str(self.tmp))
+        hooks = json.dumps({"hooks": cli.turn_hooks(self.desk, os.getpid())})
+        for settings in ([], ["--settings", '{"env":{"A":"1"}}']):
+            with self.subTest(own_settings=settings), \
+                    unittest.mock.patch.object(plugin, "folder_problem", return_value=""):
+                kept = ["claude", "--disallowed-tools", "WebFetch", "Bash(rm:*)", *settings, "--name", "desk b"]
+                words = self.launch(*kept, "--continue", version="2.1.306")
+                self.assertEqual((words.count("--plugin-dir"), words.count("--messaging-socket-path")), (1, 1))
+                self.assertEqual(words.count("--settings"), 1)
+                self.assertEqual(words[words.index("--settings") + 1], settings[1] if settings else hooks)
+                _, rec, _ = self.notify_on(words, sess=me)
+                self.assertEqual(rec["launch_rules"], rules)
+                if settings:
+                    self.assertNotIn("launch_settings", rec)
+                    self.assertNotIn("turn_hooks", rec)
+                else:
+                    self.assertEqual(rec["launch_settings"], hooks)
+                    self.assertIs(rec["turn_hooks"], True)
+                self.assertEqual(rec["argv"], kept)
+                self.assertEqual(up.restart_plan(self.desk, rec)["hand"], [*kept, "--continue"])
+
     def test_a_command_with_its_own_settings_gets_no_hooks_and_status_says_why(self):
         from hansa import up
         folder = str(self.own_folder())
