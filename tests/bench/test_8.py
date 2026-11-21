@@ -43,8 +43,8 @@ class BenchBrokerTest(unittest.TestCase):
         self.workers[worker] = deadline
         return worker
 
-    def complete(self, worker):
-        rid = channel.submit(worker.directory, worker.epoch, "true")
+    def complete(self, worker, *, timeout=300):
+        rid = channel.submit(worker.directory, worker.epoch, "true", timeout=timeout)
         self.b.poll(self.workers, enabled=True)
         self.b.active.thread.join(60)
         self.assertFalse(self.b.active.thread.is_alive())
@@ -488,6 +488,26 @@ class BenchBrokerTest(unittest.TestCase):
         self.assertEqual(self.complete(worker)["status"], "failed")
         self.assertEqual(seen, [(170, 200)])
 
+    def test_request_expires_during_reset_and_the_next_worker_runs(self):
+        self.now = 10
+        def reset(deadline):
+            finish = self.now + 40
+            self.now = min(finish, deadline)
+            if self.now < finish:
+                raise TimeoutError("reset timed out")
+            self.vm.clean = True
+        self.vm.reset.side_effect = reset
+        result = self.complete(self.add_worker(), timeout=35)
+        self.assertEqual(result["status"], "timeout")
+        self.assertFalse(self.b.closed)
+        self.vm.reset.assert_called_once_with(10 + 120)
+        self.vm.start.assert_not_called()
+
+        worker = self.add_worker()
+        result = self.complete(worker)
+        report = json.loads((worker.directories[0][0] / result["report"]).read_text())
+        self.assertEqual(report["result"]["exit"], 7)
+
     def test_cancel_while_the_reset_fails_keeps_the_bench_closed(self):
         worker = self.add_worker()
         rid = channel.submit(worker.directory, worker.epoch, "true")
@@ -590,3 +610,14 @@ class BenchRecoveryTest(unittest.TestCase):
         self.vm.connect = Mock(side_effect=self.connect)
         self.assertIn("report", self.complete(self.add_worker()))
         self.assertEqual([c[0] for c in self.vm.mock_calls], ["stop", "reset", "start", "connect"])
+
+    def test_unconfirmed_stop_after_start_timeout_closes_the_bench(self):
+        self.b.ready = True
+        self.vm.start.side_effect = TimeoutError("start timed out")
+        self.vm.stop.side_effect = RuntimeError("stop unconfirmed")
+        result = self.complete(self.add_worker())
+        self.vm.reset.assert_called_once_with(120)
+        self.vm.start.assert_called_once_with(300)
+        self.assertTrue(self.b.closed)
+        self.assertEqual(result, {"status": "infrastructure", "error": "bench closed: stop unconfirmed"})
+        self.assertEqual(self.complete(self.add_worker()), result)
