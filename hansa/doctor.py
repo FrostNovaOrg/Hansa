@@ -148,12 +148,12 @@ def check(lang=None):
             folders = ", ".join(desks)
             row("hansa PATH", "note",
                 tr(f"{first} comes first on PATH; it is the installation of desk {folders}",
-                   f"{first} 在 PATH 中优先找到；它是 desk {folders} 的安装"),
+                   f"{first} 在 PATH 中优先找到；它是工作台 {folders} 的安装"),
                 need,
                 tr(f"Plain hansa runs that installation; run this one by its full path {target}; hansa up --all "
                    "and the menu start each desk with its own installation.",
                    f"直接运行 hansa 会使用该安装；请通过完整路径 {target} 运行当前安装；hansa up --all 和菜单会使用"
-                   "各自的安装启动每个 desk。"))
+                   "各自的安装启动每个工作台。"))
         elif os.path.islink(first):
             row("hansa PATH", "fails", found, need,
                 tr(f"Point the link {first} at {target} or remove the link, then open a new terminal.",

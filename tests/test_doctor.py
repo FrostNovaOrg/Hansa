@@ -206,13 +206,13 @@ with open({str(self.calls)!r}, 'a') as out:
         with patch.dict(os.environ, PATH=os.pathsep.join((str(first.parent), str(self.bin)))):
             for lang in ("en", "zh"):
                 found = (f"{first} comes first on PATH; it is the installation of desk {folders}" if lang == "en"
-                         else f"{first} 在 PATH 中优先找到；它是 desk {folders} 的安装")
+                         else f"{first} 在 PATH 中优先找到；它是工作台 {folders} 的安装")
                 need = (f"hansa on PATH resolves to {target}" if lang == "en"
                         else f"PATH 中的 hansa 指向 {target}")
                 repair = (f"Plain hansa runs that installation; run this one by its full path {target}; hansa up --all "
                           "and the menu start each desk with its own installation." if lang == "en" else
                           f"直接运行 hansa 会使用该安装；请通过完整路径 {target} 运行当前安装；hansa up --all 和菜单会使用"
-                          "各自的安装启动每个 desk。")
+                          "各自的安装启动每个工作台。")
                 for output_type in ((), ("--json",)):
                     with self.subTest(lang=lang, output_type=output_type):
                         code, output = self.command(*output_type, "--lang", lang)
