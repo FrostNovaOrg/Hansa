@@ -3254,7 +3254,7 @@ _DISPLAY_CHARS = {
     **dict.fromkeys(range(0xD800, 0xE000), "\ufffd"),
     ord("\n"): r"\n", ord("\r"): r"\r", ord("\v"): r"\v", ord("\f"): r"\f", ord("\t"): r"\t", ord("·"): "-",
 }
-_DISPLAY_BLOCK_CHARS = {**_DISPLAY_CHARS, ord("\t"): "\t"}
+_DISPLAY_BLOCK_CHARS = {**_DISPLAY_CHARS, ord("\t"): "\t", ord("·"): "·"}
 
 
 class Desk:
@@ -3738,7 +3738,8 @@ class Desk:
         """Render one span for display, with control characters written out.
 
         With indent, keep line breaks as indented newlines and allow tabs. Width caps each displayed
-        line before its indent. Quote spans containing a middle dot, which hansa uses as a separator.
+        line before its indent. In one-line mode, quote spans containing a middle dot, which hansa
+        uses as a separator.
         Setup and check output can also omit terminal sequences. Redact keys before calling this.
         """
         if strip_escapes:
@@ -3746,7 +3747,7 @@ class Desk:
         table = _DISPLAY_CHARS if indent is None else _DISPLAY_BLOCK_CHARS
 
         def line_text(line):
-            quoted = "·" in line
+            quoted = indent is None and "·" in line
             said = line.translate(table)
             if quoted:
                 said = said.replace('"', r'\"')
