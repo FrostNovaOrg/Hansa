@@ -1488,10 +1488,34 @@ def _reset_time(text, at):
     return found
 
 
+def credit_plan_text(plan: str, *, quoted: bool = False) -> str:
+    """A plan message as recorded now, or a display excerpt of older, unquoted words."""
+    return Desk.display_text(plan, width=160, quote=True) if plan and not quoted else plan
+
+
+def provider_credit_notice(desk: Desk, event: dict) -> str:
+    """The notice of a credit rest, including plan messages from earlier events."""
+    plan = event.get("plan") or ""
+    if "text" in event and (not plan or event.get("plan_quoted")):
+        return event["text"]
+    name, at = event["provider"], event["since"]
+    others = [n for n in event.get("providers") or [] if n != name]
+    also = f" (and {', '.join(others)}, on the same connection)" if others else ""
+    message = ("provider message " + credit_plan_text(desk.redact(plan), quoted=event.get("plan_quoted", False))
+               if plan else "credit balance too low")
+    if plan:
+        confirmation = "one of them has its plan upgraded" if others else "its plan is upgraded"
+    else:
+        confirmation = "one of them is topped up" if others else "it is topped up"
+    return (f"provider {name}{also}: {message} at "
+            f"{time.strftime('%H:%M', time.localtime(at))}; {'they rest' if others else 'it rests'} until you "
+            f"say on the page that {confirmation}")
+
+
 def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str = "", *, model: str = "",
                   plan: bool = False) -> float | None:
     """Rest an unusable provider. Credit and unknown models have no end time and are announced once here;
-    a credit rest for a plan that cannot use the provider (plan: an adapter's plan_upgrade) keeps its words;
+    a credit rest for a plan that cannot use the provider keeps a quoted excerpt of the adapter's plan_upgrade;
     usage limits use their reset time and a minute (at most REST_CAP), else cool_minutes, and callers announce
     those timed rests with provider_rest_news after saving the task's final state or the completed provider check."""
     from .rests import record, same_login
@@ -1516,20 +1540,18 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
         # (rests.same_login) rest with this one, and one line names them all.
         states = desk.provider_state()
         if kind == "credit":
-            upgrade = desk.redact(why) if plan else ""
+            reason = desk.redact(why)
+            upgrade = credit_plan_text(reason) if plan else ""
             others = [n for n in same_login(desk, s, name) if not (states.get(n) or {}).get("credit_since")]
             for n in [name, *others]:
-                desk.set_provider_state(n, credit_since=t, cool_until=0, reason=desk.redact(why), credit_plan=upgrade,
+                desk.set_provider_state(n, credit_since=t, cool_until=0, credit_plan=upgrade,
+                                        credit_plan_quoted=bool(upgrade),
+                                        reason=f"provider message {upgrade}" if upgrade else reason,
                                         rest_how="credit", rest_minutes=None, unreachable_since=0, unreachable_reason="")
             record(desk, name, credit_since=t, cool_until=0)
-            also = f" (and {', '.join(others)}, on the same connection)" if others else ""
-            line = (f"provider {name}{also}: {upgrade or 'credit balance too low'} at "
-                    f"{time.strftime('%H:%M', time.localtime(t))}; {'they rest' if others else 'it rests'} until you "
-                    f"say on the page that {'one of them' if others else 'it'} "
-                    + ("has its plan upgraded" if upgrade and others else "its plan is upgraded" if upgrade
-                       else "is topped up"))
-            desk.event("provider_credit", provider=name, since=t, text=line, **({"plan": upgrade} if upgrade else {}),
-                       **({"providers": [name, *others]} if others else {}))
+            event = {"provider": name, "since": t, **({"plan": upgrade, "plan_quoted": True} if upgrade else {}),
+                     **({"providers": [name, *others]} if others else {})}
+            desk.event("provider_credit", **event, text=provider_credit_notice(desk, event))
             return None
         if kind != "quota":
             until = t + 60 * KEY_REST_MINUTES
@@ -1613,7 +1635,8 @@ def provider_rest_news(desk: Desk, s: dict, name: str) -> None:
         until = st["cool_until"]
         how = rest_text(st)
         also = f" (and {', '.join(group[1:])}, on the same connection)" if group[1:] else ""
-        line = (f"provider {name}{also}: resting until {time.strftime('%m-%d %H:%M', time.localtime(until))} ({why})"
+        reason = Desk.display_text(why, quote=True)
+        line = (f"provider {name}{also}: resting until {time.strftime('%m-%d %H:%M', time.localtime(until))} (reason {reason})"
                 + (f": {how}" if how else "") + " · waiting: " + ", ".join(waiting[:5])
                 + (f" (+{len(waiting) - 5} more)" if len(waiting) > 5 else "")
                 # a task still running on it returns to the queue later, and no second post names it
@@ -1627,8 +1650,9 @@ def provider_rest_news(desk: Desk, s: dict, name: str) -> None:
 
 def credit_text(st: dict) -> str:
     """The principal alone ends a credit rest; the same words on the page and in the command views."""
-    since, plan = st.get("credit_since"), st.get("credit_plan")
-    return ((f"rests until the principal says on the page that its plan is upgraded; {plan} since " if plan else
+    since, plan = st.get("credit_since"), st.get("credit_plan") or ""
+    plan = credit_plan_text(plan, quoted=st.get("credit_plan_quoted", False))
+    return ((f"rests until the principal says on the page that its plan is upgraded; provider message {plan} since " if plan else
              "rests until the principal says it is topped up on the page; credit balance too low since ")
             + time.strftime('%m-%d %H:%M', time.localtime(since))
             + ("; another desk found it" if st.get("shared_rest") else "")) if since else ""
@@ -6518,8 +6542,11 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
                 "queued again without using a try; it starts when a provider of its lane is ready"
                 if state == "queued" else f"gave up after {TRIES} tries")
     elif kind in ("credit", "quota"):
+        plan = kind == "credit" and why != CREDIT_LOW
         until = rest_provider(desk, desk.settings(), meta["provider"], kind, why, f"{run.get('result') or ''}\n{err}",
-                              plan=kind == "credit" and why != CREDIT_LOW)
+                              plan=plan)
+        if plan:
+            why = "provider message " + credit_plan_text(desk.redact(why))
         counted = kind != "credit" and sum(a.get("kind") == "limit" for a in attempts) >= LIMIT_RETURNS
         attempts.append({"provider": meta["provider"], "at": now(), "error": why,
                          "kind": "credit" if kind == "credit" else "limit", "counted": counted,
@@ -9359,7 +9386,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
     tmp.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     stamp = (key_stamp(desk, key_name(name, p)), json.dumps(p, sort_keys=True))
-    kind = ""
+    kind = plan = ""
     try:
         # no tools: a model behind a compatible endpoint often calls one before it answers, and one turn ends there
         argv = [provider_program(p, claude), "-p", "--output-format", "json", "--max-turns", "1", "--model", p["model"], "--tools", ""]
@@ -9371,6 +9398,8 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         ok = bool(run) and not run.get("is_error") and "ok" in (run.get("result") or "").lower()
         kind, why = ("", "") if ok else \
             unusable_reason(run, r.stderr, p["kind"] == "subscription", codex=p["kind"] == "codex")
+        if kind == "credit" and why != CREDIT_LOW:
+            plan = why
         # the model answered with a tool call and the one turn ran out: it is reachable all the same, unless
         # hansa's own readings (an API error status, a usage limit, a refused key) found something first
         stopped = not ok and not kind and not run.get("api_error_status") and \
@@ -9379,6 +9408,8 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         if ok or stopped:
             ok, detail = True, ", ".join(run.get("modelUsage") or {})
             detail += ": answered, but stopped at the turn limit" if stopped else ""
+        elif plan:
+            detail = "provider message " + credit_plan_text(desk.redact(plan))
         else:
             said =re.search(r'"message"\s*:\s*"([^"]{1,120})"', f"{run.get('result') or ''} {r.stderr}")
             detail = model_text(p["model"], codex=p["kind"] == "codex") if kind == "model" else \
@@ -9429,8 +9460,8 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
             clear_login_rests(desk, s, name)
         elif kind and not quota_probe:
             desk.set_provider_state(name, unreachable_since=0, unreachable_reason="")
-            rest_provider(desk, s, name, kind, detail, f"{run.get('result') or ''}\n{r.stderr}", model=p["model"],
-                          plan=kind == "credit" and why != CREDIT_LOW)
+            rest_provider(desk, s, name, kind, plan or detail, f"{run.get('result') or ''}\n{r.stderr}", model=p["model"],
+                          plan=bool(plan))
         desk.event("provider_checked", provider=name, ok=ok, detail=detail)
         if kind and not quota_probe:  # a failed automatic check changes nothing, so it tells nothing either
             provider_rest_news(desk, s, name)

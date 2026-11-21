@@ -193,6 +193,10 @@ def _next_step(desk: Desk, tid: str) -> str:
     return nxt if "hansa show" in nxt else f"hansa show {tid}" + (f" · {nxt}" if nxt else "")
 
 
+def _quoted(desk: Desk, text: str, *, width: int = 200) -> str:
+    return Desk.display_text(desk.redact(text), width=width, quote=True)
+
+
 def task_line(desk: Desk, m: dict) -> str:
     """A task that ended, as it is now, in one line with the next command."""
     tid, st = m["id"], m["state"]
@@ -213,16 +217,19 @@ def task_line(desk: Desk, m: dict) -> str:
     if st == "done" and m.get("kind") != "verify":
         from .views import check_interruption, merge_failure_reason
         mr = m.get("merge_check_result") or {}
+        check_note = _quoted(desk, chk["note"]) if chk.get("note") else ""
         head += (" (no changes)" if not m.get("commits") else
-                 f" (check did not finish: {chk['note']})" if check_interruption(chk) == "timeout" else
+                 f" (check did not finish: {check_note})" if check_interruption(chk) == "timeout" else
                  " (its check could not run: the machine's problem, not the task's)" if chk.get("could_not_run") else
                  " (check passed)" if chk.get("ok") else
-                 f" (check FAILED{': ' + chk['note'] if chk.get('note') else ''})" if chk else "")
+                 f" (check FAILED{': ' + check_note if check_note else ''})" if chk else "")
         if mr and not mr.get("ok"):
-            head += f" · last merge stopped: {merge_failure_reason(mr).splitlines()[0]}"
+            head += f" · last merge stopped: {_quoted(desk, merge_failure_reason(mr))}"
         if m.get("verify_after_error"):
-            head += f" · verification could not be queued: {m['verify_after_error']}"
-    elif st in ("failed", "cancelled", "blocked") and m.get("error") and m.get("error") != st:
+            head += f" · verification could not be queued: {_quoted(desk, m['verify_after_error'])}"
+    elif st == "failed" and m.get("error") and m["error"] != st:
+        head += f" (error {_quoted(desk, str(m['error']))})"
+    elif st == "cancelled" and m.get("error") and m["error"] != st:
         head += f" ({str(m['error'])[:200]})"
     elif st == "merging":
         from .views import merge_check_waits_for
@@ -232,7 +239,7 @@ def task_line(desk: Desk, m: dict) -> str:
     from .views import background_note
     from .run import oom_lines
     rethink = rethink_text(desk, m) if m.get("kind") == "verify" else ""
-    note = background_note(m)
+    note = background_note(desk, m)
     memory = [*oom_lines(m, "run"), *oom_lines(chk, "check")]
     memory += [line for i, a in enumerate(m.get("attempts") or [], 1) for line in oom_lines(a, f"earlier run {i}")]
     return (f"{head}{' · ' + rethink if rethink else ''} · next: {_next_step(desk, tid)}"
@@ -314,13 +321,13 @@ def _item(desk: Desk, e: dict, me=None):
             key = ("merge", tid)
             from .views import check_interruption, merge_failure_reason, waited_text
             result = {**(m.get("merge_check_result") or {}), **e}
-            why, reason = check_interruption(result), merge_failure_reason(result).splitlines()[0]
+            why = check_interruption(result)
             what = ("merge could not be made" if why in ("checkout", "forbidden", "conflict", "merge") else
                     "merge check did not run" if why == "setup" else
                     "merge check did not finish" if why == "timeout" else
                     "merge check ended; nothing was merged")
-            said = (f"{tid}'s merge: {waited_text(e)}" if e.get("waited") else
-                    f"{tid}'s {what}: {reason}"
+            said = (f"{tid}'s merge: {waited_text(e, describe=lambda note: 'reason ' + _quoted(desk, note))}"
+                    if e.get("waited") else f"{tid}'s {what}: reason {_quoted(desk, merge_failure_reason(result))}"
                     + (f" (it ran: {desk.redact(e['command'])})" if e.get("command") and why != "setup" else ""))
             line = f"{said}: {m.get('title', '')} · next: {_next_step(desk, tid)}"
         elif kind == "task_merged":
@@ -362,11 +369,20 @@ def _item(desk: Desk, e: dict, me=None):
                 f"lane{'s' if len(lanes) > 1 else ''} {', '.join(lanes)} cannot run: "
                 + start_held_text(e, short=True) + "; not failed · next: hansa status", None, True, None)
     if kind == "provider_credit":
-        return ("credit", e.get("provider"), e.get("since")), e["text"], None, True, None
+        from .run import provider_credit_notice
+        return ("credit", e.get("provider"), e.get("since")), provider_credit_notice(desk, e), None, True, None
     if kind == "provider_model":
         return ("model", e.get("provider"), e.get("since")), e["text"], None, True, None
     if kind == "provider_rested":
-        return ("provider", e.get("provider")), e["text"], None, True, None
+        line = e["text"]
+        why = e.get("reason")
+        if why:  # Earlier events put the saved reason directly after the rest's end time.
+            head, label, rest = line.partition(": resting until ")
+            at, paren, detail = rest.partition(" (")
+            old = why + ")"
+            if label and paren and detail.startswith(old):
+                line = f"{head}{label}{at} (reason {_quoted(desk, why)}){detail[len(old):]}"
+        return ("provider", e.get("provider")), line, None, True, None
     if kind == "disk_low":
         return ("disk",), (f"free space is under the floor ({e.get('floor') or 0:g} GB): "
                            + "; ".join(e.get("volumes") or []) + f": hansa serve starts {disk.STARTS} until "
@@ -413,6 +429,12 @@ def _item(desk: Desk, e: dict, me=None):
     return None
 
 
+def _release_tail(desk: Desk, lines) -> str:
+    if not lines:
+        return ""
+    return " · last lines " + " | ".join(_quoted(desk, line, width=80) for line in lines[-5:])
+
+
 def _release_item(desk: Desk, e: dict):
     """A release the principal answered, that ended, or that became void or was refused for its words."""
     from . import release
@@ -433,17 +455,11 @@ def _release_item(desk: Desk, e: dict):
         line = f"{head}: {release.watch_text(r)}"
         w = r.get("watch_run") or {}
         if w.get("state") == "failed":
-            tail = " | ".join(w.get("tail", [])[-5:])
-            if tail:
-                line += f" · last lines: {tail}"
+            line += _release_tail(desk, w.get("tail"))
     elif kind == "release_ended":
         key = ("release", rid)
-        tail = " | ".join((r.get("tail") or [])[-5:])
-        line = (f"{head} done: `{r.get('command')}` exited 0" if e.get("ok") else
-                f"{head} FAILED" + (f" (exit {e.get('exit')})" if e.get("exit") is not None else "")
-                + (f": {e.get('problem')}" if e.get("problem") else "") + (f" · last lines: {tail}" if tail else "")
-                + " · next: hansa release; fix what failed, then ask again: " + release.ask_again(r))
         if e.get("ok"):
+            line = f"{head} done: `{r.get('command')}` exited 0"
             ln = desk.settings()["lanes"].get(r.get("lane")) or {}
             rs = [x for x in release.releases(desk) if x.get("lane") == r.get("lane")]
             for target, t in lane_targets(ln).items():
@@ -454,14 +470,14 @@ def _release_item(desk: Desk, e: dict):
                        for x in rs):
                     continue
                 line += f" · next: hansa release {r['lane']} {target}"
-        if r.get("after_merge") and not e.get("ok"):
-            line = (f"{head} check FAILED" + (f" (exit {e.get('exit')})" if e.get("exit") is not None else "")
+        else:
+            line = (f"{head}{' check' if r.get('after_merge') else ''} FAILED"
+                    + (f" (exit {e.get('exit')})" if e.get("exit") is not None else "")
                     + (f": {e.get('problem')}" if e.get("problem") else "")
-                    + (f" · last lines: {tail}" if tail else "")
-                    + " · merges since its last passing run: " + release.merges_text(
-                        r["after_merge"]["since_pass"], r["after_merge"].get("since_pass_count"))
-                    + " · next: hansa release; make a task to fix what failed, then this target runs again after "
-                    "that task's merge")
+                    + _release_tail(desk, r.get("tail")))
+            if after_merge := r.get("after_merge"):
+                line += " · merges since its last passing run: " + release.merges_text(
+                    after_merge["since_pass"], after_merge.get("since_pass_count"))
         if e.get("stop_late"):
             line += " · the stop came after its command had ended, so it ended as its exit says"
         if not e.get("ok"):
@@ -483,6 +499,10 @@ def _release_item(desk: Desk, e: dict):
     from .run import oom_text
     if kind in ("release_ended", "release_stopped") and oom_text(r):
         line += " · " + oom_text(r)
+    if kind == "release_ended" and not e.get("ok"):
+        line += " · next: hansa release; " + (
+            "make a task to fix what failed, then this target runs again after that task's merge"
+            if r.get("after_merge") else "fix what failed, then ask again: " + release.ask_again(r))
     return key, line, r.get("session"), False, None
 
 

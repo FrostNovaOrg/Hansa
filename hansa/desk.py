@@ -3833,23 +3833,28 @@ class Desk:
 
     @staticmethod
     def display_text(text: str, *, indent: str | None = None, width: int | None = 200,
-                     strip_escapes: bool = False) -> str:
+                     strip_escapes: bool = False, quote: bool = False) -> str:
         """Render one span for display, with control characters written out.
 
         With indent, keep line breaks as indented newlines and allow tabs. Width caps each displayed
         line before its indent. In one-line mode, quote spans containing a middle dot, which hansa
-        uses as a separator.
+        uses as a separator. With quote, always quote the span and write out colons in step labels.
         Setup and check output can also omit terminal sequences. Redact keys before calling this.
         """
         if strip_escapes:
             text = ESCAPES.sub("", text)
         table = _DISPLAY_CHARS if indent is None else _DISPLAY_BLOCK_CHARS
+        force_quotes = quote and indent is None
 
         def line_text(line):
-            quoted = indent is None and "·" in line
+            quoted = force_quotes or (indent is None and "·" in line)
+            if force_quotes:
+                line = line.replace("\\", r"\\")
             said = line.translate(table)
             if quoted:
                 said = said.replace('"', r'\"')
+            if force_quotes:
+                said = said.replace("next:", r"next\x3a").replace("下一步：", r"下一步\uff1a")
             room = None if width is None else width - (2 if quoted else 0)
             if room is not None and len(said) > room:
                 said = said[:room - 1] + "…"

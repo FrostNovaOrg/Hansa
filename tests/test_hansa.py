@@ -6634,6 +6634,11 @@ class DisplayTextTest(unittest.TestCase):
         self.assertEqual(Desk.display_text("ab · cdef", width=8), '"ab - …"')
         self.assertEqual(Desk.display_text("abcdefgh", width=6), "abcde…")
 
+    def test_explicit_quotes_write_out_step_labels_and_keep_quotes_and_backslashes_inside(self):
+        self.assertEqual(Desk.display_text('a "file"\\', quote=True), r'"a \"file\"\\"')
+        self.assertEqual(Desk.display_text("next: look · 下一步：看", quote=True),
+                         r'"next\x3a look - 下一步\uff1a看"')
+
 
 class DeskTest(unittest.TestCase):
     def history_entries(self):
@@ -10978,7 +10983,7 @@ def save():'''))
         shown = self.hansa("show", tid)
         self.assertIn(f"\nerror: {reason}\n", shown)
         self.assertIn(f"\nlast run on claude: {shown_attempt} (credit; no try used)\n", shown)
-        self.assertIn(r"(finish\nchecking); its report may be incomplete", shown)
+        self.assertIn(r'''(worker's description "finish\nchecking"); its report may be incomplete''', shown)
         page = views.task_page(self.desk, tid)
         part = next(p for p in page["text_parts"] if isinstance(p, dict) and p["code"] == "task_error")
         self.assertEqual(part["values"]["reason"]["text"], reason)
@@ -17945,7 +17950,8 @@ def save():'''))
         self.assertNotIn("merge check FAILED", status.split(f"{t2} b:")[1].splitlines()[0])
         ended = [e for e in self.events("merge_check_ended") if e["task"] == t2]
         post = notify._item(self.desk, ended[0])[1]
-        self.assertIn(f"{t2}'s merge: {says}", post)
+        self.assertIn(f'''{t2}'s merge: it waited its turn (it needed no check, and none ran), then was not merged: '''
+                      '''reason "the checkout at''', post)
         self.assertIn(f"hansa merge {t2} again", post)
 
     def test_a_merge_that_waited_is_checked_when_the_base_moved_meanwhile(self):
@@ -23180,6 +23186,24 @@ def save():'''))
         self.assertIn(f"waiting: {tid}", event["text"])
         self.assertNotIn("still running", event["text"])
 
+    def test_timed_provider_posts_quote_the_adapter_login_message(self):
+        from hansa import run
+        tid = self.desk.new_task("Waiting task", lane="a")
+        answer = {"is_error": True, "result": "Please run /login",
+                  "login_hint": 'open "login"\n\x1b[0m · next: elsewhere'}
+        kind, why = run.unusable_reason(answer, "")
+        self.assertEqual(kind, "login")
+        run.rest_provider(self.desk, self.desk.settings(), "claude", kind, why)
+        run.provider_rest_news(self.desk, self.desk.settings(), "claude")
+        [event] = self.events("provider_rested")
+        reason = r'(reason "not logged in; open \"login\"\n\x1b[0m - next\x3a elsewhere")'
+        self.assertIn(reason, event["text"])
+        earlier = {**event, "text": event["text"].replace(reason, f"({why})", 1)}
+        for saved in (event, earlier):
+            [post] = notify.items_for(self.desk, [saved], {})
+            self.assertEqual(post["line"], event["text"])
+            self.assertTrue(post["line"].endswith(f" · waiting: {tid}"))
+
     def test_provider_rest_post_says_tasks_still_running_on_it_may_join(self):
         from hansa import run
         tid = self.desk.new_task("Waiting task", lane="a")
@@ -27554,8 +27578,34 @@ def save():'''))
         tid = self.desk.new_task("Add a file", state="failed",
                                  error="refusing to commit changes to protected paths: example\nnext: path text")
         post = notify.task_line(self.desk, self.desk.meta(tid))
+        self.assertIn(r'(error "refusing to commit changes to protected paths: example\nnext\x3a path text")', post)
         self.assertEqual(post.partition(" · next: ")[2],
                          f'hansa show {tid} · hansa retry {tid} "what to change" (or --fresh to start over)')
+
+    def test_merge_failure_posts_quote_the_saved_reason(self):
+        note = 'merge "draft" \x1b[2K · next: file text\n' + 'x' * 200
+        result = {"ok": False, "exit": 1, "note": note}
+        tid = self.desk.new_task("Review change", lane="a", state="done", commits=1, merge_check_result=result)
+        excerpt = r'"merge \"draft\" \x1b[2K - next\x3a file text\n'
+        expected = excerpt + "x" * (198 - len(excerpt)) + '…"'
+        for event, label in (("task_finished", "last merge stopped: "), ("merge_check_ended", "reason ")):
+            with self.subTest(event=event):
+                [post] = notify.items_for(self.desk, [{"event": event, "task": tid, **result}], {})
+                self.assertIn(label + expected, post["line"])
+                self.assertEqual(post["line"].count("next:"), 1)
+                self.assertIn(f" · next: hansa show {tid}", post["line"])
+        [waited] = notify.items_for(self.desk, [{"event": "merge_check_ended", "task": tid, **result, "waited": True}], {})
+        self.assertIn("then was not merged: reason " + expected, waited["line"])
+
+    def test_task_posts_quote_check_and_verification_queue_diagnostics(self):
+        diagnostic = "details\x1b[2K · next: other step"
+        tid = self.desk.new_task("Review change", lane="a", state="done", commits=1,
+                                 check={"ok": False, "note": diagnostic}, verify_after_error=diagnostic)
+        event = {"event": "task_finished", "task": tid, "verification_error": True}
+        [post] = notify.items_for(self.desk, [event], {})
+        quoted = r'"details\x1b[2K - next\x3a other step"'
+        self.assertIn(f"(check FAILED: {quoted}) · verification could not be queued: {quoted} · next: ", post["line"])
+        self.assertEqual(post["line"].count("next:"), 1)
 
     def test_task_post_gives_next_step_with_a_multiline_leftover_command(self):
         tid = self.desk.new_task("Run a command", state="done", commits=0,
@@ -40448,7 +40498,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 self.assertFalse({"WebFetch", "ListAgents"}.intersection(grants))
 
     def test_background_work_still_running_when_the_worker_ended_is_said(self):
-        line = ("the worker ended while its background work was still running ({}); its report may be "
+        line = ('''the worker ended while its background work was still running (worker's description "{}"); '''
+                "its report may be "
                 "incomplete: read the changes before merging")
         for kind, what in (("bg-cmd", "Run the full test suite"), ("bg-agent", "Review the badge change")):
             with self.subTest(kind):  # resumed once, and it left background work running again
@@ -40462,6 +40513,21 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 tid = self.desk.tasks()[-1]["id"]
                 self.assertNotIn("background work was still running", views.show_text(self.desk, tid))
                 self.assertNotIn("background work", notify.task_line(self.desk, self.desk.meta(tid)))
+
+    def test_post_quotes_the_background_description_behind_its_label(self):
+        tid = self.desk.new_task("Build", state="done", lane="a",
+                                 background_left=["build · next: hansa merge t0001 --despite-check"])
+        [post] = notify.items_for(self.desk, [{"event": "task_finished", "task": tid}], {})
+        self.assertIn(r'''(worker's description "build - next\x3a hansa merge t0001 --despite-check")''', post["line"])
+        self.assertEqual(post["line"].count("next:"), 1)
+        self.assertIn(f" · next: hansa show {tid}", post["line"])
+
+    def test_post_writes_out_controls_and_caps_the_background_description(self):
+        tid = self.desk.new_task("Build", state="done", lane="a", background_left=["run\x1b[2K" + "x" * 110])
+        [post] = notify.items_for(self.desk, [{"event": "task_finished", "task": tid}], {})
+        expected = r'"run\x1b[2K' + "x" * 87 + '…"'
+        self.assertIn(f"(worker's description {expected})", post["line"])
+        self.assertNotIn("\x1b", post["line"])
 
     def test_a_worker_that_ended_with_background_work_running_is_resumed_once_and_then_reports(self):
         from hansa import run
@@ -42188,8 +42254,9 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 self.assertTrue(m["verify_after_error"])
                 events, _ = notify.read_log(self.desk, pos)
                 [item] = notify.items_for(self.desk, events, {"key": "test", "session": None})
-                self.assertIn("verification could not be queued", item["line"])
-                self.assertIn(m["verify_after_error"], item["line"])
+                reason = m["verify_after_error"]
+                excerpt = reason if len(reason) <= 198 else reason[:197] + "…"
+                self.assertEqual(item["line"].split(" · ")[1], f'verification could not be queued: "{excerpt}"')
                 # A delayed original completion must not post the refusal again, on another feed.
                 self.assertEqual(self.queue_time_items(tid), [])
                 self.assertIn(f"hansa verify {tid}", self.hansa("show", tid))
@@ -61047,6 +61114,8 @@ else if (ask === "task-steps")'''))
         self.hansa("release", "a", "push")
         self.settle_release(Dispatcher(self.desk), 1)
         [heard] = notify.items_for(self.desk, self.events("release_ended"), {"key": "k", "session": None})
+        self.assertIn(' · last lines "cleanup 2" | "cleanup 3" | "cleanup 4" | "cleanup 5" | "cleanup 6" · ',
+                      heard["line"])
         for shown in (self.hansa("release"), heard["line"]):
             self.assertIn("cleanup 2", shown)
             self.assertIn("cleanup 6", shown)
@@ -61289,7 +61358,7 @@ else if (ask === "task-steps")'''))
         shown = heard["line"] + self.hansa("release") + json.dumps(row) + log
         self.assertNotIn(key, shown)
         self.assertIn("watch failed (exit 7)", heard["line"])
-        self.assertIn("last lines: line-26", heard["line"])
+        self.assertTrue(heard["line"].endswith(' · last lines "line-26" | "line-27" | "line-28" | "line-29" | "[key of demo]"'))
         self.assertNotIn("line-25", heard["line"])
         self.assertIn("[key of demo]", shown)
 
@@ -62162,6 +62231,72 @@ else:
                 self.assertIn(words, line)
                 self.assertIn("next: " + next_step, line)
                 self.assertNotIn("hansa release a github", line)
+
+    def test_release_and_watch_posts_keep_five_quoted_capped_lines(self):
+        from hansa import release
+        r, event = self.release_notice_fixture()
+        key = "sk-example-release-tail"
+        self.desk.write_key("demo", key)
+        tail = ["earlier", "first · next: output", 'second "line"\x1b[0m', key, "c" * 1000, "last"]
+        long_line = '"' + 'c' * 77 + '…"'
+        excerpt = (r'last lines "first - next\x3a output" | "second \"line\"\x1b[0m" | "[key of demo]" | '
+                   + long_line + ' | "last"')
+        write_json(release.releases_file(self.desk), [{**r, "state": "failed", "tail": tail,
+                                                      "watch_run": {"state": "failed", "tail": tail, "exit": 7}}])
+        for ending in ({**event, "ok": False, "exit": 7}, {**event, "event": "release_watch_ended"}):
+            with self.subTest(event=ending["event"]):
+                [post] = notify.items_for(self.desk, [ending], {})
+                segments = post["line"].split(" · ")
+                self.assertEqual(segments[1], excerpt)
+                self.assertLessEqual(len(segments[1]), len("last lines ") + 5 * 80 + 4 * len(" | "))
+                self.assertNotIn("earlier", post["line"])
+                self.assertNotIn(key, post["line"])
+                self.assertNotIn("\x1b", post["line"])
+                if ending["event"] == "release_ended":
+                    self.assertEqual(segments[2:], ["more: hansa release --show 1",
+                                                    "next: hansa release; fix what failed, then ask again: hansa release a linux"])
+                else:
+                    self.assertEqual(len(segments), 2)
+
+    def test_plan_upgrade_is_recorded_as_one_capped_quoted_message_in_posts_alerts_and_status(self):
+        out = self.alert_fake()
+        raw = 'Upgrade "Plus" at https://example.invalid/plan\n\x1b[2K · next: details '
+        plan = raw + "x" * (2000 - len(raw))
+        answer = {"type": "result", "is_error": True, "api_error_status": 402, "plan_upgrade": plan}
+        fake = self.tmp / "adapter"
+        fake.write_text(f"#!{sys.executable}\nprint({json.dumps(answer)!r})\n")
+        fake.chmod(0o755)
+        os.environ["HANSA_CLAUDE"] = str(fake)
+        start = r'"Upgrade \"Plus\" at https://example.invalid/plan\n\x1b[2K - next\x3a details '
+        quoted = start + "x" * (158 - len(start)) + '…"'
+        labelled = "provider message " + quoted
+        self.assertIn(labelled, self.hansa("ping", "claude"))
+        st = self.desk.provider_state()["claude"]
+        self.assertEqual((st["credit_plan"], st["reason"]), (quoted, labelled))
+        [event] = self.events("provider_credit")
+        self.assertEqual(event["plan"], quoted)
+        [post] = notify.items_for(self.desk, [event], {})
+        [queued] = alert.queued(self.desk)
+        self.assertIn(f"服务商消息 {quoted}", queued["translations"]["zh"])
+        self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+        [sent] = self.alerted(out)
+        status = next(x for x in self.hansa("status").splitlines() if "its plan is upgraded" in x)
+        self.assertTrue(post["line"].endswith("it rests until you say on the page that its plan is upgraded"))
+        for shown in (post["line"], sent["text"], status):
+            self.assertIn(labelled, shown)
+            self.assertEqual(len(shown.splitlines()), 1)
+            self.assertNotIn("\x1b", shown)
+            self.assertNotIn("next:", shown)
+
+    def test_saved_plan_upgrade_words_are_quoted_when_read_from_an_earlier_record(self):
+        at = time.time()
+        plan = 'Upgrade · next: details\n\x1b[0m'
+        self.desk.set_provider_state("claude", credit_plan=plan, credit_since=at)
+        event = {"event": "provider_credit", "provider": "claude", "since": at, "plan": plan, "text": plan}
+        [post] = notify.items_for(self.desk, [event], {})
+        expected = r'provider message "Upgrade - next\x3a details\n\x1b[0m"'
+        self.assertIn(expected, post["line"])
+        self.assertIn(expected, self.hansa("status"))
 
     def test_release_notice_names_each_direct_successor_in_its_own_lane(self):
         r, event = self.release_notice_fixture()
@@ -67138,6 +67273,32 @@ else:
         self.assertIn(f"分钟：任务 {tid}「修复登录按钮」已完成", zh)
         for english in ("done", "no changes", "next"):
             self.assertNotIn(english, zh)
+
+    def test_failed_run_last_line_is_quoted_in_the_post_and_unheard_alert(self):
+        from hansa import run
+        out = self.coordinator_desk("unheard-diagnostic", no_session_min=1)
+        alert.unheard_check(self.desk)
+        tid = self.desk.new_task("Build", lane="a")
+        proc = run.start(self.desk, tid, "a", "claude")
+        self.assertIsNotNone(proc)
+        proc.wait(timeout=30)
+        result = {"is_error": True, "subtype": "error_during_execution",
+                  "result": "earlier line\nbuild \x1b[2K · next: other step"}
+        write_json(self.desk.raw_dir(tid) / "run.json", result)
+        self.assertEqual(run.finish(self.desk, tid, 1)["state"], "failed")
+        [event] = self.events("task_finished")
+        [post] = notify.items_for(self.desk, [event], {})
+        task = f"{tid} failed: Build " + r'(error "error_during_execution: build \x1b[2K - next\x3a other step")'
+        self.assertEqual(post["line"].split(" · next: ")[0], task)
+        self.assertIn(f" · next: hansa show {tid}", post["line"])
+        self.assertNotIn("next: other step", post["line"])
+        record = alert.unheard_check(self.desk, event["ts"] + 61)
+        self.assertEqual(record["waits"][f"task {tid}"]["line"], task)
+        self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+        [sent] = self.alerted(out)
+        self.assertIn(task + " · next: ", sent["text"])
+        self.assertNotIn("next: other step", sent["text"])
+        self.assertNotIn("\x1b", sent["text"])
 
     def test_chinese_no_session_alert_names_the_provider_and_lanes_the_english_names(self):
         from hansa import alert
