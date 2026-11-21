@@ -1520,11 +1520,12 @@ def allow_rules() -> list:
 
 
 def old_rules_line(desk: Desk) -> str:
-    """For hansa status: one line while the desk's .claude/settings.json, which a session in the desk reads, still
-    allows a hansa command without a question that allow_rules does not (WIDE_RULE, as hansa wrote it before, or a
-    rule an earlier version gave) or lacks one of them; '' otherwise, when it cannot be read, or on another account's
-    desk (root's session has its own)."""
-    if account.desk_account(desk.root):
+    """For hansa status: one line while the latest start record is hansa coordinator's (only that start refreshes the
+    file) and the desk's .claude/settings.json, which a session in the desk reads, still allows a hansa command
+    without a question that allow_rules does not (WIDE_RULE, as hansa wrote it before, or a rule an earlier version
+    gave) or lacks one of them; '' otherwise, when the record is another kind or absent, when the file cannot be read,
+    or on another account's desk (root's session has its own)."""
+    if account.desk_account(desk.root) or read_coordinator(desk).get("kind") != "coordinator":
         return ""
     s = read_json(desk.root / ".claude" / "settings.json", None)
     allow = (s.get("permissions") or {}).get("allow") if isinstance(s, dict) and isinstance(s.get("permissions"), dict) \
@@ -1535,9 +1536,8 @@ def old_rules_line(desk: Desk) -> str:
     theirs = [x for x in allow if isinstance(x, str) and x.replace(" ", "").startswith("Bash(hansa")]
     if all(x in ours for x in theirs) and all(x in allow for x in ours):
         return ""
-    return ("the coordinator's session still runs on settings from an older hansa, which let it run hansa commands "
-            "without asking you that now ask: close that session and start it again with hansa coordinator in a terminal of yours "
-            "(or hansa up, when hansa coordinator started it last), which writes the new settings")
+    return ("The hansa command permissions in the desk's .claude/settings.json differ from this version's. After the "
+            "recorded session ends, start the coordinator with hansa coordinator or hansa up to refresh the file.")
 
 
 # claude's words that loosen, replace or move the new session's permission questions, tools, hooks, helpers or the

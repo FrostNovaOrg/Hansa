@@ -1155,7 +1155,7 @@ def status(desk: Desk) -> dict:
                                                                         r.get("name") or ""))
                   for r in followers] if hearing else [],
         "coordinator_start": "" if hearing else up.coordinator_line(desk),  # what hansa up does about the session
-        "old_rules": up.old_rules_line(desk),  # the desk's session settings are an older hansa's
+        "old_rules": up.old_rules_line(desk),  # the desk's settings differ from this hansa's, and a coordinator start refreshes them
         "start_words": up.unasked_line(desk),  # the recorded start switches permission questions off
         "card_note": up.card_note(desk),  # the recorded session's folder does not load the card (the desk's CLAUDE.md)
         "unreached": alert.coordinator_lines(desk, s),  # the coordinator alert's cases that hold now
