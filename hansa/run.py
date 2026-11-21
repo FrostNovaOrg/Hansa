@@ -439,11 +439,13 @@ VERIFY_TASK = """Find out, by running things, whether task {id} does what it ask
    - Run the project's whole check at most once, at the end, and only if you need to.
 2. Read the code only to decide what to run and to explain what you saw.
 3. For text or documentation, compare what it says with the code it describes.
-
+"""
+# How a verification ends: after the task and its worker's report, so that hansa's words come last
+VERIFY_END = """## Your report and verdict
 Report what you ran and what happened (the command and the lines that matter); then, for each
 thing the task asked, whether it holds, holds with notes, does not hold or is unsure, with that evidence; then
 anything the change does that the task did not ask for and each part no test watches. End with
-exactly one of these lines:
+exactly one of these lines, as your report's last line:
 VERDICT: holds, with notes
 VERDICT: holds
 VERDICT: does not hold
