@@ -456,6 +456,39 @@ def without_settings(words: list, settings) -> list:
     return out
 
 
+def notify_replay_words(desk: Desk, words: list, folder: str) -> list:
+    """Keep a notify start stable across launches: the launcher makes a fresh mod copy, and repeated
+    single-value allow pairs of the same spelling grant the same permission."""
+    from . import plugin
+
+    mod_dir = Path(os.path.realpath(plugin.home(desk)))
+    end = words.index("--") if "--" in words else len(words)
+    out, seen, i = [], set(), 0
+    while i < end:
+        word = words[i]
+        name, eq, value = word.partition("=")
+        after = i + 1
+        if name == "--plugin-dir":
+            if not eq and after < end:
+                value = words[after]
+                after += 1
+            # Resolve through existing parents even when cleanup has already deleted the copy.
+            if value and mod_dir in Path(os.path.realpath(os.path.join(folder, value))).parents:
+                i = after
+                continue
+        elif word in ("--allowed-tools", "--allowedTools") and after < end:
+            after += 1
+            if after == end or (words[after].startswith("-") and words[after] != "-"):
+                pair = (word, words[after - 1])
+                if pair in seen:
+                    i = after
+                    continue
+                seen.add(pair)
+        out.extend(words[i:after])
+        i = after
+    return out + words[end:]
+
+
 # -- the coordinator's turns: how each ended, written by its Stop and StopFailure hooks (hansa coordinator-turn) --
 TURNS_DIR = "coordinator-turns"
 # Claude Code's StopFailure error types; any other is kept as "unknown"
@@ -947,7 +980,7 @@ def record_coordinator(desk: Desk, clear: str, words: list) -> str:
 
 def record_session(desk: Desk, sess: dict, argv: list = None, folder: str = None, rules: list = None,
                    settings: str = None, sid: str = "", entrypoint: str = "") -> str:
-    """How a session hansa did not start began, for hansa up: its claude's exact arguments and folder, read from
+    """How a session hansa did not start began, for hansa up: its claude's replay arguments and folder, read from
     its process unless given (notify-launch gives its own), tmux, and the launch settings of this command's
     environment, which it has from the session. rules: the deny rules notify-launch starts it with (launch_rules),
     kept in the record, which so says the session has them, and left out of its arguments; settings: the --settings
@@ -957,7 +990,8 @@ def record_session(desk: Desk, sess: dict, argv: list = None, folder: str = None
     "claude-desktop" for the Claude desktop app (in_desktop). '' when recorded, else why not."""
     argv = proc_args(sess["pid"]) if argv is None else argv
     folder = proc_cwd(sess["pid"]) if folder is None else folder
-    words = without_settings(without_rules(unpicked(argv[1:]), rules or []), settings) if argv else []
+    words = notify_replay_words(desk, argv[1:], folder) if argv and folder else []
+    words = without_settings(without_rules(unpicked(words), rules or []), settings)
     env = start_env(desk, os.environ)
     conv = conversation_of(desk, sid, transcript_of(os.environ, sid)) if CONVERSATION_ID.fullmatch(sid or "") else \
         conversation_of(desk, picked(argv[1:]) if argv else UNKNOWN)
@@ -990,9 +1024,11 @@ def restart_plan(desk: Desk, rec: dict, conv: dict = None) -> dict:
         return {"cmd": cmd, "hand": cmd, "folder": str(desk.root), "words": words, "kind": "coordinator",
                 "conversation": conv}
     if rec.get("kind") == "notify" and argv and isinstance(rec.get("folder"), str):
-        claude = [argv[0], *resumed(argv[1:], pick_words(conv))]
-        return {"cmd": [hansa, *desk_words, LAUNCHER, *claude], "hand": claude, "folder": rec["folder"],
-                "words": argv[1:], "kind": "notify", "conversation": conv, "desktop": in_desktop(rec)}
+        folder = rec["folder"]
+        words = notify_replay_words(desk, argv[1:], folder)
+        claude = [argv[0], *resumed(words, pick_words(conv))]
+        return {"cmd": [hansa, *desk_words, LAUNCHER, *claude], "hand": claude, "folder": folder,
+                "words": words, "kind": "notify", "conversation": conv, "desktop": in_desktop(rec)}
     cmd = [hansa_command(), *desk_words, "coordinator"]  # a new desk's first start, so nothing to continue
     return {"cmd": cmd, "hand": cmd, "folder": str(desk.root), "words": [], "kind": "", "conversation": {"how": "new"}}
 

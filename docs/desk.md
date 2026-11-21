@@ -1353,7 +1353,7 @@ refused.
   it runs in tmux, and the launch variables listed above.
 - A session hansa did not start (in a folder of its owner's, with its own
   `CLAUDE.md` and memory) saves its start when it runs `hansa notify on`: the
-  exact argument list of its claude process (the `CLAUDE_PID` process; read
+  replay arguments of its claude process (the `CLAUDE_PID` process; read
   through sysctl on macOS, `/proc/PID/cmdline` on Linux), that process's
   folder, the tmux server and session (`TMUX` and `TMUX_PANE` reach the command
   from the session), and the launch variables of the command's own
@@ -1412,6 +1412,16 @@ then holds only that and the session's process, so `hansa up` starts no older
 command and says why; only a session already recorded keeps its record when a
 later `hansa notify on` cannot read it. As root on an account's desk nothing
 is saved: root writes nothing there, and `hansa up` runs as the account.
+
+When recording or replaying a `hansa notify on` start, hansa drops
+`--plugin-dir` paths under this desk's mod directory, including deleted
+copies. Relative paths are resolved from the session's launch folder. The
+launcher makes a fresh copy when the mod can load. Hansa keeps the first
+occurrence of each repeated single-value `--allowed-tools` or
+`--allowedTools` pair, counting the two spellings separately. External
+plugin paths, allow lists with multiple values and words after `--` are
+preserved. The first `hansa up` from an older record applies the same cleanup
+before launching the session.
 
 Claude Code loads the card (the desk's `CLAUDE.md`) only for a session started
 in the desk or below it, or one whose `CLAUDE.md` imports it. So
