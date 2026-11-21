@@ -2366,7 +2366,7 @@ def _detail_lines(desk: Desk, r: dict, show: bool = False) -> list:
     if r.get("watch"):
         out.append(f"watch: {r['watch']} [{r.get('watch_timeout_min', 90)} min]; {watch_text(r)}")
         tail = _output_tail(desk, r, watch=True) if show else (r.get("watch_run") or {}).get("tail", [])[-5:]
-        out += [f"| {x}" for x in tail]
+        out += [f"| {Desk.display_text(x, width=None)}" for x in tail]
     out.append(checked_text(r))
     out += push_lines(r)
     if r.get("state") == "waiting":
@@ -2375,9 +2375,9 @@ def _detail_lines(desk: Desk, r: dict, show: bool = False) -> list:
     if r.get("state") == "forbidden":
         out += hits_text(r.get("hits", [])).splitlines()
     if show:
-        out += [f"| {x}" for x in _output_tail(desk, r)]
+        out += [f"| {Desk.display_text(x, width=None)}" for x in _output_tail(desk, r)]
     elif r.get("state") in ("done", "failed", "stopped"):
-        out += [f"| {x}" for x in (r.get("tail") or [])[-5:]]
+        out += [f"| {Desk.display_text(x, width=None)}" for x in (r.get("tail") or [])[-5:]]
     if r.get("state") == "failed" and not show:
         out.append(f"more: hansa release --show {r['id']}")
     return out
