@@ -19002,7 +19002,7 @@ def save():'''))
                     # The gate also reads git itself: a saved file list must not mask that read.
                     with self.subTest(read="diff"):
                         self.assertEqual(_release_files_touched(self.repo, {**m, "files": []},
-                                                               self.desk.settings()["lanes"]["a"]), [name])
+                                                               self.desk.settings()), ([name], ["a"]))
                     for flags in ([], ["--despite-check"]):
                         with self.subTest(flags=flags):
                             said = self.refused("merge", tid, *flags)
@@ -48170,7 +48170,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         # the repository has no remote: where it sends is no address, and the settings that choose one
         self.assertEqual(entry, {"lane": "a", "target": "default", "repo": str(self.repo.resolve()), "base": "main",
                                  "command": f"touch {out}", "after": "", "push_to": {},
-                                 "push_config": push_record(self.repo, "main")["push_config"]})
+                                 "push_config": push_record(self.repo, "main")["push_config"], "release_files": ""})
         self.assertEqual(public_settings(self.desk)["release_unmatched"], [])
 
         def asked():
@@ -49354,7 +49354,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                     tid = desk.new_task("Move release tool", lane="a")
                     desk.update(tid, state="merged", merged=fixed_now - 86400, base=base, head=head, files=files)
                     from hansa.cli import _release_files_touched
-                    self.assertEqual(_release_files_touched(self.repo, desk.meta(tid), ln), ["tools/x.sh"])
+                    self.assertEqual(_release_files_touched(self.repo, desk.meta(tid), desk.settings()),
+                                     (["tools/x.sh"], ["a"]))
                 if row == 12:
                     # A check on another execution lane and a verification do not supply m's timings.
                     for lane, kind, ran_on in (("a", "task", "a"), ("b", "verify", "m")):
@@ -51273,6 +51274,106 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(self.settle(d, self.desk.meta(tid)["verify"])["verdict"], "holds")
         self.assertIn(f"{tid} merged into main", self.hansa("merge", tid))
         self.assertEqual(self.desk.meta(tid)["state"], "merged")
+
+    def sibling_lane_task(self, name, **lane):
+        """Lane b, a copy of lane a without release_files (lane: its other fields); a finished task on it that
+        changes the file name."""
+        self.hansa("lane", "add", "b", "--like", "a")
+        s = self.desk.settings()
+        s["lanes"]["b"].pop("release_files", None)
+        s["lanes"]["b"].update(env={"FAKE_HELLO": name, "FAKE_VERDICT": "holds"}, **lane)
+        self.assertEqual(self.desk.save_settings(s), [])
+        m = self.settle(Dispatcher(self.desk), self.desk.new_task("Change a file", lane="b"))
+        self.assertEqual((m["state"], m["lane"]), ("done", "b"), m)
+        return m["id"]
+
+    def test_a_merge_waits_for_a_verification_when_another_lane_on_its_base_lists_the_file(self):
+        from hansa.cli import _release_files_touched
+        self.hansa("lane", "set", "a", "release_files", "tools/release.sh")
+        tid = self.sibling_lane_task("tools/release.sh")
+        self.assertNotIn("release_files", self.desk.settings()["lanes"]["b"])
+        self.assertEqual(_release_files_touched(self.repo, self.desk.meta(tid), self.desk.settings()),
+                         (["tools/release.sh"], ["a"]))
+        for extra in ([], ["--despite-check"]):
+            said = self.refused("merge", tid, *extra)
+            self.assertIn("lane a's", said)
+            self.assertIn("release_files", said)
+            self.assertIn("which lane b merges into too", said)
+            self.assertIn("tools/release.sh", said)
+            self.assertIn(f"hansa verify {tid}", said)
+        self.assertEqual(self.desk.meta(tid)["state"], "done")
+        self.hansa("verify", tid)
+        self.assertEqual(self.settle(Dispatcher(self.desk), self.desk.meta(tid)["verify"])["verdict"], "holds")
+        self.assertIn(f"{tid} merged into main", self.hansa("merge", tid))
+
+    def test_another_lanes_release_files_on_another_base_do_not_hold_a_merge(self):
+        from hansa.cli import _release_files_touched
+        self.hansa("lane", "set", "a", "release_files", "tools/release.sh")
+        self.git_out("branch", "other")
+        self.git_out("checkout", "-q", "other")
+        tid = self.sibling_lane_task("tools/release.sh", base="other")
+        self.assertEqual(_release_files_touched(self.repo, self.desk.meta(tid), self.desk.settings()), ([], []))
+        said = self.hansa("merge", tid)
+        self.assertIn(f"{tid} merged into other", said)
+        self.assertEqual(self.desk.meta(tid)["state"], "merged")
+
+    def test_a_change_of_release_files_is_recorded_and_shown_on_the_page(self):
+        from hansa.web import _events
+        out = self.hansa("lane", "set", "a", "release_files", "build.sh tools/release.sh")
+        self.assertIn("release_files", out)
+        self.assertIn("Tell the principal, in the conversation", out)
+        out = self.hansa("lane", "set", "a", "release_files", "tools/release.sh build.sh")  # another order
+        self.assertNotIn("Tell the principal", out)
+        self.assertEqual([e["new"] for e in self.events("lane_command_changed")], [["build.sh", "tools/release.sh"]])
+        out = self.hansa("lane", "set", "a", "release_files", "none")
+        self.assertIn("Tell the principal, in the conversation", out)
+        self.assertNotIn("stops the principal's ticks", out)  # nothing was ticked
+        # as the page asks for its recent lane changes, newest first
+        shown = _events(self.desk, 20, "lane_command_changed,lane_network_changed,lane_write_changed,lane_allow_changed")
+        self.assertEqual([(e["lane"], e["field"], e["old"], e["new"]) for e in shown],
+                         [("a", "release_files", ["tools/release.sh", "build.sh"], []),
+                          ("a", "release_files", [], ["build.sh", "tools/release.sh"])])
+        self.assertIn("release_files:T.f_release_files",
+                      (Path(__file__).resolve().parent.parent / "hansa" / "ui.html").read_text())
+        # a new lane with a list is recorded as well
+        self.hansa("lane", "add", "b", "--like", "a", "--release-files", "deploy.sh")
+        self.assertEqual([(e["lane"], e["field"], e["old"], e["new"]) for e in self.events("lane_command_changed")][-1],
+                         ("b", "release_files", [], ["deploy.sh"]))
+
+    def test_a_tick_lapses_when_an_entry_leaves_the_release_files_of_its_repository_and_base(self):
+        from hansa import release
+        self.with_targets(ship="true")
+        self.hansa("lane", "add", "b", "--like", "a")
+        self.hansa("lane", "set", "b", "release_files", "build.sh tools/release.sh")
+        self.tick_targets("ship")
+        [entry] = self.desk.settings()["releases_without_asking"]
+        self.assertEqual(entry["release_files"], "build.sh tools/release.sh")  # lane b's list, on lane a's base
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+        self.hansa("lane", "set", "b", "release_files", "tools/release.sh build.sh")  # another order
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+        self.hansa("lane", "set", "a", "release_files", "deploy.sh tools/release.sh")  # added, on the other lane
+        self.hansa("lane", "set", "b", "release_files", "tools/release.sh build.sh pom.xml")  # one added
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+        out = self.hansa("lane", "set", "b", "release_files", "build.sh pom.xml")  # lane a still lists it
+        self.assertNotIn("stops the principal's ticks", out)
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+        out = self.hansa("lane", "set", "b", "release_files", "none")
+        self.assertIn("stops the principal's ticks of a/ship counting", out)
+        s = self.desk.settings()
+        self.assertFalse(release.lane_listed(s, "a", "ship"))
+        self.assertEqual(release.tick_lapsed(s, "a", "ship"),
+                         "the principal's tick lapsed: its release files changed since the list was saved")
+        self.tick_targets("ship")  # ticked again, it counts
+        self.assertEqual(self.desk.settings()["releases_without_asking"][0]["release_files"],
+                         "deploy.sh tools/release.sh")
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+        # a tick saved before ticks recorded release files stops counting once, while the base has some
+        s = self.desk.settings()
+        s["releases_without_asking"][0].pop("release_files")
+        self.desk.settings_path.write_text(json.dumps(s))
+        self.assertEqual(release.tick_lapsed(self.desk.settings(), "a", "ship"),
+                         "the principal's tick lapsed: the list did not record the release files of its repository "
+                         "and base branch; tick the target again")
 
     def test_release_files_are_copied_by_like_and_shown_by_explain_with_advice_when_missing(self):
         out = self.hansa("lane", "add", "b", "--like", "a", "--release-files", "pom.xml **/pom.xml")
@@ -61503,7 +61604,7 @@ else:
         [entry] = self.desk.settings()["releases_without_asking"]
         self.assertEqual(entry, {"lane": "a", "target": "test", "repo": str(self.repo.resolve()), "base": "main",
                                  "command": f"touch {test}", "after": "", "push_to": {},
-                                 "push_config": push_record(self.repo, "main")["push_config"]})
+                                 "push_config": push_record(self.repo, "main")["push_config"], "release_files": ""})
         said = self.refused("release", "a", "now")
         self.assertIn("lane a has 2 release targets (push, test); say which: hansa release a TARGET", said)
         told = self.hansa("release", "a", "test", "for", "the", "demo")
@@ -61778,7 +61879,7 @@ else:
         [entry] = self.desk.settings()["releases_without_asking"]
         self.assertEqual(entry, {"lane": "a", "target": "prod", "repo": str(self.repo.resolve()), "base": "main",
                                  "command": "true", "after": "test", "push_to": {},
-                                 "push_config": push_record(self.repo, "main")["push_config"]})
+                                 "push_config": push_record(self.repo, "main")["push_config"], "release_files": ""})
         self.assertTrue(release.lane_listed(self.desk.settings(), "a", "prod"))
         self.hansa("lane", "target", "a", "prod", "--after", "none")
         self.assertFalse(release.lane_listed(self.desk.settings(), "a", "prod"))

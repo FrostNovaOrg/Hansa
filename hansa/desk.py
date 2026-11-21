@@ -99,17 +99,21 @@ HIDDEN_BY = "workers_may_not_read_added"
 ALERTED = ("release_asked", "release_waits", "release_ended", "release_void", "release_forbidden", "release_stopped",
            "ask", "sandbox_held", "sandbox_ready", "disk_low", "disk_ok", "provider_credit", "provider_model")
 # What the principal's list of releases without asking records of each lane's release target, as the page saves
-# it: {lane, target, repo, base, command, watch?, after, fixed?, outside?, push_to, push_config} (outside: named
-# outside files and hashes; push_to and push_config: where git push sends from the repository, push_record;
+# it: {lane, target, repo, base, command, watch?, after, fixed?, outside?, push_to, push_config, release_files}
+# (outside: named outside files and hashes; push_to and push_config: where git push sends from the repository,
+# push_record;
 # after: the target it must follow, "" for none; fixed: "yes"
 # for a target that runs from a fixed checkout, left out for one that runs in the repository); a target goes out without asking only while it still has
 # all of them. An entry saved before targets had names holds {lane, repo, base, release}: the lane's unnamed target
 # and its command; an entry without after or fixed counts only for a target that must follow none and runs in the
 # repository
-LISTED_AS = ("repo", "base", "command", "watch", "after", "fixed", "push_config")
+# release_files: the entries of every lane that merges into the same repository and base, sorted and joined by
+# spaces (shared_release_files); a tick lapses when one of them is taken out, not when one is added
+LISTED_AS = ("repo", "base", "command", "watch", "after", "fixed", "push_config", "release_files")
 LISTED_KEYS = ("lane", "target", *LISTED_AS, "release", "outside", "push_to")
 MAX_TARGETS = 20  # named release targets on one lane
 MAX_RELEASE_FILES = 100  # paths or globs on one lane's release_files
+MAX_LISTED_FILES = 1_000_000  # characters of the release_files a tick records, every lane on its base together
 TARGET_FIELDS = ("command", "timeout_min", "after", "fixed", "after_merge_min", "about", "watch", "watch_timeout_min")
 # a lane's forms for the messages hansa writes into its repository; unset, hansa's own (task_message, merge_message)
 MESSAGE_FIELDS = ("commit_message", "merge_message")
@@ -1784,6 +1788,30 @@ def release_files_in(files, patterns) -> list:
     return [f for f in dict.fromkeys(files) if f and any(r.fullmatch(f) for r in pats)]
 
 
+def lane_place(ln) -> tuple | None:
+    """The repository (resolved) and base branch a lane merges into; None for a lane without a repository."""
+    if not isinstance(ln, dict) or not isinstance(ln.get("repo"), str):
+        return None
+    return str(Path(ln["repo"]).expanduser().resolve()), str(ln.get("base") or "main")
+
+
+def release_files_by_lane(lanes: dict, ln) -> dict:
+    """The release_files of every lane that merges into the same repository and base as ln, by lane name; lanes
+    without any are left out."""
+    at = lane_place(ln)
+    if at is None or not isinstance(lanes, dict):
+        return {}
+    return {name: [x for x in other["release_files"] if isinstance(x, str) and x]
+            for name, other in sorted(lanes.items())
+            if isinstance(other, dict) and isinstance(other.get("release_files"), list) and other["release_files"]
+            and lane_place(other) == at}
+
+
+def shared_release_files(lanes: dict, ln) -> list:
+    """Every entry of release_files on ln's repository and base, whichever lane lists it, sorted, each once."""
+    return sorted({x for files in release_files_by_lane(lanes, ln).values() for x in files})
+
+
 def lane_targets(ln) -> dict:
     """A lane's release targets, by name: its named ones (targets), or else its release command as its one unnamed
     target, named ""; each {command, timeout_min?, after?}. Empty when it has neither."""
@@ -1909,7 +1937,8 @@ def _listed_ok(x) -> bool:
     return (isinstance(x, dict) and set(x) <= set(LISTED_KEYS) and isinstance(x.get("lane"), str)
             and bool(NAME.match(x["lane"])) and isinstance(x.get("target", ""), str)
             and (x.get("target", "") == "" or bool(NAME.match(x["target"])))
-            and all(isinstance(x.get(k, ""), str) and len(x.get(k, "")) <= 4000 for k in (*LISTED_AS, "release"))
+            and all(isinstance(x.get(k, ""), str) and len(x.get(k, "")) <= (MAX_LISTED_FILES if k == "release_files"
+                                                                          else 4000) for k in (*LISTED_AS, "release"))
             and isinstance(x.get("outside", []), list)
             and all(isinstance(f, dict) and set(f) <= {"path", "sha256", "why", "why_zh"}
                     and isinstance(f.get("path"), str) and all(isinstance(v, str) for v in f.values())
@@ -2007,10 +2036,11 @@ def push_changed(then: dict, now: dict, base: str, since: tuple) -> tuple:
     return "", ""
 
 
-def listed_as(ln: dict | None, target: str = "") -> dict:
+def listed_as(ln: dict | None, target: str = "", lanes: dict | None = None) -> dict:
     """What the principal's list of releases without asking records of a lane's release target when the page saves
     it: the lane's repository and base branch, the target's command and outside files, the target it must follow
-    ('' for none; all empty when there is no such lane) and where git push sends from the repository (push_record)."""
+    ('' for none; all empty when there is no such lane), where git push sends from the repository (push_record) and
+    the release_files of every lane (lanes: all of them) on that repository and base."""
     if not isinstance(ln, dict) or not isinstance(ln.get("repo"), str):
         return {"repo": "", "base": "", "command": "", "after": ""}
     t = lane_targets(ln).get(target or "default", {})
@@ -2021,7 +2051,8 @@ def listed_as(ln: dict | None, target: str = "") -> dict:
             **({"watch": t["watch"]} if t.get("watch") else {}),
             **({"fixed": "yes"} if t.get("fixed") else {}),
             **({"outside": files} if files else {}),
-            **push_record_now(ln["repo"], base)}
+            **push_record_now(ln["repo"], base),
+            "release_files": " ".join(shared_release_files(lanes if isinstance(lanes, dict) else {}, ln))}
 
 
 def listed_key(entry) -> tuple:
@@ -2048,7 +2079,7 @@ def record_listed(listed, lanes: dict, before=()) -> list:
             lane, target = listed_key(x)
             if isinstance(x, str):  # a new tick by lane name; an old saved bare name is kept above
                 target = "default"
-            x = {"lane": lane, "target": target, **listed_as(lanes.get(lane), target)}
+            x = {"lane": lane, "target": target, **listed_as(lanes.get(lane), target, lanes)}
         out.append(x)
     return out
 
@@ -2087,7 +2118,7 @@ def listed_mismatch(s: dict, entry, zh: bool = False, now_as: dict | None = None
     if not entry.get("repo"):
         return f"保存清单时工作线 {lane} 还不在工作台上" if zh else f"lane {lane} was not on the desk when the list was saved"
     if now_as is None:
-        now_as = listed_as(ln, target)
+        now_as = listed_as(ln, target, s.get("lanes"))
     # an entry saved without after (before hansa recorded it) stands for a target that must follow none
     then = {**entry, "command": entry.get("command", entry.get("release", ""))}
     changed = [what for k, what in (("repo", ("repository", "仓库")), ("base", ("base branch", "基础分支")),
@@ -2096,6 +2127,9 @@ def listed_mismatch(s: dict, entry, zh: bool = False, now_as: dict | None = None
                                     ("after", ("order (the target it must follow)", "顺序（它要跟在哪个发布目标之后）")),
                                     ("fixed", ("way it runs (--fixed)", "运行方式（--fixed）")))
                if then.get(k, "") != now_as.get(k, "")]
+    # an entry taken out of release_files (of any lane on this repository and base) lapses it; one added does not
+    if set(str(entry.get("release_files", "")).split()) - set(str(now_as.get("release_files", "")).split()):
+        changed.append(("release files", "发布文件"))
     if not changed:
         files = now_as.get("outside", [])
         if "outside" not in entry and any(f.get("sha256") for f in files):
@@ -2108,6 +2142,10 @@ def listed_mismatch(s: dict, entry, zh: bool = False, now_as: dict | None = None
         if "push_config" not in entry:
             return ("清单没有记录它发往哪里；请重新勾选" if zh else
                     "the list did not record where it sends; tick the target again")
+        if "release_files" not in entry and now_as.get("release_files"):
+            return ("清单没有记录这个仓库和基础分支的发布文件；请重新勾选" if zh else
+                    "the list did not record the release files of its repository and base branch; "
+                    "tick the target again")
         return push_changed(entry, now_as, now_as.get("base", ""), ("the list was saved", "保存清单"))[zh]
     return (f"保存清单之后它的{'和'.join(w[1] for w in changed)}变了" if zh else
             f"its {' and '.join(w[0] for w in changed)} changed since the list was saved")
@@ -4105,7 +4143,7 @@ def public_settings(desk: Desk) -> dict:
                   "gone": target not in lane_targets(s.get("lanes", {}).get(lane)),
                   "was": str(x.get("command", x.get("release", ""))) if isinstance(x, dict) else ""}
                  for x in listed if isinstance(x, (str, dict)) for lane, target in [listed_key(x)]
-                 for observed in [listed_as(s.get("lanes", {}).get(lane), target)]
+                 for observed in [listed_as(s.get("lanes", {}).get(lane), target, s.get("lanes"))]
                  for why in [listed_mismatch(s, x, now_as=observed)] if why]
     from . import alert_push, alert_services
     problems = validate(s, desk.root, page=True, mailbox_key=mailbox_key)
