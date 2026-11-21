@@ -69,9 +69,10 @@ from collections import deque
 from pathlib import Path
 from typing import NamedTuple
 
-from . import outside, without_session
+from . import outside
 from .desk import (WRITE_FILE, Desk, _is_int, forbidden_exceptions_ok, forbidden_pattern, lane_targets, merge_targets_problem, listed_key,
-                   listed_mismatch, now, read_json, target_name, write_json, write_text)
+                   listed_mismatch, now, plain_git, push_changed, push_record, push_text, read_json, target_name, git_env,
+                   write_json, write_text)
 from .run import (LOOK_LIMIT, SWEEP_GRACE, CannotLook, _state, alive, git, git_settings, group_running, has_ended, leader,
                   oom_begin, oom_result, oom_text,
                   run_running, save_stopped, serve_step, recording_start, retry_start_failure,
@@ -380,6 +381,7 @@ class _OutgoingBasis(NamedTuple):
     tracked: str
     remotes: list
     refs: dict
+    push: dict  # where git push sends from the repository now: desk.push_record
 
 
 def _tracked_head(repo, remote: str, branch: str, refs: dict) -> str:
@@ -392,21 +394,29 @@ def _tracked_head(repo, remote: str, branch: str, refs: dict) -> str:
                if entry.startswith(prefix)]
     if fetches not in ([f"refs/heads/*:refs/remotes/{remote}/*"], [f"refs/heads/{branch}:{ref}"]):
         return ""
-    if _git_bytes(repo, "remote", "get-url", "--", remote) != _git_bytes(repo, "remote", "get-url", "--push", "--all", "--", remote):
+    if plain_git(repo, "remote", "get-url", "--", remote) != plain_git(repo, "remote", "get-url", "--push", "--all", "--", remote):
         return ""
     return refs[ref]
 
 
 def _outgoing_basis(repo, base: str = "", command: str = "", prev: dict | None = None) -> _OutgoingBasis:
-    """Snapshot the tracking refs so all readers check the same commits even across a fetch."""
+    """Snapshot the tracking refs so all readers check the same commits even across a fetch. The target's last
+    release is a starting point only while where it sends is where that release sent (the remote it names, or every
+    remote when the command names none); while it is, so is a tracking ref fetched since."""
     remotes = [name for name in _git_bytes(repo, "remote").split("\n") if name]
     tracking = _git_bytes(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes")
     refs = {ref: sha for sha, ref in (line.split(" ", 1) for line in tracking.split("\n") if line)}
+    push = push_record(repo, base)
     since = prev["commit"] if prev and prev.get("command") == command and _has_commit(repo, prev["commit"]) else ""
     destination = outside.push_branch(command, base) if prev else None
     if not destination or destination[0] not in remotes:
-        return _OutgoingBasis(since, None, "", remotes, refs)
-    return _OutgoingBasis(since, destination, _tracked_head(repo, *destination, refs), remotes, refs)
+        if prev and "push_to" in prev and prev["push_to"] != push["push_to"]:
+            since = ""
+        return _OutgoingBasis(since, None, "", remotes, refs, push)
+    if prev and "push_to" in prev and prev["push_to"].get(destination[0]) != push["push_to"].get(destination[0]):
+        # what the last release sent, and the tracking ref, are of another address: everything goes out
+        return _OutgoingBasis("", destination, "", remotes, refs, push)
+    return _OutgoingBasis(since, destination, _tracked_head(repo, *destination, refs), remotes, refs, push)
 
 
 def _revisions(commit: str, excluded) -> list:
@@ -1091,6 +1101,7 @@ def _record(desk: Desk, s: dict, lane: str, a: dict, basis: _OutgoingBasis, key:
          "by": by, "since": since, "since_release": prev["id"] if prev and since else None,
          **({"previous_release": prev["id"]} if prev else {}),
          **({"push_destination": ":".join(basis.destination)} if basis.destination else {}),
+         "push_to": basis.push["push_to"], "push_config": basis.push["push_config"],
          "count": len(commits), "checked": checked, "scanned": key, "commits": commits[:MOST_COMMITS],
          **({"remote_counts": remote_counts} if remote_counts else {}),
          "direct": directs[:MOST_COMMITS], "direct_count": len(directs),
@@ -1153,7 +1164,12 @@ def stale_both(desk: Desk, s: dict, r: dict) -> tuple:
     if path:
         return (f"outside file {path} changed since the release was asked",
                 f"仓库外的文件 {path} 在请求发布之后变了")
+    if "push_config" not in r:
+        return ("the request did not record where it sends; ask again", "请求没有记录它发往哪里；请重新请求")
     try:
+        why = push_changed(r, push_record(ln["repo"], r["base"]), r["base"], ("it was asked", "请求"))
+        if why[0]:
+            return why
         tip = git("rev-parse", "--verify", f"refs/heads/{r['base']}^{{commit}}", cwd=r["repo"])
         why = repository_input(r.get("command") or "", ln["repo"], r["commit"], bool(r.get("fixed")))
         if why[0]:
@@ -1695,8 +1711,10 @@ def _launch(desk: Desk, r: dict, token: str, cwd) -> subprocess.Popen:
 
 
 def command_env(r: dict) -> dict:
-    """The desk account's environment for both commands of a release, without an agent's session."""
-    env = {**without_session(os.environ), "HANSA_RELEASE": str(r["id"]), "HANSA_RELEASE_COMMIT": r["commit"],
+    """The desk account's environment for both commands of a release, without an agent's session and without any
+    GIT_ variable (desk.git_env): where git sends and how it logs in is the repository's own config's to say
+    (core.sshCommand, say), as hansa read it when the release was asked."""
+    env = {**git_env(), "HANSA_RELEASE": str(r["id"]), "HANSA_RELEASE_COMMIT": r["commit"],
            "HANSA_RELEASE_TARGET": r.get("target") or "", "HANSA_RELEASE_REPO": r["repo"]}
     for k in ("HANSA_TASK", "HANSA_MERGING"):
         env.pop(k, None)
@@ -2287,6 +2305,11 @@ def direct_lines(r: dict) -> list:
     return out
 
 
+def push_lines(r: dict) -> list:
+    """Where git push sent from the repository when the release was asked, as recorded (none for an older request)."""
+    return [f"push addresses: {push_text(r['push_to'])}"] if isinstance(r.get("push_to"), dict) else []
+
+
 def runs_text(t: dict, zh: bool = False) -> str:
     """Which way a target (or a release of it) runs, in words."""
     if t.get("fixed"):
@@ -2345,6 +2368,7 @@ def _detail_lines(desk: Desk, r: dict, show: bool = False) -> list:
         tail = _output_tail(desk, r, watch=True) if show else (r.get("watch_run") or {}).get("tail", [])[-5:]
         out += [f"| {x}" for x in tail]
     out.append(checked_text(r))
+    out += push_lines(r)
     if r.get("state") == "waiting":
         out += outside.lines(r)
     out += direct_lines(r)
@@ -2491,7 +2515,7 @@ def page_rows(desk: Desk, s: dict, tasks=None) -> list:
                                      "answered",
                                      "started", "reason", "void", "exit", "problem", "count", "commits", "files", "files_count",
                                      "named", "hits", "ended", "without_asking", "since_release", "remote_counts", "fixed",
-                                     "push_destination", "previous_release",
+                                     "push_destination", "push_to", "previous_release",
                                      "stop_asked", "stopped_by", "stop_reason", "answered_by", "channel",
                                      "outside", "outside_folders")}
         if r.get("watch"):

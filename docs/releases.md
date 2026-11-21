@@ -54,7 +54,11 @@ names that release and says it was asked to run again. These remarks appear in t
 not in the alert.
 When the command still matches, the range starts after the target's last released commit.
 After a target's first release, an explicit push to a named remote and branch also leaves out commits in
-that branch's local tracking ref. A changed command with an unknown destination uses the first-release range.
+that branch's local tracking ref. Each request records where git push sends from the repository (every
+remote's push addresses, without a user name or password, and a fingerprint of its `remote.*`, `url.*`,
+`push.*` and `branch.<base>.*` settings), and the page, the ask and `hansa release` show the addresses.
+When the remote's push address is no longer the one the last release recorded, neither that release nor
+the tracking ref is a starting point: every commit counts. A changed command with an unknown destination uses the first-release range.
 When that range has two or more remotes, including for a `--fixed` target,
 every base commit missing from at least one remote's tracking branches is counted, shown,
 scanned and checked for direct commits, even if another remote already has it;
@@ -77,7 +81,8 @@ Refuse. Release takes one tap; the optional refusal reason and Refuse sit
 together on a separate row. A target the principal ticks as released without asking (each one
 on its own) needs no answer while the lane's repository and base branch, the
 target's command and watch command, the target it must follow (its `--after`, or none) and
-whether it is `--fixed` are what they were when the list was saved, and while the desk is not paused: a
+whether it is `--fixed` are what they were when the list was saved, and where git push sends from the
+repository (as a request records it) has not changed, and while the desk is not paused: a
 change to any of them, `--after` dropped or changed included, unticks it
 until the principal takes it back in (the page's button that takes changed
 entries back in as they are now, or unticking and ticking it again, then
@@ -122,13 +127,14 @@ code: the page alone answers. The principal's alert command must not keep the al
 text anywhere the coordinator can read it (a file, a log, a chat history):
 the code in it approves a release. No lane may be named `yes` or `no`, as
 those words begin the answer. hansa serve runs the
-command only then, and only while the base branch and the command are still
+command only then, and only while the base branch, the command and where git push sends are still
 what the principal saw (else the request is void and the coordinator asks
 again; when the lane or its target was removed, the message says to set it
 again first, with the command, before asking again): in the lane's
 repository at that commit, as the desk's account,
 outside the sandbox (it needs the account's logins and network), with
-hansa's own environment (not the lane's env), the target's time limit as its
+hansa's own environment (not the lane's env) without any `GIT_` variable: a setting git needs there,
+such as how ssh logs in, belongs in the repository's own config (`core.sshCommand`, say), the target's time limit as its
 limit, its output kept without keys in `.hansa/releases/` (the daily trim keeps
 the last 256 KB once it ended over 30 days ago). One release at a
 time per repository. A release that runs in the repository holds it: none
@@ -176,7 +182,7 @@ Set `hansa lane target L NAME --watch "<command>"` to check the pushed commit
 after the release command exits 0; `--watch none` removes it. The watch runs
 outside the repository's queue: merges and later releases go ahead, and each
 release keeps its own watch. hansa runs it outside the sandbox, with its own
-environment and `HANSA_RELEASE_COMMIT`, `HANSA_RELEASE_TARGET` and
+environment (without any `GIT_` variable) and `HANSA_RELEASE_COMMIT`, `HANSA_RELEASE_TARGET` and
 `HANSA_RELEASE_REPO`, from that release's checkout of the commit (a fixed target
 keeps its working folder until the watch ends; other targets get a checkout for
 the watch). `--watch-minutes N` sets a separate limit, default 90 minutes

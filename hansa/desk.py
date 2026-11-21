@@ -44,9 +44,10 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
-from . import outside
+from . import outside, without_session
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 ANSWER_WORDS = ("yes", "no")  # hansa release yes|no ID CODE is an answer, so no lane takes these names
@@ -98,14 +99,15 @@ HIDDEN_BY = "workers_may_not_read_added"
 ALERTED = ("release_asked", "release_waits", "release_ended", "release_void", "release_forbidden", "release_stopped",
            "ask", "sandbox_held", "sandbox_ready", "disk_low", "disk_ok", "provider_credit", "provider_model")
 # What the principal's list of releases without asking records of each lane's release target, as the page saves
-# it: {lane, target, repo, base, command, watch?, after, fixed?, outside?} (outside: named outside files and hashes;
+# it: {lane, target, repo, base, command, watch?, after, fixed?, outside?, push_to, push_config} (outside: named
+# outside files and hashes; push_to and push_config: where git push sends from the repository, push_record;
 # after: the target it must follow, "" for none; fixed: "yes"
 # for a target that runs from a fixed checkout, left out for one that runs in the repository); a target goes out without asking only while it still has
 # all of them. An entry saved before targets had names holds {lane, repo, base, release}: the lane's unnamed target
 # and its command; an entry without after or fixed counts only for a target that must follow none and runs in the
 # repository
-LISTED_AS = ("repo", "base", "command", "watch", "after", "fixed")
-LISTED_KEYS = ("lane", "target", *LISTED_AS, "release", "outside")
+LISTED_AS = ("repo", "base", "command", "watch", "after", "fixed", "push_config")
+LISTED_KEYS = ("lane", "target", *LISTED_AS, "release", "outside", "push_to")
 MAX_TARGETS = 20  # named release targets on one lane
 MAX_RELEASE_FILES = 100  # paths or globs on one lane's release_files
 TARGET_FIELDS = ("command", "timeout_min", "after", "fixed", "after_merge_min", "about", "watch", "watch_timeout_min")
@@ -1911,22 +1913,115 @@ def _listed_ok(x) -> bool:
             and isinstance(x.get("outside", []), list)
             and all(isinstance(f, dict) and set(f) <= {"path", "sha256", "why", "why_zh"}
                     and isinstance(f.get("path"), str) and all(isinstance(v, str) for v in f.values())
-                    for f in x.get("outside", [])))
+                    for f in x.get("outside", []))
+            and push_to_ok(x.get("push_to", {})))
+
+
+def push_to_ok(push_to) -> bool:
+    """A recorded push_to: {remote: [address, ...]}, as push_record gives it."""
+    return (isinstance(push_to, dict) and len(push_to) <= 100
+            and all(isinstance(k, str) and len(k) <= 400 and isinstance(v, list) and len(v) <= 100
+                    and all(isinstance(a, str) and len(a) <= 4000 for a in v) for k, v in push_to.items()))
+
+
+def git_env() -> dict:
+    """The environment a release's commands run in, and hansa reads where they send with: the account's, without an
+    agent's session and without any GIT_ variable, so the repository's own config (and the account's global and
+    system config) decide alone."""
+    return {k: v for k, v in without_session(os.environ).items() if not k.startswith("GIT_")}
+
+
+def plain_git(repo, *args) -> str:
+    """git's output in repo as a release command's git sees it (git_env); raises RuntimeError when it fails."""
+    r = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=str(repo), env=git_env(),
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    if r.returncode:
+        raise RuntimeError(f"git {' '.join(args[:2])} failed: {r.stderr.decode('utf-8', 'replace').strip()[:300]}")
+    return r.stdout.decode("utf-8", "replace")
+
+
+def without_userinfo(address: str) -> str:
+    """A push address without a user name or password: https://user:token@host/r.git is https://host/r.git, and
+    user@host:r.git is host:r.git; a path is left as it is."""
+    if "://" in address:
+        try:
+            parts = urllib.parse.urlsplit(address)
+            if "@" in parts.netloc:
+                return urllib.parse.urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+            return address
+        except ValueError:
+            scheme, _, rest = address.partition("://")
+            host, slash, path = rest.partition("/")
+            return f"{scheme}://{host.rpartition('@')[2]}{slash}{path}"
+    head = address.split("/", 1)[0]
+    if "@" in head and ":" in head[head.rindex("@"):]:  # scp-like: [user[:password]@]host:path
+        return address[head.rindex("@") + 1:]
+    return address
+
+
+PUSH_SETTINGS = ("remote.", "url.", "push.")
+
+
+def push_record(repo, base: str = "") -> dict:
+    """Where git push sends from the repository, read as a release command's git reads it (git_env: no GIT_
+    variable): {push_to: for each remote, the addresses git remote get-url --push --all gives (pushurl, insteadOf
+    and pushInsteadOf applied), without user names or passwords; push_config: a sha256 of the remote.*, url.*,
+    push.* and branch.<base>.* settings from every config file git reads, which choose them}. Raises RuntimeError
+    when git cannot read them."""
+    keys = (*PUSH_SETTINGS, *((f"branch.{base}.",) if base else ()))
+    settings = [entry for entry in plain_git(repo, "config", "--null", "--list").split("\0")
+                if entry.split("\n", 1)[0].startswith(keys)]
+    push_to = {}
+    for remote in (name for name in plain_git(repo, "remote").split("\n") if name):
+        push_to[remote] = [without_userinfo(a) for a in
+                           plain_git(repo, "remote", "get-url", "--push", "--all", "--", remote).split("\n") if a]
+    return {"push_to": push_to, "push_config": hashlib.sha256("\0".join(settings).encode()).hexdigest()}
+
+
+def push_record_now(repo, base: str = "") -> dict:
+    """push_record, or {push_to: {}, push_config: ''} when git cannot read it (which never matches a record)."""
+    try:
+        return push_record(repo, base)
+    except (RuntimeError, OSError):
+        return {"push_to": {}, "push_config": ""}
+
+
+def push_text(push_to: dict) -> str:
+    """Where each remote sends, in one line: 'origin https://host/r.git; mirror /srv/m.git'."""
+    return "; ".join(f"{remote} {', '.join(addresses) or '(no address)'}"
+                     for remote, addresses in sorted(push_to.items())) or "(no remote)"
+
+
+def push_changed(then: dict, now: dict, base: str, since: tuple) -> tuple:
+    """('', '') while where a release sends is as recorded in then (push_to, push_config); otherwise why not, in
+    English and Chinese. since: (English, Chinese) of when it was recorded ('the list was saved', say)."""
+    if not now.get("push_config"):
+        return ("where it sends cannot be read now", "现在读不出它发往哪里")
+    if then.get("push_to") != now["push_to"]:
+        where = push_text(now["push_to"])
+        return (f"where it sends changed since {since[0]}: now {where}", f"{since[1]}之后它发往的地址变了：现在是 {where}")
+    if then.get("push_config") != now["push_config"]:
+        names = f"remote.*, url.*, push.* or branch.{base}.*"
+        return (f"the git settings that choose where it sends ({names}) changed since {since[0]}",
+                f"{since[1]}之后决定它发往哪里的 git 设置（{names}）变了")
+    return "", ""
 
 
 def listed_as(ln: dict | None, target: str = "") -> dict:
     """What the principal's list of releases without asking records of a lane's release target when the page saves
-    it: the lane's repository and base branch, the target's command and outside files, and the target it must follow
-    ('' for none; all empty when there is no such lane)."""
+    it: the lane's repository and base branch, the target's command and outside files, the target it must follow
+    ('' for none; all empty when there is no such lane) and where git push sends from the repository (push_record)."""
     if not isinstance(ln, dict) or not isinstance(ln.get("repo"), str):
         return {"repo": "", "base": "", "command": "", "after": ""}
     t = lane_targets(ln).get(target or "default", {})
     files = outside.inspect(t.get("command") or "", ln["repo"])["outside"]
-    return {"repo": str(Path(ln["repo"]).expanduser().resolve()), "base": str(ln.get("base") or "main"),
+    base = str(ln.get("base") or "main")
+    return {"repo": str(Path(ln["repo"]).expanduser().resolve()), "base": base,
             "command": str(t.get("command") or ""), "after": str(t.get("after") or ""),
             **({"watch": t["watch"]} if t.get("watch") else {}),
             **({"fixed": "yes"} if t.get("fixed") else {}),
-            **({"outside": files} if files else {})}
+            **({"outside": files} if files else {}),
+            **push_record_now(ln["repo"], base)}
 
 
 def listed_key(entry) -> tuple:
@@ -2008,8 +2103,12 @@ def listed_mismatch(s: dict, entry, zh: bool = False, now_as: dict | None = None
             return (f"清单没有记录仓库外的文件 {path}；请重新勾选" if zh else
                     f"the list did not record the outside file {path}; tick the target again")
         path = outside.changed(entry.get("outside", []), files)
-        return ((f"保存清单之后仓库外的文件 {path} 变了" if zh else
-                 f"outside file {path} changed since the list was saved") if path else "")
+        if path:
+            return f"保存清单之后仓库外的文件 {path} 变了" if zh else f"outside file {path} changed since the list was saved"
+        if "push_config" not in entry:
+            return ("清单没有记录它发往哪里；请重新勾选" if zh else
+                    "the list did not record where it sends; tick the target again")
+        return push_changed(entry, now_as, now_as.get("base", ""), ("the list was saved", "保存清单"))[zh]
     return (f"保存清单之后它的{'和'.join(w[1] for w in changed)}变了" if zh else
             f"its {' and '.join(w[0] for w in changed)} changed since the list was saved")
 

@@ -43,7 +43,7 @@ git_env.apply()
 import hansa  # noqa: E402
 from hansa import account, alert, alert_services, alert_bark, alert_http, alert_push, cli, cost, menu, notify, plugin, up, views  # noqa: E402
 from hansa.cli import init_desk, main  # noqa: E402
-from hansa.desk import Desk, now, public_settings, read_json, validate, write_json, write_problems  # noqa: E402
+from hansa.desk import Desk, now, public_settings, push_record, read_json, validate, write_json, write_problems  # noqa: E402
 from hansa.run import (Dispatcher, provider_problem, text_only,  # noqa: E402
                        waiting_reason)
 from hansa.web import start_web  # noqa: E402
@@ -48167,8 +48167,10 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.with_release(f"touch {out}")
         self.assertEqual(self.page_save(lambda s: s.update(releases_without_asking=["a"])), {"ok": True, "problems": []})
         [entry] = self.desk.settings()["releases_without_asking"]
+        # the repository has no remote: where it sends is no address, and the settings that choose one
         self.assertEqual(entry, {"lane": "a", "target": "default", "repo": str(self.repo.resolve()), "base": "main",
-                                 "command": f"touch {out}", "after": ""})
+                                 "command": f"touch {out}", "after": "", "push_to": {},
+                                 "push_config": push_record(self.repo, "main")["push_config"]})
         self.assertEqual(public_settings(self.desk)["release_unmatched"], [])
 
         def asked():
@@ -51564,7 +51566,236 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(self.git_out("rev-parse", "public/main"), head)
         self.assertNotEqual(self.git_out("rev-parse", "mirror/main"), head)
         self.assertIn("note.txt: private falcon", self.refused("release", "a", "ship"))
-        self.assertEqual([release.get(self.desk, rid)["checked"] for rid in (2, 3)], [1, 1])
+        # public now pushes to the mirror's address, not the one release #1 recorded: neither release #1 nor the
+        # tracking ref is a starting point, so both commits on main are checked
+        self.assertEqual([release.get(self.desk, rid)["checked"] for rid in (2, 3)], [1, 2])
+
+    def other_server(self, name="other"):
+        """An empty bare repository no remote names yet: another server a remote can be pointed at."""
+        path = self.tmp / f"{name}.git"
+        self.git_out("init", "--bare", "-q", "-b", "main", str(path))
+        return path
+
+    def test_a_tick_stops_counting_when_its_remote_gets_another_address(self):
+        from hansa import release
+        self.add_release_remote("origin")
+        other = self.other_server()
+        self.with_targets(ship="git push origin main")
+        self.tick_targets("ship")
+        self.hansa("release", "a", "ship")
+        r = release.releases(self.desk)[-1]
+        self.assertEqual(r["state"], "approved")
+        self.git_out("remote", "set-url", "origin", str(other))
+        s = self.desk.settings()
+        self.assertFalse(release.lane_listed(s, "a", "ship"))
+        lapsed = release.tick_lapsed(s, "a", "ship")
+        self.assertIn("where it sends changed since the list was saved", lapsed)
+        self.assertIn(f"origin {other}", lapsed)
+        [u] = public_settings(self.desk)["release_unmatched"]
+        self.assertIn("where it sends changed since the list was saved", u["why"])
+        self.assertIn(f"origin {other}", u["why_zh"])
+        Dispatcher(self.desk).tick()  # the approved request goes back to waiting for the principal's yes
+        self.assertEqual(release.get(self.desk, r["id"])["state"], "waiting")
+        self.assertEqual(self.git_out("--git-dir", str(other), "for-each-ref"), "")  # nothing was pushed
+        self.hansa("release", "a", "ship")
+        self.assertEqual(release.releases(self.desk)[-1]["state"], "waiting")
+        self.tick_targets("ship")  # ticked again: it counts, with the new address
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+
+    def test_a_request_is_void_when_where_it_sends_changes_before_it_runs(self):
+        from hansa import release
+        self.add_release_remote("origin")
+        origin = self.git_out("remote", "get-url", "origin")
+        other = self.other_server()
+        self.with_targets(ship="git push origin main")
+        changes = {"pushurl": ("remote.origin.pushurl", str(other)),
+                   "insteadOf": (f"url.{other}.insteadOf", origin),
+                   "pushInsteadOf": (f"url.{other}.pushInsteadOf", origin)}
+        for name, (key, value) in changes.items():
+            for at in ("answer", "start"):
+                with self.subTest(change=name, at=at):
+                    self.hansa("release", "a", "ship")
+                    r = release.releases(self.desk)[-1]
+                    self.assertEqual((r["state"], r["push_to"]), ("waiting", {"origin": [origin]}))
+                    if at == "start":
+                        self.assertEqual(release.answer(self.desk, r["id"], True, "", r["commit"], r["command"]),
+                                         {"ok": True})
+                    self.git_out("config", key, value)
+                    try:
+                        if at == "answer":
+                            said = release.answer(self.desk, r["id"], True, "", r["commit"], r["command"])
+                            self.assertFalse(said["ok"])
+                        else:
+                            self.assertIsNone(release.start(self.desk, r["id"]))
+                    finally:
+                        self.git_out("config", "--unset", key)
+                    v = release.get(self.desk, r["id"])
+                    self.assertEqual(v["state"], "void")
+                    self.assertIn(f"where it sends changed since it was asked: now origin {other}", v["void"])
+                    self.assertIn(f"origin {other}", v["void_zh"])
+        self.assertEqual(self.git_out("--git-dir", str(other), "for-each-ref"), "")
+
+    def test_a_request_records_and_shows_where_it_sends_without_a_user_name_or_password(self):
+        from hansa import release
+        from hansa.desk import without_userinfo
+        self.git_out("remote", "add", "origin", "https://someone:tok3n-x9@example.invalid/team/r.git")
+        self.git_out("remote", "add", "mirror", "ssh://git@example.invalid:2222/m.git")
+        self.git_out("config", "--add", "remote.mirror.pushurl", "pusher:pw-x9@example.invalid:m.git")
+        self.git_out("config", "--add", "remote.mirror.pushurl", str(self.tmp / "a@b" / "m.git"))
+        self.with_targets(ship="git push origin main")
+        self.tick_targets("ship")
+        asked = self.hansa("release", "a", "ship")
+        r = release.releases(self.desk)[-1]
+        where = {"mirror": ["example.invalid:m.git", str(self.tmp / "a@b" / "m.git")],
+                 "origin": ["https://example.invalid/team/r.git"]}
+        self.assertEqual((r["state"], r["push_to"]), ("approved", where))  # nothing changed: the tick counts
+        [entry] = self.desk.settings()["releases_without_asking"]
+        self.assertEqual(entry["push_to"], where)
+        line = f"push addresses: mirror example.invalid:m.git, {self.tmp / 'a@b' / 'm.git'}; " \
+               "origin https://example.invalid/team/r.git"
+        listed = self.hansa("release")
+        for text in (asked, listed):
+            self.assertIn(line, text)
+        [row] = views.status(self.desk)["releases"]
+        self.assertEqual(row["push_to"], where)
+        for text in (asked, listed, json.dumps(row), self.desk.settings_path.read_text(),
+                     (self.desk.state_dir / "releases.json").read_text()):
+            self.assertNotIn("tok3n-x9", text)
+            self.assertNotIn("pw-x9", text)
+        self.assertEqual(release.stale(self.desk, self.desk.settings(), r), "")
+        self.assertEqual(without_userinfo("ssh://git@example.invalid:2222/m.git"), "ssh://example.invalid:2222/m.git")
+        self.assertEqual(without_userinfo("git@example.invalid:o/r.git"), "example.invalid:o/r.git")
+        self.assertEqual(without_userinfo("/srv/a@b/r.git"), "/srv/a@b/r.git")
+        # after a release, one with another command line to the same remote names it, and its address beside it
+        release.change(self.desk, r["id"], lambda x: {"state": "done", "ended": now()})
+        self.with_targets(ship="git push -q origin main")
+        self.assertIn("going to origin:main (https://example.invalid/team/r.git)", self.hansa("release", "a", "ship"))
+
+    def test_a_remote_pointed_elsewhere_after_a_fetch_counts_and_scans_every_commit(self):
+        from hansa import release
+        self.add_release_remote("origin")
+        old = self.commit_in_repo("old.txt", "private falcon\n")
+        self.with_targets(ship="git push origin main")
+        self.tick_targets("ship")
+        self.hansa("release", "a", "ship")
+        self.assertEqual(self.settle_release(Dispatcher(self.desk), 1)["state"], "done")
+        self.commit_in_repo("new.txt", "clean\n")
+        self.git_out("fetch", "-q", "origin")
+        self.assertEqual(self.git_out("rev-parse", "origin/main"), old)
+        self.git_out("remote", "set-url", "origin", str(self.other_server()))
+        self.forbid("falcon")
+        said = self.refused("release", "a", "ship")
+        self.assertIn("old.txt: private falcon", said)  # sent before, but not to this address
+        r = release.get(self.desk, 2)
+        every = int(self.git_out("rev-list", "--count", "main"))
+        self.assertEqual((r["state"], r["count"], r["checked"], r["since"]), ("forbidden", every, every, ""))
+        self.assertGreater(every, 1)
+
+    def test_a_bare_push_stops_counting_when_only_the_setting_that_chooses_its_remote_changes(self):
+        from hansa import release
+        self.add_release_remote("origin")
+        self.add_release_remote("mirror")
+        self.with_targets(ship="git push")  # names no remote: git's settings choose it
+        self.hansa("release", "a", "ship")
+        waiting = release.releases(self.desk)[-1]
+        self.assertEqual(waiting["state"], "waiting")
+        self.tick_targets("ship")
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+        addresses = waiting["push_to"]
+        self.git_out("config", "remote.pushDefault", "mirror")  # no address changes, only which remote is used
+        self.assertEqual(release.push_record(self.repo, "main")["push_to"], addresses)
+        settings = "the git settings that choose where it sends (remote.*, url.*, push.* or branch.main.*) changed"
+        s = self.desk.settings()
+        self.assertFalse(release.lane_listed(s, "a", "ship"))
+        self.assertIn(f"{settings} since the list was saved", release.tick_lapsed(s, "a", "ship"))
+        [u] = public_settings(self.desk)["release_unmatched"]
+        self.assertIn(f"{settings} since the list was saved", u["why"])
+        said = release.answer(self.desk, waiting["id"], True, "", waiting["commit"], waiting["command"])
+        self.assertFalse(said["ok"])
+        v = release.get(self.desk, waiting["id"])
+        self.assertEqual(v["state"], "void")
+        self.assertIn(f"{settings} since it was asked", v["void"])
+        self.assertIn("branch.main.*", v["void_zh"])
+        self.git_out("config", "--unset", "remote.pushDefault")  # as it was when ticked: the tick counts again
+        s = self.desk.settings()
+        self.assertTrue(release.lane_listed(s, "a", "ship"))
+        self.assertEqual(public_settings(self.desk)["release_unmatched"], [])
+
+    def test_a_bare_push_pointed_elsewhere_after_a_release_counts_and_scans_every_commit(self):
+        from hansa import release
+        self.add_release_remote("origin")
+        old = self.commit_in_repo("old.txt", "private falcon\n")
+        self.with_targets(ship="git push")  # names no remote
+        self.hansa("release", "a", "ship")
+        first = release.releases(self.desk)[-1]
+        self.assertEqual((first["commit"], set(first["push_to"])), (old, {"origin"}))
+        release.change(self.desk, first["id"], lambda x: {"state": "done", "ended": now()})  # it went out
+        self.commit_in_repo("new.txt", "clean\n")
+        self.git_out("remote", "set-url", "origin", str(self.other_server()))
+        self.forbid("falcon")
+        said = self.refused("release", "a", "ship")
+        self.assertIn("old.txt: private falcon", said)  # sent before, but not to this address
+        r = release.releases(self.desk)[-1]
+        every = int(self.git_out("rev-list", "--count", "main"))
+        self.assertGreater(every, 2)
+        self.assertEqual((r["state"], r["count"], r["checked"], r["since"]), ("forbidden", every, every, ""))
+
+    def test_the_release_commands_run_without_git_variables(self):
+        from hansa import release
+        seen = self.tmp / "env.txt"
+        self.with_targets(ship=f"env > {seen}", watched="true")
+        self.hansa("lane", "target", "a", "watched", "--watch", f"env > {seen}.watch")
+        given = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url.x.insteadOf", "GIT_CONFIG_VALUE_0": "y",
+                 "GIT_CONFIG_PARAMETERS": "'core.x'='y'", "GIT_SSH_COMMAND": "ssh -i nowhere", "GIT_EDITOR": "true"}
+        with unittest.mock.patch.dict(os.environ, given):
+            env = release.command_env({"id": 1, "commit": "c", "repo": str(self.repo)})
+            self.assertEqual([k for k in env if k.startswith("GIT_")], [])
+            self.assertEqual(env["HANSA_RELEASE"], "1")
+            d = Dispatcher(self.desk)
+            for rid, target in ((1, "ship"), (2, "watched")):
+                self.hansa("release", "a", target)
+                r = release.get(self.desk, rid)
+                self.assertTrue(release.answer(self.desk, rid, True, "", r["commit"], r["command"])["ok"])
+                self.assertEqual(self.settle_release(d, rid)["state"], "done")
+            end = time.time() + 60
+            while time.time() < end and release.watch_open(release.get(self.desk, 2)):
+                d.tick()
+                time.sleep(0.1)
+            self.assertEqual(release.get(self.desk, 2)["watch_run"]["state"], "passed")
+        for path in (seen, Path(f"{seen}.watch")):
+            names = [x.split("=", 1)[0] for x in path.read_text().splitlines() if "=" in x]
+            self.assertIn("HANSA_RELEASE", names)
+            self.assertEqual([n for n in names if n.startswith("GIT_")], [])
+        docs = (Path(__file__).resolve().parent.parent / "docs" / "releases.md").read_text()
+        self.assertIn("core.sshCommand", docs)
+
+    def test_a_tick_or_request_without_where_it_sends_stops_counting_once(self):
+        from hansa import release
+        from hansa.desk import listed_as
+        self.add_release_remote("origin")
+        self.with_targets(ship="git push origin main")
+        s = self.desk.settings()
+        older = {k: v for k, v in listed_as(s["lanes"]["a"], "ship").items() if k not in ("push_to", "push_config")}
+        s["releases_without_asking"] = [{"lane": "a", "target": "ship", **older}]  # as an older hansa saved it
+        self.desk.settings_path.write_text(json.dumps(s))
+        s = self.desk.settings()
+        self.assertFalse(release.lane_listed(s, "a", "ship"))
+        self.assertEqual(release.tick_lapsed(s, "a", "ship"),
+                         "the principal's tick lapsed: the list did not record where it sends; tick the target again")
+        self.hansa("release", "a", "ship")
+        r = release.releases(self.desk)[-1]
+        self.assertEqual(r["state"], "waiting")
+        rs = release.releases(self.desk)  # a request an older hansa recorded: without where it sends
+        for x in rs:
+            x.pop("push_to"), x.pop("push_config")
+        release._write(self.desk, rs)
+        said = release.answer(self.desk, r["id"], True, "", r["commit"], r["command"])
+        self.assertFalse(said["ok"])
+        self.assertIn("the request did not record where it sends; ask again", release.get(self.desk, r["id"])["void"])
+        self.tick_targets("ship")  # ticked again, it records where it sends and counts
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+        self.hansa("release", "a", "ship")
+        self.assertEqual(release.releases(self.desk)[-1]["state"], "approved")
 
     def test_legacy_approved_release_is_rescanned_for_its_changed_push_command(self):
         from hansa import release
@@ -51723,7 +51954,13 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             proc.wait(timeout=30)
             release.finish(self.desk, r["id"])
         self.assertIsNone(proc)
+        # a new remote is a change in where it sends: the yes is void, and asked again it is scanned anew
         r = release.get(self.desk, r["id"])
+        self.assertEqual((r["state"], r["checked"]), ("void", 0))
+        self.assertIn(f"where it sends changed since it was asked: now mirror {self.tmp / 'mirror'}; "
+                      f"public {self.tmp / 'public'}", r["void"])
+        self.refused("release", "a")
+        r = release.releases(self.desk)[-1]
         self.assertEqual((r["state"], r["checked"]), ("forbidden", 2))
         self.assertEqual(r["hits"][0]["where"], "b.txt")
 
@@ -61085,8 +61322,9 @@ else:
         out = self.tmp / "ran.txt"
         s = self.desk.settings()
         s["lanes"]["a"]["release"] = f"echo x >> {out}"
+        # as a page before targets saved it, with where it sends (a tick without it lapses for that alone)
         s["releases_without_asking"] = [{"lane": "a", "repo": str(self.repo.resolve()), "base": "main",
-                                         "release": f"echo x >> {out}"}]  # as a page before targets saved it
+                                         "release": f"echo x >> {out}", **push_record(self.repo, "main")}]
         self.desk.settings_path.write_text(json.dumps(s))
         saved = self.desk.settings_path.read_bytes()
         events = self.desk.events_path.read_bytes()
@@ -61118,8 +61356,9 @@ else:
         s = self.desk.settings()
         command = "true"
         s["lanes"]["a"].update(release=command, max_turns=300)
+        # with where it sends, as hansa records it now: a tick without it lapses for that reason alone
         old_tick = {"lane": "a", "target": "", "repo": str(self.repo.resolve()), "base": "main",
-                    "command": command, "after": ""}
+                    "command": command, "after": "", **push_record(self.repo, "main")}
         s["releases_without_asking"] = [old_tick]
         self.desk.settings_path.write_text(json.dumps(s))
         before = self.desk.settings_path.read_bytes()
@@ -61186,7 +61425,9 @@ else:
         from hansa import release
         s = self.desk.settings()
         s["lanes"]["a"].update(release="true", targets={"prod": {"command": "false"}})
-        old_tick = {"lane": "a", "repo": str(self.repo.resolve()), "base": "main", "command": "true"}
+        # with where it sends, as hansa records it now: a tick without it lapses for that reason alone
+        old_tick = {"lane": "a", "repo": str(self.repo.resolve()), "base": "main", "command": "true",
+                    **push_record(self.repo, "main")}
         named_tick = {**old_tick, "target": "prod", "command": "false"}
         s["releases_without_asking"] = [old_tick, named_tick]
         self.desk.settings_path.write_text(json.dumps(s))
@@ -61261,7 +61502,8 @@ else:
         self.tick_targets("test")
         [entry] = self.desk.settings()["releases_without_asking"]
         self.assertEqual(entry, {"lane": "a", "target": "test", "repo": str(self.repo.resolve()), "base": "main",
-                                 "command": f"touch {test}", "after": ""})
+                                 "command": f"touch {test}", "after": "", "push_to": {},
+                                 "push_config": push_record(self.repo, "main")["push_config"]})
         said = self.refused("release", "a", "now")
         self.assertIn("lane a has 2 release targets (push, test); say which: hansa release a TARGET", said)
         told = self.hansa("release", "a", "test", "for", "the", "demo")
@@ -61535,7 +61777,8 @@ else:
         self.tick_targets("prod")
         [entry] = self.desk.settings()["releases_without_asking"]
         self.assertEqual(entry, {"lane": "a", "target": "prod", "repo": str(self.repo.resolve()), "base": "main",
-                                 "command": "true", "after": "test"})
+                                 "command": "true", "after": "test", "push_to": {},
+                                 "push_config": push_record(self.repo, "main")["push_config"]})
         self.assertTrue(release.lane_listed(self.desk.settings(), "a", "prod"))
         self.hansa("lane", "target", "a", "prod", "--after", "none")
         self.assertFalse(release.lane_listed(self.desk.settings(), "a", "prod"))
@@ -61606,7 +61849,7 @@ else:
         from hansa import release
         self.with_targets(test="true", prod=("true", {"after": "test"}))
         s = self.desk.settings()
-        at = {"repo": str(self.repo.resolve()), "base": "main", "command": "true"}
+        at = {"repo": str(self.repo.resolve()), "base": "main", "command": "true", **push_record(self.repo, "main")}
         s["releases_without_asking"] = [{"lane": "a", "target": "test", **at}, {"lane": "a", "target": "prod", **at}]
         self.desk.settings_path.write_text(json.dumps(s))  # as the page saved it before it recorded after
         self.assertEqual(public_settings(self.desk)["problems"], [])
