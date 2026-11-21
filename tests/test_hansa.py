@@ -42934,6 +42934,18 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         for text in (listed, shown):
             self.assertNotIn("\x1b", text)
 
+    def test_verification_gaps_show_and_all_write_a_mark_why_escapes_as_text(self):
+        _, vid = self.gaps_verification("## Notes\n- A gap.")
+        nid = f"{vid}.1"
+        with unittest.mock.patch.dict(os.environ, {"HANSA_ROLE": "coordinator"}):
+            self.hansa("gaps", "mark", nid, "later", "because \x1b[31mred\x1b[0m")
+        shown = self.hansa("gaps", "show", nid)
+        listed = self.hansa("gaps", "--all")
+        self.assertIn("why: because \\x1b[31mred\\x1b[0m", shown.splitlines())
+        self.assertIn("[later] because \\x1b[31mred\\x1b[0m", listed)
+        for text in (shown, listed):
+            self.assertNotIn("\x1b", text)
+
     def test_verification_gaps_marked_notes_show_their_mark_and_no_mark_command(self):
         tid, vid = self.gaps_verification("## Notes\n- A gap.")
         nid = f"{vid}.1"
@@ -47928,10 +47940,19 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
 
     def test_changelog_writes_an_escaped_sentence_on_one_line(self):
         self.with_release("true")
-        tid = self.changelog_task("Changelog: Adds \x1b[31mred\x1b[0m text.")
+        tid = self.changelog_task('Changelog: Has \x1b[31mred\x1b[0m, a · dot and a "q".')
         out = self.hansa("changelog", "a")
-        self.assertIn(f"- Adds \\x1b[31mred\\x1b[0m text. ({tid})", out.splitlines())
+        self.assertIn(f'- Has \\x1b[31mred\\x1b[0m, a · dot and a "q". ({tid})', out.splitlines())
         self.assertNotIn("\x1b", out)
+
+    def test_changelog_keeps_a_middle_dot_and_a_double_quote_as_written(self):
+        self.with_release("true")
+        tid = self.changelog_task('Changelog: Has a · dot and a "q"')
+        direct = self.changelog_commit('Direct · "q" change', self.git_out("rev-parse", "HEAD"))
+        self.git_out("update-ref", "refs/heads/main", direct)
+        out = self.hansa("changelog", "a")
+        self.assertIn(f'- Has a · dot and a "q" ({tid})', out.splitlines())
+        self.assertIn(f'- [no task] Direct · "q" change ({direct[:7]})', out.splitlines())
 
     def test_changelog_writes_an_escaped_commit_subject_on_one_line(self):
         self.with_release("true")
@@ -61075,6 +61096,38 @@ else if (ask === "task-steps")'''))
         self.assertEqual(self.settle_release(Dispatcher(self.desk), 1)["state"], "done")
         for text in (self.hansa("release", "--show", "1"), self.hansa("release")):
             self.assertIn("| start\\x1b[31mred\\x1b[0m end", text)
+            self.assertNotIn("\x1b", text)
+
+    def test_release_show_and_list_keep_a_middle_dot_in_output_tails_as_written(self):
+        self.with_targets(push="printf 'a · b\\n'")
+        self.tick_targets("push")
+        self.hansa("release", "a", "push")
+        self.assertEqual(self.settle_release(Dispatcher(self.desk), 1)["state"], "done")
+        for text in (self.hansa("release", "--show", "1"), self.hansa("release")):
+            self.assertIn("| a · b", text)
+            self.assertNotIn('| "a - b"', text)
+
+    def test_release_show_and_list_write_a_watch_tail_as_written(self):
+        self.hansa("lane", "target", "a", "push", "true", "--watch",
+                   "printf 'watch · \\033[31mred\\033[0m\\n'")
+        self.tick_targets("push")
+        self.hansa("release", "a", "push")
+        d = Dispatcher(self.desk)
+        self.assertEqual(self.settle_release(d, 1)["state"], "done")
+        self.assertEqual(self.settle_watch(d, 1)["state"], "passed")
+        for text in (self.hansa("release", "--show", "1"), self.hansa("release")):
+            self.assertIn("| watch · \\x1b[31mred\\x1b[0m", text)
+            self.assertNotIn("\x1b", text)
+
+    def test_release_direct_commit_subject_writes_escapes_as_text(self):
+        self.with_targets(push="true")
+        direct = self.changelog_commit("Direct \x1b[31mred\x1b[0m change", self.git_out("rev-parse", "HEAD"))
+        self.git_out("update-ref", "refs/heads/main", direct)
+        self.tick_targets("push")
+        self.hansa("release", "a", "push")
+        self.assertEqual(self.settle_release(Dispatcher(self.desk), 1)["state"], "done")
+        for text in (self.hansa("release", "--show", "1"), self.hansa("release")):
+            self.assertIn(f"  {direct[:10]} Direct \\x1b[31mred\\x1b[0m change", text)
             self.assertNotIn("\x1b", text)
 
     def test_release_show_and_list_outside_warning_only_while_waiting(self):

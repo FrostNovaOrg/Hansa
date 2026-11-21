@@ -139,8 +139,9 @@ def show(desk: Desk, nid: str) -> str:
     mark = n.get("mark") or {}
     stamp = lambda at: time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(at))
     note = Desk.display_text(n["text"], indent="  ", width=None)
+    why = Desk.display_text(mark.get("why", ""), width=None) if mark else "—"
     return (f"{nid} · task {n['task']}: {n['title']}\nkept: {stamp(n['kept'])}\n"
-            + f"mark: {mark.get('kind', 'not marked')}\nwhy: {mark.get('why', '—')}\n"
+            + f"mark: {mark.get('kind', 'not marked')}\nwhy: {why}\n"
             + (f"by: {mark['by']}\nmarked: {stamp(mark['at'])}\n" if mark else "")
             + f"\nnote:\n{note}" + ("" if mark else "\n" + _mark_command(nid)))
 
@@ -153,7 +154,8 @@ def list_text(desk: Desk, include_marked=False) -> str:
             continue
         line = f"{n['id']}  {n['task']}  {Desk.display_text(n['text'].splitlines()[0], width=160)}"
         if include_marked:
-            line += f"  [{mark.get('kind', 'not marked')}]" + (f" {mark['why']}" if mark else "")
+            line += f"  [{mark.get('kind', 'not marked')}]" + (
+                f" {Desk.display_text(mark.get('why', ''), width=None)}" if mark else "")
         lines.append(line)
         if not mark:
             lines.append(_mark_command(n["id"]))

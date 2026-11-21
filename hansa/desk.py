@@ -3833,20 +3833,21 @@ class Desk:
 
     @staticmethod
     def display_text(text: str, *, indent: str | None = None, width: int | None = 200,
-                     strip_escapes: bool = False) -> str:
+                     strip_escapes: bool = False, as_written: bool = False) -> str:
         """Render one span for display, with control characters written out.
 
         With indent, keep line breaks as indented newlines and allow tabs. Width caps each displayed
         line before its indent. In one-line mode, quote spans containing a middle dot, which hansa
-        uses as a separator.
+        uses as a separator; with as_written keep one line as written instead: no quoting, a middle
+        dot, a double quote and a tab kept, and its control characters and line breaks written out.
         Setup and check output can also omit terminal sequences. Redact keys before calling this.
         """
         if strip_escapes:
             text = ESCAPES.sub("", text)
-        table = _DISPLAY_CHARS if indent is None else _DISPLAY_BLOCK_CHARS
+        table = _DISPLAY_CHARS if indent is None and not as_written else _DISPLAY_BLOCK_CHARS
 
         def line_text(line):
-            quoted = indent is None and "·" in line
+            quoted = indent is None and not as_written and "·" in line
             said = line.translate(table)
             if quoted:
                 said = said.replace('"', r'\"')
