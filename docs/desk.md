@@ -1732,7 +1732,14 @@ change that holds one. Earlier event-log entries are not rewritten when a key
 is saved; see the [redaction limits](releases.md#push-addresses-and-services).
 The coordinator's permission rules are hansa's: they are
 in the desk's `.claude/settings.json` and come up to date whenever the
-coordinator starts. The principal's own rules go in `.claude/settings.local.json`.
+coordinator starts. `hansa status` says in one line when the latest start
+record is `hansa coordinator`'s and the file's hansa command rules differ from
+this version's, with what to do: after the recorded session ends, `hansa
+coordinator` or `hansa up` refreshes the file. A later start recorded by `hansa
+notify on` or started by `hansa up` through its launcher refreshes nothing, and
+reads the file only when it runs in the desk, so the line is not shown for it,
+nor for a desk with no start record. The principal's own rules go in
+`.claude/settings.local.json`.
 The coordinator creates and edits files under the desk's `notes/` without
 asking (its plan and findings; how it keeps them short is at the end of
 [The daily clear](#the-daily-clear)); everything else it edits asks as before,

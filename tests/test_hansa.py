@@ -4199,6 +4199,10 @@ class CoordinatorUpTest(unittest.TestCase):
     SESS = {"pid": 4242, "start": "boot:77"}
     KEY = "sk-desk-secret-123456"
     IDENTITY = "session-identity-0123456789"
+    # up.old_rules_line's line, as hansa status shows it
+    OLD_RULES = ("The hansa command permissions in the desk's .claude/settings.json differ from this version's. "
+                 "After the recorded session ends, start the coordinator with hansa coordinator or hansa up to "
+                 "refresh the file.")
 
     def test_up_separates_new_desks_and_prints_their_own_attach_commands(self):
         from hansa import up
@@ -5789,6 +5793,8 @@ class CoordinatorUpTest(unittest.TestCase):
         from hansa import up
         mine = self.desk.root / ".claude" / "settings.json"
         mine.parent.mkdir(exist_ok=True)
+        start = self.desk.state_dir / "coordinator-start.json"
+        write_json(start, {"kind": "coordinator", "words": [], "folder": str(self.desk.root)})
         current = cli.permissions(self.desk)
         for allow, said in ((["Bash(hansa:*)"], True),  # as an older hansa wrote it
                             ([*current["allow"], "Bash(hansa:*)"], True),  # the new rules beside the wide one
@@ -5801,16 +5807,91 @@ class CoordinatorUpTest(unittest.TestCase):
                 line = up.old_rules_line(self.desk)
                 status = views.status_text(views.status(self.desk))
                 if said:
-                    self.assertIn("settings from an older hansa", line)
-                    self.assertIn("start it again with hansa coordinator", line)
+                    self.assertEqual(line, self.OLD_RULES)
                     self.assertIn(line, status.splitlines())
                 else:
                     self.assertEqual(line, "")
-                    self.assertNotIn("settings from an older hansa", status)
+                    self.assertNotIn(self.OLD_RULES, status)
         # hansa coordinator's part in the desk writes the new rules: the line goes away
         write_json(mine, {"permissions": {"allow": ["Bash(hansa:*)"], "deny": []}})
-        self.assertTrue(up.old_rules_line(self.desk))
+        self.assertEqual(up.old_rules_line(self.desk), self.OLD_RULES)
         cli.coordinator_desk(self.desk, os.getuid())
+        self.assertEqual(up.old_rules_line(self.desk), "")
+        # a notify record, as after hansa up started the session from above the desk, says nothing of the file,
+        # which a session in the desk still reads: stale rules and no line
+        write_json(mine, {"permissions": {"allow": ["Bash(hansa:*)"], "deny": []}})
+        write_json(start, {"kind": "notify", "argv": ["claude"], "folder": str(self.tmp)})
+        self.assertEqual(up.old_rules_line(self.desk), "")
+        self.assertNotIn(self.OLD_RULES, views.status_text(views.status(self.desk)))
+
+    def test_status_says_no_old_settings_warning_for_a_notify_record_even_when_the_desk_file_is_stale(self):
+        from hansa import up
+        mine = self.desk.root / ".claude" / "settings.json"
+        mine.parent.mkdir(exist_ok=True)
+        write_json(mine, {"permissions": {"allow": ["Bash(hansa:*)"], "deny": []}})  # an older hansa's rules
+        start = self.desk.state_dir / "coordinator-start.json"
+        for folder in (str(self.tmp), str(self.desk.root)):  # from above the desk (as hansa up relaunches it), or in it
+            with self.subTest(folder=folder):
+                write_json(start, {"kind": "notify", "argv": ["claude"], "folder": folder})
+                self.assertEqual(up.old_rules_line(self.desk), "")
+                self.assertNotIn(self.OLD_RULES, views.status_text(views.status(self.desk)))
+
+    def test_status_says_no_old_settings_warning_without_a_coordinator_start_record(self):
+        from hansa import up
+        mine = self.desk.root / ".claude" / "settings.json"
+        mine.parent.mkdir(exist_ok=True)
+        write_json(mine, {"permissions": {"allow": ["Bash(hansa:*)"], "deny": []}})  # an older hansa's rules
+        start = self.desk.state_dir / "coordinator-start.json"
+        self.assertFalse(start.exists())
+        self.assertEqual(up.old_rules_line(self.desk), "")
+        for rec in ({"kind": "unrecorded", "why": "the arguments of its claude process cannot be read",
+                     "session": {"pid": 4242, "start": "boot:77"}},
+                    {"kind": "unrecorded", "why": "the folder of its claude process cannot be read",
+                     "session": {"pid": 4242, "start": "boot:77"}}):
+            with self.subTest(rec=rec):
+                write_json(start, rec)
+                self.assertEqual(up.old_rules_line(self.desk), "")
+                self.assertNotIn(self.OLD_RULES, views.status_text(views.status(self.desk)))
+
+    def test_status_says_the_old_settings_warning_for_a_coordinator_record_whose_rules_differ(self):
+        from hansa import up
+        mine = self.desk.root / ".claude" / "settings.json"
+        mine.parent.mkdir(exist_ok=True)
+        write_json(mine, {"permissions": {"allow": ["Bash(hansa:*)"], "deny": []}})  # an older hansa's rules
+        write_json(self.desk.state_dir / "coordinator-start.json",
+                   {"kind": "coordinator", "words": [], "folder": str(self.desk.root)})
+        line = up.old_rules_line(self.desk)
+        self.assertEqual(line, ("The hansa command permissions in the desk's .claude/settings.json differ from this "
+                                "version's. After the recorded session ends, start the coordinator with hansa "
+                                "coordinator or hansa up to refresh the file."))
+        self.assertIn(line, views.status_text(views.status(self.desk)).splitlines())
+
+    def test_status_says_no_old_settings_warning_for_a_coordinator_record_whose_rules_match(self):
+        from hansa import up
+        mine = self.desk.root / ".claude" / "settings.json"
+        mine.parent.mkdir(exist_ok=True)
+        write_json(mine, {"permissions": cli.permissions(self.desk)})
+        write_json(self.desk.state_dir / "coordinator-start.json",
+                   {"kind": "coordinator", "words": [], "folder": str(self.desk.root)})
+        self.assertEqual(up.old_rules_line(self.desk), "")
+        self.assertNotIn(self.OLD_RULES, views.status_text(views.status(self.desk)))
+
+    def test_status_says_the_old_settings_warning_by_the_latest_start_record_when_both_kinds_ran(self):
+        from hansa import up
+        mine = self.desk.root / ".claude" / "settings.json"
+        mine.parent.mkdir(exist_ok=True)
+        write_json(mine, {"permissions": {"allow": ["Bash(hansa:*)"], "deny": []}})  # an older hansa's rules
+        start = self.desk.state_dir / "coordinator-start.json"
+        coord = {"kind": "coordinator", "words": [], "folder": str(self.desk.root)}
+        notify = {"kind": "notify", "argv": ["claude"], "folder": str(self.tmp)}
+        write_json(start, coord)
+        self.assertEqual(up.old_rules_line(self.desk), self.OLD_RULES)
+        write_json(start, notify)  # a later notify start suppresses the line
+        self.assertEqual(up.old_rules_line(self.desk), "")
+        self.assertNotIn(self.OLD_RULES, views.status_text(views.status(self.desk)))
+        write_json(start, coord)  # a later coordinator start shows it again
+        self.assertEqual(up.old_rules_line(self.desk), self.OLD_RULES)
+        write_json(mine, {"permissions": cli.permissions(self.desk)})  # and not when the file matches
         self.assertEqual(up.old_rules_line(self.desk), "")
 
     def test_the_allow_rules_are_exactly_the_principals_list(self):
