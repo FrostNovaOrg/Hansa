@@ -2853,9 +2853,51 @@ def add_all(desk: Desk, wt: Path, places=(), env=None) -> None:
 
 
 def stage_work(desk: Desk, wt: Path, old: str, merged=()) -> list:
-    """Stage work, leave out placeholders and refuse protected changes before any commit or lane removal. A repository
-    inside the worktree is refused before git scans it (RepositoryInside), and the submodules are never staged."""
+    """Stage work, leave out placeholders and refuse protected changes, and a tree the files do not hold, before any
+    commit or lane removal (stage_tree). Returns the paths the staged tree changes from `old`."""
+    return stage_tree(desk, wt, old, merged)[1]
+
+
+def files_differ(desk: Desk, wt: Path, tree: str, places=()) -> list:
+    """The paths of `tree` whose files in the worktree hold something else (or nothing), found with an index of its own
+    that has `tree` alone, with no flag and no cached file information: git hashes every file it holds from the disk.
+    The worktree's index is neither read nor written; the paths `places` (the submodules') are never looked into."""
+    with tempfile.TemporaryDirectory(prefix="hansa-index-") as t:
+        env = {"GIT_INDEX_FILE": os.path.join(t, "index")}
+        wgit(desk, wt, "read-tree", tree, env=env)
+        wgit(desk, wt, "add", "-u", "--", ".", *(f":(exclude,top,literal){p}" for p in places), env=env)
+        found = wgit(desk, wt, "write-tree", env=env)
+    if found == tree:
+        return []
+    return [p for p in wgit(desk, wt, "diff-tree", "-r", "--name-only", "--no-renames", "-z", tree, found).split("\0")
+            if p]
+
+
+def clear_index_flags(desk: Desk, wt: Path) -> None:
+    """Take git's skip-worktree and assume-unchanged marks off the worktree's index entries: before a run starts there
+    (ready_worktree), and once a commit's tree is found to be what the files hold (commit_work). git then reads those
+    files again, so what a run leaves is set aside or committed as its files are."""
+    skip, valid = [], []
+    for e in wgit(desk, wt, "ls-files", "-v", "-z").split("\0"):
+        if len(e) > 2:
+            tag, path = e[0], e[2:]
+            if tag in "Ss":
+                skip.append(path)
+            if tag.islower():
+                valid.append(path)
+    for flag, paths in (("--no-skip-worktree", skip), ("--no-assume-unchanged", valid)):
+        if paths:
+            wgit(desk, wt, "update-index", flag, "-z", "--stdin", stdin="".join(f"{p}\0" for p in paths))
+
+
+def stage_tree(desk: Desk, wt: Path, old: str, merged=()) -> tuple:
+    """Stage work (git add -A), leave out placeholders, write the index's tree once, and refuse (SandboxPathChanged)
+    that tree when it changes protected paths against `old`, or when it holds something other than the files in the
+    worktree, which is what the lane's check tests. A repository inside the worktree is refused before git scans it
+    (RepositoryInside), and the submodules are never staged. Returns (the tree, the paths it changes from old): what
+    is committed is exactly this tree."""
     held = refuse_repos_inside(desk, wt, (old, *merged))
+    places = held
     left = sandbox_leftovers(desk, wt)  # untracked until the add
     add_all(desk, wt, held)
     # A worker's git add may already have staged the sandbox's empty placeholders. Inspect the index,
@@ -2874,23 +2916,39 @@ def stage_work(desk: Desk, wt: Path, old: str, merged=()) -> list:
             left.append(path)
     if left:
         wgit(desk, wt, "update-index", "--force-remove", "--", *dict.fromkeys(left))
-    paths = [p for p in wgit(desk, wt, "diff", "--cached", "--name-only", "--no-renames", "-z", old).split("\0") if p]
+    tree = wgit(desk, wt, "write-tree")  # read once: what is checked below is what is committed
+
+    def changed(rev):
+        return [p for p in wgit(desk, wt, "diff-tree", "-r", "--name-only", "--no-renames", "-z", rev, tree).split("\0")
+                if p]
+
+    paths = changed(old)
     refused = {p for p in paths if sandbox_protected(p)}
     for base in merged:  # content AND mode (including absence) equal to the merged base came from it
-        different = set(wgit(desk, wt, "diff", "--cached", "--name-only", "--no-renames", "-z", base).split("\0"))
-        refused.intersection_update(different)
+        refused.intersection_update(changed(base))
     if refused:
         raise SandboxPathChanged(
             f"refusing to commit changes to protected paths: {', '.join(sorted(refused))}; "
             "workers may not change these paths in a task; "
             "nothing was committed; the work is left staged. To change these paths, ask the principal: "
             "they change them outside a task")
-    return paths
+    differ = files_differ(desk, wt, tree, places)
+    if differ:
+        more = f" (and {len(differ) - 20} more)" if len(differ) > 20 else ""
+        raise SandboxPathChanged(
+            f"refusing to commit: the index holds versions the files do not: {', '.join(differ[:20])}{more}; "
+            "nothing was committed; the work is left staged. Hansa commits what the files hold, which is what the "
+            "lane's check tests; git's skip-worktree or assume-unchanged mark on an index entry keeps git add from "
+            "reading its file. Hansa takes these marks off before the lane's next run starts; elsewhere "
+            "git update-index --no-skip-worktree (and --no-assume-unchanged) takes them off")
+    return tree, paths
 
 
 def commit_work(desk: Desk, wt: Path, message: str, branch: str, merged=(), ident=None) -> str:
     """Commit everything changed in the worktree but what a sandbox left there on `branch`, the one hansa made for
-    the run; nothing when that is all and nothing is `merged`. The commit is made from the index with the branch's
+    the run; nothing when that is all and nothing is `merged`. The commit is made of the tree stage_tree wrote from the
+    index and checked against the files (the index's skip-worktree and assume-unchanged marks are cleared then), with
+    the branch's
     tip (and `merged`, a merge hansa made there) for parents, never with a MERGE_HEAD git would take from the
     worktree's folder, and exactly that branch is moved, from that tip to it, with update-ref's check of the old id
     and without following a link. The tip is the id the branch's ref file (or packed-refs) holds, read by
@@ -2900,11 +2958,12 @@ def commit_work(desk: Desk, wt: Path, message: str, branch: str, merged=(), iden
     commit the branch then holds: the new one, or the tip when nothing was committed (finish records it). ident:
     the author and committer (identity_env of the lane)."""
     old = check_branch_ref(desk, wt, branch)
-    paths = stage_work(desk, wt, old, merged)
+    tree, paths = stage_tree(desk, wt, old, merged)
+    clear_index_flags(desk, wt)  # the index holds what the files hold: its marks no longer hide anything
     if not paths and not merged:
         return old
     ref = f"refs/heads/{branch}"
-    new = wgit(desk, wt, "commit-tree", wgit(desk, wt, "write-tree"), "-p", old,
+    new = wgit(desk, wt, "commit-tree", tree, "-p", old,
                *(a for m in merged for a in ("-p", m)), "-m", message.strip(), env=ident)
     common = own_git_folder(desk, wt).resolve().parent.parent
     path = common / "refs" / "heads" / branch
@@ -4463,6 +4522,7 @@ def ready_worktree(desk: Desk, repo: Path, wt: Path, tid: str, start: str) -> di
             desk.event("repository_inside_removed", task=tid, worktree=str(wt), paths=removed[:20])
         if merge_in_progress(desk, wt):  # a merge left half done cannot be set aside
             wgit(desk, wt, "merge", "--abort")
+        clear_index_flags(desk, wt)  # git hides no file from what is set aside, nor from the run's commit
         if not wgit(desk, wt, "status", "--porcelain", NO_SUBMODULES):
             return {}
         before = last_task_in(desk, wt, tid)
