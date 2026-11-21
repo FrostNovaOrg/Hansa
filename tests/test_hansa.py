@@ -50861,6 +50861,55 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual((r["state"], r["count"], r["checked"], r["since"]), ("forbidden", every, every, ""))
         self.assertGreater(every, 1)
 
+    def test_a_bare_push_stops_counting_when_only_the_setting_that_chooses_its_remote_changes(self):
+        from hansa import release
+        self.add_release_remote("origin")
+        self.add_release_remote("mirror")
+        self.with_targets(ship="git push")  # names no remote: git's settings choose it
+        self.hansa("release", "a", "ship")
+        waiting = release.releases(self.desk)[-1]
+        self.assertEqual(waiting["state"], "waiting")
+        self.tick_targets("ship")
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+        addresses = waiting["push_to"]
+        self.git_out("config", "remote.pushDefault", "mirror")  # no address changes, only which remote is used
+        self.assertEqual(release.push_record(self.repo, "main")["push_to"], addresses)
+        settings = "the git settings that choose where it sends (remote.*, url.*, push.* or branch.main.*) changed"
+        s = self.desk.settings()
+        self.assertFalse(release.lane_listed(s, "a", "ship"))
+        self.assertIn(f"{settings} since the list was saved", release.tick_lapsed(s, "a", "ship"))
+        [u] = public_settings(self.desk)["release_unmatched"]
+        self.assertIn(f"{settings} since the list was saved", u["why"])
+        said = release.answer(self.desk, waiting["id"], True, "", waiting["commit"], waiting["command"])
+        self.assertFalse(said["ok"])
+        v = release.get(self.desk, waiting["id"])
+        self.assertEqual(v["state"], "void")
+        self.assertIn(f"{settings} since it was asked", v["void"])
+        self.assertIn("branch.main.*", v["void_zh"])
+        self.git_out("config", "--unset", "remote.pushDefault")  # as it was when ticked: the tick counts again
+        s = self.desk.settings()
+        self.assertTrue(release.lane_listed(s, "a", "ship"))
+        self.assertEqual(public_settings(self.desk)["release_unmatched"], [])
+
+    def test_a_bare_push_pointed_elsewhere_after_a_release_counts_and_scans_every_commit(self):
+        from hansa import release
+        self.add_release_remote("origin")
+        old = self.commit_in_repo("old.txt", "private falcon\n")
+        self.with_targets(ship="git push")  # names no remote
+        self.hansa("release", "a", "ship")
+        first = release.releases(self.desk)[-1]
+        self.assertEqual((first["commit"], set(first["push_to"])), (old, {"origin"}))
+        release.change(self.desk, first["id"], lambda x: {"state": "done", "ended": now()})  # it went out
+        self.commit_in_repo("new.txt", "clean\n")
+        self.git_out("remote", "set-url", "origin", str(self.other_server()))
+        self.forbid("falcon")
+        said = self.refused("release", "a", "ship")
+        self.assertIn("old.txt: private falcon", said)  # sent before, but not to this address
+        r = release.releases(self.desk)[-1]
+        every = int(self.git_out("rev-list", "--count", "main"))
+        self.assertGreater(every, 2)
+        self.assertEqual((r["state"], r["count"], r["checked"], r["since"]), ("forbidden", every, every, ""))
+
     def test_the_release_commands_run_without_git_variables(self):
         from hansa import release
         seen = self.tmp / "env.txt"
