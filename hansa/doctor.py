@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from . import without_session
-from .desk import claude_bin, program
+from .desk import claude_bin, listed_desks, program
 from .menu import language
 
 
@@ -136,13 +136,33 @@ def check(lang=None):
     target = Path(__file__).resolve().parent.parent / "bin/hansa"
     if first and os.path.realpath(first) != os.path.realpath(target):
         first = os.path.abspath(first)
-        folder = os.path.dirname(first)
-        row("hansa PATH", "fails",
-            tr(f"{first} comes first on PATH and is another installation",
-               f"{first} 在 PATH 中优先找到，指向另一处安装"),
-            tr(f"hansa on PATH resolves to {target}", f"PATH 中的 hansa 指向 {target}"),
-            tr(f"Remove {folder} from PATH in your shell profile, or put ~/.local/bin before it, then open a new terminal.",
-               f"请在 shell 配置文件中从 PATH 移除 {folder}，或将 ~/.local/bin 放在它前面，然后打开新终端。"))
+        desks = []
+        for root, rec in listed_desks(include_missing=True):
+            command = rec.get("hansa")
+            if isinstance(command, str) and command and os.path.realpath(command) == os.path.realpath(first):
+                desks.append(str(root))
+        found = tr(f"{first} comes first on PATH and is another installation",
+                   f"{first} 在 PATH 中优先找到，指向另一处安装")
+        need = tr(f"hansa on PATH resolves to {target}", f"PATH 中的 hansa 指向 {target}")
+        if desks:
+            folders = ", ".join(desks)
+            row("hansa PATH", "note",
+                tr(f"{first} comes first on PATH; it is the installation of desk {folders}",
+                   f"{first} 在 PATH 中优先找到；它是 desk {folders} 的安装"),
+                need,
+                tr(f"Plain hansa runs that installation; run this one by its full path {target}; hansa up --all "
+                   "and the menu start each desk with its own installation.",
+                   f"直接运行 hansa 会使用该安装；请通过完整路径 {target} 运行当前安装；hansa up --all 和菜单会使用"
+                   "各自的安装启动每个 desk。"))
+        elif os.path.islink(first):
+            row("hansa PATH", "fails", found, need,
+                tr(f"Point the link {first} at {target} or remove the link, then open a new terminal.",
+                   f"请将链接 {first} 指向 {target}，或删除该链接，然后打开新终端。"))
+        else:
+            folder = os.path.dirname(first)
+            row("hansa PATH", "fails", found, need,
+                tr(f"Remove {folder} from PATH in your shell profile, or put ~/.local/bin before it, then open a new terminal.",
+                   f"请在 shell 配置文件中从 PATH 移除 {folder}，或将 ~/.local/bin 放在它前面，然后打开新终端。"))
 
     current = tuple(sys.version_info[:3])
     row("Python", "ok" if current >= PYTHON_MIN else "fails", f"{version_text(current)} ({sys.executable})",
