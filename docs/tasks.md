@@ -633,7 +633,11 @@ line reads `Not looked at: nothing I know of`. Put the line after a blank line. 
 its own heading at the same level as any `Notes` heading.
 
 A verification ends with `VERDICT: holds`, `VERDICT: holds, with notes`,
-`VERDICT: does not hold` or `VERDICT: unsure`.
+`VERDICT: does not hold` or `VERDICT: unsure`. hansa reads only the answer's final line, leaving out
+fenced code blocks and the Codex adapter's warning lines: the line may be bold or in code, but not quoted
+or listed, and text after it means no verdict. Another verdict line in that answer that names a different
+verdict makes it `unsure`. After a background notice, the report and each later part are read alone, and the
+last part with a verdict gives it.
 Its completion post suggests `hansa merge ID` for "holds". For "holds, with notes",
 it first points to `hansa show VID --report` for the notes, then to the merge.
 For "does not hold" or "unsure", read that report, then retry the task or merge.

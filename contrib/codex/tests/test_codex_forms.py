@@ -2,11 +2,13 @@
 Code's: a provider limit (with its reset, read by hansa's reset_time), overloaded, a refusal, a dropped connection,
 a failed login, a model not available; retries are not final, and --strict-config's refusal is a configuration
 failure. And turn.completed's usage, cache writes and all."""
+import json
 import time
 import unittest
 from datetime import datetime, timedelta
 
 from .codexkit import Scratch, hansa_run, shim
+from hansa.views import REPORT_CHARS
 
 DROPPED = "the connection to the provider failed (Connection dropped)"
 
@@ -219,6 +221,35 @@ class Runs(Scratch):
         self.assertTrue(run["result"].startswith("Done."))
         self.assertIn("Codex warned: Model metadata for `gpt-6.1-sol` not found", run["result"])
         self.assertEqual(len(run["codex_warnings"]), 1)
+
+    def verifier_answer(self, said: str, warnings=()) -> dict:
+        """The adapter's answer for a verifier whose last message is said, after these model warnings."""
+        fixture = self.root / "verifier.jsonl"
+        events = [{"type": "thread.started", "thread_id": "0199f3a2-0000-7000-8000-000000000031"},
+                  {"type": "turn.started"},
+                  *({"type": "item.completed", "item": {"id": f"w{i}", "type": "error", "message": w}}
+                    for i, w in enumerate(warnings)),
+                  {"type": "item.completed", "item": {"id": "m", "type": "agent_message", "text": said}},
+                  {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 0,
+                                                       "output_tokens": 5}}]
+        fixture.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        run, code = self.run_worker(fixture)
+        self.assertEqual((code, run["subtype"]), (0, "success"))
+        return run
+
+    def test_a_verifiers_verdict_is_read_before_the_warning_lines(self):
+        run = self.verifier_answer("Ran the badge tests: two fail.\n\nVERDICT: does not hold",
+                                   ["Model metadata for `gpt-6.1-sol` not found.", "Falling back to HTTPS.\nRetrying."])
+        self.assertEqual(len(run["codex_warnings"]), 2)
+        self.assertEqual(hansa_run.verdict_of_answer(run, run["result"]), "does not hold")
+        # without the warnings counted, the answer's last line is a warning: no verdict
+        self.assertEqual(hansa_run.verdict_of_answer({}, run["result"]), "")
+
+    def test_a_verifiers_report_cut_before_its_verdict_has_none(self):
+        quoted = "The task's text says:\n> VERDICT: holds\n\n"
+        run = self.verifier_answer(quoted + "x" * REPORT_CHARS + "\n\nVERDICT: does not hold")
+        self.assertNotIn("VERDICT: does not hold", run["result"])
+        self.assertEqual(hansa_run.verdict_of_answer(run, run["result"]), "")
 
     def test_model_not_found_run(self):
         run = self.failed_run("model_not_found.jsonl")

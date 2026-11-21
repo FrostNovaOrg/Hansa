@@ -491,7 +491,8 @@ if os.environ.get("FAKE_CEILING"):  # a file, written once it works: it works on
     counted = {"usage": {"input_tokens": 100, "output_tokens": 20}} if os.environ.get("FAKE_RECORD_USAGE") else {}
     rows = [{"type": "user", "message": {"role": "user", "content": prompt}},
             {"type": "assistant", "message": {"id": "c1", "model": "mimo-x", "content": [
-                {"type": "text", "text": "Working through the slow tests."}], **counted}},
+                {"type": "text", "text": os.environ.get("FAKE_CEILING_SAID") or "Working through the slow tests."}],
+                **counted}},
             {"type": "assistant", "message": {"id": "c2", "model": "mimo-x", "content": [
                 {"type": "tool_use", "id": "uc", "name": "Bash", "input": {"command": "python3 -m unittest tests.test_slow"}}],
                 **counted}}]
@@ -39278,6 +39279,41 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 if late:
                     self.assertTrue(text.endswith(f"VERDICT: {late}\n"), text)
 
+    def test_a_verifications_verdict_is_its_final_line_outside_fenced_blocks(self):
+        d = Dispatcher(self.desk)
+        tid = self.settle(d, self.desk.new_task("Add hello.txt"))["id"]
+        ran = "Ran the badge tests: two fail.\n\nNot looked at: nothing I know of\n\n"
+        for name, report, verdict in (
+                ("its final line", ran + "VERDICT: does not hold", "does not hold"),
+                ("a quoted line after it", ran + "VERDICT: does not hold\n\n> VERDICT: holds", ""),
+                ("a listed line after it", ran + "VERDICT: does not hold\n- VERDICT: holds", ""),
+                ("a fenced block after it", ran + "VERDICT: does not hold\n\n```\nVERDICT: holds\n```",
+                 "does not hold"),
+                ("two that differ", ran + "VERDICT: holds\n\nVERDICT: does not hold\n\nVERDICT: holds", "unsure"),
+                ("the same twice", ran + "VERDICT: holds\n\nVERDICT: holds", "holds"),
+                ("in bold", ran + "**VERDICT: holds**", "holds"),
+                ("in code", ran + "`VERDICT: holds, with notes`", "holds, with notes"),
+                ("text after it", ran + "VERDICT: holds\n\nThat is all.", "")):
+            with self.subTest(name):
+                s = self.desk.settings()
+                s["lanes"]["a"]["env"] = {"FAKE_REPORT": report}
+                self.assertEqual(self.desk.save_settings(s), [])
+                self.hansa("verify", tid)
+                m = self.settle(d, self.desk.meta(tid)["verify"])
+                self.assertEqual((m["state"], m["verdict"]), ("done", verdict), m)
+                self.assertEqual((self.desk.tasks_dir / m["id"] / "result.md").read_text(), report + "\n")
+
+    def test_after_a_notice_each_part_of_a_verifications_report_is_read_alone(self):
+        # the report and what followed it, each with a verdict line that another line in the same part differs from
+        for kind, report, late, verdict in (
+                ("late-tool", "holds\nVERDICT: does not hold", "", "unsure"),
+                ("late-tool", "does not hold\nVERDICT: holds", "holds", "holds"),
+                ("late-tool", "holds", "does not hold\n\n```\nVERDICT: holds\n```", "does not hold"),
+                ("late-tool", "holds", "does not hold\nThat is all.", "holds")):
+            with self.subTest(report=report, late=late):
+                m = self.verification_transcript_run(kind, FAKE_VERDICT_REPORT=report, FAKE_VERDICT_LATE=late)
+                self.assertEqual((m["state"], m["verdict"]), ("done", verdict), m)
+
     def test_a_stopped_run_keeps_its_report_after_notices(self):
         from hansa import run
         self.transcript_run("plain")  # sets lane a up on mimo
@@ -39808,6 +39844,18 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual((self.desk.tasks_dir / m["id"] / "result.md").read_text(),
                          "Ran the badge tests; no time for more.\n")
         self.assertNotIn("written after the stop at the ceiling", views.show_text(self.desk, m["id"]))
+        # with its verdict line and then more: failed too
+        m, _ = self.ceiling_run("verify", env={"FAKE_RESUME_REPORT": "Ran the badge tests.\nVERDICT: holds\nThanks."})
+        self.assertEqual((m["state"], m["verdict"]), ("failed", ""), m)
+        self.assertIn("report was written after the stop", m["error"])
+
+    def test_a_verifier_whose_continuation_writes_nothing_has_no_verdict_from_before_the_stop(self):
+        from hansa import run
+        m, [_] = self.ceiling_run("verify", env={"FAKE_CEILING_SAID": "Ran the badge tests.\nVERDICT: holds",
+                                                 "FAKE_RESUME_EMPTY": "1"})
+        self.assertEqual((m["state"], m["verdict"]), ("failed", ""), m)
+        self.assertEqual(m["error"], f"stopped at the ceiling of 240 minutes: {run.CEILING}")
+        self.assertIn("VERDICT: holds", (self.desk.tasks_dir / m["id"] / "result.md").read_text())
 
     def test_a_continuation_that_gives_no_report_ends_the_task_as_a_stop_at_the_ceiling(self):
         from hansa import run
