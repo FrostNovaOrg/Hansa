@@ -3669,9 +3669,9 @@ MARKERS_ON_PURPOSE = ("If those lines are there on purpose (a test fixture, say)
                       "conflict-marker-size=100`), which git's check honours, and merge again.")
 
 
-def markers_text(markers: dict) -> str:
+def markers_text(markers: dict, *, name_text=str) -> str:
     """Where a change's conflict markers are, in words: `a.txt lines 1, 3, 5; b.txt line 2`."""
-    return "; ".join(f"{f} line{'s' if len(ns) > 1 else ''} {', '.join(map(str, ns[:12]))}"
+    return "; ".join(f"{name_text(f)} line{'s' if len(ns) > 1 else ''} {', '.join(map(str, ns[:12]))}"
                      + (" ..." if len(ns) > 12 else "") for f, ns in markers.items())
 
 

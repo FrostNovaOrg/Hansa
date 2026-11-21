@@ -3245,6 +3245,18 @@ class SettingsError(ValueError):
     """Settings cannot be read; commands and the page must refuse until they are restored."""
 
 
+# Terminal sequences that setup and check runners use for colours, cursor moves and titles.
+ESCAPES = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+_DISPLAY_BREAKS = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+_DISPLAY_CHARS = {
+    **{n: f"\\x{n:02x}" for n in (*range(32), *range(127, 160))},
+    **{n: f"\\u{n:04x}" for n in (0x061C, 0x200E, 0x200F, *range(0x2028, 0x202F), *range(0x2066, 0x206A))},
+    **dict.fromkeys(range(0xD800, 0xE000), "\ufffd"),
+    ord("\n"): r"\n", ord("\r"): r"\r", ord("\v"): r"\v", ord("\f"): r"\f", ord("\t"): r"\t", ord("·"): "-",
+}
+_DISPLAY_BLOCK_CHARS = {**_DISPLAY_CHARS, ord("\t"): "\t"}
+
+
 class Desk:
     def __init__(self, root) -> None:
         self.root = Path(root).resolve()
@@ -3719,6 +3731,33 @@ class Desk:
         for n, k in sorted(self.keys().items(), key=lambda item: len(item[1]), reverse=True):
             text = text.replace(k, f"[key of {n}]")
         return text
+
+    @staticmethod
+    def display_text(text: str, *, indent: str | None = None, width: int | None = 200,
+                     strip_escapes: bool = False) -> str:
+        """Render one span for display, with control characters written out.
+
+        With indent, keep line breaks as indented newlines and allow tabs. Width caps each displayed
+        line before its indent. Quote spans containing a middle dot, which hansa uses as a separator.
+        Setup and check output can also omit terminal sequences. Redact keys before calling this.
+        """
+        if strip_escapes:
+            text = ESCAPES.sub("", text)
+        table = _DISPLAY_CHARS if indent is None else _DISPLAY_BLOCK_CHARS
+
+        def line_text(line):
+            quoted = "·" in line
+            said = line.translate(table)
+            if quoted:
+                said = said.replace('"', r'\"')
+            room = None if width is None else width - (2 if quoted else 0)
+            if room is not None and len(said) > room:
+                said = said[:room - 1] + "…"
+            return f'"{said}"' if quoted else said
+
+        if indent is None:
+            return line_text(text)
+        return "\n".join(indent + line_text(line) for line in _DISPLAY_BREAKS.split(text))
 
     # -- log, lock, pause -------------------------------------------------
     def event(self, kind: str, **fields) -> None:
