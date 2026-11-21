@@ -154,8 +154,9 @@ up to four new requests from that worker. After 64 from one worker
 in an epoch, serve reports the limit once and skips that folder. Further requests
 there receive no reply. Of the requests read, one runs, four wait, and each worker
 may have one outstanding request. Excess requests receive `busy`.
-Total time defaults to 300 seconds (maximum 900),
-queue wait to 60 (maximum 300), bounded by the worker's remaining allowance.
+The request timeout defaults to 300 seconds (maximum 900) and queue wait to 60
+(maximum 300), both bounded by the worker's remaining allowance. A reset has its
+own 120-second allowance and can delay a reply past the request deadline.
 New requests while the bench is off receive `timeout` with a reason saying it is off.
 Malformed or unreadable requests count toward the same limits and receive one
 `refused` reply when read.

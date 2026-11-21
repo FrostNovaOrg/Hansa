@@ -181,7 +181,7 @@ class Broker:
                 check()
                 if not self.vm.clean:
                     try:
-                        self.vm.reset(job.deadline)
+                        self.vm.reset(self.clock() + 120)
                     except Exception:
                         self.closed = True
                         raise
