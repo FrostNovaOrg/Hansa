@@ -7,6 +7,21 @@ import time
 from .desk import Desk, now
 
 
+def outside_fences(lines: list[str]) -> list[bool]:
+    """For each line, whether it is outside a fenced code block (``` or ~~~); the fence lines are inside.
+    A fence that is never closed runs to the end."""
+    shown, fence = [], ""
+    for line in lines:
+        marker = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        shown.append(not fence and not marker)
+    return shown
+
+
 def split_notes(report: str) -> list[str]:
     """Top-level Markdown list items in the last Notes section, with their continuations.
 
@@ -17,18 +32,11 @@ def split_notes(report: str) -> list[str]:
     line outside a fence ends the search for notes (bold labels too).
     """
     lines = report.splitlines()
+    shown = outside_fences(lines)
     headings, visible = [], []
     plain = section = None
-    fence = ""
     for i, line in enumerate(lines):
-        marker = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
-        if fence:
-            visible.append(False)
-            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
-                fence = ""
-            continue
-        if marker:
-            fence = marker[1]
+        if not shown[i]:
             visible.append(False)
             continue
         if (plain is not None or section is not None) and re.match(

@@ -428,8 +428,41 @@ A coverage test the task asked for that passes either
 way does not count against the change; a test whose name promises one case and tests another
 does, coverage or not.
 """
-VERDICT = re.compile(r"^\W*VERDICT:\W*(holds, with notes|holds|does not hold|unsure)\b", re.I | re.M)
+# A verdict line: only spaces and the emphasis or code marks *, _ and ` may come before and after "VERDICT:"
+VERDICT = re.compile(r"^[ \t*_`]*VERDICT:[ \t*_`]*(holds, with notes|holds|does not hold|unsure)\b", re.I)
 HOLDING_VERDICTS = ("holds", "holds, with notes")
+CODEX_WARNED = "Codex warned: "  # the Codex adapter's line after the answer, one for each warning (codex_warnings)
+
+
+def verdict_of(text: str, warnings: int = 0) -> str:
+    """The verdict one message gives: its last non-blank line outside fenced blocks, when that is a verdict line;
+    "unsure" when another verdict line there, outside fences, names a different one; else "". The last `warnings`
+    lines the Codex adapter added after the answer are left out first."""
+    from .gaps import outside_fences
+    lines = text.splitlines()
+    while warnings and lines and (not lines[-1].strip() or lines[-1].startswith(CODEX_WARNED)):
+        warnings -= bool(lines.pop().strip())
+    said = [line for line, shown in zip(lines, outside_fences(lines)) if shown and line.strip()]
+    last = VERDICT.match(said[-1]) if said else None
+    if not last:
+        return ""
+    named = {m[1].lower() for m in map(VERDICT.match, said) if m}
+    return last[1].lower() if len(named) == 1 else "unsure"
+
+
+def verdict_of_parts(parts: list[str], warnings: int = 0) -> str:
+    """The verdict of a report and what followed it, each part read as one message: the last part that gives one.
+    The Codex adapter's warning lines follow the last part."""
+    found = [verdict_of(x, warnings if i == len(parts) - 1 else 0) for i, x in enumerate(parts)]
+    return next((v for v in reversed(found) if v), "")
+
+
+def verdict_of_answer(run: dict, result: str, late=None) -> str:
+    """A verification's verdict: from its answer (result, the text its run.json gives), or, when it went on after
+    a background notice (report_after_notices), from its report and what it wrote after. The Codex adapter's
+    warning lines (codex_warnings) after the answer are left out."""
+    warned = run.get("codex_warnings")
+    return verdict_of_parts([late[0], *late[1]] if late else [result], len(warned) if isinstance(warned, list) else 0)
 VERIFY_ALLOW = ["Bash(git checkout:*)", "Bash(git restore:*)"]
 # A task or verification worker may run any command: its sandbox (sandbox_settings) holds what the command
 # can reach, and the deny rules, weighed before this, still hold. Without it Claude Code asks about commands
@@ -6239,8 +6272,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
     elif resumed.get("turns") and isinstance(fields["turns"], int):
         fields["turns"] += resumed["turns"]
     if meta.get("kind") == "verify":
-        found = VERDICT.findall(report if late else result)
-        fields["verdict"] = found[-1].lower() if found else ""
+        fields["verdict"] = verdict_of_answer(run, result, late)
     sweep(desk, tid)  # nothing the run left running may write in the worktree or its branch while hansa commits
     wt = Path(meta["worktree"]) if meta.get("worktree") else None
     changed = ""  # what the principal is told when the worktree's .git was changed: then the task fails
