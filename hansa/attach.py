@@ -1,20 +1,76 @@
 """Task attachment snapshots: validate everything before a task is queued."""
 from __future__ import annotations
 
+import contextlib
+import errno
+import os
 import stat
 from pathlib import Path
 
-from .desk import _above
+from .desk import _above, _seen
+from .pictures import _FLAGS
 
 MAX_FILES = 20
 MAX_BYTES = 20 * 1024 * 1024
 
 
-def read_problem(desk, path, st=None, denied=None) -> str:
-    """Whether a source may supply content to workers; st also checks open files' private hard links."""
+class SourceError(ValueError):
+    """Why a named source could not be opened as the same regular file."""
+
+
+@contextlib.contextmanager
+def open_source(path: Path):
+    """Yield the resolved path, metadata and open descriptor for one regular file."""
+    try:
+        real = path.resolve(strict=True)
+    except RuntimeError:  # Path.resolve raises this for a loop on older Python versions
+        raise SourceError("is not a regular file") from None
+    seen = real.lstat()
+    if stat.S_ISDIR(seen.st_mode):
+        raise SourceError("is a folder, not a file")
+    if not stat.S_ISREG(seen.st_mode):
+        raise SourceError("is not a regular file")
+
+    with contextlib.ExitStack() as stack:
+        # Keep each resolved folder open while descending, with search access for traversable folders.
+        flags = _FLAGS | os.O_DIRECTORY | getattr(os, "O_PATH", getattr(os, "O_SEARCH", 0))
+        parent = os.open(real.anchor, flags)
+        stack.callback(os.close, parent)
+        try:
+            for part in real.parts[1:-1]:
+                parent = os.open(part, flags, dir_fd=parent)
+                stack.callback(os.close, parent)
+            fd = os.open(real.name, _FLAGS | os.O_NONBLOCK, dir_fd=parent)
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SourceError("changed before it could be read") from None
+            raise
+        stack.callback(os.close, fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SourceError("is not a regular file")
+        if not os.path.samestat(seen, st):
+            raise SourceError("changed before it could be read")
+        yield real, st, fd
+
+
+def read_source(fd: int, limit: int) -> bytes:
+    """Read at most one byte past the limit, including when a read returns a partial chunk."""
+    chunks, remaining = [], limit + 1
+    while remaining:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_problem(desk, path, st, denied=None) -> str:
+    """Whether an open source may supply content to workers, by its resolved path and inode."""
     from .run import worker_read_denials
 
-    real = str(Path(path).resolve()) if path else ""
+    real = str(path) if path else ""
     kept = desk.kept_folder(real, st)
     if kept:
         return f"is a file in the desk's {kept}/, which no agent reads"
@@ -22,7 +78,8 @@ def read_problem(desk, path, st=None, denied=None) -> str:
         return "cannot determine the source file's path to check worker read permissions"
     if denied is None:
         denied = worker_read_denials(desk)
-    if any(_above(d, real) for d in denied):
+    inode = (st.st_dev, st.st_ino, ())
+    if any(_seen(d) == inode or _above(d, real) for d in denied):
         return "is a file workers may not read"
     return ""
 
@@ -54,18 +111,14 @@ def snapshot(desk, paths=(), parent="") -> list:
             refuse(path, f"has the same name as another attachment ({name})")
         names.add(name)
         try:
-            real = path.resolve(strict=True)
-            st = real.stat()
-            if stat.S_ISDIR(st.st_mode):
-                refuse(path, "is a folder, not a file")
-            if not stat.S_ISREG(st.st_mode):
-                refuse(path, "is not a regular file")
-            if not inherited:
-                problem = read_problem(desk, real, st, denied)
-                if problem:
-                    refuse(path, problem)
-            with real.open("rb") as f:
-                data = f.read(MAX_BYTES - total + 1)
+            with open_source(path) as (real, st, fd):
+                if not inherited:
+                    problem = read_problem(desk, real, st, denied)
+                    if problem:
+                        refuse(path, problem)
+                data = read_source(fd, MAX_BYTES - total)
+        except SourceError as e:
+            refuse(path, str(e))
         except FileNotFoundError:
             refuse(path, "does not exist")
         except OSError as e:

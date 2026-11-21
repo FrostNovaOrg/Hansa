@@ -3769,17 +3769,12 @@ class Desk:
         self.paused_path.unlink(missing_ok=True)
         self.event("resumed", by=by)
 
-    def kept_folder(self, f, st=None) -> str:
-        """The secrets/ or .hansa/ holding a file, following symbolic and private hard links."""
-        real = os.path.realpath(f) if f else ""
+    def kept_folder(self, real, st) -> str:
+        """The secrets/ or .hansa/ holding an open file, by resolved path or private hard link."""
         for d in (self.state_dir, self.secrets_dir):
             top = os.path.realpath(d)
             if real and (real == top or real.startswith(top.rstrip(os.sep) + os.sep)):
                 return d.name
-        try:
-            st = st or os.stat(f)
-        except (OSError, TypeError):
-            return ""
         held = [self.state_dir / "web-token", self.state_dir / "alerts.json"]
         held += [Path(r, n) for r, _, ns in os.walk(self.secrets_dir) for n in ns]
         for s in held:

@@ -516,7 +516,7 @@ def no_publish_with_options() -> list:
                for between in (" ", " * ")])
 
 
-def _file_problem(args, f, st=None) -> str:
+def _file_problem(args, f, st) -> str:
     """Apply the worker content admission rules to text files, including before an account handoff."""
     from .attach import read_problem
 
@@ -563,22 +563,31 @@ def _text(args) -> str:
         problem = _stdin_problem(args)
         if problem:
             raise SystemExit(f"hansa: standard input {problem}; nothing was changed")
-        return sys.stdin.read()
+        text = sys.stdin.read(notes.PAGE_LIMIT + 1)
+        if len(text.encode("utf-8", "surrogateescape")) > notes.PAGE_LIMIT:
+            raise SystemExit("hansa: standard input exceeds the 1 MiB text limit; nothing was changed")
+        return text
     if getattr(args, "file", None):
-        f = Path(args.file)
-        if not f.is_file():
-            raise SystemExit(f"hansa: {args.file} " + ("is a folder, not a file" if f.is_dir() else "does not exist")
-                             + "; nothing was changed")
+        from .attach import SourceError, open_source, read_source
+
+        name = args.file.replace("\r", "\\r").replace("\n", "\\n")
         try:
-            f = f.resolve(strict=True)
-            problem = _file_problem(args, f)
-            if problem:
-                raise SystemExit(f"hansa: {args.file} {problem}; nothing was changed")
-            return f.read_text(encoding="utf-8")
+            with open_source(Path(args.file)) as (real, st, fd):
+                problem = _file_problem(args, real, st)
+                if problem:
+                    raise SourceError(problem)
+                data = read_source(fd, notes.PAGE_LIMIT)
+                if len(data) > notes.PAGE_LIMIT:
+                    raise SourceError("exceeds the 1 MiB text limit")
+            return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        except SourceError as e:
+            raise SystemExit(f"hansa: {name} {e}; nothing was changed") from None
+        except (FileNotFoundError, NotADirectoryError):
+            raise SystemExit(f"hansa: {name} does not exist; nothing was changed") from None
         except OSError as e:
-            raise SystemExit(f"hansa: cannot read {args.file} ({e.strerror or e}); nothing was changed")
+            raise SystemExit(f"hansa: cannot read {name} ({e.strerror or e}); nothing was changed") from None
         except UnicodeDecodeError:
-            raise SystemExit(f"hansa: {args.file} is not UTF-8 text; nothing was changed")
+            raise SystemExit(f"hansa: {name} is not UTF-8 text; nothing was changed") from None
     return " ".join(args.text)
 
 
@@ -4284,7 +4293,7 @@ def main(argv=None):
     p.add_argument("--attach", action="append", default=[], metavar="PATH",
                    help="copy a file into the task when queued (repeatable; at most 20 files, 20 MB in all). "
                    "Workers get copies in their run's temporary folder; hansa show ID lists names and sizes")
-    p.add_argument("--file", help="a file with the text; - reads it from standard input. It is read when the task is "
+    p.add_argument("--file", help="a file with the text (up to 1 MiB); - reads it from standard input. It is read when the task is "
                                   "queued: changing the file afterwards changes nothing (hansa show ID gives the text "
                                   "hansa read)")
     p.add_argument("--lane")
@@ -4362,7 +4371,7 @@ def main(argv=None):
     p.add_argument("--lane", metavar="L", help="queue the follow-up on this work lane on the same repository "
                    "and base branch as the task's own lane, for example when that lane is busy; the task's "
                    "start, text, effort and model are carried as usual")
-    p.add_argument("--file", help="a file with the note, instead of words; - reads it from standard input")
+    p.add_argument("--file", help="a file with the note (up to 1 MiB); - reads it from standard input")
     p.add_argument("--attach", action="append", default=[], metavar="PATH",
                    help="add a file to the attachments inherited from this task (repeatable; at most 20 files, "
                    "20 MB in all, including inherited files; copied when queued)")
@@ -4741,7 +4750,7 @@ def main(argv=None):
                         "(none: empty them)")
     q.add_argument("name")
     q.add_argument("text", nargs="*")
-    q.add_argument("--file", help="a file with the new instructions; - reads them from standard input")
+    q.add_argument("--file", help="a file with the new instructions (up to 1 MiB); - reads them from standard input")
     q = lane.add_parser("remove", help="remove a lane with no task queued, running or waiting for review, and its "
                         "worktree", description=(
         "Remove a lane with no task queued, running or waiting for review, and its worktrees (git worktree remove, "

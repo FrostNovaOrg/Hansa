@@ -258,7 +258,7 @@ folders. It follows symbolic links and checks private hard links. `--file -` app
 to a regular file redirected to standard input, using its path and its device and inode; if its
 path cannot be determined, it refuses. These checks keep private file content out of text agents
 receive and apply before an account handoff too; they remain necessary while commands accept file
-content for workers. Inline text, pipes and here-documents are read as before.
+content for workers. `--file` accepts up to 1 MiB of text, including from pipes and here-documents.
 
 Nothing else hansa prints holds the token or a one-time code: `hansa serve`,
 `hansa status` and `hansa explain server` give the page's host and port only; the
