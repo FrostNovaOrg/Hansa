@@ -6613,6 +6613,28 @@ class LauncherTest(unittest.TestCase):
                 self.assertIn("loop", result.stderr.lower())
 
 
+class DisplayTextTest(unittest.TestCase):
+    def test_one_line_writes_out_breaks_and_controls(self):
+        raw = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029\t\x00\x1f\x7f\x80\x9f\u202e\u2069\udcff"
+        self.assertEqual(Desk.display_text(raw),
+                         r"\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029\t\x00\x1f\x7f\x80\x9f\u202e\u2069" + "\ufffd")
+
+    def test_lines_keep_breaks_and_tabs_under_the_indent(self):
+        raw = "\tfirst\r\nsecond\v\x1cthird\x85fourth\u2028fifth\u2029"
+        self.assertEqual(Desk.display_text(raw, indent="  "),
+                         "  \tfirst\n  second\n  \n  third\n  fourth\n  fifth\n  ")
+
+    def test_lines_strip_terminal_sequences_when_requested(self):
+        raw = "\x1b]0;Title\x1b\\\x1b[2Ksample\x1b[31m\x08"
+        self.assertEqual(Desk.display_text(raw, indent="  ", strip_escapes=True), r"  sample\x08")
+        self.assertEqual(Desk.display_text(raw),
+                         r"\x1b]0;Title\x1b\\x1b[2Ksample\x1b[31m\x08")
+
+    def test_capped_text_keeps_the_separator_replacement_in_quotes(self):
+        self.assertEqual(Desk.display_text("ab · cdef", width=8), '"ab - …"')
+        self.assertEqual(Desk.display_text("abcdefgh", width=6), "abcde…")
+
+
 class DeskTest(unittest.TestCase):
     def history_entries(self):
         path = self.desk.state_dir / "settings-history.jsonl"
@@ -10798,7 +10820,8 @@ def save():'''))
         self.assertTrue(both.startswith(f"{tid}: its check and its merge check, each apart: "), both[:200])
         self.assertIn(f"One of them whole: hansa show {tid} --check-log or hansa show {tid} --merge-check-log\n", both)
         self.assertIn("\n\n== merge check (on the task merged onto the base at 0123456789): FAILED (exit 3): make test\n"
-                      f"   whole output: {self.desk.tasks_dir / tid / 'merge-check.log'} (1 line, 13 bytes)\n   all of it:\nmerged badly", both)
+                      f"   whole output: {self.desk.tasks_dir / tid / 'merge-check.log'} (1 line, 13 bytes)\n"
+                      "   all of it:\n     merged badly", both)
         self.assertLess(both.index("== check"), both.index("== merge check"))
         self.assertEqual(self.hansa_out("show", tid, "--merge-check-log"),
                          f"the whole output of {tid}'s merge check (on the task merged onto the base at 0123456789): "
@@ -10809,6 +10832,229 @@ def save():'''))
         other = self.desk.new_task("Something else")
         self.assertEqual(self.hansa_out("show", other, "--check"), f"{other}: no check has run on it\n")
         self.assertEqual(self.hansa_out("show", other, "--merge-check-log"), f"{other}: no merge check has run on it\n")
+
+    def test_show_escapes_line_breaks_in_changed_file_names(self):
+        name = "a\nnext: X"
+        tid = self.desk.new_task("Add a file", state="done", lane="a", files=[name], commits=1)
+        lines = self.hansa("show", tid).splitlines()
+        self.assertIn(r"  a\nnext: X", lines)
+        self.assertEqual([x for x in lines if x.startswith("next: ")], [lines[-1]])
+        self.assertIn(f"hansa diff {tid}", lines[-1])
+        self.assertEqual(self.desk.meta(tid)["files"], [name])
+
+    def test_show_escapes_terminal_controls_in_changed_file_names(self):
+        tid = self.desk.new_task("Add a file", state="done", lane="a", files=["a\x1b[2K.txt"], commits=1)
+        self.assertIn(r"  a\x1b[2K.txt", self.hansa("show", tid).splitlines())
+
+    def test_show_escapes_line_breaks_in_left_running_commands(self):
+        tid = self.desk.new_task("Run a command", state="done",
+                                 left_running=[{"pid": 123, "command": "sleep 9\nsecond argument"}])
+        self.assertIn(r"  pid 123: sleep 9\nsecond argument", self.hansa("show", tid).splitlines())
+
+    def test_status_shows_capped_single_lines_for_failed_and_requeued_runs(self):
+        error = "first line\nsecond line " + "x" * 250
+        failed = self.desk.new_task("Look at a failure", state="failed", lane="a", error=error)
+        self.desk.new_task("Look at a requeued run", lane="a", error=error,
+                           attempts=[{"kind": "killed", "error": error, "provider": "claude"}])
+        short = r"first line\nsecond line " + "x" * 175 + "…"
+        lines = self.hansa("status").splitlines()
+        self.assertIn(f"  {failed} a: {short}", lines)
+        self.assertIn(f"      last run: {short}", lines)
+
+    def test_status_and_show_accept_a_missing_or_null_task_error(self):
+        missing = self.desk.new_task("Missing error", state="failed", lane="a")
+        null = self.desk.new_task("Null error", state="failed", lane="a")
+        self.desk.update(null, error=None)
+        command = [sys.executable, "-m", "hansa", "--desk", str(self.desk.root)]
+        status = subprocess.run([*command, "status"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        for tid in (missing, null):
+            self.assertIn(f"  {tid} a: ", status.stdout.splitlines())
+            shown = subprocess.run([*command, "show", tid], capture_output=True, text=True, timeout=60)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            self.assertEqual(shown.stdout.splitlines()[0], f"{tid} · failed · lane a")
+            self.assertNotIn("\nerror:", shown.stdout)
+
+        self.desk.new_task("Requeued without an error", lane="a", attempts=[{"kind": "killed", "provider": "claude"}])
+        self.assertNotIn("\n      last run:", self.hansa("status"))
+
+    def test_show_accepts_missing_or_null_saved_diagnostics(self):
+        for fields in ({}, dict.fromkeys(("error", "note", "command", "tail"))):
+            with self.subTest(fields=fields):
+                attempt = {"kind": "credit", "provider": "claude"}
+                stopped = {"pid": 123}
+                check = {"ok": False, "could_not_run": True, "command": "check"}
+                merge = {"ok": False, "could_not_run": True}
+                for entry, key in ((attempt, "error"), (stopped, "command"), (check, "note"),
+                                   (check, "tail"), (merge, "note"), (merge, "tail")):
+                    if key in fields:
+                        entry[key] = fields[key]
+                tid = self.desk.new_task("Read diagnostics", state="done", lane="a", attempts=[attempt],
+                                         left_running=[stopped], check=check, merge_check_result=merge)
+                shown = self.hansa("show", tid)
+                self.assertIn("earlier run on claude:  (credit; no try used)", shown.splitlines())
+                self.assertIn("  pid 123: ", shown.splitlines())
+                self.assertIn("check (run by hansa, not the worker): : check", shown.splitlines())
+                self.assertIn("merge check: ; nothing was merged", shown.splitlines())
+                self.desk.update(tid, check={**check, "could_not_run": False, "exit": 1, "seconds": 1},
+                                 merge_check_result={**merge, "could_not_run": False, "exit": 2})
+                shown = self.hansa("show", tid)
+                self.assertIn("check (run by hansa, not the worker): FAILED (exit 1)", shown)
+                self.assertIn("FAILED (exit 2); nothing was merged", shown)
+
+    def test_show_check_strips_terminal_sequences_and_indents_its_log_tail(self):
+        tid = self.desk.new_task("Run a check", state="done", lane="a",
+                                 check={"ok": False, "exit": 1, "note": "", "seconds": 1, "command": "check"})
+        log = self.desk.tasks_dir / tid / "check.log"
+        log.write_text("".join(f"line {n}\n" for n in range(20)) + "\x1b]0;Check title\x07\tfinal\x08\tline\t\n \t\n")
+        shown = self.hansa("show", tid, "--check")
+        head, _, tail = shown.partition("   its last 20 lines:\n")
+        self.assertIn("whole output:", head)
+        self.assertIn(f"(21 lines, {log.stat().st_size:,} bytes)", head)
+        self.assertEqual(tail.splitlines(), [f"     line {n}" for n in range(1, 20)] + ["     \tfinal\\x08\tline"])
+
+    def test_show_keeps_check_output_punctuation_and_quotes_file_names(self):
+        line = 'ok · 2 "q"'
+        tid = self.desk.new_task("Run a check", state="done", lane="a", files=[line], commits=1, check={
+            "ok": False, "exit": 1, "note": "", "seconds": 1, "command": "check", "tail": [line],
+        })
+        (self.desk.tasks_dir / tid / "check.log").write_text(line + "\n")
+        shown = self.hansa("show", tid).splitlines()
+        self.assertIn(f"  {line}", shown)
+        self.assertIn(r'  "ok - 2 \"q\""', shown)
+        self.assertIn(f"     {line}", self.hansa("show", tid, "--check").splitlines())
+
+    def test_show_check_keeps_the_full_width_of_its_last_lines(self):
+        tid = self.desk.new_task("Run a check", state="done", lane="a",
+                                 check={"ok": True, "command": "check"})
+        long_line = "log " * 80 + "final detail"
+        (self.desk.tasks_dir / tid / "check.log").write_text(f"\x1b[31m{long_line}\x1b[0m\u202e\n")
+        _, _, tail = self.hansa("show", tid, "--check").partition("   all of it:\n")
+        self.assertEqual(tail, f"     {long_line}\\u202e\n")
+
+    def test_show_keeps_ordinary_changed_file_names(self):
+        paths = ["src/a.py", "src/example (1).py"]
+        tid = self.desk.new_task("Add files", state="done", lane="a", files=paths, commits=1)
+        self.assertIn("\n  src/a.py\n  src/example (1).py\n", self.hansa("show", tid))
+
+    def test_show_escapes_line_breaks_in_project_settings_paths(self):
+        tid = self.desk.new_task("Check project settings", state="done", lane="a",
+                                 project_files={"removed": ["dir\nproject/.claude"],
+                                                "restored": ["other\rdir/.mcp.json"]})
+        [line] = [x for x in self.hansa("show", tid).splitlines() if x.startswith("project settings ")]
+        self.assertIn(r"removed 1 (dir\nproject/.claude); put back to the commit's 1 (other\rdir/.mcp.json)", line)
+
+    def test_task_page_uses_the_same_escaped_file_names_as_show(self):
+        tid = self.desk.new_task("Add a file", state="done", lane="a", files=["a\nnext: X", "b\x1b[2K.txt"], commits=1)
+        page = views.task_page(self.desk, tid)
+        self.assertEqual(page["text"] + "\n", self.hansa("show", tid, "--full"))
+        self.assertIn(r"  a\nnext: X", page["text_parts"])
+        self.assertIn(r"  b\x1b[2K.txt", page["text_parts"])
+
+    def test_show_and_status_escape_conflict_marker_paths_in_review_and_next_step(self):
+        name = 'example\nnext: note · "draft".txt'
+        tid = self.desk.new_task("Review a file", state="done", lane="a", commits=1, markers={name: [2]})
+        next_step = {}
+        shown = views.show_text(self.desk, tid, next_step=next_step)
+        said = r'"example\nnext: note - \"draft\".txt"'
+        self.assertIn(f"in {said} line 2;", shown)
+        self.assertIn(f"holds conflict markers in {said}: cannot be merged", self.hansa("status"))
+        self.assertEqual(shlex.split(next_step["text"]),
+                         ["hansa", "retry", tid, "--update", f"settle the markers in {said}"])
+        self.assertEqual(shown.splitlines()[-1], "next: " + next_step["text"])
+        self.assertEqual(notify._next_step(self.desk, tid), f"hansa show {tid} · " + next_step["text"])
+        self.assertEqual(self.desk.meta(tid)["markers"], {name: [2]})
+
+    def test_show_escapes_errors_and_background_notes(self):
+        first = "first " * 45 + "detail"
+        error = first + "\n\tline\x1b[2K\u202e"
+        reason = first + "\n  \tline\\x1b[2K\\u202e"
+        attempt = 'use another plan · "details"\n' + error
+        shown_attempt = 'use another plan · "details"\n  ' + reason
+        tid = self.desk.new_task("Read the run", state="failed", lane="a", error=error,
+                                 attempts=[{"kind": "credit", "provider": "claude", "error": attempt}],
+                                 earlier_runs=[{"why": "closed\nagain\x08"}],
+                                 background_left=["finish\nchecking"])
+        shown = self.hansa("show", tid)
+        self.assertIn(f"\nerror: {reason}\n", shown)
+        self.assertIn(f"\nlast run on claude: {shown_attempt} (credit; no try used)\n", shown)
+        self.assertIn(r"(finish\nchecking); its report may be incomplete", shown)
+        page = views.task_page(self.desk, tid)
+        part = next(p for p in page["text_parts"] if isinstance(p, dict) and p["code"] == "task_error")
+        self.assertEqual(part["values"]["reason"]["text"], reason)
+        self.assertEqual(page["meta"]["error"], reason)
+        self.assertEqual(page["meta"]["attempts"][0]["error"], shown_attempt)
+        self.assertEqual(page["meta"]["earlier_runs"][0]["why"], r"closed\nagain\x08")
+        self.assertEqual(self.desk.meta(tid)["error"], error)
+        self.desk.update(tid, state="cancelled", error="", failed_error=error)
+        self.assertIn(f"\nit had failed before it was closed: {reason}\n", self.hansa("show", tid))
+
+    def test_show_keeps_full_indented_git_and_verification_errors(self):
+        first = "details " * 30 + "end"
+        error = f"{first}\nlast\x08 detail\u2066"
+        shown_error = f"{first}\n  last\\x08 detail\\u2066"
+        tid = self.desk.new_task("Read diagnostics", state="failed", lane="a", git_error=error,
+                                 kept_error=error, verify_after_error=error)
+        shown = self.hansa("show", tid)
+        for label in ("verification could not be queued", "git said",
+                      "worktree, and the lane's next task sets it aside in git stash"):
+            self.assertIn(f"{label}: {shown_error}\n", shown)
+
+    def test_show_keeps_full_indented_check_and_merge_failure_reasons(self):
+        first = "details " * 30 + "end"
+        note = f"{first}\nlast\x08 detail"
+        shown_note = f"{first}\n  last\\x08 detail"
+        tid = self.desk.new_task("Read check failures", state="done", lane="a", check={
+            "ok": False, "exit": 1, "note": note, "seconds": 1, "command": "check", "tail": [],
+            "previous": {"note": note},
+        }, merge_check_result={"merge_error": note, "ok": False})
+        shown = self.hansa("show", tid)
+        self.assertIn(f"\ncheck (run by hansa, not the worker): FAILED ({shown_note}) in 1 s: check\n", shown)
+        self.assertIn(f"\nmerge check: {shown_note}\n", shown)
+        self.assertIn(f"\n== check (run by hansa, not the worker): FAILED ({shown_note}): check\n",
+                      self.hansa("show", tid, "--check"))
+        page = views.task_page(self.desk, tid)
+        self.assertEqual(page["meta"]["check"]["note"], shown_note)
+        self.assertEqual(page["meta"]["check"]["previous"]["note"], shown_note)
+        self.desk.update(tid, merge_check_result={"ok": False, "could_not_run": True, "note": note})
+        self.assertIn(f"\nmerge check: {shown_note}; nothing was merged\n", self.hansa("show", tid))
+        self.assertEqual(views.task_page(self.desk, tid)["meta"]["merge_check_result"]["note"], shown_note)
+
+    def test_show_keeps_the_setup_and_failed_check_excerpt_limits(self):
+        tid = self.desk.new_task("Read log excerpts", state="failed", lane="a", setup_exit=3, check={
+            "ok": False, "exit": 1, "note": "", "seconds": 1, "command": "check",
+            "tail": ["\x1b[32m\u202e" + "C" * 199 + "after the excerpt"],
+        })
+        folder = self.desk.tasks_dir / tid
+        (folder / "setup.log").write_text("".join(f"setup {n}\n" for n in range(9))
+                                          + "\x1b[31m\x08" + "S" * 199 + "after the excerpt\n")
+        setup_tail = [f"  setup {n}" for n in range(2, 9)] + [r"  \x08" + "S" * 199]
+        check_tail = r"  \u202e" + "C" * 199
+        shown = self.hansa("show", tid)
+        _, _, excerpts = shown.partition("its last lines:\n")
+        self.assertEqual(excerpts.splitlines()[:8], setup_tail)
+        self.assertIn(f"\n{check_tail}\n", shown)
+        self.assertNotIn("after the excerpt", shown)
+
+        (folder / "check.log").write_text("\x1b[32m\u202e" + "C" * 199 + "after the excerpt\n")
+        shown = self.hansa("show", tid)
+        self.assertIn(f"\n{check_tail}\n  the whole output:", shown)
+        self.assertNotIn("after the excerpt", shown)
+
+    def test_show_and_status_escape_the_last_progress_note(self):
+        tid, path = self.running_task_progress_file()
+        path.write_text(json.dumps({"replies": 2, "last": time.time(), "note": "run\ncheck · 2\x1b[2K"}))
+        for shown in (self.hansa("show", tid), self.hansa("status")):
+            self.assertIn(r'last note: "run\ncheck - 2\x1b[2K"', shown)
+
+    def test_show_indents_each_line_of_a_check_retry_tail(self):
+        first = "retry " * 40 + "detail"
+        tid = self.desk.new_task("Run a check again", state="done", lane="a", check={
+            "ok": True, "note": "", "seconds": 1, "command": "check",
+            "retried": {"exit": 137, "oom_kills": 1, "tail": [f"\x1b[31m{first}\x1b[0m\nnext line\x08"]},
+        })
+        self.assertIn(f"\n  {first}\n  next line\\x08\n", self.hansa("show", tid))
+        self.assertIn(f"\n     {first}\n     next line\\x08\n", self.hansa("show", tid, "--check"))
 
     def test_explain_server_asks_once_whether_hansa_serve_runs(self):
         from hansa import run

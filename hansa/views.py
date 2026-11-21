@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
-from .desk import (DENY_AT, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
+from .desk import (DENY_AT, ESCAPES, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
 from .run import (disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
                   markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, standing_verification,
@@ -37,13 +37,14 @@ STATES = {
 }
 
 
-# a terminal's escape sequences (colours, cursor moves, titles), which a test runner writes into its output
-ESCAPES = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
-
-
 def plain(line: str, width: int | None = 200) -> str:
     """A last line of a setup or check as shown: without escape sequences (the stored log keeps them)."""
     return ESCAPES.sub("", line)[:width]
+
+
+def _error_text(text: str) -> str:
+    """A full diagnostic after a label, with continuation lines indented."""
+    return Desk.display_text(text, indent="  ", width=None).removeprefix("  ")
 
 
 # What marks a failing test, or an error that kept the tests from running, in a check's output, by each runner's
@@ -200,19 +201,20 @@ def failure_spans(lines: list) -> list:
     return out
 
 
-def failed_check_lines(log: str, tail: list, tid: str, option: str = "--check-log") -> list:
+def failed_check_lines(log: str, tail: list | None, tid: str, option: str = "--check-log") -> list:
     """For hansa show, a check or merge check that failed: the failing tests (or the errors that kept them from
     running) lifted out of its whole output (failure_spans), those of their lines above its last TAIL_LINES lines
     (a failure's message above them even when its marker is among them), each cut to BLOCK_LINES and all to
     FAILURE_LINES, then those last lines, always: never less than its last lines alone, which is all it gives
     when nothing in it is recognised, or when the output is not kept (tail: the last lines as recorded). Then a
     line for each known cause its output shows (output_hints). option: the hansa show option that prints it whole."""
+    tail = tail or []
     hints = ["  " + h for h in output_hints(log or "\n".join(tail))]
     lines = [plain(x, None) for x in log.rstrip().splitlines()]
     while lines and not lines[0].strip():
         lines.pop(0)
     if not lines:
-        return ["  " + plain(x) for x in tail] + hints
+        return [Desk.display_text(plain(x), indent="  ", width=None) for x in tail] + hints
     whole = [f"  the whole output: hansa show {tid} {option}"]
     last = max(0, len(lines) - TAIL_LINES)  # the lines from here are shown as its last lines
     picked, kinds = [], set()
@@ -221,18 +223,19 @@ def failed_check_lines(log: str, tail: list, tid: str, option: str = "--check-lo
         if not any(lines[k].strip() and not RULE.fullmatch(lines[k].strip()) for k in keep):
             continue
         kinds.add(kind)
-        picked += ["    " + lines[k][:200] for k in keep[:BLOCK_LINES]]
+        picked += [Desk.display_text(lines[k][:200], indent="    ", width=None) for k in keep[:BLOCK_LINES]]
         if len(keep) > BLOCK_LINES:
             picked.append(f"      ... {len(keep) - BLOCK_LINES} more lines of it")
-    rest = [x[:200] for x in lines[last:]]
+    indent = "    " if picked else "  "
+    rest = [Desk.display_text(x[:200], indent=indent, width=None) for x in lines[last:]]
     if not picked:
-        return ["  " + x for x in rest] + whole + hints
+        return rest + whole + hints
     what = {frozenset({"test"}): "the failing tests", frozenset({"error"}): "the errors"}.get(
         frozenset(kinds), "the failing tests and errors")
     out = [f"  {what}, from its output:"] + picked[:FAILURE_LINES]
     if len(picked) > FAILURE_LINES:
         out.append(f"    ... {len(picked) - FAILURE_LINES} more lines of them")
-    return out + ["  its last lines:"] + ["    " + x for x in rest] + whole + hints
+    return out + ["  its last lines:"] + rest + whole + hints
 
 
 def as_closed_now(m: dict) -> dict:
@@ -323,13 +326,13 @@ def _verification_next(task: dict, v: dict) -> str:
 def _progress_line(p: dict) -> str:
     if "setup_min" in p:
         return f"the lane's setup is running ({p['setup_min']} min)"
+    note = f"; last note: {Desk.display_text(p['note'], width=160)}" if p.get("note") else ""
     if p.get("wrap_up"):  # run.wrap_up: stopped at a ceiling, hansa continued it for its report
         return (f"reached its ceiling of {p['wrap_up']['count'] or '?'} {p['wrap_up']['unit']} and was stopped; "
-                "it is writing its report now" + (f"; last note: {p['note']}" if p["note"] else ""))
+                "it is writing its report now" + note)
     if p["idle_min"] is None:
         return "no reply from the model yet"
-    return (f"{p['replies']} model replies, last activity {p['idle_min']} min ago"
-            + (f"; last note: {p['note']}" if p["note"] else ""))
+    return f"{p['replies']} model replies, last activity {p['idle_min']} min ago" + note
 
 
 def after_ceiling(m: dict) -> str:
@@ -534,20 +537,22 @@ def _merge_result_lines(m: dict, log: str = "") -> list:
                + f" at {notify.when(m.get('merged'))}" if past else "nothing was merged")
     if past:
         advice = advice.split("\nNext:", 1)[0].replace("nothing was merged", outcome, 1)
+    advice = _error_text(advice)
     if r.get("direct"):
         return [f"{'previous merge' if past else 'merge'}: last attempt at {notify.when(r.get('at'))}; {advice}"]
     if r.get("waited"):  # it needed no check: it waited its turn behind other merges, and no check ran
         return [f"{'previous merge' if past else 'merge'}: " + (f"{WAITED}: " + advice if advice
-                             else waited_text(r))]
+                             else _error_text(waited_text(r)))]
     if advice:
         return [f"{label}: " + advice]
     if interruption in ("checkout", "forbidden"):
         return [f"{'previous merge' if past else 'merge'} could not be made: "
-                + merge_failure_reason(r).replace("nothing was merged", outcome)]
+                + _error_text(merge_failure_reason(r).replace("nothing was merged", outcome))]
+    note = _error_text(r.get("note") or "")
     if interruption == "setup":
         lane = f" in lane {r['lane']}" if r.get("lane") and r["lane"] != m.get("lane") else ""
-        return ([f"{label}{lane}: did not run ({r['note']}); {outcome}"]
-                + failed_check_lines(log, r.get("tail", []), m["id"], "--merge-check-log"))
+        return ([f"{label}{lane}: did not run ({note}); {outcome}"]
+                + failed_check_lines(log, r.get("tail"), m["id"], "--merge-check-log"))
     where = f"hansa merged it onto the base at {r.get('onto', '')[:10]}"
     if r.get("lane") and r["lane"] != m.get("lane"):
         where += f" in lane {r['lane']}'s worktree"
@@ -555,9 +560,9 @@ def _merge_result_lines(m: dict, log: str = "") -> list:
         return [f"merge check: passed in {r.get('seconds', 0)} s ({where})"
                 + ("" if r.get("steps") else f": {r.get('command', '')}")]
     if r.get("could_not_run"):
-        return [f"{label}: {r['note']}; {outcome}", "  " + machine_hint(r)]
-    how = (f"did not finish ({r['note']})" if interruption == "timeout" else
-           f"FAILED ({r['note']})" if r.get("note") else f"FAILED (exit {r.get('exit')})")
+        return [f"{label}: {note}; {outcome}", "  " + machine_hint(r)]
+    how = (f"did not finish ({note})" if interruption == "timeout" else
+           f"FAILED ({note})" if note else f"FAILED (exit {r.get('exit')})")
     hint = machine_hint(r)
     if r.get("steps"):  # a --recheck's steps: named as the per-step lines below name them (merge_result_lines)
         ran = [s for s in r["steps"] if s.get("exit") is not None]
@@ -568,10 +573,10 @@ def _merge_result_lines(m: dict, log: str = "") -> list:
         if failed and not r.get("note"):
             how = f"{failed[0]['what']} FAILED (exit {failed[0]['exit']})"
         return ([f"{label} ({where}{did}): {how} in {r.get('seconds', 0)} s; {outcome}"]
-                + failed_check_lines(log, r.get("tail", []), m["id"], "--merge-check-log") + (["  " + hint] if hint else []))
+                + failed_check_lines(log, r.get("tail"), m["id"], "--merge-check-log") + (["  " + hint] if hint else []))
     return ([f"{label} ({where} and ran the lane's {'merge check' if r.get('own') else 'check'} there): {how}"
              + (f" in {r['seconds']} s: {r['command']}" if r.get("command") else "") + f"; {outcome}"]
-            + failed_check_lines(log, r.get("tail", []), m["id"], "--merge-check-log") + (["  " + hint] if hint else []))
+            + failed_check_lines(log, r.get("tail"), m["id"], "--merge-check-log") + (["  " + hint] if hint else []))
 
 
 def ready_now(desk: Desk, s: dict | None = None) -> list:
@@ -750,7 +755,7 @@ def killed_last(m: dict) -> dict:
     hansa queued it again (run.finish); {} otherwise. Its error is then the kill's: holding it (run.hold) or
     queuing it again for another cause since gives it another."""
     a = (m.get("attempts") or [{}])[-1]
-    return {"last_run": m["error"]} if a.get("kind") == "killed" and a.get("error") == m.get("error") else {}
+    return {"last_run": m.get("error")} if a.get("kind") == "killed" and a.get("error") == m.get("error") else {}
 
 
 _TIMELINE_BOUNDARIES = {}  # Per log: only older starts (or missing starts) needed by ends still in the window.
@@ -1441,7 +1446,8 @@ def status_text(st: dict) -> str:
     if st["queued"]:
         out.append("queued:")
         out += [f"  {m['id']} lane {m['lane']}: {m['title']}\n      waiting: {m['waiting']}"
-                + (f"\n      last run: {m['last_run']}" if m.get("last_run") else "") for m in st["queued"]]
+                + (f"\n      last run: {Desk.display_text(m['last_run'])}" if m.get("last_run") else "")
+                for m in st["queued"]]
     if st.get("merging"):
         out.append("merging (each merges by itself if its check passes on the base as it is now, or in its turn; "
                    + ("hansa tells this session when each ends):" if st.get("heard") else "hansa wait <id>):"))
@@ -1457,7 +1463,7 @@ def status_text(st: dict) -> str:
                 + (f"; verification {_verification_line(m['verify'])}" if m.get("verify") else "")
                 + (f"; {m['denied']} command(s) refused" if m["denied"] else "")
                 + (f"; holds the key of {', '.join(m['leaked'])}: cannot be merged" if m.get("leaked") else "")
-                + (f"; holds conflict markers in {', '.join(m['markers'])}: cannot be merged"
+                + (f"; holds conflict markers in {', '.join(map(Desk.display_text, m['markers']))}: cannot be merged"
                    if m.get("markers") else "")
                 + "]" for m in st["review"]]
     if st.get("blocked"):  # run.block: the principal's; nothing of the run
@@ -1469,7 +1475,9 @@ def status_text(st: dict) -> str:
     if st["failed"]:
         out.append("ended, waiting for you (latest):" if any(m.get("state") == "blocked" for m in st["failed"])
                    else "failed (latest):")
-        out += [f"  {m['id']} {m['lane']}: {m['error']}" + (f"; next: {m['next']}" if m.get("next") else "")
+        out += [f"  {m['id']} {m['lane']}: "
+                + (m["error"] if m.get("state") == "blocked" else Desk.display_text(m.get("error") or ""))
+                + (f"; next: {m['next']}" if m.get("next") else "")
                 for m in st["failed"]]
         more = st.get("failed_count", 0) - len(st["failed"])
         if more > 0:
@@ -1582,11 +1590,11 @@ def branch_moved(desk: Desk, m: dict) -> str:
     return branch_holds(repo, m)
 
 
-def background_note(m: dict) -> str:
+def background_note(m: dict, *, describe=str) -> str:
     """The line for a worker that ended while background work it started still ran; empty otherwise."""
     if not m.get("background_left"):
         return ""
-    return (f"the worker ended while its background work was still running ({'; '.join(m['background_left'])}); "
+    return (f"the worker ended while its background work was still running ({'; '.join(map(describe, m['background_left']))}); "
             "its report may be incomplete: read the changes before merging")
 
 
@@ -1640,17 +1648,18 @@ def check_end_lines(record: dict, what: str) -> list:
     out = oom_lines(record, what)
     first = record.get("retried") or (record if record.get("rerun_started") else None)
     if first:
-        out += [f"{what} ran again once: {check_retry_reason(first)} ({exit_text(first)}); "
-                "its last lines:", *["  " + x for x in first.get("tail", [])]]
+        out.append(f"{what} ran again once: {check_retry_reason(first)} ({exit_text(first)}); its last lines:")
     else:
         first = record.get("previous") or record
-        if first.get("oom_kills") and first.get("note") == check_retry_reason(first):
-            out += [f"{what}'s first run: {check_retry_reason(first)} ({exit_text(first)}); its last lines:",
-                    *["  " + x for x in first.get("tail", [])]]
+        if not first.get("oom_kills") or first.get("note") != check_retry_reason(first):
+            return out
+        out.append(f"{what}'s first run: {check_retry_reason(first)} ({exit_text(first)}); its last lines:")
+    if tail := first.get("tail"):
+        out += Desk.display_text("\n".join(tail), indent="  ", width=None, strip_escapes=True).split("\n")
     return out
 
 
-def _check_logs(desk: Desk, m: dict) -> list:
+def _check_logs(desk: Desk, m: dict, *, note_text=str) -> list:
     """The task's last check and last merge check, those that ran: (what, the option that prints it whole, its
     first line, its log file)."""
     d = desk.tasks_dir / m["id"]
@@ -1658,13 +1667,13 @@ def _check_logs(desk: Desk, m: dict) -> list:
     chk = m.get("check")
     if chk:
         how = ("could not run" if chk.get("could_not_run") else "passed" if chk.get("ok")
-               else "FAILED" + (f" ({chk['note']})" if chk.get("note") else f" (exit {chk.get('exit')})"))
+               else "FAILED" + (f" ({note_text(chk['note'])})" if chk.get("note") else f" (exit {chk.get('exit')})"))
         out.append(("check", "--check-log", f"check (run by hansa, not the worker): {how}: {chk.get('command', '')}",
                     d / "check.log"))
     r = m.get("merge_check_result") or {}
     if r and not r.get("waited") and not r.get("conflict"):
         how = ("could not run" if r.get("could_not_run") else "passed" if r.get("ok")
-               else "FAILED" + (f" ({r['note']})" if r.get("note") else f" (exit {r.get('exit')})"))
+               else "FAILED" + (f" ({note_text(r['note'])})" if r.get("note") else f" (exit {r.get('exit')})"))
         out.append(("merge check", "--merge-check-log",
                     f"merge check (on the task merged onto the base at {str(r.get('onto', ''))[:10]}): {how}: "
                     f"{r.get('command', '')}" + (" (what the lane's setup printed)" if merge_log(m) == "merge-setup.log"
@@ -1684,7 +1693,7 @@ def check_output_text(desk: Desk, tid: str) -> str:
     m = desk.meta(tid)
     if m.get("blocked"):  # the same short text as hansa show (run.block)
         return blocked_show_text(desk, m)
-    logs = _check_logs(desk, m)
+    logs = _check_logs(desk, m, note_text=_error_text)
     if not logs:
         return _no_check_text(m)
     out = [f"{tid}: its {' and its '.join(w for w, *_ in logs)}, each apart: how it ended, the file with its whole "
@@ -1705,7 +1714,7 @@ def check_output_text(desk: Desk, tid: str) -> str:
             continue
         last = lines[-CHECK_LOG_TAIL:]
         out.append(f"   its last {len(last)} lines:" if len(last) < len(lines) else "   all of it:")
-        out += last
+        out.append(Desk.display_text("\n".join(last), indent="     ", width=None, strip_escapes=True))
     return "\n".join(out)
 
 
@@ -1842,9 +1851,31 @@ def task_page(desk: Desk, tid: str) -> dict:
         text = blocked_show_text(desk, desk.meta(tid), page_messages=messages)
         return {"meta": {**blocked_record(desk.meta(tid)), "attempts": [], "earlier_runs": []}, "text": text,
                 "text_parts": messages["parts"]}
-    meta = page_messages.annotate(desk.meta(tid))
+
+    def page_run(record):
+        # The run steps in the task detail also display these reasons.
+        reasons = {}
+        if record.get("error"):
+            reasons["error"] = _error_text(record["error"])
+        if record.get("why"):
+            reasons["why"] = Desk.display_text(record["why"])
+        return page_messages.annotate({**record, **reasons})
+
+    def page_check(record):
+        shown = dict(record)
+        if shown.get("note"):
+            shown["note"] = _error_text(shown["note"])
+        for key in ("retried", "previous"):
+            if shown.get(key):
+                shown[key] = page_check(shown[key])
+        return shown
+
+    meta = page_run(desk.meta(tid))
     for key in ("attempts", "earlier_runs"):
-        meta[key] = [page_messages.annotate(r) for r in meta.get(key, [])]
+        meta[key] = [page_run(r) for r in meta.get(key, [])]
+    for key in ("check", "merge_check_result"):
+        if meta.get(key):
+            meta[key] = page_check(meta[key])
     messages = {}
     text = show_text(desk, tid, full=True, page_messages=messages)
     return {"meta": meta, "text": text, "text_parts": messages["parts"]}
@@ -1855,7 +1886,7 @@ def project_files_line(cleared: dict) -> str:
     clear_project_files): how many were removed, up to 5 named, and those put back to the commit's; '' for none."""
     def named(paths):
         more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
-        return f"{len(paths)} ({', '.join(paths[:5])}{more})"
+        return f"{len(paths)} ({', '.join(map(Desk.display_text, paths[:5]))}{more})"
     removed, restored = cleared.get("removed") or [], cleared.get("restored") or []
     parts = ([f"removed {named(removed)}"] if removed else []) + (
         [f"put back to the commit's {named(restored)}"] if restored else [])
@@ -1923,31 +1954,33 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                    + (f"; effort {request['effort']}" if request.get("effort") else "")
                    + (f"; look at: {request['note']}" if request.get("note") else ""))
     if m.get("verify_after_error"):
-        out.append(f"verification could not be queued: {m['verify_after_error']}")
+        out.append(f"verification could not be queued: {_error_text(m['verify_after_error'])}")
     out += [x for x in (rounds_line(desk, m), "" if verifying else rethink_text(desk, m)) if x]
     if m.get("error"):
+        error = _error_text(m["error"])
         if page_messages is not None:
-            page_messages[str(len(out))] = message("task_error", f"error: {m['error']}", reason=describe(m["error"]))
-        out.append(f"error: {m['error']}")
+            page_messages[str(len(out))] = message("task_error", f"error: {error}", reason=describe(error))
+        out.append(f"error: {error}")
     if m.get("failed_error") is not None and m["state"] == "cancelled":  # closed after it failed (hansa close)
-        out.append(f"it had failed before it was closed: {m['failed_error'] or 'no error was recorded'}")
+        out.append("it had failed before it was closed: "
+                   + (_error_text(m["failed_error"]) or "no error was recorded"))
     out += [f"message: {m[k]}" for k in ("commit_message_note", "merge_message_note") if m.get(k)]
     out += [disk.trimmed_text(m)] if disk.trimmed_text(m) else []
     def git_words(lead, text):  # git's words, its first line after `lead`, the rest indented under it
-        said = [x for x in desk.redact(text).splitlines() if x.strip()] or [""]
-        return [f"{lead}{said[0]}", *("  " + x for x in said[1:])]
+        said = "\n".join(x for x in desk.redact(text).splitlines() if x.strip())
+        return f"{lead}{_error_text(said)}"
 
     if m.get("git_error"):  # what git said when hansa recorded the run's work (run.finish)
-        out += git_words("git said: ", m["git_error"])
+        out.append(git_words("git said: ", m["git_error"]))
     if m.get("kept_ref"):
         out.append(f"the work hansa could not commit is kept: hansa git {m['lane']} show {m['kept_ref']}")
     elif m.get("kept_error"):
-        out += git_words("the work hansa could not commit could not be kept aside either; it is still in the "
-                         "worktree, and the lane's next task sets it aside in git stash: ", m["kept_error"])
+        out.append(git_words("the work hansa could not commit could not be kept aside either; it is still in the "
+                             "worktree, and the lane's next task sets it aside in git stash: ", m["kept_error"]))
     if verifying and m.get("scratch_ref"):
         out.append(f"left scratch changes: hansa git {m['lane']} show {m['scratch_ref']}")
     elif verifying and m.get("scratch_error"):
-        out += git_words("its scratch changes could not be kept (the verdict stands): ", m["scratch_error"])
+        out.append(git_words("its scratch changes could not be kept (the verdict stands): ", m["scratch_error"]))
     left = m.get("leftovers") or {}
     if left.get("stash"):
         at = left["stash"][:12]
@@ -1980,14 +2013,15 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
         if a.get("model") and (a["provider"], a["model"], a.get("effort", ""), a.get("effort_from")) != (
                 m.get("provider"), m.get("model_asked"), m.get("effort_used", ""), m.get("effort_from")):
             on = run_text(a, provider_entry(desk.settings(), a["provider"]))
-        out.append(f"{when} run on {on}: {a['error']} ({a['kind']}; no try used)" if a.get("kind") in ("credit", "model", "conversation") else
-                   f"{when} try on {on}: {a['error']}" if a.get("kind") not in ("limit", "killed") else
-                   f"{when} run on {on}: {a['error']}; what it reported, if anything, is not kept"
+        error = _error_text(a.get("error") or "")
+        out.append(f"{when} run on {on}: {error} ({a['kind']}; no try used)" if a.get("kind") in ("credit", "model", "conversation") else
+                   f"{when} try on {on}: {error}" if a.get("kind") not in ("limit", "killed") else
+                   f"{when} run on {on}: {error}; what it reported, if anything, is not kept"
                    if a.get("kind") == "killed" else  # it used no try
-                   f"{when} run on {on}: {a['error']} (its usage limit; "
+                   f"{when} run on {on}: {error} (its usage limit; "
                    + ("counted as a try)" if a.get("counted") else "no try used)"))
         if page_messages is not None:
-            page_messages[str(len(out) - 1)] = message("task_prior", out[-1], provider=on, reason=describe(a["error"]),
+            page_messages[str(len(out) - 1)] = message("task_prior", out[-1], provider=on, reason=describe(error),
                                                      kind=a.get("kind"), counted=bool(a.get("counted")))
         if a.get("kind") == "credit" and (m["state"] != "queued" or a != m["attempts"][-1]):
             if resting := credit_text(desk.provider_state().get(a["provider"]) or {}):
@@ -2043,8 +2077,8 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
             out.append("  ... " + (f"{cut} more characters of this line" if cut else "")
                        + (" and " if cut and more else "") + (f"{more} more line{'s' if more > 1 else ''}" if more else "")
                        + f"; the whole report: hansa show {tid} --report")
-    if background_note(m):
-        out.append(background_note(m))
+    if note := background_note(m, describe=Desk.display_text):
+        out.append(note)
     if m.get("replaced_by"):
         out.append(f"replaced by: {m['replaced_by']}")
     if m.get("files") is not None and m.get("state") != "queued":
@@ -2052,7 +2086,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                    + (f" up to {m['head'][:12]}" if m.get("head") else "")
                    + ("; nothing to merge, so the lane's check was not run" if m.get("state") == "done"
                       and not m.get("commits") else ""))
-        out += ["  " + f for f in m.get("files", [])[:30]]
+        out += ["  " + Desk.display_text(f) for f in m.get("files", [])[:30]]
         held = branch_moved(desk, m)
         if held:
             out.append(f"BRANCH CHANGED: {held}. hansa verifies, merges and continues only from that commit, and "
@@ -2063,11 +2097,12 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
         out.append(f"KEY IN THE CHANGE: it holds the key of {', '.join(m['leaked'])}, so hansa will not merge it")
     if m.get("markers"):
         out.append(f"CONFLICT MARKERS IN THE CHANGE: git's <<<<<<< / ======= / >>>>>>> lines, left from a conflict, "
-                   f"in {markers_text(m['markers'])}; hansa will not merge it until they are settled")
+                   f"in {markers_text(m['markers'], name_text=Desk.display_text)}; "
+                   "hansa will not merge it until they are settled")
     if m.get("setup_exit") is not None and (d / "setup.log").exists():
         tail = (d / "setup.log").read_text(encoding="utf-8", errors="replace").strip().splitlines()[-8:]
         out += [f"setup (the lane's command that installs dependencies) failed with exit {m['setup_exit']}; "
-                "its last lines:"] + ["  " + plain(x) for x in tail]
+                "its last lines:"] + [Desk.display_text(plain(x), indent="  ", width=None) for x in tail]
     if m.get("denials"):
         out.append(f"calls the worker had no permission for ({len(m['denials'])}):")
         reasons = m.get("denial_reasons") or []
@@ -2092,20 +2127,20 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
         out.append(f"left running, stopped by hansa when the task ended: {m['left_running_count']} process(es)")
     if m.get("left_running"):
         out.append(f"left running, stopped by hansa when the task ended ({len(m['left_running'])}):")
-        out += [f"  pid {x['pid']}: {x['command']}" for x in m["left_running"]]
+        out += [f"  pid {x['pid']}: {Desk.display_text(x.get('command') or '')}" for x in m["left_running"]]
     if m.get("preview"):
         out.append("preview: " + json.dumps(m["preview"], ensure_ascii=False))
     chk = m.get("check")
     if chk and chk.get("could_not_run"):
-        out.append(f"check (run by hansa, not the worker): {chk['note']}: {chk['command']}")
+        out.append(f"check (run by hansa, not the worker): {_error_text(chk.get('note') or '')}: {chk['command']}")
         out.append("  " + machine_hint(chk))
     elif chk:
         how = ("passed" if chk["ok"] else "did not finish" if check_interruption(chk) == "timeout" else "FAILED")
         if not chk["ok"]:
-            how += f" ({chk['note']})" if chk["note"] else f" (exit {chk['exit']})"
+            how += f" ({_error_text(chk['note'])})" if chk.get("note") else f" (exit {chk['exit']})"
         out.append(f"check (run by hansa, not the worker): {how} in {chk['seconds']} s: {chk['command']}")
         if not chk["ok"]:
-            out += failed_check_lines(desk.redact(read_text(d / "check.log")), chk["tail"], tid)
+            out += failed_check_lines(desk.redact(read_text(d / "check.log")), chk.get("tail"), tid)
             if machine_hint(chk):
                 out.append("  " + machine_hint(chk))
     elif m.get("phase") == "checking":
@@ -2141,11 +2176,11 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
         out.append("so far: hansa is preparing it; the worker starts in a moment")
     elif m["state"] == "running" and m.get("phase") != "checking":
         progress = progress_of(desk, m)
+        shown = f"so far: {_progress_line(progress)} (turns and tokens are recorded when it ends)"
         if page_messages is not None and progress.get("wrap_up"):  # the page's own words for it (run.wrap_up)
             page_messages[str(len(out))] = message(
-                "task_writing_report", f"so far: {_progress_line(progress)} (turns and tokens are recorded when it ends)",
-                **progress["wrap_up"], note=progress["note"])
-        out.append(f"so far: {_progress_line(progress)} (turns and tokens are recorded when it ends)")
+                "task_writing_report", shown, **progress["wrap_up"], note=Desk.display_text(progress["note"], width=160))
+        out.append(shown)
     v = verification(desk, m)
     if v:
         out.append(f"verification (a worker ran the change): {_verification_line(v)}"
@@ -2216,7 +2251,10 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
         nxt["merging"] = (f"{notify.wait_step(desk, tid, heard)}: it merges by itself in its turn, and comes back for "
                           f"review if it cannot · hansa cancel {tid} stops it")
     if m.get("markers") and m["state"] == "done":
-        nxt["done"] = f"hansa retry {tid} --update \"settle the markers in {', '.join(m['markers'])}\""
+        names = ", ".join(map(Desk.display_text, m["markers"]))
+        note = f"settle the markers in {names}"
+        quoted = shlex.quote(note) if any(c in note for c in '"\\$`') else f'"{note}"'
+        nxt["done"] = f"hansa retry {tid} --update {quoted}"
     if m.get("leaked") and m["state"] == "done":
         nxt["done"] = (f"hansa retry {tid} --fresh \"...\" (the same work, without the key) · tell the principal with "
                        f"hansa ask (they may want to change that key) · hansa close {tid}")
