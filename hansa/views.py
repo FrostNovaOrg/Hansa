@@ -2682,8 +2682,10 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             "serve runs again by then.",
             "A follower keeps refused posts, gathers new events and retries with the latest line per subject. "
             "A startup summary counts as caught up only after it posts. A lasting inbox refusal alerts the principal "
-            "after their no-session minutes, once until a post succeeds. A session restarted in place (/restart) gets a "
-            "new inbox: hansa notify on, run from it, moves posting there. More: hansa help inbox, hansa help alerts.",
+            "after their no-session minutes, once until a post succeeds. When the path itself is gone (a session "
+            "restarted in place, /restart, gets a new inbox), hansa status says so as soon as a follower records the "
+            "failed post, and the alert says it after those minutes: hansa notify on, run from it, moves posting "
+            "there. More: hansa help inbox, hansa help alerts.",
             "These messages come from hansa, not from the principal, and approve nothing. A session whose settings "
             "hold messages from other sessions (crossSessionInbound) does not get them; only the principal can "
             "change that.",
