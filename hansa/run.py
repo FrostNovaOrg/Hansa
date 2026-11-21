@@ -3432,9 +3432,11 @@ def in_srt(desk: Desk, tid: str, name: str, lane: dict, pname: str, p: dict, wt:
     return srt, str(f), tmp, own
 
 
-def remove_sandbox_tmp(desk: Desk, tid: str) -> None:
+def remove_sandbox_tmp(desk: Desk, tid: str, take_pictures: bool = True) -> None:
     """The srt settings of a task's setup and check, once they have ended, the lane's env file, and their temporary folders
-    still there (one stopped midway leaves its own), and the worker's own temporary folder (worker_tmp)."""
+    still there (one stopped midway leaves its own), and the worker's own temporary folder (worker_tmp). The run's
+    pictures are kept with the task first (pictures.take), unless take_pictures is false or the task is blocked:
+    block keeps those of a blocked run (_set_aside_pictures)."""
     if not bench_revoke(desk, tid):
         desk._bench_removing.add(tid)
         return  # Serve retries cleanup after teardown, without waiting under the desk lock.
@@ -3443,7 +3445,8 @@ def remove_sandbox_tmp(desk: Desk, tid: str) -> None:
     (desk.state_dir / "runs" / tid / "lane-env.sh").unlink(missing_ok=True)  # the ended worker's (env_file)
     (desk.state_dir / "runs" / tid / GIT_AT_START).unlink(missing_ok=True)  # its run's start (note_git_at_start)
     m = desk.meta(tid)
-    if m.get("worker_tmp"):  # the pictures the run left for the principal, before its folder goes (hansa/pictures.py)
+    if m.get("worker_tmp") and take_pictures and m.get("state") != "blocked":  # the pictures the run left for the
+        # principal, before its folder goes (hansa/pictures.py)
         pictures.take(desk, tid, m["worker_tmp"], next(
             (i for i, r in enumerate(m.get("worker_tmps") or [], 1) if r.get("path") == m["worker_tmp"]), 0))
     for t in [*m.get("sandbox_tmp", []), *([m["worker_tmp"]] if m.get("worker_tmp") else [])]:
@@ -5734,6 +5737,33 @@ def _set_aside(desk: Desk, src: Path, dst, problems: list) -> None:
             problems.append(f"{src.name} could not be removed either ({e2.strerror or e2})")
 
 
+def _set_aside_pictures(desk: Desk, tmp: str, folder, problems: list) -> None:
+    """A blocked run's pictures: those of its pictures folder that pass the checks every run's pictures pass
+    (pictures.gather: at most pictures.MOST, each a PNG, JPEG or WebP file of at most pictures.LIMIT bytes, holding no
+    key) written to folder/pictures, mode 0600 (pictures.store). What was left out, and pictures that could not be
+    kept (no folder, the desk under its floor, a failed write), go in problems, in hansa's words. Nothing else of the
+    folder is kept: remove_sandbox_tmp removes it with the temporary folder, and keeps none of it with the task."""
+    try:
+        found, left = pictures.gather(desk, tmp)
+    except Exception:  # noqa: BLE001 - a folder hansa could not go through: none of it kept
+        problems.append("its pictures folder could not be gone through, so hansa kept none of it")
+        return
+    if found:
+        n = f"{len(found)} picture{'' if len(found) == 1 else 's'}"
+        try:
+            if folder is None:
+                problems.append(f"its {n} could not be kept: hansa has no folder to set them aside in")
+            elif pictures.under_floor(desk, sum(len(x[1]) for x in found)):
+                problems.append(f"its {n} were not kept: the desk's disk is under its floor of free space")
+            else:
+                pictures.store(desk, "", found, 0, dest=folder / pictures.KEPT)
+        except Exception as e:  # noqa: BLE001 - the run is blocked all the same
+            problems.append(f"its {n} could not be kept ({getattr(e, 'strerror', None) or type(e).__name__})")
+    if left:
+        problems.append("pictures left out: " + ", ".join(
+            f"{why}: {left[why]} file{'' if left[why] == 1 else 's'}" for why in pictures.REASONS if why in left))
+
+
 def _save_changes(desk: Desk, wt: Path, start: str, out: Path) -> None:
     """Write what the worktree holds against commit `start` (the run's own commits and what it left, new files too)
     to `out` as a patch git apply takes (--binary), with an index of its own and no ref, stash or commit made."""
@@ -5975,8 +6005,8 @@ def block(desk: Desk, tid: str, returncode) -> dict:
             write_json(folder / "left-running.json", left)
         except OSError as e:
             problems.append(f"left-running.json could not be written ({e.strerror or e}); hansa removed it")
-    if meta.get("worker_tmp"):
-        aside(pictures.folder(meta["worker_tmp"]), "pictures")
+    if meta.get("worker_tmp"):  # its pictures that pass, copied; the rest goes with the temporary folder
+        _set_aside_pictures(desk, meta["worker_tmp"], folder, problems)
     p = provider_entry(desk.settings(), meta.get("provider") or "")
     home = config_home(desk, meta["provider"], p) if p else None
     run = read_json(raw / "run.json", {}) or {}
@@ -5986,7 +6016,7 @@ def block(desk: Desk, tid: str, returncode) -> dict:
         aside(desk.tasks_dir / tid / name, f"earlier-{name}")
     (raw / "setup.log.done").unlink(missing_ok=True)
     (raw / RESUME_ARGV).unlink(missing_ok=True)
-    remove_sandbox_tmp(desk, tid)
+    remove_sandbox_tmp(desk, tid, take_pictures=False)
     publish(desk, tid, "setup.log")  # the lane's setup's, from before the provider was asked
     # its usage, for hansa cost, read before its record goes
     sid = own_session(desk, meta)

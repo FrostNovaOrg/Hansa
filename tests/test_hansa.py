@@ -8572,6 +8572,101 @@ def save():'''))
             m = self.end_picture_run()
         self.assertEqual(m.get("worker_tmp"), "")
 
+    # a run its provider's safety check stopped (run.block): its pictures that pass, in .hansa/blocked/<id>/pictures/
+    def block_picture_run(self, fill, tid="t0001"):
+        """A running task's run, its pictures folder filled by fill(folder), ended by the safety check: (its meta,
+        the folder its pictures are set aside in, the run's temporary folder)."""
+        from hansa import run
+        tmp, folder = self.picture_run(tid)
+        fill(folder)
+        self.desk.update(tid, state="running", lane="a", provider="claude", started=time.time() - 5)
+        m = run.block(self.desk, tid, None)
+        self.assertEqual(m["state"], "blocked", m)
+        self.assertTrue(m["blocked"]["todo"], "blocked all the same: its to-do opened")
+        self.assertFalse(os.path.lexists(tmp), "the run's folder is removed")
+        self.assertFalse(m.get("pictures") or m.get("pictures_left_out") or m.get("pictures_failed"), m)
+        self.assertEqual(self.kept_pictures(tid), {}, "nothing kept with the task")
+        return m, self.desk.state_dir / "blocked" / tid / "pictures", tmp
+
+    def test_a_blocked_runs_pictures_are_set_aside_as_files_of_its_own(self):
+        def fill(folder):
+            (folder / "a.png").write_bytes(self.PNG + b"a")
+            (folder / "b.png").write_bytes(self.PNG + b"b")
+        m, kept, _ = self.block_picture_run(fill)
+        self.assertEqual({p.name: p.read_bytes() for p in kept.iterdir()}, {"a.png": self.PNG + b"a",
+                                                                          "b.png": self.PNG + b"b"})
+        for p in kept.iterdir():
+            self.assertEqual((stat.S_IMODE(p.stat().st_mode), p.stat().st_nlink), (0o600, 1), p)
+        self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o700)
+        self.assertNotIn("note", m["blocked"])
+
+    def test_a_blocked_runs_pictures_folder_replaced_by_a_link_is_not_followed_or_kept(self):
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "a.png").write_bytes(self.PNG)
+
+        def fill(folder):
+            folder.rmdir()
+            folder.symlink_to(elsewhere)
+        m, kept, _ = self.block_picture_run(fill)
+        self.assertFalse(os.path.lexists(kept))
+        self.assertEqual([p.name for p in elsewhere.iterdir()], ["a.png"])
+        self.assertNotIn("note", m["blocked"])
+
+    def test_a_blocked_run_keeps_at_most_eight_pictures_and_counts_the_rest(self):
+        def fill(folder):
+            for i in range(10):  # first by name: ten pictures, then 2990 other files
+                (folder / f"a{i:02}.png").write_bytes(self.PNG + bytes([i]))
+            for i in range(2990):
+                (folder / f"z{i:04}.txt").write_bytes(b"x")
+        m, kept, _ = self.block_picture_run(fill)
+        self.assertEqual(sorted(p.name for p in kept.iterdir()), [f"a{i:02}.png" for i in range(8)])
+        self.assertEqual(m["blocked"]["note"], "pictures left out: not a picture: 990 files, more than 8: 2 files, "
+                                               "not looked at (more than 1000 names): 2000 files")
+
+    def test_a_blocked_run_neither_reads_nor_keeps_a_large_file_or_a_named_pipe(self):
+        from hansa import pictures
+
+        def fill(folder):
+            with open(folder / "big.png", "wb") as f:
+                f.write(self.PNG)
+                f.truncate(50 * 1024 * 1024)
+            os.mkfifo(folder / "pipe.png")
+            (folder / "fine.png").write_bytes(self.PNG)
+        opened = []
+        real_read = pictures._read
+        with unittest.mock.patch.object(pictures, "_read", lambda d, n, st: opened.append(n) or real_read(d, n, st)):
+            m, kept, _ = self.block_picture_run(fill)
+        self.assertEqual(opened, ["fine.png"])
+        self.assertEqual([p.name for p in kept.iterdir()], ["fine.png"])
+        self.assertEqual(m["blocked"]["note"], "pictures left out: too large: 1 file, not a plain file: 1 file")
+
+    def test_a_blocked_run_keeps_no_picture_holding_a_key(self):
+        key = "sk-picture-key-0123456789"
+        self.desk.write_key("claude", key)
+
+        def fill(folder):
+            (folder / "key.png").write_bytes(self.PNG + b"tEXt" + key.encode())
+            (folder / "fine.png").write_bytes(self.PNG)
+        m, kept, _ = self.block_picture_run(fill)
+        self.assertEqual([p.name for p in kept.iterdir()], ["fine.png"])
+        self.assertEqual(m["blocked"]["note"], "pictures left out: holds a key: 1 file")
+        for f in (self.desk.tasks_dir / "t0001" / "meta.json", self.desk.events_path):
+            self.assertNotIn(key, f.read_text(), f)
+
+    def test_a_blocked_run_under_the_desks_floor_keeps_no_pictures_and_says_so(self):
+        def fill(folder):
+            (folder / "a.png").write_bytes(self.PNG)
+            (folder / "b.png").write_bytes(self.PNG)
+        self.free = 10 ** 9  # under the default floor of 10 GB
+        m, kept, _ = self.block_picture_run(fill)
+        self.free = 500 * 10 ** 9
+        self.assertFalse(os.path.lexists(kept))
+        self.assertEqual(m["blocked"]["note"], "its 2 pictures were not kept: the desk's disk is under its floor of "
+                                               "free space")
+        [ev] = [e for e in self.events("blocked_set_aside") if e["task"] == "t0001"]
+        self.assertEqual(ev["note"], m["blocked"]["note"])
+
     def test_hansa_show_lists_the_pictures_the_verifications_and_only_counts_the_earlier_tasks(self):
         tmp, folder = self.picture_run()
         (folder / "before.png").write_bytes(self.PNG)
@@ -37070,6 +37165,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertIn(mark if "MARK" in str(shape) else '"stop_reason"', (folder / "run.json").read_text())
         self.assertIn(mark, (folder / "run.err").read_text())
         self.assertIn(mark.encode(), (folder / "pictures" / "shot.png").read_bytes())
+        self.assertEqual(stat.S_IMODE((folder / "pictures" / "shot.png").stat().st_mode), 0o600)
         self.assertTrue((folder / "conversation" / "-work" / f"{m['session_id']}.jsonl").is_file())
         self.assertTrue((folder / "conversation" / "-work" / m["session_id"] / "subagents" / "agent-1.jsonl").is_file())
         self.assertTrue((folder / "conversation" / f"progress-{m['session_id']}.json").is_file())
