@@ -149,7 +149,8 @@ WenQuanYi Micro Hei. WenQuanYi Micro Hei supplies Simplified and Traditional Chi
 Japanese and Korean glyphs. Pages can render with different fonts than on a Mac.
 The copy has no git data; make a fresh repository if a command needs one.
 
-Serve reads up to four new requests per worker per poll. After 64 from one worker
+Each poll scans up to 4,096 entries in each worker's temporary folder and reads
+up to four new requests from that worker. After 64 from one worker
 in an epoch, serve reports the limit once and skips that folder. Further requests
 there receive no reply. Of the requests read, one runs, four wait, and each worker
 may have one outstanding request. Excess requests receive `busy`.

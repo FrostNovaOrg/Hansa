@@ -133,15 +133,27 @@ class BenchBrokerTest(unittest.TestCase):
                 for rid in worker.claimed:
                     self.assertEqual(self.result(worker, rid), {"status": "timeout", "error": "bench is off"})
 
+    def test_poll_finds_a_request_after_plain_files(self):
+        for plain_files, polls in ((1_000, 1), (5_000, 2)):
+            with self.subTest(plain_files=plain_files):
+                worker = self.add_worker()
+                rid = channel.submit(worker.directory, worker.epoch, "true")
+                names = chain((f"file-{i}" for i in range(plain_files)), [rid + ".request"])
+                entries = (SimpleNamespace(name=name) for name in names)
+                with patch.object(os, "scandir", return_value=entries):
+                    for _ in range(polls):
+                        self.b.poll({worker: self.workers[worker]})
+                self.assertEqual(worker.claimed, {rid})
+
     def test_poll_bounds_directory_entries_and_junk_requests(self):
         worker = self.add_worker()
-        names = chain((f"file-{i}" for i in range(32)), (f"junk-{i}.request" for i in range(20_000)))
+        names = chain((f"file-{i}" for i in range(4096)), (f"junk-{i}.request" for i in range(20_000)))
         entries = MagicMock()
         entries.__enter__.return_value = entries
         entries.__iter__.side_effect = lambda: entries
         entries.__next__.side_effect = lambda: SimpleNamespace(name=next(names))
         with patch.object(os, "scandir", return_value=entries) as scan:
-            for read, claimed in ((32, 0), (36, 4), (40, 8)):
+            for read, claimed in ((4096, 0), (4100, 4), (4104, 8)):
                 self.b.poll(self.workers)
                 self.assertEqual(entries.__next__.call_count, read)
                 self.assertEqual(worker.claimed, {f"junk-{i}" for i in range(claimed)})

@@ -20,7 +20,7 @@ from .manage import Busy, exclusive
 
 RETURN_ALLOWANCE = 30  # SSH startup, guest teardown (5 s) and return (10 s).
 MAX_WAITING = 4
-SCAN_ENTRIES = 32
+SCAN_ENTRIES = 4096
 WORKER_REQUEST_LIMIT = 64
 
 
