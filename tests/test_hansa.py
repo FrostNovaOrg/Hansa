@@ -8642,6 +8642,155 @@ def save():'''))
             with self.subTest(source=source):
                 self.attachment_refused([source], "workers may not read")
 
+    def test_named_file_inputs_accept_symlinks_to_allowed_files(self):
+        text = self.tmp / "text.md"
+        text.write_bytes(b"Check the greeting.\r\nUse the first line.\rDone.\n")
+        log = self.tmp / "log.txt"
+        log.write_bytes(b"sample log\r\n")
+        text_link = self.tmp / "linked.md"
+        log_link = self.tmp / "linked.txt"
+        text_link.symlink_to(text)
+        log_link.symlink_to(log)
+
+        self.hansa("add", "--file", str(text_link), "--attach", str(log_link))
+
+        self.assertEqual((self.desk.tasks_dir / "t0001" / "task.md").read_bytes(),
+                         b"Check the greeting.\nUse the first line.\nDone.\n")
+        self.assertEqual((self.desk.attachment_dir("t0001") / log_link.name).read_bytes(), log.read_bytes())
+
+    def test_named_file_inputs_refuse_fifos(self):
+        pipe = self.tmp / "named-pipe"
+        os.mkfifo(pipe)
+        bin_ = Path(__file__).resolve().parent.parent / "bin" / "hansa"
+        before = (self.desk.tasks(), self.desk.events_path.read_bytes())
+        for args in (["--file", str(pipe)], ["Check the greeting", "--attach", str(pipe)]):
+            with self.subTest(args=args):
+                r = subprocess.run([bin_, "--desk", self.desk.root, "add", *args], capture_output=True,
+                                   text=True, timeout=15)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
+                self.assertIn("not a regular file", r.stderr)
+                self.assertEqual((self.desk.tasks(), self.desk.events_path.read_bytes()), before)
+
+    def test_named_file_inputs_refuse_replacements_at_open(self):
+        source = self.tmp / "source.txt"
+        replacement = self.tmp / "other.txt"
+        replacement.write_text("Other text\n")
+        original_open = os.open
+        for option, args in (("--file", ["add"]), ("--attach", ["add", "Read the log"])):
+            for kind in ("fifo", "symlink", "regular file"):
+                with self.subTest(option=option, kind=kind):
+                    source.unlink(missing_ok=True)
+                    source.write_text("Original text\n")
+                    saved = self.tmp / "saved.txt"
+
+                    def open_replacement(path, flags, *pos, **kw):
+                        if Path(path).name == source.name:
+                            source.replace(saved)
+                            if kind == "fifo":
+                                self.assertTrue(flags & os.O_NONBLOCK)
+                                os.mkfifo(source)
+                            elif kind == "symlink":
+                                self.assertTrue(flags & os.O_NOFOLLOW)
+                                source.symlink_to(replacement)
+                            else:
+                                source.write_text("Replacement text\n")
+                        return original_open(path, flags, *pos, **kw)
+
+                    with unittest.mock.patch.object(os, "open", side_effect=open_replacement):
+                        with self.assertRaises(SystemExit) as e:
+                            self.hansa(*args, option, str(source))
+                    self.assertIn("not a regular file" if kind == "fifo" else "changed before it could be read",
+                                  str(e.exception.code))
+                    self.assertEqual(self.desk.tasks(), [])
+
+    def test_named_file_inputs_refuse_a_replaced_parent_link(self):
+        original = self.tmp / "source"
+        original.mkdir()
+        source = original / "text.txt"
+        source.write_text("Original text\n")
+        moved = self.tmp / "moved"
+        original_open = os.open
+
+        def open_parent(path, flags, *pos, **kw):
+            if Path(path).name == original.name:
+                original.rename(moved)
+                original.symlink_to(moved, target_is_directory=True)
+            return original_open(path, flags, *pos, **kw)
+
+        for args in (["--file", str(source)], ["Read the log", "--attach", str(source)]):
+            with self.subTest(args=args), unittest.mock.patch.object(os, "open", side_effect=open_parent):
+                with self.assertRaises(SystemExit) as e:
+                    self.hansa("add", *args)
+                self.assertIn("changed before it could be read", str(e.exception.code))
+                self.assertEqual(self.desk.tasks(), [])
+                original.unlink()
+                moved.rename(original)
+
+    def test_named_file_inputs_read_the_checked_descriptor(self):
+        from hansa import attach
+        text = self.tmp / "text.md"
+        text.write_text("Check the greeting.\n")
+        log = self.tmp / "log.txt"
+        log.write_bytes(b"original log\n")
+        replacement = self.tmp / "other.txt"
+        replacement.write_text("Other text\n")
+        inputs = {text.resolve(), log.resolve()}
+        inodes = {(st.st_dev, st.st_ino) for st in (path.stat() for path in inputs)}
+        read_problem, original_read = attach.read_problem, os.read
+
+        def checked(desk, path, *args):
+            problem = read_problem(desk, path, *args)
+            if path in inputs:
+                path.unlink()
+                path.symlink_to(replacement)
+            return problem
+
+        def partial_read(fd, count):
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) in inodes:
+                count = min(count, 4)
+            return original_read(fd, count)
+
+        with unittest.mock.patch.object(attach, "read_problem", side_effect=checked), \
+                unittest.mock.patch.object(os, "read", side_effect=partial_read):
+            self.hansa("add", "--file", str(text), "--attach", str(log))
+
+        self.assertTrue(text.is_symlink() and log.is_symlink())
+        self.assertEqual((self.desk.tasks_dir / "t0001" / "task.md").read_text(), "Check the greeting.\n")
+        self.assertEqual((self.desk.attachment_dir("t0001") / log.name).read_bytes(), b"original log\n")
+
+    def test_named_file_inputs_check_hard_links_on_open_descriptors(self):
+        self.desk.secrets_dir.mkdir(exist_ok=True)
+        secret = self.desk.secrets_dir / "private.txt"
+        hidden = self.tmp / "hidden.txt"
+        for path in (secret, hidden):
+            path.write_text("Private example\n")
+        self.hansa("hide", str(hidden))
+        source = self.tmp / "source.txt"
+        replacement = self.tmp / "other.txt"
+        original_open = os.open
+
+        def open_then_replace(path, flags, *pos, **kw):
+            fd = original_open(path, flags, *pos, **kw)
+            if Path(path).name == source.name:
+                replacement.replace(source)
+            return fd
+
+        for args in (["--file", str(source)], ["Read the log", "--attach", str(source)]):
+            for denied, why in ((secret, "which no agent reads"), (hidden, "workers may not read")):
+                with self.subTest(args=args, denied=denied):
+                    source.unlink(missing_ok=True)
+                    os.link(denied, source)
+                    replacement.write_text("Allowed text\n")
+                    with unittest.mock.patch.object(os, "open", side_effect=open_then_replace):
+                        with self.assertRaises(SystemExit) as e:
+                            self.hansa("add", *args)
+                    self.assertIn(why, str(e.exception.code))
+                    self.assertFalse(os.path.samefile(denied, source))
+                    self.assertEqual(self.desk.tasks(), [])
+
     # -- pictures a run leaves for the principal (hansa/pictures.py) ---------------------------------------------
     PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
     JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 24
@@ -19429,6 +19578,31 @@ def save():'''))
                 self.assertEqual(str(e.exception.code), f"hansa: {path} {why}; nothing was changed")
         self.assertEqual(sorted(x["id"] for x in self.desk.tasks()), before)
         self.assertEqual(self.desk.meta(tid)["state"], "done")
+
+    def test_file_text_limit_in_bytes_refuses_in_one_line_and_changes_nothing(self):
+        from hansa import notes
+        source = self.tmp / "task.md"
+        text = "é" * (notes.PAGE_LIMIT // 2)
+        source.write_bytes(text.encode("utf-8"))
+        self.hansa("add", "--file", str(source))
+        tid = "t0001"
+        self.assertEqual((self.desk.tasks_dir / tid / "task.md").read_text(), text + "\n")
+        self.desk.update(tid, state="failed")
+        brief = self.desk.lanes_dir / "a" / "brief.md"
+        before = (self.desk.tasks(), self.desk.events_path.read_bytes(), brief.read_bytes())
+        source.write_bytes((text + "\n").encode("utf-8"))
+
+        for command in (["add"], ["retry", tid, "--fresh"], ["lane", "brief", "a"]):
+            for name in (str(source), "-"):
+                with self.subTest(command=command, name=name), \
+                        unittest.mock.patch("sys.stdin", io.StringIO(text + "\n")):
+                    with self.assertRaises(SystemExit) as e:
+                        self.hansa(*command, "--file", name)
+                    said = str(e.exception.code)
+                    self.assertEqual(len(said.splitlines()), 1, said)
+                    self.assertIn("exceeds the 1 MiB text limit", said)
+                    self.assertIn("nothing was changed", said)
+                    self.assertEqual((self.desk.tasks(), self.desk.events_path.read_bytes(), brief.read_bytes()), before)
 
     def test_a_check_that_ran_on_changed_settings_is_not_recorded(self):
         import hansa.run as run
@@ -31730,6 +31904,10 @@ def save():'''))
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             main(["lane", "add", "--help"])
         self.assertEqual(self.hansa_out("help", "lane", "add"), out.getvalue())
+        for command, description in ((["add"], "text"), (["retry"], "note"), (["lane", "brief"], "new instructions")):
+            with self.subTest(command=command):
+                self.assertIn(f"--file FILE a file with the {description} (up to 1 MiB)",
+                              " ".join(self.hansa_out("help", *command).split()))
         self.assertTrue(self.hansa_out("help", "card").startswith("# The card"))
         with self.assertRaises(SystemExit) as e:
             self.hansa_out("help", "nosuch")
@@ -41146,7 +41324,10 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 self.assertEqual(feed["review"], [tid])
 
     def test_queue_time_verification_add_reads_stdin_before_locking_the_desk(self):
-        def read():
+        from hansa import notes
+
+        def read(size):
+            self.assertEqual(size, notes.PAGE_LIMIT + 1)
             # A slow pipe can block here; another command or server must be able to take the lock.
             with open(self.desk.state_dir / "lock", "a") as held:
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)

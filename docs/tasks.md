@@ -478,10 +478,12 @@ rounds, and says they stay queued and held, with the commands to cancel them or 
 
 ## Task text and options
 
-Give text inline or with `--file PATH`. Text files, including a regular file redirected to `--file -`,
-follow the same worker read permissions as new attachment sources, following symbolic links and checking
-private hard links. The check applies to `add`, `retry` and `lane brief`, including before handing text
-to the desk's account. A refusal changes nothing. Inline text, pipes and here-documents remain usable.
+Give text inline or with `--file PATH`. `--file` accepts up to 1 MiB and `--file -` reads from standard
+input, including pipes and here-documents. A named source must still be the same regular file when
+opened. Text files, including regular files redirected to standard input, follow the same worker read
+permissions as new attachments, following symbolic links and checking private hard links. The check
+applies to `add`, `retry` and `lane brief`, including before handing text to the desk's account. A refusal
+changes nothing.
 
 Give words or a file, not both: hansa refuses the combination so words cannot silently be dropped.
 `hansa add` refuses empty or whitespace-only task text and a `--max-turns` below 1; omit that option
@@ -497,8 +499,9 @@ Add screenshots, patches or logs with repeatable `--attach PATH`. Copies are sav
 when queued, so later source edits change nothing. Retry inherits them
 and accepts more with `--attach`; verification inherits them too. Each run gets copies under its
 temporary `attach/`, named in its instructions by full path. `hansa show ID` lists names and sizes.
-To keep private data closed, folders, missing files, worker read denials (following links) and files
-holding provider keys are refused. Limits: 20 files, 20 MB total, distinct names, including inherited files.
+An attachment source must still be the same regular file when opened. To keep private data closed,
+hansa refuses sources workers may not read (following links) and files holding provider keys.
+Limits: 20 files, 20 MB total, distinct names, including inherited files.
 
 ## Pictures a run keeps
 
