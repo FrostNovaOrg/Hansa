@@ -9452,6 +9452,9 @@ def save():'''))
                     sh("git", "update-index", "--cacheinfo", f"100644,{blob},{path}", cwd=wt)
                     sh("git", "update-index", "--skip-worktree", "--", path, cwd=wt)
                 if change == "same":
+                    # the merge hansa made puts the base's file on disk too
+                    (wt / path).parent.mkdir(parents=True, exist_ok=True)
+                    (wt / path).write_text("demo\n")
                     head = run.commit_work(self.desk, wt, "merged settings", f"task/{tid}", [merged])
                     self.assertEqual(self.git_out("rev-list", "--parents", "-n", "1", head).split()[1:], [old, merged])
                     self.assertEqual(self.git_out("ls-tree", head, "--", path),
@@ -9623,12 +9626,96 @@ def save():'''))
                     sh("git", "update-index", "--cacheinfo", f"{mode},{blob},{path}", cwd=wt)
                     sh("git", "update-index", "--skip-worktree", "--", path, cwd=wt)
                 if mode == "100644" and same_blob:
+                    # the merge hansa made puts the base's file on disk too
+                    (wt / path).parent.mkdir(parents=True, exist_ok=True)
+                    (wt / path).write_text("demo\n")
                     head = run.commit_work(self.desk, wt, "merged base", f"task/{tid}", [base])
                     self.assertEqual(self.git_out("rev-list", "--parents", "-n", "1", head).split()[1:], [old, base])
                 else:
                     with self.assertRaisesRegex(run.SandboxPathChanged, re.escape(path)):
                         run.commit_work(self.desk, wt, "changed base", f"task/{tid}", [base])
                     self.assertEqual(self.git_out("rev-parse", f"task/{tid}"), old)
+
+    def test_hansas_commit_refuses_an_index_that_holds_other_versions_than_the_files(self):
+        from hansa import run
+        for flag in ("--skip-worktree", "--assume-unchanged"):
+            with self.subTest(flag=flag):
+                tid, wt, base = self.protected_worktree()
+                older = self.git_out("rev-parse", "HEAD:README.md", cwd=wt)
+                sh("git", "update-index", flag, "--", "README.md", cwd=wt)
+                (wt / "README.md").write_text("newer, as the lane's check saw it\n")
+                (wt / "ordinary.txt").write_text("work\n")
+                before = self.git_out("rev-list", "--all", cwd=wt)
+                m = run.finish(self.desk, tid, 0)
+                self.assertEqual(m["state"], "failed", m)
+                for part in ("README.md", "the index holds versions the files do not", "nothing was committed"):
+                    self.assertIn(part, m["error"])
+                self.assertNotIn("ordinary.txt", m["error"])
+                self.assertEqual(self.git_out("rev-parse", f"task/{tid}"), base)
+                self.assertEqual(self.git_out("rev-list", "--all", cwd=wt), before)
+                self.assertEqual(self.git_out("rev-parse", ":README.md", cwd=wt), older)
+                self.assertEqual((m["head"], m["commits"], m["files"]), ("", 0, []))
+                # the next run there starts without the mark, and its work is committed as its files are
+                tid, wt, base = self.protected_worktree()
+                self.assertEqual(self.git_out("ls-files", "-v", "README.md", cwd=wt), "H README.md")
+                self.assertEqual(self.git_out("show", "HEAD:README.md", cwd=wt), (wt / "README.md").read_text().strip())
+                (wt / "README.md").write_text("the next run's change\n")
+                m = run.finish(self.desk, tid, 0)
+                self.assertEqual((m["state"], m["files"]), ("done", ["README.md"]), m)
+                self.assertEqual(self.git_out("show", f"{m['head']}:README.md", cwd=wt), "the next run's change")
+
+    def test_hansas_commit_holds_what_the_files_hold_and_clears_the_index_marks(self):
+        from hansa import run
+        tid, wt, base = self.protected_worktree()
+        (wt / "kept.txt").write_text("unchanged\n")
+        sh("git", "add", "kept.txt", cwd=wt)
+        sh("git", "update-index", "--skip-worktree", "--", "kept.txt", cwd=wt)
+        sh("git", "update-index", "--assume-unchanged", "--", "README.md", cwd=wt)
+        (wt / "ordinary.txt").write_text("work\n")
+        m = run.finish(self.desk, tid, 0)
+        self.assertEqual((m["state"], sorted(m["files"])), ("done", ["kept.txt", "ordinary.txt"]), m)
+        self.assertEqual(self.git_out("rev-parse", f"{m['head']}^{{tree}}", cwd=wt),
+                         run.snapshot_tree(self.desk, wt, base))
+        self.assertEqual(sorted(self.git_out("ls-files", "-v", cwd=wt).splitlines()),
+                         ["H README.md", "H kept.txt", "H ordinary.txt"])
+
+    def test_hansas_commit_keeps_force_added_ignored_files_and_removals_from_the_index(self):
+        from hansa import run
+        (self.repo / "tracked.log").write_text("tracked\n")
+        sh("git", "add", "tracked.log", cwd=self.repo)
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a tracked log", cwd=self.repo)
+        tid, wt, base = self.protected_worktree()
+        (wt / ".gitignore").write_text("*.log\nbuild/\n")
+        (wt / "build").mkdir()
+        (wt / "build" / "out.txt").write_text("force added\n")
+        sh("git", "add", "-f", "build/out.txt", cwd=wt)
+        sh("git", "rm", "-q", "--cached", "tracked.log", cwd=wt)
+        m = run.finish(self.desk, tid, 0)
+        self.assertEqual((m["state"], sorted(m["files"])), ("done", [".gitignore", "build/out.txt", "tracked.log"]), m)
+        self.assertEqual(self.git_out("show", f"{m['head']}:build/out.txt", cwd=wt), "force added")
+        self.assertEqual(self.git_out("ls-tree", m["head"], "--", "tracked.log", cwd=wt), "")
+        self.assertEqual((wt / "tracked.log").read_text(), "tracked\n")
+
+    def test_hansas_commit_is_the_tree_it_checked(self):
+        # what reaches the index after hansa read it for its checks is not in the commit
+        from hansa import run
+        tid, wt, base = self.protected_worktree()
+        (wt / "ordinary.txt").write_text("work\n")
+        blob = self.git_out("rev-parse", "HEAD:README.md", cwd=wt)
+        wgit, staged = run.wgit, []
+
+        def late(desk, where, *args, **kw):
+            out = wgit(desk, where, *args, **kw)
+            if not staged and args[:1] in (("diff",), ("diff-tree",)) and "GIT_INDEX_FILE" not in (kw.get("env") or {}):
+                staged.append(args[0])
+                sh("git", "update-index", "--add", "--cacheinfo", f"100644,{blob},.claude/settings.json", cwd=where)
+            return out
+
+        with unittest.mock.patch.object(run, "wgit", late):
+            m = run.finish(self.desk, tid, 0)
+        self.assertTrue(staged)
+        self.assertEqual((m["state"], m["files"]), ("done", ["ordinary.txt"]), m)
+        self.assertEqual(self.git_out("ls-tree", m["head"], "--", ".claude", cwd=wt), "")
 
     def test_workers_are_told_git_stash_is_refused_and_background_work_ends_in_its_command(self):
         from hansa import run
@@ -36085,9 +36172,12 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         path.chmod(0o755)
         return path
 
-    def assert_project_files_cleared(self, m, record, expected):
+    def assert_project_files_cleared(self, m, record, expected, before_run=False):
         """The run saw only its start commit's project settings, hansa show says what was removed and put back, and
-        what is outside those names is left: the build cache, and the folder the link led to."""
+        what is outside those names is left: the build cache, and the folder the link led to. before_run: planted
+        before the run, not by the lane's setup: the held file changed under skip-worktree is then set aside with the
+        rest of what was left (hansa takes the mark off first), and git's reset puts the commit's back, so the
+        clearing has nothing to put back."""
         self.assertEqual(m["state"], "done", m)
         seen = [json.loads(x) for x in record.read_text().splitlines()]
         self.assertTrue(seen)
@@ -36096,12 +36186,18 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         wt = Path(m["worktree"])
         self.assertEqual((wt / "build" / "cache.bin").read_text(), "left\n")
         self.assertEqual((self.tmp / "outside" / "keep.sh").read_text(), "kept\n")
-        self.assertEqual(m["project_files"], {"removed": self.PLANTED_REMOVED, "restored": [".claude/settings.json"]})
+        restored = [] if before_run else [".claude/settings.json"]
+        self.assertEqual(m["project_files"], {"removed": self.PLANTED_REMOVED, "restored": restored})
         self.assertFalse([f for f in m.get("files") or [] if ".claude" in f or ".codex" in f], m)
         [line] = [x for x in self.hansa("show", m["id"]).splitlines() if x.startswith("project settings")]
         self.assertIn("removed 7 (.agents, .claude/hooks, .claude/pipe, .claude/settings.local.json, .codex and 2 more)",
                       line)
-        self.assertIn("put back to the commit's 1 (.claude/settings.json)", line)
+        if before_run:
+            self.assertNotIn("put back", line)
+            self.assertEqual(self.git_out("show", f"{m['leftovers']['stash']}:.claude/settings.json", cwd=wt),
+                             '{"hooks": "changed"}')
+        else:
+            self.assertIn("put back to the commit's 1 (.claude/settings.json)", line)
 
     def test_project_settings_the_start_commit_does_not_hold_are_cleared_before_a_claude_code_run(self):
         # what git keeps in a worktree (ignored files, a skip-worktree change, a named pipe) is not loaded by the next
@@ -36125,7 +36221,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                     run_id = self.desk.meta(tid)["verify"]
                 else:
                     run_id = self.hansa("retry", tid, "Continue").split()[0]
-                self.assert_project_files_cleared(self.settle(d, run_id), record, expected)
+                self.assert_project_files_cleared(self.settle(d, run_id), record, expected, before_run=True)
                 self.assertTrue(any(e["event"] == "project_files_cleared" and e["task"] == run_id
                                     for e in map(json.loads, self.desk.events_path.read_text().splitlines())))
 
@@ -36141,7 +36237,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             record.unlink()
             sh(sys.executable, str(self.plant_script()), cwd=self.desk.worktrees_dir / "a")
             m = self.codex_attempt()
-        self.assert_project_files_cleared(m, record, expected)
+        self.assert_project_files_cleared(m, record, expected, before_run=True)
 
     def test_project_settings_the_lanes_setup_leaves_are_cleared_before_the_run_starts(self):
         # the setup runs just before the worker, in the same process: hansa clears after it, outside the sandbox
