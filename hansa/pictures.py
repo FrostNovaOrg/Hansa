@@ -4,7 +4,9 @@ Every worker and verifier run gets a folder for them in its temporary folder (FO
 named to its commands by ENV. When the run ends, however it ends, run.remove_sandbox_tmp calls take() before it
 removes the temporary folder: what passes is copied to the task's own folder, tasks/<id>/pictures/ (kept_dir),
 and the task's record lists it (meta "pictures"), with what was left out and why ("pictures_left_out") and a copy
-that could not be made ("pictures_failed"). hansa show prints them (lines()).
+that could not be made ("pictures_failed"). hansa show prints them (lines()). A run its provider's safety check
+stopped (run.block) keeps what passes the same checks in .hansa/blocked/<id>/pictures/ instead, and nothing with
+the task.
 
 The folder and everything in it were the worker's to change until its process ended, and a process it left behind
 may still change them while hansa reads: hansa reads it outside any sandbox, so every name and byte is hostile.
@@ -209,11 +211,12 @@ def under_floor(desk, need: int) -> bool:
     return free - need < disk.vol_floor(fl, {"total": total}) * disk.GB if fl else free < need
 
 
-def store(desk, tid: str, found: list, run: int) -> list:
-    """Write the pictures found into the task's folder: their records, {name, bytes, kind, run}. All or none: a
-    write that fails removes what this call wrote, and raises."""
-    d = kept_dir(desk, tid)
-    taken = {(r.get("name") or "").casefold() for r in desk.meta(tid).get("pictures") or []}
+def store(desk, tid: str, found: list, run: int, dest=None) -> list:
+    """Write the pictures found into the task's folder, or into the folder dest (a blocked run's, run.block): their
+    records, {name, bytes, kind, run}. All or none: a write that fails removes what this call wrote, and raises."""
+    d = Path(dest) if dest is not None else kept_dir(desk, tid)
+    taken = set() if dest is not None else {
+        (r.get("name") or "").casefold() for r in desk.meta(tid).get("pictures") or []}
     try:
         taken |= {n.casefold() for n in os.listdir(d)}
     except FileNotFoundError:
