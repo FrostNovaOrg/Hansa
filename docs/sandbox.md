@@ -341,7 +341,9 @@ with `core.fsmonitor` off, hooks from an empty folder and commit and tag
 signing off, whatever a setting there says: the repository's git hooks never
 run there. Put what such a hook did in the lane's setup or a release target's
 command; git runs its hooks as usual in that command (a `pre-push` hook of
-`git push`, say).
+`git push`, say). The git that sets aside what a lane's setup changed, and the
+one that merges the base in for `hansa retry --update`, run with these settings
+too, never look into a submodule, and never see a provider's key.
 A repository inside the worktree (one a worker made, anywhere below its top,
 outside an ignored folder) is never looked into by hansa's git: at a run's end
 the task fails, nothing is committed, and its error names up to five of them to

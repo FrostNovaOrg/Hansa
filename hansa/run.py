@@ -164,6 +164,41 @@ NO_SHARED_CHECKLIST_ENV = {"CLAUDE_CODE_ENABLE_TASKS": "0"}
 # Every variable provider_env sets for the provider itself; the rest of its environment is the caller's
 PROVIDER_VARS = ("CLAUDE_CODE_MAX_RETRIES", "CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
                  "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", *MODEL_VARS)
+# Given to every git status and diff of hansa's that reads a worktree's files: git never looks into a repository
+# there (a submodule, or one a worker made), where git would run git under that repository's own config.
+NO_SUBMODULES = "--ignore-submodules=all"
+
+
+def checkout_git_settings(hooks: str = "") -> list:
+    """What hansa runs every git command of its own with, in a worktree and in the lane's own checkout alike, whatever
+    a setting there (or a file it includes) says: no fsmonitor (a command git runs at status, diff and add), hooks
+    from an empty folder (a merge's pre-merge-commit and post-merge, a checkout's post-checkout, a commit's hooks,
+    reference-transaction, pre-auto-gc and every other: given on the command line, this also holds for the git that
+    git itself starts), and no signing program for its commits and tags. What a principal's hook did at a merge
+    belongs in the lane's setup or a release target's command. hooks: the empty folder, when not this process's
+    (no_hooks)."""
+    return ["-c", "core.fsmonitor=false", "-c", f"core.hooksPath={hooks or no_hooks()}",
+            "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"]
+
+
+def worktree_git_settings(hooks: str = "") -> list:
+    """What hansa runs git with in a linked worktree: checkout_git_settings, and git never goes into a submodule."""
+    return [*checkout_git_settings(hooks),
+            # nor into a submodule: what hansa's status, diff and add scan there is stopped where they run them
+            # (NO_SUBMODULES, add_all), and what checks it out or updates it is stopped here
+            "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all", "-c", "status.submoduleSummary=false",
+            "-c", "diff.submodule=short"]
+
+
+# The git of SETUP_SCRIPT and UPDATE_SCRIPT in the worktree: hgit, with the settings of hansa's own git there
+# (worktree_git_settings) and none of a provider's keys in its environment. Its empty hooks folder is the
+# no_hooks() of the hansa that started the script, given to it as $hooks; once that is gone (hansa serve
+# restarted while a setup ran), or is not this account's, hooks come from /dev/null, where git finds none.
+SCRIPT_GIT = ("""[ -d "$hooks" ] && [ -O "$hooks" ] || hooks=/dev/null
+hgit() { env """ + " ".join(f"-u {v}" for v in KEY_VARS) + " git "
+              + " ".join(shlex.quote(a) for a in worktree_git_settings(hooks="@HOOKS@")).replace("@HOOKS@", '"$hooks"')
+              + """ "$@"; }
+""")
 SETUP_FAILED = re.compile(r"^hansa: the lane's setup command failed \(exit (\d+)\)$", re.M)
 # The lane's setup command runs first in the worker's own process, then the worker replaces it:
 # hansa serve never waits on it, and stopping the task stops it too. It never sees a provider's key,
@@ -176,34 +211,36 @@ SETUP_FAILED = re.compile(r"^hansa: the lane's setup command failed \(exit (\d+)
 # Its git commands run only while the worktree's .git file still holds the line git wrote for it (see
 # check_git_file); otherwise the worker does not start, and hansa's finish says what happened.
 # sh -c SETUP_SCRIPT hansa-setup <setup> <log> <error file> <.git line> <temporary folder> <srt> <srt settings>
-#   <its own temporary folder> <worker command...> (the two folders of run_tmp, both removed after it)
+#   <its own temporary folder> <hooks folder> <worker command...> (the two folders of run_tmp, both removed after
+#   it; the hooks folder is no_hooks(), see SCRIPT_GIT)
 SETUP_SCRIPT = ("""ok() { [ -f .git ] && [ ! -L .git ] && [ "$(cat .git)" = "$line" ]; }
-line=$4
-rc=$( { { env """ + " ".join(f"-u {v}" for v in KEY_VARS) + """ TMPDIR="$5" CLAUDE_CODE_TMPDIR="$5" "$6" --settings "$7" -- """ + SRT_OUTPUT + """ /bin/sh -c "$1" </dev/null 2>&1 3>&-
+line=$4 hooks=$9
+""" + SCRIPT_GIT + """rc=$( { { env """ + " ".join(f"-u {v}" for v in KEY_VARS) + """ TMPDIR="$5" CLAUDE_CODE_TMPDIR="$5" "$6" --settings "$7" -- """ + SRT_OUTPUT + """ /bin/sh -c "$1" </dev/null 2>&1 3>&-
   echo $? >&3; } | cat >"$2"; } 3>&1 )
 [ "$rc" = 0 ] || {
   rm -rf "$5" "$8"
-  ! ok || [ -z "$(git status --porcelain)" ] || git stash push --include-untracked -q -m "hansa: what the lane's failed setup changed" >>"$2" 2>&1
+  ! ok || [ -z "$(hgit status --porcelain """ + NO_SUBMODULES + """)" ] || hgit stash push --include-untracked -q -m "hansa: what the lane's failed setup changed" >>"$2" 2>&1
   echo "hansa: the lane's setup command failed (exit $rc)" >>"$3"; exit 97; }
 ok || {
   echo "hansa: the worktree's .git file was changed during the lane's setup; hansa ran no git there" >>"$3"; exit 96; }
-if [ -n "$(git status --porcelain)" ]; then
-  git stash push --include-untracked -q -m "hansa: what the lane's setup changed" >>"$2" 2>&1
+if [ -n "$(hgit status --porcelain """ + NO_SUBMODULES + """)" ]; then
+  hgit stash push --include-untracked -q -m "hansa: what the lane's setup changed" >>"$2" 2>&1
   echo "hansa: the setup changed files in the repository; they were set aside (git stash), so they are not part of the task" >>"$2"
 fi
 rm -rf "$5" "$8"
 : > "$2.done"
-shift 8; exec "$@"
+shift 9; exec "$@"
 """)
 # A follow-up made with `hansa retry --update` whose merge of the base conflicts: hansa merges the base again
 # here, after the lane's setup (which sets aside what it changes, and could not with a merge half done), and
 # leaves the conflict markers in the files for the worker. Its git runs only while the worktree's .git file
-# still holds the line git wrote for it, and never sees a provider's key.
-# sh -c UPDATE_SCRIPT hansa-update <base commit> <.git line> <error file> <worker command...>
-UPDATE_SCRIPT = ("""[ -f .git ] && [ ! -L .git ] && [ "$(cat .git)" = "$2" ] || {
+# still holds the line git wrote for it, and runs as hansa's own git there (SCRIPT_GIT).
+# sh -c UPDATE_SCRIPT hansa-update <base commit> <.git line> <error file> <hooks folder> <worker command...>
+UPDATE_SCRIPT = ("""hooks=$4
+""" + SCRIPT_GIT + """[ -f .git ] && [ ! -L .git ] && [ "$(cat .git)" = "$2" ] || {
   echo "hansa: the worktree's .git file was changed before hansa merged the base in; hansa ran no git there" >>"$3"; exit 96; }
-env """ + " ".join(f"-u {v}" for v in KEY_VARS) + """ git merge --no-ff --no-commit --no-verify "$1" >/dev/null 2>&1
-shift 3; exec "$@"
+hgit merge --no-ff --no-commit --no-verify "$1" >/dev/null 2>&1
+shift 4; exec "$@"
 """)
 # The lane's check, in srt; its exit code goes to a file, so a restarted server can still read it.
 # Its output goes into a pipe, and cat (outside srt) copies it to the log the script writes to (see SETUP_SCRIPT).
@@ -1231,36 +1268,12 @@ def _names(d: str) -> list:
         return []
 
 
-def checkout_git_settings() -> list:
-    """What hansa runs every git command of its own with, in a worktree and in the lane's own checkout alike, whatever
-    a setting there (or a file it includes) says: no fsmonitor (a command git runs at status, diff and add), hooks
-    from an empty folder (a merge's pre-merge-commit and post-merge, a checkout's post-checkout, a commit's hooks,
-    reference-transaction, pre-auto-gc and every other: given on the command line, this also holds for the git that
-    git itself starts), and no signing program for its commits and tags. What a principal's hook did at a merge
-    belongs in the lane's setup or a release target's command."""
-    return ["-c", "core.fsmonitor=false", "-c", f"core.hooksPath={no_hooks()}",
-            "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"]
-
-
-def worktree_git_settings() -> list:
-    """What hansa runs git with in a linked worktree: checkout_git_settings, and git never goes into a submodule."""
-    return [*checkout_git_settings(),
-            # nor into a submodule: what hansa's status, diff and add scan there is stopped where they run them
-            # (NO_SUBMODULES, add_all), and what checks it out or updates it is stopped here
-            "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all", "-c", "status.submoduleSummary=false",
-            "-c", "diff.submodule=short"]
-
-
 # Review shows Git's own patch and gitlink commit IDs. An inline submodule diff can run a
 # program configured in that repository, and checking its dirty files also enters it.
 GIT_REVIEW_CONFIG = ("-c", "diff.submodule=short", "-c", "submodule.recurse=false",
                      "-c", "diff.ignoreSubmodules=dirty", "-c", "status.submoduleSummary=false")
 GIT_REVIEW_NO_PROGRAMS = ("--no-ext-diff", "--no-textconv")
 GIT_REVIEW_DIFF = (*GIT_REVIEW_NO_PROGRAMS, "--ignore-submodules=dirty")
-
-# Given to every git status and diff of hansa's that reads a worktree's files: git never looks into a repository
-# there (a submodule, or one a worker made), where git would run git under that repository's own config.
-NO_SUBMODULES = "--ignore-submodules=all"
 
 
 def is_linked(cwd) -> bool:
@@ -4685,7 +4698,7 @@ def with_setup(desk: Desk, tid: str, argv: list, lane: dict, pname: str, p: dict
     clear = [sys.executable, "-I", str(Path(project_files.__file__).resolve()), str(raw / PROJECT_FILES_MANIFEST),
              str(raw / PROJECT_FILES_DONE), str(wt), "--"]
     return ["/bin/sh", "-c", SETUP_SCRIPT, "hansa-setup", in_sandbox(desk, lane, lane["setup"]), str(raw / "setup.log"), str(raw / "run.err"),
-            line, tmp, srt, settings, own, *clear, *argv]
+            line, tmp, srt, settings, own, no_hooks(), *clear, *argv]
 
 
 def cancelled_before_start(desk: Desk, tid: str) -> bool:
@@ -5219,7 +5232,7 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
         write_text(raw / "first-message.md", first)
     if conflicts:  # merged again after the setup, with the markers left in (UPDATE_SCRIPT)
         argv = ["/bin/sh", "-c", UPDATE_SCRIPT, "hansa-update", base,
-                expected_git_line(desk, wt) or "(unknown, so no git runs here)", str(raw / "run.err"), *argv]
+                expected_git_line(desk, wt) or "(unknown, so no git runs here)", str(raw / "run.err"), no_hooks(), *argv]
     # the project settings it loads are its start commit's: here, and again after the lane's setup (with_setup)
     clear_project_files(desk, wt, tid, (desk.meta(tid).get("run_start") or {}).get("commit") or "HEAD")
     at = argv.index("--settings") + 1  # the agent definitions it will read are those now there
@@ -7250,7 +7263,7 @@ def start_merge_check(desk: Desk, tid: str, lane_name: str, lane: dict):
             ssrt, ssettings, stmp, sown = in_srt(desk, tid, "setup", lane, pname, p, wt)
             argv = ["/bin/sh", "-c", SETUP_SCRIPT, token, in_sandbox(desk, lane, lane["setup"]), str(raw / "merge-setup.log"),
                     str(raw / "merge-check.err"), expected_git_line(desk, wt) or "(unknown, so no git runs here)",
-                    stmp, ssrt, ssettings, sown, *argv]
+                    stmp, ssrt, ssettings, sown, no_hooks(), *argv]
         env = {**base_env(), "HANSA_TASK": tid, "HANSA_RUN": run_mark(desk, tid), "TERM": "dumb", "TMPDIR": tmp,
                "CLAUDE_CODE_TMPDIR": tmp}
         memory = oom_begin(mc)
