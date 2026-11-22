@@ -22,7 +22,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
-from .desk import (EFFORTS, MODEL_NAME, Desk, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
+from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, MODEL_NAME, Desk, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
                    lane_targets, merge_targets_problem, release_files_in, release_files_by_lane, shared_release_files, lane_place, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
                    PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, work_lane_problem, write_text, mkdir_private)
@@ -108,7 +108,6 @@ COMMAND_GROUPS = (("tasks", ("goal", "decide", "decisions", "add", "show", "diff
                   ("lanes and releases", ("lane", "release", "changelog", "hide", "concurrency", "disk-floor", "memory-floor", "pause", "resume")),
                   ("the desk", ("doctor", "example", "init", "menu", "up", "serve", "web", "coordinator", "ping", "bench",
                                 "help")))
-HELPERS = Path(__file__).with_name("agents")  # the coordinator's helpers: scout, reviewer, operator
 NO_SIGNATURE = Path(__file__).resolve().with_name("no-signature")  # hansa git's gpg: checks no signature
 # Claude Code's own general-purpose helpers run on the coordinator's model and effort with no
 # limits of their own; the desk's helpers do the same jobs at a set effort instead.
@@ -2834,9 +2833,13 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
     if not isinstance(helpers_model, str) or (helpers_model and not MODEL_NAME.fullmatch(helpers_model)):
         raise SystemExit(f"hansa: the helpers' model {helpers_model!r} is not a model name (letters, digits and "
                          "._:-/[], not starting with -); the principal changes it on the page (Settings, Coordinator)")
+    helpers_effort = s.get("helpers_effort", "")
+    if not isinstance(helpers_effort, str) or helpers_effort not in EFFORTS:
+        raise SystemExit(f"hansa: the helpers' effort {helpers_effort!r} must be one of {', '.join(EFFORTS[1:])}, "
+                         "or empty for each helper's own effort; the principal changes it on the page (Settings, Coordinator)")
     card_said = bring_card(desk, starting=True)
     for f in sorted(HELPERS.glob("*.md")):
-        _bring(desk, helper_text(f.read_text(encoding="utf-8"), helpers_model),
+        _bring(desk, helper_text(f.read_text(encoding="utf-8"), helpers_model, helpers_effort),
                desk.root / ".claude" / "agents" / f.name, "helper_refreshed")
     mine = desk.root / ".claude" / "settings.json"  # hansa keeps its rules current there; the rest is left as it is
     cs = read_json(mine, {})
@@ -2863,18 +2866,22 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
             "card_said": card_said}  # what became of the copy of the card hansa notify on wrote (up.refresh_copy)
 
 
-def helper_text(text: str, model: str) -> str:
-    """A helper's definition as the desk gets it: the read-only helpers' Bash hook given its command; with the principal's helpers' model (settings helpers_model) as its
-    own model field; with none, as hansa ships it, so it runs on the coordinator's model. A model the coordinator names
-    for one call of the Agent tool comes before either (Claude Code's order)."""
+def helper_text(text: str, model: str, effort: str = "") -> str:
+    """Set the Bash hook command and apply the principal's model and effort choices to the helper's definition.
+
+    A blank choice keeps the shipped definition: the coordinator's model and the helper's own effort.
+    A model named for one Agent call takes precedence in Claude Code.
+    """
     # the read-only helpers' hook that holds their shell to reading commands (helper_bash.py), as this hansa runs it
     command = shlex.join([sys.executable, "-I", str(Path(__file__).with_name("helper_bash.py"))])
     # Claude Code blocks on exit 2. A missing interpreter otherwise gives the shell's exit 127.
     text = text.replace('"HANSA_HELPER_BASH"', json.dumps(command + " || exit 2"))
-    if not model:
-        return text
     head, sep, rest = text.partition("\n---\n")
-    return f"{head}\nmodel: {json.dumps(model)}{sep}{rest}"
+    if effort:
+        head = HELPER_EFFORT_LINE.sub(f"effort: {effort}", head)
+    if model:
+        head += f"\nmodel: {json.dumps(model)}"
+    return f"{head}{sep}{rest}"
 
 
 def _record_roots_mod(theirs: str, desk: Desk, rec: dict) -> str:

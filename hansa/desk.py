@@ -91,7 +91,7 @@ PROJECT_LONG = 8 * 1024
 # Settings only the principal saves, on the page: no command of the coordinator's changes them
 PRINCIPAL_ONLY = ("releases_without_asking", "release_forbidden", "release_forbidden_except", "release_mailboxes", "release_mailbox_allow",
                   "release_direct", "alert", "alert_language", "alert_push", "coordinator_compact", "coordinator_alert", "desk_name",
-                  "settings_from_outside", "helpers_model")
+                  "settings_from_outside", "helpers_model", "helpers_effort")
 # The entries of workers_may_not_read the coordinator added (hansa hide), each with who and when: {entry: {by, at}}.
 # An entry without one is the principal's, saved on the page. The coordinator only adds; the principal removes
 HIDDEN_BY = "workers_may_not_read_added"
@@ -200,6 +200,8 @@ CODEX_FIELDS = {"codex_path": None, "codex_home": None, "ca_file": "", "web_sear
                 "disabled_features": ["apps", "plugins", "browser_use", "computer_use", "image_generation",
                                       "multi_agent", "hooks"]}
 EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
+HELPERS = Path(__file__).with_name("agents")  # the coordinator's shipped helper definitions
+HELPER_EFFORT_LINE = re.compile(r"^effort: (.*)$", re.MULTILINE)
 # A model name as hansa coordinator gives it to Claude Code (--model, and the helpers' definitions): checked at the
 # start, and on save for the helpers' model (helpers_model)
 MODEL_NAME = re.compile(r"[A-Za-z0-9._:/\[\]][A-Za-z0-9._:/\[\]-]*")
@@ -321,6 +323,8 @@ def default_settings() -> dict:
         # The model of the coordinator's helpers (scout, reviewer, operator): hansa coordinator writes it into their
         # definitions at its start. The principal's, on the page; empty: the coordinator's model
         "helpers_model": "",
+        # Empty keeps each helper's shipped effort. A choice applies to all three at the coordinator's next start.
+        "helpers_effort": "",
         # When the coordinator's session compacts (COMPACT_DEFAULTS). The principal's, on the page
         "coordinator_compact": dict(COMPACT_DEFAULTS),
         # When the principal is alerted that the coordinator's session cannot be reached (COORDINATOR_ALERT). The
@@ -915,7 +919,7 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
              "workers_may_not_read", HIDDEN_BY, "releases_without_asking",
              "release_forbidden", "release_forbidden_except", "release_mailboxes", "release_mailbox_allow", "release_direct", "alert", "coordinator_compact",
              "coordinator_alert", "alert_language", "alert_push", "bench", "desk_name", "settings_from_outside",
-             "helpers_model"}
+             "helpers_model", "helpers_effort"}
     p += [f"unknown setting: {k}" for k in s if k not in known]
     name_problem = desk_name_problem(s.get("desk_name", ""))
     if name_problem:
@@ -1204,6 +1208,10 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
     if hm != "" and (not isinstance(hm, str) or len(hm) > 200 or not MODEL_NAME.fullmatch(hm)):
         p.append(rule("helpers_model: the helpers' model must be empty (the coordinator's model) or a model name "
                       "(letters, digits and ._:-/[], not starting with -)", "helpers_model", "model_name"))
+    he = s.get("helpers_effort", "")
+    if not isinstance(he, str) or he not in EFFORTS:
+        p.append(rule(f"helpers_effort: the helpers' effort must be one of {', '.join(EFFORTS[1:])}, "
+                      "or empty for each helper's own effort", "helpers_effort", "effort", choices=list(EFFORTS[1:])))
 
     prices = s.get("prices")
     if not isinstance(prices, dict):
@@ -3651,6 +3659,7 @@ class Desk:
                 new.setdefault("alert_push", old["alert_push"])
                 new.setdefault("desk_name", old["desk_name"])
                 new.setdefault("settings_from_outside", old["settings_from_outside"])
+                new.setdefault("helpers_effort", old["helpers_effort"])
                 if by == "page":
                     new["bench"] = old["bench"]
                 mailbox_key = mailbox_settings(new)
