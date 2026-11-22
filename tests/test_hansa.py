@@ -34375,6 +34375,106 @@ def save():'''))
                     with self.subTest(kind=kind, path=spelling):
                         self.assertFalse(self.read_ruled(rules, spelling), rules)
 
+    def test_claude_read_rules_match_sandbox_denials_for_workers_and_verifiers(self):
+        from hansa import run, up
+        from hansa.desk import HOME_STARTS, argv_rules_problem
+        seen, home = self.tmp / "argv.jsonl", self.tmp / "account"
+        s = self.codex_settings()
+        active, other = self.tmp / "active provider", self.tmp / "other provider"
+        s["providers"]["claude"]["config_dir"] = str(active)
+        s["providers"]["other"] = {"kind": "subscription", "model": "opus", "config_dir": str(other)}
+        principal = self.tmp / "private data"
+        s["workers_may_not_read"] = [str(principal)]
+        lane = s["lanes"]["a"]
+        lane["env"] = {"FAKE_SHOW_ARGV": str(seen)}
+        closed = [up.desks_file().parent / "beside.txt", home / ".npmrc", home / ".claude" / "settings.json",
+                  other / "settings.json", Path(s["providers"]["codex"]["codex_home"]) / "config.toml",
+                  active / "settings.json", principal]
+        for path in [*closed, *(home / name for name in HOME_STARTS[0][1])]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("synthetic data\n")
+        project = active / "projects" / "fixture-project"
+        project.mkdir(parents=True)
+        project_index = project.parent / "fixture-index.json"
+        project_index.write_text("{}\n")
+        previous = project / "earlier-session" / "tool-results" / "previous.txt"
+        previous.parent.mkdir(parents=True)
+        previous.write_text("earlier synthetic output\n")
+        coordinator = self.tmp / "coordinator folder"
+        coordinator.mkdir()
+        self.record_folder(coordinator)
+        with as_home(home):
+            self.assertEqual(self.desk.save_settings(s), [])
+            for kind, allow in (("work", "Read(//Users/**)"), ("verify", "Read")):
+                with self.subTest(kind=kind, allow=allow):
+                    lane["allow"] = [allow]
+                    self.assertEqual(self.desk.save_settings(s), [])
+                    tid = self.desk.new_task("Read fence", lane="a", kind=kind)
+                    proc = run.start(self.desk, tid, "a", "claude")
+                    self.addCleanup(run.remove_sandbox_tmp, self.desk, tid)
+                    self.assertEqual(proc.wait(timeout=60), 0)
+                    argv = json.loads(seen.read_text().splitlines()[-1])
+                    wt = Path(self.desk.meta(tid)["worktree"])
+                    tmp = self.desk.meta(tid)["worker_tmp"]
+                    sid = argv[argv.index("--session-id") + 1]
+                    rules = [r for r in self.denied_by(argv) if r.startswith("Read(")]
+                    self.assertIn(allow, self.allowed_by(argv))
+                    self.assertEqual(argv_rules_problem(argv), "")
+                    self.assertIn(f"Read(//{str(principal).lstrip('/')}/**)", rules)
+                    fs = self.sandbox_of(argv)["filesystem"]
+                    fence, _ = run.desk_fence(self.desk, wt, [tmp], [])
+                    shared = set(fs["denyRead"]) - set(fence)
+                    self.assertTrue(set(run.full_paths([active])).issubset(shared))
+                    shared.difference_update(run.full_paths([active]))
+                    self.assertCountEqual(rules, set([
+                        *run.no_read_rules([*shared, active / "settings.json", project_index, previous.parents[1]]),
+                        *run.desk_fence_rules(self.desk, wt, tmp),
+                        *(f"Read(//{path.lstrip('/')}/*/*.jsonl)" for path in run.full_paths([active / "projects"])),
+                    ]))
+                    for path in run.full_paths([*closed, project_index, previous]):
+                        self.assertTrue(self.read_ruled(rules, path), path)
+                    for path in run.full_paths([wt / "README.md", Path(tmp) / "mine.txt",
+                                                project / sid / "tool-results" / "output.txt"]):
+                        self.assertFalse(self.read_ruled(rules, path), path)
+                    self.assertFalse(self.read_open(fs, project / sid / "tool-results" / "output.txt"))
+
+    def test_claude_read_rules_leave_worktree_and_temporary_files_open_under_a_configured_home(self):
+        from hansa import run
+        seen, home, runs = self.tmp / "argv.jsonl", self.tmp / "account", self.tmp / "runs"
+        for folder in (home, runs):
+            folder.mkdir()
+        s = self.codex_settings()
+        # The subscription holds the worktree. The Codex home is an absolute alias for the worker tmp root.
+        config = s["providers"]["claude"]["config_dir"] = str(self.desk.worktrees_dir)
+        alias = self.tmp / "codex home"
+        alias.symlink_to(runs, target_is_directory=True)
+        s["providers"]["codex"]["codex_home"] = str(alias)
+        s["lanes"]["a"].update(allow=["Read"], env={"FAKE_SHOW_ARGV": str(seen)})
+        other_run, other_tree, codex_data = runs / "hansa-other", self.desk.worktrees_dir / "b", runs / "provider data"
+        for folder in (other_run, other_tree, codex_data):
+            folder.mkdir(parents=True)
+            (folder / "private.txt").write_text("synthetic data\n")
+        with as_home(home), unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(runs)):
+            self.assertEqual(self.desk.save_settings(s), [])
+            tid = self.desk.new_task("Read fence with overlapping homes", lane="a")
+            proc = run.start(self.desk, tid, "a", "claude")
+            self.addCleanup(run.remove_sandbox_tmp, self.desk, tid)
+            self.assertEqual(proc.wait(timeout=60), 0)
+        argv = json.loads(seen.read_text().splitlines()[-1])
+        meta = self.desk.meta(tid)
+        wt, tmp = (Path(meta[k]) for k in ("worktree", "worker_tmp"))
+        rules = self.denied_by(argv)
+        fs = self.sandbox_of(argv)["filesystem"]
+        self.assertIn(config, fs["denyRead"])
+        self.assertIn(str(alias), fs["denyRead"])
+        self.assertFalse(self.read_open(fs, wt / "README.md"))  # explicit sandbox denial beats the worktree grant
+        self.assertTrue(self.read_open(fs, tmp / "mine.txt"))  # lane_sandbox always reopens the run's own tmp
+        for path in run.full_paths([wt / "README.md", tmp / "mine.txt", alias / tmp.name / "mine.txt"]):
+            self.assertFalse(self.read_ruled(rules, path), path)
+        for path in run.full_paths([other_run / "private.txt", other_tree / "private.txt", codex_data / "private.txt",
+                                    alias / codex_data.name / "private.txt"]):
+            self.assertTrue(self.read_ruled(rules, path), path)
+
     def test_read_rules_of_a_run_on_a_lane_repository_inside_the_desk_leave_its_git_folder(self):
         from hansa import run
         root = unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(self.tmp / "runs"))
@@ -35526,6 +35626,7 @@ def save():'''))
             (self.tmp / "lodd").unlink()
 
     def test_a_worker_on_a_key_provider_cannot_read_another_providers_claude_code_folder(self):
+        from hansa import run
         seen, cc = self.tmp / "argv.jsonl", self.tmp / "logins" / "cc"
         cc.mkdir(parents=True)
         s = self.desk.settings()
@@ -35534,15 +35635,26 @@ def save():'''))
         s["lanes"]["a"].update(providers=["mimo"], setup="true", check="true", env={"FAKE_SHOW_ARGV": str(seen)})
         self.assertEqual(self.desk.save_settings(s), [])
         self.desk.write_key("mimo", "sk-test-other-company-01")
+        config = self.desk.state_dir / "claude-mimo"
+        (config / "projects" / "fixture-project").mkdir(parents=True)
+        (config / "settings.json").write_text("{}\n")
         tid = self.desk.new_task("Add hello.txt")
         m = self.settle(Dispatcher(self.desk), tid)
         self.assertEqual((m["state"], m["provider"]), ("done", "mimo"), m)
-        worker = self.sandbox_of(json.loads(seen.read_text().splitlines()[-1]))["filesystem"]["denyRead"]
+        argv = json.loads(seen.read_text().splitlines()[-1])
+        worker = self.sandbox_of(argv)["filesystem"]["denyRead"]
         setup, check = [c["settings"]["filesystem"]["denyRead"] for c in self.srt_calls()]
         for deny in (worker, setup, check):
             self.assertIn(str(cc), deny)  # not the provider this run uses
             self.assertIn(str(Path.home() / ".claude"), deny)  # the machine owner's, whatever the providers use
-            self.assertIn(str(self.desk.state_dir / "claude-mimo"), deny)  # its own, as before
+            self.assertIn(str(config), deny)  # its own commands still cannot read its config
+        rules = self.denied_by(argv)
+        sid = argv[argv.index("--session-id") + 1]
+        for path in (cc / "settings.json", config / "settings.json", self.desk.state_dir / "runs" / "later" / "run.json"):
+            self.assertTrue(self.read_ruled(rules, path), path)
+        for path in run.full_paths([config / "projects" / "fixture-project" / sid / "tool-results" / "output.txt"]):
+            self.assertFalse(self.read_ruled(rules, path), path)
+        self.assertIn(f"Read(//{str(config).lstrip('/')}/projects/*/*.jsonl)", rules)
 
     def test_shell_startup_files_are_kept_from_workers_and_verifiers(self):
         from hansa import run
@@ -35869,6 +35981,7 @@ def save():'''))
         self.assertEqual(self.srt_calls(tries=True, sandbox=True), [])
 
     def test_what_workers_cannot_be_kept_from_reading_is_refused_on_saving_and_left_out_at_start(self):
+        from hansa import run
         home, tools = Path(os.path.expanduser("~")), self.tmp.resolve() / "tools"
         (tools / "bin").mkdir(parents=True)
         seen, good, tmp = self.tmp / "argv.jsonl", self.tmp.resolve() / "keys", self.tmp.resolve()
@@ -35924,9 +36037,8 @@ def save():'''))
             self.assertIn(str(good), deny)
             self.assertFalse(set(left) & set(deny), deny)
             reads = [r for r in self.denied_by(argv) if r.startswith("Read(") and "keys" not in r]
-            self.assertEqual(reads[:4], [f"Read(//{str(d).lstrip('/')}/**)" for d in (self.desk.secrets_dir,
-                                                                                    self.desk.state_dir, self.desk.notes_dir)]
-                             + [f"Read(//{str(self.desk.root).lstrip('/')}/CLAUDE.md)"])
+            self.assertEqual(reads[:8], run.no_read_rules([self.desk.secrets_dir, self.desk.state_dir,
+                                                         self.desk.notes_dir, self.desk.root / "CLAUDE.md"]))
             self.assertFalse([r for r in reads if any(p.lstrip("/") in r for p in left)], reads)  # then desk_fence_rules'
             self.assertEqual(len(m["no_read_left_out"]), len(left))
             shown = views.show_text(self.desk, tid)
