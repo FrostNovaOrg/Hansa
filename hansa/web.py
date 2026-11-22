@@ -228,7 +228,7 @@ def _top_up_provider(desk: Desk, name: str) -> dict:
             others = [n for n in same_login(desk, desk.settings(), name) if (states.get(n) or {}).get("credit_since")]
             for n in [name, *others]:
                 desk.set_provider_state(n, credit_since=0, credit_plan="", cool_until=0, reason="", rest_how="",
-                                        rest_minutes=None)
+                                        rest_kind="", rest_minutes=None)
             desk.event("provider_topped_up", provider=name, by="page", **({"providers": [name, *others]} if others else {}))
     desk.ready_news()
     return {"ok": True}

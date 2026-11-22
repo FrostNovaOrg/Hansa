@@ -385,6 +385,11 @@ or invalidated tick says it waits for the principal's tick; outgoing direct comm
 `release_direct: hold` say it is held for the principal's yes. Once the start time arrives, an
 unasked batch says it starts when the server next looks. A paused desk says it waits for resume.
 Once the release is asked, its ordinary release row takes over.
+Status, the page and the server decide this the same way: while a batch waits for a tick that lapsed,
+the server reads the tick again at each look (the outside files the command names and where git push
+sends, as status does, but no scan and no repeated notice), so a file or remote put back as it was
+when the target was ticked starts the release at the server's next look. A hold for direct commits is
+looked at again when the batch or the settings change.
 No new merges since the last run means no waiting line.
 
 ## Forbidden words before a release

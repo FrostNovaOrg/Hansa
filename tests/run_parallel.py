@@ -28,12 +28,13 @@ SUITES = ("tests.test_hansa", "tests.test_push_services", "tests.test_docs", "te
 
 
 def load_tests(names):
-    # TestProgram also understands file paths and unittest's discovery spelling.
+    # TestProgram also understands file paths and unittest's discovery spelling. A loader of its own:
+    # -k sets its pattern on the loader, and unittest's shared one would keep it for later loads.
     class Collect:
         def run(self, suite):
             return suite
 
-    suite = unittest.TestProgram(module=None, argv=["unittest"] + names,
+    suite = unittest.TestProgram(module=None, argv=["unittest"] + names, testLoader=unittest.TestLoader(),
                                  testRunner=Collect(), exit=False).test
 
     def flatten(suite):

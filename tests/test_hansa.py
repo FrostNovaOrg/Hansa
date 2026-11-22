@@ -22373,7 +22373,7 @@ def save():'''))
         from hansa import run
         once = "killed by the system (exit {}); queued again once, without using a try"
         memory = "the machine may be short of memory, so fewer runs at once may help (hansa concurrency)"
-        lost = "what it reported, if anything, is not kept"
+        lost = "what it reported, if anything, is not kept (no try used)"
         twice = "killed by the system twice (exit -9, then exit -9), with no word from the {}: " + memory + ". Next: {}"
 
         def hansa_on(desk, *args):
@@ -24156,6 +24156,35 @@ def save():'''))
         self.assertIn(f"run started from: earlier run's commit {kept[:12]}", shown)
         self.assertNotIn("waits for the rest", views.show_text(self.desk, tid))
 
+    def test_show_reports_no_try_for_lost_login_and_uncounted_network_attempts(self):
+        from hansa import run
+        cases = (
+            ("login", {"error": "not logged in (Please run /login)"}),
+            ("network", {"error": "connection reset during an outage", "counted": False}),
+        )
+        for kind, fields in cases:
+            with self.subTest(kind=kind):
+                tid = self.desk.new_task("Wait for the provider", lane="a")
+                attempt = {"provider": "claude", "at": time.time(), "kind": kind, **fields}
+                self.desk.update(tid, attempts=[attempt])
+                self.assertEqual(run.tries_used([attempt]), 0)
+                for text in (self.hansa("show", tid), views.task_page(self.desk, tid)["text"]):
+                    [line] = [line for line in text.splitlines() if line.startswith("earlier ")]
+                    for part in ("earlier run on claude", fields["error"], "no try used"):
+                        self.assertIn(part, line)
+
+    def test_show_keeps_a_counted_limit_return_when_the_provider_rest_changes(self):
+        from hansa import run
+        tid = self.desk.new_task("Wait for the provider", lane="a")
+        attempt = {"provider": "claude", "at": time.time(), "kind": "limit", "counted": True,
+                   "error": "usage limit"}
+        self.desk.update(tid, attempts=[attempt])
+        run.rest_provider(self.desk, self.desk.settings(), "claude", "credit", run.CREDIT_LOW)
+        self.assertEqual(run.tries_used([attempt]), 1)
+        for text in (self.hansa("show", tid), views.task_page(self.desk, tid)["text"]):
+            self.assertIn("counted as a try", text)
+            self.assertIn("That return used a try.", text)
+
     def test_a_provider_that_hits_its_limit_after_each_rest_uses_up_the_task_s_tries(self):
         from hansa import run
         count = self.net_lane("limit", 99)
@@ -24600,6 +24629,7 @@ def save():'''))
                     self.assertEqual(st.get("cool_until"), until)
                     self.assertTrue(st.get("shared_rest"))
                     self.assertEqual(st.get("rest_how"), "shared")
+                    self.assertEqual(st.get("rest_kind"), "shared")
                 self.assertEqual(len(rests.read()), 1)
                 self.assertNotIn(str(home), rests.rests_file().read_text())
                 rests.record(other, "peer", checked=True)
@@ -25823,6 +25853,63 @@ def save():'''))
                 self.desk.write_key("kimi", "sk-kimi-connection-key")
                 self.desk.write_key("kimi-old", "sk-kimi-connection-key")
 
+    def test_provider_rests_record_their_kind(self):
+        from hansa import run
+        s = self.connection_settings()
+        self.assertEqual(self.desk.save_settings(s), [])
+        for kind, reason, detail, expected in (
+                ("login", "not logged in (Please run /login)", "", "login"),
+                ("key", "key rejected (HTTP 401)", "", "key"),
+                ("quota", "usage limit", "", "fixed"),
+                ("quota", "usage limit", "resets at 2099-01-01T00:00:00Z", "reset"),
+                ("model", "unknown model", "", "model"),
+                ("credit", run.CREDIT_LOW, "", "credit")):
+            with self.subTest(kind=expected):
+                run.rest_provider(self.desk, s, "kimi", kind, reason, detail)
+                states = self.desk.provider_state()
+                for name in ("kimi", "kimi-two") if kind in ("login", "key", "credit") else ("kimi",):
+                    self.assertEqual(states[name].get("rest_kind"), expected)
+
+    def test_auth_rest_readers_prefer_the_saved_kind_and_accept_old_records(self):
+        from hansa import run
+        s = self.connection_settings()
+        self.assertEqual(self.desk.save_settings(s), [])
+        path = self.desk.state_dir / "providers.json"
+        cases = (
+            ("login", {"rest_kind": "login"}, "The session has expired", "login"),
+            ("key", {"rest_kind": "key"}, "The credentials stopped working", None),
+            ("key", {"rest_kind": "key"}, "not logged in (old diagnostic)", None),
+            ("login", {}, "not logged in (Please run /login)", "login"),
+            ("key", {}, "key rejected (HTTP 401)", None),
+        )
+
+        def answer(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"type": "result", "result": "OK"}), "")
+
+        for kind, fields, reason, ended in cases:
+            def seed():
+                rest = {**fields, "reason": reason, "cool_until": time.time() + 3600, "rest_how": ""}
+                write_json(path, {"kimi": rest, "kimi-two": rest})
+
+            seed()
+            with self.subTest(reason=reason, reader="login_rest"):
+                self.assertTrue(run.login_rest(self.desk.provider_state()["kimi-two"]))
+            with self.subTest(reason=reason, reader="provider_problem"):
+                problem = run.provider_problem(self.desk, s, "kimi-two")
+                self.assertTrue(problem.startswith(reason), problem)
+                self.assertIn("saving a new key", problem)
+                self.assertEqual("hansa ping kimi-two" in problem, kind == "login", problem)
+            with self.subTest(reason=reason, reader="check_provider"), unittest.mock.patch.object(run.subprocess, "run", answer):
+                checked = run.check_provider(self.desk, "kimi")
+                self.assertTrue(checked["ok"])
+                self.assertEqual(checked.get("rest_ended"), ended)
+                self.assertEqual(self.desk.provider_state()["kimi"]["cool_until"], 0)
+                self.assertEqual(self.desk.provider_state()["kimi-two"]["cool_until"], 0)
+            seed()
+            with self.subTest(reason=reason, reader="write_key"):
+                self.desk.write_key("kimi", "sk-kimi-new-connection-key")
+                self.assertEqual(self.desk.provider_state()["kimi-two"]["cool_until"], 0)
+
     def test_entries_on_one_connection_keep_their_own_model_usage_and_outage_rests(self):
         from hansa import rests, run
         s = self.one_connection()
@@ -26029,6 +26116,13 @@ def save():'''))
         self.assertEqual((message["code"], message["values"]["codex"]), ("provider_model", True))
         self.assertNotIn("key", message["text"])
         self.assertNotIn("endpoint", message["text"])
+        # An installation problem still takes precedence over an expired login rest in Status.
+        self.desk.set_provider_state("codex", model_since=0, model_unknown="", reason="The session has expired",
+                                     rest_kind="login", cool_until=time.time() - 60)
+        program.unlink()
+        row = next(row for row in views.status(self.desk)["providers"] if row["name"] == "codex")
+        self.assertIn("cannot be run", row["problem"])
+        self.assertEqual(row["problem_message"]["code"], "unknown")
 
     def test_codex_accepts_paths_and_defaults_without_existing_files(self):
         s = self.codex_settings()
@@ -52257,6 +52351,75 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         Dispatcher(self.desk).tick()
         self.assertEqual(release.releases(self.desk), [])
 
+    def test_after_merge_hold_whose_cause_went_away_starts_as_status_says(self):
+        """A tick lapses (an outside file the command names changes, or where it sends), the scheduler holds and
+        says so once; while the cause stays, each look tells no more and asks nothing; once it is put back as it
+        was, status, the page and the scheduler agree that it starts, and the scheduler asks."""
+        from hansa import desk as desk_module, release
+        for cause in ("outside file", "destination"):
+            with self.subTest(cause=cause):
+                c = DeskTest(self._testMethodName)
+                c.setUp()
+                d = None
+                try:
+                    script = c.tmp / "check.sh"
+                    script.write_text("echo checked\n")
+                    if cause == "destination":
+                        c.add_release_remote("origin")
+                        other = c.other_server()
+                    c.hansa("lane", "target", "a", "linux", "sh " + shlex.quote(str(script)), "--after-merge", "1")
+                    c.tick_targets("linux")
+                    c.recorded_after_merge(time.time() - 120)
+                    d = Dispatcher(c.desk)
+
+                    def said():  # the hold or start as each output path gives it
+                        return [c.hansa("status"), views.status(c.desk)["after_merge_waiting"][0]["what"]]
+
+                    def notices():
+                        return len(c.events("release_after_merge_waits"))
+
+                    if cause == "outside file":
+                        script.write_text("echo checked # changed after the tick\n")
+                    else:
+                        c.git_out("remote", "set-url", "origin", str(other))
+                    for text in said():
+                        c.assertIn("tick no longer counts", text)
+                    d.tick()
+                    c.assertEqual(release.releases(c.desk), [])
+                    c.assertEqual(notices(), 1)
+                    # The cause stays: each look reads the tick again, but asks nothing, scans nothing, tells nothing.
+                    with unittest.mock.patch.object(release, "ask", wraps=release.ask) as asks, \
+                            unittest.mock.patch.object(release, "git", side_effect=AssertionError("held git")), \
+                            unittest.mock.patch.object(release, "_git_bytes", side_effect=AssertionError("held scan")), \
+                            unittest.mock.patch.object(release.outside, "inspect",
+                                                      wraps=release.outside.inspect) as looked, \
+                            unittest.mock.patch.object(desk_module, "plain_git", wraps=desk_module.plain_git) as gits:
+                        for _ in range(3):
+                            d.tick()
+                        c.assertEqual(asks.call_count, 0)
+                        c.assertEqual(looked.call_count, 3)  # one look at the tick per round
+                        c.assertEqual(gits.call_count, 3 * (2 + (cause == "destination")))  # push_record's reads
+                    c.assertEqual(notices(), 1)
+                    c.assertEqual(release.releases(c.desk), [])
+                    if cause == "outside file":
+                        script.write_text("echo checked\n")  # put back exactly as the tick saw it
+                    else:
+                        c.git_out("remote", "set-url", "origin", str(c.tmp / "origin.git"))
+                    for text in said():
+                        c.assertIn("starts when the server next looks", text)
+                    d.tick()
+                    [r] = release.releases(c.desk)
+                    c.assertEqual((r["by"], r["lane"], r["target"]), ("hansa", "a", "linux"))
+                    c.assertTrue(r["after_merge"])
+                    c.assertEqual(len(c.events("release_asked")), 1)
+                    c.assertEqual(notices(), 1)
+                    c.assertEqual(c.settle_release(d, r["id"], timeout=30)["state"], "done")
+                finally:
+                    c.doCleanups()
+                    if d:
+                        for proc in d.release_procs.values():
+                            proc.wait(timeout=30)
+
     def test_after_merge_waiting_direct_hold(self):
         from hansa import release
         self.hansa("lane", "target", "a", "linux", "true", "--after-merge", "1")
@@ -52733,11 +52896,15 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                             c.assertEqual(release.releases(c.desk), [])
                             c.assertEqual(len(c.events("release_after_merge_waits")), 1)
                             c.assertIn("tick no longer counts", heard("release_after_merge_waits"))
+                            # Each round reads the tick again (its outside file: once), so that a file put back
+                            # counts at once; it scans nothing and tells nothing more.
                             with unittest.mock.patch.object(release, "git", side_effect=AssertionError("held git")), \
                                     unittest.mock.patch.object(release, "_git_bytes", side_effect=AssertionError("held scan")), \
-                                    unittest.mock.patch.object(release.outside, "inspect", side_effect=AssertionError("held files")):
+                                    unittest.mock.patch.object(release.outside, "inspect",
+                                                              wraps=release.outside.inspect) as looked:
                                 for _ in range(3):
                                     ready()
+                                c.assertEqual(looked.call_count, 3)
                             c.assertEqual(len(c.events("release_after_merge_waits")), 1)
                             # A fresh merge rechecks the gate, even while settings stay the same.
                             second = recorded_land()
@@ -52813,10 +52980,11 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                                 c.assertIn(word, heard("release_after_merge_waits"))
                             with unittest.mock.patch.object(release, "ask", wraps=ask) as asks, \
                                     unittest.mock.patch.object(release.outside, "inspect",
-                                                              side_effect=AssertionError("held files")):
+                                                              wraps=release.outside.inspect) as looked:
                                 for _ in range(3):
                                     ready()
                                 c.assertEqual(asks.call_count, 0)
+                                c.assertEqual(looked.call_count, 3)  # the tick read again each round, not ask
                             c.assertEqual(len(c.events("release_after_merge_waits")), 1)
                             second = recorded_land()
                             ready()
@@ -58325,6 +58493,37 @@ else if (ask === "task-steps")'''))
         self.assertEqual(codes - words, {"unknown"})
         self.assertNotIn("attachment_missing", words | codes)  # no sentence of hansa's has said it
 
+    def test_page_auth_rest_translates_the_saved_kind_and_accepts_old_records(self):
+        from hansa import page_messages as pm
+        now = time.time()
+        self.desk.new_task("Wait for the provider", lane="a")
+        cases = (
+            ("login", {"rest_kind": "login"}, "The session has expired", "尚未登录", "请用"),
+            ("key", {"rest_kind": "key"}, "The credentials stopped working", "密钥被拒绝", "保存新密钥"),
+            ("key", {"rest_kind": "key"}, "not logged in (Please run /login)", "密钥被拒绝", "保存新密钥"),
+            ("login", {}, "not logged in (Please run /login)", "尚未登录", "请用"),
+            ("key", {}, "key rejected (HTTP 401)", "密钥被拒绝", "保存新密钥"),
+        )
+        for kind, fields, reason, zh_reason, zh_remedy in cases:
+            state = {**fields, "reason": reason, "cool_until": now + 3600, "rest_how": ""}
+            remedy = ("log in with `claude`, then `hansa ping claude` brings it back" if kind == "login"
+                      else "saving a new key brings it back")
+            text = reason if fields else f"{reason}; {remedy}"
+            write_json(self.desk.state_dir / "providers.json", {"claude": state})
+            record = pm.provider(text, state, "claude")
+            status = views.status(self.desk)
+            with self.subTest(kind=kind, reason=reason):
+                page = self.message_page(status, samples=[record])
+                self.assertIn(zh_reason, page["samples"][0])
+                self.assertIn(zh_remedy, page["samples"][0])
+                self.assertIn(zh_reason, page["status"])
+                self.assertIn(zh_remedy, page["status"])
+                self.assertEqual(self.message_page(status, samples=[record], language="en")["samples"], [text])
+                if fields:
+                    for language, [picture] in self.picture_pages(status):
+                        for shown in (picture["rows"][0]["text"], "".join(picture["tables"])):
+                            self.assertIn(zh_reason if language == "zh" else reason, shown)
+
     def test_page_provider_remedies_and_release_refusals(self):
         from hansa import run, page_messages as pm, release, alert
         records, wanted = [], []
@@ -59331,11 +59530,14 @@ else if (ask === "task-steps")'''))
         self.desk.new_task("Queued", lane="a")
         cases = [
             ("subscription", "not logged in (Please run /login)",
-             "log in with `CLAUDE_CONFIG_DIR='/example/claude two <&>' claude`"),
-            ("compatible", "not logged in (Please run /login)", "saving a new key brings it back"),
-            ("compatible", "key rejected (401)", "saving a new key brings it back"),
+             "log in with `CLAUDE_CONFIG_DIR='/example/claude two <&>' claude`",
+             "请用 `CLAUDE_CONFIG_DIR='/example/claude two <&>' claude` 登录"),
+            ("compatible", "not logged in (Please run /login)", "saving a new key brings it back", "保存新密钥"),
+            ("compatible", "not logged in; sign in again with `example login`",
+             "sign in again with `example login`", "尚未登录；sign in again with `example login`"),
+            ("compatible", "key rejected (401)", "saving a new key brings it back", "保存新密钥"),
         ]
-        for kind, why, instruction in cases:
+        for kind, why, en, zh in cases:
             settings = self.desk.settings()
             settings["providers"]["claude"].update(kind=kind, config_dir="/example/claude two <&>",
                                                     base_url="https://example.invalid")
@@ -59349,7 +59551,7 @@ else if (ask === "task-steps")'''))
                     # Both the lane's first wait and the queued task keep the server's actual remedy.
                     for text in (page["rows"][0]["text"], "".join(page["tables"])):
                         self.assertIn("resting until" if language == "en" else "休息到", text)
-                        self.assertIn(instruction, text)
+                        self.assertIn(en if language == "en" else zh, text)
                         if why.startswith("not logged in"):
                             self.assertIn("hansa ping claude", text)
 
@@ -70727,10 +70929,26 @@ class WorkflowTest(unittest.TestCase):
             module = importlib.import_module(".".join(path.relative_to(root).with_suffix("").parts))
             for name, case in vars(module).items():
                 if (isinstance(case, type) and issubclass(case, unittest.TestCase) and case.__module__ ==
-                        module.__name__ and unittest.defaultTestLoader.getTestCaseNames(case) and
+                        module.__name__ and unittest.TestLoader().getTestCaseNames(case) and
                         case not in reached):
                     missing.append(f"{module.__name__}.{name}")
         self.assertEqual(missing, [])
+
+    def test_a_filtered_load_leaves_a_later_load_whole(self):
+        # unittest's -k sets a pattern on the loader it uses; each load_tests must start from a loader of its own
+        from tests import run_parallel
+        default = unittest.defaultTestLoader
+        self.addCleanup(setattr, default, "testNamePatterns", default.testNamePatterns)
+        name = "test_every_test_class_under_tests_is_in_those_suites"
+        filtered = [t.id() for t in run_parallel.load_tests(["-k", name] + list(run_parallel.SUITES))]
+        self.assertEqual(filtered, [f"tests.test_hansa.WorkflowTest.{name}"])
+        whole = [t.id() for t in run_parallel.load_tests(list(run_parallel.SUITES))]
+        def ids(suite):
+            for test in suite:
+                yield from ids(test) if isinstance(test, unittest.TestSuite) else [test.id()]
+        expected = list(ids(unittest.TestLoader().loadTestsFromNames(list(run_parallel.SUITES))))
+        self.assertEqual(whole, expected)
+        self.assertGreater(len(whole), 1000)
 
 
 class AlertBarkTest(unittest.TestCase):

@@ -371,6 +371,10 @@ after a usage limit, lost login or unknown model, so tasks waiting for that prov
 If a credit rest still holds, the ping says it stays until the principal confirms a top-up on the page
 or saves a new key.
 
+`hansa show` says “no try used” for runs that used none of the task's tries, including a lost login
+or a dropped connection during an already recorded outage. The provider's saved rest kind supplies
+the login or key remedy on the page, even when the provider reports different wording.
+
 After `hansa lane set L providers ...`, queued tasks, including those waiting for a resting provider,
 use the first ready provider in the new order. If none is ready, they wait.
 A dropped-connection retry keeps its provider if still listed. Running work keeps its provider.
