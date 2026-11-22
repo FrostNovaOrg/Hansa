@@ -70448,10 +70448,26 @@ class WorkflowTest(unittest.TestCase):
             module = importlib.import_module(".".join(path.relative_to(root).with_suffix("").parts))
             for name, case in vars(module).items():
                 if (isinstance(case, type) and issubclass(case, unittest.TestCase) and case.__module__ ==
-                        module.__name__ and unittest.defaultTestLoader.getTestCaseNames(case) and
+                        module.__name__ and unittest.TestLoader().getTestCaseNames(case) and
                         case not in reached):
                     missing.append(f"{module.__name__}.{name}")
         self.assertEqual(missing, [])
+
+    def test_a_filtered_load_leaves_a_later_load_whole(self):
+        # unittest's -k sets a pattern on the loader it uses; each load_tests must start from a loader of its own
+        from tests import run_parallel
+        default = unittest.defaultTestLoader
+        self.addCleanup(setattr, default, "testNamePatterns", default.testNamePatterns)
+        name = "test_every_test_class_under_tests_is_in_those_suites"
+        filtered = [t.id() for t in run_parallel.load_tests(["-k", name] + list(run_parallel.SUITES))]
+        self.assertEqual(filtered, [f"tests.test_hansa.WorkflowTest.{name}"])
+        whole = [t.id() for t in run_parallel.load_tests(list(run_parallel.SUITES))]
+        def ids(suite):
+            for test in suite:
+                yield from ids(test) if isinstance(test, unittest.TestSuite) else [test.id()]
+        expected = list(ids(unittest.TestLoader().loadTestsFromNames(list(run_parallel.SUITES))))
+        self.assertEqual(whole, expected)
+        self.assertGreater(len(whole), 1000)
 
 
 class AlertBarkTest(unittest.TestCase):
