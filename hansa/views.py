@@ -2789,8 +2789,8 @@ def helpers_model_line(s: dict) -> str:
             shipped.append(f"{name} {HELPER_EFFORT_LINE.search(head)[1]}")
         effort = f"each helper's own ({', '.join(shipped)})"
     return (f"helpers ({', '.join(names)}): {where}; effort: {effort}. Both settings apply from the coordinator's next "
-            "start. One call may name another model (the Agent tool's model: an alias such as sonnet or haiku); "
-            "you cannot change it (hansa ask)")
+            "start. One call may name another model (the Agent tool's model: an alias such as sonnet or haiku). "
+            "Both settings are the principal's. You cannot change them (hansa ask).")
 
 
 def release_settings_line(s: dict) -> str:

@@ -29851,9 +29851,10 @@ def save():'''))
         self.assertEqual(out, "")
 
     def test_only_the_principal_sets_the_helpers_model_and_explain_says_where_it_comes_from(self):
-        said = self.hansa("explain")
-        self.assertIn("helpers (scout, reviewer, operator): the coordinator's model (opus)", said)
-        self.assertIn("you cannot change it (hansa ask)", said)
+        line = next(line for line in self.hansa("explain").splitlines() if line.startswith("helpers ("))
+        self.assertIn("helpers (scout, reviewer, operator): the coordinator's model (opus)", line)
+        self.assertIn("Both settings are the principal's", line)
+        self.assertIn("You cannot change them (hansa ask)", line)
         self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), {"ok": True, "problems": []})
         said = self.hansa("explain")
         self.assertIn("helpers (scout, reviewer, operator): haiku, the principal's setting (web page)", said)
@@ -56078,9 +56079,11 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
       const choices = run("EFFORTS.slice(1)");
       check(select.tag === "select" && select._settingMeta.group === "coordinator", "no effort select in Coordinator");
       check(JSON.stringify(options.map(o => o.value)) === run("JSON.stringify(EFFORTS)"), "wrong effort options");
-      check(options[0].textContent === (zh ? "各帮手原有强度" : "Each helper's own"), "blank choice is unclear");
+      check(label.textContent === (zh ? "助手的思考强度" : "Helpers' effort"), "wrong effort label");
+      check(options[0].textContent === (zh ? "各助手原有的思考强度" : "Each helper's own"), "blank choice is unclear");
       const hint = ids["#" + select.attrs["aria-describedby"]]?.textContent;
       check(hint?.includes(zh ? "下次启动" : "next start"), "the hint omits when effort takes effect");
+      if (zh) check(hint.includes("助手统一设置思考强度"), "wrong wording for the helpers' effort in the hint");
       if (ask.endsWith("-outside")) {
         check(run("SETTINGS_LOCKED") && selected() === "high" && select.disabled, "outside effort is not read-only");
         await run("saveSettings()");
@@ -56092,7 +56095,7 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
         await run("saveSettings()");
         check(posted.settings.helpers_effort === "high", "the save did not send the helpers' effort");
         const message = run("settingsSaveState.textContent");
-        for (const part of zh ? ["帮手强度", "下次启动"] : ["helpers' effort", "next start"])
+        for (const part of zh ? ["助手的思考强度", "下次启动"] : ["helpers' effort", "next start"])
           check(message.includes(part), "the save does not say when effort applies: " + message);
 
         run('S.helpers_effort = "ultra"');
