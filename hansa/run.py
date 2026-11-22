@@ -3392,27 +3392,28 @@ def lane_read_denials(desk: Desk, pname: str, p: dict) -> list:
 
 
 @_one_look
-def worker_file_rules(desk: Desk, closed: list, wt: Path, tmp: str, home: Path, sid: str) -> list:
+def worker_file_rules(desk: Desk, closed: list, wt: Path, tmp: str, home: Path) -> list:
     """Give Claude Code the sandbox's denials, with room for the run's own files.
 
     Claude Code stores oversized tool results in projects/<project>/<session>/tool-results in its
-    config home. Walk the existing projects around that sidecar without assuming Claude Code's
-    encoding of project names. Transcripts have a stable suffix, including ones created later.
+    config home. Keep projects open for those results and deny fixed paths within it by pattern,
+    so the launch arguments stay bounded as Claude Code accumulates history.
     """
-    projects = home / "projects"
-    own = full_paths([wt, tmp])
-    keep = [*own, *full_paths([projects])]
-    beside_results = []
-    for name in sorted(_entries(projects)):
-        project = projects / name
-        if project.is_dir() and not project.is_symlink():
-            beside_results.extend(_all_but(str(project), [str(project / sid / "tool-results")]))
-        else:
-            beside_results.append(str(project))
+    projects = full_paths([home / "projects"])
+    keep = [*full_paths([wt, tmp]), *projects]
+    folders = [
+        *(f"*/{name}" for name in ("memory", "tiny_memory", "bagel", "cloud-snapshots", "connector-downloads",
+                                  ".session-aliases")),
+        *(f"*/*/{name}" for name in ("subagents", "workflows", "remote-agents", "mcp-tasks")),
+    ]
+    # Transcripts and their compacted copies, metadata (including temp files), recordings and proposals.
+    files = ("*.json", "*/*.jsonl", "*/*.jsonl.*", "*/*.json", "*/*.json.*", "*/*.cast",
+             "*/*/*.json*", "*/*/*.cast", "*/*/*.md")
+    patterns = [*files, *folders, *(f"{folder}/**" for folder in folders)]
     shell = [Path(account_home()) / f for f in HOME_STARTS[0][1]]
     rules = [*no_read_rules(read_paths_around(closed, keep)), *desk_fence_rules(desk, wt, tmp, keep_open=keep),
-             *no_read_rules(read_paths_around(beside_results, own)), *no_read_rules(shell),
-             *(f"Read(//{path.lstrip('/')}/*/*.jsonl)" for path in full_paths([projects]))]
+             *no_read_rules(shell), *(f"Read(//{path.lstrip('/')}/{pattern})" for path in projects
+                                      for pattern in patterns)]
     return list(dict.fromkeys(rules))
 
 
@@ -5428,7 +5429,7 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
                  *no_read_rules(session_private(desk)), *no_read_rules(other_desks_hidden(desk)),
                  *no_read_rules(Path(account_home()) / f for f in HOME_STARTS[0][1])]
     else:
-        reads = worker_file_rules(desk, read_denials, wt, tmp, config_home(desk, pname, p), sid)
+        reads = worker_file_rules(desk, read_denials, wt, tmp, config_home(desk, pname, p))
     argv += worker_tool_args(
         [*reads, *[r for r in GIT_DENY if not (verifying and r in VERIFY_ALLOW)]],
         [*lane_allow(desk, lane, wt), *WORKER_ALLOW, *[rule(t, x) for x in full_paths([tmp]) for t in ("Read", "Edit")],

@@ -34340,12 +34340,11 @@ def save():'''))
 
     @staticmethod
     def read_ruled(rules, path) -> bool:
-        """Whether one of Claude Code's Read deny rules (Read(//PATH) for the path, Read(//PATH/**) for all under it)
-        matches `path` as written."""
+        """Match these fixtures' absolute Read rules, including their single-level and recursive globs."""
+        from hansa.desk import _glob_re
         for r in rules:
             m = re.fullmatch(r"Read\(/(/.*)\)", r)
-            x = m.group(1) if m else None
-            if x and (str(path) == x or (x.endswith("/**") and str(path).startswith(x[:-2]))):
+            if m and re.fullmatch(_glob_re(m[1]), str(path)):
                 return True
         return False
 
@@ -34393,13 +34392,38 @@ def save():'''))
         for path in [*closed, *(home / name for name in HOME_STARTS[0][1])]:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("synthetic data\n")
-        project = active / "projects" / "fixture-project"
-        project.mkdir(parents=True)
-        project_index = project.parent / "fixture-index.json"
-        project_index.write_text("{}\n")
+        projects = active / "projects"
+        project = projects / "fixture-project"
+        private_files = {
+            "fixture-index.json": "*.json",
+            "fixture-project/earlier-session.jsonl": "*/*.jsonl",
+            "fixture-project/earlier-session.jsonl.superseded-1": "*/*.jsonl.*",
+            "fixture-project/sessions-index.json": "*/*.json",
+            "fixture-project/earlier-session.precompact.json.tmp.1": "*/*.json.*",
+            "fixture-project/earlier-session.cast": "*/*.cast",
+            "fixture-project/earlier-session/custom-title.json": "*/*/*.json*",
+            "fixture-project/earlier-session/1700000000000.cast": "*/*/*.cast",
+            "fixture-project/earlier-session/skill-proposal.md": "*/*/*.md",
+        }
+        private_folders = {
+            "fixture-project/memory": "*/memory",
+            "fixture-project/tiny_memory": "*/tiny_memory",
+            "fixture-project/bagel": "*/bagel",
+            "fixture-project/cloud-snapshots": "*/cloud-snapshots",
+            "fixture-project/connector-downloads": "*/connector-downloads",
+            "fixture-project/.session-aliases": "*/.session-aliases",
+            "fixture-project/earlier-session/subagents": "*/*/subagents",
+            "fixture-project/earlier-session/workflows": "*/*/workflows",
+            "fixture-project/earlier-session/remote-agents": "*/*/remote-agents",
+            "fixture-project/earlier-session/mcp-tasks": "*/*/mcp-tasks",
+        }
         previous = project / "earlier-session" / "tool-results" / "previous.txt"
-        previous.parent.mkdir(parents=True)
-        previous.write_text("earlier synthetic output\n")
+        other_output = projects / "another-project" / "older-session" / "tool-results" / "output.json"
+        private = [*(projects / name for name in private_files),
+                   *(projects / name / "nested" / "fixture.jsonl" for name in private_folders)]
+        for path in [*private, previous, other_output]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("synthetic data\n")
         coordinator = self.tmp / "coordinator folder"
         coordinator.mkdir()
         self.record_folder(coordinator)
@@ -34427,16 +34451,66 @@ def save():'''))
                     self.assertTrue(set(run.full_paths([active])).issubset(shared))
                     shared.difference_update(run.full_paths([active]))
                     self.assertCountEqual(rules, set([
-                        *run.no_read_rules([*shared, active / "settings.json", project_index, previous.parents[1]]),
+                        *run.no_read_rules([*shared, active / "settings.json"]),
                         *run.desk_fence_rules(self.desk, wt, tmp),
-                        *(f"Read(//{path.lstrip('/')}/*/*.jsonl)" for path in run.full_paths([active / "projects"])),
+                        *(f"Read(//{path.lstrip('/')}/{pattern})" for path in run.full_paths([projects])
+                          for pattern in [*private_files.values(), *private_folders.values(),
+                                          *(f"{p}/**" for p in private_folders.values())]),
                     ]))
-                    for path in run.full_paths([*closed, project_index, previous]):
+                    late_transcript = projects / f"new-project-{kind}" / f"{sid}.jsonl"
+                    late_transcript.parent.mkdir()
+                    late_transcript.write_text("synthetic transcript\n")
+                    for path in run.full_paths([*closed, *private, *(projects / n for n in private_folders),
+                                                late_transcript]):
                         self.assertTrue(self.read_ruled(rules, path), path)
-                    for path in run.full_paths([wt / "README.md", Path(tmp) / "mine.txt",
+                    for path in run.full_paths([wt / "README.md", Path(tmp) / "mine.txt", previous, other_output,
                                                 project / sid / "tool-results" / "output.txt"]):
                         self.assertFalse(self.read_ruled(rules, path), path)
+                    with tempfile.NamedTemporaryFile(dir=active, prefix="new-top-level-") as late:
+                        for path in run.full_paths([late.name]):
+                            self.assertFalse(self.read_ruled(rules, path), path)
                     self.assertFalse(self.read_open(fs, project / sid / "tool-results" / "output.txt"))
+
+    def test_claude_worker_launch_arguments_stay_bounded_with_3000_sessions(self):
+        from hansa import run
+        # Use the canonical account home, as with a normal home under /Users on macOS.
+        home, runs, seen = self.tmp.resolve() / "account", self.tmp / "runs", self.tmp / "argv.jsonl"
+        projects = home / ".claude" / "projects"
+        projects.mkdir(parents=True)
+        runs.mkdir()
+        (projects.parent / "settings.json").write_text("{}\n")
+        settings = self.desk.settings()
+        settings["lanes"]["a"].update(allow=["Read"], env={"FAKE_SHOW_ARGV": str(seen)})
+
+        def launch():
+            tid = self.desk.new_task("Launch with synthetic Claude Code history", lane="a")
+            self.addCleanup(run.remove_sandbox_tmp, self.desk, tid)
+            proc = run.start(self.desk, tid, "a", "claude")
+            try:
+                self.assertEqual(proc.wait(timeout=60), 0, (self.desk.raw_dir(tid) / "run.err").read_text())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=60)
+                run.remove_sandbox_tmp(self.desk, tid)
+            return json.loads(seen.read_text().splitlines()[-1])
+
+        with as_home(home), unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(runs)), \
+                unittest.mock.patch.object(tempfile, "tempdir", str(runs)):
+            self.assertEqual(self.desk.save_settings(settings), [])
+            empty = launch()
+            for project in range(300):
+                folder = projects / f"project-{project:03}"
+                folder.mkdir()
+                for session in range(10):
+                    sid = f"00000000-0000-4000-8000-{project * 10 + session:012}"
+                    (folder / f"{sid}.jsonl").write_text("{}\n")
+                    (folder / sid / "tool-results").mkdir(parents=True)
+            populated = launch()
+        self.assertEqual((len(self.denied_by(populated)), len(self.allowed_by(populated))),
+                         (len(self.denied_by(empty)), len(self.allowed_by(empty))))
+        for argv in (empty, populated):
+            self.assertLess(sum(len(os.fsencode(arg)) + 1 for arg in argv), 128 * 1024)
 
     def test_claude_read_rules_leave_worktree_and_temporary_files_open_under_a_configured_home(self):
         from hansa import run
@@ -35652,8 +35726,12 @@ def save():'''))
         sid = argv[argv.index("--session-id") + 1]
         for path in (cc / "settings.json", config / "settings.json", self.desk.state_dir / "runs" / "later" / "run.json"):
             self.assertTrue(self.read_ruled(rules, path), path)
-        for path in run.full_paths([config / "projects" / "fixture-project" / sid / "tool-results" / "output.txt"]):
-            self.assertFalse(self.read_ruled(rules, path), path)
+        project = config / "projects" / "fixture-project"
+        for path in run.full_paths([project / f"{sid}.jsonl", project / "older" / "subagents" / "agent-1.jsonl"]):
+            self.assertTrue(self.read_ruled(rules, path), path)
+        with tempfile.NamedTemporaryFile(dir=self.desk.state_dir, prefix="new-sibling-") as late:
+            for path in run.full_paths([project / sid / "tool-results" / "output.txt", late.name]):
+                self.assertFalse(self.read_ruled(rules, path), path)
         self.assertIn(f"Read(//{str(config).lstrip('/')}/projects/*/*.jsonl)", rules)
 
     def test_shell_startup_files_are_kept_from_workers_and_verifiers(self):
