@@ -21,6 +21,22 @@ Upgrading needs a few things done:
   keeping the earlier file in `.hansa/`; keep your own rules in `.claude/settings.local.json`.
 - A lane whose setup writes or deletes a folder named `.claude`, `.codex` or `.agents` in the worktree is now
   refused there: run `hansa lane try L` once for each lane after upgrading.
+- Every tick that lets a release target go out without asking stops counting once: a tick now records where
+  `git push` sends from the repository and, on a base with `release_files`, those files. The principal ticks
+  each target again on the page. A release request still waiting from before the upgrade is void: ask again.
+- Forbidden-word exceptions saved before this version count on no lane until the principal saves each again
+  on the page.
+- An alert command saved before this version that names a text file outside the desk's `secrets/` (its script,
+  say) carries no one-time release codes until the principal saves it again on the page (Settings, Alerts);
+  one that names no such file carries them as before. A command that names a file it writes itself
+  (`tee -a FILE`) stops carrying codes after its first run: write such a log with `>>` instead.
+- A verifier's verdict is read only from the final line of its answer: standing instructions or a provider
+  that make a verifier write anything after its `VERDICT:` line now leave the verification without a verdict.
+- `--file` (and `--file -`) takes at most 1 MiB.
+- Release and watch commands run without `GIT_*` variables: settings such as `core.sshCommand` belong in the
+  repository's config.
+- A bench built before this version takes no hand-ins until it is built again once: `hansa bench off`,
+  `hansa bench rebuild`, `hansa bench selftest`, then `hansa bench on`.
 
 ### Work that goes on where it stopped
 
@@ -43,6 +59,11 @@ Upgrading needs a few things done:
 - `hansa cancel` says “restored to closed” for closed work; `hansa goal show` marks closed work `(closed)`.
 - Uncommitted work keeps up to 600 characters of git's error.
 - `hansa add` refuses an empty task, words beside `--file`, `--max-turns` under 1 and titles over one line or 200 characters.
+- hansa checks and reads the same opened file for an attachment or task text, refuses a named pipe at once,
+  and takes at most 1 MiB with `--file` (`--file -` included).
+- Text workers choose (titles, file names, notes, errors) shows its control characters visibly in task views,
+  status, gaps, changelog and release views; check, setup and error tails keep their punctuation as written,
+  and changelog sentences keep a middle dot and quotes as written, for release notes.
 - Task ids are `t` and digits; other spellings are refused unread. Commands on a replaced task name its last follow-up.
 - `hansa retry` keeps the turn ceiling and refuses, without `--fresh`, a change holding a known key.
 - `hansa add` and `hansa retry` warn right after queuing if the task text or retry note contains a word
@@ -89,6 +110,8 @@ Upgrading needs a few things done:
   with changes. “Holds, with notes” permits merging; saved notes can be tracked as known gaps.
   `hansa gaps` gives each unmarked note its marking command.
   Notes under a plain `Notes:` line are split into separate [known gaps](docs/tasks.md#merging-the-merge-check-and-conflicts).
+- A verifier or follow-up worker gets earlier workers' reports as quotes between marked lines, and a verifier
+  gets hansa's instructions on how to end after the report.
 - Session notifications bring results to the coordinator. `hansa ask` keeps the principal's to-dos;
   answers happen in conversation and the coordinator records the outcome. `hansa wait` waits
   for tasks only. See [task handling](docs/tasks.md).
@@ -102,6 +125,11 @@ Upgrading needs a few things done:
   titles with bytes that are not UTF-8 still work.
   Long posts keep the newest ten lines whole and summarize each earlier result.
   After a session's `/restart`, `hansa notify on` from that session restores posting and delivers what was missed.
+  `hansa status` says a session's inbox is gone as soon as a failed post records it, and the coordinator alert
+  gives the same `hansa notify on` step.
+- Posts to the coordinator take a task's next step from hansa's own record, even when the task's recorded
+  details span several lines. Posts to the coordinator and alerts to the principal quote and cap what workers
+  and providers wrote, and status shows a provider's plan-upgrade message as a short quoted excerpt.
 - Missing Claude Code, an unusable `HANSA_CLAUDE`, a missing repository folder or git failing to prepare a worktree
   holds tasks in the queue without using a try. Status gives the reason; tasks start by themselves once it is fixed.
   For a task that failed to start, `hansa show` says what to fix before retrying and omits empty model details.
@@ -130,6 +158,9 @@ Upgrading needs a few things done:
   in the lane's folder; skills kept as a submodule stay, and `hansa show` says what was removed.
 - A task that leaves a git repository inside its worktree, or adds or changes a submodule, fails with nothing
   committed, and hansa clears such repositories before the lane's next run.
+- hansa commits exactly what a task's files hold, which is what the lane's check tested. A task whose git index
+  holds other versions, hidden by skip-worktree or assume-unchanged marks, fails instead of committing them,
+  and the next run clears those marks.
 - Claude Code workers, verifiers and helpers use only the tools approved for them. In the coordinator's session
   only hansa's everyday commands run without asking you; those that change settings (`notify`, `lane add`,
   `lane remove`, `lane target`, `up`, `coordinator`) ask first. A coordinator started from a session cannot loosen
@@ -174,6 +205,9 @@ Upgrading needs a few things done:
   The command reports a failed download in one plain sentence.
 - If installing the guest goes wrong, `hansa bench rebuild` and `hansa bench status` name the step,
   say whether it failed, ran out of time or was killed, and show its last 20 lines.
+- The bench reads a bounded number of requests from each worker (64 in an epoch, the limit reported once),
+  scans up to 4,096 entries per poll, and lets runs that ended go on while a poll runs. A reset has its own
+  120-second allowance, so a short request can time out and leave the bench to the next worker.
 
 ### Merging and checks
 
@@ -182,6 +216,8 @@ Upgrading needs a few things done:
 - A merge git cannot make is shown as that, not as a failed merge check, and suggests `--update` only for a conflict.
 - hansa's own merges, merge-check landings and fixed-release checkouts do not run the repository's git hooks;
   put such steps in the lane's setup or the release target's command.
+  The git that sets aside what a lane's setup changed, and the merge `hansa retry --update` makes, do not run
+  the repository's hooks or fsmonitor either, never look into submodules and never see the provider's key.
 - `hansa git` on a lane does not show the contents of untracked files, leaves out repositories nested in task
   worktrees, still shows commit diffs in bare and checkout lanes, and hides the page's key and the release-code key.
 - hansa reads git's refusals in any language and quotes paths in commands it prints.
@@ -203,11 +239,20 @@ Upgrading needs a few things done:
 - `hansa merge --recheck` checks again; `--despite-check` can override a check failure.
   Stored keys and conflict markers always block merging. Configured release files require
   a holding verification, including “holds, with notes”.
+- A file listed in `release_files` by any lane merging into the same repository and base needs a holding
+  verification before a task from any of those lanes can merge a change to it. Changes to a lane's list are
+  recorded and shown on the page; taking an entry out makes the principal's ticks on that base stop counting
+  until they tick again.
 - `hansa merge` refuses a follow-up of a task that did not hold until the follow-up's verification holds,
   unless you use `--despite-check`.
 - The last definite verification verdict stands until another definite verdict replaces it.
   An `unsure`, cancelled or failed verification, or one without a verdict, does not clear it;
   `hansa show`, the page and goals show the standing verdict.
+- A verification's verdict is read only from the final line of the verifier's answer: a verdict quoted, listed
+  or fenced earlier cannot stand in for it, text written after it leaves no verdict, and two different verdict
+  lines in one answer read “unsure”.
+- hansa reads a task's logs outside the desk's lock when it publishes them, keeps about 2 MiB from each end of
+  a large log, and marks what it left out.
 - Lane base changes refuse running or merging tasks and finished work waiting for review.
   `hansa merge` refuses a base that no longer holds the task's starting commit, counts the extra history
   and points to `hansa retry --fresh`; `--despite-check` cannot override this.
@@ -218,7 +263,7 @@ Upgrading needs a few things done:
 - Push checks run on GitHub's Ubuntu machine for tests a sandbox cannot run, plus adapter and plugin
   checks. Pull requests run the full suite on Ubuntu; manual runs add macOS and its real sandbox
   runtime. See [contributing](CONTRIBUTING.md).
-- GitHub's checks run the documentation tests.
+- GitHub's checks run the documentation tests; their time limit is 110 minutes.
 
 ### Releases and alerts
 
@@ -231,6 +276,9 @@ Upgrading needs a few things done:
 - A release refused for a forbidden word or a mailbox in commits going out no longer suggests a new task, which
   cannot help: it says to ask the principal to except the word's entry for the lane or remove it, or to add the
   address or its domain to the mailbox allowlist.
+- A forbidden-word exception counts on a lane only while the lane keeps the repository and base branch it had
+  when the exception was saved; after a change, and once for exceptions saved before this version,
+  `hansa explain lane` and the Settings page show it as lapsed until it is saved again.
 - `hansa release` errors say what to do, for `--fixed` on a request, a removed lane or target,
   and `release yes` without a release number, which counts no try.
 - A Bark entry with an invalid saved encryption key says so, with the fix.
@@ -243,6 +291,9 @@ Upgrading needs a few things done:
   with the latest request separately. `hansa lane target L` shows every target's approval tick;
   both commands and a release request say when a tick lapsed and why.
 - A release command's local `git push` destination is described as where it sends, without advice to move it into the repository.
+- A release request and a tick for going out without asking record and show where `git push` sends (each
+  remote's address, without user names or passwords) and stop counting when that changes. Release and watch
+  commands run without `GIT_*` variables, so settings such as `core.sshCommand` belong in the repository's config.
 - `hansa release` refuses an unknown target word even on a lane with only one target;
   name the target before a one-word note, or give a quoted note with spaces.
 - A repeated release request names the waiting request it replaces and says its code no longer works.
@@ -316,6 +367,9 @@ Upgrading needs a few things done:
 - Encrypted Bark entries receive the same one-time release code as the alert command; other push entries ask for approval on the page.
   Code delivery status counts every eligible channel, and saved results omit service responses for pushes carrying codes.
   If making a code fails, the whole alert batch still goes out, asking for an answer on the page.
+- One-time release codes go through the alert command only while the script it runs is unchanged since the
+  command was saved on the page; after an edit, alerts come without a code until the command is saved again
+  with the new button under Settings, Alerts.
 - `hansa changelog` collects workers' release notes, missing notes and direct commits.
 - With no earlier release or remote-tracking history, `hansa changelog` leaves out history from before hansa managed
   the repository, using the same cutoff as release requests.
@@ -422,12 +476,14 @@ Upgrading needs a few things done:
   and workers cannot read it, and opens a to-do for the principal. The coordinator tells you and holds the task
   until you decide what to do, then follows your decision. The task can be started again from scratch or closed.
   This covers Claude Code, Kimi's and DeepSeek's addresses and Codex. A Codex run the provider moves to another
-  model stops the same way.
+  model stops the same way. Such a run keeps only checked pictures, in `.hansa/blocked/<id>/pictures/` (at most
+  8 PNG, JPEG or WebP files of up to 2 MiB each, none holding a key), and its note counts what was left out.
 - When a timed rest holds tasks, the coordinator hears once with the provider, reason, end time and waiting tasks; `hansa wait` shows the reason.
 - Use Claude's login or compatible providers, with per-provider models, effort and ordered lane
   selection. Known keys are redacted from published text and logs.
 - On the page (**Settings, Coordinator**) the coordinator's helpers (scout, reviewer, operator) can have a model
   of their own, such as a cheaper one; left empty, they run on the coordinator's model as before.
+  Beside it, the principal can set the helpers' effort; empty keeps each helper's own.
 - Usage limits requeue work and rest the provider until its reported reset, or a configured rest.
   Desks sharing a login share usage and credit rests; confirming a top-up clears shared credit rests.
 - Connection failures hold the provider until a check answers, then resume tasks from safe saved
@@ -445,7 +501,13 @@ Upgrading needs a few things done:
   and names the guide by a full path or address. `hansa init --repo` on a missing folder notes that it made a new
   project there and how to undo that.
 - The installer and `hansa doctor` warn when another hansa installation comes first on PATH and say how to fix it.
-  On Linux, `hansa doctor` recommends ripgrep.
+  On Linux, `hansa doctor` recommends ripgrep. `hansa doctor` takes an installation first on PATH that belongs to
+  another listed desk as a note, not a failure, and for an unlisted symbolic link gives advice for the link.
+- `hansa status` warns about out-of-date hansa command permissions in the desk's settings only when the latest
+  recorded start is `hansa coordinator`'s, and says that starting `hansa coordinator` or `hansa up` after that
+  session ends refreshes the file.
+- Recording or restarting a session drops stale mod paths and repeated single-value allow pairs from its
+  recorded command, so the command stays stable.
 - `hansa init` that cannot make the desk says why and removes what it made; `hansa lane try` and `hansa web`
   say how to start a stopped server.
 - `hansa explain lane|provider` names what made and last changed it and refuses unknown names;
@@ -547,6 +609,7 @@ Upgrading needs a few things done:
   `hansa explain provider` and the page say so. Saving clears the provider's stored key, and a key typed before
   switching is dropped.
 - The Codex dry run checks that nested settings folders are refused at commit.
+- Checking a Codex provider keeps to the desk's list of what workers may not read.
 - The optional Codex adapter no longer keeps run output files; `HANSA_CODEX_LOGS` is accepted and has no effect. After stopping older runs, remove their output from the former `logs/` folder or the folder that setting named.
 - A ChatGPT plan without Codex is named as one to upgrade; it still rests until confirmed.
 - Lost logins ask for `codex login`, then `hansa ping`. Workspaces out of credits and plans without Codex wait for a confirmed top-up or saved key.
