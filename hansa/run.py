@@ -1488,10 +1488,34 @@ def _reset_time(text, at):
     return found
 
 
+def credit_plan_text(plan: str, *, quoted: bool = False) -> str:
+    """A plan message as recorded now, or a display excerpt of older, unquoted words."""
+    return Desk.display_text(plan, width=160, quote=True) if plan and not quoted else plan
+
+
+def provider_credit_notice(desk: Desk, event: dict) -> str:
+    """The notice of a credit rest, including plan messages from earlier events."""
+    plan = event.get("plan") or ""
+    if "text" in event and (not plan or event.get("plan_quoted")):
+        return event["text"]
+    name, at = event["provider"], event["since"]
+    others = [n for n in event.get("providers") or [] if n != name]
+    also = f" (and {', '.join(others)}, on the same connection)" if others else ""
+    message = ("provider message " + credit_plan_text(desk.redact(plan), quoted=event.get("plan_quoted", False))
+               if plan else "credit balance too low")
+    if plan:
+        confirmation = "one of them has its plan upgraded" if others else "its plan is upgraded"
+    else:
+        confirmation = "one of them is topped up" if others else "it is topped up"
+    return (f"provider {name}{also}: {message} at "
+            f"{time.strftime('%H:%M', time.localtime(at))}; {'they rest' if others else 'it rests'} until you "
+            f"say on the page that {confirmation}")
+
+
 def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str = "", *, model: str = "",
                   plan: bool = False) -> float | None:
     """Rest an unusable provider. Credit and unknown models have no end time and are announced once here;
-    a credit rest for a plan that cannot use the provider (plan: an adapter's plan_upgrade) keeps its words;
+    a credit rest for a plan that cannot use the provider keeps a quoted excerpt of the adapter's plan_upgrade;
     usage limits use their reset time and a minute (at most REST_CAP), else cool_minutes, and callers announce
     those timed rests with provider_rest_news after saving the task's final state or the completed provider check."""
     from .rests import record, same_login
@@ -1516,20 +1540,18 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
         # (rests.same_login) rest with this one, and one line names them all.
         states = desk.provider_state()
         if kind == "credit":
-            upgrade = desk.redact(why) if plan else ""
+            reason = desk.redact(why)
+            upgrade = credit_plan_text(reason) if plan else ""
             others = [n for n in same_login(desk, s, name) if not (states.get(n) or {}).get("credit_since")]
             for n in [name, *others]:
-                desk.set_provider_state(n, credit_since=t, cool_until=0, reason=desk.redact(why), credit_plan=upgrade,
+                desk.set_provider_state(n, credit_since=t, cool_until=0, credit_plan=upgrade,
+                                        credit_plan_quoted=bool(upgrade),
+                                        reason=f"provider message {upgrade}" if upgrade else reason,
                                         rest_how="credit", rest_minutes=None, unreachable_since=0, unreachable_reason="")
             record(desk, name, credit_since=t, cool_until=0)
-            also = f" (and {', '.join(others)}, on the same connection)" if others else ""
-            line = (f"provider {name}{also}: {upgrade or 'credit balance too low'} at "
-                    f"{time.strftime('%H:%M', time.localtime(t))}; {'they rest' if others else 'it rests'} until you "
-                    f"say on the page that {'one of them' if others else 'it'} "
-                    + ("has its plan upgraded" if upgrade and others else "its plan is upgraded" if upgrade
-                       else "is topped up"))
-            desk.event("provider_credit", provider=name, since=t, text=line, **({"plan": upgrade} if upgrade else {}),
-                       **({"providers": [name, *others]} if others else {}))
+            event = {"provider": name, "since": t, **({"plan": upgrade, "plan_quoted": True} if upgrade else {}),
+                     **({"providers": [name, *others]} if others else {})}
+            desk.event("provider_credit", **event, text=provider_credit_notice(desk, event))
             return None
         if kind != "quota":
             until = t + 60 * KEY_REST_MINUTES
@@ -1613,7 +1635,8 @@ def provider_rest_news(desk: Desk, s: dict, name: str) -> None:
         until = st["cool_until"]
         how = rest_text(st)
         also = f" (and {', '.join(group[1:])}, on the same connection)" if group[1:] else ""
-        line = (f"provider {name}{also}: resting until {time.strftime('%m-%d %H:%M', time.localtime(until))} ({why})"
+        reason = Desk.display_text(why, quote=True)
+        line = (f"provider {name}{also}: resting until {time.strftime('%m-%d %H:%M', time.localtime(until))} (reason {reason})"
                 + (f": {how}" if how else "") + " · waiting: " + ", ".join(waiting[:5])
                 + (f" (+{len(waiting) - 5} more)" if len(waiting) > 5 else "")
                 # a task still running on it returns to the queue later, and no second post names it
@@ -1627,8 +1650,9 @@ def provider_rest_news(desk: Desk, s: dict, name: str) -> None:
 
 def credit_text(st: dict) -> str:
     """The principal alone ends a credit rest; the same words on the page and in the command views."""
-    since, plan = st.get("credit_since"), st.get("credit_plan")
-    return ((f"rests until the principal says on the page that its plan is upgraded; {plan} since " if plan else
+    since, plan = st.get("credit_since"), st.get("credit_plan") or ""
+    plan = credit_plan_text(plan, quoted=st.get("credit_plan_quoted", False))
+    return ((f"rests until the principal says on the page that its plan is upgraded; provider message {plan} since " if plan else
              "rests until the principal says it is topped up on the page; credit balance too low since ")
             + time.strftime('%m-%d %H:%M', time.localtime(since))
             + ("; another desk found it" if st.get("shared_rest") else "")) if since else ""
@@ -3742,6 +3766,9 @@ def markers_text(markers: dict, *, name_text=str) -> str:
 
 
 OUTPUT_MARGIN = 4096  # bytes dropped around a cut inside a line, longer than any key
+OUTPUT_OMISSION = r"\[hansa: ([0-9]{1,20}) bytes left out here(?:, [^\]\n]+)?\]"
+_OUTPUT_OMISSION_BYTES = re.compile(rb"^" + OUTPUT_OMISSION.encode("ascii") + rb"\n", re.M)
+TASK_LOG_SLACK = 4096  # room for the omission line and changes in size from decoding or redaction
 
 
 def margin_said(margin: bool) -> str:
@@ -3750,25 +3777,31 @@ def margin_said(margin: bool) -> str:
             if margin else "")
 
 
-def read_bounded(path: Path, head: int, tail: int) -> str:
+def read_bounded(path: Path, head: int, tail: int, *, errors: str = "surrogateescape", slack: int = 0) -> str:
     """A file's text, or of a longer one its first `head` and last `tail` bytes, cut at whole lines, with a line
-    in between saying how much was left out: never more of it read than that. A cut that falls inside a line drops
-    OUTPUT_MARGIN bytes more on its side, so no key is left there in part (desk.redact replaces whole keys only).
-    Bytes that are not UTF-8 stay one character each (surrogateescape): written back with errors="replace", each is
-    one byte again."""
+    in between saying how much was left out. Slack allows a saved log's cut line to fit without cutting it again.
+    A cut that falls inside a line drops OUTPUT_MARGIN bytes more on its side, so no key is left there in part.
+    The default decoding keeps bytes that are not UTF-8 as one character each: written back with errors="replace",
+    each is one byte again."""
     with open(path, "rb") as f:
         size = os.fstat(f.fileno()).st_size
-        if size <= head + tail:
-            return f.read().decode("utf-8", errors="surrogateescape")
+        if size <= head + tail + slack:
+            return f.read(size).decode("utf-8", errors=errors)
         first = f.read(head)
         f.seek(size - tail)
         last = f.read(tail)
     a, b = first.rfind(b"\n"), last.find(b"\n")
     first = first[:a + 1] if a >= 0 else first[:max(0, len(first) - OUTPUT_MARGIN)]
     last = last[b + 1:] if b >= 0 else last[OUTPUT_MARGIN:]
-    return (first.decode("utf-8", errors="surrogateescape")
+    return (first.decode("utf-8", errors=errors)
             + f"\n[hansa: {size - len(first) - len(last)} bytes left out here{margin_said(a < 0 or b < 0)}]\n"
-            + last.decode("utf-8", errors="surrogateescape"))
+            + last.decode("utf-8", errors=errors))
+
+
+def read_task_log(path: Path, *, saved: bool = True) -> str:
+    """Read a task log with UTF-8 replacement and universal newlines, keeping both ends of a large log."""
+    text = read_bounded(path, TRY_KEEP // 2, TRY_KEEP // 2, errors="replace", slack=TASK_LOG_SLACK if saved else 0)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 # What a failed step's output says about the machine or the build script rather than the change: (the pattern,
@@ -3818,36 +3851,70 @@ def output_hints(text: str, platform: str = "") -> list:
     return out
 
 
-def cut_redacted(data: bytes, most: int) -> bytes:
+def cut_redacted(data: bytes, most: int, *, combine_omissions: bool = False) -> bytes:
     """Text with keys already removed, cut again to at most `most` bytes when a key's longer [key of NAME] label
     made it longer: its start and end, at whole lines where there are some, with a line in between saying how much
-    was left out. No margin is needed here: no key is left to split, and a character a cut splits is dropped."""
+    was left out. No margin is needed here: no key is left to split, and a character a cut splits is dropped.
+    For a task log, combine_omissions includes the first cut in the new omission line."""
     if len(data) <= most:
         return data
     half = max(0, most // 2 - 128)  # 128: room for the line in between
     first, last = data[:half], data[len(data) - half:]
     a, b = first.rfind(b"\n"), last.find(b"\n")
     first, last = (first[:a + 1] if a >= 0 else first), (last[b + 1:] if b >= 0 else last)
-    note = f"\n[hansa: {len(data) - len(first) - len(last)} bytes left out here, after keys were removed]\n"
+    previous = _OUTPUT_OMISSION_BYTES.search(data) if combine_omissions else None
+    if previous:
+        first = _OUTPUT_OMISSION_BYTES.sub(b"", first, count=1)
+        last = _OUTPUT_OMISSION_BYTES.sub(b"", last, count=1)
+    omitted = len(data) - len(first) - len(last)
+    if previous:
+        omitted += int(previous[1]) - len(previous[0])
+    note = f"\n[hansa: {omitted} bytes left out here, after keys were removed]\n"
     return (first.decode("utf-8", errors="ignore") + note + last.decode("utf-8", errors="ignore")).encode("utf-8")
 
 
 def publish(desk: Desk, tid: str, *names: str) -> None:
-    """Move what a task's processes wrote from .hansa/runs/<id>/ into its folder, keys removed."""
+    """Move the output into the task's folder, keys removed. Read the logs outside the lock and keep both ends."""
+    from .disk import TRIMMED
     raw, d = desk.state_dir / "runs" / tid, desk.tasks_dir / tid
-    with desk.lock():  # a key saved meanwhile is either known here or scrubbed from it after (Desk.scrub)
-        for name in names:
-            src = raw / name if (raw / name).exists() else d / name  # in d: started before hansa kept them apart
-            if src.exists():
-                text = src.read_text(encoding="utf-8", errors="replace")
+    for name in names:
+        pending, dst = raw / name, d / name
+        is_log = name in TRIMMED
+        while True:
+            if is_log:
+                src = pending if pending.exists() else dst  # in d: a retry, or a run started before separation
+                try:
+                    before = src.stat()
+                    text = read_task_log(src, saved=src == dst)
+                except FileNotFoundError:
+                    if src == pending:
+                        continue
+                    break
+            with desk.lock():  # a key saved meanwhile is either known here or scrubbed from it after (Desk.scrub)
+                if is_log:
+                    # Start over if another writer replaced the file, as a key scrub or trim can do.
+                    try:
+                        same = os.path.samestat(before, src.stat())
+                    except FileNotFoundError:
+                        continue
+                    if not same or (src == dst and pending.exists()):
+                        continue
+                else:
+                    src = pending if pending.exists() else dst
+                    if not src.exists():
+                        break
+                    text = src.read_text(encoding="utf-8", errors="replace")
                 data = desk.redact(text).encode("utf-8", errors="replace")
-                write_bytes(d / name, data)
-                if src.parent == raw:
+                if is_log:
+                    data = cut_redacted(data, TRY_KEEP + TASK_LOG_SLACK, combine_omissions=True)
+                write_bytes(dst, data)
+                if src == pending:
                     src.unlink()
-        try:
-            raw.rmdir()
-        except OSError:
-            pass
+                break
+    try:
+        raw.rmdir()
+    except OSError:
+        pass
 
 
 # macOS has no /proc, and Claude Code's sandbox there will not start ps: these ask the kernel with
@@ -6329,7 +6396,14 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
     # (a changed .git file, cancel, sandbox_failed, timed_out) keep their branches, which come first.
     # Then the kill, before its stderr is read for the provider's quota, key or login (unusable_reason)
     killed = not run and set_up and returncode in KILLED_EXITS
-    err = (d / "run.err").read_text(encoding="utf-8", errors="replace")[-3000:] if (d / "run.err").exists() else ""
+    try:
+        with (d / "run.err").open("rb") as f:
+            # UTF-8 can use four bytes per character. Leave room for a character at the seek boundary.
+            limit = 4 * 3001
+            f.seek(max(0, os.fstat(f.fileno()).st_size - limit))
+            err = f.read(limit).decode("utf-8", errors="replace")[-3000:]
+    except FileNotFoundError:
+        err = ""
     setup = SETUP_FAILED.search(err)  # then the worker never started: nothing here is the provider's doing
     result = (run.get("result") or "") if wrote or not wu else ""  # a failed continuation's words are no report
     report = result
@@ -6518,8 +6592,11 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
                 "queued again without using a try; it starts when a provider of its lane is ready"
                 if state == "queued" else f"gave up after {TRIES} tries")
     elif kind in ("credit", "quota"):
+        plan = kind == "credit" and why != CREDIT_LOW
         until = rest_provider(desk, desk.settings(), meta["provider"], kind, why, f"{run.get('result') or ''}\n{err}",
-                              plan=kind == "credit" and why != CREDIT_LOW)
+                              plan=plan)
+        if plan:
+            why = "provider message " + credit_plan_text(desk.redact(why))
         counted = kind != "credit" and sum(a.get("kind") == "limit" for a in attempts) >= LIMIT_RETURNS
         attempts.append({"provider": meta["provider"], "at": now(), "error": why,
                          "kind": "credit" if kind == "credit" else "limit", "counted": counted,
@@ -9359,7 +9436,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
     tmp.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     stamp = (key_stamp(desk, key_name(name, p)), json.dumps(p, sort_keys=True))
-    kind = ""
+    kind = plan = ""
     try:
         # no tools: a model behind a compatible endpoint often calls one before it answers, and one turn ends there
         argv = [provider_program(p, claude), "-p", "--output-format", "json", "--max-turns", "1", "--model", p["model"], "--tools", ""]
@@ -9371,6 +9448,8 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         ok = bool(run) and not run.get("is_error") and "ok" in (run.get("result") or "").lower()
         kind, why = ("", "") if ok else \
             unusable_reason(run, r.stderr, p["kind"] == "subscription", codex=p["kind"] == "codex")
+        if kind == "credit" and why != CREDIT_LOW:
+            plan = why
         # the model answered with a tool call and the one turn ran out: it is reachable all the same, unless
         # hansa's own readings (an API error status, a usage limit, a refused key) found something first
         stopped = not ok and not kind and not run.get("api_error_status") and \
@@ -9379,6 +9458,8 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         if ok or stopped:
             ok, detail = True, ", ".join(run.get("modelUsage") or {})
             detail += ": answered, but stopped at the turn limit" if stopped else ""
+        elif plan:
+            detail = "provider message " + credit_plan_text(desk.redact(plan))
         else:
             said =re.search(r'"message"\s*:\s*"([^"]{1,120})"', f"{run.get('result') or ''} {r.stderr}")
             detail = model_text(p["model"], codex=p["kind"] == "codex") if kind == "model" else \
@@ -9429,8 +9510,8 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
             clear_login_rests(desk, s, name)
         elif kind and not quota_probe:
             desk.set_provider_state(name, unreachable_since=0, unreachable_reason="")
-            rest_provider(desk, s, name, kind, detail, f"{run.get('result') or ''}\n{r.stderr}", model=p["model"],
-                          plan=kind == "credit" and why != CREDIT_LOW)
+            rest_provider(desk, s, name, kind, plan or detail, f"{run.get('result') or ''}\n{r.stderr}", model=p["model"],
+                          plan=bool(plan))
         desk.event("provider_checked", provider=name, ok=ok, detail=detail)
         if kind and not quota_probe:  # a failed automatic check changes nothing, so it tells nothing either
             provider_rest_news(desk, s, name)

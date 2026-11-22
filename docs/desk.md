@@ -1859,12 +1859,12 @@ This rule may go when a desk's settings carry the principal's signature.
 | What | Where | How big |
 |---|---|---|
 | A task's text, record, report and result | `tasks/<id>/task.md`, `meta.json`, `result.md`, `run.json` | a few KB to some tens of KB each; kept whole |
-| What a task's processes printed | `tasks/<id>/run.err` (the worker's errors), `setup.log`, `check.log`, `merge-check.log`, `merge-setup.log`, `merge-check.err` | whatever the lane's setup, check and merge check print: not capped while the task is open (a verbose build can print hundreds of MB) |
+| What a task's processes printed | `tasks/<id>/run.err` (the worker's errors), `setup.log`, `check.log`, `merge-check.log`, `merge-setup.log`, `merge-check.err` | about 4 MiB per saved log, taken from both ends |
 | A lane's last try | `lanes/<lane>/try.log`, `merge-check-try.log` | at most 4 MB per step (its first and last 2 MB), replaced by the next try |
 | The event log | `events.jsonl` | a few hundred bytes per event, append-only; never trimmed |
 | Server output from `hansa up` | `.hansa/serve.log`, `serve.log.1` | the log rotates on the next start when over 20 MB; one backup |
 | A release's output | `.hansa/releases/<id>.log` | whatever its command prints; kept |
-| A running task's output | `.hansa/runs/<id>/` | moved into `tasks/<id>/` when it ends, or set aside if blocked |
+| A running task's output | `.hansa/runs/<id>/` | grows with whatever its commands print. Published into `tasks/<id>/` when it ends, or set aside if blocked |
 | A blocked run's output | `.hansa/blocked/` | grows only when runs are blocked. hansa never removes it. The principal may delete a run's folder once the matter is settled. |
 | Pictures a run kept for the principal | `tasks/<id>/pictures/` (mode 0700), one folder per task or verification | at most 8 pictures of at most 2 MB each per run, so up to 16 MB a run; kept, never trimmed; grows with every run that leaves some (see [Pictures a run keeps](tasks.md#pictures-a-run-keeps)) |
 | Each lane's worktree | `worktrees/<lane>/` | the repository's checkout, and what builds leave in it (see [Free space](#free-space)) |
@@ -1876,8 +1876,8 @@ Once a day `hansa serve` cuts merged tasks' passed setup, check and merge check 
 first 32 KB and last 256 KB, with a line counting the bytes cut. Failed logs wait 30 days; other logs of
 tasks ended (merged, cancelled, failed, replaced) or left at done that long, and ended releases' logs that
 old, keep their last 256 KB, under a line saying when and how big they were. Task cuts appear in the record
-and `hansa show`, release cuts only in the event; no log is cut twice. Text, records, reports, results,
-the event log and all other logs stay whole.
+and `hansa show`, release cuts only in the event. The daily trim cuts each log at most once. Text, records,
+reports, results, the event log and all other logs stay whole.
 
 ## Backing up and moving a desk
 
