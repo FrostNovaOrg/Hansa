@@ -107,7 +107,9 @@ request time and text without a code. Immediately before the channels start, han
 same request still waits, makes one code per release in that batch for all eligible channels, and rebuilds
 its text in memory. Re-asking after a void gets a new release ID; an old alert
 cannot acquire a code for the new request. Waiting alerts whose requests no longer wait,
-or whose request time has changed, are left out; alerts reporting their end still go out. Waiting through the hourly cap or a server restart
+whose request time has changed, or that can no longer go out (the base moved, or the command, watch, way it
+runs, repository, an outside file or where it sends changed: what would void it at the answer) are left out,
+and no code is made for them; alerts reporting their end still go out. Waiting through the hourly cap or a server restart
 creates no code. Older queues that contain codes are rewritten on their next
 read under the desk lock: the old code is revoked and both it and its text are
 replaced by a code-free entry, ready for a fresh code when sent. This migration
@@ -164,7 +166,10 @@ the passing target, unless U already sent that commit or has a release waiting,
 approved, starting or running. A target
 with `--after` runs only when asked; the hint does not ask for it or start it.
 `hansa release` lists them. Void (including replaced) and stopped requests take one line each,
-with their number, target, outcome and reason. Outside-path warnings appear in the list and in
+with their number, target, outcome and reason. A request that still waits but can no longer go out (as above)
+says so, with why, and that a yes now only voids it and it must be asked again, in `hansa release`,
+`hansa release --show ID`, `hansa status` (its `what`, beside `moved`, the reason alone, in `--json`) and the
+last request line of `hansa explain lane L`. Outside-path warnings appear in the list and in
 `hansa release --show ID` only while a request waits for the principal's yes; the ask and
 `hansa explain lane L` still show them.
 The ask puts the waiting instruction directly after the head, before commit details.

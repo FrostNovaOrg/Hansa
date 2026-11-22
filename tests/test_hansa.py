@@ -49272,6 +49272,56 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(release.get(self.desk, 5)["void"], "replaced by release #6")
         self.assertEqual(len(notify.items_for(self.desk, self.events("release_void"), {"key": "k", "session": None})), 4)
 
+    def stale_release_views(self, rid) -> dict:
+        """What each way of showing a waiting release says of release #rid."""
+        st = json.loads(self.hansa("status", "--json"))
+        row = next(r for r in st["releases"] if r["id"] == rid)
+        mine = lambda text: "\n".join(x for x in text.splitlines() if f"#{rid} " in x)
+        return {"hansa release": mine(self.hansa("release")),
+                "hansa release --show": self.hansa("release", "--show", str(rid)).splitlines()[0],
+                "hansa status": mine(self.hansa("status")),
+                "hansa status --json": row["what"],
+                "hansa explain lane": next(x for x in self.hansa("explain", "lane", "a").splitlines()
+                                           if "last request" in x),
+                "moved": row.get("moved")}
+
+    def test_a_waiting_release_that_can_no_longer_go_out_says_so_everywhere_and_gets_no_code(self):
+        from hansa import alert, release
+        out = self.alert_fake()
+        self.with_release("true")
+        # still good: every view says it waits, and its alert goes out with a code
+        self.hansa("release", "a")
+        seen = self.stale_release_views(1)
+        self.assertEqual(seen.pop("moved"), "")
+        for view, text in seen.items():
+            with self.subTest(good=view):
+                self.assertIn("waiting for the principal's yes", text)
+                self.assertNotIn("can no longer go out", text)
+        with unittest.mock.patch.object(release, "new_code", wraps=release.new_code) as make:
+            self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+        make.assert_called_once_with(self.desk, 1)
+        self.assertIn("release #1 (lane a, target default) · code ", self.alerted(out)[-1]["text"])
+        # the base moved: every view gives stale_both's reason and says to ask again; no alert, no code
+        self.hansa("release", "a")  # replaces #1
+        self.commit_in_repo("b.txt", "b\n")
+        why = release.stale(self.desk, self.desk.settings(), release.get(self.desk, 2))
+        self.assertIn("main moved since it was asked", why)
+        seen = self.stale_release_views(2)
+        self.assertEqual(seen.pop("moved"), why)
+        for view, text in seen.items():
+            with self.subTest(stale=view):
+                self.assertIn(f"can no longer go out: {why}", text)
+                self.assertIn("ask again", text)
+                self.assertNotIn("waiting for the principal's yes", text)
+        sent = len(self.alerted(out))
+        self.assertEqual([x["release"] for x in alert.queued(self.desk) if x["kind"] == "release_waiting"], [2])
+        with unittest.mock.patch.object(release, "new_code", wraps=release.new_code) as make:
+            alert.send_due(self.desk, gather=0)
+        make.assert_not_called()
+        self.assertEqual([x["kind"] for x in self.alerted(out)[sent:]], ["release_ended"])  # #1 replaced; #2 not sent
+        r = release.get(self.desk, 2)
+        self.assertEqual((r["state"], r.get("code")), ("waiting", None))  # only the principal's answer voids it
+
     def test_release_word_refusal_points_to_the_principals_lane_exception_or_removal(self):
         self.with_release("true")
         self.forbid("falcon")
@@ -53566,7 +53616,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         [row] = views.status(self.desk)["releases"]
         self.assertIn("main moved since it was asked", row["moved"])
         self.assertIn("main 在请求之后动了", row["moved_zh"])
-        self.assertEqual(row["what_zh"], "等你在网页上点头")
+        self.assertEqual(row["what_zh"], f"已不能发出：{row['moved_zh']}；现在点头只会让它作废，需要重新请求")
         r = release.get(self.desk, 1)
         release.answer(self.desk, 1, True, "", r["commit"], r["command"])
         [row] = views.status(self.desk)["releases"]
@@ -65479,7 +65529,7 @@ else:
         self.hansa("release", "a", "test")
         self.assertEqual(release.get(self.desk, 2)["state"], "approved")
         self.assertEqual(alert.queued(self.desk), [])
-        self.hansa("lane", "target", "a", "test", "echo changed")
+        self.tick_targets()  # the page takes the tick away; a changed command would void the request instead
         d.tick()
         self.assertEqual(release.get(self.desk, 2)["state"], "waiting")
         alert.send_due(self.desk, gather=0)
@@ -65885,7 +65935,9 @@ else:
                 http.side_effect = RuntimeError("private release text K7P3QX") if case == "exception" else None
                 http.return_value = [{"why": "network" if case == "failed" else "sent",
                                       "body": "private release text K7P3QX", "code": "K7P3QX"}]
-                with unittest.mock.patch.object(release, "new_code", side_effect=capture):
+                # The long lane name (not on the desk, which would void the request) only stands for a long text.
+                with unittest.mock.patch.object(release, "new_code", side_effect=capture), \
+                        unittest.mock.patch.object(release, "stale_both", return_value=("", "")):
                     result = alert.send_due(self.desk, gather=0)
                 self.assertEqual(len(made), 1)
                 [code] = made
@@ -66377,7 +66429,9 @@ else:
             code = new_code(desk, rid)
             made.append(code)
             return code
-        with unittest.mock.patch.object(release, "new_code", side_effect=capture):
+        # That lane is not on the desk, which would void the request: here it only stands for a long text.
+        with unittest.mock.patch.object(release, "new_code", side_effect=capture), \
+                unittest.mock.patch.object(release, "stale_both", return_value=("", "")):
             self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
         [code] = made
         text = self.alerted(out)[-1]["text"]
@@ -70467,6 +70521,7 @@ class AlertBarkTest(unittest.TestCase):
                 settings["alert_language"] = language
                 self.assertEqual(self.desk.save_settings(settings, by="page"), [])
                 with unittest.mock.patch.object(release, "get", return_value=r), \
+                        unittest.mock.patch.object(release, "stale_both", return_value=("", "")), \
                         unittest.mock.patch.object(release, "new_code", return_value="K7P3QX"):
                     self.assertTrue(alert.add(self.desk, "release_waiting", alert._release_text(self.desk, 7, True),
                         release=7, asked=123, zh=alert._release_text(self.desk, 7, True, zh=True)))

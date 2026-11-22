@@ -2203,12 +2203,18 @@ def waits_text(desk: Desk, s: dict, r: dict, tasks=None, zh: bool = False) -> st
     return gone or "starts when hansa serve next looks (within seconds)"
 
 
-def state_text(desk: Desk, r: dict, s: dict | None = None, zh: bool = False) -> str:
-    """A release's state in words (zh: in Chinese, for the page)."""
+def state_text(desk: Desk, r: dict, s: dict | None = None, zh: bool = False, moved: tuple | None = None) -> str:
+    """A release's state in words (zh: in Chinese, for the page). A waiting one that stale_both finds void says
+    why and to ask again; moved: what stale_both already said of it, so that it is asked once."""
     from .page_messages import release_problem_zh
     st = r.get("state")
     coded = r.get("channel") == "code"
     if st == "waiting":
+        s = s or desk.settings()
+        why, why_zh = moved if moved is not None else stale_both(desk, s, r)
+        if why:
+            return (f"已不能发出：{why_zh}；现在点头只会让它作废，需要重新请求" if zh else
+                    f"can no longer go out: {why}; a yes now only voids it: {_after_void(s, r)}")
         code = code_text(r, zh)
         if zh:
             return "等你在网页上点头" + (f"，或在对话里把提醒里的一次性码告诉协调员（{code}）" if code_live(r) else
@@ -2553,11 +2559,12 @@ def page_rows(desk: Desk, s: dict, tasks=None) -> list:
         row["code"], row["code_zh"] = (code_text(r), code_text(r, zh=True)) if waits else ("", "")
         row["runs"], row["runs_zh"] = runs_text(r), runs_text(r, zh=True)
         row["checked"] = r.get("checked", r.get("count"))
-        row["what"], row["what_zh"] = state_text(desk, r, s), state_text(desk, r, s, zh=True)
+        moved = stale_both(desk, s, r) if waits else None  # once per waiting release
+        row["what"], row["what_zh"] = state_text(desk, r, s, moved=moved), state_text(desk, r, s, zh=True, moved=moved)
         row["tail"] = (r.get("tail") or [])[-TAIL:]
         row["picture_tasks"], row["picture_tasks_count"] = picture_tasks(r, tasks, records)
-        if r.get("state") == "waiting":
-            row["moved"], row["moved_zh"] = stale_both(desk, s, r)
+        if waits:
+            row["moved"], row["moved_zh"] = moved
         out.append(row)
     return out
 

@@ -110,7 +110,7 @@ move. Short alerts use only the room they need. If the room left for longer aler
 show as many alerts as fit at that minimum (or their full length if shorter), then count the rest with a pointer to
 hansa status in the alert language; the header still counts the whole batch. Alerts that come within GATHER seconds
 of each other go out in one run (none waits more than MOST_WAIT); closed to-dos and release requests that no longer
-wait as asked are left out, while their end alerts still go out.
+wait as asked, or can no longer go out (release.stale_both), are left out, while their end alerts still go out.
 Each queued alert has a level: passive for a release that finished successfully and recovery notices;
 active for release_waiting, ask,
 a failed, void or forbidden release, release_stopped and test; urgent for server_stuck, coordinator, sandbox, disk,
@@ -644,18 +644,26 @@ def _runs(rec: dict, t: float) -> list:
     return [x for x in runs if isinstance(x, (int, float)) and t - HOUR < x <= t] if isinstance(runs, list) else []
 
 
-def _pending(desk: Desk, queue: list) -> list:
-    """Leave out asks and release requests answered since they were queued."""
+def _still_waits(desk: Desk, x: dict, s: dict) -> bool:
+    """Whether a queued release_waiting alert's request still waits as it was asked and can still go out: not
+    answered nor replaced since, and not void by release.stale_both (base moved, command changed, ...)."""
     from . import release
+    r = release.get(desk, x.get("release")) or {}
+    if r.get("state") != "waiting" or not x.get("asked") or r.get("asked") != x["asked"]:
+        return False
+    return not release.stale_both(desk, s, r)[0]
+
+
+def _pending(desk: Desk, queue: list) -> list:
+    """Leave out asks and release requests answered since they were queued, and requests that can no longer go out."""
     closed = {a["id"] for a in desk.asks() if "id" in a and a.get("closed")}
+    s = desk.settings()
     pending = []
     for x in queue:
         if x["kind"] == "ask" and x.get("ask") in closed:
             continue
-        if x["kind"] == "release_waiting":
-            r = release.get(desk, x.get("release")) or {}
-            if r.get("state") != "waiting" or not x.get("asked") or r.get("asked") != x["asked"]:
-                continue
+        if x["kind"] == "release_waiting" and not _still_waits(desk, x, s):
+            continue
         pending.append(x)
     return pending
 
@@ -789,12 +797,12 @@ def _with_codes(desk: Desk, items: list) -> list:
     codes = []
     seen = set()
     with desk.lock():
+        s = desk.settings()
         for x in items:
             rid = x.get("release")
             if x["kind"] != "release_waiting" or not isinstance(rid, int) or rid in seen:
                 continue
-            r = release.get(desk, rid) or {}
-            if r.get("state") != "waiting" or not x.get("asked") or r.get("asked") != x["asked"]:
+            if not _still_waits(desk, x, s):
                 continue
             code = release.new_code(desk, rid)
             if code:
