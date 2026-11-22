@@ -7,7 +7,8 @@
 # - A run started by hand (workflow_dispatch) runs the whole suite on Ubuntu and macOS, with Python 3.9 and the
 #   newest, and the real srt on macOS. Start it (Actions, tests, Run workflow) before a release whose changes
 #   touch the sandbox (the settings hansa gives srt or a worker's sandbox) or the web page.
-# "The whole suite" is what `python3 tests/run_parallel.py` runs (its SUITES), named in "Run the tests":
+# "The whole suite" is what `python3 tests/run_parallel.py` runs with no names (its SUITES); "Run the tests" runs
+# it so, spread over 3 worker processes, and lists the 15 slowest tests at the end:
 # tests.test_hansa, which also imports the tests of tests/test_menu.py, tests/test_doctor.py, tests/test_install.py and
 # tests/bench/ (none of them has a step of its own); tests.test_push_services; tests.test_docs; tests.test_mod, the
 # coordinator plugin's validation and tests (claude plugin validate and claude plugin test hansa/mod); and the Codex
@@ -49,7 +50,7 @@ jobs:
   test:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 110  # the macOS jobs took 51 to 72 minutes and grow with the suite; a job cancelled here fails the push's check
+    timeout-minutes: 110  # the macOS jobs took 51 to 72 minutes one test at a time, before the parallel runner; a job cancelled here fails the push's check
     strategy:
       fail-fast: false
       matrix:
@@ -78,4 +79,4 @@ jobs:
         if: runner.os == 'macOS'
         run: npm install -g @anthropic-ai/sandbox-runtime@0.0.79
       - name: Run the tests
-        run: python3 -m unittest -v tests.test_hansa tests.test_push_services tests.test_docs tests.test_mod contrib.codex.tests
+        run: python3 tests/run_parallel.py --jobs 3 --slowest 15

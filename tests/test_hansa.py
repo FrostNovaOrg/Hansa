@@ -70420,8 +70420,19 @@ class WorkflowTest(unittest.TestCase):
 
     def test_ci_runs_the_suites_a_run_of_the_runner_with_no_names_runs(self):
         from tests import run_parallel
-        steps = re.findall(r"- name: Run the tests\n        run: python3 -m unittest -v (.+)\n", self.workflow)
-        self.assertEqual([s.split() for s in steps], [list(run_parallel.SUITES)])
+        steps = re.findall(r"- name: Run the tests\n        run: (.+)\n", self.workflow)
+        self.assertEqual(steps, ["python3 tests/run_parallel.py --jobs 3 --slowest 15"])
+        # The step names no modules, so the runner runs what a run with no names runs: every one of its SUITES
+        argv = shlex.split(steps[0])[1:]
+        suite = unittest.mock.Mock(timings=[], interrupted=False)
+        result = unittest.mock.Mock(errors=[], failures=[], wasSuccessful=lambda: True)
+        with unittest.mock.patch.object(sys, "argv", argv), \
+                unittest.mock.patch.object(run_parallel, "Parallel", return_value=suite) as parallel, \
+                unittest.mock.patch.object(run_parallel.unittest, "TextTestRunner") as runner, \
+                contextlib.redirect_stderr(io.StringIO()):
+            runner.return_value.run.return_value = result
+            self.assertEqual(run_parallel.main(), 0)
+        parallel.assert_called_once_with(list(run_parallel.SUITES), 3)
         self.assertNotIn("claude plugin", self.workflow.split("\njobs:\n", 1)[1])  # tests.test_mod runs them
 
     def test_every_test_class_under_tests_is_in_those_suites(self):

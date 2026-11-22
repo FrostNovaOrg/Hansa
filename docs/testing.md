@@ -45,9 +45,12 @@ visible in the last lines shown by lane checks and release reports.
 
 `python3 tests/run_parallel.py` with no names runs the modules in its `SUITES`:
 `tests.test_hansa`, `tests.test_push_services`, `tests.test_docs`,
-`tests.test_mod` and `contrib.codex.tests`. GitHub's checks name the same
-modules in the workflow's "Run the tests" step, and `WorkflowTest` keeps the two
-lists equal. `tests/test_menu.py`, `tests/test_doctor.py`, `tests/test_install.py`
+`tests.test_mod` and `contrib.codex.tests`. GitHub's checks run the same:
+the workflow's "Run the tests" step is `python3 tests/run_parallel.py --jobs 3
+--slowest 15`, with no names, so each job spreads the tests over 3 worker
+processes and ends with the 15 slowest. `WorkflowTest` pins that command and
+checks that it runs every module in `SUITES`. Each job keeps its 110-minute
+limit. `tests/test_menu.py`, `tests/test_doctor.py`, `tests/test_install.py`
 and the files in `tests/bench/` have no entry of their own: `tests.test_hansa`
 imports their test classes, so they run wherever it runs.
 `test_every_test_class_under_tests_is_in_those_suites` fails for a test class
