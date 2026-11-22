@@ -144,6 +144,65 @@ def unix_sockets_refused() -> str:
 NEED_UNIX_SOCKETS = ("HANSA_TESTS_NEED_UNIX_SOCKETS", "Unix sockets must work")
 
 
+@functools.lru_cache(maxsize=None)
+def processes_refused() -> str:
+    """Why this process cannot read the process list the way hansa reads it here, or "" where it can; probed once.
+    It looks, as hansa does (run.pids_with_arg), for a word no process has, through every process of this
+    account: macOS's sandbox lets a command read the arguments of only the processes it started itself, and
+    a Linux sandbox may hide /proc. Only hansa's own CannotLook counts; any other error is raised."""
+    from hansa import run
+    try:
+        run.pids_with_arg(f"hansa-tests-no-process-has-this-{os.getpid()}-{time.time_ns()}")
+    except run.CannotLook as e:
+        return f"cannot read the process list here ({e}; a sandbox refuses to)"
+    return ""
+
+
+# A waiting helper whose desk shows hansa failing to look for a task's or a release's process (lookup_failing):
+# if processes_refused() says why, skip_in_sandbox(self, why, *NEED_PROCESSES) at once (skip_where_processes_refused),
+# rather than wait out its timeout. With HANSA_TESTS_NEED_PROCESSES=1 (as on GitHub's machines, where the list can be read) it fails.
+NEED_PROCESSES = ("HANSA_TESTS_NEED_PROCESSES", "the process list must be readable")
+
+
+def lookup_failing(record) -> bool:
+    """Whether a task's or a release's record shows hansa failing to look for its process: its worker's or
+    check's (or the release's own) lookup_failing_since, or its merge check's."""
+    if not isinstance(record, dict):
+        return False
+    merge_check = record.get("merge_check")
+    return bool(record.get("lookup_failing_since")
+                or isinstance(merge_check, dict) and merge_check.get("lookup_failing_since"))
+
+
+def waited_desks(desk, what) -> list:
+    """The desks a waiting helper's function (`what`) waits on, whose tasks and releases it watches for a failing
+    lookup: the test's own (`desk`), and any other desk the function names, itself or as its dispatcher's (what
+    it closes over)."""
+    desks = [desk]
+    for cell in getattr(what, "__closure__", None) or ():
+        try:
+            value = cell.cell_contents
+        except ValueError:  # not yet bound
+            continue
+        for x in (value, getattr(value, "desk", None)):
+            if isinstance(x, Desk) and all(x is not y and getattr(y, "root", None) != x.root for y in desks):
+                desks.append(x)
+    return desks
+
+
+def skip_where_processes_refused(test, *desks):
+    """What each waiting helper asks on every look: when a task or a release of a desk it waits on shows the
+    lookup failing (lookup_failing; the one it waits for, or one it waits behind, as a queued task waits for
+    its lane) and processes_refused() confirms that this process cannot read the list, skip the test with the
+    reason, or fail it where HANSA_TESTS_NEED_PROCESSES=1. Otherwise nothing: a real hang still waits out the
+    helper's timeout."""
+    from hansa import release
+    if any(lookup_failing(x) for desk in desks for x in (*desk.tasks(), *release.releases(desk))):
+        why = processes_refused()
+        if why:
+            skip_in_sandbox(test, why, *NEED_PROCESSES)
+
+
 # What Claude Code writes when a worker starts work in the background: the tool result's text and the row's
 # toolUseResult, used to pair background launches with completion notices.
 BG_SHAPES = r'''
@@ -7242,6 +7301,7 @@ class DeskTest(unittest.TestCase):
             d.tick()
             if self.desk.meta(tid)["state"] not in ("queued", "running"):
                 return self.desk.meta(tid)
+            skip_where_processes_refused(self, self.desk)
             time.sleep(0.1)
         self.fail(f"{tid} did not finish: {self.desk.meta(tid)}")
 
@@ -16793,6 +16853,7 @@ def save():'''))
             d.tick()
             if self.desk.meta(tid)["state"] != "merging":
                 return self.desk.meta(tid)
+            skip_where_processes_refused(self, self.desk)
             time.sleep(0.1)
         self.fail(f"{tid}'s merge check did not end: {self.desk.meta(tid)}")
 
@@ -21636,6 +21697,7 @@ def save():'''))
             m = desk.meta(tid)
             if m["state"] not in ("queued", "running", "merging"):
                 return m
+            skip_where_processes_refused(self, desk)
             time.sleep(.05)
         self.fail(f"run did not end: {desk.meta(tid)}")
 
@@ -27454,11 +27516,13 @@ def save():'''))
         return [json.loads(r["line"])["message"]["content"] for r in rows if r["socket"] == sock]
 
     def soon(self, what, timeout=120):
+        desks = waited_desks(self.desk, what)
         end = time.time() + timeout
         while time.time() < end:
             got = what()
             if got:
                 return got
+            skip_where_processes_refused(self, *desks)
             time.sleep(0.1)
         self.fail(f"not within {timeout} s: {what()!r}")
 
@@ -48898,6 +48962,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             r = release.get(self.desk, rid)
             if r["state"] not in ("approved", "starting", "running"):
                 return r
+            skip_where_processes_refused(self, self.desk)
             time.sleep(0.1)
         self.fail(f"release #{rid} did not end: {release.get(self.desk, rid)}")
 
@@ -69547,6 +69612,144 @@ class UnixSocketSkipTest(unittest.TestCase):
         self.assertEqual((r.skipped, r.failures, len(r.errors)), ([], [], 1))
 
 
+class ProcessSkipTest(unittest.TestCase):
+    """processes_refused tells a sandbox that hides the process list (macOS's, for a worker or a verifier) from a
+    machine where it can be read; the waiting helpers ask skip_where_processes_refused, so a test whose task or
+    release shows hansa unable to look skips at once there, fails at once where the list must be readable, and
+    waits out its timeout as before when the probe does not confirm a refusal."""
+
+    def setUp(self):
+        processes_refused.cache_clear()  # probed afresh with the answer each test gives, and after it
+        self.addCleanup(processes_refused.cache_clear)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def looking(self, refused):
+        """hansa's own look, as processes_refused makes it: refused with CannotLook, or finding nothing."""
+        from hansa import run
+        return unittest.mock.patch.object(
+            run, "pids_with_arg", side_effect=run.CannotLook("the arguments of process 3202 could not be read")
+            if refused else None, return_value=[])
+
+    def test_the_probe_gives_the_reason_hansa_could_not_look_or_nothing(self):
+        with self.looking(True) as look:
+            why = processes_refused()
+        self.assertIn("cannot read the process list here", why)
+        self.assertIn("the arguments of process 3202 could not be read", why)
+        self.assertIn("a sandbox refuses to", why)
+        self.assertEqual(look.call_args.args[1:], ())  # every process of the account, as long ago as they started
+        processes_refused.cache_clear()
+        with self.looking(False):
+            self.assertEqual(processes_refused(), "")
+
+    def test_another_error_is_not_taken_for_a_sandbox(self):
+        from hansa import run
+        with unittest.mock.patch.object(run, "pids_with_arg", side_effect=OSError(5, "Input/output error")), \
+                self.assertRaises(OSError):
+            processes_refused()
+
+    def desk(self, failing: bool):
+        """A desk of one task left checking and one release left starting, both with hansa unable to look for
+        their process or not; the merge check's own record says so for a merge in progress."""
+        since = time.time() if failing else None
+        task = {"id": "t0001", "state": "running", "phase": "checking", "lookup_failing_since": since,
+                "merge_check": {"lookup_failing_since": since}}
+        (self.tmp / "releases.json").write_text(json.dumps([{"id": 1, "state": "starting", "lookup_failing_since": since}]))
+        return types.SimpleNamespace(state_dir=self.tmp, meta=lambda tid: dict(task), tasks=lambda: [dict(task)])
+
+    def merging(self, desk):
+        return types.SimpleNamespace(state_dir=desk.state_dir, meta=lambda tid: {**desk.meta(tid), "state": "merging"},
+                                     tasks=desk.tasks)
+
+    # Each of DeskTest's waiting helpers, waiting on what the desk shows, for at most `timeout` seconds.
+    HELPERS = {
+        "settle": lambda t, d, timeout: DeskTest.settle(t, d, "t0001", timeout),
+        "settle_merge": lambda t, d, timeout: DeskTest.settle_merge(t, d, "t0001", timeout),
+        "settle_release": lambda t, d, timeout: DeskTest.settle_release(t, d, 1, timeout),
+        "soon": lambda t, d, timeout: DeskTest.soon(t, lambda: False, timeout),
+    }
+    AT_ONCE = {**HELPERS, "oom_settle": lambda t, d, timeout: DeskTest.oom_settle(t, d, t.desk, "t0001")}  # 120 s
+
+    def outcome(self, helper, failing, refused, need="", timeout=60, desk=None):
+        desk = desk or self.desk(failing)
+        desk = self.merging(desk) if helper == "settle_merge" else desk
+        dispatcher = types.SimpleNamespace(tick=lambda: None)
+        wait = self.AT_ONCE[helper]
+
+
+        class Waiting(unittest.TestCase):
+            def runTest(self):
+                self.desk = desk
+                wait(self, dispatcher, timeout)
+        result, started = unittest.TestResult(), time.monotonic()
+        with self.looking(refused) as look, \
+                unittest.mock.patch.dict(os.environ, {"HANSA_TESTS_NEED_PROCESSES": need}):
+            Waiting().run(result)
+        return result, time.monotonic() - started, look.call_count
+
+    def test_a_helper_skips_at_once_where_the_lookup_fails_and_the_probe_confirms_it(self):
+        for helper in self.AT_ONCE:
+            with self.subTest(helper=helper):
+                processes_refused.cache_clear()
+                r, took, _ = self.outcome(helper, failing=True, refused=True)
+                self.assertEqual((len(r.skipped), r.failures, r.errors), (1, [], []))
+                self.assertIn("cannot read the process list here", r.skipped[0][1])
+                self.assertLess(took, 30)  # not the 60 s it would wait for
+
+    def test_where_the_process_list_is_needed_a_helper_fails_at_once(self):
+        for helper in self.AT_ONCE:
+            with self.subTest(helper=helper):
+                processes_refused.cache_clear()
+                r, took, _ = self.outcome(helper, failing=True, refused=True, need="1")
+                self.assertEqual((r.skipped, len(r.failures), r.errors), ([], 1, []))
+                self.assertIn("HANSA_TESTS_NEED_PROCESSES=1", r.failures[0][1])
+                self.assertIn("cannot read the process list here", r.failures[0][1])
+                self.assertLess(took, 30)
+
+    def test_a_task_queued_behind_one_hansa_cannot_look_for_skips_at_once(self):
+        blocked = {"id": "t0001", "state": "running", "phase": "checking", "lookup_failing_since": time.time()}
+        waiting = {"id": "t0002", "state": "queued"}
+        desk = types.SimpleNamespace(state_dir=self.tmp, meta=lambda tid: dict(waiting), tasks=lambda: [blocked, waiting])
+        for need, outcome in (("", "skipped"), ("1", "failures")):
+            with self.subTest(need=need):
+                processes_refused.cache_clear()
+                r, took, _ = self.outcome("settle", failing=False, refused=True, need=need, desk=desk)
+                self.assertEqual((len(r.skipped), len(r.failures), r.errors), (outcome == "skipped", outcome == "failures", []))
+                self.assertIn("cannot read the process list here", getattr(r, outcome)[0][1])
+                self.assertLess(took, 30)
+
+    def test_soon_watches_another_desk_its_function_waits_on(self):
+        other = Desk(self.tmp / "other")
+        (other.tasks_dir / "t0001").mkdir(parents=True)
+        (other.tasks_dir / "t0001" / "meta.json").write_text(json.dumps(
+            {"id": "t0001", "state": "running", "phase": "checking", "lookup_failing_since": time.time()}))
+        mine = self.desk(failing=False)
+        for named in (other, types.SimpleNamespace(desk=other)):  # the desk itself, or its dispatcher
+            with self.subTest(named=type(named).__name__):
+                processes_refused.cache_clear()
+
+                class Waiting(unittest.TestCase):
+                    def runTest(self):
+                        self.desk = mine
+                        DeskTest.soon(self, lambda: named is None, 60)
+                result, started = unittest.TestResult(), time.monotonic()
+                with self.looking(True), unittest.mock.patch.dict(os.environ, {"HANSA_TESTS_NEED_PROCESSES": ""}):
+                    Waiting().run(result)
+                self.assertEqual((len(result.skipped), result.failures, result.errors), (1, [], []))
+                self.assertLess(time.monotonic() - started, 30)
+
+    def test_a_helper_waits_as_before_when_the_probe_does_not_confirm_or_nothing_shows_the_lookup_failing(self):
+        for helper in self.HELPERS:
+            for failing, refused in ((True, False), (False, True)):
+                with self.subTest(helper=helper, failing=failing, refused=refused):
+                    processes_refused.cache_clear()
+                    r, took, looked = self.outcome(helper, failing, refused, timeout=1)
+                    self.assertEqual((r.skipped, len(r.failures), r.errors), ([], 1, []))
+                    self.assertNotIn("process list", r.failures[0][1])
+                    self.assertGreaterEqual(took, 1)  # its whole timeout
+                    self.assertEqual(looked, 1 if failing else 0)  # probed once, and only when the lookup fails
+
+
 class LaneEnvTest(unittest.TestCase):
     """The suite run as a lane's check on Linux, inside hansa's sandbox, without what the prelude gave it."""
 
@@ -69726,7 +69929,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('python: ["3.9", "3.x"]', jobs["test"])
         self.assertIn("python-version: ${{ matrix.python }}", jobs["test"])
         self.assertNotIn("HANSA_TESTS_ONLY_UNSANDBOXED", jobs["test"])
-        for variable in ("HANSA_TESTS_NEED_PORTS", "HANSA_TESTS_NEED_UNIX_SOCKETS", "HANSA_TESTS_NEED_CLAUDE_PLUGIN"):
+        for variable in ("HANSA_TESTS_NEED_PORTS", "HANSA_TESTS_NEED_UNIX_SOCKETS", "HANSA_TESTS_NEED_PROCESSES",
+                         "HANSA_TESTS_NEED_CLAUDE_PLUGIN"):
             self.assertIn(f'{variable}: "1"', jobs["test"])
         self.assertIn("HANSA_TESTS_NEED_SRT: ${{ startsWith(matrix.os, 'macos') && '1' || '' }}",
                       jobs["test"])
