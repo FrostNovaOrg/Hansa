@@ -25176,6 +25176,115 @@ def save():'''))
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "mimo"), "")
         self.assertEqual(self.events("provider_rested"), [])
 
+    def provider_result_run(self, *, provider="kimi", env=None, code=1):
+        from hansa import run
+        s = self.connection_settings()
+        s["lanes"]["a"].update(providers=[provider], env=env or {"FAKE_BADKEY_ON_COMPAT": "1"})
+        self.assertEqual(self.desk.save_settings(s), [])
+        tid = self.desk.new_task("Add hello.txt", lane="a")
+        proc = run.start(self.desk, tid, "a", provider)
+        self.assertEqual(proc.wait(timeout=60), code)
+        return tid
+
+    def assert_stale_provider_result(self, tid, provider, why, *, attempt_kind=None, tries=1):
+        from hansa import rests, run
+        before = self.desk.provider_state()
+        shared = rests.read()
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual(m["state"], "queued")
+        [attempt] = m["attempts"]
+        self.assertEqual((attempt["provider"], attempt.get("kind"), run.tries_used([attempt])),
+                         (provider, attempt_kind, tries))
+        self.assertIn(why, attempt["error"])
+        self.assertIn(why, views.show_text(self.desk, tid))
+        page = views.task_page(self.desk, tid)
+        self.assertIn(why, page["meta"]["attempts"][0]["error"])
+        status = views.status(self.desk)
+        [row] = [p for p in status["providers"] if p["name"] == provider]
+        [waiting] = [task for task in status["queued"] if task["id"] == tid]
+        with self.subTest(output="provider state"):
+            self.assertEqual(self.desk.provider_state(), before)
+        with self.subTest(output="shared rests"):
+            self.assertEqual(rests.read(), shared)
+        with self.subTest(output="provider status"):
+            self.assertEqual(row["problem"], "")
+            self.assertRegex(views.status_text(status), rf"(?m)^  {provider}\s+compatible .* ready$")
+            self.assertIn("now: ready", views.explain_text(self.desk, "provider", provider))
+        with self.subTest(output="waiting task"):
+            self.assertEqual(waiting["waiting_code"], "ready")
+        with self.subTest(output="rest notices"):
+            for event in ("provider_rested", "provider_model", "provider_credit"):
+                self.assertEqual(self.events(event), [])
+        return m
+
+    def test_an_old_key_rejection_does_not_rest_a_replacement_key(self):
+        tid = self.provider_result_run()
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_stale_provider_result(tid, "kimi", "key rejected")
+
+    def test_an_old_key_rejection_does_not_rest_a_replacement_endpoint(self):
+        tid = self.provider_result_run()
+        s = self.desk.settings()
+        s["providers"]["kimi"]["base_url"] = "https://replacement.example.test/anthropic"
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assert_stale_provider_result(tid, "kimi", "key rejected")
+
+    def test_an_old_key_rejection_does_not_rest_entries_using_the_replacement_key(self):
+        tid = self.provider_result_run(provider="kimi-two")
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_stale_provider_result(tid, "kimi-two", "key rejected")
+        self.assertEqual(provider_problem(self.desk, self.desk.settings(), "kimi"), "")
+
+    def assert_provider_rests_after_rejection(self, tid):
+        from hansa import run
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual(m["state"], "queued")
+        self.assertIn("key rejected", m["attempts"][0]["error"])
+        self.assertIn("key rejected", provider_problem(self.desk, self.desk.settings(), "kimi"))
+        [rest] = self.events("provider_rested")
+        self.assertIn(tid, rest["tasks"])
+
+    def test_key_rejection_still_rests_an_unchanged_provider(self):
+        self.assert_provider_rests_after_rejection(self.provider_result_run())
+
+    def test_key_rejection_from_a_run_without_a_stamp_still_rests_the_provider(self):
+        tid = self.provider_result_run()
+        meta = self.desk.meta(tid)
+        meta.pop("provider_stamp", None)
+        write_json(self.desk.tasks_dir / tid / "meta.json", meta)
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_provider_rests_after_rejection(tid)
+
+    def test_an_old_usage_limit_does_not_rest_a_replacement_key(self):
+        tid = self.provider_result_run(env={"FAKE_QUOTA_ON_COMPAT": "1"})
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        m = self.assert_stale_provider_result(tid, "kimi", "out of quota", attempt_kind="limit", tries=0)
+        self.assertIsNone(m["attempts"][0]["rest_until"])
+
+    def test_an_old_unknown_model_result_does_not_rest_a_replacement_key(self):
+        tid = self.provider_result_run(env={"FAKE_NET": f"model:1:{self.tmp / 'starts'}", "FAKE_NET_NO_COMMIT": "1"})
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_stale_provider_result(tid, "kimi", "does not know model k2", attempt_kind="model", tries=0)
+
+    def test_an_old_network_error_does_not_mark_a_replacement_endpoint_unreachable(self):
+        tid = self.provider_result_run(env={"FAKE_NET": f"econnreset:1:{self.tmp / 'starts'}",
+                                            "FAKE_NET_NO_COMMIT": "1"})
+        s = self.desk.settings()
+        s["providers"]["kimi"]["base_url"] = "https://replacement.example.test/anthropic"
+        self.assertEqual(self.desk.save_settings(s), [])
+        m = self.assert_stale_provider_result(tid, "kimi", "Connection dropped", attempt_kind="network")
+        self.assertIn("queued again", m["error"])
+        self.assertNotIn("waits until", m["error"])
+
+    def test_an_old_success_does_not_clear_the_replacement_keys_rest_tracking(self):
+        from hansa import run
+        tid = self.provider_result_run(env={"FAKE_NET": f"plain:0:{self.tmp / 'starts'}"}, code=0)
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.desk.set_provider_state("kimi", quota_probe_ok=time.time(), rest_notice_reason="out of quota")
+        before = self.desk.provider_state()
+        self.assertEqual(run.finish(self.desk, tid, 0)["state"], "done")
+        self.assertEqual(self.desk.provider_state(), before)
+
     def test_not_logged_in_rests_provider_until_a_check_answers(self):
         from hansa import run
         s = self.desk.settings()

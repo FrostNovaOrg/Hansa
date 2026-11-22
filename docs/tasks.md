@@ -209,6 +209,10 @@ Show labels that final attempt `last try` (or `last run`); earlier attempts keep
 their own starts, including commits carried from another run.
 Time in the queue while a provider is unreachable or resting does not use the run's time ceiling.
 
+A worker result can start a rest or mark the provider unreachable only if its settings and key still match
+what the worker launched with. This includes a key from the entry named by `connection`. hansa records the
+task's outcome even when the provider has changed.
+
 A worker or verification the system killed (SIGKILL: exit -9, or 137 through a wrapper) after the lane's
 setup, before it wrote its result, is queued again once the same way, without using a try, whatever its
 stderr says of the provider. `hansa status` gives the kill as its last run while it waits; what the killed run
