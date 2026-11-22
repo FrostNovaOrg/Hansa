@@ -733,7 +733,8 @@ const T = ZH ? {
   releaseForbidden:"禁词（每行一个词、短语或 re:Python 正则表达式，不分大小写；每项最多 200 字符，正则必须能编译且不能匹配空字符串；在发布命令和发布目标的监测命令（--watch）里，以及要发出去的提交的说明、作者和提交者的名字与邮箱、新增或改动的文件名和新增的行里查，查到就拒绝发布。只在一行之内匹配：被换行拆开的短语查不到；只查能按 UTF-8 读的文字：UTF-16 之类的文件查不到）",
   releaseForbiddenExcept:"按 lane 豁免禁词（从上面的列表选择禁词；lane 用空格或逗号分隔；不影响邮箱规则）",
   forbiddenEntry:"禁词", forbiddenLanes:"豁免的 lane", addForbiddenException:"添加豁免",
-  forbiddenEntryUnmatched:"不匹配任何项：此禁词不在禁词列表上", forbiddenLaneUnmatched:"不匹配任何项：此工作线不在工作台上",
+  forbiddenEntryUnmatched:"不匹配任何项：此禁词不在禁词列表上", forbiddenLaneUnmatched:"不匹配任何项：此工作线不在工作台上", exceptionLapsed:"这条豁免不再生效，此工作线又会查这个禁词",
+  exceptionSaveAgain:"重新保存", exceptionSaveAgainPending:"保存设置时会记下此工作线现在的仓库和基础分支，豁免随之重新生效",
   forbiddenRemove:(entry, n) => `移除 ${entry} 时，其 ${n} 项 lane 豁免也会移除`,
   releaseMailboxes:"新增行中的邮箱必须使用保留示例域名或列入允许名单（合并和发布时检查；默认关闭）",
   releaseMailboxAllow:"邮箱允许名单（每行一项，忽略大小写）：完整邮箱地址允许该地址；@域名允许该域名及其子域名",
@@ -935,7 +936,8 @@ const T = ZH ? {
   releaseForbidden:"Words, phrases or re:Python patterns no release may send out (one per line, any case; at most 200 characters per entry; patterns must compile and must not match the empty string; looked for in the release command and the target's watch command (--watch), and in the outgoing commits: their messages, their authors' and committers' names and emails, the names of the files they add or change, and the lines they add; a hit refuses the release. Matched within one line: a phrase split over a line break is not found; only in text read as UTF-8: a UTF-16 file is not looked into)",
   releaseForbiddenExcept:"Exceptions by lane (choose an entry from the list above; lanes separated by spaces or commas; the mailbox rule still applies)",
   forbiddenEntry:"Entry", forbiddenLanes:"Excepted lanes", addForbiddenException:"Add exception",
-  forbiddenEntryUnmatched:"matches nothing: this entry is not on the forbidden list", forbiddenLaneUnmatched:"matches nothing: this lane is not on the desk",
+  forbiddenEntryUnmatched:"matches nothing: this entry is not on the forbidden list", forbiddenLaneUnmatched:"matches nothing: this lane is not on the desk", exceptionLapsed:"no longer counts, so this lane is scanned for the entry again",
+  exceptionSaveAgain:"Save it again", exceptionSaveAgainPending:"Save the settings to record the lane's repository and base branch as they are now; the exception then counts again",
   forbiddenRemove:(entry, n) => `Removing ${entry}: its ${n} lane ${n === 1 ? "exception goes" : "exceptions go"} with it`,
   releaseMailboxes:"Require reserved example domains or allowlisted mailboxes in added lines (checked at merges and releases; off by default)",
   releaseMailboxAllow:"Mailbox allowlist (one entry per line, ignoring case): a full address allows that address; @domain allows the domain and its subdomains",
@@ -2343,7 +2345,7 @@ function checkButton(name, after) {
 }
 
 /* ---------- settings ---------- */
-let S = null, DISK_FREE = null, KEYS = {}, CREDIT_RESTS = {}, CREDIT_MESSAGES = {}, MODEL_MESSAGES = {}, OLD_CODEX_PROVIDERS = [], REV = null, LANE_CMDS = [], DENY_SKIPPED = [], BUILT_IN_NO_READ = [], CODEX_HOMES_NO_READ = [], NO_READ_STOP = "", RELEASE_UNMATCHED = [], RELEASE_LAST = {}, LANE_WARNINGS = [], ALERT_OUTSIDE = [], ALERT_UNBOUND = [];
+let S = null, DISK_FREE = null, KEYS = {}, CREDIT_RESTS = {}, CREDIT_MESSAGES = {}, MODEL_MESSAGES = {}, OLD_CODEX_PROVIDERS = [], REV = null, LANE_CMDS = [], DENY_SKIPPED = [], BUILT_IN_NO_READ = [], CODEX_HOMES_NO_READ = [], NO_READ_STOP = "", RELEASE_UNMATCHED = [], FORBIDDEN_LAPSED = [], RELEASE_LAST = {}, LANE_WARNINGS = [], ALERT_OUTSIDE = [], ALERT_UNBOUND = [];
 // Outside and locked: only reading, release answers/stops and pause/resume stay open.
 let SETTINGS_LOCKED = true, outsideRuleLoaded = false, outsideRuleFlight = null;
 function readOutsideRule(reply) {
@@ -2740,7 +2742,7 @@ async function loadSettings(problems, keepKeys = false, background = false) {
   CREDIT_RESTS = r.provider_credit || {}; CREDIT_MESSAGES = r.provider_credit_messages || {};
   MODEL_MESSAGES = r.provider_model_messages || {};
   OLD_CODEX_PROVIDERS = r.old_codex_providers || [];
-  RELEASE_UNMATCHED = r.release_unmatched || []; RELEASE_LAST = r.release_last || {}; LANE_WARNINGS = r.lane_warnings || [];
+  RELEASE_UNMATCHED = r.release_unmatched || []; FORBIDDEN_LAPSED = r.forbidden_except_lapsed || []; RELEASE_LAST = r.release_last || {}; LANE_WARNINGS = r.lane_warnings || [];
   ALERT_OUTSIDE = r.alert_outside || []; ALERT_UNBOUND = r.alert_unbound || [];
   readOutsideRule(r);
   // Rebase only fields the principal edited, so an unrelated key save or stale-tab reload keeps newer metadata.
@@ -2965,7 +2967,12 @@ function forbiddenExceptions() {
       const update = () => warnings.replaceChildren(...shown([
         row.entry && !entries.includes(row.entry) ? h("p", {class:"warn"}, ZH ? `第 ${i + 1} 条豁免（${row.lanes.length ? "工作线 " + row.lanes.join("、") : "未选工作线"}）：${T.forbiddenEntryUnmatched}`
           : `${T.forbiddenEntryUnmatched}. release_forbidden_except: exception ${i + 1} (${row.lanes.length ? "lanes " + row.lanes.join(", ") : "no lanes"}) names no entry in release_forbidden`) : null,
-        row.lanes.filter(lane => !S.lanes[lane]).map(lane => h("p", {class:"warn"}, `${lane}: ${T.forbiddenLaneUnmatched}`))]));
+        row.lanes.filter(lane => !S.lanes[lane]).map(lane => h("p", {class:"warn"}, `${lane}: ${T.forbiddenLaneUnmatched}`)),
+        // saved for a lane that no longer has the repository and base branch it had then: null asks the save to record them anew
+        row.lanes.map(lane => [lane, FORBIDDEN_LAPSED.find(x => x.entry === row.entry && x.lane === lane)]).filter(([, x]) => x)
+          .map(([lane, x]) => row.as?.[lane] === null ? h("p", {class:"exception-again"}, `${lane}: ${T.exceptionSaveAgainPending}`)
+            : h("p", {class:"warn exception-lapsed"}, `${lane}${ZH ? "：" : ": "}${T.exceptionLapsed}${ZH ? "：" : ": "}${(ZH && x.why_zh) || x.why} `,
+              h("button", {onclick:() => { row.as = {...(row.as || {}), [lane]:null}; update(); refreshSettingsState(); }}, T.exceptionSaveAgain)))]));
       update();
       const choices = ["", ...new Set(entries)];
       if (row.entry && !entries.includes(row.entry)) choices.push(row.entry);

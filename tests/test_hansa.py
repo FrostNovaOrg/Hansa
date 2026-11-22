@@ -12730,6 +12730,151 @@ def save():'''))
                 self.assertEqual(shown["posted"]["settings"]["release_forbidden_except"], [])
                 self.assertTrue(save_from_page(self.desk, shown["posted"])["ok"])
 
+    def lapsed_exception_page(self, language):
+        """The page as it loads the settings now: the lapsed exception's warning, whether it is still shown after
+        its button to save it again, and what Save then posts."""
+        harness = self.tmp / "page.js"
+        harness.write_text(self.PAGE_HARNESS)
+        page = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
+        result = subprocess.run(["node", str(harness), str(page), "exception-lapsed", language],
+                                input=json.dumps({"/api/settings": public_settings(self.desk)}),
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def excepted_on_web(self, word):
+        """The word forbidden, and excepted on the page for a lane web on the test's repository and main."""
+        self.forbid(word)
+        self.hansa("lane", "add", "web", "--repo", str(self.repo))
+        self.assertEqual(self.page_save(lambda s: s.update(
+            release_forbidden_except=[{"entry": word, "lanes": ["web"]}])), {"ok": True, "problems": []})
+        from hansa import release
+        self.assertEqual(release.lane_words(self.desk.settings(), "web"), [])
+        explained = self.hansa("explain", "lane", "web")
+        self.assertIn("1 forbidden entry/entries excepted on this lane", explained)
+        self.assertNotIn("no longer counts", explained)
+        self.assertEqual(public_settings(self.desk).get("forbidden_except_lapsed", []), [])
+        return {"entry": word, "lanes": ["web"], "as": {"web": {"repo": str(self.repo.resolve()), "base": "main"}}}
+
+    def test_forbidden_exception_lapses_when_its_lane_base_changes(self):
+        from hansa import release
+        word = "lane-private-word"
+        recorded = self.excepted_on_web(word)
+        self.git_out("branch", "public")
+        self.hansa("lane", "set", "web", "base", "public")
+        self.assertEqual(release.lane_words(self.desk.settings(), "web"), [word])
+        self.assertIn("Nothing was queued", self.refused("add", "Work", "--lane", "web", "--title", word))
+        explained = self.hansa("explain", "lane", "web")
+        self.assertIn("0 forbidden entry/entries excepted on this lane", explained)
+        self.assertIn("no longer counts", explained)
+        self.assertIn("base branch changed since the exception was saved: now public", explained)
+        self.assertNotIn(word, explained)
+        [lapsed] = public_settings(self.desk)["forbidden_except_lapsed"]
+        self.assertEqual((lapsed["entry"], lapsed["lane"]), (word, "web"))
+        self.assertIn("now public", lapsed["why"])
+        self.assertIn("基础分支", lapsed["why_zh"])
+        # a save on the page of something else keeps what the exception recorded: it still does not count
+        self.assertEqual(self.page_save(lambda s: s.update(cool_minutes=7)), {"ok": True, "problems": []})
+        self.assertEqual(self.desk.settings()["release_forbidden_except"], [recorded])
+        self.assertEqual(release.lane_words(self.desk.settings(), "web"), [word])
+        if not shutil.which("node"):
+            self.skipTest("needs node to show the page's exception rows")
+        for language, said in (("en", "now public"), ("zh", "基础分支")):
+            shown = self.lapsed_exception_page(language)
+            self.assertIn("web", shown["warning"])
+            self.assertIn(said, shown["warning"])
+            self.assertFalse(shown["still"])
+            self.assertEqual(shown["posted"]["settings"]["release_forbidden_except"], [{**recorded, "as": {"web": None}}])
+
+    def test_forbidden_exception_lapses_when_its_lane_is_added_again_on_another_repository(self):
+        from hansa import release
+        word = "lane-private-word"
+        self.excepted_on_web(word)
+        other = self.tmp / "other"
+        other.mkdir()
+        sh("git", "init", "-q", "-b", "main", cwd=other)
+        (other / "README.md").write_text("other\n")
+        sh("git", "add", ".", cwd=other)
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=other)
+        self.hansa("lane", "remove", "web")
+        self.hansa("lane", "add", "web", "--repo", str(other))
+        self.assertEqual(release.lane_words(self.desk.settings(), "web"), [word])
+        self.assertIn("Nothing was queued", self.refused("add", "Work", "--lane", "web", "--title", word))
+        explained = self.hansa("explain", "lane", "web")
+        self.assertIn("0 forbidden entry/entries excepted on this lane", explained)
+        self.assertIn(f"repository changed since the exception was saved: now {other.resolve()}", explained)
+        [lapsed] = public_settings(self.desk)["forbidden_except_lapsed"]
+        self.assertEqual((lapsed["entry"], lapsed["lane"]), (word, "web"))
+        self.assertIn("仓库", lapsed["why_zh"])
+
+    def test_forbidden_exception_saved_again_on_the_page_records_the_lane_as_it_is_now(self):
+        from hansa import release
+        word = "lane-private-word"
+        recorded = self.excepted_on_web(word)
+        self.assertEqual(self.desk.settings()["release_forbidden_except"], [recorded])
+        self.git_out("branch", "public")
+        self.hansa("lane", "set", "web", "base", "public")
+        # the page's button to save it again sends null for the lane: recorded as the lane is now, it counts again
+        def again(s):
+            s["release_forbidden_except"][0]["as"]["web"] = None
+        self.assertEqual(self.page_save(again), {"ok": True, "problems": []})
+        recorded = {**recorded, "as": {"web": {"repo": str(self.repo.resolve()), "base": "public"}}}
+        self.assertEqual(self.desk.settings()["release_forbidden_except"], [recorded])
+        self.assertEqual(release.lane_words(self.desk.settings(), "web"), [])
+        self.assertEqual(public_settings(self.desk)["forbidden_except_lapsed"], [])
+        self.assertIn("1 forbidden entry/entries excepted on this lane", self.hansa("explain", "lane", "web"))
+        self.assertIn("queued for lane web", self.hansa("add", "Work", "--lane", "web", "--title", word))
+        # what else the page sends in as is not taken
+        def forged(s):
+            s["release_forbidden_except"][0]["as"]["web"] = {"repo": "/elsewhere", "base": "main"}
+        self.assertEqual(self.page_save(forged), {"ok": True, "problems": []})
+        self.assertEqual(self.desk.settings()["release_forbidden_except"], [recorded])
+
+    def test_forbidden_exception_saved_before_repository_and_base_were_recorded_lapses_in_every_scan(self):
+        from hansa import release
+        word = "legacy-private-word"
+        self.forbid(word)
+        s = self.desk.settings()
+        s["lanes"]["a"].update(env={"FAKE_WRITE": word, "FAKE_WRITE_FILE": "notes.txt"})
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.hansa("lane", "target", "a", "ship", "true")
+        tid = self.desk.new_task("Add a note", lane="a")
+        self.assertEqual(self.settle(Dispatcher(self.desk), tid)["state"], "done")
+        self.commit_in_repo("subject.txt", word + "\n")
+        # as written before hansa recorded each lane's repository and base branch
+        legacy = {"entry": word, "lanes": ["a"]}
+        write_json(self.desk.settings_path, {**self.desk.settings(), "release_forbidden_except": [legacy]})
+        self.assertEqual(public_settings(self.desk)["problems"], [])
+        self.assertEqual(release.lane_exceptions(self.desk.settings(), "a"), [])
+        self.assertEqual(release.lane_words(self.desk.settings(), "a"), [word])
+        self.assertIn("Nothing was queued", self.refused("add", "Work", "--lane", "a", "--title", word))
+        self.assertIn(word, self.refused("merge", tid))
+        self.assertIn(word, self.refused("release", "a", "ship"))
+        explained = self.hansa("explain", "lane", "a")
+        self.assertIn("0 forbidden entry/entries excepted on this lane", explained)
+        self.assertIn("saved before hansa recorded the lane's repository and base branch", explained)
+        self.assertIn("save the exception again on the page", explained)
+        [lapsed] = public_settings(self.desk)["forbidden_except_lapsed"]
+        self.assertEqual((lapsed["entry"], lapsed["lane"]), (word, "a"))
+        self.assertIn("仓库和基础分支", lapsed["why_zh"])
+        # sent back as loaded by a save of something else, it stays as it was: it does not count
+        self.assertEqual(self.page_save(lambda s: s.update(cool_minutes=7)), {"ok": True, "problems": []})
+        self.assertEqual(self.desk.settings()["release_forbidden_except"], [legacy])
+        self.assertEqual(release.lane_words(self.desk.settings(), "a"), [word])
+        if shutil.which("node"):
+            shown = self.lapsed_exception_page("en")
+            self.assertIn("saved before hansa recorded", shown["warning"])
+            self.assertEqual(shown["posted"]["settings"]["release_forbidden_except"], [{**legacy, "as": {"a": None}}])
+        # saved again on the page: recorded, and every scan takes it again
+        def again(s):
+            s["release_forbidden_except"][0]["as"] = {"a": None}
+        self.assertEqual(self.page_save(again), {"ok": True, "problems": []})
+        self.assertEqual(self.desk.settings()["release_forbidden_except"],
+                         [{**legacy, "as": {"a": {"repo": str(self.repo.resolve()), "base": "main"}}}])
+        self.assertEqual(release.lane_words(self.desk.settings(), "a"), [])
+        self.assertIn("queued for lane a", self.hansa("add", "Work", "--lane", "a", "--title", word))
+        self.assertIn("merged into main", self.hansa("merge", tid))
+
     def test_forbidden_patterns_and_lane_exceptions_cases(self):
         from hansa import release, run
         pattern = r"re:\blane [a-k]\b"
@@ -12861,7 +13006,9 @@ def save():'''))
             entries = [{"entry": "private-phrase", "lanes": ["z"]}, {"entry": "absent-entry", "lanes": ["a"]}]
             c.assertEqual(c.page_save(lambda s: s.update(release_forbidden_except=entries[:1])), {"ok": True, "problems": []})
             c.hansa("concurrency", "2")
-            c.assertEqual(c.desk.settings()["release_forbidden_except"], entries[:1])
+            # a lane not on the desk is recorded with no repository and base branch
+            c.assertEqual(c.desk.settings()["release_forbidden_except"],
+                          [{**entries[0], "as": {"z": {"repo": "", "base": ""}}}])
             settings = c.desk.settings()
             settings["release_forbidden_except"] = []
             c.assertIn("release_forbidden_except is the principal's", " ".join(c.desk.save_settings(settings)))
@@ -13142,6 +13289,7 @@ def save():'''))
             c.assertEqual(c.page_save(lambda s: s.update(release_forbidden_except=[
                 {"entry": "", "lanes": []}, kept, {"entry": " \t ", "lanes": []}])),
                 {"ok": True, "problems": []})
+            kept = {**kept, "as": {"a": {"repo": str(c.repo.resolve()), "base": "main"}}}
             c.assertEqual(c.desk.settings()["release_forbidden_except"], [kept])
             if not shutil.which("node"):
                 c.skipTest("needs node to click Add exception and Save")
@@ -56821,7 +56969,8 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
     return;
   }
   if (["exception-choice", "exception-removal", "exception-dangling", "exception-edit-revert",
-       "exception-notice-load", "exception-padding", "exception-draft-refused", "exception-draft-stale"].includes(ask)) {
+       "exception-notice-load", "exception-padding", "exception-draft-refused", "exception-draft-stale",
+       "exception-lapsed"].includes(ask)) {
     const find = pred => { let found = null; walk(ids["#tab-settings"], el => { if (!found && pred(el)) found = el; }); return found; };
     const editor = () => find(el => el.attrs["data-exception-entry"] === "0");
     const options = () => descendants(editor(), "option").map(el => el.value);
@@ -56830,6 +56979,14 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
     const typeWords = value => { const words = wordsBox(); words.value = value; words.on.input({target:words}); };
     if (ask === "exception-notice-load") {
       console.log(JSON.stringify({notice:ids["#tab-settings"].textContent})); return;
+    }
+    if (ask === "exception-lapsed") {
+      const lapsed = () => find(el => String(el.className || "").split(" ").includes("exception-lapsed"));
+      const warning = lapsed().textContent;
+      descendants(lapsed(), "button")[0].on.click();
+      const still = Boolean(lapsed()), after = ids["#tab-settings"].textContent;
+      await save();
+      console.log(JSON.stringify({warning, still, after, posted})); return;
     }
     if (ask === "exception-edit-revert") {
       typeWords("secrt\nkept");

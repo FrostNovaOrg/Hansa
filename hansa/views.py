@@ -2604,6 +2604,8 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             *lane_release_counts(tasks, ln),
             f"  {len(set(release.lane_exceptions(s, name)) & set(s.get('release_forbidden') or []))} "
             "forbidden entry/entries excepted on this lane (the principal's, on the page)",
+            *[f"    an exception saved for this lane no longer counts, so its entry is scanned again: {why}"
+              for why in release.lapsed_exceptions(s, name)],
             *[f"  {f} (the form of the {what}): {json.dumps(ln[f], ensure_ascii=False)}"
               for f, what in (("commit_message", "message of the commit of a task's work, and of the merge of the base"
                                                  " into a task's branch"),

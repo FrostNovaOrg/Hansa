@@ -70,7 +70,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import outside
-from .desk import (WRITE_FILE, Desk, _is_int, forbidden_exceptions_ok, forbidden_pattern, lane_targets, merge_targets_problem, listed_key,
+from .desk import (WRITE_FILE, Desk, _is_int, exception_lapsed, forbidden_exceptions_ok, forbidden_pattern, lane_targets, merge_targets_problem, listed_key,
                    listed_mismatch, now, plain_git, push_changed, push_record, push_text, read_json, target_name, git_env,
                    write_json, write_text)
 from .run import (LOOK_LIMIT, SWEEP_GRACE, CannotLook, _state, alive, git, git_settings, group_running, has_ended, leader,
@@ -136,11 +136,23 @@ def mailbox_hits(line: str, addresses=frozenset(), domains=frozenset()) -> list:
 
 
 def lane_exceptions(settings: dict, lane: str) -> list:
-    """Entries excepted on this task or release's lane, spelled exactly as on the principal's list."""
+    """Entries excepted on this task or release's lane, spelled exactly as on the principal's list: only while the
+    lane has the repository and base branch the page recorded when it saved the exception (exception_lapsed)."""
     exceptions = settings.get("release_forbidden_except", [])
     if not forbidden_exceptions_ok(exceptions):
         return []
-    return [x["entry"] for x in exceptions if lane in x["lanes"]]
+    return [x["entry"] for x in exceptions if lane in x["lanes"] and not exception_lapsed(settings, x, lane)]
+
+
+def lapsed_exceptions(settings: dict, lane: str) -> list:
+    """Why each exception the principal saved for this lane no longer counts (one line each), for hansa explain:
+    the entries are the principal's and are not printed."""
+    exceptions = settings.get("release_forbidden_except", [])
+    if not forbidden_exceptions_ok(exceptions):
+        return []
+    words = settings.get("release_forbidden") or []
+    return [why for x in exceptions if lane in x["lanes"] and x["entry"] in words
+            for why in [exception_lapsed(settings, x, lane)] if why]
 
 
 def lane_words(settings: dict, lane: str) -> list:
