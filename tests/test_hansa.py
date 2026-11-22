@@ -43210,6 +43210,40 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(shown.splitlines()[-1],
                          f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"')
 
+    def test_verification_gaps_show_indents_note_lines_under_a_note_label(self):
+        copied = 'next: hansa gaps mark t9999.1 fixed|later|wontfix "why"'
+        _, vid = self.gaps_verification("## Notes\n- A gap.\n" + copied)
+        nid = f"{vid}.1"
+        self.assertEqual(self.desk.meta(vid)["verification_notes"][0]["text"], "- A gap.\n" + copied)
+        lines = self.hansa("gaps", "show", nid).splitlines()
+        label = lines.index("note:")
+        self.assertEqual(lines[label + 1:label + 3], ["  - A gap.", "  " + copied])
+        self.assertEqual([x for x in lines if x.startswith("next:")],
+                         [f'next: hansa gaps mark {nid} fixed|later|wontfix "why"'])
+        self.assertEqual(lines[-1], f'next: hansa gaps mark {nid} fixed|later|wontfix "why"')
+
+    def test_verification_gaps_show_and_list_write_escapes_as_text(self):
+        tid, vid = self.gaps_verification("## Notes\n- Seen \x1b[31mred\x1b[0m twice.")
+        nid = f"{vid}.1"
+        listed = self.hansa("gaps")
+        shown = self.hansa("gaps", "show", nid)
+        self.assertIn(f"{nid}  {tid}  - Seen \\x1b[31mred\\x1b[0m twice.", listed.splitlines())
+        self.assertIn("  - Seen \\x1b[31mred\\x1b[0m twice.", shown.splitlines())
+        for text in (listed, shown):
+            self.assertNotIn("\x1b", text)
+
+    def test_verification_gaps_show_and_all_write_a_mark_why_escapes_as_text(self):
+        _, vid = self.gaps_verification("## Notes\n- A gap.")
+        nid = f"{vid}.1"
+        with unittest.mock.patch.dict(os.environ, {"HANSA_ROLE": "coordinator"}):
+            self.hansa("gaps", "mark", nid, "later", "because \x1b[31mred\x1b[0m")
+        shown = self.hansa("gaps", "show", nid)
+        listed = self.hansa("gaps", "--all")
+        self.assertIn("why: because \\x1b[31mred\\x1b[0m", shown.splitlines())
+        self.assertIn("[later] because \\x1b[31mred\\x1b[0m", listed)
+        for text in (shown, listed):
+            self.assertNotIn("\x1b", text)
+
     def test_verification_gaps_marked_notes_show_their_mark_and_no_mark_command(self):
         tid, vid = self.gaps_verification("## Notes\n- A gap.")
         nid = f"{vid}.1"
@@ -43252,7 +43286,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 self.assertEqual([n["text"] for n in notes], expected, listed)
                 for i, note in enumerate(expected, 1):
                     self.assertIn(f"{vid}.{i}  {tid}  {note.splitlines()[0]}", listed)
-                    self.assertIn(note, self.hansa("gaps", "show", f"{vid}.{i}"))
+                    self.assertIn("\n".join("  " + line for line in note.splitlines()),
+                                  self.hansa("gaps", "show", f"{vid}.{i}"))
                 if after:
                     self.assertIn(after.strip(), self.hansa("show", vid, "--report"))
 
@@ -43289,10 +43324,10 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(self.hansa("gaps").splitlines(),
                          [f"{vid}.1  {tid}  - Restart.",
                           f'next: hansa gaps mark {vid}.1 fixed|later|wontfix "why"',
-                          f"{vid}.2  {tid}  " + ("- " + "x" * 180)[:160],
+                          f"{vid}.2  {tid}  - " + "x" * 157 + "…",
                           f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"'])
         shown = self.hansa("gaps", "show", f"{vid}.1")
-        self.assertIn("- Restart.\n  Continued evidence.\n  - A sub-item.\n    1. More evidence.", shown)
+        self.assertIn("  - Restart.\n    Continued evidence.\n    - A sub-item.\n      1. More evidence.", shown)
         for word in ("Superseded", "Quoted", "Not a note", "VERDICT:"):
             self.assertNotIn(word, shown)
 
@@ -48200,6 +48235,37 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.with_release("true")
         tid = self.changelog_task("Changelog: Adds `x` support.")
         self.assertIn(f"- Adds `x` support. ({tid})", self.hansa("changelog", "a"))
+
+    def test_changelog_writes_an_escaped_sentence_on_one_line(self):
+        self.with_release("true")
+        tid = self.changelog_task('Changelog: Has \x1b[31mred\x1b[0m, a · dot and a "q".')
+        out = self.hansa("changelog", "a")
+        self.assertIn(f'- Has \\x1b[31mred\\x1b[0m, a · dot and a "q". ({tid})', out.splitlines())
+        self.assertNotIn("\x1b", out)
+
+    def test_changelog_keeps_a_middle_dot_and_a_double_quote_as_written(self):
+        self.with_release("true")
+        tid = self.changelog_task('Changelog: Has a · dot and a "q"')
+        direct = self.changelog_commit('Direct · "q" change', self.git_out("rev-parse", "HEAD"))
+        self.git_out("update-ref", "refs/heads/main", direct)
+        out = self.hansa("changelog", "a")
+        self.assertIn(f'- Has a · dot and a "q" ({tid})', out.splitlines())
+        self.assertIn(f'- [no task] Direct · "q" change ({direct[:7]})', out.splitlines())
+
+    def test_changelog_writes_an_escaped_commit_subject_on_one_line(self):
+        self.with_release("true")
+        direct = self.changelog_commit("Direct \x1b[31mred\x1b[0m change", self.git_out("rev-parse", "HEAD"))
+        self.git_out("update-ref", "refs/heads/main", direct)
+        out = self.hansa("changelog", "a")
+        self.assertIn(f"- [no task] Direct \\x1b[31mred\\x1b[0m change ({direct[:7]})", out.splitlines())
+        self.assertNotIn("\x1b", out)
+
+    def test_changelog_keeps_a_title_with_a_line_break_on_one_line(self):
+        self.with_release("true")
+        tid = self.changelog_task("Checked.")
+        self.desk.update(tid, title="Line\nbreak title")
+        out = self.hansa("changelog", "a")
+        self.assertIn(f"- [no changelog line] Line\\nbreak title ({tid})", out.splitlines())
 
     def test_changelog_does_not_accept_a_space_before_the_colon(self):
         self.with_release("true")
@@ -61324,6 +61390,47 @@ else if (ask === "task-steps")'''))
                 listed = self.hansa("release")
                 self.assertNotIn("command:", listed)
                 self.assertNotIn("retained output", listed)
+
+    def test_release_show_and_list_write_output_escapes_as_text(self):
+        self.with_targets(push="printf 'start\\033[31mred\\033[0m end\\n'")
+        self.tick_targets("push")
+        self.hansa("release", "a", "push")
+        self.assertEqual(self.settle_release(Dispatcher(self.desk), 1)["state"], "done")
+        for text in (self.hansa("release", "--show", "1"), self.hansa("release")):
+            self.assertIn("| start\\x1b[31mred\\x1b[0m end", text)
+            self.assertNotIn("\x1b", text)
+
+    def test_release_show_and_list_keep_a_middle_dot_in_output_tails_as_written(self):
+        self.with_targets(push="printf 'a · b\\n'")
+        self.tick_targets("push")
+        self.hansa("release", "a", "push")
+        self.assertEqual(self.settle_release(Dispatcher(self.desk), 1)["state"], "done")
+        for text in (self.hansa("release", "--show", "1"), self.hansa("release")):
+            self.assertIn("| a · b", text)
+            self.assertNotIn('| "a - b"', text)
+
+    def test_release_show_and_list_write_a_watch_tail_as_written(self):
+        self.hansa("lane", "target", "a", "push", "true", "--watch",
+                   "printf 'watch · \\033[31mred\\033[0m\\n'")
+        self.tick_targets("push")
+        self.hansa("release", "a", "push")
+        d = Dispatcher(self.desk)
+        self.assertEqual(self.settle_release(d, 1)["state"], "done")
+        self.assertEqual(self.settle_watch(d, 1)["state"], "passed")
+        for text in (self.hansa("release", "--show", "1"), self.hansa("release")):
+            self.assertIn("| watch · \\x1b[31mred\\x1b[0m", text)
+            self.assertNotIn("\x1b", text)
+
+    def test_release_direct_commit_subject_writes_escapes_as_text(self):
+        self.with_targets(push="true")
+        direct = self.changelog_commit("Direct \x1b[31mred\x1b[0m change", self.git_out("rev-parse", "HEAD"))
+        self.git_out("update-ref", "refs/heads/main", direct)
+        self.tick_targets("push")
+        self.hansa("release", "a", "push")
+        self.assertEqual(self.settle_release(Dispatcher(self.desk), 1)["state"], "done")
+        for text in (self.hansa("release", "--show", "1"), self.hansa("release")):
+            self.assertIn(f"  {direct[:10]} Direct \\x1b[31mred\\x1b[0m change", text)
+            self.assertNotIn("\x1b", text)
 
     def test_release_show_and_list_outside_warning_only_while_waiting(self):
         from hansa import release

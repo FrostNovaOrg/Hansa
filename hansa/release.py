@@ -2293,7 +2293,7 @@ def direct_lines(r: dict) -> list:
         return []
     commits = (r.get("direct") or [])[:10]
     out = [f"{n} direct commit(s)" + (f" (the first {len(commits)} shown)" if len(commits) < n else "")]
-    out += [f"  {c['sha'][:10]} {c['subject']}" for c in commits]
+    out += [f"  {c['sha'][:10]} {Desk.display_text(c['subject'], width=None)}" for c in commits]
     if len(commits) < n:
         rng = r.get("outgoing_range") or _revisions(r["commit"], [r.get("since") or ""])
         command = ["git", "-C", r["repo"], "log", "--oneline", *rng]
@@ -2361,12 +2361,18 @@ def _output_tail(desk: Desk, r: dict, watch: bool = False) -> list:
     return run.get("tail") or []
 
 
+def _tail_lines(lines) -> list:
+    """Release output under `| `, each line as written with its control characters escaped."""
+    shown = [Desk.display_text(line, width=None, as_written=True) for line in lines]
+    return [f"| {line}" for line in shown]
+
+
 def _detail_lines(desk: Desk, r: dict, show: bool = False) -> list:
     out = [f"command: {r.get('command')} ({runs_text(r)})" + (f" · note: {r['note']}" if r.get("note") else "")]
     if r.get("watch"):
         out.append(f"watch: {r['watch']} [{r.get('watch_timeout_min', 90)} min]; {watch_text(r)}")
         tail = _output_tail(desk, r, watch=True) if show else (r.get("watch_run") or {}).get("tail", [])[-5:]
-        out += [f"| {x}" for x in tail]
+        out += _tail_lines(tail)
     out.append(checked_text(r))
     out += push_lines(r)
     if r.get("state") == "waiting":
@@ -2375,9 +2381,9 @@ def _detail_lines(desk: Desk, r: dict, show: bool = False) -> list:
     if r.get("state") == "forbidden":
         out += hits_text(r.get("hits", [])).splitlines()
     if show:
-        out += [f"| {x}" for x in _output_tail(desk, r)]
+        out += _tail_lines(_output_tail(desk, r))
     elif r.get("state") in ("done", "failed", "stopped"):
-        out += [f"| {x}" for x in (r.get("tail") or [])[-5:]]
+        out += _tail_lines((r.get("tail") or [])[-5:])
     if r.get("state") == "failed" and not show:
         out.append(f"more: hansa release --show {r['id']}")
     return out

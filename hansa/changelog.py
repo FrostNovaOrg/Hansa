@@ -103,9 +103,9 @@ def lines(desk: Desk, lane: str, target: str | None = None):
             else:
                 if sentence is None:
                     sentence = f"[no changelog line] {task['title']}"
-                yield f"- {sentence} ({task['id']})"
+                yield f"- {Desk.display_text(sentence, width=None, as_written=True)} ({task['id']})"
         if sha not in owned and len(ps.split()) < 2:
-            yield f"- [no task] {subject} ({sha[:7]})"
+            yield f"- [no task] {Desk.display_text(subject, width=None, as_written=True)} ({sha[:7]})"
     for tid in unknown:
         yield f"Warning: {tid}: cannot identify the task's commit from its record"
     if none:
