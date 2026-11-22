@@ -2468,11 +2468,12 @@ def lane_check_repetition(ln: dict, merge_command: str) -> list:
 def lane_release_counts(tasks: list, ln: dict) -> list:
     if not ln.get("release_files"):
         return []
-    from .cli import _release_files_touched  # cli imports views; use merge's check when explain is called
+    from .cli import _files_changed  # cli imports views; read the files as merge's check does when explain is called
     since = time.time() - 14 * 86400
     recent = [m for m in tasks if m.get("state") == "merged" and m.get("merged", 0) >= since]
     try:
-        touched = [_release_files_touched(Path(ln["repo"]).expanduser(), m, ln) for m in recent]
+        touched = [release_files_in(_files_changed(Path(ln["repo"]).expanduser(), m), ln["release_files"])
+                   for m in recent]
     except (OSError, RuntimeError) as error:
         reason = (error.strerror or "repository unavailable") if isinstance(error, OSError) else "git failed"
         return [f"  release_files counts could not be read: {reason}."]

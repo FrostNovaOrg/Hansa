@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
 from .desk import (EFFORTS, MODEL_NAME, Desk, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
-                   lane_targets, merge_targets_problem, release_files_in, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
+                   lane_targets, merge_targets_problem, release_files_in, release_files_by_lane, shared_release_files, lane_place, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
                    PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, work_lane_problem, write_text, mkdir_private)
 from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO_SUBMODULES,
@@ -1253,12 +1253,16 @@ def _mergeable(desk: Desk, a):
     if v and v["state"] in ("queued", "running"):
         raise SystemExit(f"hansa: {v['task']} is still verifying {a.id}; nothing was merged. {_wait_for(desk, v['task'])}")
     v = views.verification(desk, m)
-    touched = _release_files_touched(repo, m, lane)
+    touched, listing = _release_files_touched(repo, m, desk.settings())
     if touched and not (v and v["verdict"] in HOLDING_VERDICTS):
         beyond = len(touched) - 10
+        whose = (f"lane {listing[0]}'s releases build and run outside the sandbox (its release_files"
+                 if len(listing) == 1 else
+                 f"the releases of lanes {', '.join(listing)} build and run outside the sandbox (their release_files")
         raise SystemExit(
-            f"hansa: the change in {a.id} touches what lane {m['lane']}'s releases build and run outside the sandbox "
-            f"(its release_files): {', '.join(touched[:10])}" + (f" and {beyond} more" if beyond > 0 else "")
+            f"hansa: the change in {a.id} touches what {whose}"
+            + (f", for {repo} {base}, which lane {m['lane']} merges into too" if listing != [m["lane"]] else "")
+            + f"): {', '.join(touched[:10])}" + (f" and {beyond} more" if beyond > 0 else "")
             + f"; nothing was merged, and no flag overrides this (--despite-check is for a failed check, not this). "
             + (f"Its verification {v['task']} " + ("found that it does not hold" if v["verdict"] == "does not hold"
                                                   else f"ended {v['verdict'] or 'without a verdict'}")
@@ -1300,18 +1304,26 @@ def _mergeable(desk: Desk, a):
     return m, v, chk, repo, base, lane
 
 
-def _release_files_touched(repo, m: dict, lane: dict) -> list:
-    """The files a task's change adds, changes or removes that the lane's release_files name."""
-    patterns = lane.get("release_files") or []
-    if not patterns:
-        return []
+def _files_changed(repo, m: dict) -> list:
+    """The files a task's change adds, changes or removes: as recorded, and as git reads them (renames as both)."""
     files = list(m.get("files") or [])
     try:
         files += [f for f in git("diff", "--name-only", "--no-renames", "-z", m["base"], m["head"],
                                 cwd=repo).split("\0") if f]
     except (RuntimeError, KeyError):
         pass
-    return release_files_in(files, patterns)
+    return files
+
+
+def _release_files_touched(repo, m: dict, s: dict) -> tuple:
+    """(files, lanes): the files a task's change adds, changes or removes that the release_files of a lane merging
+    into the same repository and base as the task's lane name (its own or another's), and the lanes whose lists
+    name them."""
+    by_lane = release_files_by_lane(s["lanes"], s["lanes"].get(m["lane"]))
+    if not by_lane:
+        return [], []
+    touched = release_files_in(_files_changed(repo, m), [x for patterns in by_lane.values() for x in patterns])
+    return touched, [name for name, patterns in by_lane.items() if release_files_in(touched, patterns)]
 
 
 def cmd_retry(a):
@@ -2932,6 +2944,21 @@ LANE_FIELDS = ("base", "providers", "allow", "network", "write", "env", "check",
 # the identity of hansa's commits (then the repository's own, or hansa's)
 LANE_UNSET = ("merge_check", "merge_timeout_min", "merge_batch", "merge_lane", "verify_for", *MESSAGE_FIELDS, "identity")
 OUTSIDE_WORKER = ("setup", "check", "merge_check")  # run by hansa itself, not by a worker
+RELEASE_FILES_ARE = ("The lane's release_files (what releases from its repository and base build and run outside the "
+                     "sandbox)")
+
+
+def _ticks_lapsed_by(s: dict, new: dict, name: str) -> tuple | None:
+    """When a change of lane name's release_files takes an entry out of the release files of its repository and
+    base (every lane's on them): ('REPO BASE', ['lane/target', ...]) of the principal's ticks that recorded it;
+    None when no tick did."""
+    ln = new["lanes"].get(name)
+    at = lane_place(ln)
+    now = set(shared_release_files(new["lanes"], ln))
+    ticks = [f"{e['lane']}/{e.get('target') or 'default'}" for e in s.get("releases_without_asking") or []
+             if isinstance(e, dict) and lane_place(new["lanes"].get(e.get("lane"))) == at
+             and set(str(e.get("release_files", "")).split()) - now]
+    return (f"{at[0]} {at[1]}", ticks) if at and ticks else None
 
 
 def _shown(v) -> str:
@@ -3228,6 +3255,10 @@ def cmd_lane(a):
             for f in OUTSIDE_WORKER:
                 if ln.get(f):
                     desk.event("lane_command_changed", lane=a.name, field=f, old="", new=ln[f])
+            if ln.get("release_files"):
+                desk.event("lane_command_changed", lane=a.name, field="release_files", old=[], new=ln["release_files"])
+                print(f"{RELEASE_FILES_ARE} are recorded: {_shown(ln['release_files'])}. Tell the principal, in the "
+                      f"conversation, what you listed and why.")
             if ln["network"]:
                 desk.event("lane_network_changed", lane=a.name, old=[], new=ln["network"])
                 print(f"The hosts the lane's workers may reach during a task are recorded: {_shown(ln['network'])}. "
@@ -3309,6 +3340,15 @@ def cmd_lane(a):
         _save(desk, new, "hansa lane set")
         desk.event("lane_set", lane=a.name, field=a.field)
     print(f"lane {a.name} {a.field}: {_shown(old)} -> {_shown(value)}")
+    if a.field == "release_files" and set(old) != set(value):  # the same entries in another order change nothing
+        desk.event("lane_command_changed", lane=a.name, field=a.field, old=old, new=value)
+        print(f"{RELEASE_FILES_ARE} changed, so this change is recorded. Tell the principal, in the conversation, "
+              f"what you changed and why.")
+        lapsed = _ticks_lapsed_by(s, new, a.name)
+        if lapsed:
+            print(f"Taking an entry out of the release files on {lapsed[0]} stops the principal's ticks of "
+                  f"{', '.join(lapsed[1])} counting: those releases wait for the principal's yes until they tick "
+                  f"them again on the page.")
     if a.field in OUTSIDE_WORKER and old != value:
         desk.event("lane_command_changed", lane=a.name, field=a.field, old=old, new=value)
         print(f"The lane's {a.field} runs outside the worker, so this change is recorded. Tell the principal, in "
@@ -4702,8 +4742,9 @@ def main(argv=None):
         "outside the sandbox (a Maven pom's plugins, a build script, the release script itself), as paths or globs "
         "relative to the repository, separated by spaces, with ** for any folders (hansa lane set L release_files "
         "\"pom.xml **/pom.xml build.sh tools/release.sh\"; none: empty): hansa merge refuses a change touching one of "
-        "them until a verification of that change holds (hansa verify ID), and neither --despite-check nor anything "
-        "else lets it through. " +
+        "them, from any lane that merges into the same repository and base, until a verification of that change holds "
+        "(hansa verify ID), and neither --despite-check nor anything else lets it through; a change to the list is "
+        "recorded for the principal, and taking an entry out stops their ticks of release targets there counting. " +
         "network is the list of hosts the lane's workers, setup and check may reach, such as registry.npmjs.org or "
         "*.pypi.org. localhost on it differs by system. On Linux each sandbox has a loopback of its own: workers' "
         "own local servers need nothing on the list, and localhost adds nothing for them; what it does add is that "

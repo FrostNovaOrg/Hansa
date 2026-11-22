@@ -82,7 +82,9 @@ together on a separate row. A target the principal ticks as released without ask
 on its own) needs no answer while the lane's repository and base branch, the
 target's command and watch command, the target it must follow (its `--after`, or none) and
 whether it is `--fixed` are what they were when the list was saved, and where git push sends from the
-repository (as a request records it) has not changed, and while the desk is not paused: a
+repository (as a request records it) has not changed, no entry has been taken out of the
+`release_files` of the lanes on that repository and base branch (an entry added keeps it), and
+while the desk is not paused: a
 change to any of them, `--after` dropped or changed included, unticks it
 until the principal takes it back in (the page's button that takes changed
 entries back in as they are now, or unticking and ticking it again, then
@@ -502,10 +504,14 @@ lane lists such files as `release_files`, paths or globs relative to the
 repository (`**/` for any folders): `hansa lane set L release_files
 "pom.xml **/pom.xml build.sh tools/release.sh"`, `hansa lane add
 --release-files ...`, copied by `--like`. `hansa merge` refuses a change
-touching one of them until a verification of that change holds (`hansa
-verify ID`), naming the files; `--despite-check` does not let it through,
-nor does anything else. `hansa explain lane L` shows the list, and advises
-one for a lane with release targets and none.
+touching one of them, or one listed by another lane that merges into the
+same repository and base branch, until a verification of that change holds
+(`hansa verify ID`), naming the files and the lanes that list them;
+`--despite-check` does not let it through, nor does anything else. A change
+to a lane's list (other than its order) is recorded and shown with the
+page's recent lane changes; the coordinator is told to tell the principal.
+`hansa explain lane L` shows the list, and advises one for a lane with
+release targets and none.
 `hansa explain lane L` also derives recent check times and slowdowns (a merge
 lane shows the merge checks it ran for all lanes it serves), check commands
 repeated by the actual merge command, and counts of merged tasks touching each
