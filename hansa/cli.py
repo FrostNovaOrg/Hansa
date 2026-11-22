@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
 from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, MODEL_NAME, Desk, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
-                   lane_targets, merge_targets_problem, release_files_in, release_files_by_lane, shared_release_files, lane_place, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
+                   lane_targets, merge_targets_problem, shared_release_files, lane_place, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
                    PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, work_lane_problem, write_text, mkdir_private)
 from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO_SUBMODULES,
@@ -33,7 +33,7 @@ from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO
                   MARKERS_ON_PURPOSE, beat, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, merge_needs_check, merge_target,
                   not_looking, own_merge_check, proc_start, provider_env, pulse,
                   quiet_text, read_try, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, tried_lanes, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_in_merge, words_text, write_try,
-                  merge_recheck_steps, standing_verification, task_base_problem,
+                  merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, task_base_problem,
                   is_local, mac_loopback_listeners, worktree_git_settings)
 
 CARD = Path(__file__).with_name("card.md")
@@ -1301,28 +1301,6 @@ def _mergeable(desk: Desk, a):
     if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
         raise SystemExit(f"hansa: the checkout at {repo} has uncommitted changes; nothing was merged")
     return m, v, chk, repo, base, lane
-
-
-def _files_changed(repo, m: dict) -> list:
-    """The files a task's change adds, changes or removes: as recorded, and as git reads them (renames as both)."""
-    files = list(m.get("files") or [])
-    try:
-        files += [f for f in git("diff", "--name-only", "--no-renames", "-z", m["base"], m["head"],
-                                cwd=repo).split("\0") if f]
-    except (RuntimeError, KeyError):
-        pass
-    return files
-
-
-def _release_files_touched(repo, m: dict, s: dict) -> tuple:
-    """(files, lanes): the files a task's change adds, changes or removes that the release_files of a lane merging
-    into the same repository and base as the task's lane name (its own or another's), and the lanes whose lists
-    name them."""
-    by_lane = release_files_by_lane(s["lanes"], s["lanes"].get(m["lane"]))
-    if not by_lane:
-        return [], []
-    touched = release_files_in(_files_changed(repo, m), [x for patterns in by_lane.values() for x in patterns])
-    return touched, [name for name, patterns in by_lane.items() if release_files_in(touched, patterns)]
 
 
 def cmd_retry(a):

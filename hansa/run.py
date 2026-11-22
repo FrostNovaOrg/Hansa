@@ -37,7 +37,7 @@ from pathlib import Path
 from . import account, after, build, installed, installed_text, pictures, project_files, session_vars, without_session
 from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
-                   WRITE_FILE, copy_file, read_json, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
+                   WRITE_FILE, copy_file, read_json, release_files_by_lane, release_files_in, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
 from .desk import lane_env as checked_env
 from .srt_output import protected
 
@@ -7095,6 +7095,30 @@ def standing_verification(desk: Desk, m: dict, records: dict | None = None) -> d
         if not unsure and v.get("verdict"):
             unsure = v
     return unsure or latest
+
+
+def files_changed(repo, m: dict) -> list:
+    """The files a task's change adds, changes or removes: as recorded, and as git reads them (renames as both)."""
+    files = list(m.get("files") or [])
+    try:
+        files += [f for f in git("diff", "--name-only", "--no-renames", "-z", m["base"], m["head"],
+                                cwd=repo).split("\0") if f]
+    except (RuntimeError, KeyError):
+        pass
+    return files
+
+
+def release_files_touched(repo, m: dict, s: dict) -> tuple:
+    """(files, lanes): the changed files listed for release by lanes on the task's repository and base."""
+    by_lane = release_files_by_lane(s["lanes"], s["lanes"].get(m["lane"]))
+    if not by_lane:
+        return [], []
+    try:
+        files = files_changed(repo, m)
+    except OSError:  # show and posts can still use the task's record if the repository is gone
+        files = m.get("files") or []
+    touched = release_files_in(files, [x for patterns in by_lane.values() for x in patterns])
+    return touched, [name for name, patterns in by_lane.items() if release_files_in(touched, patterns)]
 
 
 TEXT_SUFFIXES = (".md", ".markdown", ".txt", ".rst", ".adoc", ".org")

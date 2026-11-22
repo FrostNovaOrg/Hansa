@@ -15,7 +15,7 @@ from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
 from .run import (disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
-                  markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, standing_verification,
+                  files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
                   codex_login, credit_text, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
                   lane_env, read_task_log, server_text, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
 
@@ -1914,9 +1914,11 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     """hansa show. full: the whole text and report. heard: whether the session it is for hears from hansa
     (default: the session this command runs in). If given, next_step["text"] receives the next step or an empty string."""
     from .page_messages import describe, message
-    if desk.meta(tid).get("blocked"):  # run.block: hansa's own words only, nothing of the run
-        return blocked_show_text(desk, desk.meta(tid), page_messages, next_step=next_step)
-    m = as_closed_now(desk.meta(tid))
+    from .views import next_step as task_next_step  # keep the next_step output argument
+    m = desk.meta(tid)
+    if m.get("blocked"):  # run.block: hansa's own words only, nothing of the run
+        return blocked_show_text(desk, m, page_messages, next_step=next_step)
+    m = as_closed_now(m)
     m["markers"] = markers_of(desk, m)
     d = desk.tasks_dir / tid
     cancelling = m["state"] == "running" and m.get("cancel")
@@ -1941,6 +1943,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     verifying = m.get("kind") == "verify"
     meaning = (f"a verification of {m.get('parent')}: a worker ran its change to see whether it holds; never merged"
                if verifying else STATES.get(m["state"], ""))
+    verified_task = None
     if verifying:
         verified_task = read_json(desk.tasks_dir / str(m.get("parent")) / "meta.json", {}) or {}
         own = verified_task.get("lane") or ""
@@ -2214,79 +2217,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
         out.append(f"usage {model}" + (f" ({len(runs)} runs, every try)" if len(runs) > 1 else "")
                    + f": in {u.get('in') or 0:,} · out {u.get('out') or 0:,} · cache read {u.get('cache_read') or 0:,}"
                    f" · cache write {u.get('cache_write') or 0:,}")
-    s = desk.settings()
-    check_next = interruption_next(s, m, chk or {})
-    review = (f"hansa merge {tid}" if v and v["verdict"] in HOLDING_VERDICTS
-              else f"hansa diff {tid} --stat, then hansa verify {tid} (code or tests) or hansa merge {tid} (text only)")
-    nxt = {"done": f"hansa retry {tid} \"what to change\" · hansa close {tid} to close it" if not m.get("commits")
-           else f"{review} · hansa retry {tid} \"what to change\"" if not chk or chk["ok"]
-           else check_next if check_next
-           else (f"{recheck_step(chk, tid)} (runs the check "
-                 f"again and merges if it passes) · hansa retry {tid} \"make the check pass: ...\" · "
-                 f"hansa merge {tid} --despite-check") if machine_hint(chk)
-           else f"hansa retry {tid} \"make the check pass: ...\" · hansa diff {tid} · hansa merge {tid} --despite-check",
-           "failed": (f"read its notes, then split the task or make it clearer (hansa add ...); do not re-run it unchanged"
-                      if str(m.get("error", "")).startswith("stopped at the ceiling")
-                      else interruption_next(s, m, {"note": "the lane's setup failed"})
-                      if m.get("setup_exit")
-                      else f"once the machine is fixed (hansa explain server): hansa retry {tid} to run it again"
-                      if m.get("machine_problem")
-                      else (f"first fix what kept it from starting (the error above: the machine or the lane, or what "
-                            f"the task was given; hansa explain server), then hansa retry {tid}")
-                      if str(m.get("error", "")).startswith("could not start:")
-                      else f"hansa retry {tid} \"what to change\" (or --fresh to start over)"),
-           "queued": "hansa status shows what it is waiting for", "running": f"hansa cancel {tid} to stop it"}
-    if v and v["verdict"] in ("does not hold", "unsure") and m["state"] == "done":
-        nxt["done"] = _verification_next(m, desk.meta(v["task"]))
-    before = (earlier_not_held(desk, m) if m["state"] == "done" and m.get("commits") and (not chk or chk["ok"])
-              and not (v and v["verdict"] == "does not hold") else None)
-    if before:  # a follow-up of a round that did not hold: hansa merge refuses it until a verification holds
-        nxt["done"] = (f"hansa verify {tid} ({before[1]['id']} found that {before[0]['id']}, an earlier round of this "
-                       f"change, does not hold; hansa merge {tid} waits for a verification that holds) · "
-                       f"hansa retry {tid} \"what to change\" · hansa merge {tid} --despite-check")
-    newest = (v.get("latest") or v) if v else None
-    if newest and newest["state"] in ("queued", "running") and m["state"] == "done":
-        nxt["done"] = (f"wait for the verification: {notify.wait_step(desk, newest['task'], heard)} "
-                       f"(hansa merge {tid} is held until it ends)")
-    from .run import verification_due
-    if verification_due(m):
-        nxt["done"] = "wait for hansa serve to queue the requested verification"
-    mr = m.get("merge_check_result") or {}
-    merge_next = interruption_next(s, m, mr, merge=True)
-    if m["state"] == "done" and merge_next:
-        nxt["done"] = merge_next
-    elif mr and not mr.get("ok") and m["state"] == "done" and machine_hint(mr):
-        nxt["done"] = (f"{recheck_step(mr, tid)} (runs the check "
-                       f"again and merges if it passes) · hansa retry {tid} \"...\" · hansa merge {tid} --despite-check")
-    elif mr and not mr.get("ok") and m["state"] == "done":
-        nxt["done"] = (f"hansa retry {tid} --update \"make it work with what the base has now: ...\" · "
-                       f"hansa merge {tid} again (it checks the merge again) · hansa merge {tid} --despite-check")
-    nxt["merging"] = (f"{notify.wait_step(desk, tid, heard)}: it merges by itself if the check passes, and comes "
-                      f"back for review if not · hansa cancel {tid} stops it")
-    if (m.get("merge_check") or {}).get("plain"):
-        nxt["merging"] = (f"{notify.wait_step(desk, tid, heard)}: it merges by itself in its turn, and comes back for "
-                          f"review if it cannot · hansa cancel {tid} stops it")
-    if m.get("markers") and m["state"] == "done":
-        names = ", ".join(map(Desk.display_text, m["markers"]))
-        note = f"settle the markers in {names}"
-        quoted = shlex.quote(note) if any(c in note for c in '"\\$`') else f'"{note}"'
-        nxt["done"] = f"hansa retry {tid} --update {quoted}"
-    if m.get("leaked") and m["state"] == "done":
-        nxt["done"] = (f"hansa retry {tid} --fresh \"...\" (the same work, without the key) · tell the principal with "
-                       f"hansa ask (they may want to change that key) · hansa close {tid}")
-    if verifying:
-        nxt = {"done": _verification_next(verified_task, m),
-               "failed": f"hansa verify {m.get('parent')} to try again", "running": f"hansa cancel {tid} to stop it",
-               "queued": "hansa status shows what it is waiting for"}
-        if m.get("closed"):  # its task is closed: nothing is left to do with it
-            nxt = {}
-    if cancelling:
-        nxt["running"] = f"wait for it to stop: {notify.wait_step(desk, tid, heard)}"
-    held_by = desk.meta(m["verify"]) if m.get("verify") and not verifying else {}
-    from .run import blocked_held, blocked_next
-    if m["state"] == "done" and held_by.get("state") == "blocked" and blocked_held(desk, held_by):
-        nxt["done"] = blocked_next(desk, held_by) + f" (hansa merge {tid} and hansa verify {tid} wait for it)"
-    step = nxt.get(m["state"])
+    step = task_next_step(desk, m, heard=heard, v=v, verified_task=verified_task)
     if step is not None:
         out.append("next: " + step)
     if next_step is not None:
@@ -2294,6 +2225,110 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     if page_messages is not None:
         page_messages["parts"] = [page_messages.get(str(i), line) for i, line in enumerate(out)]
     return "\n".join(out)
+
+
+def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) -> str | None:
+    """The task's next step for show and posts. Reuse the verification records when show has already read them."""
+    from .run import blocked_held, blocked_next, verification_due
+    if m.get("blocked"):
+        return blocked_next(desk, m) or None
+    m = as_closed_now(m)
+    tid, state = m["id"], m["state"]
+    if state == "running" and m.get("cancel"):
+        return f"wait for it to stop: {notify.wait_step(desk, tid, heard)}"
+    if m.get("kind") == "verify":
+        if m.get("closed"):
+            return None
+        if state == "done":
+            if verified_task is None:
+                verified_task = read_json(desk.tasks_dir / str(m.get("parent")) / "meta.json", {}) or {}
+            return _verification_next(verified_task, m)
+        if state == "failed":
+            return f"hansa verify {m.get('parent')} to try again"
+        if state not in ("queued", "running"):
+            return None
+    if state == "queued":
+        return "hansa status shows what it is waiting for"
+    if state == "running":
+        return f"hansa cancel {tid} to stop it"
+    if state == "merging":
+        wait = notify.wait_step(desk, tid, heard)
+        if (m.get("merge_check") or {}).get("plain"):
+            return (f"{wait}: it merges by itself in its turn, and comes back for review if it cannot · "
+                    f"hansa cancel {tid} stops it")
+        return (f"{wait}: it merges by itself if the check passes, and comes back for review if not · "
+                f"hansa cancel {tid} stops it")
+    if state == "failed":
+        if str(m.get("error", "")).startswith("stopped at the ceiling"):
+            return "read its notes, then split the task or make it clearer (hansa add ...); do not re-run it unchanged"
+        if m.get("setup_exit"):
+            return interruption_next(desk.settings(), m, {"note": "the lane's setup failed"})
+        if m.get("machine_problem"):
+            return f"once the machine is fixed (hansa explain server): hansa retry {tid} to run it again"
+        if str(m.get("error", "")).startswith("could not start:"):
+            return (f"first fix what kept it from starting (the error above: the machine or the lane, or what "
+                    f"the task was given; hansa explain server), then hansa retry {tid}")
+        return f'hansa retry {tid} "what to change" (or --fresh to start over)'
+    if state != "done":
+        return None
+
+    held_by = desk.meta(m["verify"]) if m.get("verify") else {}
+    if held_by.get("state") == "blocked" and blocked_held(desk, held_by):
+        return blocked_next(desk, held_by) + f" (hansa merge {tid} and hansa verify {tid} wait for it)"
+    if m.get("leaked"):
+        return (f'hansa retry {tid} --fresh "..." (the same work, without the key) · tell the principal with '
+                f"hansa ask (they may want to change that key) · hansa close {tid}")
+    if markers := markers_of(desk, m):
+        names = ", ".join(map(Desk.display_text, markers))
+        note = f"settle the markers in {names}"
+        quoted = shlex.quote(note) if any(c in note for c in '"\\$`') else f'"{note}"'
+        return f"hansa retry {tid} --update {quoted}"
+
+    s = desk.settings()
+    mr = m.get("merge_check_result") or {}
+    if merge_next := interruption_next(s, m, mr, merge=True):
+        return merge_next
+    if mr and not mr.get("ok"):
+        if machine_hint(mr):
+            return (f"{recheck_step(mr, tid)} (runs the check again and merges if it passes) · "
+                    f'hansa retry {tid} "..." · hansa merge {tid} --despite-check')
+        return (f'hansa retry {tid} --update "make it work with what the base has now: ..." · '
+                f"hansa merge {tid} again (it checks the merge again) · hansa merge {tid} --despite-check")
+    if verification_due(m):
+        return "wait for hansa serve to queue the requested verification"
+    if v is None:
+        v = verification(desk, m)
+    newest = (v.get("latest") or v) if v else None
+    if newest and newest["state"] in ("queued", "running"):
+        return (f"wait for the verification: {notify.wait_step(desk, newest['task'], heard)} "
+                f"(hansa merge {tid} is held until it ends)")
+    chk = m.get("check") or {}
+    verdict = v["verdict"] if v else ""
+    if m.get("commits") and (not chk or chk["ok"]) and verdict != "does not hold":
+        if before := earlier_not_held(desk, m):
+            return (f"hansa verify {tid} ({before[1]['id']} found that {before[0]['id']}, an earlier round of this "
+                    f"change, does not hold; hansa merge {tid} waits for a verification that holds) · "
+                    f'hansa retry {tid} "what to change" · hansa merge {tid} --despite-check')
+    if verdict in ("does not hold", "unsure"):
+        return _verification_next(m, desk.meta(v["task"]))
+    if not m.get("commits"):
+        return f'hansa retry {tid} "what to change" · hansa close {tid} to close it'
+    if chk and not chk["ok"]:
+        if check_next := interruption_next(s, m, chk):
+            return check_next
+        if machine_hint(chk):
+            return (f"{recheck_step(chk, tid)} (runs the check again and merges if it passes) · "
+                    f'hansa retry {tid} "make the check pass: ..." · hansa merge {tid} --despite-check')
+        return f'hansa retry {tid} "make the check pass: ..." · hansa diff {tid} · hansa merge {tid} --despite-check'
+
+    if verdict in HOLDING_VERDICTS:
+        review = f"hansa merge {tid}"
+    else:
+        review = f"hansa diff {tid} --stat, then hansa verify {tid}"
+        repo = s["lanes"].get(m.get("lane"), {}).get("repo")
+        if not repo or not release_files_touched(repo, m, s)[0]:
+            review += f" (code or tests) or hansa merge {tid} (text only)"
+    return f'{review} · hansa retry {tid} "what to change"'
 
 
 def merge_served_lanes(s: dict, name: str) -> list:
@@ -2473,11 +2508,10 @@ def lane_check_repetition(ln: dict, merge_command: str) -> list:
 def lane_release_counts(tasks: list, ln: dict) -> list:
     if not ln.get("release_files"):
         return []
-    from .cli import _files_changed  # cli imports views; read the files as merge's check does when explain is called
     since = time.time() - 14 * 86400
     recent = [m for m in tasks if m.get("state") == "merged" and m.get("merged", 0) >= since]
     try:
-        touched = [release_files_in(_files_changed(Path(ln["repo"]).expanduser(), m), ln["release_files"])
+        touched = [release_files_in(files_changed(Path(ln["repo"]).expanduser(), m), ln["release_files"])
                    for m in recent]
     except (OSError, RuntimeError) as error:
         reason = (error.strerror or "repository unavailable") if isinstance(error, OSError) else "git failed"
