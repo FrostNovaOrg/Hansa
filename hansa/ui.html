@@ -1710,6 +1710,9 @@ const serverMessagesZh = {
   task_prior:v => `先前由 ${v.provider} 运行：${reasonText(v.reason)}` + (v.kind === "credit" ? "（余额不足，不计尝试次数）"
     : v.kind === "limit" ? `（达到用量上限，${v.counted ? "计入" : "不计"}尝试次数）` : v.kind === "killed" ? "；未保留报告" : ""),
   release_lost:() => "hansa serve 在发布启动时停止，无法确认命令是否运行；请运行 hansa up，查看输出（hansa release），需要时重新请求并答复",
+  release_start:v => `无法启动，程序报告：“${v.reason.text}”；请修复后重新请求发布并答复`,
+  release_interrupted:() => "发布中断，没有退出码；请确认后台在运行（hansa up），检查发布结果后重新请求并答复",
+  release_limit:v => (v.target ? `达到发布目标 ${v.target} 的运行时限` : "达到工作线的运行时限") + `（${v.minutes} 分钟）；请检查发布结果和时限后重新请求并答复`,
   place_desk:() => "工作台文件夹", place_temporary:() => "运行的临时文件夹", place_serve_tmp:() => "hansa serve 的 TMPDIR", place_lane_tmp:() => "工作线命令的 TMPDIR",
   place_lane:v => `工作线 ${v.lane} 的${v.kind === "repository" ? "仓库" : "工作树"}`,
   claude_missing:() => "找不到 claude；请安装 Claude Code 或设置 HANSA_CLAUDE",
@@ -1735,7 +1738,6 @@ const serverMessagesZh = {
   task_start:v => `无法开始：${reasonText(v.reason)}`,
   setup_start:v => `工作线的准备命令无法运行：${reasonText(v.reason)}；请检查运行环境（hansa explain server）`,
   sandbox_start:v => `沙箱无法启动，程序报告：“${messageText(v.reason)}”；请修复后重启 hansa serve`,
-  attachment_missing:v => `附件 ${v.path} 已不存在`,
   cancelled:() => "已取消", cancelled_before_start:() => "开始前已取消",
   missing_provider:() => "设置中没有这家服务商", no_endpoint:() => "没有接口地址", no_key:() => "没有密钥",
   credit_low:() => "余额不足", no_answer:() => "没有收到答复", not_logged_in:() => "尚未登录；请运行 /login",

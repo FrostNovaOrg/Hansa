@@ -306,12 +306,12 @@ def _item(desk: Desk, e: dict, me=None):
         except SystemExit:
             return None
         if kind in ("task_finished", "task_checked"):
-            from .run import verification_takes_over
+            from .run import is_verification_refusal, verification_takes_over
             if m.get("verify_after") and (m.get("state") in ("queued", "running") or verification_takes_over(m)):
                 return None
             # A refusal has its own completion event: an older event read during the error write
             # must not post the same line before that event arrives.
-            if m.get("verify_after_error") and not e.get("verification_error"):
+            if m.get("verify_after_error") and not is_verification_refusal(e):
                 return None
         if kind == "task_finished" and e.get("state") in ("checking", "queued"):
             return None

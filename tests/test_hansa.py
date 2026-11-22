@@ -144,6 +144,65 @@ def unix_sockets_refused() -> str:
 NEED_UNIX_SOCKETS = ("HANSA_TESTS_NEED_UNIX_SOCKETS", "Unix sockets must work")
 
 
+@functools.lru_cache(maxsize=None)
+def processes_refused() -> str:
+    """Why this process cannot read the process list the way hansa reads it here, or "" where it can; probed once.
+    It looks, as hansa does (run.pids_with_arg), for a word no process has, through every process of this
+    account: macOS's sandbox lets a command read the arguments of only the processes it started itself, and
+    a Linux sandbox may hide /proc. Only hansa's own CannotLook counts; any other error is raised."""
+    from hansa import run
+    try:
+        run.pids_with_arg(f"hansa-tests-no-process-has-this-{os.getpid()}-{time.time_ns()}")
+    except run.CannotLook as e:
+        return f"cannot read the process list here ({e}; a sandbox refuses to)"
+    return ""
+
+
+# A waiting helper whose desk shows hansa failing to look for a task's or a release's process (lookup_failing):
+# if processes_refused() says why, skip_in_sandbox(self, why, *NEED_PROCESSES) at once (skip_where_processes_refused),
+# rather than wait out its timeout. With HANSA_TESTS_NEED_PROCESSES=1 (as on GitHub's machines, where the list can be read) it fails.
+NEED_PROCESSES = ("HANSA_TESTS_NEED_PROCESSES", "the process list must be readable")
+
+
+def lookup_failing(record) -> bool:
+    """Whether a task's or a release's record shows hansa failing to look for its process: its worker's or
+    check's (or the release's own) lookup_failing_since, or its merge check's."""
+    if not isinstance(record, dict):
+        return False
+    merge_check = record.get("merge_check")
+    return bool(record.get("lookup_failing_since")
+                or isinstance(merge_check, dict) and merge_check.get("lookup_failing_since"))
+
+
+def waited_desks(desk, what) -> list:
+    """The desks a waiting helper's function (`what`) waits on, whose tasks and releases it watches for a failing
+    lookup: the test's own (`desk`), and any other desk the function names, itself or as its dispatcher's (what
+    it closes over)."""
+    desks = [desk]
+    for cell in getattr(what, "__closure__", None) or ():
+        try:
+            value = cell.cell_contents
+        except ValueError:  # not yet bound
+            continue
+        for x in (value, getattr(value, "desk", None)):
+            if isinstance(x, Desk) and all(x is not y and getattr(y, "root", None) != x.root for y in desks):
+                desks.append(x)
+    return desks
+
+
+def skip_where_processes_refused(test, *desks):
+    """What each waiting helper asks on every look: when a task or a release of a desk it waits on shows the
+    lookup failing (lookup_failing; the one it waits for, or one it waits behind, as a queued task waits for
+    its lane) and processes_refused() confirms that this process cannot read the list, skip the test with the
+    reason, or fail it where HANSA_TESTS_NEED_PROCESSES=1. Otherwise nothing: a real hang still waits out the
+    helper's timeout."""
+    from hansa import release
+    if any(lookup_failing(x) for desk in desks for x in (*desk.tasks(), *release.releases(desk))):
+        why = processes_refused()
+        if why:
+            skip_in_sandbox(test, why, *NEED_PROCESSES)
+
+
 # What Claude Code writes when a worker starts work in the background: the tool result's text and the row's
 # toolUseResult, used to pair background launches with completion notices.
 BG_SHAPES = r'''
@@ -7242,6 +7301,7 @@ class DeskTest(unittest.TestCase):
             d.tick()
             if self.desk.meta(tid)["state"] not in ("queued", "running"):
                 return self.desk.meta(tid)
+            skip_where_processes_refused(self, self.desk)
             time.sleep(0.1)
         self.fail(f"{tid} did not finish: {self.desk.meta(tid)}")
 
@@ -16793,6 +16853,7 @@ def save():'''))
             d.tick()
             if self.desk.meta(tid)["state"] != "merging":
                 return self.desk.meta(tid)
+            skip_where_processes_refused(self, self.desk)
             time.sleep(0.1)
         self.fail(f"{tid}'s merge check did not end: {self.desk.meta(tid)}")
 
@@ -21223,6 +21284,7 @@ def save():'''))
         m = self.settle(d, tid)
         self.assertEqual(m["state"], "failed", m)
         self.assertIn("setup command failed (exit 3)", m["error"])
+        self.assert_page_code(m["error"], "setup_failed", exit="3", task=tid)
         self.assertEqual(self.srt_calls()[-1]["stdout"], "pipe")  # read into the log by a process outside srt
         self.assertIn("registry: API Error: 429", views.show_text(self.desk, tid))
         self.assertFalse(provider_problem(self.desk, self.desk.settings(), "claude"))  # not the provider's quota
@@ -21636,6 +21698,7 @@ def save():'''))
             m = desk.meta(tid)
             if m["state"] not in ("queued", "running", "merging"):
                 return m
+            skip_where_processes_refused(self, desk)
             time.sleep(.05)
         self.fail(f"run did not end: {desk.meta(tid)}")
 
@@ -22433,6 +22496,8 @@ def save():'''))
             rc = proc.wait(timeout=20)
             m = run.finish(desk, tid, rc)
             self.assertEqual((rc, m["state"], m["error"], m["attempts"]), (-9, "failed", "error: no output (exit -9)", []))
+            self.assert_page_code(m["error"], "program_error", reason="no_output")
+            self.assert_page_code(m["error"].removeprefix("error: "), "no_output", exit="-9")
             self.assertFalse((root / "count").exists())  # the worker never started
 
         def setup_unfinished(n):
@@ -25176,6 +25241,115 @@ def save():'''))
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "mimo"), "")
         self.assertEqual(self.events("provider_rested"), [])
 
+    def provider_result_run(self, *, provider="kimi", env=None, code=1):
+        from hansa import run
+        s = self.connection_settings()
+        s["lanes"]["a"].update(providers=[provider], env=env or {"FAKE_BADKEY_ON_COMPAT": "1"})
+        self.assertEqual(self.desk.save_settings(s), [])
+        tid = self.desk.new_task("Add hello.txt", lane="a")
+        proc = run.start(self.desk, tid, "a", provider)
+        self.assertEqual(proc.wait(timeout=60), code)
+        return tid
+
+    def assert_stale_provider_result(self, tid, provider, why, *, attempt_kind=None, tries=1):
+        from hansa import rests, run
+        before = self.desk.provider_state()
+        shared = rests.read()
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual(m["state"], "queued")
+        [attempt] = m["attempts"]
+        self.assertEqual((attempt["provider"], attempt.get("kind"), run.tries_used([attempt])),
+                         (provider, attempt_kind, tries))
+        self.assertIn(why, attempt["error"])
+        self.assertIn(why, views.show_text(self.desk, tid))
+        page = views.task_page(self.desk, tid)
+        self.assertIn(why, page["meta"]["attempts"][0]["error"])
+        status = views.status(self.desk)
+        [row] = [p for p in status["providers"] if p["name"] == provider]
+        [waiting] = [task for task in status["queued"] if task["id"] == tid]
+        with self.subTest(output="provider state"):
+            self.assertEqual(self.desk.provider_state(), before)
+        with self.subTest(output="shared rests"):
+            self.assertEqual(rests.read(), shared)
+        with self.subTest(output="provider status"):
+            self.assertEqual(row["problem"], "")
+            self.assertRegex(views.status_text(status), rf"(?m)^  {provider}\s+compatible .* ready$")
+            self.assertIn("now: ready", views.explain_text(self.desk, "provider", provider))
+        with self.subTest(output="waiting task"):
+            self.assertEqual(waiting["waiting_code"], "ready")
+        with self.subTest(output="rest notices"):
+            for event in ("provider_rested", "provider_model", "provider_credit"):
+                self.assertEqual(self.events(event), [])
+        return m
+
+    def test_an_old_key_rejection_does_not_rest_a_replacement_key(self):
+        tid = self.provider_result_run()
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_stale_provider_result(tid, "kimi", "key rejected")
+
+    def test_an_old_key_rejection_does_not_rest_a_replacement_endpoint(self):
+        tid = self.provider_result_run()
+        s = self.desk.settings()
+        s["providers"]["kimi"]["base_url"] = "https://replacement.example.test/anthropic"
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assert_stale_provider_result(tid, "kimi", "key rejected")
+
+    def test_an_old_key_rejection_does_not_rest_entries_using_the_replacement_key(self):
+        tid = self.provider_result_run(provider="kimi-two")
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_stale_provider_result(tid, "kimi-two", "key rejected")
+        self.assertEqual(provider_problem(self.desk, self.desk.settings(), "kimi"), "")
+
+    def assert_provider_rests_after_rejection(self, tid):
+        from hansa import run
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual(m["state"], "queued")
+        self.assertIn("key rejected", m["attempts"][0]["error"])
+        self.assertIn("key rejected", provider_problem(self.desk, self.desk.settings(), "kimi"))
+        [rest] = self.events("provider_rested")
+        self.assertIn(tid, rest["tasks"])
+
+    def test_key_rejection_still_rests_an_unchanged_provider(self):
+        self.assert_provider_rests_after_rejection(self.provider_result_run())
+
+    def test_key_rejection_from_a_run_without_a_stamp_still_rests_the_provider(self):
+        tid = self.provider_result_run()
+        meta = self.desk.meta(tid)
+        meta.pop("provider_stamp", None)
+        write_json(self.desk.tasks_dir / tid / "meta.json", meta)
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_provider_rests_after_rejection(tid)
+
+    def test_an_old_usage_limit_does_not_rest_a_replacement_key(self):
+        tid = self.provider_result_run(env={"FAKE_QUOTA_ON_COMPAT": "1"})
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        m = self.assert_stale_provider_result(tid, "kimi", "out of quota", attempt_kind="limit", tries=0)
+        self.assertIsNone(m["attempts"][0]["rest_until"])
+
+    def test_an_old_unknown_model_result_does_not_rest_a_replacement_key(self):
+        tid = self.provider_result_run(env={"FAKE_NET": f"model:1:{self.tmp / 'starts'}", "FAKE_NET_NO_COMMIT": "1"})
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_stale_provider_result(tid, "kimi", "does not know model k2", attempt_kind="model", tries=0)
+
+    def test_an_old_network_error_does_not_mark_a_replacement_endpoint_unreachable(self):
+        tid = self.provider_result_run(env={"FAKE_NET": f"econnreset:1:{self.tmp / 'starts'}",
+                                            "FAKE_NET_NO_COMMIT": "1"})
+        s = self.desk.settings()
+        s["providers"]["kimi"]["base_url"] = "https://replacement.example.test/anthropic"
+        self.assertEqual(self.desk.save_settings(s), [])
+        m = self.assert_stale_provider_result(tid, "kimi", "Connection dropped", attempt_kind="network")
+        self.assertIn("queued again", m["error"])
+        self.assertNotIn("waits until", m["error"])
+
+    def test_an_old_success_does_not_clear_the_replacement_keys_rest_tracking(self):
+        from hansa import run
+        tid = self.provider_result_run(env={"FAKE_NET": f"plain:0:{self.tmp / 'starts'}"}, code=0)
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.desk.set_provider_state("kimi", quota_probe_ok=time.time(), rest_notice_reason="out of quota")
+        before = self.desk.provider_state()
+        self.assertEqual(run.finish(self.desk, tid, 0)["state"], "done")
+        self.assertEqual(self.desk.provider_state(), before)
+
     def test_not_logged_in_rests_provider_until_a_check_answers(self):
         from hansa import run
         s = self.desk.settings()
@@ -27454,11 +27628,13 @@ def save():'''))
         return [json.loads(r["line"])["message"]["content"] for r in rows if r["socket"] == sock]
 
     def soon(self, what, timeout=120):
+        desks = waited_desks(self.desk, what)
         end = time.time() + timeout
         while time.time() < end:
             got = what()
             if got:
                 return got
+            skip_where_processes_refused(self, *desks)
             time.sleep(0.1)
         self.fail(f"not within {timeout} s: {what()!r}")
 
@@ -27797,6 +27973,88 @@ def save():'''))
         pos = notify.log_end(self.desk)
         Dispatcher(self.desk).recover_ends()
         self.assertEqual(notify.log_end(self.desk), pos)
+
+    def test_startup_recovers_a_verification_queue_refusal_once(self):
+        from hansa import alert, desk
+
+        def checked(title, *, verify=False, finished=None):
+            tid = self.desk.new_task(title, lane="a")
+            check = {"ok": True, "exit": 0, "note": ""}
+            finished = now() if finished is None else finished
+            self.desk.update(tid, state="done", commits=1, finished=finished, check=check,
+                             verify_after={"lane": "", "effort": "", "note": ""} if verify else None)
+            self.desk.event("task_checked", ts=finished, task=tid, **check)
+            return tid
+
+        pos = notify.log_end(self.desk)
+        alert.unheard_check(self.desk)  # start looking before the checks and refusals
+        interrupted = checked("Interrupted verification refusal", verify=True, finished=now() - 3660)
+        written = checked("Written verification refusal", verify=True)
+        plain = checked("Checked without a refusal")
+        reason = "verification lane is unavailable"
+        append = desk.append_event
+
+        def fail_one_append(path, line):
+            event = json.loads(line)
+            if event.get("task") == interrupted and event.get("verification_error"):
+                raise OSError(errno.ENOSPC, "event log full")
+            append(path, line)
+
+        refused_at = now()
+        with unittest.mock.patch.object(cli, "queue_verification", side_effect=ValueError(reason)), \
+                unittest.mock.patch.object(time, "time", return_value=refused_at):
+            Dispatcher(self.desk).verify_after(written)
+            with unittest.mock.patch.object(desk, "append_event", side_effect=fail_one_append), \
+                    self.assertRaises(OSError) as failed:
+                Dispatcher(self.desk).verify_after(interrupted)
+        self.assertEqual(failed.exception.errno, errno.ENOSPC)
+        self.assertEqual(self.desk.meta(interrupted)["verify_after_error"], reason)
+        self.assertEqual([e["task"] for e in self.events("task_finished")], [written])
+
+        me = {"key": "probe", "session": None}
+        before, after_write = notify.read_log(self.desk, pos)
+        before_items = notify.items_for(self.desk, before, me)
+        before_waits = alert.unheard_check(self.desk)["waits"]
+        Dispatcher(Desk(self.desk.root)).recover_ends()
+        first, after_first = notify.read_log(self.desk, after_write)
+        first_items = notify.items_for(self.desk, first, me)
+        first_waits = alert.unheard_check(self.desk)["waits"]
+        Dispatcher(Desk(self.desk.root)).recover_ends()
+        second, _ = notify.read_log(self.desk, after_first)
+        second_items = notify.items_for(self.desk, second, me)
+        refusal = "verification could not be queued"
+
+        old = {"key": "4242-0123abcd", "session": None, "uid": os.getuid(), "pos": pos,
+               "seen": now() - 1, "ended": now() - 1}
+        notify._write_record(self.desk, old["key"], old)
+        catch_up = notify.handle(self.desk, {
+            "op": "start", "me": {**me, "key": "5252-0123abcd", "uid": os.getuid()}})["summary_items"]
+
+        with self.subTest(case="failed append after task_checked"):
+            self.assertEqual([(e["event"], e["task"], e["ts"], e.get("verification_error")) for e in first],
+                             [("task_finished", interrupted, refused_at, reason)])
+            [item] = first_items
+            self.assertEqual((item["key"], item["review"]), (["task", interrupted], interrupted))
+            self.assertIn(refusal, item["line"])
+            self.assertIn(reason, item["line"])
+            self.assertEqual(first_waits[f"task {interrupted}"]["event"], first[0])
+        with self.subTest(case="two recoveries"):
+            self.assertEqual(second, [])
+            self.assertEqual([item["key"] for item in before_items + first_items + second_items].count(
+                ["task", interrupted]), 1)
+            self.assertEqual(catch_up, before_items + first_items)
+        with self.subTest(case="refusal already written"):
+            [item] = [x for x in before_items if x["key"] == ["task", written]]
+            self.assertIn(refusal, item["line"])
+            self.assertIn(reason, before_waits[f"task {written}"]["line"])
+            self.assertNotIn(written, [e["task"] for e in first + second])
+        with self.subTest(case="checked without refusal"):
+            [item] = [x for x in before_items if x["key"] == ["task", plain]]
+            self.assertIn("check passed", item["line"])
+            self.assertNotIn(refusal, item["line"])
+            self.assertEqual(before_waits[f"task {plain}"]["event"]["event"], "task_checked")
+            self.assertNotIn(plain, [e["task"] for e in first + second])
+        self.assertNotIn(f"task {interrupted}", before_waits)
 
     def test_startup_preserves_merge_events_rounded_before_the_saved_time(self):
         self.desk.pause("hold queued work")
@@ -41351,6 +41609,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual((m["state"], m.get("phase")), ("failed", ""), m)
         self.assertTrue(m["error"].startswith("stopped at the ceiling of 240 minutes"), m["error"])
         self.assertIn("report was written after the stop", m["error"])
+        self.assert_page_code(m["error"], "task_ceiling_reported", count="240", unit="minutes")
         self.assertEqual((self.desk.tasks_dir / m["id"] / "result.md").read_text(), report + "\n")
         self.assertEqual(m["files"], ["partial.txt"])  # its work is committed as before
         self.assertIsNone(m.get("check"))
@@ -41413,6 +41672,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                                                  "FAKE_RESUME_EMPTY": "1"})
         self.assertEqual((m["state"], m["verdict"]), ("failed", ""), m)
         self.assertEqual(m["error"], f"stopped at the ceiling of 240 minutes: {run.CEILING}")
+        self.assert_page_code(m["error"], "task_ceiling", count="240", unit="minutes")
         self.assertIn("VERDICT: holds", (self.desk.tasks_dir / m["id"] / "result.md").read_text())
 
     def test_a_continuation_that_gives_no_report_ends_the_task_as_a_stop_at_the_ceiling(self):
@@ -41458,6 +41718,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(m["state"], "failed", m)
         self.assertTrue(m["error"].startswith("stopped at the ceiling of 240 minutes"), m["error"])
         self.assertIn(f"not written in the {run.WRAP_UP_MIN} minutes given after the stop", m["error"])
+        self.assert_page_code(m["error"], "task_ceiling_unreported", count="240", unit="minutes",
+                              given=str(run.WRAP_UP_MIN))
         self.assertTrue((self.desk.tasks_dir / m["id"] / "result.md").read_text().startswith(run.STOPPED_NOTE))
         self.assertNotIn("writing its report", views.show_text(self.desk, m["id"]))
 
@@ -41467,6 +41729,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 main(["--desk", str(self.desk.root), "cancel", tid])
         m, calls = self.ceiling_run(env={"FAKE_RESUME_HANG": str(self.tmp / "hang")}, during=cancel)
         self.assertEqual((m["state"], m["error"], len(calls)), ("cancelled", "cancelled", 1), m)
+        self.assert_page_code(m["error"], "cancelled")
 
     def test_a_restarted_server_keeps_the_continuations_deadline_and_never_continues_twice(self):
         from hansa import run
@@ -41518,6 +41781,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual((m["state"], m.get("phase")), ("failed", ""), m)
         self.assertTrue(m["error"].startswith("stopped at the ceiling of 200 turns"), m["error"])
         self.assertIn("report was written after the stop", m["error"])
+        self.assert_page_code(m["error"], "task_ceiling_reported", count="200", unit="turns")
         self.assertEqual((self.desk.tasks_dir / m["id"] / "result.md").read_text(),
                          "Report after the resume: the suite passes.\n")
         self.assertIsNone(m.get("check"))
@@ -41537,6 +41801,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             m, calls = self.turns_run(env={"FAKE_RESUME_FAIL": "1", "FAKE_RESUME_FAIL_ROWS": "1"})
             self.assertEqual(len(calls), 1)
             self.assertEqual((m["state"], m["error"]), ("failed", f"stopped at the ceiling of 200 turns: {run.CEILING}"))
+            self.assert_page_code(m["error"], "task_ceiling", count="200", unit="turns")
             text = (self.desk.tasks_dir / m["id"] / "result.md").read_text()
             self.assertTrue(text.startswith(run.STOPPED_NOTE + "Opening the list page."), text)
             self.assertNotIn("Half a report", text)
@@ -41584,6 +41849,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(m["state"], "failed", m)
         self.assertTrue(m["error"].startswith("stopped at the ceiling of 200 turns"), m["error"])
         self.assertIn(f"not written in the {run.WRAP_UP_MIN} minutes given after the stop", m["error"])
+        self.assert_page_code(m["error"], "task_ceiling_unreported", count="200", unit="turns",
+                              given=str(run.WRAP_UP_MIN))
         self.assertFalse(m.get("timed_out"))
 
     def test_the_page_says_a_run_is_writing_its_report_after_either_ceiling(self):
@@ -49100,6 +49367,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             r = release.get(self.desk, rid)
             if r["state"] not in ("approved", "starting", "running"):
                 return r
+            skip_where_processes_refused(self, self.desk)
             time.sleep(0.1)
         self.fail(f"release #{rid} did not end: {release.get(self.desk, rid)}")
 
@@ -49275,6 +49543,56 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.hansa("release", "a")
         self.assertEqual(release.get(self.desk, 5)["void"], "replaced by release #6")
         self.assertEqual(len(notify.items_for(self.desk, self.events("release_void"), {"key": "k", "session": None})), 4)
+
+    def stale_release_views(self, rid) -> dict:
+        """What each way of showing a waiting release says of release #rid."""
+        st = json.loads(self.hansa("status", "--json"))
+        row = next(r for r in st["releases"] if r["id"] == rid)
+        mine = lambda text: "\n".join(x for x in text.splitlines() if f"#{rid} " in x)
+        return {"hansa release": mine(self.hansa("release")),
+                "hansa release --show": self.hansa("release", "--show", str(rid)).splitlines()[0],
+                "hansa status": mine(self.hansa("status")),
+                "hansa status --json": row["what"],
+                "hansa explain lane": next(x for x in self.hansa("explain", "lane", "a").splitlines()
+                                           if "last request" in x),
+                "moved": row.get("moved")}
+
+    def test_a_waiting_release_that_can_no_longer_go_out_says_so_everywhere_and_gets_no_code(self):
+        from hansa import alert, release
+        out = self.alert_fake()
+        self.with_release("true")
+        # still good: every view says it waits, and its alert goes out with a code
+        self.hansa("release", "a")
+        seen = self.stale_release_views(1)
+        self.assertEqual(seen.pop("moved"), "")
+        for view, text in seen.items():
+            with self.subTest(good=view):
+                self.assertIn("waiting for the principal's yes", text)
+                self.assertNotIn("can no longer go out", text)
+        with unittest.mock.patch.object(release, "new_code", wraps=release.new_code) as make:
+            self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+        make.assert_called_once_with(self.desk, 1)
+        self.assertIn("release #1 (lane a, target default) · code ", self.alerted(out)[-1]["text"])
+        # the base moved: every view gives stale_both's reason and says to ask again; no alert, no code
+        self.hansa("release", "a")  # replaces #1
+        self.commit_in_repo("b.txt", "b\n")
+        why = release.stale(self.desk, self.desk.settings(), release.get(self.desk, 2))
+        self.assertIn("main moved since it was asked", why)
+        seen = self.stale_release_views(2)
+        self.assertEqual(seen.pop("moved"), why)
+        for view, text in seen.items():
+            with self.subTest(stale=view):
+                self.assertIn(f"can no longer go out: {why}", text)
+                self.assertIn("ask again", text)
+                self.assertNotIn("waiting for the principal's yes", text)
+        sent = len(self.alerted(out))
+        self.assertEqual([x["release"] for x in alert.queued(self.desk) if x["kind"] == "release_waiting"], [2])
+        with unittest.mock.patch.object(release, "new_code", wraps=release.new_code) as make:
+            alert.send_due(self.desk, gather=0)
+        make.assert_not_called()
+        self.assertEqual([x["kind"] for x in self.alerted(out)[sent:]], ["release_ended"])  # #1 replaced; #2 not sent
+        r = release.get(self.desk, 2)
+        self.assertEqual((r["state"], r.get("code")), ("waiting", None))  # only the principal's answer voids it
 
     def test_release_word_refusal_points_to_the_principals_lane_exception_or_removal(self):
         self.with_release("true")
@@ -53570,7 +53888,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         [row] = views.status(self.desk)["releases"]
         self.assertIn("main moved since it was asked", row["moved"])
         self.assertIn("main 在请求之后动了", row["moved_zh"])
-        self.assertEqual(row["what_zh"], "等你在网页上点头")
+        self.assertEqual(row["what_zh"], f"已不能发出：{row['moved_zh']}；现在点头只会让它作废，需要重新请求")
         r = release.get(self.desk, 1)
         release.answer(self.desk, 1, True, "", r["commit"], r["command"])
         [row] = views.status(self.desk)["releases"]
@@ -57711,7 +58029,7 @@ else if (ask === "task-steps")'''))
             ("the provider was overloaded (HTTP 529)", "服务商过载"),
             ("the provider had a server error (HTTP 502)", "服务器错误"),
             ("the connection to the provider failed (ECONNRESET)", "连接服务商失败"),
-            ("could not start: its attachment /example/note <&> is gone", "/example/note <&>"),
+            ("could not start: [Errno 2] No such file or directory: '/example/note <&>'", "/example/note <&>"),
             ("could not start: the lane's setup could not run: bwrap: denied", "准备命令无法运行"),
             ("its repository folder /example/repo <&> is gone (moved or removed)", "仓库文件夹"),
             ("git cannot prepare its worktree /example/tree <&>: fatal: not a repository", "工作树"),
@@ -57736,6 +58054,269 @@ else if (ask === "task-steps")'''))
                     self.assertNotEqual(record["code"], "unknown")
                     self.assertIn(zh, text) if language == "zh" else self.assertEqual(raw, text)
                     self.assertNotIn("undefined", text)
+
+    def assert_page_code(self, text, code, *, codex=False, **values):
+        """What the page makes of a sentence hansa wrote (page_messages.describe): the code its words are chosen by,
+        and the values they hold. A prefix's reason is compared by its code."""
+        from hansa import page_messages as pm
+        got = pm.describe(text, codex=codex)
+        self.assertEqual(got["code"], code, text)
+        for key, want in values.items():
+            value = got["values"][key]
+            self.assertEqual(value["code"] if isinstance(value, dict) else value, want, (key, text))
+        return got
+
+    # Sentences page_messages decodes that only a whole worker run writes (run.finish): each is tied to its producer
+    # by assert_page_code in the test that runs one, named here.
+    PAGE_CODES_TIED_IN_RUNS = {
+        "cancelled": "test_a_cancel_while_the_run_writes_its_report_cancels_it",
+        "setup_failed": "test_a_failing_setup_fails_the_task_with_its_output_and_never_holds_up_the_server",
+        "task_ceiling": "test_a_verifier_whose_continuation_writes_nothing_has_no_verdict_from_before_the_stop",
+        "task_ceiling_reported": "test_a_worker_stopped_at_the_ceiling_writes_its_report_after_the_stop",
+        "task_ceiling_unreported": "test_a_continuation_that_runs_out_of_its_minutes_is_stopped_and_says_so",
+        "program_error": "test_a_run_the_system_killed_is_queued_again_once_by_the_rule_table",
+        "no_output": "test_a_run_the_system_killed_is_queued_again_once_by_the_rule_table",
+    }
+
+    def test_page_messages_are_tied_to_the_sentences_hansa_writes(self):
+        """Every exact sentence, prefix and pattern of page_messages, as the code that writes it writes it: a
+        rewording there fails here, rather than the Chinese page falling back to English unnoticed."""
+        from hansa import page_messages as pm, plugin, run, release, alert, notify, desk as desk_module
+        records = []
+
+        def tie(text, code, **values):
+            records.append(self.assert_page_code(text, code, **values))
+
+        # the claude hansa runs, and the mod's preparation (plugin.plan), each step failing in turn
+        with unittest.mock.patch.object(desk_module, "program_candidates", return_value=[]):
+            with self.assertRaises(RuntimeError) as raised:
+                desk_module.claude_bin({"PATH": ""})
+        tie(str(raised.exception), "claude_missing")
+        new, mod_dir = ".".join(str(x + 1) for x in plugin.MOD_NEEDS), self.tmp / "mod <&>"
+
+        def plan(**patches):
+            with contextlib.ExitStack() as stack:
+                for name, how in patches.items():
+                    stack.enter_context(unittest.mock.patch.object(plugin, name, **how))
+                return plugin.plan(self.desk, str(self.tmp / "claude"))["why"]
+        tie(plan(version={"side_effect": OSError("bad executable")}), "mod_version", said="OSError: bad executable")
+        tie(plan(version={"return_value": ""}), "mod_version_unknown")
+        tie(plan(version={"return_value": "0.0.1"}), "mod_old", version="0.0.1",
+            needs=".".join(map(str, plugin.NEEDS)))
+        tie(plan(version={"return_value": new}, home={"side_effect": KeyError("home")}), "mod_home",
+            said="KeyError: 'home'")
+        tie(plan(version={"return_value": new}, home={"return_value": mod_dir},
+                 mkdir_private={"side_effect": OSError("read only")}), "mod_mkdir", path=str(mod_dir),
+            said="OSError: read only")
+        tie(plan(version={"return_value": new}, home={"return_value": mod_dir}, mkdir_private={},
+                 folder_problem={"return_value": f"{mod_dir} is writable by others"}), "mod_folder",
+            path=f"{mod_dir} is writable by others")
+        tie(plan(version={"return_value": new}, home={"return_value": mod_dir}, mkdir_private={},
+                 folder_problem={"return_value": ""}, copy={"side_effect": OSError("disk full")}), "mod_copy",
+            path=str(mod_dir), said="OSError: disk full")
+
+        # a provider's problem (provider_problem), its run's ending (unusable_reason, network_reason, model_text)
+        s = self.desk.settings()
+        tie(run.provider_problem(self.desk, s, "nowhere"), "missing_provider")
+        s["providers"]["mimo"] = {"kind": "compatible", "model": "mimo-x", "effort": ""}
+        tie(run.provider_problem(self.desk, s, "mimo"), "no_endpoint")
+        s["providers"]["mimo"]["base_url"] = "https://example.invalid"
+        tie(run.provider_problem(self.desk, s, "mimo"), "no_key")
+        tie(run.unusable_reason({"is_error": True, "api_error_status": 402}, "")[1], "credit_low")
+        tie(run.unusable_reason({"is_error": True, "result": "Not logged in · Please run /login"}, "")[1],
+            "not_logged_in")
+        tie(run.unusable_reason({"is_error": True, "api_error_status": 429}, "")[1], "provider_quota",
+            said="HTTP 429", detail=None)
+        tie(run.unusable_reason({"is_error": True, "api_error_status": 401}, "")[1], "provider_key",
+            said="HTTP 401", detail=None)
+        records.append(self.assert_page_code(
+            run.unusable_reason({"is_error": True, "api_error_status": 401}, "", codex=True)[1], "codex_not_logged_in",
+            codex=True, status="401"))
+        tie(run.network_reason({"is_error": True, "api_error_status": 529}, ""), "provider_overloaded", said="HTTP 529")
+        tie(run.network_reason({"is_error": True, "api_error_status": 502}, ""), "provider_server", said="HTTP 502")
+        tie(run.network_reason({"is_error": True, "result": "API Error: ECONNRESET"}, ""), "provider_network",
+            said="ECONNRESET")
+        tie(run.model_text("gone-model <&>"), "provider_model", model="gone-model <&>")
+
+        # a provider check (check_provider) of each ending, with the program's answer given
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.desk.write_key("mimo", "sk-test-ping-0001")
+
+        def check(answer=None, **how):
+            with unittest.mock.patch.object(run.subprocess, "run", **how) if how else \
+                    unittest.mock.patch.object(run.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+                        argv, 1, json.dumps(answer) if answer else "", "")):
+                return run.check_provider(self.desk, "mimo")["detail"]
+        tie(check(), "no_answer")
+        tie(check(side_effect=subprocess.TimeoutExpired("claude", 90)), "provider_timeout", seconds="90")
+        tie(check({"subtype": "error_max_turns", "stop_reason": "tool_use", "terminal_reason": "max_turns",
+                   "modelUsage": {"mimo-x": {}}}), "provider_turn_limit", models="mimo-x")
+        tie(check({"is_error": True, "api_error_status": 429, "result": '{"message": "slow down <&>"}'}),
+            "provider_quota", said="HTTP 429", detail="slow down <&>")
+        tie(check({"is_error": True, "api_error_status": 401, "result": '{"message": "bad key <&>"}'}),
+            "provider_key", said="HTTP 401", detail="bad key <&>")
+
+        # a task's start: cancelled meanwhile, or not started (not_started), the lane's repository or worktree
+        tid = self.desk.new_task("Add hello.txt")
+        self.desk.update(tid, cancel=True)
+        self.assertTrue(run.cancelled_before_start(self.desk, tid))
+        tie(self.desk.meta(tid)["error"], "cancelled_before_start")
+        tid = self.desk.new_task("Add hello.txt")
+        run.not_started(self.desk, tid, FileNotFoundError(2, "No such file or directory", "/example/tool <&>"))
+        tie(self.desk.meta(tid)["error"], "task_start", reason="unknown")
+        tid = self.desk.new_task("Add hello.txt")
+        run.not_started(self.desk, tid, run.SrtCannotRun("bwrap: denied"))
+        tie(self.desk.meta(tid)["error"], "task_start", reason="setup_start")
+        tie(str(run.SandboxRefused("sandbox_apply: Invalid argument")), "sandbox_start", reason="unknown")
+        tid, gone = self.desk.new_task("Add hello.txt"), self.tmp / "gone <&>"
+        moved = self.desk.settings()
+        moved["lanes"]["a"]["repo"] = str(gone)
+        with unittest.mock.patch.object(self.desk, "settings", return_value=moved), \
+                self.assertRaises(run.LaneCannotStart) as raised:
+            run.start(self.desk, tid, "a", "claude")
+        tie(str(raised.exception), "repository_missing", path=str(gone))
+        tree = self.tmp / "tree <&>"
+        tree.mkdir()
+        (tree / ".git").write_text("gitdir: /example\n")
+        with unittest.mock.patch.object(run, "check_git_file"), \
+                unittest.mock.patch.object(run, "clear_repos_inside", side_effect=RuntimeError("fatal: not a repository")), \
+                self.assertRaises(run.LaneCannotStart) as raised:
+            run.ready_worktree(self.desk, self.repo, tree, tid, "HEAD")
+        tie(str(raised.exception), "worktree_failed", path=str(tree), said="fatal: not a repository")
+
+        # the server's warnings: its code (serve_code), srt (srt_problem), the alert command (failure_line)
+        server = {"state": "running", "pid": 4242}
+        write_json(self.desk.state_dir / "serve-code", {"pid": 4242, "build": "old-build", "installed": 1700000000})
+        with unittest.mock.patch.object(run, "build", return_value="new-build"), \
+                unittest.mock.patch.object(run, "installed", return_value=1800000000):
+            tie(run.serve_code(self.desk, server), "serve_code", build="new-build",
+                installed=run.installed_text(1800000000).removeprefix("installed "))
+            (self.desk.state_dir / "serve-code").unlink()
+            lock = self.desk.state_dir / "serve.lock"
+            if not lock.exists():
+                lock.write_text("")
+            os.utime(lock, (1700000000, 1700000000))
+            tie(run.serve_code(self.desk, server), "serve_started", build="new-build")
+        lanes = self.desk.settings()
+        lanes["lanes"]["a"]["setup"] = "true"
+        with unittest.mock.patch.object(run, "srt_record", return_value={}), \
+                unittest.mock.patch.object(run.shutil, "which", return_value=None):
+            tie(run.srt_problem(self.desk, lanes), "srt_missing")
+        with unittest.mock.patch.object(run, "srt_record", return_value={"at": 1700000000, "found": False}):
+            tie(run.srt_problem(self.desk, lanes), "srt_missing")
+        with unittest.mock.patch.object(run, "srt_record", return_value={
+                "at": 1700000000, "found": True, "path": "/example/srt <&>", "said": "bwrap: denied"}):
+            tie(run.srt_problem(self.desk, lanes), "srt_failed", path="/example/srt <&>", said="bwrap: denied")
+        for failed, values in (({"exit": 4, "tail": ["program <&>"]}, dict(timeout=False, number="4", said="program <&>")),
+                               ({"timed_out": True, "limit": 30}, dict(timeout=True, number="30", said=None)),
+                               ({"exit": 4, "withheld": True}, dict(withheld=True, number="4"))):
+            with unittest.mock.patch.object(alert, "_last", return_value={"failed": {"at": 1700000000, **failed}}):
+                tie(alert.failure_line(self.desk), "alert_failed", **values)
+
+        # the coordinator's session (coordinator_lines, turn_line), as hansa status says it
+        t = time.time()
+        held = {"inbox": t - 600, "window": t - 600, "review": {"t0001": t - 540, "t0002": t - 180}}
+        lives = [{"session": {"pid": 4242}, "name": "desk-4242", "coordinator": held},
+                 {"session": {"pid": 4343}, "name": "", "socket": "/example/inbox <&>",
+                  "last_post": {"gone": True, "since": t - 540}}]
+        waits = {"task t0001": {"at": t - 3600, "line": "t0001 done"}}
+        with unittest.mock.patch.object(notify, "live_records", return_value=lives):
+            lines = alert.coordinator_lines(self.desk, self.desk.settings(), t)
+        with unittest.mock.patch.object(notify, "live_records", return_value=[]), \
+                unittest.mock.patch.object(alert, "_unheard", return_value={"waits": waits}), \
+                unittest.mock.patch.object(alert, "_still", side_effect=lambda desk, w: w), \
+                unittest.mock.patch.object(alert, "_line_now", return_value="task t0001 <&>"):
+            lines += alert.coordinator_lines(self.desk, self.desk.settings(), t)
+        codes = {}
+        for line in lines:
+            codes[pm.describe(line)["code"]] = line
+        for code, values in (("coordinator_inbox", dict(who=notify.who(4242, "desk-4242"), minutes="10")),
+                             ("coordinator_window", dict(who=notify.who(4242, "desk-4242"), minutes="10")),
+                             ("coordinator_review", dict(tasks=[{"task": "t0001", "minutes": "9"},
+                                                                {"task": "t0002", "minutes": "3"}])),
+                             ("coordinator_inbox_gone", dict(path="/example/inbox <&>", minutes="9")),
+                             ("coordinator_absent", dict(count="1", minutes="60", oldest="task t0001 <&>"))):
+            with self.subTest(code=code):
+                self.assertIn(code, codes, lines)
+                tie(codes[code], code, **values)
+        for principal in (False, True):
+            line = alert.turn_line({"since": t - 600, "at": t - 600, "error": "authentication_failed", "reposts": 2,
+                                    "principal": principal}, "demo", t, True)
+            tie(line, "coordinator_principal" if principal else "coordinator_turn", who="demo",
+                error="authentication_failed", **({} if principal else {"reposts": "2", "minutes": "10"}))
+
+        # a release's ending (release.finish), its start (_not_started), and its run lost to a stopped server (_recover)
+        self.with_release("true")
+        self.commit_in_repo("release.txt", "release\n")
+        self.hansa("release", "a")
+
+        def ended(fields, end=lambda r: release.finish(self.desk, 1)):
+            release.change(self.desk, 1, lambda r: {"problem": "", "timed_out": False, "lost": "", **fields})
+            end(release.get(self.desk, 1))
+            return release.get(self.desk, 1)["problem"]
+        tie(ended({"state": "approved"}, lambda r: release._not_started(
+            self.desk, r, FileNotFoundError(2, "No such file or directory", "/example/tool <&>"))),
+            "release_start", reason="unknown")
+        limit, whose = release.minutes(self.desk.settings(), release.get(self.desk, 1))
+        tie(ended({"state": "running", "timed_out": True, "limit_min": limit, "limit_of": whose}), "release_limit",
+            minutes=str(limit), target=None)
+        targets = self.desk.settings()
+        targets["lanes"]["a"]["targets"]["default"]["timeout_min"] = 12
+        limit, whose = release.minutes(targets, release.get(self.desk, 1))
+        tie(ended({"state": "running", "timed_out": True, "limit_min": limit, "limit_of": whose}), "release_limit",
+            minutes="12", target="default")
+        tie(ended({"state": "running"}), "release_interrupted")
+        with unittest.mock.patch.object(release, "pids_with_arg", return_value=[]), \
+                unittest.mock.patch.object(release, "leader", return_value=None):
+            tie(ended({"state": "starting", "launch": "hansa-release-1"}, lambda r: release._recover(self.desk, r)),
+                "release_lost")
+
+        # every sentence, prefix and pattern of page_messages was met, here or in the run named for it
+        wanted = set(pm.EXACT.values()) | set(pm.PREFIXES.values()) | {code for code, _ in pm.PATTERNS}
+        met = {r["code"] for r in records} | {r["values"]["reason"]["code"] for r in records if "reason" in r["values"]}
+        self.assertEqual(wanted - met, set(self.PAGE_CODES_TIED_IN_RUNS))
+        for code, test in self.PAGE_CODES_TIED_IN_RUNS.items():
+            with self.subTest(code=code, test=test):
+                source = inspect.getsource(getattr(type(self), test))
+                self.assertIn("assert_page_code(", source)
+                self.assertIn(f'"{code}"', source)
+        # and the page words each in Chinese, and keeps hansa's sentence in English
+        for language in ("zh", "en"):
+            for record, text in zip(records, self.message_page(samples=records, language=language)["samples"]):
+                with self.subTest(code=record["code"], language=language):
+                    if language == "en":
+                        self.assertEqual(text, record["text"])
+                    else:
+                        self.assertNotEqual(text, record["text"])
+                        self.assertNotIn("undefined", text)
+                        self.assertNotIn("null", text)
+                        if record["code"].startswith("release_"):  # as the alerts word them (release_problem_zh)
+                            self.assertEqual(text, pm.release_problem_zh(record["text"]))
+
+    def test_every_page_message_code_has_words_on_the_page(self):
+        """Each code page_messages can give has its Chinese words in the page's table (serverMessagesZh); in English the
+        page shows hansa's own sentence, which needs no table. "unknown" is the one code without words: its sentence
+        is shown as hansa wrote it, in either language."""
+        from hansa import page_messages as pm
+        module = ast.parse(inspect.getsource(pm))
+        tables = {node.targets[0].id: node.value for node in ast.walk(module)
+                  if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Dict)}
+        codes = {code for code, _ in pm.PATTERNS} | set(pm.PREFIXES.values())
+        for node in ast.walk(module):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "message" and node.args:
+                first = node.args[0]
+                if isinstance(first, ast.Constant):
+                    codes.add(first.value)
+                elif isinstance(first, ast.Subscript) and isinstance(first.value, ast.Name):
+                    codes |= {v.value for v in tables[first.value.id].values}
+                else:  # the loop's code: PATTERNS's, counted above
+                    self.assertEqual(ast.unparse(first), "code")
+        self.assertTrue(set(pm.EXACT.values()) <= codes)
+        page = (Path(__file__).resolve().parent.parent / "hansa/ui.html").read_text()
+        table = re.search(r"\nconst serverMessagesZh = \{\n(.*?)\n\};\n", page, re.S)[1]
+        words = set(re.findall(r"(?:^|,)\s*(\w+):(?:v|\(\)) =>", table, re.M))
+        self.assertEqual(codes - words, {"unknown"})
+        self.assertNotIn("attachment_missing", words | codes)  # no sentence of hansa's has said it
 
     def test_page_provider_remedies_and_release_refusals(self):
         from hansa import run, page_messages as pm, release, alert
@@ -65220,7 +65801,7 @@ else:
         self.hansa("release", "a", "test")
         self.assertEqual(release.get(self.desk, 2)["state"], "approved")
         self.assertEqual(alert.queued(self.desk), [])
-        self.hansa("lane", "target", "a", "test", "echo changed")
+        self.tick_targets()  # the page takes the tick away; a changed command would void the request instead
         d.tick()
         self.assertEqual(release.get(self.desk, 2)["state"], "waiting")
         alert.send_due(self.desk, gather=0)
@@ -65626,7 +66207,9 @@ else:
                 http.side_effect = RuntimeError("private release text K7P3QX") if case == "exception" else None
                 http.return_value = [{"why": "network" if case == "failed" else "sent",
                                       "body": "private release text K7P3QX", "code": "K7P3QX"}]
-                with unittest.mock.patch.object(release, "new_code", side_effect=capture):
+                # The long lane name (not on the desk, which would void the request) only stands for a long text.
+                with unittest.mock.patch.object(release, "new_code", side_effect=capture), \
+                        unittest.mock.patch.object(release, "stale_both", return_value=("", "")):
                     result = alert.send_due(self.desk, gather=0)
                 self.assertEqual(len(made), 1)
                 [code] = made
@@ -66118,7 +66701,9 @@ else:
             code = new_code(desk, rid)
             made.append(code)
             return code
-        with unittest.mock.patch.object(release, "new_code", side_effect=capture):
+        # That lane is not on the desk, which would void the request: here it only stands for a long text.
+        with unittest.mock.patch.object(release, "new_code", side_effect=capture), \
+                unittest.mock.patch.object(release, "stale_both", return_value=("", "")):
             self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
         [code] = made
         text = self.alerted(out)[-1]["text"]
@@ -69776,6 +70361,144 @@ class UnixSocketSkipTest(unittest.TestCase):
         self.assertEqual((r.skipped, r.failures, len(r.errors)), ([], [], 1))
 
 
+class ProcessSkipTest(unittest.TestCase):
+    """processes_refused tells a sandbox that hides the process list (macOS's, for a worker or a verifier) from a
+    machine where it can be read; the waiting helpers ask skip_where_processes_refused, so a test whose task or
+    release shows hansa unable to look skips at once there, fails at once where the list must be readable, and
+    waits out its timeout as before when the probe does not confirm a refusal."""
+
+    def setUp(self):
+        processes_refused.cache_clear()  # probed afresh with the answer each test gives, and after it
+        self.addCleanup(processes_refused.cache_clear)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def looking(self, refused):
+        """hansa's own look, as processes_refused makes it: refused with CannotLook, or finding nothing."""
+        from hansa import run
+        return unittest.mock.patch.object(
+            run, "pids_with_arg", side_effect=run.CannotLook("the arguments of process 3202 could not be read")
+            if refused else None, return_value=[])
+
+    def test_the_probe_gives_the_reason_hansa_could_not_look_or_nothing(self):
+        with self.looking(True) as look:
+            why = processes_refused()
+        self.assertIn("cannot read the process list here", why)
+        self.assertIn("the arguments of process 3202 could not be read", why)
+        self.assertIn("a sandbox refuses to", why)
+        self.assertEqual(look.call_args.args[1:], ())  # every process of the account, as long ago as they started
+        processes_refused.cache_clear()
+        with self.looking(False):
+            self.assertEqual(processes_refused(), "")
+
+    def test_another_error_is_not_taken_for_a_sandbox(self):
+        from hansa import run
+        with unittest.mock.patch.object(run, "pids_with_arg", side_effect=OSError(5, "Input/output error")), \
+                self.assertRaises(OSError):
+            processes_refused()
+
+    def desk(self, failing: bool):
+        """A desk of one task left checking and one release left starting, both with hansa unable to look for
+        their process or not; the merge check's own record says so for a merge in progress."""
+        since = time.time() if failing else None
+        task = {"id": "t0001", "state": "running", "phase": "checking", "lookup_failing_since": since,
+                "merge_check": {"lookup_failing_since": since}}
+        (self.tmp / "releases.json").write_text(json.dumps([{"id": 1, "state": "starting", "lookup_failing_since": since}]))
+        return types.SimpleNamespace(state_dir=self.tmp, meta=lambda tid: dict(task), tasks=lambda: [dict(task)])
+
+    def merging(self, desk):
+        return types.SimpleNamespace(state_dir=desk.state_dir, meta=lambda tid: {**desk.meta(tid), "state": "merging"},
+                                     tasks=desk.tasks)
+
+    # Each of DeskTest's waiting helpers, waiting on what the desk shows, for at most `timeout` seconds.
+    HELPERS = {
+        "settle": lambda t, d, timeout: DeskTest.settle(t, d, "t0001", timeout),
+        "settle_merge": lambda t, d, timeout: DeskTest.settle_merge(t, d, "t0001", timeout),
+        "settle_release": lambda t, d, timeout: DeskTest.settle_release(t, d, 1, timeout),
+        "soon": lambda t, d, timeout: DeskTest.soon(t, lambda: False, timeout),
+    }
+    AT_ONCE = {**HELPERS, "oom_settle": lambda t, d, timeout: DeskTest.oom_settle(t, d, t.desk, "t0001")}  # 120 s
+
+    def outcome(self, helper, failing, refused, need="", timeout=60, desk=None):
+        desk = desk or self.desk(failing)
+        desk = self.merging(desk) if helper == "settle_merge" else desk
+        dispatcher = types.SimpleNamespace(tick=lambda: None)
+        wait = self.AT_ONCE[helper]
+
+
+        class Waiting(unittest.TestCase):
+            def runTest(self):
+                self.desk = desk
+                wait(self, dispatcher, timeout)
+        result, started = unittest.TestResult(), time.monotonic()
+        with self.looking(refused) as look, \
+                unittest.mock.patch.dict(os.environ, {"HANSA_TESTS_NEED_PROCESSES": need}):
+            Waiting().run(result)
+        return result, time.monotonic() - started, look.call_count
+
+    def test_a_helper_skips_at_once_where_the_lookup_fails_and_the_probe_confirms_it(self):
+        for helper in self.AT_ONCE:
+            with self.subTest(helper=helper):
+                processes_refused.cache_clear()
+                r, took, _ = self.outcome(helper, failing=True, refused=True)
+                self.assertEqual((len(r.skipped), r.failures, r.errors), (1, [], []))
+                self.assertIn("cannot read the process list here", r.skipped[0][1])
+                self.assertLess(took, 30)  # not the 60 s it would wait for
+
+    def test_where_the_process_list_is_needed_a_helper_fails_at_once(self):
+        for helper in self.AT_ONCE:
+            with self.subTest(helper=helper):
+                processes_refused.cache_clear()
+                r, took, _ = self.outcome(helper, failing=True, refused=True, need="1")
+                self.assertEqual((r.skipped, len(r.failures), r.errors), ([], 1, []))
+                self.assertIn("HANSA_TESTS_NEED_PROCESSES=1", r.failures[0][1])
+                self.assertIn("cannot read the process list here", r.failures[0][1])
+                self.assertLess(took, 30)
+
+    def test_a_task_queued_behind_one_hansa_cannot_look_for_skips_at_once(self):
+        blocked = {"id": "t0001", "state": "running", "phase": "checking", "lookup_failing_since": time.time()}
+        waiting = {"id": "t0002", "state": "queued"}
+        desk = types.SimpleNamespace(state_dir=self.tmp, meta=lambda tid: dict(waiting), tasks=lambda: [blocked, waiting])
+        for need, outcome in (("", "skipped"), ("1", "failures")):
+            with self.subTest(need=need):
+                processes_refused.cache_clear()
+                r, took, _ = self.outcome("settle", failing=False, refused=True, need=need, desk=desk)
+                self.assertEqual((len(r.skipped), len(r.failures), r.errors), (outcome == "skipped", outcome == "failures", []))
+                self.assertIn("cannot read the process list here", getattr(r, outcome)[0][1])
+                self.assertLess(took, 30)
+
+    def test_soon_watches_another_desk_its_function_waits_on(self):
+        other = Desk(self.tmp / "other")
+        (other.tasks_dir / "t0001").mkdir(parents=True)
+        (other.tasks_dir / "t0001" / "meta.json").write_text(json.dumps(
+            {"id": "t0001", "state": "running", "phase": "checking", "lookup_failing_since": time.time()}))
+        mine = self.desk(failing=False)
+        for named in (other, types.SimpleNamespace(desk=other)):  # the desk itself, or its dispatcher
+            with self.subTest(named=type(named).__name__):
+                processes_refused.cache_clear()
+
+                class Waiting(unittest.TestCase):
+                    def runTest(self):
+                        self.desk = mine
+                        DeskTest.soon(self, lambda: named is None, 60)
+                result, started = unittest.TestResult(), time.monotonic()
+                with self.looking(True), unittest.mock.patch.dict(os.environ, {"HANSA_TESTS_NEED_PROCESSES": ""}):
+                    Waiting().run(result)
+                self.assertEqual((len(result.skipped), result.failures, result.errors), (1, [], []))
+                self.assertLess(time.monotonic() - started, 30)
+
+    def test_a_helper_waits_as_before_when_the_probe_does_not_confirm_or_nothing_shows_the_lookup_failing(self):
+        for helper in self.HELPERS:
+            for failing, refused in ((True, False), (False, True)):
+                with self.subTest(helper=helper, failing=failing, refused=refused):
+                    processes_refused.cache_clear()
+                    r, took, looked = self.outcome(helper, failing, refused, timeout=1)
+                    self.assertEqual((r.skipped, len(r.failures), r.errors), ([], 1, []))
+                    self.assertNotIn("process list", r.failures[0][1])
+                    self.assertGreaterEqual(took, 1)  # its whole timeout
+                    self.assertEqual(looked, 1 if failing else 0)  # probed once, and only when the lookup fails
+
+
 class LaneEnvTest(unittest.TestCase):
     """The suite run as a lane's check on Linux, inside hansa's sandbox, without what the prelude gave it."""
 
@@ -69955,7 +70678,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('python: ["3.9", "3.x"]', jobs["test"])
         self.assertIn("python-version: ${{ matrix.python }}", jobs["test"])
         self.assertNotIn("HANSA_TESTS_ONLY_UNSANDBOXED", jobs["test"])
-        for variable in ("HANSA_TESTS_NEED_PORTS", "HANSA_TESTS_NEED_UNIX_SOCKETS", "HANSA_TESTS_NEED_CLAUDE_PLUGIN"):
+        for variable in ("HANSA_TESTS_NEED_PORTS", "HANSA_TESTS_NEED_UNIX_SOCKETS", "HANSA_TESTS_NEED_PROCESSES",
+                         "HANSA_TESTS_NEED_CLAUDE_PLUGIN"):
             self.assertIn(f'{variable}: "1"', jobs["test"])
         self.assertIn("HANSA_TESTS_NEED_SRT: ${{ startsWith(matrix.os, 'macos') && '1' || '' }}",
                       jobs["test"])
@@ -69968,8 +70692,19 @@ class WorkflowTest(unittest.TestCase):
 
     def test_ci_runs_the_suites_a_run_of_the_runner_with_no_names_runs(self):
         from tests import run_parallel
-        steps = re.findall(r"- name: Run the tests\n        run: python3 -m unittest -v (.+)\n", self.workflow)
-        self.assertEqual([s.split() for s in steps], [list(run_parallel.SUITES)])
+        steps = re.findall(r"- name: Run the tests\n        run: (.+)\n", self.workflow)
+        self.assertEqual(steps, ["python3 tests/run_parallel.py --jobs 3 --slowest 15"])
+        # The step names no modules, so the runner runs what a run with no names runs: every one of its SUITES
+        argv = shlex.split(steps[0])[1:]
+        suite = unittest.mock.Mock(timings=[], interrupted=False)
+        result = unittest.mock.Mock(errors=[], failures=[], wasSuccessful=lambda: True)
+        with unittest.mock.patch.object(sys, "argv", argv), \
+                unittest.mock.patch.object(run_parallel, "Parallel", return_value=suite) as parallel, \
+                unittest.mock.patch.object(run_parallel.unittest, "TextTestRunner") as runner, \
+                contextlib.redirect_stderr(io.StringIO()):
+            runner.return_value.run.return_value = result
+            self.assertEqual(run_parallel.main(), 0)
+        parallel.assert_called_once_with(list(run_parallel.SUITES), 3)
         self.assertNotIn("claude plugin", self.workflow.split("\njobs:\n", 1)[1])  # tests.test_mod runs them
 
     def test_every_test_class_under_tests_is_in_those_suites(self):
@@ -70069,6 +70804,7 @@ class AlertBarkTest(unittest.TestCase):
                 settings["alert_language"] = language
                 self.assertEqual(self.desk.save_settings(settings, by="page"), [])
                 with unittest.mock.patch.object(release, "get", return_value=r), \
+                        unittest.mock.patch.object(release, "stale_both", return_value=("", "")), \
                         unittest.mock.patch.object(release, "new_code", return_value="K7P3QX"):
                     self.assertTrue(alert.add(self.desk, "release_waiting", alert._release_text(self.desk, 7, True),
                         release=7, asked=123, zh=alert._release_text(self.desk, 7, True, zh=True)))

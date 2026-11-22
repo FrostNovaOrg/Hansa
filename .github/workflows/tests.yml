@@ -7,7 +7,8 @@
 # - A run started by hand (workflow_dispatch) runs the whole suite on Ubuntu and macOS, with Python 3.9 and the
 #   newest, and the real srt on macOS. Start it (Actions, tests, Run workflow) before a release whose changes
 #   touch the sandbox (the settings hansa gives srt or a worker's sandbox) or the web page.
-# "The whole suite" is what `python3 tests/run_parallel.py` runs (its SUITES), named in "Run the tests":
+# "The whole suite" is what `python3 tests/run_parallel.py` runs with no names (its SUITES); "Run the tests" runs
+# it so, spread over 3 worker processes, and lists the 15 slowest tests at the end:
 # tests.test_hansa, which also imports the tests of tests/test_menu.py, tests/test_doctor.py, tests/test_install.py and
 # tests/bench/ (none of them has a step of its own); tests.test_push_services; tests.test_docs; tests.test_mod, the
 # coordinator plugin's validation and tests (claude plugin validate and claude plugin test hansa/mod); and the Codex
@@ -19,7 +20,9 @@
 # (tests/test_hansa.py): they listen on the loopback, make a Unix socket or run the real srt. Unlike a sandboxed
 # run, ports on the loopback work here, on Ubuntu and on macOS, so the tests that serve the web page run too;
 # HANSA_TESTS_NEED_PORTS makes them fail rather than skip if not. So do Unix sockets, which srt on Linux refuses:
-# HANSA_TESTS_NEED_UNIX_SOCKETS makes the tests that make one fail rather than skip too. Every job sets both.
+# HANSA_TESTS_NEED_UNIX_SOCKETS makes the tests that make one fail rather than skip too. Every job sets both, and
+# HANSA_TESTS_NEED_PROCESSES: the process list can be read here, so a test whose waiting helper finds hansa unable
+# to look for a task's or a release's process fails rather than skips.
 # On macOS (a push or a run started by hand) the real srt is installed too, and one test runs it with the sandbox
 # settings hansa gives a worker, a verifier and a design session (HANSA_TESTS_NEED_SRT makes it fail rather than skip
 # without it): that the sandbox starts, leaves open what git needs (the worktree's own folder, a design session's branch ref and
@@ -47,7 +50,7 @@ jobs:
   test:
     name: ${{ matrix.os }}, Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 110  # the macOS jobs took 51 to 72 minutes and grow with the suite; a job cancelled here fails the push's check
+    timeout-minutes: 110  # the macOS jobs took 51 to 72 minutes one test at a time, before the parallel runner; a job cancelled here fails the push's check
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +60,7 @@ jobs:
     env:
       HANSA_TESTS_NEED_PORTS: "1"
       HANSA_TESTS_NEED_UNIX_SOCKETS: "1"
+      HANSA_TESTS_NEED_PROCESSES: "1"
       HANSA_TESTS_NEED_SRT: ${{ startsWith(matrix.os, 'macos') && '1' || '' }}
       HANSA_TESTS_NEED_CLAUDE_PLUGIN: "1"
     steps:
@@ -75,4 +79,4 @@ jobs:
         if: runner.os == 'macOS'
         run: npm install -g @anthropic-ai/sandbox-runtime@0.0.79
       - name: Run the tests
-        run: python3 -m unittest -v tests.test_hansa tests.test_push_services tests.test_docs tests.test_mod contrib.codex.tests
+        run: python3 tests/run_parallel.py --jobs 3 --slowest 15
