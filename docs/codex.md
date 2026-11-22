@@ -79,8 +79,9 @@ exits. The report comes from the latest nonempty completed agent message in
 Codex's JSON event stream. The report and its final newline fit in the
 40,000-character display limit, with a short note when the adapter cuts it.
 On a failed turn the adapter keeps the failure diagnostic, using standard
-error when needed. Temporary srt settings are in the run's own folder and
-removed with it.
+error when needed. An error identifying an unknown model rests the provider
+until the model is corrected. A generic HTTP 404 fails the task with Codex's
+diagnostic. Temporary srt settings are in the run's own folder and removed with it.
 
 The answer still contains the report, thread id and token accounting. Live
 progress and hansa's task results remain available through the usual commands

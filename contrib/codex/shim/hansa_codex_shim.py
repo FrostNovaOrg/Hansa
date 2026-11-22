@@ -186,6 +186,11 @@ def ca_file(conf: dict, default: str = DEFAULT_CA_FILE) -> str:
     return default if os.path.isfile(default) else ""
 
 
+def model_of(args: dict, conf: dict) -> str:
+    """The model passed by hansa, the configured fallback, or the adapter's default."""
+    return args.get("--model") or conf.get("HANSA_CODEX_MODEL") or DEFAULT_MODEL
+
+
 def web_options(conf: dict):
     """(web_search's value, the features to disable) from the settings; a str when one is not usable."""
     search = conf.get(WEB_SEARCH_SETTING) or WEB_SEARCH_VALUES[0]
@@ -731,10 +736,11 @@ LOGIN_FAILED_TEXT = re.compile(r"Your access token could not be refreshed|unexpe
 # auth on disk is unchanged, manager.rs), and the login on disk may be fine; `codex login status` tells
 REFRESH_USED_TEXT = re.compile(r"refresh token was already used", re.I)
 LOGGED_IN_LINE = re.compile(r"Logged in\b")  # the first line of `codex login status` when it is
-NO_MODEL_TEXT = re.compile(r"unexpected status 404 Not Found|\bmodel[_ -]not[_ -](?:found|available|supported|exist)\b|"
-                           r"\b(?:unknown|unsupported|no such)[_ -]model\b|\bis not a valid model\b|"
-                           r"\bmodel\b.{0,120}?\b(?:does not exist|doesn't exist|may not exist|not found|not exist|"
-                           r"(?:is |is currently )?not (?:available|supported))\b", re.I)
+# The model must be named by the error. HTTP 400/404 alone can be a bad request or a missing route.
+NO_MODEL = re.compile(r"\bmodel[_ -]not[_ -](?:found|available|supported|exist)\b|"
+                      r"\b(?:unknown|unsupported|no such)[_ -]model\b|\bis not a valid model\b|"
+                      r"\bmodel\b[^\n]{0,120}?\b(?:does not exist|doesn't exist|may not exist|not found|not exist|"
+                      r"(?:is |is currently )?not (?:available|supported))\b", re.I)
 # --strict-config's refusal of a -c key, or --disable's of a feature name: on stderr only, before the start
 CONFIG_TEXT = re.compile(r"Error loading config\.toml|unknown configuration field|Unknown feature flag", re.I)
 # A retry, not the final error: "Reconnecting... 2/5 (M)", "Reconnecting... waiting for network (M)"
@@ -745,14 +751,21 @@ LOGIN_WORDS = re.compile(r"not logged in|no (?:auth|credentials)|login required|
                          r"codex login|token data is not available", re.I)
 AUTH_WORDS = re.compile(r"\b40[13]\b|unauthori[sz]ed|forbidden|token[ _](?:expired|revoked)|"
                         r"refresh token|sign(?:ing)? in again|log(?:ging)? ?in again|invalid_grant", re.I)
-# Read the status before model wording: a temporary server failure must remain an outage.
-HTTP_STATUS = re.compile(r"(?:\b(?:API Error|status(?: code)?|HTTP)\s*:?\s*|^\s*)([1-5]\d\d)\b|"
+# Model wording in a server error must keep the outage handling.
+HTTP_STATUS = re.compile(r"(?:\b(?:API Error|Codex failed|status(?: code)?|HTTP)\s*:?\s*|^\s*)([1-5]\d\d)\b|"
                          r"\b(5\d\d) (?:Internal|Bad Gateway|Service Unavailable|Gateway Time)", re.I | re.M)
 STREAM_WORDS = re.compile(r"stream (?:disconnected|closed|ended|error)|disconnected before completion|"
                           r"unexpected eof|idle timeout", re.I)
 CONNECT_WORDS = re.compile(r"error sending request|connection (?:reset|refused|closed|error|aborted)|"
                            r"workspace routing discovery failed|"
                            r"timed? ?out|dns error|failed to lookup|network (?:is )?unreachable|broken pipe", re.I)
+
+
+def model_error(text: str, status=None) -> tuple:
+    """The HTTP status and whether the error identifies an unknown model, for the shim and hansa's run reader."""
+    if status is None and (m := HTTP_STATUS.search(text)):
+        status = int(m.group(1) or m.group(2))
+    return status, status in (None, 400, 404) and bool(NO_MODEL.search(text))
 
 
 def reset_at(text: str, at=None):
@@ -788,10 +801,14 @@ def reset_at(text: str, at=None):
     return None
 
 
+def excerpt(text: str, n: int = 400) -> str:
+    """A display excerpt that keeps the input's line breaks."""
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
 def one_line(text: str, n: int = 400) -> str:
-    """text on one line, for display: cut at n characters, with … where it was cut."""
-    whole = " ".join(str(text).split())
-    return whole if len(whole) <= n else whole[:n - 1] + "…"
+    """Text on one line for display, with … where it was cut."""
+    return excerpt(" ".join(str(text).split()), n)
 
 
 def login_failure(said: str, home: str, codex: str) -> dict:
@@ -805,8 +822,9 @@ def classify(text: str, home: str = "", codex: str = "codex") -> dict:
     """Codex's failure as hansa reads Claude Code's: the fields of an error answer ("result", maybe
     "api_error_status" or "stop_reason"), worded so hansa's unusable_reason and network_reason class it as they
     would Claude's. Classed on the whole text; only what is shown is cut."""
-    whole = " ".join(str(text).split())
-    said = one_line(whole)
+    text = str(text)
+    whole = " ".join(text.split())
+    said = excerpt(whole)
     if m := SAFETY_TEXT.search(whole):  # only the phrase, never the rest of Codex's message
         return {"result": SAFETY_SAID.format(m.group(0)), "stop_reason": "content_filter"}
     if REFUSAL_TEXT.search(whole):
@@ -823,11 +841,13 @@ def classify(text: str, home: str = "", codex: str = "codex") -> dict:
                           + (f" · resets_at: {reset}" if reset else ""), "api_error_status": 429}
     if LOGIN_FAILED_TEXT.search(whole):
         return login_failure(said, home, codex)
-    m = HTTP_STATUS.search(whole)
-    status = int(m.group(1) or m.group(2)) if m else None
-    if status in (None, 400, 404) and NO_MODEL_TEXT.search(whole):
+    status, unknown_model = model_error(text)
+    if unknown_model:
         status = status or 404
         return {"result": f"API Error: {status} the model is not available (Codex: {said})", "api_error_status": status}
+    if "\n" in text and model_error(said)[1]:
+        # A one-line excerpt would make hansa read a model error across two source lines.
+        said = excerpt(text.strip())
     if OVERLOADED_TEXT.search(whole):
         return {"result": f"API Error: Repeated 529 Overloaded errors (Codex: {said})", "api_error_status": 529}
     if DROPPED_TEXT.search(whole):
@@ -991,8 +1011,7 @@ def run_codex(argv: list, env: dict, conf: dict, check: bool = False) -> int:
 def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack) -> int:
     a = parse(argv)
     sid = str(uuid.uuid4()) if check else a["--session-id"]
-    # the provider's model, which hansa passes; HANSA_CODEX_MODEL and then DEFAULT_MODEL only when it passes none
-    model = a.get("--model") or conf.get("HANSA_CODEX_MODEL") or DEFAULT_MODEL
+    model = model_of(a, conf)
     effort = a.get("--effort") or conf.get("HANSA_CODEX_EFFORT") or DEFAULT_EFFORT
     try:
         max_turns = int(a.get("--max-turns") or DEFAULT_MAX_TURNS)
@@ -1304,9 +1323,10 @@ def main(argv: list) -> int:
         if kind == "pass":
             raise SystemExit(why)
         a = parse(argv)
+        # Settings did not load, so the environment is the only available fallback.
         return emit(answer("error_during_execution", why,
                            a.get("--session-id") or a.get("--resume") or str(uuid.uuid4()),
-                           model=a.get("--model") or env.get("HANSA_CODEX_MODEL") or DEFAULT_MODEL))
+                           model=model_of(a, env)))
     if kind == "pass":
         pass_through(argv, env, conf)
     if kind == "resume":
@@ -1316,7 +1336,7 @@ def main(argv: list) -> int:
         a = parse(argv)
         return emit(answer("error_during_execution", "hansa-codex-shim: the adapter was started for a call that "
                            "is neither a run nor a provider check", a.get("--session-id") or "",
-                           model=a.get("--model") or conf.get("HANSA_CODEX_MODEL") or DEFAULT_MODEL))
+                           model=model_of(a, conf)))
     return run_codex(argv, env, conf, check=kind == "check")
 
 

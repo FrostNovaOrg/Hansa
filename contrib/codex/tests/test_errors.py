@@ -3,12 +3,13 @@ would Claude Code's: the provider rests for a usage limit (until its reset) or a
 tried once more."""
 import json
 import shlex
+import signal
 import subprocess
 import time
 import unittest
 from unittest import mock
 
-from .codexkit import FAKES, FIXTURES, Scratch, hansa_run, shim
+from .codexkit import FAKES, FIXTURES, WRAPPER, Scratch, hansa_run, shim
 
 from hansa.cli import init_desk
 from hansa.desk import Desk
@@ -176,15 +177,88 @@ class ProviderFailures(Scratch):
         return {"type": "result", "subtype": "error_during_execution", "is_error": True,
                 **shim.classify(text, self.home)}
 
-    def finish_failure(self, run):
+    def finish_failure(self, run, stderr="", code=1):
         tid = self.desk.new_task("Add hello.txt")
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.wt, text=True).strip()
         self.desk.update(tid, state="running", lane="a", provider="adapter", worktree=str(self.wt),
                          branch="task/t1", base=head)
         logs = self.desk.state_dir / "runs" / tid
         logs.mkdir(parents=True)
-        (logs / "run.json").write_text(json.dumps(run))
-        return hansa_run.finish(self.desk, tid, 1)
+        if run:
+            (logs / "run.json").write_text(json.dumps(run))
+        if stderr:
+            (logs / "run.err").write_text(stderr)
+        return hansa_run.finish(self.desk, tid, code)
+
+    def test_codex_and_hansa_agree_on_failure_kinds(self):
+        error = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+
+        def outcome(run, stderr="", code=1):
+            m = self.finish_failure(run, stderr, code)
+            attempt = (m.get("attempts") or [{}])[-1].get("kind")
+            return m["state"], attempt
+
+        fixture = self.root / "classification.jsonl"
+        failed = ("failed", None)
+        model = ("queued", "model")
+        network = ("queued", "network")
+        final_event = ("turn.failed",)
+        all_sources = (*final_event, "error", "stderr", "retry", "provider check")
+        for text, direct, adapted, sources in (
+                ("You've hit your usage limit. Try again later.", ("queued", "limit"), None, final_event),
+                ("Your workspace is out of credits.", ("queued", "credit"), None, final_event),
+                ("Not logged in", ("queued", "login"), None, final_event),
+                # The adapter translates Codex's refresh wording and supplies its login command.
+                ("Your access token could not be refreshed", failed, ("queued", "login"), final_event),
+                ("Unknown model: example", model, None, final_event),
+                ("unexpected status 404 Not Found: model_not_found", model, None, final_event),
+                ("API Error: 503 model_not_found", network, None, final_event),
+                # The adapter translates Codex's stream refusal into the structured safety stop hansa expects.
+                ("stream disconnected before completion: Incomplete response returned, reason: content_filter",
+                 failed, ("blocked", None), final_event),
+                ("unexpected status 404 Not Found: route not found", failed, None, all_sources),
+                ("Codex failed: 422 model_not_found", failed, None, all_sources),
+                ("Model example was selected.\nThe requested file was not found.", failed, None, all_sources),
+                ("Model example was selected.\nConnection reset: the peer was not found.", network, None, all_sources)):
+            with self.subTest(text=text, source="raw result"):
+                self.assertEqual(outcome({**error, "result": text}), direct)
+            with self.subTest(text=text, source="raw stderr"):
+                self.assertEqual(outcome(error, text), direct)
+            for source in sources:
+                with self.subTest(text=text, source=source):
+                    final = {"type": "turn.failed", "error": {"message": text}}
+                    event = {"error": {"type": "error", "message": text},
+                             "stderr": {"fake": "stderr", "text": text},
+                             "retry": {"type": "error", "message": f"Reconnecting... 5/5 ({text})"}}.get(source, final)
+                    fixture.write_text(json.dumps(event) + "\n" + json.dumps({"fake": "exit", "code": 1}) + "\n")
+                    if source == "provider check":
+                        with mock.patch.object(hansa_run, "provider_env", return_value=self.env(fixture)):
+                            check = hansa_run.check_provider(self.desk, "adapter", claude=str(WRAPPER))
+                        self.assertFalse(check["ok"])
+                        self.assertIn("Connection error" if direct == network else "Codex failed:", check["detail"])
+                        self.assertIn(text.splitlines()[-1], check["detail"])
+                        continue
+                    run, code = self.run_worker(fixture)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(outcome(run, self.err, code), adapted or direct, run["result"])
+
+        # A kill and a turn ceiling are signalled by an exit and a subtype respectively.
+        # A report or stderr line saying "usage limit" cannot turn either stop into a provider rest.
+        with self.subTest(stop="kill"):
+            fixture.write_text(json.dumps({"fake": "stderr", "text": "usage limit reached"}) + "\n"
+                               + json.dumps({"fake": "exit", "code": 128 + signal.SIGKILL}) + "\n")
+            p = self.start(self.worker_argv(), self.env(fixture))
+            out, err = p.communicate(timeout=60)
+            self.assertEqual(out, b"")
+            self.assertEqual(outcome({}, err.decode(), p.returncode), ("queued", "killed"))
+            self.assertEqual(outcome({}, "usage limit reached", -signal.SIGKILL), ("queued", "killed"))
+        with self.subTest(stop="turn ceiling"):
+            run, code = self.run_worker("many_items.jsonl", argv=self.worker_argv(max_turns=3))
+            self.assertEqual(run["subtype"], "error_max_turns")
+            for answer in (run, {**error, "subtype": "error_max_turns", "result": "usage limit reached"}):
+                m = self.finish_failure(answer, code=code)
+                self.assertEqual(m["state"], "failed")
+                self.assertIn("stopped at the ceiling", m["error"])
 
     def problem(self):
         return hansa_run.provider_problem(Desk(self.desk.root), self.desk.settings(), "adapter")

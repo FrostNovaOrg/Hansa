@@ -6561,6 +6561,7 @@ class LauncherTest(unittest.TestCase):
         code = Path(__file__).resolve().parent.parent
         self.install = self.tmp / "installation with spaces"
         shutil.copytree(code / "hansa", self.install / "hansa", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(code / "contrib", self.install / "contrib", ignore=shutil.ignore_patterns("__pycache__"))
         (self.install / "hansa/BUILD").write_text("launcher-test\n")
         (self.install / "bin").mkdir()
         self.launcher = self.install / "bin/hansa"
@@ -29309,8 +29310,9 @@ def save():'''))
 
     def test_a_follower_restarts_on_new_code_and_keeps_its_position(self):
         code = self.tmp / "code"  # hansa's code as installed: a copy, so the test can upgrade it
-        shutil.copytree(Path(__file__).resolve().parent.parent / "hansa", code / "hansa",
-                        ignore=shutil.ignore_patterns("__pycache__"))
+        source = Path(__file__).resolve().parent.parent
+        for folder in ("hansa", "contrib"):
+            shutil.copytree(source / folder, code / folder, ignore=shutil.ignore_patterns("__pycache__"))
         p, sock = self.session()
         r = subprocess.run([sys.executable, "-m", "hansa", "--desk", str(self.desk.root), "notify", "on"], cwd=self.tmp,
                            env={**os.environ, "PYTHONPATH": str(code), "CLAUDE_PID": str(p.pid),
