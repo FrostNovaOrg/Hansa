@@ -56,9 +56,9 @@ def _keys(desk):
 
 
 def _private(value, keys, path=()):
-    # Alert commands and whole alert settings have no history values.
+    # Alert commands, the files they name and whole alert settings have no history values.
     # Keep this rule until commands can no longer contain private values.
-    if path in (("alert",), ("alert", "command")):
+    if path in (("alert",), ("alert", "command"), ("alert", "outside")):
         return True
     if isinstance(value, str):
         return any(key in value for key in keys)

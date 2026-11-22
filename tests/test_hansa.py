@@ -63320,10 +63320,12 @@ else:
                   " 'task': os.environ.get('HANSA_TASK'), 'mine': os.environ.get('ALERT_TEST_MINE')}) + '\\n')\n")
 
     def alert_fake(self, echo: str = "") -> Path:
-        """A fake alert command that writes what it read and HANSA_ALERT_KIND to a file; set on the page."""
+        """A fake alert command that writes what it read and HANSA_ALERT_KIND to a file; set on the page. The file
+        it writes is named in the script, not the command: a file the command names outside secrets/ must stay as
+        the page saved it for codes to go through the command."""
         script, out = self.tmp / "alert.py", self.tmp / "alerts.jsonl"
-        script.write_text(self.ALERT_FAKE + echo)
-        cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(out))}"
+        script.write_text(f"import sys\nsys.argv[1:] = [{str(out)!r}]\n" + self.ALERT_FAKE + echo)
+        cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
         self.assertEqual(self.page_save(lambda s: s.update(alert={"command": cmd})), {"ok": True, "problems": []})
         return out
 
@@ -64805,6 +64807,180 @@ else:
         for rid in (1, 2):
             self.assertTrue(release.answer_by_code(self.desk, rid, True, self.sent_code(rid))["ok"])
 
+    def edit_alert_script(self) -> Path:
+        """Change the fake alert command's script (outside the desk's secrets/) after the page saved the command."""
+        script = self.tmp / "alert.py"
+        script.write_text(script.read_text() + "# changed after the save\n")
+        return script
+
+    def test_an_alert_script_outside_secrets_unchanged_since_the_page_saved_it_carries_codes(self):
+        from hansa import alert, release
+        import hashlib
+        out = self.alert_fake()
+        script = (self.tmp / "alert.py").resolve()
+        saved = self.desk.settings()["alert"]
+        self.assertEqual([f for f in saved["outside"] if f["path"] == str(script)],
+                         [{"path": str(script), "sha256": hashlib.sha256(script.read_bytes()).hexdigest()}])
+        # its paths and fingerprints are part of the alert setting: the history keeps no values of them
+        [entry] = [e for e in self.history_entries() if e["path"] == "alert.outside"]
+        self.assertTrue(entry.get("redacted"))
+        self.assertNotIn("new", entry)
+        self.assertNotIn(str(script), (self.desk.state_dir / "settings-history.jsonl").read_text())
+        self.with_targets(staging="true", prod="true")
+        for rid, target in ((1, "staging"), (2, "prod")):  # run after run, as long as the script is as saved
+            self.hansa("release", "a", target)
+            self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+            self.assertTrue(release.code_live(release.get(self.desk, rid)))
+            self.assertTrue(release.answer_by_code(self.desk, rid, False, self.sent_code(rid))["ok"])
+        self.assertEqual(self.events("alert_error"), [])
+        self.assertEqual((alert.unbound(self.desk), public_settings(self.desk)["alert_unbound"]), ("", []))
+        self.assertTrue(alert.release_codes(self.desk))
+        self.assertEqual(len(self.alerted(out)), 2)
+
+    def test_an_alert_script_edited_after_the_save_gets_no_code_and_alert_error_says_why(self):
+        from hansa import alert, release
+        out = self.alert_fake()
+        entry, http = self.encrypted_bark_fake()
+        script = self.edit_alert_script().resolve()
+        self.with_targets(staging="true")
+        self.hansa("release", "a", "staging")
+        self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+        [sent] = self.alerted(out)
+        self.assertEqual(sent["kind"], "release_waiting")
+        self.assertIn("release #1", sent["text"])
+        self.assertIn("on the page", sent["text"])
+        self.assertIsNone(re.search(r"code [A-Z2-9]{6}", sent["text"]))
+        [error] = self.events("alert_error")
+        for point in ("no one-time code went through the alert command", str(script), "changed since"):
+            self.assertIn(point, error["error"])
+        # the Bark entry that encrypts still gets the code, and it answers
+        code = re.search(r"code ([A-Z2-9]{6})", self.decrypted_bark(http)["body"])[1]
+        self.assertTrue(release.code_live(release.get(self.desk, 1)))
+        self.assertTrue(release.answer_by_code(self.desk, 1, True, code)["ok"])
+        self.assertTrue(alert.release_codes(self.desk))
+        self.assertIn(str(script), alert.unbound(self.desk))
+
+    def test_saving_the_alert_command_again_on_the_page_lets_codes_through_it_again(self):
+        from hansa import alert, release
+        out = self.alert_fake()
+        saved = self.desk.settings()["alert"]
+        script = self.edit_alert_script().resolve()
+        self.assertIn(str(script), alert.unbound(self.desk))
+        # a page save of something else keeps the record as it was
+        self.assertTrue(self.page_save(lambda s: s.update(cool_minutes=20))["ok"])
+        self.assertEqual(self.desk.settings()["alert"], saved)
+        self.assertIn(str(script), alert.unbound(self.desk))
+        # the page's button sends the command alone; its Save records the files as they are now
+        replies = {"/api/status": views.status(self.desk), "/api/settings": public_settings(self.desk)}
+        self.assertEqual(replies["/api/settings"]["alert_unbound"][0], alert.unbound(self.desk))
+        harness = self.tmp / "alert-again-page.js"
+        harness.write_text(self.PAGE_HARNESS.replace("  const ticks = [];", r"""
+  if (ask === "alert-again") {
+    let again = null, save = null, text = "";
+    walk(ids["#tab-settings"], el => {
+      if (el.tag === "button" && el.textContent.startsWith("Save the alert command again")) again = el;
+      if (el.tag === "button" && el.className === "primary" && el.textContent === "Save settings") save = el;
+    });
+    walk(ids["#tab-settings"], el => { if (el.className === "warn") text += el.textContent + "\n"; });
+    if (!again || !save) throw new Error("alert again or save button missing");
+    again.on.click({target:again}); await save.on.click();
+    console.log(JSON.stringify({text, alert:posted.settings.alert})); return;
+  }
+  const ticks = [];
+""", 1))
+        got = subprocess.run(["node", str(harness), str(Path(cli.__file__).with_name("ui.html")), "alert-again", "en"],
+                             input=json.dumps(replies), capture_output=True, text=True, timeout=60)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        shown = json.loads(got.stdout)
+        self.assertIn("No one-time release code goes through the alert command now", shown["text"])
+        self.assertIn(str(script), shown["text"])
+        self.assertEqual(shown["alert"], {"command": saved["command"]})
+        self.assertEqual(save_from_page(self.desk, {"settings": {**self.desk.settings(), "alert": shown["alert"]}}),
+                         {"ok": True, "problems": []})
+        again = self.desk.settings()["alert"]
+        self.assertGreaterEqual(again["at"], saved["at"])
+        self.assertNotEqual(again["outside"], saved["outside"])
+        self.assertEqual(alert.unbound(self.desk), "")
+        self.with_targets(staging="true")
+        self.hansa("release", "a", "staging")
+        self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+        self.assertTrue(release.answer_by_code(self.desk, 1, True, self.sent_code(1))["ok"])
+        self.assertEqual(self.events("alert_error"), [])
+        self.assertEqual(len(self.alerted(out)), 1)
+
+    def test_an_alert_script_inside_secrets_is_not_recorded_and_changing_it_keeps_codes(self):
+        from hansa import alert, release
+        out = self.tmp / "alerts.jsonl"
+        self.desk.secrets_dir.mkdir(mode=0o700, exist_ok=True)
+        script = self.desk.secrets_dir / "alert.sh"
+        script.write_text(f"cat >> {shlex.quote(str(out))}\n")
+        self.assertTrue(self.page_save(lambda s: s.update(alert={"command": f"sh {shlex.quote(str(script))}"}))["ok"])
+        self.assertNotIn("outside", self.desk.settings()["alert"])
+        script.write_text(f"cat >> {shlex.quote(str(out))}\necho done >/dev/null\n")
+        self.assertEqual((alert.unbound(self.desk), public_settings(self.desk)["alert_unbound"]), ("", []))
+        self.with_targets(staging="true")
+        self.hansa("release", "a", "staging")
+        self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+        code = re.search(r"code ([A-Z2-9]{6})", out.read_text())[1]
+        self.assertTrue(release.answer_by_code(self.desk, 1, True, code)["ok"])
+        self.assertEqual(self.events("alert_error"), [])
+
+    def test_only_the_page_records_the_files_of_the_alert_command(self):
+        self.alert_fake()
+        saved = self.desk.settings()["alert"]
+        forged = [{"path": str(self.tmp / "alert.py"), "sha256": "0" * 64}]
+        for change in ({**saved, "outside": []}, {**saved, "outside": forged}, {k: v for k, v in saved.items() if k != "outside"}):
+            s = self.desk.settings()
+            s["alert"] = change
+            said = self.desk.save_settings(s, by="coordinator")
+            self.assertTrue(any("alert" in x and "principal's" in x for x in said), said)
+            self.assertEqual(self.desk.settings()["alert"], saved)
+        # what the page sends for it counts for nothing while the command is unchanged
+        self.assertEqual(self.page_save(lambda s: s["alert"].update(outside=forged)), {"ok": True, "problems": []})
+        self.assertEqual(self.desk.settings()["alert"], saved)
+        # a record that is not a list of files is refused
+        s = self.desk.settings()
+        s["alert"] = {**saved, "outside": "not a list"}
+        self.assertTrue(any("alert.outside" in str(x) for x in validate(s)))
+
+    def test_status_and_a_code_answer_say_no_code_went_through_an_unbound_alert_command(self):
+        from hansa import alert, release
+        self.alert_fake()
+        script = self.edit_alert_script().resolve()
+        self.with_targets(staging="true")
+        self.hansa("release", "a", "staging")
+        self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+        self.assertNotIn("code", release.get(self.desk, 1))
+        self.assertFalse(alert.release_codes(self.desk))
+        self.assertIn(str(script), views.status(self.desk)["alert_unbound"])
+        status = self.hansa("status")
+        for point in ("answers on the page only", "no code went out through the alert command",
+                      "no one-time code goes through the alert command now", str(script)):
+            self.assertIn(point, status)
+        self.assertNotIn("no alert command is set", status)
+        said = release.answer_by_code(self.desk, 1, True, "K7P3QX")
+        self.assertFalse(said["ok"])
+        for point in ("no code went out through the alert command", str(script), "release #1 is on the page only"):
+            self.assertIn(point, said["problems"][0])
+        self.assertEqual(release.get(self.desk, 1)["state"], "waiting")
+        self.assertIn("No one-time code goes through the alert command now", self.hansa("explain"))
+
+    def test_an_alert_setting_saved_before_its_files_were_recorded_carries_no_code_until_saved_again(self):
+        from hansa import alert
+        out = self.alert_fake()
+        script = (self.tmp / "alert.py").resolve()
+        raw = json.loads(self.desk.settings_path.read_text())
+        raw["alert"].pop("outside")
+        self.desk.settings_path.write_text(json.dumps(raw))
+        self.assertIn(f"did not record the file {script}", alert.unbound(self.desk))
+        self.with_targets(staging="true")
+        self.hansa("release", "a", "staging")
+        alert.send_due(self.desk, gather=0)
+        self.assertIsNone(re.search(r"code [A-Z2-9]{6}", self.alerted(out)[-1]["text"]))
+        self.assertTrue(self.page_save(lambda s: s.update(alert={"command": s["alert"]["command"]}))["ok"])
+        self.assertEqual(alert.unbound(self.desk), "")
+        self.assertIn(str(script), [f["path"] for f in self.desk.settings()["alert"]["outside"]])
+
     def test_encrypted_bark_code_creation_failure_sends_whole_batch_without_codes(self):
         from hansa import alert, release
         out = self.alert_fake()
@@ -65895,9 +66071,9 @@ else:
         self.desk = init_desk(self.tmp / f"desk-{n}", str(self.repo), "a")
         out = self.tmp / f"alerts-{n}.jsonl"
         if command:
-            script = self.tmp / "alert.py"
-            script.write_text(self.ALERT_FAKE)
-            cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(out))}"
+            script = self.tmp / f"alert-{n}.py"
+            script.write_text(f"import sys\nsys.argv[1:] = [{str(out)!r}]\n" + self.ALERT_FAKE)
+            cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
             self.assertEqual(self.page_save(lambda s: s.update(alert={"command": cmd})), {"ok": True, "problems": []})
         if minutes:
             self.assertEqual(self.page_save(lambda s: s["coordinator_alert"].update(minutes)),

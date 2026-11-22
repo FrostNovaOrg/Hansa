@@ -595,9 +595,10 @@ only when a target is set, a release is asked or checked again, or a tick
 is saved or evaluated, never in an idle round with no release waiting or
 approved. The page fingerprints each tick once per load, sharing the result
 between languages. It also notes an alert command's outside text files
-that are outside the desk's `secrets/`: the coordinator can change them and
-one-time release codes pass through them, so keep them under `secrets/`;
-saving is still allowed.
+that are outside the desk's `secrets/`: the coordinator can change them, so keep
+them under `secrets/`; saving is still allowed. The page's save records their
+fingerprints, and the command carries one-time release codes only while they
+match (see Alerts).
 
 ## Alerts
 
@@ -650,7 +651,10 @@ read them unless Bark encryption is enabled; then Bark's server and Apple see
 ciphertext and routing information, without the desk name or alert text.
 One-time release codes go to the alert command and to Bark entries that encrypt, inside the ciphertext
 only. Other push entries get code-free wording asking for an answer on the page. With no alert command
-or enabled Bark entry that encrypts, no code is made. Answering on the page is always available;
+or enabled Bark entry that encrypts, no code is made. The alert command gets codes only while each text
+file it names outside the desk's `secrets/` (a log it writes through `>>` is not one) is as it was when
+the page saved the command; otherwise it gets the code-free wording, `alert_error`, `hansa status` and
+the page say why, and the page's button under the alert command saves it again. Answering on the page is always available;
 the code is a second way to answer, by giving it to the coordinator in the conversation.
 If making any code fails, hansa voids the codes already made for that batch, records an
 `alert_error`, and sends the whole batch to every channel without codes, asking for an answer on the page.

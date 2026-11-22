@@ -940,10 +940,15 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
     p.extend(push_problems(s.get("alert_push", [])))
     if s.get("alert_language", "en") not in ("en", "zh"):
         p.append(rule('alert_language must be "en" or "zh"', "alert_language", "language"))
-    if (not isinstance(al, dict) or set(al) - {"command", "by", "at"} or not isinstance(al.get("command", ""), str)
+    if (not isinstance(al, dict) or set(al) - {"command", "by", "at", "outside"} or not isinstance(al.get("command", ""), str)
             or len(al.get("command", "")) > 1000 or _has_control(al.get("command", ""))):
         p.append(rule("the alert command must be one shell command line (up to 1000 characters)",
                       "alert", "command", max=1000))
+    elif "outside" in al and not (isinstance(al["outside"], list) and all(
+            isinstance(x, dict) and isinstance(x.get("path"), str) and set(x) <= {"path", "sha256", "why", "why_zh"}
+            and all(isinstance(v, str) for v in x.values()) for x in al["outside"])):
+        p.append("alert.outside is hansa's record of the files the alert command names outside the desk's secrets/: "
+                 "a list of their paths and fingerprints; save the alert command again on the page")
     cc = s.get("coordinator_compact", {})
     if not isinstance(cc, dict) or set(cc) - set(COMPACT_DEFAULTS) or not all(
             _is_int(v, *COMPACT_MOST[k]) for k, v in cc.items()):
@@ -2084,16 +2089,51 @@ def record_listed(listed, lanes: dict, before=()) -> list:
     return out
 
 
-def stamp_alert(given, before) -> object:
-    """The page's save of the alert command: who saved it and when, as hansa records them (not as the page sends
-    them); kept as they were while the command is unchanged."""
+def alert_files(command: str, root, fingerprint: bool = True) -> list:
+    """The text files outside the desk's secrets/ that the alert command names, as seen from a run's own folder
+    under secrets/alert-runs (outside.inspect: fingerprinted unless fingerprint is False)."""
+    secrets = Path(root) / "secrets"
+    return outside.inspect(command, secrets, fingerprint=fingerprint, directory=secrets / "alert-runs" / "run")["outside"]
+
+
+def stamp_alert(given, before, root=None) -> object:
+    """The page's save of the alert command: who saved it and when, and the fingerprints of the files outside the
+    desk's secrets/ it names (outside, when there are any; root: the desk's), as hansa records them (not as the page
+    sends them); kept as they were while the command is unchanged, unless the page sends the command alone (its
+    button to save the alert command again does)."""
     if not isinstance(given, dict) or not isinstance(given.get("command", ""), str):
         return given  # refused by validate
     before = before if isinstance(before, dict) else {}
     cmd = given.get("command", "").strip()
-    if cmd == (before.get("command") or "").strip():
-        return {"command": cmd, **{k: before[k] for k in ("by", "at") if k in before}}
-    return {"command": cmd, "by": "page", "at": now()}
+    again = bool(cmd) and set(given) == {"command"}
+    if cmd == (before.get("command") or "").strip() and not again:
+        return {"command": cmd, **{k: before[k] for k in ("by", "at", "outside") if k in before}}
+    files = alert_files(cmd, root) if cmd and root is not None else []
+    return {"command": cmd, "by": "page", "at": now(), **({"outside": files} if files else {})}
+
+
+def alert_unbound(s: dict, root) -> tuple:
+    """('', '') while the alert command may carry one-time release codes: no command is set, or each text file
+    outside the desk's secrets/ it names is as it was when the page saved it; otherwise why not (English, Chinese)."""
+    a = s.get("alert") if isinstance(s.get("alert"), dict) else {}
+    cmd = a.get("command").strip() if isinstance(a.get("command"), str) else ""
+    if not cmd:
+        return "", ""
+    files = alert_files(cmd, root)
+    saved = a.get("outside")
+    if not (isinstance(saved, list) and all(isinstance(x, dict) and isinstance(x.get("path"), str) for x in saved)):
+        path = next((f["path"] for f in files if f.get("sha256")), "")
+        if not path:
+            return "", ""
+        return (f"the saved alert setting did not record the file {path} outside the desk's secrets/; "
+                "save the alert command again on the page",
+                f"保存的提醒设置没有记录工作台 secrets/ 外的文件 {path}；请在网页上重新保存提醒命令")
+    path = outside.changed(saved, files)
+    if path:
+        return (f"the file {path} outside the desk's secrets/ changed since the alert command was saved on the page; "
+                "save the alert command again on the page",
+                f"网页保存提醒命令之后，工作台 secrets/ 外的文件 {path} 变了；请在网页上重新保存提醒命令")
+    return "", ""
 
 
 def listed_mismatch(s: dict, entry, zh: bool = False, now_as: dict | None = None) -> str:
@@ -3578,7 +3618,7 @@ class Desk:
                 lanes = new.get("lanes") if isinstance(new.get("lanes"), dict) else {}
                 new = {**new, "releases_without_asking": record_listed(new.get("releases_without_asking", []), lanes,
                                                                        old.get("releases_without_asking")),
-                       "alert": stamp_alert(new.get("alert", old.get("alert")), old.get("alert"))}
+                       "alert": stamp_alert(new.get("alert", old.get("alert")), old.get("alert"), self.root)}
                 # who added each entry is hansa's record, not the page's: kept for the entries the page still lists
                 listed = new.get("workers_may_not_read") if isinstance(new.get("workers_may_not_read"), list) else []
                 hidden = {x: v for x, v in hidden_by(old).items() if x in listed}
@@ -4219,9 +4259,10 @@ def public_settings(desk: Desk) -> dict:
             "codex_suggestion": codex_suggestion(s, desk.root),
             "codex_homes_no_read": codex_homes_no_read(s),
             "release_unmatched": unmatched, "lane_warnings": lane_warnings(s), "release_last": release_last(desk),
-            "alert_outside": outside.inspect((s.get("alert") if isinstance(s.get("alert"), dict) else {}).get("command") or "",
-                                             desk.root / "secrets", fingerprint=False,
-                                             directory=desk.root / "secrets" / "alert-runs" / "run")["outside"]}
+            "alert_outside": alert_files((s.get("alert") if isinstance(s.get("alert"), dict) else {}).get("command") or "",
+                                         desk.root, fingerprint=False),
+            # why no one-time code goes through the alert command now ([] while one may): [English, Chinese]
+            "alert_unbound": [x for x in alert_unbound(s, desk.root) if x]}
 
 
 @_one_look

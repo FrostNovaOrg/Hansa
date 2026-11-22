@@ -1174,6 +1174,7 @@ def status(desk: Desk) -> dict:
         "verification_notes": sum(not n.get("mark") for n in gaps.all_notes(desk, tasks)),
         "goals": goals.summaries(desk, tasks),
         "release_codes": alert.release_codes(desk, s),  # command or enabled encrypted Bark
+        "alert_unbound": alert.unbound(desk, s),  # why no code goes through the alert command now ('' while one may)
         "alert_failed": alert.failure_line(desk),  # the principal's alert command's last failed run, if any
         "alert_held": alert.hold_status(desk),
         "alert_push": alert_push.public(desk, s),
@@ -1513,8 +1514,12 @@ def status_text(st: dict) -> str:
                        if any(r.get("code_live") for r in waiting) else
                        "  the principal answers on the page: no waiting release has a live one-time code"
                        if st.get("release_codes") else
+                       "  the principal answers on the page only: no code went out through the alert command and no "
+                       "enabled Bark entry encrypts" if st.get("alert_unbound") else
                        "  the principal answers on the page only: no alert command is set and no enabled Bark entry "
                        "encrypts, so no code is sent")
+            if st.get("alert_unbound"):
+                out.append(f"  no one-time code goes through the alert command now: {st['alert_unbound']}")
     if st["asks"]:
         out.append("open to-dos for the principal (hansa ask reads them whole):")
         out += [f"  #{a['id']}{' (work waits on it)' if a.get('holds') else ''}: {' '.join(a['text'].splitlines())[:100]}"
