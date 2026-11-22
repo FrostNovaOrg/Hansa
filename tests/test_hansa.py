@@ -34636,6 +34636,9 @@ def save():'''))
         from hansa import run, up
         from hansa.desk import HOME_STARTS, argv_rules_problem
         seen, home = self.tmp / "argv.jsonl", self.tmp / "account"
+        # The launch and the expected fence must see the same run folders during parallel checks.
+        worker_tmp, system_tmp = self.tmp / "runs", self.tmp / "system-tmp"
+        other_runs = [root / "hansa-other" / "private.txt" for root in (worker_tmp, system_tmp)]
         s = self.codex_settings()
         active, other = self.tmp / "active provider", self.tmp / "other provider"
         s["providers"]["claude"]["config_dir"] = str(active)
@@ -34647,7 +34650,7 @@ def save():'''))
         closed = [up.desks_file().parent / "beside.txt", home / ".npmrc", home / ".claude" / "settings.json",
                   other / "settings.json", Path(s["providers"]["codex"]["codex_home"]) / "config.toml",
                   active / "settings.json", principal]
-        for path in [*closed, *(home / name for name in HOME_STARTS[0][1])]:
+        for path in [*closed, *other_runs, *(home / name for name in HOME_STARTS[0][1])]:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("synthetic data\n")
         projects = active / "projects"
@@ -34685,7 +34688,8 @@ def save():'''))
         coordinator = self.tmp / "coordinator folder"
         coordinator.mkdir()
         self.record_folder(coordinator)
-        with as_home(home):
+        with as_home(home), unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(worker_tmp)), \
+                unittest.mock.patch.object(tempfile, "tempdir", str(system_tmp)):
             self.assertEqual(self.desk.save_settings(s), [])
             for kind, allow in (("work", "Read(//Users/**)"), ("verify", "Read")):
                 with self.subTest(kind=kind, allow=allow):
@@ -34718,7 +34722,7 @@ def save():'''))
                     late_transcript = projects / f"new-project-{kind}" / f"{sid}.jsonl"
                     late_transcript.parent.mkdir()
                     late_transcript.write_text("synthetic transcript\n")
-                    for path in run.full_paths([*closed, *private, *(projects / n for n in private_folders),
+                    for path in run.full_paths([*closed, *other_runs, *private, *(projects / n for n in private_folders),
                                                 late_transcript]):
                         self.assertTrue(self.read_ruled(rules, path), path)
                     for path in run.full_paths([wt / "README.md", Path(tmp) / "mine.txt", previous, other_output,
@@ -34786,7 +34790,8 @@ def save():'''))
         for folder in (other_run, other_tree, codex_data):
             folder.mkdir(parents=True)
             (folder / "private.txt").write_text("synthetic data\n")
-        with as_home(home), unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(runs)):
+        with as_home(home), unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(runs)), \
+                unittest.mock.patch.object(tempfile, "tempdir", str(self.tmp)):
             self.assertEqual(self.desk.save_settings(s), [])
             tid = self.desk.new_task("Read fence with overlapping homes", lane="a")
             proc = run.start(self.desk, tid, "a", "claude")
@@ -36366,7 +36371,9 @@ def save():'''))
             self.assertEqual((len(public_settings(self.desk)["deny_skipped"]), public_settings(self.desk)["no_read_stop"]),
                              (len(left), ""))
             tid = self.desk.new_task("Add hello.txt")
-            m = self.settle(Dispatcher(self.desk), tid)
+            with unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(tmp)), \
+                    unittest.mock.patch.object(tempfile, "tempdir", str(tmp)):
+                m = self.settle(Dispatcher(self.desk), tid)
             self.assertEqual(m["state"], "done", m)
             argv = json.loads(seen.read_text().splitlines()[-1])
             deny = self.sandbox_of(argv)["filesystem"]["denyRead"]
