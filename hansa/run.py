@@ -39,6 +39,7 @@ from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, event_log_lock, event_r
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
                    WRITE_FILE, copy_file, read_json, release_files_by_lane, release_files_in, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
 from .desk import lane_env as checked_env
+from .rests import rest_kind
 from .srt_output import protected
 
 SRT_OUTPUT = shlex.join(protected([]))
@@ -1529,7 +1530,7 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
                 model = model or provider_entry(s, name)["model"]
                 reason = model_text(model, codex=provider_entry(s, name)["kind"] == "codex")
                 desk.set_provider_state(name, model_since=t, model_unknown=model, cool_until=0,
-                                        reason=reason, rest_how="model", rest_minutes=None,
+                                        reason=reason, rest_how="model", rest_kind="model", rest_minutes=None,
                                         unreachable_since=0, unreachable_reason="")
                 desk.event("provider_model", provider=name, since=t, model=model,
                            text=f"provider {name}: {reason}")
@@ -1547,7 +1548,8 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
                 desk.set_provider_state(n, credit_since=t, cool_until=0, credit_plan=upgrade,
                                         credit_plan_quoted=bool(upgrade),
                                         reason=f"provider message {upgrade}" if upgrade else reason,
-                                        rest_how="credit", rest_minutes=None, unreachable_since=0, unreachable_reason="")
+                                        rest_how="credit", rest_kind="credit", rest_minutes=None,
+                                        unreachable_since=0, unreachable_reason="")
             record(desk, name, credit_since=t, cool_until=0)
             event = {"provider": name, "since": t, **({"plan": upgrade, "plan_quoted": True} if upgrade else {}),
                      **({"providers": [name, *others]} if others else {})}
@@ -1558,7 +1560,7 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
             others = [n for n in same_login(desk, s, name)
                       if not ((states.get(n) or {}).get("credit_since") or (states.get(n) or {}).get("model_since"))]
             for n in [name, *others]:
-                desk.set_provider_state(n, cool_until=until, reason=why, rest_how="", rest_minutes=None)
+                desk.set_provider_state(n, cool_until=until, reason=why, rest_how="", rest_kind=kind, rest_minutes=None)
             return until
         # A tiny request can succeed while real work still exceeds the limit. Keep this guard
         # for that next rest, including other tasks finishing into it, until it ends or is checked.
@@ -1572,11 +1574,13 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
             reset = None
         if reset is not None:
             until = min(max(reset, t) + 60, t + REST_CAP)
-            desk.set_provider_state(name, cool_until=until, cool_since=t, reason=why, rest_how="reset", rest_minutes=None)
+            desk.set_provider_state(name, cool_until=until, cool_since=t, reason=why, rest_how="reset",
+                                    rest_kind="reset", rest_minutes=None)
         else:
             minutes = s.get("cool_minutes", 30)
             until = t + 60 * minutes
-            desk.set_provider_state(name, cool_until=until, cool_since=t, reason=why, rest_how="fixed", rest_minutes=minutes)
+            desk.set_provider_state(name, cool_until=until, cool_since=t, reason=why, rest_how="fixed",
+                                    rest_kind="fixed", rest_minutes=minutes)
         record(desk, name, cool_until=until, cool_since=t, cool_reset=reset or 0,
                quota_probe_blocked=blocked)
         return until
@@ -1584,8 +1588,13 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
 
 def login_rest(st: dict) -> bool:
     """A rest for a lost login or a rejected key (rest_provider), which the connection's other entries share."""
-    reason = str(st.get("reason", ""))
-    return not st.get("credit_since") and reason.startswith(("not logged in", "key rejected"))
+    return not st.get("credit_since") and rest_kind(st) in ("login", "key")
+
+
+def adapter_login_hint(reason: str) -> str:
+    """The remedy an adapter supplied in a lost-login diagnostic (unusable_reason)."""
+    prefix = "not logged in; "
+    return reason[len(prefix):] if reason.startswith(prefix) else ""
 
 
 def clear_login_rests(desk: Desk, s: dict, name: str) -> None:
@@ -1595,7 +1604,7 @@ def clear_login_rests(desk: Desk, s: dict, name: str) -> None:
     states = desk.provider_state()
     for n in same_login(desk, s, name):
         if login_rest(states.get(n) or {}):
-            desk.set_provider_state(n, cool_until=0, reason="", rest_how="", rest_minutes=None)
+            desk.set_provider_state(n, cool_until=0, reason="", rest_how="", rest_kind="", rest_minutes=None)
 
 
 def provider_rest_news(desk: Desk, s: dict, name: str) -> None:
@@ -1716,12 +1725,18 @@ def providers_waited_for(desk: Desk, s: dict, tasks: list) -> dict:
     return waiting
 
 
+def attempt_used_try(attempt: dict) -> bool:
+    """Whether one run used a try, including older usage-limit and network attempts without a count flag."""
+    kind = attempt.get("kind")
+    if kind == "limit":
+        return bool(attempt.get("counted"))
+    if kind == "network":
+        return bool(attempt.get("counted", True))
+    return kind not in ("killed", "credit", "login", "model", "conversation")
+
+
 def tries_used(attempts: list) -> int:
-    """Earlier runs except free usage-limit returns, unknown models, kills, lost logins, known outages and a
-    continued start Claude Code could not go on with (conversation_lost)."""
-    return sum(1 for a in attempts if a.get("kind") not in ("killed", "credit", "login", "model", "conversation")
-               and (a.get("kind") != "limit" or a.get("counted"))
-               and (a.get("kind") != "network" or a.get("counted", True)))
+    return sum(attempt_used_try(attempt) for attempt in attempts)
 
 
 def task_providers(s: dict, lane: str, m: dict) -> list:
@@ -1751,8 +1766,26 @@ def codex_login(p: dict) -> str:
     return f"CODEX_HOME={shlex.quote(p['codex_home'])} {shlex.quote(p['codex_path'])} login"
 
 
-def codex_login_problem(p: dict, name: str, reason: str) -> str:
-    return f"{reason}; log in with `{codex_login(p)}`, then `hansa ping {name}` brings it back"
+def provider_login_remedy(p: dict) -> dict:
+    """The exact command and account used by provider views and the page."""
+    if p.get("kind") == "codex":
+        return {"login": f"`{codex_login(p)}`"}
+    # Start Claude Code as the worker does. On macOS, setting even the default config dir can use a different keychain entry.
+    login = f"CLAUDE_CONFIG_DIR={shlex.quote(p['config_dir'])} claude" if p.get("config_dir") else "claude"
+    remedy = {"login": f"`{login}`"}
+    if account.LINUX and account.uid() != 0:  # a principal on a server usually works as root
+        who = account.name_of(account.uid())
+        as_root = f"env {login}" if p.get("config_dir") else login
+        remedy.update(account=who, root=f"`runuser -u {who} -- {as_root}`")
+    return remedy
+
+
+def provider_login_problem(p: dict, name: str, reason: str) -> str:
+    remedy = provider_login_remedy(p)
+    how = remedy["login"]
+    if "account" in remedy:
+        how += f" as {remedy['account']} (from root: {remedy['root']})"
+    return f"{reason}; log in with {how}, then `hansa ping {name}` brings it back"
 
 
 def codex_problem(p: dict) -> str:
@@ -1790,28 +1823,23 @@ def provider_problem(desk: Desk, s: dict, name: str) -> str:
             return "no endpoint address"
         if not desk.has_key(key_name(name, p)):
             return "no key"
-    if p["kind"] == "codex" and (str(st.get("reason", "")).startswith("not logged in") or
-            st.get("cool_until", 0) > time.time() and str(st.get("reason", "")).startswith("key rejected")):
+    kind = rest_kind(st)
+    resting = st.get("cool_until", 0) > time.time()
+    reason = st.get("reason", "")
+    if p["kind"] == "codex" and (kind == "login" or (kind == "key" and resting)):
         # An earlier rest can carry old key wording; keep its deadline when the provider's kind changes.
-        reason = st["reason"].replace("key rejected", "login rejected", 1)
-        return codex_login_problem(p, name, reason)
-    if st.get("cool_until", 0) > time.time():
-        if str(st.get("reason", "")).startswith("key rejected"):
-            return f"{st['reason']}; saving a new key brings it back"
-        if str(st.get("reason", "")).startswith("not logged in"):
+        if kind == "key":
+            reason = reason.replace("key rejected", "login rejected", 1)
+        return provider_login_problem(p, name, reason)
+    if resting:
+        if kind == "key":
+            return f"{reason}; saving a new key brings it back"
+        if kind == "login":
             if p["kind"] == "compatible":
-                if st["reason"].startswith("not logged in; "):  # an adapter supplied its own login remedy
-                    return f"{st['reason']}, then `hansa ping {name}` brings it back"
-                return f"{st['reason']}; saving a new key brings it back, or `hansa ping {name}` once it arrives"
-            # start Claude Code exactly as the worker does: on macOS a login made with
-            # CLAUDE_CONFIG_DIR set, even to ~/.claude, may land in another keychain entry
-            login = f"CLAUDE_CONFIG_DIR={shlex.quote(p['config_dir'])} claude" if p.get("config_dir") else "claude"
-            how = f"`{login}`"
-            if account.LINUX and account.uid() != 0:  # a principal on a server usually works as root
-                who = account.name_of(account.uid())
-                as_root = f"env {login}" if p.get("config_dir") else login
-                how += f" as {who} (from root: `runuser -u {who} -- {as_root}`)"
-            return f"{st['reason']}; log in with {how}, then `hansa ping {name}` brings it back"
+                if adapter_login_hint(reason):
+                    return f"{reason}, then `hansa ping {name}` brings it back"
+                return f"{reason}; saving a new key brings it back, or `hansa ping {name}` once it arrives"
+            return provider_login_problem(p, name, reason)
         how = rest_text(st)
         return (f"resting until {time.strftime('%m-%d %H:%M', time.localtime(st['cool_until']))} ({st.get('reason', '')})"
                 + (f": {how}" if how else ""))
@@ -6642,7 +6670,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
             counted = not st.get("unreachable_since")
             if counted and current:
                 desk.set_provider_state(pname, unreachable_since=now(), unreachable_reason=desk.redact(net), probe_at=0)
-        again = counted and any(a.get("kind") == "network" and a.get("counted", True) for a in attempts)
+        again = counted and any(a.get("kind") == "network" and attempt_used_try(a) for a in attempts)
         attempts.append({"provider": meta["provider"], "at": now(), "error": net, "kind": "network", "counted": counted})
         state = "failed" if again else "queued"
         retry = (f"hansa verify {meta['parent']}" if meta.get("kind") == "verify" and meta.get("parent")
@@ -9378,10 +9406,10 @@ def waiting_looks(desk: Desk, s: dict, tasks: list | None = None, server: dict |
 def waiting_detail(desk: Desk, s: dict, m: dict, busy: set, looks: dict | None = None) -> dict:
     """The unchanged command sentence alongside codes and values for the page's dictionaries.
     Nested reasons carry their own English fallback, so newer codes remain readable by older pages."""
+    from .page_messages import describe, provider
     lk = looks or waiting_looks(desk, s)
 
     def reason(code, text, **values):
-        from .page_messages import describe
         if "why" in values:
             values["why_message"] = describe(values["why"])
         return {"code": code, "values": values, "text": text}
@@ -9456,11 +9484,14 @@ def waiting_detail(desk: Desk, s: dict, m: dict, busy: set, looks: dict | None =
                     or ("credit" if st.get("credit_since") else "model" if st.get("model_since")
                         else "rest" if st.get("cool_until", 0) > time.time()
                         else "unreachable" if st.get("unreachable_since") else "unknown"))
-            providers.append(reason(code, problem, provider=p, since=st.get("credit_since") or st.get("unreachable_since"),
-                                    until=st.get("cool_until"), minutes=st.get("rest_minutes"),
-                                    how=st.get("rest_how"), **({"model": st["model_unknown"]} if code == "model" else {}),
-                                    **({"plan": st["credit_plan"]} if code == "credit" and st.get("credit_plan") else {}),
-                                    why=(st.get("unreachable_reason") if code == "unreachable" else st.get("reason")) or ""))
+            detail = reason(code, problem, provider=p, since=st.get("credit_since") or st.get("unreachable_since"),
+                            until=st.get("cool_until"), minutes=st.get("rest_minutes"),
+                            how=st.get("rest_how"), **({"model": st["model_unknown"]} if code == "model" else {}),
+                            **({"plan": st["credit_plan"]} if code == "credit" and st.get("credit_plan") else {}),
+                            why=(st.get("unreachable_reason") if code == "unreachable" else st.get("reason")) or "")
+            if code == "rest" and st.get("rest_kind") in ("login", "key"):
+                detail["values"]["problem_message"] = provider(problem, st, p, entry=provider_entry(s, p))
+            providers.append(detail)
         why.append(reason("providers", f"lane {ln} has no provider ready ({'; '.join(f'{p}: {x}' for p, x in probs.items())})",
                           lane=ln, providers=providers))
     return (result("lanes", "; ".join(r["text"] for r in why), reasons=why) if why else
@@ -9556,28 +9587,29 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
                             ("detail",))
         st = desk.provider_state().get(name) or {}
         if ok:
+            rested_for = rest_kind(st)
             if st.get("credit_since"):
                 result["rest_kept"] = "credit"
             elif st.get("model_since"):
                 result["rest_ended"] = "model"
-            elif p["kind"] == "codex" and str(st.get("reason", "")).startswith("not logged in"):
+            elif p["kind"] == "codex" and rested_for == "login":
                 result["rest_ended"] = "login"
             elif st.get("cool_until", 0) > time.time():
-                if st.get("rest_how") in ("fixed", "reset", "shared"):
+                if st.get("rest_kind", st.get("rest_how")) in ("fixed", "reset", "shared"):
                     result["rest_ended"] = "quota"
-                elif str(st.get("reason", "")).startswith("not logged in"):
+                elif rested_for == "login":
                     result["rest_ended"] = "login"
         result = annotate(result, ("detail",))
         if p["kind"] == "codex" and kind == "login":
             # The page gets the Status row's remedy; terminal output and the stored reason keep detail.
-            result["detail_message"] = provider(codex_login_problem(p, name, detail), {"reason": detail}, name,
-                                                codex=True)
+            result["detail_message"] = provider(provider_login_problem(p, name, detail),
+                                                {"reason": detail, "rest_kind": "login"}, name, entry=p)
         desk.set_provider_state(name, check=result)
         if ok and not st.get("credit_since"):
             from .rests import record
             probe_ok = time.time() if quota_probe else 0
             checked_rest = record(desk, name, checked=True, quota_probe_ok=probe_ok)
-            desk.set_provider_state(name, cool_until=0, quota_checked=checked_rest, reason="",
+            desk.set_provider_state(name, cool_until=0, quota_checked=checked_rest, reason="", rest_kind="",
                                     model_since=0, model_unknown="",
                                     unreachable_since=0, unreachable_reason="", quota_probe_ok=probe_ok,
                                     quota_probe_blocked=False)

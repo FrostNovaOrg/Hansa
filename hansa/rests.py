@@ -8,6 +8,18 @@ from pathlib import Path
 from .desk import claude_home, connected_providers, key_name, provider_entry, read_json, stored, write_json
 
 
+def rest_kind(state: dict) -> str:
+    """Read the saved kind, recognizing old records from before it was stored separately."""
+    if "rest_kind" in state:
+        return state["rest_kind"]
+    reason = str(state.get("reason", ""))
+    if reason.startswith("not logged in"):
+        return "login"
+    if reason.startswith("key rejected"):
+        return "key"
+    return state.get("rest_how") or ""
+
+
 def rests_file():
     from .up import desks_file
     return desks_file().with_name("provider-rests.json")
@@ -112,7 +124,7 @@ def include(desk, states):
             if (cool_cleared and entry.get("model") in (None, fingerprint(p["model"]))
                     and st.get("rest_how") in ("fixed", "reset") and not st.get("credit_since")
                     and st.get("cool_since", 0) <= cool_cleared):
-                st.update(cool_until=0, reason="", rest_how="", rest_minutes=None)
+                st.update(cool_until=0, reason="", rest_how="", rest_kind="", rest_minutes=None)
             own_desk = entry.get("source") == fingerprint(str(desk.root))
             own_provider = own_desk and entry.get("provider") in (None, fingerprint(name))
             if own_provider or st.get("quota_checked") == fingerprint([key, since]):
@@ -122,7 +134,8 @@ def include(desk, states):
             if credit or until > time.time():
                 if not st.get("credit_since") and (credit or until > st.get("cool_until", 0)):
                     st.update(credit_since=credit, cool_until=until, shared_rest=True,
-                              reason="another desk found the usage limit", rest_how="shared", rest_minutes=None,
+                              reason="another desk found the usage limit", rest_how="shared",
+                              rest_kind="credit" if credit else "shared", rest_minutes=None,
                               cool_since=since, cool_reset=reset,
                               quota_probe_blocked=entry.get("quota_probe_blocked", False))
         except (OSError, ValueError):

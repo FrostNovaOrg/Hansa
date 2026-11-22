@@ -3880,6 +3880,7 @@ class Desk:
 
     def write_key(self, provider: str, value: str, by: str = "") -> None:
         from .history import record
+        from .run import login_rest
         entry = self.settings()["providers"].get(provider, {})
         if isinstance(entry, dict) and "connection" in entry and value.strip():  # clearing an old own file stays possible
             raise ValueError(f"provider {provider}: uses the connection of {entry['connection']}, whose key it runs with; "
@@ -3902,15 +3903,15 @@ class Desk:
             record(self, {"providers": {provider: {"key": old}}},
                    {"providers": {provider: {"key": value.strip()}}}, by)
             self.set_provider_state(provider, cool_until=0, credit_since=0, credit_plan="", model_since=0, model_unknown="",
-                                    reason="", rest_how="", rest_minutes=None)
+                                    reason="", rest_how="", rest_kind="", rest_minutes=None)
             # the entries that use this key through `connection` rested with it for its credit, login or key: back
             # too (their own unknown-model and usage rests stay)
             states = self.provider_state()
             for n in connection_users(self.settings(), provider):
                 st = states.get(n) or {}
-                if st.get("credit_since") or str(st.get("reason", "")).startswith(("not logged in", "key rejected")):
+                if st.get("credit_since") or login_rest(st):
                     self.set_provider_state(n, cool_until=0, credit_since=0, credit_plan="", reason="", rest_how="",
-                                            rest_minutes=None)
+                                            rest_kind="", rest_minutes=None)
             failed = self.scrub(value.strip(), provider)
         self.event("key_set", provider=provider, by=by)
         self.ready_news()

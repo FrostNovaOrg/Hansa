@@ -22373,7 +22373,7 @@ def save():'''))
         from hansa import run
         once = "killed by the system (exit {}); queued again once, without using a try"
         memory = "the machine may be short of memory, so fewer runs at once may help (hansa concurrency)"
-        lost = "what it reported, if anything, is not kept"
+        lost = "what it reported, if anything, is not kept (no try used)"
         twice = "killed by the system twice (exit -9, then exit -9), with no word from the {}: " + memory + ". Next: {}"
 
         def hansa_on(desk, *args):
@@ -24156,6 +24156,35 @@ def save():'''))
         self.assertIn(f"run started from: earlier run's commit {kept[:12]}", shown)
         self.assertNotIn("waits for the rest", views.show_text(self.desk, tid))
 
+    def test_show_reports_no_try_for_lost_login_and_uncounted_network_attempts(self):
+        from hansa import run
+        cases = (
+            ("login", {"error": "not logged in (Please run /login)"}),
+            ("network", {"error": "connection reset during an outage", "counted": False}),
+        )
+        for kind, fields in cases:
+            with self.subTest(kind=kind):
+                tid = self.desk.new_task("Wait for the provider", lane="a")
+                attempt = {"provider": "claude", "at": time.time(), "kind": kind, **fields}
+                self.desk.update(tid, attempts=[attempt])
+                self.assertEqual(run.tries_used([attempt]), 0)
+                for text in (self.hansa("show", tid), views.task_page(self.desk, tid)["text"]):
+                    [line] = [line for line in text.splitlines() if line.startswith("earlier ")]
+                    for part in ("earlier run on claude", fields["error"], "no try used"):
+                        self.assertIn(part, line)
+
+    def test_show_keeps_a_counted_limit_return_when_the_provider_rest_changes(self):
+        from hansa import run
+        tid = self.desk.new_task("Wait for the provider", lane="a")
+        attempt = {"provider": "claude", "at": time.time(), "kind": "limit", "counted": True,
+                   "error": "usage limit"}
+        self.desk.update(tid, attempts=[attempt])
+        run.rest_provider(self.desk, self.desk.settings(), "claude", "credit", run.CREDIT_LOW)
+        self.assertEqual(run.tries_used([attempt]), 1)
+        for text in (self.hansa("show", tid), views.task_page(self.desk, tid)["text"]):
+            self.assertIn("counted as a try", text)
+            self.assertIn("That return used a try.", text)
+
     def test_a_provider_that_hits_its_limit_after_each_rest_uses_up_the_task_s_tries(self):
         from hansa import run
         count = self.net_lane("limit", 99)
@@ -24600,6 +24629,7 @@ def save():'''))
                     self.assertEqual(st.get("cool_until"), until)
                     self.assertTrue(st.get("shared_rest"))
                     self.assertEqual(st.get("rest_how"), "shared")
+                    self.assertEqual(st.get("rest_kind"), "shared")
                 self.assertEqual(len(rests.read()), 1)
                 self.assertNotIn(str(home), rests.rests_file().read_text())
                 rests.record(other, "peer", checked=True)
@@ -25823,6 +25853,63 @@ def save():'''))
                 self.desk.write_key("kimi", "sk-kimi-connection-key")
                 self.desk.write_key("kimi-old", "sk-kimi-connection-key")
 
+    def test_provider_rests_record_their_kind(self):
+        from hansa import run
+        s = self.connection_settings()
+        self.assertEqual(self.desk.save_settings(s), [])
+        for kind, reason, detail, expected in (
+                ("login", "not logged in (Please run /login)", "", "login"),
+                ("key", "key rejected (HTTP 401)", "", "key"),
+                ("quota", "usage limit", "", "fixed"),
+                ("quota", "usage limit", "resets at 2099-01-01T00:00:00Z", "reset"),
+                ("model", "unknown model", "", "model"),
+                ("credit", run.CREDIT_LOW, "", "credit")):
+            with self.subTest(kind=expected):
+                run.rest_provider(self.desk, s, "kimi", kind, reason, detail)
+                states = self.desk.provider_state()
+                for name in ("kimi", "kimi-two") if kind in ("login", "key", "credit") else ("kimi",):
+                    self.assertEqual(states[name].get("rest_kind"), expected)
+
+    def test_auth_rest_readers_prefer_the_saved_kind_and_accept_old_records(self):
+        from hansa import run
+        s = self.connection_settings()
+        self.assertEqual(self.desk.save_settings(s), [])
+        path = self.desk.state_dir / "providers.json"
+        cases = (
+            ("login", {"rest_kind": "login"}, "The session has expired", "login"),
+            ("key", {"rest_kind": "key"}, "The credentials stopped working", None),
+            ("key", {"rest_kind": "key"}, "not logged in (old diagnostic)", None),
+            ("login", {}, "not logged in (Please run /login)", "login"),
+            ("key", {}, "key rejected (HTTP 401)", None),
+        )
+
+        def answer(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"type": "result", "result": "OK"}), "")
+
+        for kind, fields, reason, ended in cases:
+            def seed():
+                rest = {**fields, "reason": reason, "cool_until": time.time() + 3600, "rest_how": ""}
+                write_json(path, {"kimi": rest, "kimi-two": rest})
+
+            seed()
+            with self.subTest(reason=reason, reader="login_rest"):
+                self.assertTrue(run.login_rest(self.desk.provider_state()["kimi-two"]))
+            with self.subTest(reason=reason, reader="provider_problem"):
+                problem = run.provider_problem(self.desk, s, "kimi-two")
+                self.assertTrue(problem.startswith(reason), problem)
+                self.assertIn("saving a new key", problem)
+                self.assertEqual("hansa ping kimi-two" in problem, kind == "login", problem)
+            with self.subTest(reason=reason, reader="check_provider"), unittest.mock.patch.object(run.subprocess, "run", answer):
+                checked = run.check_provider(self.desk, "kimi")
+                self.assertTrue(checked["ok"])
+                self.assertEqual(checked.get("rest_ended"), ended)
+                self.assertEqual(self.desk.provider_state()["kimi"]["cool_until"], 0)
+                self.assertEqual(self.desk.provider_state()["kimi-two"]["cool_until"], 0)
+            seed()
+            with self.subTest(reason=reason, reader="write_key"):
+                self.desk.write_key("kimi", "sk-kimi-new-connection-key")
+                self.assertEqual(self.desk.provider_state()["kimi-two"]["cool_until"], 0)
+
     def test_entries_on_one_connection_keep_their_own_model_usage_and_outage_rests(self):
         from hansa import rests, run
         s = self.one_connection()
@@ -26029,6 +26116,13 @@ def save():'''))
         self.assertEqual((message["code"], message["values"]["codex"]), ("provider_model", True))
         self.assertNotIn("key", message["text"])
         self.assertNotIn("endpoint", message["text"])
+        # An installation problem still takes precedence over an expired login rest in Status.
+        self.desk.set_provider_state("codex", model_since=0, model_unknown="", reason="The session has expired",
+                                     rest_kind="login", cool_until=time.time() - 60)
+        program.unlink()
+        row = next(row for row in views.status(self.desk)["providers"] if row["name"] == "codex")
+        self.assertIn("cannot be run", row["problem"])
+        self.assertEqual(row["problem_message"]["code"], "unknown")
 
     def test_codex_accepts_paths_and_defaults_without_existing_files(self):
         s = self.codex_settings()
@@ -58128,6 +58222,37 @@ else if (ask === "task-steps")'''))
         self.assertEqual(codes - words, {"unknown"})
         self.assertNotIn("attachment_missing", words | codes)  # no sentence of hansa's has said it
 
+    def test_page_auth_rest_translates_the_saved_kind_and_accepts_old_records(self):
+        from hansa import page_messages as pm
+        now = time.time()
+        self.desk.new_task("Wait for the provider", lane="a")
+        cases = (
+            ("login", {"rest_kind": "login"}, "The session has expired", "尚未登录", "请用"),
+            ("key", {"rest_kind": "key"}, "The credentials stopped working", "密钥被拒绝", "保存新密钥"),
+            ("key", {"rest_kind": "key"}, "not logged in (Please run /login)", "密钥被拒绝", "保存新密钥"),
+            ("login", {}, "not logged in (Please run /login)", "尚未登录", "请用"),
+            ("key", {}, "key rejected (HTTP 401)", "密钥被拒绝", "保存新密钥"),
+        )
+        for kind, fields, reason, zh_reason, zh_remedy in cases:
+            state = {**fields, "reason": reason, "cool_until": now + 3600, "rest_how": ""}
+            remedy = ("log in with `claude`, then `hansa ping claude` brings it back" if kind == "login"
+                      else "saving a new key brings it back")
+            text = reason if fields else f"{reason}; {remedy}"
+            write_json(self.desk.state_dir / "providers.json", {"claude": state})
+            record = pm.provider(text, state, "claude")
+            status = views.status(self.desk)
+            with self.subTest(kind=kind, reason=reason):
+                page = self.message_page(status, samples=[record])
+                self.assertIn(zh_reason, page["samples"][0])
+                self.assertIn(zh_remedy, page["samples"][0])
+                self.assertIn(zh_reason, page["status"])
+                self.assertIn(zh_remedy, page["status"])
+                self.assertEqual(self.message_page(status, samples=[record], language="en")["samples"], [text])
+                if fields:
+                    for language, [picture] in self.picture_pages(status):
+                        for shown in (picture["rows"][0]["text"], "".join(picture["tables"])):
+                            self.assertIn(zh_reason if language == "zh" else reason, shown)
+
     def test_page_provider_remedies_and_release_refusals(self):
         from hansa import run, page_messages as pm, release, alert
         records, wanted = [], []
@@ -59134,11 +59259,14 @@ else if (ask === "task-steps")'''))
         self.desk.new_task("Queued", lane="a")
         cases = [
             ("subscription", "not logged in (Please run /login)",
-             "log in with `CLAUDE_CONFIG_DIR='/example/claude two <&>' claude`"),
-            ("compatible", "not logged in (Please run /login)", "saving a new key brings it back"),
-            ("compatible", "key rejected (401)", "saving a new key brings it back"),
+             "log in with `CLAUDE_CONFIG_DIR='/example/claude two <&>' claude`",
+             "请用 `CLAUDE_CONFIG_DIR='/example/claude two <&>' claude` 登录"),
+            ("compatible", "not logged in (Please run /login)", "saving a new key brings it back", "保存新密钥"),
+            ("compatible", "not logged in; sign in again with `example login`",
+             "sign in again with `example login`", "尚未登录；sign in again with `example login`"),
+            ("compatible", "key rejected (401)", "saving a new key brings it back", "保存新密钥"),
         ]
-        for kind, why, instruction in cases:
+        for kind, why, en, zh in cases:
             settings = self.desk.settings()
             settings["providers"]["claude"].update(kind=kind, config_dir="/example/claude two <&>",
                                                     base_url="https://example.invalid")
@@ -59152,7 +59280,7 @@ else if (ask === "task-steps")'''))
                     # Both the lane's first wait and the queued task keep the server's actual remedy.
                     for text in (page["rows"][0]["text"], "".join(page["tables"])):
                         self.assertIn("resting until" if language == "en" else "休息到", text)
-                        self.assertIn(instruction, text)
+                        self.assertIn(en if language == "en" else zh, text)
                         if why.startswith("not logged in"):
                             self.assertIn("hansa ping claude", text)
 

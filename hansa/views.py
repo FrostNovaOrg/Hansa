@@ -14,7 +14,7 @@ from pathlib import Path
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
-from .run import (disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
+from .run import (attempt_used_try, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
                   codex_login, credit_text, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
                   lane_env, read_task_log, server_text, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
@@ -1556,19 +1556,20 @@ def limit_wait(desk: Desk, m: dict) -> str:
     if m.get("state") != "queued" or last.get("kind") not in ("limit", "credit", "model"):
         return ""
     st = desk.provider_state().get(last["provider"]) or {}
+    used = "used a try" if attempt_used_try(last) else "used no try"
     if st.get("model_since") and not st.get("credit_since"):
         codex = (provider_entry(desk.settings(), last["provider"]) or {}).get("kind") == "codex"
-        return f"{last['provider']}: {model_text(st['model_unknown'], codex=codex)}; that return used no try"
+        return f"{last['provider']}: {model_text(st['model_unknown'], codex=codex)}; that return {used}"
     if st.get("credit_since"):
         return (f"{last['provider']}: {credit_text(st)}; it starts when a provider of its lane is ready. "
-                "That return used no try. More: hansa help provider-limits")
+                f"That return {used}. More: hansa help provider-limits")
     if st.get("cool_until", 0) <= time.time():
         return ""
     how = rest_text(st)
     return (f"waits for the rest of {last['provider']} after its usage limit, until "
             f"{time.strftime('%m-%d %H:%M', time.localtime(st['cool_until']))}" + (f" ({how})" if how else "")
             + f"; it starts again then, or sooner on another provider of lane {m.get('lane') or 'any'} that is ready."
-            + (" That return used a try." if last.get("counted") else " That return used no try.")
+            + f" That return {used}."
             + " More: hansa help provider-limits")
 
 
@@ -2033,15 +2034,20 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                 m.get("provider"), m.get("model_asked"), m.get("effort_used", ""), m.get("effort_from")):
             on = run_text(a, provider_entry(desk.settings(), a["provider"]))
         error = _error_text(a.get("error") or "")
-        out.append(f"{when} run on {on}: {error} ({a['kind']}; no try used)" if a.get("kind") in ("credit", "model", "conversation") else
-                   f"{when} try on {on}: {error}" if a.get("kind") not in ("limit", "killed") else
-                   f"{when} run on {on}: {error}; what it reported, if anything, is not kept"
-                   if a.get("kind") == "killed" else  # it used no try
-                   f"{when} run on {on}: {error} (its usage limit; "
-                   + ("counted as a try)" if a.get("counted") else "no try used)"))
+        kind = a.get("kind")
+        counted = attempt_used_try(a)
+        if kind == "limit":
+            count = "counted as a try" if counted else "no try used"
+            out.append(f"{when} run on {on}: {error} (its usage limit; {count})")
+        elif counted:
+            out.append(f"{when} try on {on}: {error}")
+        elif kind == "killed":
+            out.append(f"{when} run on {on}: {error}; what it reported, if anything, is not kept (no try used)")
+        else:
+            out.append(f"{when} run on {on}: {error} ({kind}; no try used)")
         if page_messages is not None:
             page_messages[str(len(out) - 1)] = message("task_prior", out[-1], provider=on, reason=describe(error),
-                                                     kind=a.get("kind"), counted=bool(a.get("counted")))
+                                                     kind=kind, counted=counted)
         if a.get("kind") == "credit" and (m["state"] != "queued" or a != m["attempts"][-1]):
             if resting := credit_text(desk.provider_state().get(a["provider"]) or {}):
                 out.append(f"  {a['provider']}: {resting}")
@@ -2067,8 +2073,8 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                    f"conversation: continued that of {what} {talk['from']}" if talk.get("from") else
                    f"conversation: a new one, as {talk['new']}")
     out += oom_lines(m, {"verify": "verification"}.get(m.get("kind"), "worker"))
-    if limit_wait(desk, m):
-        out.append(limit_wait(desk, m))
+    if waiting_on_limit := limit_wait(desk, m):
+        out.append(waiting_on_limit)
     if m["state"] == "queued":
         if page_messages is not None:
             page_messages[str(len(out))] = message("task_wait", "waits: " + waiting["waiting"], waiting=waiting)
