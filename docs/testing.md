@@ -156,3 +156,18 @@ does for all its tests. Their providers share one placeholder login, so without 
 credit rest one test records in the account's file is shared into the next test's
 desk, whose usage limit then starts no rest of its own. The file is missed only where
 a sandbox keeps tests from writing the real one, as hansa's worker sandbox on a Mac does.
+
+## The page's Chinese messages
+
+`hansa/page_messages.py` turns the English sentences hansa writes into codes, so the
+page can word them in Chinese (`serverMessagesZh` in `hansa/ui.html`); in English
+the page shows hansa's own sentence. Two tests keep the three in step.
+`test_page_messages_are_tied_to_the_sentences_hansa_writes` builds every exact
+sentence, prefix and pattern with the code that writes it (a constant, a function,
+or the smallest call that makes hansa write it) and checks the code and values
+`describe()` gives. The sentences only a whole worker run writes (`run.finish`)
+are checked by `assert_page_code` in the test that runs one, named in
+`PAGE_CODES_TIED_IN_RUNS`. `test_every_page_message_code_has_words_on_the_page`
+checks that each code `page_messages` can give has an entry in `serverMessagesZh`;
+`unknown` is the one exception, shown as hansa wrote it. A sentence reworded
+without its pattern, or a code added without the page's words, fails one of them.
