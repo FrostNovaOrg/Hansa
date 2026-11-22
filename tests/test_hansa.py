@@ -52060,6 +52060,75 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         Dispatcher(self.desk).tick()
         self.assertEqual(release.releases(self.desk), [])
 
+    def test_after_merge_hold_whose_cause_went_away_starts_as_status_says(self):
+        """A tick lapses (an outside file the command names changes, or where it sends), the scheduler holds and
+        says so once; while the cause stays, each look tells no more and asks nothing; once it is put back as it
+        was, status, the page and the scheduler agree that it starts, and the scheduler asks."""
+        from hansa import desk as desk_module, release
+        for cause in ("outside file", "destination"):
+            with self.subTest(cause=cause):
+                c = DeskTest(self._testMethodName)
+                c.setUp()
+                d = None
+                try:
+                    script = c.tmp / "check.sh"
+                    script.write_text("echo checked\n")
+                    if cause == "destination":
+                        c.add_release_remote("origin")
+                        other = c.other_server()
+                    c.hansa("lane", "target", "a", "linux", "sh " + shlex.quote(str(script)), "--after-merge", "1")
+                    c.tick_targets("linux")
+                    c.recorded_after_merge(time.time() - 120)
+                    d = Dispatcher(c.desk)
+
+                    def said():  # the hold or start as each output path gives it
+                        return [c.hansa("status"), views.status(c.desk)["after_merge_waiting"][0]["what"]]
+
+                    def notices():
+                        return len(c.events("release_after_merge_waits"))
+
+                    if cause == "outside file":
+                        script.write_text("echo checked # changed after the tick\n")
+                    else:
+                        c.git_out("remote", "set-url", "origin", str(other))
+                    for text in said():
+                        c.assertIn("tick no longer counts", text)
+                    d.tick()
+                    c.assertEqual(release.releases(c.desk), [])
+                    c.assertEqual(notices(), 1)
+                    # The cause stays: each look reads the tick again, but asks nothing, scans nothing, tells nothing.
+                    with unittest.mock.patch.object(release, "ask", wraps=release.ask) as asks, \
+                            unittest.mock.patch.object(release, "git", side_effect=AssertionError("held git")), \
+                            unittest.mock.patch.object(release, "_git_bytes", side_effect=AssertionError("held scan")), \
+                            unittest.mock.patch.object(release.outside, "inspect",
+                                                      wraps=release.outside.inspect) as looked, \
+                            unittest.mock.patch.object(desk_module, "plain_git", wraps=desk_module.plain_git) as gits:
+                        for _ in range(3):
+                            d.tick()
+                        c.assertEqual(asks.call_count, 0)
+                        c.assertEqual(looked.call_count, 3)  # one look at the tick per round
+                        c.assertEqual(gits.call_count, 3 * (2 + (cause == "destination")))  # push_record's reads
+                    c.assertEqual(notices(), 1)
+                    c.assertEqual(release.releases(c.desk), [])
+                    if cause == "outside file":
+                        script.write_text("echo checked\n")  # put back exactly as the tick saw it
+                    else:
+                        c.git_out("remote", "set-url", "origin", str(c.tmp / "origin.git"))
+                    for text in said():
+                        c.assertIn("starts when the server next looks", text)
+                    d.tick()
+                    [r] = release.releases(c.desk)
+                    c.assertEqual((r["by"], r["lane"], r["target"]), ("hansa", "a", "linux"))
+                    c.assertTrue(r["after_merge"])
+                    c.assertEqual(len(c.events("release_asked")), 1)
+                    c.assertEqual(notices(), 1)
+                    c.assertEqual(c.settle_release(d, r["id"], timeout=30)["state"], "done")
+                finally:
+                    c.doCleanups()
+                    if d:
+                        for proc in d.release_procs.values():
+                            proc.wait(timeout=30)
+
     def test_after_merge_waiting_direct_hold(self):
         from hansa import release
         self.hansa("lane", "target", "a", "linux", "true", "--after-merge", "1")
@@ -52536,11 +52605,15 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                             c.assertEqual(release.releases(c.desk), [])
                             c.assertEqual(len(c.events("release_after_merge_waits")), 1)
                             c.assertIn("tick no longer counts", heard("release_after_merge_waits"))
+                            # Each round reads the tick again (its outside file: once), so that a file put back
+                            # counts at once; it scans nothing and tells nothing more.
                             with unittest.mock.patch.object(release, "git", side_effect=AssertionError("held git")), \
                                     unittest.mock.patch.object(release, "_git_bytes", side_effect=AssertionError("held scan")), \
-                                    unittest.mock.patch.object(release.outside, "inspect", side_effect=AssertionError("held files")):
+                                    unittest.mock.patch.object(release.outside, "inspect",
+                                                              wraps=release.outside.inspect) as looked:
                                 for _ in range(3):
                                     ready()
+                                c.assertEqual(looked.call_count, 3)
                             c.assertEqual(len(c.events("release_after_merge_waits")), 1)
                             # A fresh merge rechecks the gate, even while settings stay the same.
                             second = recorded_land()
@@ -52616,10 +52689,11 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                                 c.assertIn(word, heard("release_after_merge_waits"))
                             with unittest.mock.patch.object(release, "ask", wraps=ask) as asks, \
                                     unittest.mock.patch.object(release.outside, "inspect",
-                                                              side_effect=AssertionError("held files")):
+                                                              wraps=release.outside.inspect) as looked:
                                 for _ in range(3):
                                     ready()
                                 c.assertEqual(asks.call_count, 0)
+                                c.assertEqual(looked.call_count, 3)  # the tick read again each round, not ask
                             c.assertEqual(len(c.events("release_after_merge_waits")), 1)
                             second = recorded_land()
                             ready()

@@ -102,6 +102,16 @@ MAILBOX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _MAILBOX_DOMAIN_END = object()  # An empty label in legacy settings is still a label.
 
 
+class Hold(SystemExit):
+    """ask's refusal for a reason that holds an automatic release until that reason goes away; reason is its code
+    as after_merge_gate gives it ('tick_lapsed', 'direct_hold'). Any other SystemExit of ask is asked again at the
+    scheduler's next look."""
+
+    def __init__(self, message: str, reason: str):
+        super().__init__(message)
+        self.reason = reason
+
+
 def mailbox_domains(domains) -> dict:
     """Index suffixes once per scan, by labels from the domain's end."""
     tree = {}
@@ -1031,11 +1041,11 @@ def ask(desk: Desk, lane: str, note: str = "", by: str = "", session=None, targe
             tasks = None
             if after_merge:
                 tasks = desk.tasks()
-                automatic = _after_merge_ready(s, lane, target, tasks, releases(desk))
+                automatic, held = after_merge_gate(desk, s, lane, target, tasks, releases(desk))
                 if not automatic:
                     raise SystemExit("hansa: this target has no settled merges to run now. Nothing was asked")
-                if not lane_listed(s, lane, target):
-                    raise SystemExit("hansa: the principal's tick no longer counts. Nothing was asked")
+                if held:
+                    raise Hold("hansa: the principal's tick no longer counts. Nothing was asked", held)
             a = _askable(desk, s, lane, target)
             merges = hansa_merges(desk, s, a, tasks)
             words = lane_words(s, lane)
@@ -1090,10 +1100,10 @@ def _record(desk: Desk, s: dict, lane: str, a: dict, basis: _OutgoingBasis, key:
     held = bool(directs) and s.get("release_direct", "record") != "record"
     if held and direct is None:
         names = "\n".join(f"  {c['sha'][:10]} {c['subject']}" for c in directs[:10])
-        raise SystemExit(desk.redact(
+        raise Hold(desk.redact(
             f"hansa: this release holds {len(directs)} direct commit(s) (the first 10 at most):\n{names}\n"
             f'The principal requires their yes for direct commits; ask with hansa release {lane} {a["target"]} '
-            '--direct "<why>". Nothing was asked'))
+            '--direct "<why>". Nothing was asked'), "direct_hold")
     target, command, prev, since = a["target"], a["command"], a["prev"], basis.since
     try:
         why, _ = repository_input(command, a["repo"], a["commit"], a["fixed"])
@@ -1992,36 +2002,53 @@ def _after_merge_ready(s: dict, lane: str, target: str, tasks: list, rs: list, *
             "since_pass": since_pass[-MOST_MERGES:], "since_pass_count": len(since_pass)}
 
 
+def after_merge_gate(desk: Desk, s: dict, lane: str, target: str, tasks: list, rs: list, *, settled: bool = True,
+                     direct: bool = False) -> tuple:
+    """The one decision whether an automatic (--after-merge) release target goes out now, which status, the
+    scheduler and ask's own recheck all ask: (batch, reason). batch: its unasked merges (_after_merge_ready), None
+    when there are none to run (reason then ''). reason: '' when it may go out, else why not, as a code:
+    'no_tick' (not on the principal's list), 'tick_lapsed' (on it, but what was ticked changed since),
+    'direct_hold' (direct commits need the principal's yes). The tick is read afresh on every call, outside files
+    and where git push sends included, so a cause put back as it was counts at once. Direct commits are looked
+    for only with direct=True (status: git reads of the outgoing range; the scheduler learns them from ask's
+    Hold). Raises what reading the outgoing range raises (RuntimeError, OSError, SystemExit)."""
+    batch = _after_merge_ready(s, lane, target, tasks, rs, settled=settled)
+    if not batch:
+        return None, ""
+    if not lane_listed(s, lane, target):
+        lapsed = any(listed_key(e) == (lane, target) for e in s.get("releases_without_asking") or [])
+        return batch, "tick_lapsed" if lapsed else "no_tick"
+    if direct and s.get("release_direct", "record") != "record":
+        a = _askable(desk, s, lane, target)
+        basis = _outgoing_basis(a["repo"], a["base"], a["command"], a["prev"])
+        rng, _ = _range(a["repo"], basis.since, a["commit"], basis)
+        commits, _ = outgoing(a["repo"], basis.since, a["commit"], rng=rng)
+        if direct_commits(a["repo"], basis.since, a["commit"], commits, hansa_merges(desk, s, a, tasks), rng,
+                          bool(basis.refs)):
+            return batch, "direct_hold"
+    return batch, ""
+
+
 def after_merge_rows(desk: Desk, s: dict, tasks: list) -> list:
-    """Unasked batches, read by the same rules as the scheduler, including their quiet time."""
+    """Unasked batches, read by the same rules as the scheduler (after_merge_gate), including their quiet time."""
     rs, out = releases(desk), []
     for lane, ln in s["lanes"].items():
         for target, t in lane_targets(ln).items():
-            batch = _after_merge_ready(s, lane, target, tasks, rs, settled=False)
-            if not batch:
-                continue
-            listed = lane_listed(s, lane, target)
-            held = False
             try:
+                batch, reason = after_merge_gate(desk, s, lane, target, tasks, rs, settled=False, direct=True)
+                if not batch:
+                    continue
                 commit = git("rev-parse", "--verify", f"refs/heads/{ln.get('base') or 'main'}^{{commit}}", cwd=ln["repo"])
-                if listed and s.get("release_direct", "record") != "record":
-                    a = _askable(desk, s, lane, target)
-                    commit = a["commit"]
-                    basis = _outgoing_basis(a["repo"], a["base"], a["command"], a["prev"])
-                    rng, _ = _range(a["repo"], basis.since, commit, basis)
-                    commits, _ = outgoing(a["repo"], basis.since, commit, rng=rng)
-                    held = bool(direct_commits(a["repo"], basis.since, commit, commits,
-                                               hansa_merges(desk, s, a, tasks), rng, bool(basis.refs)))
             except (RuntimeError, OSError, SystemExit):
                 continue  # no release can be asked from an unreadable base or outgoing range
             delay = t["after_merge_min"]
             at = batch["through"] + 60 * delay
-            if not listed:
+            if reason in ("no_tick", "tick_lapsed"):
                 en, zh = "waits for the principal's tick", "等待负责人勾选"
-                if any(listed_key(e) == (lane, target) for e in s.get("releases_without_asking") or []):
+                if reason == "tick_lapsed":
                     en += "; the previous tick no longer counts"
                     zh += "；原来的勾选已失效"
-            elif held:
+            elif reason == "direct_hold":
                 en, zh = "held: direct commits need the principal's yes", "已暂缓：直接提交需要负责人同意"
             elif now() >= at:
                 en, zh = "starts when the server next looks", "后台下次检查时开始"
@@ -2038,7 +2065,10 @@ def after_merge_rows(desk: Desk, s: dict, tasks: list) -> list:
 
 
 def _after_merges(desk: Desk, s: dict, tasks, rs) -> None:
-    """Ask via the ordinary release path; failed gates tell the coordinator once per changed batch/settings."""
+    """Ask via the ordinary release path whenever after_merge_gate lets a target go (looked at every round: a hold
+    whose cause went away starts at the next look); a hold, or a refusal, tells the coordinator once per batch,
+    settings and reason (desk.after_merge_waits remembers what was told). A direct-commit hold, which only ask's
+    scan finds, is asked again when the batch or settings change."""
     configured = [(lane, target) for lane, ln in s["lanes"].items()
                   for target, t in lane_targets(ln).items() if t.get("after_merge_min")]
     if not configured:
@@ -2046,30 +2076,28 @@ def _after_merges(desk: Desk, s: dict, tasks, rs) -> None:
     tasks = (tasks or desk.tasks)()
     for lane, target in configured:
         with serve_step():
-            batch = _after_merge_ready(s, lane, target, tasks, rs())
+            batch, reason = after_merge_gate(desk, s, lane, target, tasks, rs())
             if not batch:
                 continue
             signature = json.dumps([batch, s], sort_keys=True)
             previous = desk.after_merge_waits.get((lane, target))
-            if previous == (signature, True):
-                continue
-            held = False
-            if not lane_listed(s, lane, target):
-                held = True  # outside files are fingerprinted again only for a new batch or settings
-                why = "the principal's tick no longer counts" if any(
-                    listed_key(e) == (lane, target) for e in s.get("releases_without_asking") or []) else \
-                    "this target needs the principal's tick"
+            if reason:
+                why = ("the principal's tick no longer counts" if reason == "tick_lapsed" else
+                       "this target needs the principal's tick")
+            elif previous == (signature, "direct_hold"):
+                continue  # what goes out was scanned for this batch and these settings: not every round
             else:
                 try:
                     ask(desk, lane, target=target, after_merge=True)
+                except Hold as e:
+                    why, reason = str(e), e.reason
                 except SystemExit as e:
-                    why = str(e)
-                    held = '--direct "<why>"' in why or "tick no longer counts" in why
+                    why = str(e)  # not a hold: asked again at the next look, told once
                 else:
                     desk.after_merge_waits.pop((lane, target), None)
                     continue
-            desk.after_merge_waits[lane, target] = (signature, held)
-            if previous != (signature, held):
+            desk.after_merge_waits[lane, target] = (signature, reason)
+            if previous != (signature, reason):
                 desk.event("release_after_merge_waits", lane=lane, target=target, why=why,
                            merges=merges_text(batch["merges"], batch["merges_count"]))
 
