@@ -565,8 +565,9 @@ const T = ZH ? {
     credit:v => v.plan ? `套餐无法使用该服务商，需要升级（${v.plan}），自 ${when(v.since)} 起休息，等负责人在网页上确认已升级`
       : `余额不足，自 ${when(v.since)} 起休息，等负责人在网页上确认充值`,
     model:v => `服务商不认识模型 ${v.model}；休息到检查通过，或负责人在网页的“设置 → 服务商”中更改模型或密钥`,
-    rest:(v, render, text) => `休息到 ${when(v.until)}（${v.why}）` + (v.how === "reset" ? "；按错误给的重置时间再加一分钟"
-      : v.minutes ? `；错误没给重置时间，休息 ${v.minutes} 分钟` : "；修复登录或密钥后运行 hansa ping " + v.provider + (text ? `；${text}` : "")),
+    rest:(v, render, text) => v.problem_message ? `休息到 ${when(v.until)}（${messageText(v.problem_message)}）`
+      : `休息到 ${when(v.until)}（${v.why}）` + (v.how === "reset" ? "；按错误给的重置时间再加一分钟"
+        : v.minutes ? `；错误没给重置时间，休息 ${v.minutes} 分钟` : "；修复登录或密钥后运行 hansa ping " + v.provider + (text ? `；${text}` : "")),
     unreachable:v => `自 ${when(v.since)} 起无法连接（${v.why}），定时重试`
   },
   task:"任务", provider:"服务商", titleCol:"内容", changes:"改动", refused:"被拒的命令", error:"原因",
@@ -1708,7 +1709,8 @@ const serverMessagesZh = {
   program_error:v => reasonText(v.reason), no_output:v => `没有输出（退出码 ${v.exit}）`,
   task_wait:v => `等待：${waitingText(v.waiting)}`,
   task_prior:v => `先前由 ${v.provider} 运行：${reasonText(v.reason)}` + (v.kind === "credit" ? "（余额不足，不计尝试次数）"
-    : v.kind === "limit" ? `（达到用量上限，${v.counted ? "计入" : "不计"}尝试次数）` : v.kind === "killed" ? "；未保留报告" : ""),
+    : v.kind === "limit" ? `（达到用量上限，${v.counted ? "计入" : "不计"}尝试次数）`
+    : (v.kind === "killed" ? "；未保留报告" : "") + (v.counted === false ? "（不计尝试次数）" : "")),
   release_lost:() => "hansa serve 在发布启动时停止，无法确认命令是否运行；请运行 hansa up，查看输出（hansa release），需要时重新请求并答复",
   release_start:v => `无法启动，程序报告：“${v.reason.text}”；请修复后重新请求发布并答复`,
   release_interrupted:() => "发布中断，没有退出码；请确认后台在运行（hansa up），检查发布结果后重新请求并答复",
@@ -1740,10 +1742,11 @@ const serverMessagesZh = {
   sandbox_start:v => `沙箱无法启动，程序报告：“${messageText(v.reason)}”；请修复后重启 hansa serve`,
   cancelled:() => "已取消", cancelled_before_start:() => "开始前已取消",
   missing_provider:() => "设置中没有这家服务商", no_endpoint:() => "没有接口地址", no_key:() => "没有密钥",
-  credit_low:() => "余额不足", no_answer:() => "没有收到答复", not_logged_in:() => "尚未登录；请运行 /login",
+  credit_low:() => "余额不足", no_answer:() => "没有收到答复",
+  not_logged_in:v => v.detail ? `尚未登录；程序报告：“${v.detail}”` : "尚未登录；请运行 /login",
   codex_not_logged_in:v => "尚未登录" + (v.status ? `（HTTP ${v.status}）` : "") + (v.detail ? `；程序报告：“${v.detail}”` : ""),
   provider_quota:v => `用量已达上限（${v.said}）${v.detail ? `；程序报告：“${v.detail}”` : ""}`,
-  provider_key:v => `密钥被拒绝（${v.said}）${v.detail ? `；程序报告：“${v.detail}”` : ""}`,
+  provider_key:v => `密钥被拒绝${v.said ? `（${v.said}）` : ""}${v.detail ? `；程序报告：“${v.detail}”` : ""}`,
   provider_timeout:v => `${v.seconds} 秒内没有收到答复`,
   provider_turn_limit:v => `${v.models}：已答复，但达到轮次上限`,
   provider_overloaded:v => `服务商过载（${v.said}）`, provider_server:v => `服务商出现服务器错误（${v.said}）`,
@@ -1754,7 +1757,7 @@ const serverMessagesZh = {
   provider_rest:v => `休息到 ${when(v.until)}（${reasonText(v.reason)}）` + (v.how === "reset" ? "；按错误给的重置时间再加一分钟"
     : v.minutes ? `；错误没给重置时间，休息 ${v.minutes} 分钟` : ""),
   provider_save_key:v => `${reasonText(v.reason)}；保存新密钥可恢复，也可在密钥到位后运行 hansa ping ${v.provider}`,
-  provider_login:v => `${reasonText(v.reason)}；请用 ${v.login}${v.account ? ` 以账号 ${v.account} 登录（从 root 运行：${v.root}）` : " 登录"}，然后运行 hansa ping ${v.provider}`,
+  provider_login:v => `${reasonText(v.reason)}；${v.hint || `请用 ${v.login}${v.account ? ` 以账号 ${v.account} 登录（从 root 运行：${v.root}）` : " 登录"}`}，然后运行 hansa ping ${v.provider}`,
   provider_unreachable:v => `自 ${when(v.since)} 起无法连接（${reasonText(v.reason)}），定时重试`
     + (v.check.at >= v.since ? `；最近检查 ${when(v.check.at)}：${fieldText(v.check, "detail")}` : "")
     + (v.waiting == null ? "" : `；${v.waiting} 件任务在等它`),

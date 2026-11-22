@@ -103,30 +103,57 @@ def annotate(record: dict, fields=("error", "why"), *, codex: bool = False) -> d
     return {**record, **{key + "_message": describe(record[key], codex=codex) for key in fields if record.get(key)}}
 
 
-def provider(text: str, state: dict, name: str, *, codex: bool = False) -> dict:
+def provider(text: str, state: dict, name: str, *, codex: bool = False, entry: dict | None = None) -> dict:
     """The rest's timestamps and policy are already recorded, so do not parse its sentence.
-    codex: the provider is of kind codex, which has no key, so the page's words name none."""
+    The entry supplies the configured login command for records with a saved kind."""
     import time
-    values = {"provider": name, "reason": describe(state.get("reason", ""), codex=codex)}
+    from .rests import rest_kind
+
+    codex = codex or (entry or {}).get("kind") == "codex"
+    reason = state.get("reason", "")
+    values = {"provider": name, "reason": describe(reason, codex=codex)}
     if state.get("credit_since"):
         return message("provider_credit", text, since=state["credit_since"], shared=bool(state.get("shared_rest")),
                        plan=state.get("credit_plan") or "")
     if state.get("model_since"):
         return message("provider_model", text, model=state["model_unknown"], codex=codex)
     simple = describe(text)
-    if simple["code"] != "unknown" or not text:
+    if not text or simple["code"] in ("missing_provider", "no_endpoint", "no_key"):
         return simple
-    # Login remedies include the exact command (and account) chosen by the server; a Codex provider's lost
-    # login gives its command after its timed rest has ended too (run.py, provider_problem).
-    match = re.fullmatch(r".*; log in with (?P<login>.+), then `hansa ping .+` brings it back", text)
-    if match and (codex or state.get("cool_until", 0) > time.time()):
-        login = match["login"]
-        account = re.fullmatch(r"(?P<command>.+) as (?P<account>.+) \(from root: (?P<root>.+)\)", login)
-        return message("provider_login", text, login=account["command"] if account else login,
-                       account=account["account"] if account else "", root=account["root"] if account else "", **values)
-    if state.get("cool_until", 0) > time.time():
-        if "; saving a new key brings it back" in text:
+    resting = state.get("cool_until", 0) > time.time()
+    saved_kind = "rest_kind" in state
+    kind = rest_kind(state) if saved_kind else ""
+    if kind in ("login", "key") and codex and entry:
+        from .run import codex_problem
+        if text == codex_problem(entry):  # provider_problem gives installation problems precedence
+            kind = ""
+    # A Codex login still needs a remedy after its timed rest has ended (run.provider_problem).
+    if (kind == "login" and (resting or codex)) or (kind == "key" and resting):
+        from .run import adapter_login_hint, provider_login_remedy
+        compatible = (entry or {}).get("kind") == "compatible"
+        if kind == "login" and compatible and (hint := adapter_login_hint(reason)):
+            values["reason"] = message("codex_not_logged_in", reason)
+            return message("provider_login", text, hint=hint, **values)
+        if kind == "login" and values["reason"]["code"] not in ("not_logged_in", "codex_not_logged_in"):
+            code = "codex_not_logged_in" if codex else "not_logged_in"
+            values["reason"] = message(code, reason, detail=reason)
+        if kind == "key" and values["reason"]["code"] != "provider_key":
+            values["reason"] = message("provider_key", reason, detail=reason)
+        if codex or (kind == "login" and not compatible):
+            return message("provider_login", text, **provider_login_remedy(entry or {}), **values)
+        return message("provider_save_key", text, **values)
+    if simple["code"] != "unknown":
+        return simple
+    if not saved_kind:  # Older records only have the reason and the command view's remedy.
+        match = re.fullmatch(r".*; log in with (?P<login>.+), then `hansa ping .+` brings it back", text)
+        if match and (codex or resting):
+            login = match["login"]
+            account = re.fullmatch(r"(?P<command>.+) as (?P<account>.+) \(from root: (?P<root>.+)\)", login)
+            return message("provider_login", text, login=account["command"] if account else login,
+                           account=account["account"] if account else "", root=account["root"] if account else "", **values)
+        if resting and "; saving a new key brings it back" in text:
             return message("provider_save_key", text, **values)
+    if resting:
         return message("provider_rest", text, until=state["cool_until"], how=state.get("rest_how"),
                        minutes=state.get("rest_minutes"), **values)
     if state.get("unreachable_since"):
@@ -150,6 +177,7 @@ def place(text: str) -> dict:
 
 def status(desk, s: dict, st: dict) -> dict:
     from . import disk, memory
+    from .desk import provider_entry
     for key in ("serve_code", "srt_missing", "alert_failed"):
         st[key + "_message"] = describe(st[key])
     st["unreached_messages"] = [describe(x) for x in st["unreached"]]
@@ -162,7 +190,7 @@ def status(desk, s: dict, st: dict) -> dict:
     states = desk.provider_state()
     for row in st["providers"]:
         row["problem_message"] = provider(row["problem"], states.get(row["name"], {}), row["name"],
-                                          codex=row.get("kind") == "codex")
+                                          entry=provider_entry(s, row["name"]))
         if row["check"]:
             row["check"] = annotate(row["check"], ("detail",), codex=row.get("kind") == "codex")
     low = st["disk"]["low"]
