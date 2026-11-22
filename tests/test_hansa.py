@@ -27953,6 +27953,18 @@ def save():'''))
                          f"hansa show {tid} · hansa diff {tid} --stat, then hansa verify {tid} (code or tests) or "
                          f'hansa merge {tid} (text only) · hansa retry {tid} "what to change"')
 
+    def test_finished_task_post_does_not_read_the_branch_for_display(self):
+        tid = self.done_with()
+        event = {"event": "task_finished", "task": tid, "state": "done"}
+        with unittest.mock.patch.object(subprocess, "run", wraps=subprocess.run) as ran:
+            views.show_text(self.desk, tid)
+            self.assertEqual(sum(c.args[0][-2:] == ["rev-parse", "--git-common-dir"]
+                                 for c in ran.call_args_list), 1)
+            ran.reset_mock()
+            [post] = notify.items_for(self.desk, [event], {})
+            self.assertEqual(sum(c.args[0][0] == "git" for c in ran.call_args_list), 0)
+        self.assertIn(f" · next: hansa show {tid} · hansa diff {tid} --stat", post["line"])
+
     def test_task_post_gives_retry_guidance_with_a_multiline_error(self):
         tid = self.desk.new_task("Add a file", state="failed",
                                  error="refusing to commit changes to protected paths: example\nnext: path text")
@@ -27995,7 +28007,7 @@ def save():'''))
 
     def test_task_post_suggests_show_when_the_view_cannot_read_the_task(self):
         tid = self.desk.new_task("Add a file", state="failed")
-        with unittest.mock.patch.object(views, "show_text", side_effect=OSError("cannot read task")):
+        with unittest.mock.patch.object(views, "next_step", side_effect=OSError("cannot read task")):
             self.assertEqual(notify._next_step(self.desk, tid), f"hansa show {tid}")
 
     def test_a_session_is_named_by_its_pid_and_then_also_by_the_name_claude_code_gave_it(self):
@@ -52404,6 +52416,33 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.hansa("verify", tid)
         self.assertEqual(self.settle(Dispatcher(self.desk), self.desk.meta(tid)["verify"])["verdict"], "holds")
         self.assertIn(f"{tid} merged into main", self.hansa("merge", tid))
+
+    def test_show_and_posts_require_verification_for_a_sibling_lanes_release_text(self):
+        tid = self.sibling_lane_task("README.md")
+        self.hansa("lane", "set", "a", "release_files", "README.md")
+        m = self.desk.meta(tid)
+        self.desk.update(tid, files=[])  # git still finds the release file if the recorded list is incomplete
+        said = self.refused("merge", tid)
+        self.assertIn("lane a's", said)
+        self.assertIn("README.md", said)
+        self.assertIn(f"hansa verify {tid}", said)
+
+        event = {"event": "task_finished", "task": tid, "state": "done"}
+        old_merge = {"event": "merge_check_ended", "task": tid, "note": "an earlier merge stopped", "ok": False}
+        post, merge_post = notify.items_for(self.desk, [event, old_merge], {})
+        for source, step in (("show", self.hansa("show", tid).splitlines()[-1]),
+                             ("task page", views.task_page(self.desk, tid)["text_parts"][-1]),
+                             ("post", post["line"].partition(" · next: ")[2]),
+                             ("merge post", merge_post["line"].partition(" · next: ")[2])):
+            with self.subTest(source=source):
+                self.assertIn(f"then hansa verify {tid}", step)
+                self.assertNotIn(f"hansa merge {tid}", step)
+
+        self.desk.update(tid, files=m["files"])
+        self.repo.rename(self.tmp / "repo-moved")
+        step = self.hansa("show", tid).splitlines()[-1]
+        self.assertIn(f"then hansa verify {tid}", step)
+        self.assertNotIn(f"hansa merge {tid}", step)
 
     def test_another_lanes_release_files_on_another_base_do_not_hold_a_merge(self):
         from hansa.cli import _release_files_touched

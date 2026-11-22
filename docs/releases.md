@@ -513,9 +513,12 @@ repository (`**/` for any folders): `hansa lane set L release_files
 touching one of them, or one listed by another lane that merges into the
 same repository and base branch, until a verification of that change holds
 (`hansa verify ID`), naming the files and the lanes that list them;
-`--despite-check` does not let it through, nor does anything else. A change
-to a lane's list (other than its order) is recorded and shown with the
-page's recent lane changes; the coordinator is told to tell the principal.
+`--despite-check` does not let it through, nor does anything else. When a
+finished change touches one of these files and has yet to be verified, the
+review advice in `hansa show` and in completion posts points to `hansa verify ID`
+even for a text file. A change to a lane's list (other than its order) is
+recorded and shown with the page's recent lane changes; the coordinator is
+told to tell the principal.
 `hansa explain lane L` shows the list, and advises one for a lane with
 release targets and none.
 `hansa explain lane L` also derives recent check times and slowdowns (a merge

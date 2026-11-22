@@ -179,12 +179,10 @@ def read_log(desk: Desk, pos: int, most: int = 8 << 20):
 
 def _next_step(desk: Desk, tid: str) -> str:
     """The next step from the task view, with verdict-specific guidance for a finished verification."""
-    from .views import show_text
+    from .views import next_step
     try:
         m = desk.meta(tid)
-        next_step = {}
-        show_text(desk, tid, heard=True, next_step=next_step)
-        nxt = next_step["text"]
+        nxt = next_step(desk, m, heard=True) or ""
         if nxt and m.get("kind") == "verify" and m["state"] == "done":
             return nxt
     except (SystemExit, OSError, ValueError, KeyError):
