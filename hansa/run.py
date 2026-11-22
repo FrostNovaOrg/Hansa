@@ -5387,7 +5387,10 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
     unsplit = argv_rules_problem(argv)
     if unsplit:  # a deny rule Claude Code would split leaves its folder open: no worker starts with one
         raise RuntimeError(f"hansa started no {'verifier' if verifying else 'worker'}: {unsplit}")
-    env = worker_env(desk, tid, lane_name, lane, pname, p, tmp, wt)
+    with desk.lock():  # pair the launch's stamp with the key read for its environment
+        stamp = provider_stamp(desk, pname, p)
+        provider_variables = provider_env(desk, pname, p)
+    env = worker_env(desk, tid, lane_name, lane, pname, p, tmp, wt, provider_variables=provider_variables)
     d, raw = desk.tasks_dir / tid, desk.raw_dir(tid)
     # No key in it: keys are in env only; a resume reuses this command.
     write_text(raw / RESUME_ARGV, json.dumps(argv))
@@ -5412,6 +5415,7 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
         # the session id is on the worker's command line: a server that stops right after starting it
         # can still find it when it comes back
         desk.change(tid, lambda x: {"launch": sid, "session_id": sid, "base": base, "branch": f"task/{tid}",
+                                   "provider_stamp": stamp,
                                    "worktree": str(wt), "setup_ran": bool(lane.get("setup")), "resumed": None, "wrap_up": None,
                                    "check_retry": None, "conversation": going_on, **oom_begin(x)})
         with open(raw / "first-message.md" if first is not None else d / "task.md", "rb") as stdin, \
@@ -5427,12 +5431,14 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
 
 
 def worker_env(desk: Desk, tid: str, lane_name: str, lane: dict, pname: str, p: dict, tmp: str, wt=None,
-               bench_ok: bool = True) -> dict:
+               bench_ok: bool = True, *, provider_variables: dict | None = None) -> dict:
     """The environment of a task or verification worker's Claude Code, for its start and its continuations
     (resume, wrap_up; the one after the ceiling is given no bench: it starts nothing)."""
     bench = None if getattr(desk, "_bench_off", False) or not bench_ok else getattr(desk, "_bench", None)
     extra = bench.register(tid, lane, tmp, wt) if bench and desk.settings()["bench"]["enabled"] else {}
-    return {**provider_env(desk, pname, p), **env_file(desk, tid, lane), **bash_limits(lane), **extra,
+    if provider_variables is None:
+        provider_variables = provider_env(desk, pname, p)
+    return {**provider_variables, **env_file(desk, tid, lane), **bash_limits(lane), **extra,
             **(NO_SHARED_CHECKLIST_ENV if p["kind"] != "codex" else {}), "HANSA_TASK": tid,
             "HANSA_RUN": tmp_mark(desk, tid, tmp), pictures.ENV: pictures.folder(tmp), "CLAUDE_CODE_TMPDIR": tmp, "TMPDIR": tmp,  # the server's TMPDIR is not the run's (make_worker_tmp)
             "GIT_AUTHOR_NAME": f"hansa worker {lane_name}", "GIT_AUTHOR_EMAIL": "hansa@localhost",
@@ -6543,12 +6549,22 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
         unusable_reason(run, err, subscription, codex=codex)
     # a report written before the connection went is the worker's finished work: that run ends as it did
     net = "" if kind or late or wu else network_reason(run, err)
+    pname, stamp = meta.get("provider"), meta.get("provider_stamp")
+
+    def rest(**details):
+        with desk.lock():
+            s = desk.settings()
+            if provider_unchanged(desk, s, pname, stamp):
+                return rest_provider(desk, s, pname, kind, why, **details)
+        return None
+
     if not kind and not net and run and not run.get("is_error"):
         # A real answer consumes the early-check guard; a later, unrelated limit can be probed.
         with desk.lock():
-            st = desk.provider_state().get(meta["provider"], {})
-            if st.get("quota_probe_ok", 0) > st.get("quota_probe_used", 0):
-                desk.set_provider_state(meta["provider"], quota_probe_used=time.time())
+            st = desk.provider_state().get(pname, {})
+            if (st.get("quota_probe_ok", 0) > st.get("quota_probe_used", 0)
+                    and provider_unchanged(desk, desk.settings(), pname, stamp)):
+                desk.set_provider_state(pname, quota_probe_used=time.time())
     if changed:
         state, error = "failed", changed
     elif meta.get("cancel"):
@@ -6586,15 +6602,14 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
         if requested:
             state, error = "failed", f"{meta['provider']}: {why}"
         else:
-            rest_provider(desk, desk.settings(), meta["provider"], kind, why, model=model)
+            rest(model=model)
             state = "queued" if tries_used(attempts) < TRIES else "failed"
             error = f"{meta['provider']}: {why}; " + (
                 "queued again without using a try; it starts when a provider of its lane is ready"
                 if state == "queued" else f"gave up after {TRIES} tries")
     elif kind in ("credit", "quota"):
         plan = kind == "credit" and why != CREDIT_LOW
-        until = rest_provider(desk, desk.settings(), meta["provider"], kind, why, f"{run.get('result') or ''}\n{err}",
-                              plan=plan)
+        until = rest(text=f"{run.get('result') or ''}\n{err}", plan=plan)
         if plan:
             why = "provider message " + credit_plan_text(desk.redact(why))
         counted = kind != "credit" and sum(a.get("kind") == "limit" for a in attempts) >= LIMIT_RETURNS
@@ -6608,33 +6623,35 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
             "provider's limit" if counted else
             "queued again without using a try; it starts again when a provider of its lane is ready")
     elif kind == "login":  # not the task's doing, and the provider rests until a check answers: no try used
-        rest_provider(desk, desk.settings(), meta["provider"], kind, why)
+        rest()
         attempts.append({"provider": meta["provider"], "at": now(), "error": why, "kind": "login"})
         state = "queued" if tries_used(attempts) < TRIES else "failed"
         error = f"{meta['provider']}: {why}; " + (
             "queued again without using a try; it starts when a provider of its lane is ready"
             if state == "queued" else f"gave up after {TRIES} tries")
     elif kind:
-        rest_provider(desk, desk.settings(), meta["provider"], kind, why)
+        rest()
         attempts.append({"provider": meta["provider"], "at": now(), "error": why})
         state = "queued" if tries_used(attempts) < TRIES else "failed"
         error = f"{meta['provider']}: {why}; " + (
             "queued again for the lane's next provider" if state == "queued" else f"gave up after {TRIES} tries")
     elif net:
         with desk.lock():  # mark and count together: later finishes in this outage use no try
-            st = desk.provider_state().get(meta["provider"], {})
+            current = provider_unchanged(desk, desk.settings(), pname, stamp)
+            st = desk.provider_state().get(pname, {})
             counted = not st.get("unreachable_since")
-            if counted:
-                desk.set_provider_state(meta["provider"], unreachable_since=now(), unreachable_reason=desk.redact(net),
-                                        probe_at=0)
+            if counted and current:
+                desk.set_provider_state(pname, unreachable_since=now(), unreachable_reason=desk.redact(net), probe_at=0)
         again = counted and any(a.get("kind") == "network" and a.get("counted", True) for a in attempts)
         attempts.append({"provider": meta["provider"], "at": now(), "error": net, "kind": "network", "counted": counted})
         state = "failed" if again else "queued"
         retry = (f"hansa verify {meta['parent']}" if meta.get("kind") == "verify" and meta.get("parent")
                  else f'hansa retry {tid} "try again"')
+        queued = "queued again" if counted else "queued again without using a try"
+        if current:
+            queued += "; waits until the provider answers a check" if counted else "; the provider is still unreachable"
         error = f"{meta['provider']}: {net}; " + (
-            ("queued again; waits until the provider answers a check" if counted else
-             "queued again without using a try; the provider is still unreachable") if state == "queued" else
+            queued if state == "queued" else
             "the connection to the provider failed twice, so hansa stopped trying. This is the machine's or the "
             f"provider's problem, not the task's: when the connection is back, {retry}")
     elif killed:  # queued again once, as after a dropped connection, without using a try; each cause counts its own
@@ -6708,12 +6725,15 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
         return {"state": "running" if checking else final, "phase": "checking" if checking else "",
                 "error": desk.redact(message), "attempts": tries, "pid_start": "", **fields, **kept, **again}
     meta = desk.change(tid, decide)
-    if kind and kind != "credit":
-        # Only announce after the returning task releases its lane, so all waiting tasks are included.
-        provider_rest_news(desk, desk.settings(), meta["provider"])
-    elif not kind and not net and meta["state"] != "queued" \
-            and (desk.provider_state().get(meta.get("provider")) or {}).get("rest_notice_reason"):
-        desk.set_provider_state(meta["provider"], rest_notice_reason="")
+    if kind != "credit" and (kind or (not net and meta["state"] != "queued")):
+        with desk.lock():
+            s = desk.settings()
+            if provider_unchanged(desk, s, pname, stamp):
+                if kind:
+                    # Announce after the returning task releases its lane, so all waiting tasks are included.
+                    provider_rest_news(desk, s, pname)
+                elif (desk.provider_state().get(pname) or {}).get("rest_notice_reason"):
+                    desk.set_provider_state(pname, rest_notice_reason="")
     if meta["state"] == "queued" and meta.get("sandbox_failed"):
         hold(desk, tid, meta.get("lane") or "", meta["error"], "",
              {"verify": "verifier"}.get(meta.get("kind"), "worker"))
@@ -9442,6 +9462,17 @@ def key_stamp(desk: Desk, name: str) -> tuple:
     return st.st_ino, st.st_mtime_ns
 
 
+def provider_stamp(desk: Desk, name: str, p: dict | None) -> str:
+    """The effective settings and key file used by a request, safe to keep in a task record."""
+    data = (key_stamp(desk, key_name(name, p)), p)
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def provider_unchanged(desk: Desk, s: dict, name: str, stamp: str | None) -> bool:
+    """Under the desk lock, tell if the result still applies. Older runs have no stamp."""
+    return stamp is None or stamp == provider_stamp(desk, name, provider_entry(s, name))
+
+
 def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *, quota_probe: bool = False) -> dict:
     """Send one tiny request through a provider and record whether it answered, through `claude` when it is given
     (the program a recorded hansa serve start runs), else through this process's; Codex always uses its adapter.
@@ -9459,7 +9490,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
     tmp = desk.state_dir / "check"
     tmp.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    stamp = (key_stamp(desk, key_name(name, p)), json.dumps(p, sort_keys=True))
+    stamp = provider_stamp(desk, name, p)
     kind = plan = ""
     try:
         # no tools: a model behind a compatible endpoint often calls one before it answers, and one turn ends there
@@ -9499,7 +9530,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
     result = {"ok": ok, "detail": detail, "at": now(), "seconds": round(time.time() - t0, 1)}
     with desk.lock():  # keys and settings are saved under this lock too, so nothing lands in between
         s = desk.settings()
-        if (key_stamp(desk, key_name(name, p)), json.dumps(provider_entry(s, name), sort_keys=True)) != stamp:
+        if not provider_unchanged(desk, s, name, stamp):
             changed = "settings" if p["kind"] == "codex" else "key or settings"
             return annotate({**result, "ok": False, "detail": f"the provider's {changed} changed while this check "
                                                             "ran, so it says nothing about them now; check again"},
