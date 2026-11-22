@@ -2645,7 +2645,7 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             f"  {len(set(release.lane_exceptions(s, name)) & set(s.get('release_forbidden') or []))} "
             "forbidden entry/entries excepted on this lane (the principal's, on the page)",
             *[f"    an exception saved for this lane no longer counts, so its entry is scanned again: {why}"
-              for why in release.lapsed_exceptions(s, name)],
+              for why in [x["why"] for x in release.lapsed_exceptions(s, name)]],
             *[f"  {f} (the form of the {what}): {json.dumps(ln[f], ensure_ascii=False)}"
               for f, what in (("commit_message", "message of the commit of a task's work, and of the merge of the base"
                                                  " into a task's branch"),
@@ -2838,7 +2838,9 @@ def release_settings_line(s: dict) -> str:
     def named(k):
         return k[0] + (f" target {k[1]}" if k[1] else "")
     listed = [named(k) for k in listed_targets(s) if release.lane_listed(s, *k)]
-    changed = [named(k) for k in listed_targets(s) if named(k) not in listed]
+    # each tick no longer counting, with the reason listed_mismatch gives (through tick_lapsed), said once
+    changed = list(dict.fromkeys(f"lane {named(k)} is on that list, but waits for the yes, as "
+                                 + release.tick_lapsed(s, *k) for k in listed_targets(s) if named(k) not in listed))
     words = s.get("release_forbidden") or []
     mailbox_allow = s.get("release_mailbox_allow") or []
     allowed = ", ".join(mailbox_allow[:20]) if mailbox_allow else "(empty)"
@@ -2847,8 +2849,7 @@ def release_settings_line(s: dict) -> str:
     return ("Releases (hansa release L [TARGET]) go out only after the principal's yes on the page"
             + (f", but for lanes {', '.join(listed)}, which the principal lets go out without asking while the desk is "
                "not paused (each target ticked on its own)" if listed else "")
-            + (f" (lanes {', '.join(changed)} are on that list, but their repository, base branch or release command "
-               "is no longer what it was when the principal saved it, so theirs wait for the yes)" if changed else "")
+            + (f" ({'; '.join(changed)})" if changed else "")
             + f"; {len(words)} word(s) the principal keeps from going out are checked at hansa add (a task's title), at each merge and before each release. Both lists are the "
             "principal's, on the web page; you cannot set them (hansa ask). "
             f"The mailbox rule (release_mailboxes) is {'on' if s.get('release_mailboxes') else 'off'}: "

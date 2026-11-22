@@ -154,15 +154,19 @@ def lane_exceptions(settings: dict, lane: str) -> list:
     return [x["entry"] for x in exceptions if lane in x["lanes"] and not exception_lapsed(settings, x, lane)]
 
 
-def lapsed_exceptions(settings: dict, lane: str) -> list:
-    """Why each exception the principal saved for this lane no longer counts (one line each), for hansa explain:
-    the entries are the principal's and are not printed."""
+def lapsed_exceptions(settings: dict, lane: str | None = None) -> list:
+    """Each exception the principal saved for this lane (None: for every lane on the desk) that no longer counts:
+    {entry, lane, why, why_zh}, for hansa explain (which prints only why: the entries are the principal's) and the
+    page."""
     exceptions = settings.get("release_forbidden_except", [])
     if not forbidden_exceptions_ok(exceptions):
         return []
     words = settings.get("release_forbidden") or []
-    return [why for x in exceptions if lane in x["lanes"] and x["entry"] in words
-            for why in [exception_lapsed(settings, x, lane)] if why]
+    lanes = settings.get("lanes") if isinstance(settings.get("lanes"), dict) else {}
+    return [{"entry": x["entry"], "lane": name, "why": why, "why_zh": exception_lapsed(settings, x, name, True)}
+            for x in exceptions if x["entry"] in words for name in x["lanes"]
+            if (name == lane if lane is not None else name in lanes)
+            for why in [exception_lapsed(settings, x, name)] if why]
 
 
 def lane_words(settings: dict, lane: str) -> list:

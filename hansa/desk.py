@@ -4317,12 +4317,8 @@ def public_settings(desk: Desk) -> dict:
                  for why in [listed_mismatch(s, x, now_as=observed)] if why]
     # exceptions of forbidden words the page saved for a lane that no longer has the repository and base branch it
     # had then: the page shows each, with a button to save it again
-    exceptions = s.get("release_forbidden_except")
-    lapsed = [{"entry": x["entry"], "lane": lane, "why": why, "why_zh": exception_lapsed(s, x, lane, True)}
-              for x in (exceptions if forbidden_exceptions_ok(exceptions) else [])
-              if x["entry"] in (s.get("release_forbidden") or []) for lane in x["lanes"]
-              if lane in (s.get("lanes") or {}) for why in [exception_lapsed(s, x, lane)] if why]
-    from . import alert_push, alert_services
+    from . import alert_push, alert_services, release
+    lapsed = release.lapsed_exceptions(s)
     problems = validate(s, desk.root, page=True, mailbox_key=mailbox_key)
     if problem := alert_push.migration_problem(desk):
         problems.append(problem)
