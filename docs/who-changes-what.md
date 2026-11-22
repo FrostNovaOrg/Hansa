@@ -13,13 +13,15 @@ defaults, the coordinator's model and effort (a new desk starts it on `opus` at
 effort `max`), the model of the coordinator's helpers (`scout`, `reviewer` and
 `operator`; empty, as on a new desk, is the coordinator's model, and a change
 takes effect at the coordinator's next start; the coordinator may still name
-another model for one call), when the
+another model for one call), the helpers' shared effort, when the
 coordinator's session compacts ([Compaction](desk.md#compaction)), prices,
 the folders and files workers may not read (the coordinator may add to them, below), the
 release targets that go out without asking (each ticked on its own), the words
 no release may send out, the mailbox rule and its address/domain allowlist
 ([Releases](releases.md#forbidden-words-before-a-release)), and the alert command
 ([Alerts](releases.md#alerts)).
+The helpers' effort takes effect at the coordinator's next start. Leave it blank
+to keep each helper's shipped effort.
 The page also shows what goes on, and asks the principal about each release
 ([Releases](releases.md)).
 

@@ -43,7 +43,7 @@ git_env.apply()
 import hansa  # noqa: E402
 from hansa import account, alert, alert_services, alert_bark, alert_http, alert_push, cli, cost, menu, notify, plugin, up, views  # noqa: E402
 from hansa.cli import init_desk, main  # noqa: E402
-from hansa.desk import Desk, now, public_settings, push_record, read_json, validate, write_json, write_problems  # noqa: E402
+from hansa.desk import Desk, EFFORTS, now, public_settings, push_record, read_json, validate, write_json, write_problems  # noqa: E402
 from hansa.run import (Dispatcher, provider_problem, text_only,  # noqa: E402
                        waiting_reason)
 from hansa.web import start_web  # noqa: E402
@@ -29851,9 +29851,10 @@ def save():'''))
         self.assertEqual(out, "")
 
     def test_only_the_principal_sets_the_helpers_model_and_explain_says_where_it_comes_from(self):
-        said = self.hansa("explain")
-        self.assertIn("helpers (scout, reviewer, operator): the coordinator's model (opus)", said)
-        self.assertIn("you cannot change it (hansa ask)", said)
+        line = next(line for line in self.hansa("explain").splitlines() if line.startswith("helpers ("))
+        self.assertIn("helpers (scout, reviewer, operator): the coordinator's model (opus)", line)
+        self.assertIn("Both settings are the principal's", line)
+        self.assertIn("You cannot change them (hansa ask)", line)
         self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), {"ok": True, "problems": []})
         said = self.hansa("explain")
         self.assertIn("helpers (scout, reviewer, operator): haiku, the principal's setting (web page)", said)
@@ -29863,6 +29864,90 @@ def save():'''))
         self.assertEqual(self.desk.save_settings(s, by="coordinator"),
                          ["helpers_model is the principal's, set only on the web page (Settings); ask with hansa ask"])
         self.assertEqual(self.desk.settings()["helpers_model"], "haiku")
+
+    def test_helpers_effort_replaces_the_shipped_efforts_at_start_and_can_be_cleared(self):
+        source = Path(cli.__file__).with_name("agents")
+        agents = self.desk.root / ".claude" / "agents"
+        shipped = {name: (source / name).read_text() for name in ("scout.md", "reviewer.md", "operator.md")}
+
+        def installed():
+            return {name: helper_as_shipped((agents / name).read_text()) for name in shipped}
+
+        def start():
+            code, out, err = self.start_coordinator()
+            self.assertEqual(code, 0, err)
+            self.assertIn("--effort max", out)
+
+        self.assertEqual(self.desk.settings()["helpers_effort"], "")
+        start()
+        self.assertEqual(installed(), shipped)
+        history_start = len(self.history_entries())
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), {"ok": True, "problems": []})
+        self.assertEqual(installed(), shipped)
+        for model in ("", "sonnet"):
+            with self.subTest(model=model):
+                if model:
+                    self.assertEqual(self.page_save(lambda s: s.update(helpers_model=model)), {"ok": True, "problems": []})
+                start()
+                for text in installed().values():
+                    head = text.partition("\n---\n")[0].splitlines()
+                    self.assertEqual([line for line in head if line.startswith("effort:")], ["effort: high"])
+                    self.assertEqual([line for line in head if line.startswith("model:")], ['model: "sonnet"'] if model else [])
+
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="")), {"ok": True, "problems": []})
+        start()
+        self.assertEqual(installed(), {name: text.replace('\n---\n', '\nmodel: "sonnet"\n---\n', 1)
+                                       for name, text in shipped.items()})
+        self.assertEqual([(e["old"], e["new"], e["by"]) for e in self.history_entries()[history_start:]
+                          if e["path"] == "helpers_effort"],
+                         [("", "high", "principal"), ("high", "", "principal")])
+
+    def test_helpers_effort_refuses_unknown_or_non_string_values_on_save_and_start(self):
+        for effort in EFFORTS:
+            with self.subTest(effort=effort):
+                self.assertEqual(self.page_save(lambda s: s.update(helpers_effort=effort)), {"ok": True, "problems": []})
+        before = self.desk.settings_path.read_bytes()
+        for bad in ("ultra", "-p", 5, None, False, []):
+            with self.subTest(bad=bad):
+                said = self.page_save(lambda s: s.update(helpers_effort=bad))
+                self.assertFalse(said["ok"])
+                [problem] = said["problems"]
+                self.assertTrue(problem.startswith("helpers_effort: "), said)
+                self.assertIn(", ".join(EFFORTS[1:]), problem)
+                self.assertEqual(said["problem_details"][0]["values"]["field"], "helpers_effort")
+                self.assertEqual(self.desk.settings_path.read_bytes(), before)
+
+                # Hand-editing the file bypasses page validation, so the coordinator validates before starting.
+                write_json(self.desk.settings_path, {**json.loads(before), "helpers_effort": bad})
+                code, out, err = self.start_coordinator()
+                self.assertNotEqual(code, 0)
+                self.assertEqual(out, "")
+                self.assertIn(f"the helpers' effort {bad!r}", err)
+                self.assertIn(", ".join(EFFORTS[1:]), err)
+                self.assertIn("the principal changes it on the page", err)
+                self.desk.settings_path.write_bytes(before)
+
+    def test_only_the_principal_sets_helpers_effort_and_explain_says_where_it_comes_from(self):
+        # A desk saved before this field existed also uses the shipped definitions.
+        saved = read_json(self.desk.settings_path, {})
+        saved.pop("helpers_effort")
+        write_json(self.desk.settings_path, saved)
+        self.assertEqual(self.desk.settings()["helpers_effort"], "")
+        self.assertIn("effort: each helper's own (scout medium, reviewer high, operator medium)", self.hansa("explain"))
+        shipped = self.tmp / "shipped-helpers"
+        shutil.copytree(Path(cli.__file__).with_name("agents"), shipped)
+        scout = shipped / "scout.md"
+        scout.write_text(scout.read_text().replace("\neffort: medium\n", "\neffort: low\n", 1))
+        with unittest.mock.patch.object(views, "HELPERS", shipped):
+            self.assertIn("effort: each helper's own (scout low, reviewer high, operator medium)", self.hansa("explain"))
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), {"ok": True, "problems": []})
+        self.assertIn("effort: high, the principal's setting (web page)", self.hansa("explain"))
+        s = self.desk.settings()
+        s["helpers_effort"] = "low"
+        self.assertEqual(self.desk.save_settings(s, by="coordinator"),
+                         ["helpers_effort is the principal's, set only on the web page (Settings); ask with hansa ask"])
+        self.assertEqual(self.page_save(lambda s: s.pop("helpers_effort")), {"ok": True, "problems": []})
+        self.assertEqual(self.desk.settings()["helpers_effort"], "high")
 
     def test_nothing_in_the_coordinators_session_refuses_a_model_named_for_one_helper_call(self):
         self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), {"ok": True, "problems": []})
@@ -46592,6 +46677,17 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                     headers)[:2])
                 self.assertEqual(self.settings_and_keys(), before)
 
+    def test_the_outside_page_shows_helpers_effort_and_cannot_save_it(self):
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), {"ok": True, "problems": []})
+        headers = {"Host": "desk.example"}
+        auth = {"Authorization": "Bearer " + self.desk.web_token()}
+        code, reply, _ = self.web_request("/api/settings", headers={**auth, **headers})
+        self.assertEqual((code, reply["from_outside"], reply["settings"]["helpers_effort"]), (200, True, "high"))
+        before = self.settings_and_keys()
+        body = {"settings": {**reply["settings"], "helpers_effort": "max"}, "rev": reply["rev"]}
+        self.assert_settings_refused_from_outside(*self.settings_post("/api/settings", body, headers)[:2])
+        self.assertEqual(self.settings_and_keys(), before)
+
     def test_settings_from_loopback_hosts_change_as_now(self):
         for i, host in enumerate(self.LOCAL_HOSTS):
             with self.subTest(host=host):
@@ -55972,6 +56068,45 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
       const error = find(el => el.className === "field-error" && !el.hidden && el.textContent.includes(run("T.validationRules.model_name")));
       check(error && shown.parentElement.contains(error), "the refusal's words are not under the field");
       }
+    } else if (ask === "settings-fix-helpers-effort" || ask === "settings-fix-helpers-effort-outside") {
+      const zh = process.argv[4] === "zh";
+      const fieldLabel = key => find(el => el.tag === "label" && el.textContent === run(`T.${key}`));
+      const label = fieldLabel("helpersEffort"), model = fieldLabel("helpersModel");
+      check(label && model && label.parentElement.parentElement === model.parentElement.parentElement,
+        "the helpers' effort is missing beside their model");
+      const select = ids["#" + label.attrs.for], options = descendants(select, "option");
+      const selected = () => options.find(o => "selected" in o.attrs)?.value;
+      const choices = run("EFFORTS.slice(1)");
+      check(select.tag === "select" && select._settingMeta.group === "coordinator", "no effort select in Coordinator");
+      check(JSON.stringify(options.map(o => o.value)) === run("JSON.stringify(EFFORTS)"), "wrong effort options");
+      check(label.textContent === (zh ? "助手的思考强度" : "Helpers' effort"), "wrong effort label");
+      check(options[0].textContent === (zh ? "各助手原有的思考强度" : "Each helper's own"), "blank choice is unclear");
+      const hint = ids["#" + select.attrs["aria-describedby"]]?.textContent;
+      check(hint?.includes(zh ? "下次启动" : "next start"), "the hint omits when effort takes effect");
+      if (zh) check(hint.includes("助手统一设置思考强度"), "wrong wording for the helpers' effort in the hint");
+      if (ask.endsWith("-outside")) {
+        check(run("SETTINGS_LOCKED") && selected() === "high" && select.disabled, "outside effort is not read-only");
+        await run("saveSettings()");
+        check(settingsPostCount === 0, "the outside page sent a save");
+      } else {
+        check(selected() === "", "a desk's helpers' effort did not default to each helper's own");
+        select.value = "high"; select.on.change({target:select});
+        check(run("groupDirty('coordinator')"), "changing helpers' effort did not mark Coordinator as edited");
+        await run("saveSettings()");
+        check(posted.settings.helpers_effort === "high", "the save did not send the helpers' effort");
+        const message = run("settingsSaveState.textContent");
+        for (const part of zh ? ["助手的思考强度", "下次启动"] : ["helpers' effort", "next start"])
+          check(message.includes(part), "the save does not say when effort applies: " + message);
+
+        run('S.helpers_effort = "ultra"');
+        settingsPostReply = {ok:false, problems:["helpers_effort: unknown effort"],
+          problem_details:[{code:"field_rule", values:{field:"helpers_effort", reason:"effort", choices}}]};
+        await run("saveSettings()");
+        const shown = fieldLabel("helpersEffort"), invalid = ids["#" + shown.attrs.for];
+        const error = descendants(shown.parentElement, "p").find(el => el.className === "field-error" && !el.hidden);
+        check(invalid.attrs["aria-invalid"] === "true" && error?.textContent.includes(choices.join(", ")),
+          "the effort refusal does not show the choices at the field");
+      }
     } else if (ask === "settings-fix-blank-defaults") {
       const rest = number(); change(rest, ""); await run("saveSettings()");
       check(posted.settings.cool_minutes === 30, "blank rest did not use default 30");
@@ -59657,11 +59792,13 @@ else if (ask === "task-steps")'''))
             problems = [p for p in validate(s, self.desk.root, page=True, before=saved)
                         if p.detail["values"].get("reason") == "connection_removed"]
             self.assertTrue(problems)
-        if scenario in ("models-outside", "helpers-model-outside"):
+        if scenario in ("models-outside", "helpers-model-outside", "helpers-effort-outside"):
             public["from_outside"] = True
             public["settings"]["settings_from_outside"] = False
         if scenario == "helpers-model-outside":
             public["settings"]["helpers_model"] = "haiku"
+        if scenario == "helpers-effort-outside":
+            public["settings"]["helpers_effort"] = "high"
         public["settings"]["cool_minutes"] = 37
         public["settings"]["coordinator"].pop("model", None)
         public["settings"]["coordinator_alert"] = {}
@@ -59840,6 +59977,12 @@ else if (ask === "task-steps")'''))
 
     def test_the_outside_page_shows_the_helpers_model_read_only(self):
         self.run_settings_fix_scenario("helpers-model-outside")
+
+    def test_helpers_effort_is_saved_beside_the_helpers_model_in_both_languages(self):
+        self.run_settings_fix_scenario("helpers-effort")
+
+    def test_the_outside_page_shows_helpers_effort_read_only_in_both_languages(self):
+        self.run_settings_fix_scenario("helpers-effort-outside")
 
     def test_discard_confirms_unadded_provider_and_price_names(self):
         self.run_settings_fix_scenario("discard")

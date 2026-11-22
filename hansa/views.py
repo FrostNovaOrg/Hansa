@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
-from .desk import (DENY_AT, ESCAPES, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
+from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
 from .run import (disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
                   markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, standing_verification,
@@ -2773,14 +2773,24 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
 
 
 def helpers_model_line(s: dict) -> str:
-    """For hansa explain: the model of the coordinator's helpers and where it comes from."""
+    """Show the coordinator's helpers' model and effort with their sources."""
+    names = ("scout", "reviewer", "operator")
     hm = s.get("helpers_model") or ""
     where = (f"{hm}, the principal's setting (web page)" if hm else
              f"the coordinator's model ({s['coordinator'].get('model') or 'its provider default'}), as the principal "
              "set none of their own (web page)")
-    return (f"helpers (scout, reviewer, operator): {where}; it applies from the coordinator's next start. One call may "
-            "name another model (the Agent tool's model: an alias such as sonnet or haiku); the setting is the "
-            "principal's, you cannot change it (hansa ask)")
+    he = s.get("helpers_effort")
+    if he:
+        effort = f"{he}, the principal's setting (web page)"
+    else:
+        shipped = []
+        for name in names:
+            head = (HELPERS / f"{name}.md").read_text(encoding="utf-8").partition("\n---\n")[0]
+            shipped.append(f"{name} {HELPER_EFFORT_LINE.search(head)[1]}")
+        effort = f"each helper's own ({', '.join(shipped)})"
+    return (f"helpers ({', '.join(names)}): {where}; effort: {effort}. Both settings apply from the coordinator's next "
+            "start. One call may name another model (the Agent tool's model: an alias such as sonnet or haiku). "
+            "Both settings are the principal's. You cannot change them (hansa ask).")
 
 
 def release_settings_line(s: dict) -> str:
