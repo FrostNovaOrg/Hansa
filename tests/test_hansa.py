@@ -27974,6 +27974,88 @@ def save():'''))
         Dispatcher(self.desk).recover_ends()
         self.assertEqual(notify.log_end(self.desk), pos)
 
+    def test_startup_recovers_a_verification_queue_refusal_once(self):
+        from hansa import alert, desk
+
+        def checked(title, *, verify=False, finished=None):
+            tid = self.desk.new_task(title, lane="a")
+            check = {"ok": True, "exit": 0, "note": ""}
+            finished = now() if finished is None else finished
+            self.desk.update(tid, state="done", commits=1, finished=finished, check=check,
+                             verify_after={"lane": "", "effort": "", "note": ""} if verify else None)
+            self.desk.event("task_checked", ts=finished, task=tid, **check)
+            return tid
+
+        pos = notify.log_end(self.desk)
+        alert.unheard_check(self.desk)  # start looking before the checks and refusals
+        interrupted = checked("Interrupted verification refusal", verify=True, finished=now() - 3660)
+        written = checked("Written verification refusal", verify=True)
+        plain = checked("Checked without a refusal")
+        reason = "verification lane is unavailable"
+        append = desk.append_event
+
+        def fail_one_append(path, line):
+            event = json.loads(line)
+            if event.get("task") == interrupted and event.get("verification_error"):
+                raise OSError(errno.ENOSPC, "event log full")
+            append(path, line)
+
+        refused_at = now()
+        with unittest.mock.patch.object(cli, "queue_verification", side_effect=ValueError(reason)), \
+                unittest.mock.patch.object(time, "time", return_value=refused_at):
+            Dispatcher(self.desk).verify_after(written)
+            with unittest.mock.patch.object(desk, "append_event", side_effect=fail_one_append), \
+                    self.assertRaises(OSError) as failed:
+                Dispatcher(self.desk).verify_after(interrupted)
+        self.assertEqual(failed.exception.errno, errno.ENOSPC)
+        self.assertEqual(self.desk.meta(interrupted)["verify_after_error"], reason)
+        self.assertEqual([e["task"] for e in self.events("task_finished")], [written])
+
+        me = {"key": "probe", "session": None}
+        before, after_write = notify.read_log(self.desk, pos)
+        before_items = notify.items_for(self.desk, before, me)
+        before_waits = alert.unheard_check(self.desk)["waits"]
+        Dispatcher(Desk(self.desk.root)).recover_ends()
+        first, after_first = notify.read_log(self.desk, after_write)
+        first_items = notify.items_for(self.desk, first, me)
+        first_waits = alert.unheard_check(self.desk)["waits"]
+        Dispatcher(Desk(self.desk.root)).recover_ends()
+        second, _ = notify.read_log(self.desk, after_first)
+        second_items = notify.items_for(self.desk, second, me)
+        refusal = "verification could not be queued"
+
+        old = {"key": "4242-0123abcd", "session": None, "uid": os.getuid(), "pos": pos,
+               "seen": now() - 1, "ended": now() - 1}
+        notify._write_record(self.desk, old["key"], old)
+        catch_up = notify.handle(self.desk, {
+            "op": "start", "me": {**me, "key": "5252-0123abcd", "uid": os.getuid()}})["summary_items"]
+
+        with self.subTest(case="failed append after task_checked"):
+            self.assertEqual([(e["event"], e["task"], e["ts"], e.get("verification_error")) for e in first],
+                             [("task_finished", interrupted, refused_at, reason)])
+            [item] = first_items
+            self.assertEqual((item["key"], item["review"]), (["task", interrupted], interrupted))
+            self.assertIn(refusal, item["line"])
+            self.assertIn(reason, item["line"])
+            self.assertEqual(first_waits[f"task {interrupted}"]["event"], first[0])
+        with self.subTest(case="two recoveries"):
+            self.assertEqual(second, [])
+            self.assertEqual([item["key"] for item in before_items + first_items + second_items].count(
+                ["task", interrupted]), 1)
+            self.assertEqual(catch_up, before_items + first_items)
+        with self.subTest(case="refusal already written"):
+            [item] = [x for x in before_items if x["key"] == ["task", written]]
+            self.assertIn(refusal, item["line"])
+            self.assertIn(reason, before_waits[f"task {written}"]["line"])
+            self.assertNotIn(written, [e["task"] for e in first + second])
+        with self.subTest(case="checked without refusal"):
+            [item] = [x for x in before_items if x["key"] == ["task", plain]]
+            self.assertIn("check passed", item["line"])
+            self.assertNotIn(refusal, item["line"])
+            self.assertEqual(before_waits[f"task {plain}"]["event"]["event"], "task_checked")
+            self.assertNotIn(plain, [e["task"] for e in first + second])
+        self.assertNotIn(f"task {interrupted}", before_waits)
+
     def test_startup_preserves_merge_events_rounded_before_the_saved_time(self):
         self.desk.pause("hold queued work")
         at = int(now()) - 60 + 0.0004
