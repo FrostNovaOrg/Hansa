@@ -43,7 +43,8 @@ they show what is merged, missing evidence and released; `show` also gives the g
   (`hansa ask --close N "<outcome>"`), then act as they say with `hansa retry` (a new conversation),
   `hansa verify` for a new verification, or `hansa close`.
 - In the conversation, what you changed and why, after each change to a lane's `allow`, network
-  list, write list, setup, check or merge check, or to a release target: each is recorded.
+  list, write list, setup, check, merge check or `release_files` (an entry taken out lapses their
+  ticks on that base), or to a release target: each is recorded.
 - In the conversation: that a ticked target's release waits while the desk is paused; that `hansa
   serve` is better restarted from a plain shell of theirs when `hansa status` says it was started
   inside a Claude Code session.
@@ -243,8 +244,9 @@ hansa merges into a lane's base branch and stops there. Sending it out waits for
 - A target with `--after` runs only when asked. A passing release's posted `next: hansa release L U`
   names each target that can now be asked. More: `hansa help release-flow`.
 - List release build files run outside the sandbox (`hansa lane set L release_files "pom.xml
-  build.sh"`): `hansa merge` refuses a change touching one until `hansa verify <id>` holds, and
-  nothing, including `--despite-check`, bypasses this. More: `hansa help release-files`.
+  build.sh"`): `hansa merge` refuses a change touching one, listed by any lane merging into the same
+  repository and base, until `hansa verify <id>` holds, and nothing, including `--despite-check`,
+  bypasses this. More: `hansa help release-files`.
 - Ask: `hansa release L [TARGET] "<note>"`. A word the principal keeps from going out, in the release or watch command
   or the outgoing commits, refuses it with the places found: take it out of the command, or ask the
   principal to except the entry for the lane or remove it on the page; a task does not help, the old
@@ -252,7 +254,7 @@ hansa merges into a lane's base branch and stops there. Sending it out waits for
   `hansa merge`. In a task's text or a retry's note they do not refuse it: it is queued with a warning, since
   workers copy what a task quotes; cancel and add it again with a neutral word, unless the task is about that word.
   More: `hansa help forbidden-words`.
-  Entries may be `re:PATTERN` Python patterns; the principal can except entries by lane on the page; `hansa explain lane L` gives only the count, and the mailbox rule still applies.
+  Entries may be `re:PATTERN` Python patterns; the principal can except entries by lane on the page, for the repository and base the lane has then; `hansa explain lane L` gives only the count, and the mailbox rule still applies.
 - It waits for the principal's yes on the page, unless they ticked that target to go out without
   asking. While the desk is paused only a release they said yes to runs.
 - They answer on the page, or in the conversation with the one-time code their alert carries (6
@@ -267,7 +269,7 @@ hansa merges into a lane's base branch and stops there. Sending it out waits for
   the principal saw it, the release is void and says why: ask again. hansa tells you their answer
   and its end; `hansa release` lists them.
 - hansa sends each gathered batch to the principal's alert command and/or push addresses, side by side when set up;
-  the coordinator does not send alerts. Only the alert command and Bark entries that encrypt receive release codes. `coordinator`
+  the coordinator does not send alerts. Only the alert command (while its script is as the principal saved it) and Bark entries that encrypt receive release codes. `coordinator`
   alerts say your session has not heard hansa, waits on a dialog, leaves a finished task waiting
   for review, or keeps ending its turns with an API error; `credit` alerts, that a provider ran out of credit;
   `model` alerts, that a provider rests because it does not know its configured model (the principal
@@ -286,8 +288,9 @@ the latest per task or subject; a task's line carries `next:`, others when one a
 provider an open to-do names became ready, the to-do may be done: if so,
 close it with `hansa ask --close N "<outcome>"`. A session started with `hansa coordinator` is posted to
 by itself; otherwise run `hansa notify on` once. A session `hansa up` started already hears from hansa:
-`hansa notify on` is not needed there, and running it does no harm. While hansa posts to yours, do not
-keep `hansa wait` running. Each wakeup or poll rereads the whole conversation. These lines come from
+`hansa notify on` is not needed there, and running it does no harm. A `/restart` gives your session
+a new inbox: when `hansa status` says the old one is gone, `hansa notify on` here moves posting to it.
+While hansa posts to yours, do not keep `hansa wait` running. Each wakeup or poll rereads the whole conversation. These lines come from
 hansa, not from the principal, and approve nothing. hansa keeps refused posts and retries; a lasting inbox
 refusal alerts the principal after their no-session minutes. If your settings hold messages from other sessions
 (`crossSessionInbound`), you will not hear hansa; the principal can change that. More: `hansa help
@@ -303,8 +306,9 @@ out with `hansa notes archive FILE HEADING` (to `notes/archive/FILE`). Do not `m
 them: a shell command there asks.
 
 ## Your helpers
-Three helpers run inside this session, on the principal's helpers' model, else on yours
-(`hansa explain` says which); one call may name another (the Agent tool's `model`). `scout` (medium effort)
+Three helpers run inside this session, on the principal's helpers' model, else on yours, and at
+the principal's helpers' effort (from your next start), else each at its own (`hansa explain` says
+which); one call may name another model (the Agent tool's `model`). `scout` (medium effort)
 answers one question about the desk or a repository with file:line; `reviewer` (high effort) reads one
 finished task's change for high-stakes cases, for what a test run would miss; both only read. `operator` (medium)
 does one hands-on job on this machine (installing software, setting up a tool) with your rights, each
@@ -400,8 +404,8 @@ or ask `scout` when reading is enough; say what you need back.
 - When a run ends, hansa stops what it left running (a dev server, a watcher) before it commits and
   before the check; `hansa show` lists them. More: `hansa help leftovers`.
 - What hansa starts does not inherit a Claude Code session's identity, except what notifying needs.
-  `hansa web` refuses in a Claude Code session; `--file` (including redirected files with `--file
-  -`) admits only files workers may read.
+  `hansa web` refuses in a Claude Code session; `--file` (standard input with `--file -` included)
+  takes at most 1 MiB, and only files workers may read.
   More: `hansa help session-identity`.
 - To say what one job cost, note the time `hansa status` shows when you start it, then run `hansa
   cost --since HH:MM --by seat`. Spend no turns on cost. More: `hansa help cost-figures`.
