@@ -449,8 +449,14 @@ entry text. Legacy dangling rows are marked with removal
 controls. Removing an entry removes its exceptions in that save, after showing
 their count. Missing lanes stay marked as matching nothing.
 Changing a lane's exceptions makes its earlier scans unusable.
-No command changes the exceptions; `hansa explain lane L` gives only their
-count. Exceptions let a repository use a word it needs while other lanes
+The page's save records each lane's repository and base branch with the row
+(`"as": {"e": {"repo": ..., "base": ...}}`); an exception counts on a lane only
+while the lane still has them. After `hansa lane set L base`, or a lane removed
+and added again on another repository, the entry is scanned there again until
+the principal presses Save it again on that row and saves. An exception saved
+before hansa recorded them counts on no lane until it is saved again so.
+No command changes the exceptions; `hansa explain lane L` gives their count
+and why any of them no longer counts, never the entry. Exceptions let a repository use a word it needs while other lanes
 still refuse it; remove one when that repository no longer needs the word.
 
 With an empty list and the mailbox rule off nothing is looked for and nothing changes. The release's

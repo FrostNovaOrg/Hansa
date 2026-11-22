@@ -774,12 +774,81 @@ def forbidden_pattern(entry: str) -> tuple:
 
 
 def forbidden_exceptions_ok(exceptions) -> bool:
-    """Malformed settings disable all lane exceptions; the page names the key for repair."""
+    """Malformed settings disable all lane exceptions; the page names the key for repair. as, which the page's save
+    records: {lane: {repo, base}}, what each lane was then."""
     return isinstance(exceptions, list) and all(
-        isinstance(x, dict) and set(x) == {"entry", "lanes"}
+        isinstance(x, dict) and set(x) in ({"entry", "lanes"}, {"entry", "lanes", "as"})
         and isinstance(x["entry"], str) and x["entry"].strip() and not _has_control(x["entry"])
         and isinstance(x["lanes"], list) and all(isinstance(lane, str) and NAME.fullmatch(lane)
-                                                for lane in x["lanes"]) for x in exceptions)
+                                                for lane in x["lanes"])
+        and (isinstance(x.get("as", {}), dict) and all(
+            isinstance(lane, str) and NAME.fullmatch(lane) and isinstance(v, dict) and set(v) == {"repo", "base"}
+            and all(isinstance(v[k], str) and not _has_control(v[k]) for k in v)
+            for lane, v in x.get("as", {}).items())) for x in exceptions)
+
+
+def exception_as(ln) -> dict:
+    """What a forbidden-word exception records of a lane when the page saves it: its repository and base branch
+    (both empty when there is no such lane)."""
+    if not isinstance(ln, dict) or not isinstance(ln.get("repo"), str):
+        return {"repo": "", "base": ""}
+    return {"repo": str(Path(ln["repo"]).expanduser().resolve()), "base": str(ln.get("base") or "main")}
+
+
+def exception_lapsed(s: dict, x: dict, lane: str, zh: bool = False) -> str:
+    """'' while the exception x counts on the lane: the lane is on the desk with the repository and base branch the
+    page's save recorded; otherwise why not (zh: in Chinese, for the page). An exception saved before hansa
+    recorded them counts on no lane until it is saved again."""
+    ln = (s.get("lanes") or {}).get(lane) if isinstance(s.get("lanes"), dict) else None
+    if not isinstance(ln, dict):
+        return f"工作线 {lane} 不在工作台上" if zh else f"lane {lane} is not on the desk"
+    again = "；请在网页上重新保存这条豁免" if zh else "; save the exception again on the page"
+    then = x.get("as", {}).get(lane) if isinstance(x.get("as"), dict) else None
+    if not isinstance(then, dict):
+        return ("保存这条豁免时 Hansa 还没记下工作线的仓库和基础分支" + again if zh else
+                "the exception was saved before hansa recorded the lane's repository and base branch" + again)
+    if not then.get("repo"):
+        return (f"保存这条豁免时工作线 {lane} 还不在工作台上" + again if zh else
+                f"lane {lane} was not on the desk when the exception was saved" + again)
+    now_as = exception_as(ln)
+    if then.get("repo") != now_as["repo"]:
+        return (f"保存这条豁免之后工作线 {lane} 的仓库变了：现在是 {now_as['repo']}" + again if zh else
+                f"lane {lane}'s repository changed since the exception was saved: now {now_as['repo']}" + again)
+    if then.get("base") != now_as["base"]:
+        return (f"保存这条豁免之后工作线 {lane} 的基础分支变了：现在是 {now_as['base']}" + again if zh else
+                f"lane {lane}'s base branch changed since the exception was saved: now {now_as['base']}" + again)
+    return ""
+
+
+def record_exceptions(given, lanes: dict, before) -> object:
+    """The page's save of the forbidden-word exceptions: each lane a row names is recorded with the repository and
+    base branch it has now, unless the row was saved with that lane before (before: the list as it was), when what
+    was recorded then is kept, an exception saved before hansa recorded them as much (it stays unrecorded): the
+    page has a lane recorded anew by sending null for it in the row's as (its button to save it again does). What
+    else the page sends in as is never taken."""
+    if not isinstance(given, list):
+        return given
+    before = before if isinstance(before, list) else []
+    out = []
+    for x in given:
+        if not (isinstance(x, dict) and isinstance(x.get("entry"), str) and isinstance(x.get("lanes"), list)
+                and all(isinstance(lane, str) for lane in x["lanes"]) and isinstance(x.get("as", {}), dict)):
+            out.append(x)  # refused by validate
+            continue
+        sent = x.get("as", {})
+        recorded = {}
+        for lane in x["lanes"]:
+            was = [y for y in before if isinstance(y, dict) and y.get("entry") == x["entry"]
+                   and isinstance(y.get("lanes"), list) and lane in y["lanes"]]
+            if was and not (lane in sent and sent[lane] is None):
+                then = next((y["as"][lane] for y in was if isinstance(y.get("as"), dict)
+                             and isinstance(y["as"].get(lane), dict)), None)
+                if then is not None:
+                    recorded[lane] = then
+            else:
+                recorded[lane] = exception_as(lanes.get(lane) if isinstance(lanes, dict) else None)
+        out.append({"entry": x["entry"], "lanes": x["lanes"], **({"as": recorded} if recorded else {})})
+    return out
 
 
 def current_settings(settings: dict) -> dict:
@@ -926,7 +995,8 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
                      for x in empty)
         else:
             p.append(rule("release_forbidden_except must be a list of entries as written in release_forbidden and their "
-                          "lanes (a list of lane names)", "release_forbidden_except", "exceptions"))
+                          "lanes (a list of lane names), with the repository and base branch the page recorded of "
+                          "each lane", "release_forbidden_except", "exceptions"))
     elif isinstance(words, list):
         # lane_words compares the original spellings, before the scan compiles re: patterns.
         # Keep spaces and the prefix intact; neither a regex match nor casefolding identifies an entry.
@@ -3618,6 +3688,9 @@ class Desk:
                 lanes = new.get("lanes") if isinstance(new.get("lanes"), dict) else {}
                 new = {**new, "releases_without_asking": record_listed(new.get("releases_without_asking", []), lanes,
                                                                        old.get("releases_without_asking")),
+                       # each forbidden-word exception counts on a lane only while it has this repository and base
+                       "release_forbidden_except": record_exceptions(new.get("release_forbidden_except", []), lanes,
+                                                                     old.get("release_forbidden_except")),
                        "alert": stamp_alert(new.get("alert", old.get("alert")), old.get("alert"), self.root)}
                 # who added each entry is hansa's record, not the page's: kept for the entries the page still lists
                 listed = new.get("workers_may_not_read") if isinstance(new.get("workers_may_not_read"), list) else []
@@ -4232,6 +4305,13 @@ def public_settings(desk: Desk) -> dict:
                  for x in listed if isinstance(x, (str, dict)) for lane, target in [listed_key(x)]
                  for observed in [listed_as(s.get("lanes", {}).get(lane), target, s.get("lanes"))]
                  for why in [listed_mismatch(s, x, now_as=observed)] if why]
+    # exceptions of forbidden words the page saved for a lane that no longer has the repository and base branch it
+    # had then: the page shows each, with a button to save it again
+    exceptions = s.get("release_forbidden_except")
+    lapsed = [{"entry": x["entry"], "lane": lane, "why": why, "why_zh": exception_lapsed(s, x, lane, True)}
+              for x in (exceptions if forbidden_exceptions_ok(exceptions) else [])
+              if x["entry"] in (s.get("release_forbidden") or []) for lane in x["lanes"]
+              if lane in (s.get("lanes") or {}) for why in [exception_lapsed(s, x, lane)] if why]
     from . import alert_push, alert_services
     problems = validate(s, desk.root, page=True, mailbox_key=mailbox_key)
     if problem := alert_push.migration_problem(desk):
@@ -4258,7 +4338,7 @@ def public_settings(desk: Desk) -> dict:
             "built_in_no_read": built_in_no_read(),
             "codex_suggestion": codex_suggestion(s, desk.root),
             "codex_homes_no_read": codex_homes_no_read(s),
-            "release_unmatched": unmatched, "lane_warnings": lane_warnings(s), "release_last": release_last(desk),
+            "release_unmatched": unmatched, "forbidden_except_lapsed": lapsed, "lane_warnings": lane_warnings(s), "release_last": release_last(desk),
             "alert_outside": alert_files((s.get("alert") if isinstance(s.get("alert"), dict) else {}).get("command") or "",
                                          desk.root, fingerprint=False),
             # why no one-time code goes through the alert command now ([] while one may): [English, Chinese]
