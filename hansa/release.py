@@ -1353,7 +1353,7 @@ def answer_by_code(desk: Desk, rid, yes: bool, code: str, reason: str = "", by: 
     """The principal's answer given in the conversation with the one-time code of their alert, passed on by the
     coordinator: checked against this release's code only. A right code answers it (recorded as given through the
     coordinator, channel "code") and lapses; a wrong one is counted, and CODE_TRIES of them void the code."""
-    from .alert import release_codes
+    from .alert import release_codes, unbound
     if not code_word(code):
         return {"ok": False, "problems": ["pass the code as one word (dashes allowed, no spaces), "
                                            f"with {CODE_LENGTH} characters from {CODE_ALPHABET} and at least one letter. "
@@ -1368,7 +1368,10 @@ def answer_by_code(desk: Desk, rid, yes: bool, code: str, reason: str = "", by: 
                                               "its code, if it had one, has lapsed"]}
         c = r.get("code") or {}
         if not release_codes(desk, s) and not c.get("hash"):
-            return {"ok": False, "problems": ["the principal has set no alert command or enabled Bark entry that encrypts, "
+            why = unbound(desk, s)
+            return {"ok": False, "problems": [f"no code went out through the alert command ({why}) and no enabled Bark "
+                                              f"entry encrypts: approval of release #{rid} is on the page only" if why else
+                                              "the principal has set no alert command or enabled Bark entry that encrypts, "
                                               "so no code is sent: approval "
                                               f"of release #{rid} is on the page only"]}
         if not c.get("hash"):

@@ -127,7 +127,10 @@ Bark has its own 30-second deadline,
 including alert_http's at most three tries; the alert run adds no retries. A
 release_waiting alert queues only its release ID, request time and text without a code. Just before sending,
 the text is rebuilt in memory with a new code (release.new_code), only while that request still waits
-and an alert command or enabled Bark entry that encrypts gets the batch. Make it once per release before the
+and an alert command or enabled Bark entry that encrypts gets the batch. The alert command gets codes only while
+each text file outside the desk's secrets/ it names is as it was when the page saved the command (desk.stamp_alert
+records them; unbound): otherwise it gets the code-free batch, alert_error says why, and the page's button saves
+the command again. Make it once per release before the
 channels start, sharing the same code across eligible channels; other push entries get the gathered text without
 codes. If making a code fails, void the codes already made, record alert_error and send the whole batch
 without codes, asking for an answer on the page. With neither eligible channel, no code is made.
@@ -167,7 +170,7 @@ import time
 from pathlib import Path
 
 from . import without_session
-from .desk import Desk, SettingsError, provider_entry, desk_name_problem, now, read_json, write_json
+from .desk import Desk, SettingsError, alert_unbound, provider_entry, desk_name_problem, now, read_json, write_json
 
 KINDS = ("release_waiting", "release_ended", "release_stopped", "ask", "server_stuck", "sandbox", "disk", "coordinator", "credit",
          "model", "page_held", "test")
@@ -245,11 +248,20 @@ def configured(desk: Desk, s: dict | None = None) -> bool:
     return bool(command(s) or alert_push.enabled(desk, s))
 
 
+def unbound(desk: Desk, s: dict | None = None) -> str:
+    """'' while the alert command (if set) may carry one-time codes; otherwise why not: a file it names outside the
+    desk's secrets/ is not as it was when the page saved the command (desk.alert_unbound)."""
+    s = desk.settings() if s is None else s
+    return alert_unbound(s, desk.root)[0] if command(s) else ""
+
+
 def release_codes(desk: Desk, s: dict | None = None) -> bool:
-    """Whether a configured channel may carry a waiting release's code."""
+    """Whether a configured channel may carry a waiting release's code: an enabled Bark entry that encrypts, or the
+    alert command while the files it names outside secrets/ are as the page saved them (unbound says '')."""
     from . import alert_push
     s = desk.settings() if s is None else s
-    return bool(command(s) or any(alert_push.encrypts(desk, e) for e in alert_push.enabled(desk, s)))
+    return bool(any(alert_push.encrypts(desk, e) for e in alert_push.enabled(desk, s))
+                or (command(s) and not unbound(desk, s)))
 
 
 def chinese(desk: Desk) -> bool:
@@ -718,8 +730,14 @@ def send_due(desk: Desk, gather: float = GATHER, most_wait: float = MOST_WAIT, t
         write_json(last_file(desk), {**{k: v for k, v in rec.items() if k != "held_since"},
                                      "runs": _runs(rec, t) + [t]})
         items = [dict(x) for x in q]
+        # The command carries codes only while the files it names outside secrets/ are as the page saved them;
+        # otherwise it gets the code-free batch, as push entries that do not encrypt do.
+        why_not = unbound(desk, s) if cmd else ""
+        if why_not and any(x["kind"] == "release_waiting" for x in q):
+            desk.event("alert_error", error=f"no one-time code went through the alert command: {why_not}"[:300])
         try:
-            codes = _with_codes(desk, items) if cmd or any(alert_push.encrypts(desk, e) for e in pushes) else []
+            coded = (cmd and not why_not) or any(alert_push.encrypts(desk, e) for e in pushes)
+            codes = _with_codes(desk, items) if coded else []
         except Exception as e:
             # Code preparation must not take the gathered batch away from every channel.
             # Use the original page-only wording, including when an earlier code was made.
@@ -736,8 +754,9 @@ def send_due(desk: Desk, gather: float = GATHER, most_wait: float = MOST_WAIT, t
         def send_command():
             text = ""
             try:
-                text = text_of(desk, items, held)
-                result = run(desk, cmd, kinds, text, timeout, codes=[x["code"] for x in codes], level=level)
+                text = text_of(desk, q if why_not else items, held)
+                result = run(desk, cmd, kinds, text, timeout, codes=[] if why_not else [x["code"] for x in codes],
+                             level=level)
             except Exception:  # setup failures also belong only to this channel; never log a possible code
                 result = {"ok": False, "exit": None, "timed_out": False, "limit": timeout,
                           "tail": [], "at": now(), "kinds": kinds}
@@ -1443,4 +1462,6 @@ def explain_line(s: dict, desk: Desk | None = None) -> str:
             "what hansa posts to your session cannot reach it (no session hears from hansa, its inbox refuses posts, "
             "your session waits on a permission dialog or a question, or a task posted to it waits for review while it "
             "is idle), or your turns keep ending with an API error (and once they end normally again). You send no "
-            f"alerts and cannot set it. {pushes} (set up on the page, Settings, Alerts). " + code_channels)
+            f"alerts and cannot set it. {pushes} (set up on the page, Settings, Alerts). " + code_channels
+            + (f" No one-time code goes through the alert command now: {why}." if desk and (why := unbound(desk, s))
+               else ""))
