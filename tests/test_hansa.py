@@ -21223,6 +21223,7 @@ def save():'''))
         m = self.settle(d, tid)
         self.assertEqual(m["state"], "failed", m)
         self.assertIn("setup command failed (exit 3)", m["error"])
+        self.assert_page_code(m["error"], "setup_failed", exit="3", task=tid)
         self.assertEqual(self.srt_calls()[-1]["stdout"], "pipe")  # read into the log by a process outside srt
         self.assertIn("registry: API Error: 429", views.show_text(self.desk, tid))
         self.assertFalse(provider_problem(self.desk, self.desk.settings(), "claude"))  # not the provider's quota
@@ -22433,6 +22434,8 @@ def save():'''))
             rc = proc.wait(timeout=20)
             m = run.finish(desk, tid, rc)
             self.assertEqual((rc, m["state"], m["error"], m["attempts"]), (-9, "failed", "error: no output (exit -9)", []))
+            self.assert_page_code(m["error"], "program_error", reason="no_output")
+            self.assert_page_code(m["error"].removeprefix("error: "), "no_output", exit="-9")
             self.assertFalse((root / "count").exists())  # the worker never started
 
         def setup_unfinished(n):
@@ -41149,6 +41152,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual((m["state"], m.get("phase")), ("failed", ""), m)
         self.assertTrue(m["error"].startswith("stopped at the ceiling of 240 minutes"), m["error"])
         self.assertIn("report was written after the stop", m["error"])
+        self.assert_page_code(m["error"], "task_ceiling_reported", count="240", unit="minutes")
         self.assertEqual((self.desk.tasks_dir / m["id"] / "result.md").read_text(), report + "\n")
         self.assertEqual(m["files"], ["partial.txt"])  # its work is committed as before
         self.assertIsNone(m.get("check"))
@@ -41211,6 +41215,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                                                  "FAKE_RESUME_EMPTY": "1"})
         self.assertEqual((m["state"], m["verdict"]), ("failed", ""), m)
         self.assertEqual(m["error"], f"stopped at the ceiling of 240 minutes: {run.CEILING}")
+        self.assert_page_code(m["error"], "task_ceiling", count="240", unit="minutes")
         self.assertIn("VERDICT: holds", (self.desk.tasks_dir / m["id"] / "result.md").read_text())
 
     def test_a_continuation_that_gives_no_report_ends_the_task_as_a_stop_at_the_ceiling(self):
@@ -41256,6 +41261,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(m["state"], "failed", m)
         self.assertTrue(m["error"].startswith("stopped at the ceiling of 240 minutes"), m["error"])
         self.assertIn(f"not written in the {run.WRAP_UP_MIN} minutes given after the stop", m["error"])
+        self.assert_page_code(m["error"], "task_ceiling_unreported", count="240", unit="minutes",
+                              given=str(run.WRAP_UP_MIN))
         self.assertTrue((self.desk.tasks_dir / m["id"] / "result.md").read_text().startswith(run.STOPPED_NOTE))
         self.assertNotIn("writing its report", views.show_text(self.desk, m["id"]))
 
@@ -41265,6 +41272,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 main(["--desk", str(self.desk.root), "cancel", tid])
         m, calls = self.ceiling_run(env={"FAKE_RESUME_HANG": str(self.tmp / "hang")}, during=cancel)
         self.assertEqual((m["state"], m["error"], len(calls)), ("cancelled", "cancelled", 1), m)
+        self.assert_page_code(m["error"], "cancelled")
 
     def test_a_restarted_server_keeps_the_continuations_deadline_and_never_continues_twice(self):
         from hansa import run
@@ -41316,6 +41324,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual((m["state"], m.get("phase")), ("failed", ""), m)
         self.assertTrue(m["error"].startswith("stopped at the ceiling of 200 turns"), m["error"])
         self.assertIn("report was written after the stop", m["error"])
+        self.assert_page_code(m["error"], "task_ceiling_reported", count="200", unit="turns")
         self.assertEqual((self.desk.tasks_dir / m["id"] / "result.md").read_text(),
                          "Report after the resume: the suite passes.\n")
         self.assertIsNone(m.get("check"))
@@ -41335,6 +41344,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             m, calls = self.turns_run(env={"FAKE_RESUME_FAIL": "1", "FAKE_RESUME_FAIL_ROWS": "1"})
             self.assertEqual(len(calls), 1)
             self.assertEqual((m["state"], m["error"]), ("failed", f"stopped at the ceiling of 200 turns: {run.CEILING}"))
+            self.assert_page_code(m["error"], "task_ceiling", count="200", unit="turns")
             text = (self.desk.tasks_dir / m["id"] / "result.md").read_text()
             self.assertTrue(text.startswith(run.STOPPED_NOTE + "Opening the list page."), text)
             self.assertNotIn("Half a report", text)
@@ -41382,6 +41392,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(m["state"], "failed", m)
         self.assertTrue(m["error"].startswith("stopped at the ceiling of 200 turns"), m["error"])
         self.assertIn(f"not written in the {run.WRAP_UP_MIN} minutes given after the stop", m["error"])
+        self.assert_page_code(m["error"], "task_ceiling_unreported", count="200", unit="turns",
+                              given=str(run.WRAP_UP_MIN))
         self.assertFalse(m.get("timed_out"))
 
     def test_the_page_says_a_run_is_writing_its_report_after_either_ceiling(self):
@@ -57482,7 +57494,7 @@ else if (ask === "task-steps")'''))
             ("the provider was overloaded (HTTP 529)", "服务商过载"),
             ("the provider had a server error (HTTP 502)", "服务器错误"),
             ("the connection to the provider failed (ECONNRESET)", "连接服务商失败"),
-            ("could not start: its attachment /example/note <&> is gone", "/example/note <&>"),
+            ("could not start: [Errno 2] No such file or directory: '/example/note <&>'", "/example/note <&>"),
             ("could not start: the lane's setup could not run: bwrap: denied", "准备命令无法运行"),
             ("its repository folder /example/repo <&> is gone (moved or removed)", "仓库文件夹"),
             ("git cannot prepare its worktree /example/tree <&>: fatal: not a repository", "工作树"),
@@ -57507,6 +57519,269 @@ else if (ask === "task-steps")'''))
                     self.assertNotEqual(record["code"], "unknown")
                     self.assertIn(zh, text) if language == "zh" else self.assertEqual(raw, text)
                     self.assertNotIn("undefined", text)
+
+    def assert_page_code(self, text, code, *, codex=False, **values):
+        """What the page makes of a sentence hansa wrote (page_messages.describe): the code its words are chosen by,
+        and the values they hold. A prefix's reason is compared by its code."""
+        from hansa import page_messages as pm
+        got = pm.describe(text, codex=codex)
+        self.assertEqual(got["code"], code, text)
+        for key, want in values.items():
+            value = got["values"][key]
+            self.assertEqual(value["code"] if isinstance(value, dict) else value, want, (key, text))
+        return got
+
+    # Sentences page_messages decodes that only a whole worker run writes (run.finish): each is tied to its producer
+    # by assert_page_code in the test that runs one, named here.
+    PAGE_CODES_TIED_IN_RUNS = {
+        "cancelled": "test_a_cancel_while_the_run_writes_its_report_cancels_it",
+        "setup_failed": "test_a_failing_setup_fails_the_task_with_its_output_and_never_holds_up_the_server",
+        "task_ceiling": "test_a_verifier_whose_continuation_writes_nothing_has_no_verdict_from_before_the_stop",
+        "task_ceiling_reported": "test_a_worker_stopped_at_the_ceiling_writes_its_report_after_the_stop",
+        "task_ceiling_unreported": "test_a_continuation_that_runs_out_of_its_minutes_is_stopped_and_says_so",
+        "program_error": "test_a_run_the_system_killed_is_queued_again_once_by_the_rule_table",
+        "no_output": "test_a_run_the_system_killed_is_queued_again_once_by_the_rule_table",
+    }
+
+    def test_page_messages_are_tied_to_the_sentences_hansa_writes(self):
+        """Every exact sentence, prefix and pattern of page_messages, as the code that writes it writes it: a
+        rewording there fails here, rather than the Chinese page falling back to English unnoticed."""
+        from hansa import page_messages as pm, plugin, run, release, alert, notify, desk as desk_module
+        records = []
+
+        def tie(text, code, **values):
+            records.append(self.assert_page_code(text, code, **values))
+
+        # the claude hansa runs, and the mod's preparation (plugin.plan), each step failing in turn
+        with unittest.mock.patch.object(desk_module, "program_candidates", return_value=[]):
+            with self.assertRaises(RuntimeError) as raised:
+                desk_module.claude_bin({"PATH": ""})
+        tie(str(raised.exception), "claude_missing")
+        new, mod_dir = ".".join(str(x + 1) for x in plugin.MOD_NEEDS), self.tmp / "mod <&>"
+
+        def plan(**patches):
+            with contextlib.ExitStack() as stack:
+                for name, how in patches.items():
+                    stack.enter_context(unittest.mock.patch.object(plugin, name, **how))
+                return plugin.plan(self.desk, str(self.tmp / "claude"))["why"]
+        tie(plan(version={"side_effect": OSError("bad executable")}), "mod_version", said="OSError: bad executable")
+        tie(plan(version={"return_value": ""}), "mod_version_unknown")
+        tie(plan(version={"return_value": "0.0.1"}), "mod_old", version="0.0.1",
+            needs=".".join(map(str, plugin.NEEDS)))
+        tie(plan(version={"return_value": new}, home={"side_effect": KeyError("home")}), "mod_home",
+            said="KeyError: 'home'")
+        tie(plan(version={"return_value": new}, home={"return_value": mod_dir},
+                 mkdir_private={"side_effect": OSError("read only")}), "mod_mkdir", path=str(mod_dir),
+            said="OSError: read only")
+        tie(plan(version={"return_value": new}, home={"return_value": mod_dir}, mkdir_private={},
+                 folder_problem={"return_value": f"{mod_dir} is writable by others"}), "mod_folder",
+            path=f"{mod_dir} is writable by others")
+        tie(plan(version={"return_value": new}, home={"return_value": mod_dir}, mkdir_private={},
+                 folder_problem={"return_value": ""}, copy={"side_effect": OSError("disk full")}), "mod_copy",
+            path=str(mod_dir), said="OSError: disk full")
+
+        # a provider's problem (provider_problem), its run's ending (unusable_reason, network_reason, model_text)
+        s = self.desk.settings()
+        tie(run.provider_problem(self.desk, s, "nowhere"), "missing_provider")
+        s["providers"]["mimo"] = {"kind": "compatible", "model": "mimo-x", "effort": ""}
+        tie(run.provider_problem(self.desk, s, "mimo"), "no_endpoint")
+        s["providers"]["mimo"]["base_url"] = "https://example.invalid"
+        tie(run.provider_problem(self.desk, s, "mimo"), "no_key")
+        tie(run.unusable_reason({"is_error": True, "api_error_status": 402}, "")[1], "credit_low")
+        tie(run.unusable_reason({"is_error": True, "result": "Not logged in · Please run /login"}, "")[1],
+            "not_logged_in")
+        tie(run.unusable_reason({"is_error": True, "api_error_status": 429}, "")[1], "provider_quota",
+            said="HTTP 429", detail=None)
+        tie(run.unusable_reason({"is_error": True, "api_error_status": 401}, "")[1], "provider_key",
+            said="HTTP 401", detail=None)
+        records.append(self.assert_page_code(
+            run.unusable_reason({"is_error": True, "api_error_status": 401}, "", codex=True)[1], "codex_not_logged_in",
+            codex=True, status="401"))
+        tie(run.network_reason({"is_error": True, "api_error_status": 529}, ""), "provider_overloaded", said="HTTP 529")
+        tie(run.network_reason({"is_error": True, "api_error_status": 502}, ""), "provider_server", said="HTTP 502")
+        tie(run.network_reason({"is_error": True, "result": "API Error: ECONNRESET"}, ""), "provider_network",
+            said="ECONNRESET")
+        tie(run.model_text("gone-model <&>"), "provider_model", model="gone-model <&>")
+
+        # a provider check (check_provider) of each ending, with the program's answer given
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.desk.write_key("mimo", "sk-test-ping-0001")
+
+        def check(answer=None, **how):
+            with unittest.mock.patch.object(run.subprocess, "run", **how) if how else \
+                    unittest.mock.patch.object(run.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+                        argv, 1, json.dumps(answer) if answer else "", "")):
+                return run.check_provider(self.desk, "mimo")["detail"]
+        tie(check(), "no_answer")
+        tie(check(side_effect=subprocess.TimeoutExpired("claude", 90)), "provider_timeout", seconds="90")
+        tie(check({"subtype": "error_max_turns", "stop_reason": "tool_use", "terminal_reason": "max_turns",
+                   "modelUsage": {"mimo-x": {}}}), "provider_turn_limit", models="mimo-x")
+        tie(check({"is_error": True, "api_error_status": 429, "result": '{"message": "slow down <&>"}'}),
+            "provider_quota", said="HTTP 429", detail="slow down <&>")
+        tie(check({"is_error": True, "api_error_status": 401, "result": '{"message": "bad key <&>"}'}),
+            "provider_key", said="HTTP 401", detail="bad key <&>")
+
+        # a task's start: cancelled meanwhile, or not started (not_started), the lane's repository or worktree
+        tid = self.desk.new_task("Add hello.txt")
+        self.desk.update(tid, cancel=True)
+        self.assertTrue(run.cancelled_before_start(self.desk, tid))
+        tie(self.desk.meta(tid)["error"], "cancelled_before_start")
+        tid = self.desk.new_task("Add hello.txt")
+        run.not_started(self.desk, tid, FileNotFoundError(2, "No such file or directory", "/example/tool <&>"))
+        tie(self.desk.meta(tid)["error"], "task_start", reason="unknown")
+        tid = self.desk.new_task("Add hello.txt")
+        run.not_started(self.desk, tid, run.SrtCannotRun("bwrap: denied"))
+        tie(self.desk.meta(tid)["error"], "task_start", reason="setup_start")
+        tie(str(run.SandboxRefused("sandbox_apply: Invalid argument")), "sandbox_start", reason="unknown")
+        tid, gone = self.desk.new_task("Add hello.txt"), self.tmp / "gone <&>"
+        moved = self.desk.settings()
+        moved["lanes"]["a"]["repo"] = str(gone)
+        with unittest.mock.patch.object(self.desk, "settings", return_value=moved), \
+                self.assertRaises(run.LaneCannotStart) as raised:
+            run.start(self.desk, tid, "a", "claude")
+        tie(str(raised.exception), "repository_missing", path=str(gone))
+        tree = self.tmp / "tree <&>"
+        tree.mkdir()
+        (tree / ".git").write_text("gitdir: /example\n")
+        with unittest.mock.patch.object(run, "check_git_file"), \
+                unittest.mock.patch.object(run, "clear_repos_inside", side_effect=RuntimeError("fatal: not a repository")), \
+                self.assertRaises(run.LaneCannotStart) as raised:
+            run.ready_worktree(self.desk, self.repo, tree, tid, "HEAD")
+        tie(str(raised.exception), "worktree_failed", path=str(tree), said="fatal: not a repository")
+
+        # the server's warnings: its code (serve_code), srt (srt_problem), the alert command (failure_line)
+        server = {"state": "running", "pid": 4242}
+        write_json(self.desk.state_dir / "serve-code", {"pid": 4242, "build": "old-build", "installed": 1700000000})
+        with unittest.mock.patch.object(run, "build", return_value="new-build"), \
+                unittest.mock.patch.object(run, "installed", return_value=1800000000):
+            tie(run.serve_code(self.desk, server), "serve_code", build="new-build",
+                installed=run.installed_text(1800000000).removeprefix("installed "))
+            (self.desk.state_dir / "serve-code").unlink()
+            lock = self.desk.state_dir / "serve.lock"
+            if not lock.exists():
+                lock.write_text("")
+            os.utime(lock, (1700000000, 1700000000))
+            tie(run.serve_code(self.desk, server), "serve_started", build="new-build")
+        lanes = self.desk.settings()
+        lanes["lanes"]["a"]["setup"] = "true"
+        with unittest.mock.patch.object(run, "srt_record", return_value={}), \
+                unittest.mock.patch.object(run.shutil, "which", return_value=None):
+            tie(run.srt_problem(self.desk, lanes), "srt_missing")
+        with unittest.mock.patch.object(run, "srt_record", return_value={"at": 1700000000, "found": False}):
+            tie(run.srt_problem(self.desk, lanes), "srt_missing")
+        with unittest.mock.patch.object(run, "srt_record", return_value={
+                "at": 1700000000, "found": True, "path": "/example/srt <&>", "said": "bwrap: denied"}):
+            tie(run.srt_problem(self.desk, lanes), "srt_failed", path="/example/srt <&>", said="bwrap: denied")
+        for failed, values in (({"exit": 4, "tail": ["program <&>"]}, dict(timeout=False, number="4", said="program <&>")),
+                               ({"timed_out": True, "limit": 30}, dict(timeout=True, number="30", said=None)),
+                               ({"exit": 4, "withheld": True}, dict(withheld=True, number="4"))):
+            with unittest.mock.patch.object(alert, "_last", return_value={"failed": {"at": 1700000000, **failed}}):
+                tie(alert.failure_line(self.desk), "alert_failed", **values)
+
+        # the coordinator's session (coordinator_lines, turn_line), as hansa status says it
+        t = time.time()
+        held = {"inbox": t - 600, "window": t - 600, "review": {"t0001": t - 540, "t0002": t - 180}}
+        lives = [{"session": {"pid": 4242}, "name": "desk-4242", "coordinator": held},
+                 {"session": {"pid": 4343}, "name": "", "socket": "/example/inbox <&>",
+                  "last_post": {"gone": True, "since": t - 540}}]
+        waits = {"task t0001": {"at": t - 3600, "line": "t0001 done"}}
+        with unittest.mock.patch.object(notify, "live_records", return_value=lives):
+            lines = alert.coordinator_lines(self.desk, self.desk.settings(), t)
+        with unittest.mock.patch.object(notify, "live_records", return_value=[]), \
+                unittest.mock.patch.object(alert, "_unheard", return_value={"waits": waits}), \
+                unittest.mock.patch.object(alert, "_still", side_effect=lambda desk, w: w), \
+                unittest.mock.patch.object(alert, "_line_now", return_value="task t0001 <&>"):
+            lines += alert.coordinator_lines(self.desk, self.desk.settings(), t)
+        codes = {}
+        for line in lines:
+            codes[pm.describe(line)["code"]] = line
+        for code, values in (("coordinator_inbox", dict(who=notify.who(4242, "desk-4242"), minutes="10")),
+                             ("coordinator_window", dict(who=notify.who(4242, "desk-4242"), minutes="10")),
+                             ("coordinator_review", dict(tasks=[{"task": "t0001", "minutes": "9"},
+                                                                {"task": "t0002", "minutes": "3"}])),
+                             ("coordinator_inbox_gone", dict(path="/example/inbox <&>", minutes="9")),
+                             ("coordinator_absent", dict(count="1", minutes="60", oldest="task t0001 <&>"))):
+            with self.subTest(code=code):
+                self.assertIn(code, codes, lines)
+                tie(codes[code], code, **values)
+        for principal in (False, True):
+            line = alert.turn_line({"since": t - 600, "at": t - 600, "error": "authentication_failed", "reposts": 2,
+                                    "principal": principal}, "demo", t, True)
+            tie(line, "coordinator_principal" if principal else "coordinator_turn", who="demo",
+                error="authentication_failed", **({} if principal else {"reposts": "2", "minutes": "10"}))
+
+        # a release's ending (release.finish), its start (_not_started), and its run lost to a stopped server (_recover)
+        self.with_release("true")
+        self.commit_in_repo("release.txt", "release\n")
+        self.hansa("release", "a")
+
+        def ended(fields, end=lambda r: release.finish(self.desk, 1)):
+            release.change(self.desk, 1, lambda r: {"problem": "", "timed_out": False, "lost": "", **fields})
+            end(release.get(self.desk, 1))
+            return release.get(self.desk, 1)["problem"]
+        tie(ended({"state": "approved"}, lambda r: release._not_started(
+            self.desk, r, FileNotFoundError(2, "No such file or directory", "/example/tool <&>"))),
+            "release_start", reason="unknown")
+        limit, whose = release.minutes(self.desk.settings(), release.get(self.desk, 1))
+        tie(ended({"state": "running", "timed_out": True, "limit_min": limit, "limit_of": whose}), "release_limit",
+            minutes=str(limit), target=None)
+        targets = self.desk.settings()
+        targets["lanes"]["a"]["targets"]["default"]["timeout_min"] = 12
+        limit, whose = release.minutes(targets, release.get(self.desk, 1))
+        tie(ended({"state": "running", "timed_out": True, "limit_min": limit, "limit_of": whose}), "release_limit",
+            minutes="12", target="default")
+        tie(ended({"state": "running"}), "release_interrupted")
+        with unittest.mock.patch.object(release, "pids_with_arg", return_value=[]), \
+                unittest.mock.patch.object(release, "leader", return_value=None):
+            tie(ended({"state": "starting", "launch": "hansa-release-1"}, lambda r: release._recover(self.desk, r)),
+                "release_lost")
+
+        # every sentence, prefix and pattern of page_messages was met, here or in the run named for it
+        wanted = set(pm.EXACT.values()) | set(pm.PREFIXES.values()) | {code for code, _ in pm.PATTERNS}
+        met = {r["code"] for r in records} | {r["values"]["reason"]["code"] for r in records if "reason" in r["values"]}
+        self.assertEqual(wanted - met, set(self.PAGE_CODES_TIED_IN_RUNS))
+        for code, test in self.PAGE_CODES_TIED_IN_RUNS.items():
+            with self.subTest(code=code, test=test):
+                source = inspect.getsource(getattr(type(self), test))
+                self.assertIn("assert_page_code(", source)
+                self.assertIn(f'"{code}"', source)
+        # and the page words each in Chinese, and keeps hansa's sentence in English
+        for language in ("zh", "en"):
+            for record, text in zip(records, self.message_page(samples=records, language=language)["samples"]):
+                with self.subTest(code=record["code"], language=language):
+                    if language == "en":
+                        self.assertEqual(text, record["text"])
+                    else:
+                        self.assertNotEqual(text, record["text"])
+                        self.assertNotIn("undefined", text)
+                        self.assertNotIn("null", text)
+                        if record["code"].startswith("release_"):  # as the alerts word them (release_problem_zh)
+                            self.assertEqual(text, pm.release_problem_zh(record["text"]))
+
+    def test_every_page_message_code_has_words_on_the_page(self):
+        """Each code page_messages can give has its Chinese words in the page's table (serverMessagesZh); in English the
+        page shows hansa's own sentence, which needs no table. "unknown" is the one code without words: its sentence
+        is shown as hansa wrote it, in either language."""
+        from hansa import page_messages as pm
+        module = ast.parse(inspect.getsource(pm))
+        tables = {node.targets[0].id: node.value for node in ast.walk(module)
+                  if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Dict)}
+        codes = {code for code, _ in pm.PATTERNS} | set(pm.PREFIXES.values())
+        for node in ast.walk(module):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "message" and node.args:
+                first = node.args[0]
+                if isinstance(first, ast.Constant):
+                    codes.add(first.value)
+                elif isinstance(first, ast.Subscript) and isinstance(first.value, ast.Name):
+                    codes |= {v.value for v in tables[first.value.id].values}
+                else:  # the loop's code: PATTERNS's, counted above
+                    self.assertEqual(ast.unparse(first), "code")
+        self.assertTrue(set(pm.EXACT.values()) <= codes)
+        page = (Path(__file__).resolve().parent.parent / "hansa/ui.html").read_text()
+        table = re.search(r"\nconst serverMessagesZh = \{\n(.*?)\n\};\n", page, re.S)[1]
+        words = set(re.findall(r"(?:^|,)\s*(\w+):(?:v|\(\)) =>", table, re.M))
+        self.assertEqual(codes - words, {"unknown"})
+        self.assertNotIn("attachment_missing", words | codes)  # no sentence of hansa's has said it
 
     def test_page_provider_remedies_and_release_refusals(self):
         from hansa import run, page_messages as pm, release, alert

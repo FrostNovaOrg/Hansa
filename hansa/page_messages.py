@@ -58,7 +58,6 @@ PATTERNS = [
     ("provider_server", r"the provider had a server error \((?P<said>.*)\)"),
     ("provider_network", r"the connection to the provider failed \((?P<said>.*)\)"),
     ("provider_model", r"the provider does not know model (?P<model>.+); rests until a check answers or the principal changes its model or key on the page \(Settings, Providers\)"),
-    ("attachment_missing", r"its attachment (?P<path>.+) is gone"),
     ("release_limit", r"stopped at (?P<whose>the lane's|target (?P<target>.+)'s) time limit \((?P<minutes>[\d.]+) min\)"),
 ]
 PREFIXES = {
