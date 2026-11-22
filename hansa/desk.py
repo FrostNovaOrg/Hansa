@@ -3531,7 +3531,7 @@ class Desk:
         self._mutex = threading.RLock()  # the desk lock, within this process
         self._held = 0
         self._lock_file = None
-        self.after_merge_waits = {}  # automatic targets held at a gate: batch/settings already reported
+        self.after_merge_waits = {}  # automatic targets held: (batch and settings, reason code) already told
         # how many times this process wrote a task's or a release's record: a list of them read before it changed
         # may be out of date (hansa serve reads the tasks and the releases once a round, and again only after this)
         self.writes = 0
