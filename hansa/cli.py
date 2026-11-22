@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
 from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, MODEL_NAME, Desk, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
-                   lane_targets, merge_targets_problem, shared_release_files, lane_place, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
+                   lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
                    PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, work_lane_problem, write_text, mkdir_private)
 from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO_SUBMODULES,
@@ -1260,7 +1260,8 @@ def _mergeable(desk: Desk, a):
                  f"the releases of lanes {', '.join(listing)} build and run outside the sandbox (their release_files")
         raise SystemExit(
             f"hansa: the change in {a.id} touches what {whose}"
-            + (f", for {repo} {base}, which lane {m['lane']} merges into too" if listing != [m["lane"]] else "")
+            + (f", for {repo} {base}" + (f", which lane {m['lane']} merges into too" if m["lane"] not in listing else "")
+               if listing != [m["lane"]] else "")
             + f"): {', '.join(touched[:10])}" + (f" and {beyond} more" if beyond > 0 else "")
             + f"; nothing was merged, and no flag overrides this (--despite-check is for a failed check, not this). "
             + (f"Its verification {v['task']} " + ("found that it does not hold" if v["verdict"] == "does not hold"
@@ -2933,17 +2934,44 @@ RELEASE_FILES_ARE = ("The lane's release_files (what releases from its repositor
                      "sandbox)")
 
 
-def _ticks_lapsed_by(s: dict, new: dict, name: str) -> tuple | None:
-    """When a change of lane name's release_files takes an entry out of the release files of its repository and
-    base (every lane's on them): ('REPO BASE', ['lane/target', ...]) of the principal's ticks that recorded it;
-    None when no tick did."""
-    ln = new["lanes"].get(name)
-    at = lane_place(ln)
-    now = set(shared_release_files(new["lanes"], ln))
-    ticks = [f"{e['lane']}/{e.get('target') or 'default'}" for e in s.get("releases_without_asking") or []
-             if isinstance(e, dict) and lane_place(new["lanes"].get(e.get("lane"))) == at
-             and set(str(e.get("release_files", "")).split()) - now]
-    return (f"{at[0]} {at[1]}", ticks) if at and ticks else None
+def _ticks_lapsed_by(s: dict, new: dict, at: tuple | None) -> list:
+    """['lane/target', ...] of the principal's ticks of lanes on the repository and base at (lane_place) that
+    count with the settings s and do not with new, as listed_mismatch decides: a tick that had already stopped
+    counting is not named."""
+    return [f"{lane}/{target or 'default'}" for e in s.get("releases_without_asking") or [] if isinstance(e, dict)
+            for lane, target in [listed_key(e)]
+            if at and lane_place(new["lanes"].get(lane)) == at
+            and not listed_mismatch(s, e) and listed_mismatch(new, e)]
+
+
+def _say_ticks_lapsed(s: dict, new: dict, at: tuple | None) -> None:
+    """After a change that takes entries out of the release files on the repository and base at: which of the
+    principal's ticks there it stops counting, if any."""
+    ticks = _ticks_lapsed_by(s, new, at)
+    if ticks:
+        print(f"Taking an entry out of the release files on {at[0]} {at[1]} stops the principal's ticks of "
+              f"{', '.join(ticks)} counting: those releases wait for the principal's yes until they tick "
+              f"them again on the page.")
+
+
+def _release_files_left(desk: Desk, s: dict, new: dict, name: str, how: str) -> None:
+    """After lane name moved to another base, or was removed (how: what was done, in words), with the settings s
+    before and new after: when that takes entries out of the release files of the repository and base it was on
+    (every lane's there), record it as a change of release_files, as hansa lane set L release_files does, and say
+    what lane set says, the ticks it stops included."""
+    at = lane_place(s["lanes"].get(name))
+    if not at:
+        return
+    place = {"repo": at[0], "base": at[1]}
+    old, now = shared_release_files(s["lanes"], place), shared_release_files(new["lanes"], place)
+    gone = [x for x in old if x not in now]
+    if not gone:
+        return
+    desk.event("lane_command_changed", lane=name, field="release_files", old=old, new=now, repo=at[0], base=at[1])
+    print(f"{how} takes {_shown(gone)} out of the release files on {at[0]} {at[1]} (what releases from that "
+          f"repository and base build and run outside the sandbox: every lane's release_files there), so this change "
+          f"is recorded. Tell the principal, in the conversation, what you changed and why.")
+    _say_ticks_lapsed(s, new, at)
 
 
 def _shown(v) -> str:
@@ -3329,11 +3357,9 @@ def cmd_lane(a):
         desk.event("lane_command_changed", lane=a.name, field=a.field, old=old, new=value)
         print(f"{RELEASE_FILES_ARE} changed, so this change is recorded. Tell the principal, in the conversation, "
               f"what you changed and why.")
-        lapsed = _ticks_lapsed_by(s, new, a.name)
-        if lapsed:
-            print(f"Taking an entry out of the release files on {lapsed[0]} stops the principal's ticks of "
-                  f"{', '.join(lapsed[1])} counting: those releases wait for the principal's yes until they tick "
-                  f"them again on the page.")
+        _say_ticks_lapsed(s, new, lane_place(new["lanes"][a.name]))
+    if a.field == "base" and old != value:
+        _release_files_left(desk, s, new, a.name, f"Moving lane {a.name} off {old or 'main'}")
     if a.field in OUTSIDE_WORKER and old != value:
         desk.event("lane_command_changed", lane=a.name, field=a.field, old=old, new=value)
         print(f"The lane's {a.field} runs outside the worker, so this change is recorded. Tell the principal, in "
@@ -3780,6 +3806,7 @@ def _lane_remove(desk: Desk, a, s: dict, new: dict) -> None:
         print(f"lane {name} removed; its standing instructions stay in {desk.lanes_dir / name}")
         for n in verifiers:
             print(f"lane {name} removed from lane {n}'s verify_for")
+        _release_files_left(desk, s, new, name, f"Removing lane {name}")
     gone = ln["repo"] if ln and not Path(ln["repo"]).is_dir() else ""
     for wt, st in states.items():
         if st.get("unreached") and gone:  # git cannot remove it: there is no repository to run it in

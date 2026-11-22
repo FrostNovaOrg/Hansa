@@ -528,7 +528,13 @@ finished change touches one of these files and has yet to be verified, the
 review advice in `hansa show` and in completion posts points to `hansa verify ID`
 even for a text file. A change to a lane's list (other than its order) is
 recorded and shown with the page's recent lane changes; the coordinator is
-told to tell the principal.
+told to tell the principal. Moving a lane to another base (`hansa lane set L
+base ...`) or removing it is recorded the same way when that takes entries out
+of the release files of the repository and base it was on (the event holds
+that repository and base, and the list before and after). Each of these names
+the principal's ticks there that it stops counting; a tick that had already
+stopped counting for another reason is not named. `hansa explain` gives the
+reason each tick stopped counting, as `hansa lane target L` does.
 `hansa explain lane L` shows the list, and advises one for a lane with
 release targets and none.
 `hansa explain lane L` also derives recent check times and slowdowns (a merge

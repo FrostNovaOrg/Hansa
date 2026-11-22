@@ -12829,7 +12829,10 @@ def save():'''))
         self.assertIn("no longer counts", explained)
         self.assertIn("base branch changed since the exception was saved: now public", explained)
         self.assertNotIn(word, explained)
-        [lapsed] = public_settings(self.desk)["forbidden_except_lapsed"]
+        # the page asks the function hansa explain asks
+        with unittest.mock.patch.object(release, "lapsed_exceptions", wraps=release.lapsed_exceptions) as asked:
+            [lapsed] = public_settings(self.desk)["forbidden_except_lapsed"]
+        self.assertTrue(asked.called)
         self.assertEqual((lapsed["entry"], lapsed["lane"]), (word, "web"))
         self.assertIn("now public", lapsed["why"])
         self.assertIn("基础分支", lapsed["why_zh"])
@@ -52905,6 +52908,72 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                          "the principal's tick lapsed: the list did not record the release files of its repository "
                          "and base branch; tick the target again")
 
+    def ticked_with_lane_b_release_files(self):
+        """Lane a's target ship ticked while lane b, on lane a's repository and base, lists build.sh (lane a none)."""
+        from hansa import release
+        self.with_targets(ship="true")
+        self.hansa("lane", "add", "b", "--like", "a")
+        self.hansa("lane", "set", "b", "release_files", "build.sh")
+        self.tick_targets("ship")
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))
+
+    def test_a_release_files_change_names_only_the_ticks_it_stops(self):
+        from hansa import release
+        self.ticked_with_lane_b_release_files()
+        self.hansa("lane", "target", "a", "ship", "false")  # the tick lapses for its command first
+        self.assertIn("release command", release.tick_lapsed(self.desk.settings(), "a", "ship"))
+        out = self.hansa("lane", "set", "b", "release_files", "none")
+        self.assertIn("Tell the principal, in the conversation", out)
+        self.assertNotIn("stops the principal's ticks", out)  # it had stopped counting already
+
+    def test_a_base_move_that_takes_release_files_off_a_base_is_recorded_and_names_the_ticks_it_stops(self):
+        from hansa import release
+        self.ticked_with_lane_b_release_files()
+        self.git_out("branch", "public")
+        out = self.hansa("lane", "set", "b", "base", "public")
+        self.assertFalse(release.lane_listed(self.desk.settings(), "a", "ship"))
+        self.assertIn("so this change is recorded. Tell the principal, in the conversation", out)
+        self.assertIn("build.sh", out)
+        self.assertIn("stops the principal's ticks of a/ship counting", out)
+        [e] = self.events("lane_command_changed")[-1:]
+        self.assertEqual((e["lane"], e["field"], e["old"], e["new"], e["repo"], e["base"]),
+                         ("b", "release_files", ["build.sh"], [], str(self.repo.resolve()), "main"))
+        out = self.hansa("lane", "set", "b", "base", "main")  # back: taken off public, where nothing is ticked
+        self.assertIn(f"release files on {self.repo.resolve()} public", out)
+        self.assertNotIn("stops the principal's ticks", out)
+        self.assertEqual(self.events("lane_command_changed")[-1]["base"], "public")
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "ship"))  # main lists build.sh again
+        out = self.hansa("lane", "set", "a", "base", "public")  # a lane without release files: nothing to say
+        self.assertNotIn("Tell the principal", out)
+
+    def test_a_lane_removed_with_release_files_on_a_base_is_recorded_and_names_the_ticks_it_stops(self):
+        from hansa import release
+        self.ticked_with_lane_b_release_files()
+        out = self.hansa("lane", "remove", "b")
+        self.assertFalse(release.lane_listed(self.desk.settings(), "a", "ship"))
+        self.assertIn("so this change is recorded. Tell the principal, in the conversation", out)
+        self.assertIn("stops the principal's ticks of a/ship counting", out)
+        e = self.events("lane_command_changed")[-1]
+        self.assertEqual((e["lane"], e["field"], e["old"], e["new"]), ("b", "release_files", ["build.sh"], []))
+
+    def test_explain_gives_the_reason_a_tick_lapsed(self):
+        script = self.tmp / "release.sh"
+        script.write_text("true\n")
+        self.with_targets(pub=f"sh {script}")
+        self.tick_targets("pub")
+        script.write_text("true\n# changed\n")
+        said = self.hansa("explain")
+        self.assertIn(f"outside file {script.resolve()} changed since the list was saved", said)
+        self.assertNotIn("repository, base branch or release command", said)
+
+    def test_the_merge_refusal_does_not_say_the_tasks_own_listing_lane_merges_there_too(self):
+        self.hansa("lane", "set", "a", "release_files", "tools/release.sh")
+        tid = self.sibling_lane_task("tools/release.sh", release_files=["tools/release.sh"])
+        said = self.refused("merge", tid)
+        self.assertIn("lanes a, b", said)
+        self.assertIn("tools/release.sh", said)
+        self.assertNotIn("which lane b merges into too", said)
+
     def test_release_files_are_copied_by_like_and_shown_by_explain_with_advice_when_missing(self):
         out = self.hansa("lane", "add", "b", "--like", "a", "--release-files", "pom.xml **/pom.xml")
         self.assertEqual(self.desk.settings()["lanes"]["b"]["release_files"], ["pom.xml", "**/pom.xml"])
@@ -62098,7 +62167,8 @@ else if (ask === "task-steps")'''))
         told = self.hansa("explain")
         self.assertIn("you cannot set them", told)
         # its release command changed since the page saved the list: it waits for the yes until the list is saved again
-        self.assertIn("lanes a target default are on that list, but their repository, base branch or release command is no longer", told)
+        self.assertIn("lane a target default is on that list, but waits for the yes, as the principal's tick lapsed: "
+                      "its release command changed since the list was saved", told)
         self.assertEqual(self.page_save(lambda s: s.update(releases_without_asking=["a"])), {"ok": True, "problems": []})
         self.assertIn("for lanes a target default, which the principal lets go out without asking", self.hansa("explain"))
 
