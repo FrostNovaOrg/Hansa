@@ -6837,6 +6837,16 @@ def verification_takes_over(m: dict) -> bool:
                 or m.get("error") == "closed without merging"))
 
 
+def is_verification_refusal(e: dict) -> bool:
+    """Whether this event carries the refusal of a queue-time verification request."""
+    return (e.get("event") == "task_finished" and e.get("state") not in ("queued", "checking")
+            and bool(e.get("verification_error")))
+
+
+def record_verification_refusal(desk: Desk, m: dict, at: float) -> None:
+    desk.event("task_finished", ts=at, task=m["id"], state="done", verification_error=m["verify_after_error"])
+
+
 def finish_check(desk: Desk, tid: str) -> dict:
     m = desk.meta(tid)
     ended = {"worktree": m.get("worktree"), "started": m.get("check_started")}
@@ -8291,7 +8301,7 @@ class Dispatcher:
         cannot end the scan. The saved time also keeps alerts and the page from dating an end to its repair.
         This repair can go when saving an end and appending its event become one durable operation."""
         desk = self.desk
-        latest, newest = {}, 0
+        latest, refusals, newest = {}, set(), 0
         try:
             source = open(desk.events_path, "rb")
         except FileNotFoundError:
@@ -8313,11 +8323,15 @@ class Dispatcher:
                         newest = max(newest, e["ts"])
                     if e.get("event") == "task_finished" and e.get("state") in ("queued", "checking"):
                         continue  # a run handed to another try or its check has not ended the task
+                    if is_verification_refusal(e):
+                        refusals.add(e.get("task"))
                     key = (e.get("task"), e.get("event"))
                     latest[key] = max(latest.get(key, 0), e["ts"])
 
+        oldest = newest - 3600
+
         def missing(m, kind, at, **fields):
-            if at is None or at < newest - 3600:
+            if at is None or at < oldest:
                 return
             kinds = ("task_finished", "task_checked", "task_not_started") \
                 if kind in ("task_finished", "task_checked", "task_not_started") else (kind,)
@@ -8341,6 +8355,10 @@ class Dispatcher:
                 else:
                     missing(m, "task_finished", m.get("finished"), state=m["state"],
                             provider=m.get("provider"), error=m.get("error", ""))
+            if m["state"] == "done" and m.get("verify_after_error") and m["id"] not in refusals:
+                at = m.get("verify_after_error_at", m.get("finished"))
+                if at is not None and at >= oldest:
+                    record_verification_refusal(desk, m, at)
             result = m.get("merge_check_result") or {}
             if m["state"] == "done" and not m.get("merge_check") and result:
                 missing(m, "merge_check_ended", result.get("at"), ok=False, note=result.get("note", "cancelled"),
@@ -9033,8 +9051,9 @@ class Dispatcher:
                     desk.update(tid, verify=children[-1]["id"])
                     return
                 why = desk.redact(str(e) or type(e).__name__)
-                desk.update(tid, verify_after_error=why)
-                desk.event("task_finished", task=tid, state="done", verification_error=why)
+                at = now()
+                m = desk.update(tid, verify_after_error=why, verify_after_error_at=at)
+                record_verification_refusal(desk, m, at)
 
 
 ROUND_QUIET = 30  # seconds without a finished round after which hansa serve counts as busy

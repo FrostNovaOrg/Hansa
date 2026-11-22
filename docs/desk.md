@@ -1906,11 +1906,13 @@ L` per lane, then `hansa resume`. Success: `hansa status` and `hansa desks` show
 When `hansa serve` starts, it repairs a task end saved just before the server stopped without writing
 its event. This includes verifications, task checks and merge checks: the usual follower then posts
 the end, and the event list and review alerts can see it. Recovery keeps the saved end time and
-fields, and leaves existing end events alone, including on a second restart. A queued task's recorded
-cancellation already counts as its end; recovery adds no separate end event. Merge records and their
-events share the saved timestamp; recovery also recognizes older merges' rounded event times. To keep
-startup quick, it reads the last MiB of the log as it stood before startup, plus events appended since,
-and checks saved ends from the hour before that tail's newest event, or later. A stop of any length
+fields, and leaves existing end events alone, including on a second restart. If an automatic
+verification could not be queued, recovery restores the refusal notice once, even after the task's
+check event was recorded. A queued task's recorded cancellation already counts as its end; recovery
+adds no separate end event. Merge records and their events share the saved timestamp; recovery also
+recognizes older merges' rounded event times. To keep startup quick, it reads the last MiB of the log
+as it stood before startup, plus events appended since, and checks saved ends from the hour before
+that tail's newest event, or later. A stop of any length
 does not move this window; startup events cannot move it either. The scan follows the log's byte
 order, so an older repaired timestamp cannot hide ends already recorded. It does not recreate
 missing task-added events or release ends. This repair is needed while saving an end and appending
