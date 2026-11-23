@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
+                   LANE_FIELD_SPECS, LANE_MERGE_BATCH,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
 from .run import (attempt_used_try, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
@@ -2550,6 +2551,7 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
         who, email, where = lane_identity(ln)
         check_name = merge_lane(s, name)
         check_lane = s["lanes"][check_name]
+        batch_min, batch_max = LANE_FIELD_SPECS["merge_batch"].limits
         separate = check_name != name
         served = merge_served_lanes(s, name) if ln.get("merge_lane") else []
         all_tasks = [m for m in desk.tasks() if m.get("kind") != "verify"]
@@ -2563,8 +2565,8 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             *([merge_lane_text(s, name)] if merge_lane_text(s, name) else []),
             *(["  WARNING: " + why] if (why := merge_targets_problem(name, ln)) else []),
             *([verify_lane_text(s, name)] if verify_lane_text(s, name) else []),
-            f"  merge_batch: {check_lane.get('merge_batch', 4)} on check lane {check_name} "
-            "(1 to 10; default 4; unsuccessful batches are checked alone)",
+            f"  merge_batch: {check_lane.get('merge_batch', LANE_MERGE_BATCH)} on check lane {check_name} "
+            f"({batch_min} to {batch_max}; default {LANE_MERGE_BATCH}; unsuccessful batches are checked alone)",
             f"  read them with hansa git {name} log|show|diff|grep ... (--worktree: the worktree), git commands that"
             " read only, run as the desk's account",
             f"  author and committer of every commit hansa makes for the lane (its tasks' commits, their merges into"

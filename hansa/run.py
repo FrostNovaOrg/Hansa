@@ -36,6 +36,7 @@ from pathlib import Path
 
 from . import account, after, build, installed, installed_text, pictures, project_files, session_vars, without_session
 from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
+                   LANE_MERGE_BATCH,
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
                    WRITE_FILE, copy_file, read_json, release_files_by_lane, release_files_in, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
 from .desk import _one_look, lane_env as checked_env
@@ -7516,7 +7517,7 @@ def start_merge_check(desk: Desk, tid: str, lane_name: str, lane: dict):
             waiting = sorted((x for x in desk.tasks() if x["state"] == "merging"
                               and merge_target(s, x.get("lane")) == merge_target(s, m["lane"])
                               and merge_order(x) > merge_order(m)), key=merge_order)
-            for other in waiting[:lane.get("merge_batch", 4) - 1]:
+            for other in waiting[:lane.get("merge_batch", LANE_MERGE_BATCH) - 1]:
                 omc = other.get("merge_check") or {}
                 if (omc.get("phase") != "queued" or omc.get("alone") or omc.get("plain")
                         or merge_check_lane(s, other) != lane_name

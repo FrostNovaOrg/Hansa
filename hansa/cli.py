@@ -23,6 +23,7 @@ from pathlib import Path
 
 from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
 from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model_name_ok, Desk, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
+                   LANE_FIELD_SPECS, LANE_MERGE_BATCH, TARGET_FIELD_SPECS, WATCH_TIMEOUT_MIN,
                    lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
                    PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, work_lane_problem, write_text, mkdir_private)
@@ -2921,14 +2922,12 @@ def _bring(desk: Desk, new: str, dst: Path, event: str, keep_as: str = "") -> No
     desk.event(event, file=dst.name)
 
 
-LANE_LISTS = ("providers", "allow", "network", "write", "release_files", "verify_for")
-LANE_NUMBERS = ("max_turns", "timeout_min", "merge_timeout_min", "merge_batch")
-LANE_FIELDS = ("base", "providers", "allow", "network", "write", "env", "check", "merge_check", "setup",
-               "release_files", "max_turns", "timeout_min", "merge_timeout_min", "merge_batch", "merge_lane", "verify_for",
-               *MESSAGE_FIELDS, "identity")
+LANE_FIELDS = tuple(name for name, spec in LANE_FIELD_SPECS.items() if spec.settable)
+LANE_LISTS = tuple(name for name in LANE_FIELDS if LANE_FIELD_SPECS[name].kind is list)
+LANE_NUMBERS = tuple(name for name in LANE_FIELDS if LANE_FIELD_SPECS[name].kind is int)
 # empty (none) takes them out: the check's command and limit again, hansa's own message forms,
 # the identity of hansa's commits (then the repository's own, or hansa's)
-LANE_UNSET = ("merge_check", "merge_timeout_min", "merge_batch", "merge_lane", "verify_for", *MESSAGE_FIELDS, "identity")
+LANE_UNSET = tuple(name for name in LANE_FIELDS if LANE_FIELD_SPECS[name].unset)
 OUTSIDE_WORKER = ("setup", "check", "merge_check")  # run by hansa itself, not by a worker
 RELEASE_FILES_ARE = ("The lane's release_files (what releases from its repository and base build and run outside the "
                      "sandbox)")
@@ -3020,9 +3019,9 @@ def _lane_value(field: str, values: list):
             seen.add(provider)
     if field == "allow":  # a rule given twice is kept once
         return list(dict.fromkeys(x for x in values if x))
-    if field == "verify_for" and not values:
-        return None
     if field in LANE_LISTS:
+        if not values and field in LANE_UNSET:
+            return None
         return [x for v in values for x in (v.split() if field == "release_files" else [v]) if x]
     if field == "env":
         env = {}
@@ -3576,7 +3575,7 @@ def _target_text(name: str, t: dict, ln: dict) -> str:
             + (f"  after {t['after']}" if t.get("after") else "")
             + (f"  after merges: {t['after_merge_min']} min" if t.get("after_merge_min") else "")
             + f"  ({release.runs_text(t)})"
-            + (f"\n  watch: {t['watch']} [{t.get('watch_timeout_min', 90)} min]" if t.get("watch") else "")
+            + (f"\n  watch: {t['watch']} [{t.get('watch_timeout_min', WATCH_TIMEOUT_MIN)} min]" if t.get("watch") else "")
             + (f"\n  {t['about']}" if t.get("about") else ""))
 
 
@@ -3655,7 +3654,8 @@ def _lane_target(desk: Desk, a, new: dict) -> None:
         try:
             t["watch_timeout_min"] = int(a.watch_minutes)
         except ValueError:
-            raise SystemExit("hansa: --watch-minutes takes one whole number from 1 to 1440. Nothing was changed. "
+            lo, hi = TARGET_FIELD_SPECS["watch_timeout_min"].limits
+            raise SystemExit(f"hansa: --watch-minutes takes one whole number from {lo} to {hi}. Nothing was changed. "
                              + see_more("release-flow"))
     if a.minutes is not None:
         if a.minutes == "none":
@@ -3664,7 +3664,8 @@ def _lane_target(desk: Desk, a, new: dict) -> None:
             try:
                 t["timeout_min"] = int(a.minutes)
             except ValueError:
-                raise SystemExit("hansa: --minutes takes one whole number from 1 to 1440, or none (the lane's "
+                lo, hi = TARGET_FIELD_SPECS["timeout_min"].limits
+                raise SystemExit(f"hansa: --minutes takes one whole number from {lo} to {hi}, or none (the lane's "
                                  "timeout_min). Nothing was changed. " + see_more("release-flow"))
     if a.after is not None:
         if a.after == "none":
@@ -3678,7 +3679,8 @@ def _lane_target(desk: Desk, a, new: dict) -> None:
             try:
                 t["after_merge_min"] = int(a.after_merge)
             except ValueError:
-                raise SystemExit("hansa: --after-merge takes one whole number from 1 to 1440, or none. "
+                lo, hi = TARGET_FIELD_SPECS["after_merge_min"].limits
+                raise SystemExit(f"hansa: --after-merge takes one whole number from {lo} to {hi}, or none. "
                                  "Nothing was changed. " + see_more("release-flow"))
     if a.fixed is not None:
         if a.fixed == "none":
@@ -4519,7 +4521,7 @@ def main(argv=None):
                      "made for it, removed when it ends, and holds nothing: merges there go on; its command names the "
                      "commit as $HANSA_RELEASE_COMMIT, never the base branch. Each says which way it runs. "
                      "A target's --watch checks the pushed commit after exit 0, without holding merges or later "
-                     "releases; --watch-minutes sets its separate limit (default 90). hansa posts its result, and "
+                     f"releases; --watch-minutes sets its separate limit (default {WATCH_TIMEOUT_MIN}). hansa posts its result, and "
                      "hansa release and the page show it. An unfinished watch starts over after a server restart. The commits "
                      "going out are read and checked for forbidden words without holding the desk (other commands, the "
                      "page and hansa serve go on meanwhile), each commit's own change once (a merge's: only what it "
@@ -4715,6 +4717,7 @@ def main(argv=None):
                    "**/pom.xml build.sh tools/release.sh\"): hansa merge refuses a change touching one of them until "
                    "a verification of it holds (hansa verify ID), and no flag overrides that")
     q.epilog = see_more("write-env", "network-list", "web-tools", "commits", "release-files", "java", "linux-sandbox")
+    batch_min, batch_max = LANE_FIELD_SPECS["merge_batch"].limits
     q = lane.add_parser("set", help="change one field of a lane", description=(
         "allow is the rules the lane's workers and verifiers are given without asking: commands "
         "such as Bash(pnpm test:*) (workers run any command in their sandbox and need none), "
@@ -4727,7 +4730,8 @@ def main(argv=None):
         "lane's env; base, check, merge_check, setup, commit_message, merge_message and "
         "identity take "
         "one value (none: empty); max_turns, timeout_min, merge_timeout_min and merge_batch take one whole number. "
-        "merge_batch is 1 to 10 (default 4, none restores it): the check lane takes that many queued merges "
+        f"merge_batch is {batch_min} to {batch_max} (default {LANE_MERGE_BATCH}, none restores it): "
+        "the check lane takes that many queued merges "
         "together, in order, stopping before an alone task, plain merge, different check lane or conflict. "
         "A failed or stopped batch returns to its old places, each checked alone. "
         "merge_lane takes true or false (unset: false): one lane per repository and base can serve their merge "
@@ -4772,13 +4776,16 @@ def main(argv=None):
     q.add_argument("field", choices=LANE_FIELDS)
     q.epilog = see_more("write-env", "network-list", "web-tools", "commits", "release-files", "java", "linux-sandbox")
     q.add_argument("values", nargs="*", metavar="value")
+    target_limit = "{}-{}".format(*TARGET_FIELD_SPECS["timeout_min"].limits)
+    after_merge_limit = "{}-{}".format(*TARGET_FIELD_SPECS["after_merge_min"].limits)
+    watch_limit = "{}-{}".format(*TARGET_FIELD_SPECS["watch_timeout_min"].limits)
     q = lane.add_parser("target", help="list a lane's release targets, or set or remove a named one", description=(
         "A lane's release targets are the ways its base branch goes out: a push to the public repository, an install "
         "on a test server, an install on the production server. hansa lane target L lists them. hansa lane target L "
         "NAME \"<command>\" sets one (a new one, or a new command for one); --minutes N gives it its own time limit "
-        "(1-1440; none: the lane's timeout_min); --after OTHER says it goes out only with a commit target OTHER of "
+        f"({target_limit}; none: the lane's timeout_min); --after OTHER says it goes out only with a commit target OTHER of "
         "the same lane already sent out (none: no order). --after-merge MINUTES asks the target by itself after "
-        "merges settle for that many minutes (1-1440; none: off), only with the principal's tick; refused with "
+        f"merges settle for that many minutes ({after_merge_limit}; none: off), only with the principal's tick; refused with "
         "--after. Failed runs reach the coordinator as failed checks; only failure alerts the principal. "
         "--about TEXT describes what the target does in plain words (one line, up to 120 characters; none removes "
         "it); the page shows it above the command and the target list includes it. Changes are recorded. "
@@ -4802,22 +4809,23 @@ def main(argv=None):
         "--fixed none runs it in the repository again. --watch COMMAND checks the pushed commit after exit 0, "
         "outside the repository's merge and release queue, from the release's own checkout with hansa's environment "
         "and HANSA_RELEASE_COMMIT. hansa posts passed, failed (exit code and last lines, keys removed), or timed out "
-        "to the coordinator. --watch-minutes N sets its own limit (1-1440, default 90). --watch none removes it and its limit. "
+        f"to the coordinator. --watch-minutes N sets its own limit ({watch_limit}, default {WATCH_TIMEOUT_MIN}). "
+        "--watch none removes it and its limit. "
         "A watch interrupted by a server restart starts again from the beginning"))
     q.add_argument("name")
     q.add_argument("target", nargs="?", metavar="NAME")
     q.add_argument("command", nargs="*", metavar="COMMAND", help="the command line (/bin/sh -c), quoted; none takes "
                    "the target out")
-    q.add_argument("--minutes", metavar="N", help="its own time limit, 1-1440 (none: the lane's timeout_min)")
+    q.add_argument("--minutes", metavar="N", help=f"its own time limit, {target_limit} (none: the lane's timeout_min)")
     q.add_argument("--watch", metavar="COMMAND", help="watch the pushed commit after exit 0, without holding merges "
                    "or releases; hansa posts the result (none: remove)")
-    q.add_argument("--watch-minutes", metavar="N", help="watch time limit, 1-1440 minutes (default 90)")
+    q.add_argument("--watch-minutes", metavar="N", help=f"watch time limit, {watch_limit} minutes (default {WATCH_TIMEOUT_MIN})")
     q.add_argument("--about", metavar="TEXT", help="what it does, in plain words: one line, up to 120 characters "
                    "(none: remove the description); alone changes only this field and keeps the principal's tick")
     q.add_argument("--after", metavar="TARGET", help="another target of the lane that must have sent out the same "
                    "commit first (none: no order)")
     q.add_argument("--after-merge", metavar="MINUTES", help="ask this target by itself after merges have settled "
-                   "for 1-1440 minutes, only with the principal's tick; refused with --after (none: turn off)")
+                   f"for {after_merge_limit} minutes, only with the principal's tick; refused with --after (none: turn off)")
     q.add_argument("--fixed", nargs="?", const="yes", metavar="none", help="run from a checkout of the release's "
                    "commit made for it, holding nothing; its command names $HANSA_RELEASE_COMMIT, not the base branch "
                    "(none: run in the repository again)")

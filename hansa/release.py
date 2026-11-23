@@ -71,6 +71,7 @@ from typing import NamedTuple
 
 from . import outside
 from .desk import (LANE_TIMEOUT_MIN, WRITE_FILE, Desk, _is_int, exception_lapsed, forbidden_exceptions_ok, forbidden_pattern, lane_targets, merge_targets_problem, listed_key,
+                   TARGET_FIELD_SPECS, WATCH_TIMEOUT_MIN,
                    listed_mismatch, now, plain_git, push_changed, push_record, push_text, read_json, target_name, git_env,
                    write_json, write_text)
 from .run import (LOOK_LIMIT, SWEEP_GRACE, CannotLook, _state, alive, git, git_settings, group_running, has_ended, leader,
@@ -351,7 +352,7 @@ def minutes(s: dict, r: dict) -> tuple:
     the lane's timeout_min."""
     ln = s["lanes"].get(r.get("lane")) or {}
     own = (lane_targets(ln).get(r.get("target") or "") or {}).get("timeout_min")
-    if _is_int(own, 1, 1440):
+    if _is_int(own, *TARGET_FIELD_SPECS["timeout_min"].limits):
         return own, f"target {r.get('target')}'s"
     return ln.get("timeout_min", LANE_TIMEOUT_MIN), "the lane's"
 
@@ -1030,7 +1031,7 @@ def _askable(desk: Desk, s: dict, lane: str, target: str | None) -> dict:
             "repo": repo, "base": base, "commit": commit, "prev": prev,
             "fixed": bool(targets[target].get("fixed")),
             "watch": targets[target].get("watch") or "",
-            "watch_timeout_min": targets[target].get("watch_timeout_min", 90)}
+            "watch_timeout_min": targets[target].get("watch_timeout_min", WATCH_TIMEOUT_MIN)}
 
 
 def ask(desk: Desk, lane: str, note: str = "", by: str = "", session=None, target: str | None = None,
@@ -1617,7 +1618,7 @@ def _not_ready(desk: Desk, s: dict, r: dict) -> tuple | None:
     rid, target = r["id"], r.get("target") or ""
     if r.get("after_merge"):
         t = lane_targets(s["lanes"].get(r["lane"])).get(target) or {}
-        if not _is_int(t.get("after_merge_min"), 1, 1440) or t.get("after"):
+        if not _is_int(t.get("after_merge_min"), *TARGET_FIELD_SPECS["after_merge_min"].limits) or t.get("after"):
             return ("runs after merges were turned off for this target", "此发布目标已关闭合并后自动运行")
         if not lane_listed(s, r["lane"], target):
             return ("the principal's tick no longer counts for this target", "此发布目标的负责人勾选已不再有效")
@@ -1979,7 +1980,7 @@ def _after_merge_ready(s: dict, lane: str, target: str, tasks: list, rs: list, *
     ln = s["lanes"].get(lane) or {}
     t = lane_targets(ln).get(target) or {}
     delay = t.get("after_merge_min")
-    if not _is_int(delay, 1, 1440) or t.get("after"):
+    if not _is_int(delay, *TARGET_FIELD_SPECS["after_merge_min"].limits) or t.get("after"):
         return None
     repo, base = repo_key(ln["repo"]), ln.get("base") or "main"
     target_runs = [r for r in rs if r.get("lane") == lane and r.get("target") == target]
@@ -2430,7 +2431,7 @@ def _tail_lines(lines) -> list:
 def _detail_lines(desk: Desk, r: dict, show: bool = False) -> list:
     out = [f"command: {r.get('command')} ({runs_text(r)})" + (f" · note: {r['note']}" if r.get("note") else "")]
     if r.get("watch"):
-        out.append(f"watch: {r['watch']} [{r.get('watch_timeout_min', 90)} min]; {watch_text(r)}")
+        out.append(f"watch: {r['watch']} [{r.get('watch_timeout_min', WATCH_TIMEOUT_MIN)} min]; {watch_text(r)}")
         tail = _output_tail(desk, r, watch=True) if show else (r.get("watch_run") or {}).get("tail", [])[-5:]
         out += _tail_lines(tail)
     out.append(checked_text(r))
@@ -2512,7 +2513,8 @@ def lane_lines(desk: Desk, name: str, ln: dict) -> list:
         out += ["    " + x for x in outside.lines(outside.inspect(t.get("command") or "", ln["repo"],
                                                                  fingerprint=False))]
         if t.get("watch"):
-            out.append(f"    watch: {t['watch']} [{t.get('watch_timeout_min', 90)} min]; after exit 0, holding nothing")
+            out.append(f"    watch: {t['watch']} [{t.get('watch_timeout_min', WATCH_TIMEOUT_MIN)} min]; "
+                       "after exit 0, holding nothing")
     return out + listed
 
 
@@ -2585,7 +2587,7 @@ def page_rows(desk: Desk, s: dict, tasks=None) -> list:
                                      "stop_asked", "stopped_by", "stop_reason", "answered_by", "channel",
                                      "outside", "outside_folders")}
         if r.get("watch"):
-            row.update(watch=r["watch"], watch_timeout_min=r.get("watch_timeout_min", 90),
+            row.update(watch=r["watch"], watch_timeout_min=r.get("watch_timeout_min", WATCH_TIMEOUT_MIN),
                        watch_run={k: v for k, v in (r.get("watch_run") or {}).items()
                                   if k in ("state", "exit", "started", "ended", "tail", "problem",
                                            "stop_asked", "stopped_by", "stop_reason")},
@@ -2609,9 +2611,9 @@ def page_rows(desk: Desk, s: dict, tasks=None) -> list:
 
 
 def watch_minutes(r: dict) -> int:
-    """A release's watch's time limit in minutes: its watch_timeout_min, else 90."""
-    limit = r.get("watch_timeout_min", 90)
-    return limit if _is_int(limit, 1, 1440) else 90
+    """A release's watch's time limit in minutes, taking the default if it has no valid limit of its own."""
+    limit = r.get("watch_timeout_min", WATCH_TIMEOUT_MIN)
+    return limit if _is_int(limit, *TARGET_FIELD_SPECS["watch_timeout_min"].limits) else WATCH_TIMEOUT_MIN
 
 
 AT_WORK_KINDS = ("release", "watch", "try")
