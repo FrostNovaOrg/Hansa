@@ -38,7 +38,7 @@ from . import account, after, build, installed, installed_text, pictures, projec
 from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
                    WRITE_FILE, copy_file, read_json, release_files_by_lane, release_files_in, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
-from .desk import lane_env as checked_env
+from .desk import _one_look, lane_env as checked_env
 from .rests import rest_kind
 from .srt_output import protected
 
@@ -3354,7 +3354,20 @@ def _all_but(folder: str, keep: list, extra=()) -> list:
     return out
 
 
-def desk_fence_rules(desk: Desk, wt: Path, tmp: str) -> list:
+def read_paths_around(paths, keep) -> list:
+    """Deny the entries alongside a readable path. Claude Code's file tools cannot allow a child
+    of a denied folder, so walk down to that child without denying any of its parents."""
+    out = []
+    for path in paths:
+        inside = [k for k in keep if _above(path, k)]
+        if not inside:
+            out.append(path)
+        elif not any(_above(k, path) for k in inside):
+            out.extend(spelling for child in _all_but(path, inside) for spelling in path_spellings(child))
+    return out
+
+
+def desk_fence_rules(desk: Desk, wt: Path, tmp: str, *, keep_open=()) -> list:
     """desk_fence as rules that deny Claude Code's file tools, which srt's denyRead does not hold. A deny rule there
     wins over any allow rule, so none for the whole desk nor for every run's temporary folder: one for each of the
     desk's entries but worktrees/ (those there now and the names hansa makes, cli.DESK_FILES), each lane's worktree
@@ -3374,7 +3387,7 @@ def desk_fence_rules(desk: Desk, wt: Path, tmp: str) -> list:
             for n in sorted(_entries(r)) if n.startswith(RUN_TMP_PATTERN[:-1])]
     runs = [x for x in runs if not any(_above(x, k) or _above(k, x) for k in [*keep, *([tmp] if tmp else [])])
             and not path_rule_problem(x)]
-    return no_read_rules(list(dict.fromkeys(paths + runs)))
+    return no_read_rules(read_paths_around(list(dict.fromkeys(paths + runs)), keep_open))
 
 
 def worker_home_denials() -> list:
@@ -3399,6 +3412,37 @@ def worker_read_denials(desk: Desk, *, account_codex: bool = True) -> list:
     return full_paths([*desk_private(desk), *(h for h in homes if h.is_absolute()),
                        *home_denials, *no_read(desk)[0], *session_private(desk),
                        *other_desks_hidden(desk)])
+
+
+def lane_read_denials(desk: Desk, pname: str, p: dict) -> list:
+    """The denied paths shared by a run's sandbox and Claude Code's file tools, before the desk fence."""
+    return full_paths([*desk_private(desk), config_home(desk, pname, p), *worker_read_denials(desk)])
+
+
+@_one_look
+def worker_file_rules(desk: Desk, closed: list, wt: Path, tmp: str, home: Path) -> list:
+    """Give Claude Code the sandbox's denials, with room for the run's own files.
+
+    Claude Code stores oversized tool results in projects/<project>/<session>/tool-results in its
+    config home. Keep projects open for those results and deny fixed paths within it by pattern,
+    so the launch arguments stay bounded as Claude Code accumulates history.
+    """
+    projects = full_paths([home / "projects"])
+    keep = [*full_paths([wt, tmp]), *projects]
+    folders = [
+        *(f"*/{name}" for name in ("memory", "tiny_memory", "bagel", "cloud-snapshots", "connector-downloads",
+                                  ".session-aliases")),
+        *(f"*/*/{name}" for name in ("subagents", "workflows", "remote-agents", "mcp-tasks")),
+    ]
+    # Transcripts and their compacted copies, metadata (including temp files), recordings and proposals.
+    files = ("*.json", "*/*.jsonl", "*/*.jsonl.*", "*/*.json", "*/*.json.*", "*/*.cast",
+             "*/*/*.json*", "*/*/*.cast", "*/*/*.md")
+    patterns = [*files, *folders, *(f"{folder}/**" for folder in folders)]
+    shell = [Path(account_home()) / f for f in HOME_STARTS[0][1]]
+    rules = [*no_read_rules(read_paths_around(closed, keep)), *desk_fence_rules(desk, wt, tmp, keep_open=keep),
+             *no_read_rules(shell), *(f"Read(//{path.lstrip('/')}/{pattern})" for path in projects
+                                      for pattern in patterns)]
+    return list(dict.fromkeys(rules))
 
 
 def other_desks_hidden(desk: Desk) -> list:
@@ -3449,7 +3493,7 @@ def desk_fence(desk: Desk, wt: Path, mine, closed) -> tuple:
     return spellings + run_tmp_patterns(), list(dict.fromkeys(allow + full_paths([m for m in mine if m])))
 
 
-def lane_sandbox(desk: Desk, lane: dict, pname: str, p: dict, wt: Path, mine=()) -> tuple:
+def lane_sandbox(desk: Desk, lane: dict, pname: str, p: dict, wt: Path, mine=(), *, read_denials=None) -> tuple:
     """What a lane's sandbox lets through, for its workers (Claude Code's sandbox) and for its setup and
     check (srt): (the hosts it may reach, {"denyRead": the desk's keys, state, notes and card (desk_private), the recorded
     coordinator's folder's Claude Code files (session_private), every provider's Claude
@@ -3463,7 +3507,7 @@ def lane_sandbox(desk: Desk, lane: dict, pname: str, p: dict, wt: Path, mine=())
     if moved:  # git_write_deny's rules there would close another folder
         raise RuntimeError(f"hansa starts no run (worker, verifier, setup or check): {moved}")
     make_git_write_deny(wt)  # before anything starts in the sandbox
-    deny = full_paths([*desk_private(desk), config_home(desk, pname, p), *worker_read_denials(desk)])
+    deny = lane_read_denials(desk, pname, p) if read_denials is None else list(read_denials)
     fence, opened = desk_fence(desk, wt, mine, deny)
     deny += [x for x in fence if x not in deny]
     # the write list holds build or test tools' cache folders; denyRead and denyWrite still win within them
@@ -3472,13 +3516,13 @@ def lane_sandbox(desk: Desk, lane: dict, pname: str, p: dict, wt: Path, mine=())
                                            "allowWrite": allow}
 
 
-def sandbox_settings(desk: Desk, lane: dict, pname: str, p: dict, wt: Path, tmp: str = "") -> dict:
+def sandbox_settings(desk: Desk, lane: dict, pname: str, p: dict, wt: Path, tmp: str = "", *, read_denials=None) -> dict:
     """Claude Code's Bash sandbox for a task or verification worker, enforced by the operating system:
     any command, but files changed only in the worktree (and the lane's write list) and never git's
     history, no reading of keys and logins, nor of the desk but the worktree or of other runs' temporary folders
     but its own (`tmp`, make_worker_tmp), no network but the lane's list, and no keys in the environment. It never
     falls back to running unsandboxed."""
-    hosts, fs = lane_sandbox(desk, lane, pname, p, wt, [tmp])
+    hosts, fs = lane_sandbox(desk, lane, pname, p, wt, [tmp], read_denials=read_denials)
     network = {"allowedDomains": hosts, "strictAllowlist": True}
     if any(is_local(h) for h in hosts):
         # macOS: a worker may bind ports and reach the whole loopback (Seatbelt allows outbound to localhost:*,
@@ -5390,7 +5434,8 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
         check_git_file(desk, wt)  # sandbox_settings asks git in the worktree
     except GitFileChanged as e:
         raise RuntimeError(git_file_changed(desk, tid, e)) from None
-    box = sandbox_settings(desk, lane, pname, p, wt, tmp)
+    read_denials = lane_read_denials(desk, pname, p)
+    box = sandbox_settings(desk, lane, pname, p, wt, tmp, read_denials=read_denials)
     sandbox_guard(desk, lane_name, "verifier" if verifying else "worker", box["sandbox"], wt)  # else held (hold)
     argv += isolated(wt, {**box, "hooks": worker_hooks()})
     left = write_list(desk, lane)[1]  # what the sandbox (the setup's and the check's too) was not given
@@ -5401,15 +5446,20 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
     desk.update(tid, env_left_out=env_left)
     for line in env_left:
         desk.event("env_left_out", task=tid, lane=lane_name, why=line)
-    kept, not_kept = no_read(desk)  # what the principal keeps from workers: the sandbox's denyRead, and Read
+    kept, not_kept = no_read(desk)  # record what the sandbox and Read left out of the principal's list
     desk.update(tid, no_read_left_out=not_kept)
     for line in not_kept:
         desk.event("no_read_left_out", task=tid, lane=lane_name, why=line)
+    d, raw = desk.tasks_dir / tid, desk.raw_dir(tid)  # the raw runs folder already exists when Read rules are made
+    if p["kind"] == "codex" or old_codex_provider(p):
+        # The adapter consumes the sandbox settings. Preserve its launch arguments independently of Claude's rules.
+        reads = [*desk_read_rules(desk), *desk_fence_rules(desk, wt, tmp), *no_read_rules(kept),
+                 *no_read_rules(session_private(desk)), *no_read_rules(other_desks_hidden(desk)),
+                 *no_read_rules(Path(account_home()) / f for f in HOME_STARTS[0][1])]
+    else:
+        reads = worker_file_rules(desk, read_denials, wt, tmp, config_home(desk, pname, p))
     argv += worker_tool_args(
-        [*desk_read_rules(desk), *desk_fence_rules(desk, wt, tmp), *no_read_rules(kept),
-         *no_read_rules(session_private(desk)), *no_read_rules(other_desks_hidden(desk)),
-         *no_read_rules(Path(account_home()) / f for f in HOME_STARTS[0][1]),
-         *[r for r in GIT_DENY if not (verifying and r in VERIFY_ALLOW)]],
+        [*reads, *[r for r in GIT_DENY if not (verifying and r in VERIFY_ALLOW)]],
         [*lane_allow(desk, lane, wt), *WORKER_ALLOW, *[rule(t, x) for x in full_paths([tmp]) for t in ("Read", "Edit")],
          *(VERIFY_ALLOW if verifying else [])])
     unsplit = argv_rules_problem(argv)
@@ -5419,7 +5469,6 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
         stamp = provider_stamp(desk, pname, p)
         provider_variables = provider_env(desk, pname, p)
     env = worker_env(desk, tid, lane_name, lane, pname, p, tmp, wt, provider_variables=provider_variables)
-    d, raw = desk.tasks_dir / tid, desk.raw_dir(tid)
     # No key in it: keys are in env only; a resume reuses this command.
     write_text(raw / RESUME_ARGV, json.dumps(argv))
     if first is not None:  # forked from the parent's session; a resume of its own (above) goes on in its own

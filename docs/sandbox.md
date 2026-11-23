@@ -128,8 +128,28 @@ not `settings.json`, `tasks/`, `lanes/`, `events.jsonl`, `asks.json` or other
 lanes' worktrees. Of the runs' temporary folders (`hansa-*` in `/tmp` and the
 system's temporary folder) it reads only its own. On Linux srt expands that
 pattern when it wraps a command, so a folder made afterwards stays readable to it.
-Claude Code's file tools get the same as Read rules, but a temporary folder made
-after the run started is open to them.
+
+Claude Code's `Read`, `Grep` and `Glob` use Read permission rules made from the
+sandbox's denied paths. These include the account's desk-list folder, the
+built-in home paths and the providers' Claude Code and Codex folders. The deny
+rules win over a lane's Read grants. The desk fence uses the entries known at
+launch, so later entries and other temporary folders made during the run may be
+visible to the file tools.
+
+Claude Code saves oversized tool results under
+`projects/<project>/<session>/tool-results/` in its own config folder. Read can
+open those results. Hansa denies the other top-level config entries present at
+launch and uses fixed patterns for transcripts, memory and other project and
+session state, so past sessions do not add rules.
+When a lane grants Read on those paths, the file tools can also open other sessions'
+`tool-results/`, project entries outside the deny patterns, and new top-level
+entries in the config folder or beside a key provider's config folder in
+`.hansa/` that have no other deny rule.
+The Bash sandbox still keeps the config folder closed. If a provider home
+contains the worktree or the run's temporary folder, the file tools keep both
+locations readable by closing their neighbors. In the Bash sandbox, an
+enclosing denial takes the worktree out of the read exceptions, and the run's
+temporary folder gets its own exception.
 
 Nor does a run read the other desks on the account's list of desks (the one
 `hansa up` reads, `desks.json`; see [desk.md](desk.md)), or that list itself:
