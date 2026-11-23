@@ -29823,9 +29823,14 @@ def save():'''))
         help_text = " ".join(out.getvalue().split())
         for text in ("--why", "--holds", "answers in the conversation", "Workers and verifications cannot close to-dos"):
             self.assertIn(text, help_text)
-        for source in (self.hansa_out("help", "inbox"), self.hansa_out("help", "card")):
-            self.assertIn("principal answers in", " ".join(source.split()))
-            self.assertIn("--holds", source)
+        inbox = self.hansa_out("help", "inbox")
+        self.assertIn("principal answers in", " ".join(inbox.split()))
+        self.assertIn("--holds", inbox)
+        # the card says it once: --holds in hansa ask's row, and the principal's answer, given in the conversation,
+        # closing the to-do in Tell the principal; the rest is in hansa ask --help (above) and the topic
+        card = " ".join(self.hansa_out("help", "card").split())
+        self.assertIn("--holds", card)
+        self.assertIn("When they decide, close the to-do with their words (`hansa ask --close N", card)
 
     def test_a_request_made_while_its_provider_was_ready_gets_no_note(self):
         self.assertIn("claude", views.ready_now(self.desk))
@@ -33542,7 +33547,7 @@ def save():'''))
         card's size when it was last cut, so growing it is a decision made by changing this number; the details go
         under a hansa help topic (CONTRIBUTING.md)."""
         card = Path(__file__).resolve().parent.parent / "hansa" / "card.md"
-        self.assertLessEqual(len(card.read_bytes()), 33547)
+        self.assertLessEqual(len(card.read_bytes()), 31950)
 
     def test_a_topic_link_in_a_topics_help_names_the_topic_that_prints_it(self):
         """hansa help TOPIC follows a relative link to a section that is a help topic: the link's words, then

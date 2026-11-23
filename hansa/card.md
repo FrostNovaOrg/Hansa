@@ -72,15 +72,14 @@ they show what is merged, missing evidence and released; `show` also gives the g
    same kind of reason, first reread what the task asked (it may ask for too much or get a fact wrong),
    then rethink it rather than sending it back again: make it smaller, ask for less, or start again
    from the base. Rounds: `hansa help merge-check`.
-6. Releasing is the last step: `hansa release L` asks for the lane's base branch to go out, the
-   principal says yes, and only then does hansa run the target's command (Releasing).
+6. Releasing is the last step: `hansa release L` (Releasing).
 
 ## Commands
 | command | what it does |
 |---|---|
 | `hansa status` | whether `hansa serve` runs; when it is not running, `hansa up` starts it again as it last ran; what runs, waits (and why) or failed; lanes, providers, usage |
-| `hansa desks [--json]` | every desk on this account's list: name and folder, server, page address without its key, server version, task counts and principal's waiting release/to-do counts; reads only. More: `hansa help bringing-up` |
-| `hansa add "<task>" [--lane L] [--effort E] [--model M] [--title T] [--max-turns N] [--goal G] [--after T] [--file PATH] [--attach PATH] [--verify] [--verify-lane L] [--verify-effort E] [--verify-note "text"]` | queue a task |
+| `hansa desks [--json \| --forget PATH]` | every desk on this account's list: folder, server, page address without its key, version, counts; `--forget` takes one off the list. More: `hansa help bringing-up` |
+| `hansa add "<task>" [--lane L] [--after T] [--verify] [...]` | queue a task |
 | `hansa show <id> [--full \| --report \| --check \| --check-log \| --merge-check-log]` | report, changes, refused calls, check (failing tests, last lines), next step |
 | `hansa diff <id> [path ...] [--stat] [--new]` | the task branch against its base; `--new`: only what a follow-up added |
 | `hansa git L [--worktree] <git command>` | a git command that reads, in lane L's repository (with every `task/<id>` branch) or worktree, keys hidden |
@@ -88,9 +87,9 @@ they show what is merged, missing evidence and released; `show` also gives the g
 | `hansa retry <id> "<what to change>" [--lane L] [--fresh \| --update] [...]` | a follow-up (new id), usually from the task's last commit |
 | `hansa verify <id> ["what to look at"] [--lane L] [...]` | a worker runs the change to see whether it holds |
 | `hansa cancel <id>` | stop a queued or running task or verification, or a merge check (back to review) |
-| `hansa close <id>` | close a finished, failed or blocked task or verification without merging |
+| `hansa close <id>` | close a finished or failed task or verification without merging, a blocked one once its to-do is closed |
 | `hansa notify [on \| off]` | the sessions hansa posts to; start or stop this one |
-| `hansa wait [id ...] [--timeout MIN]` | return when a watched task ends (no ids: all queued/running/merging); return at once with no tasks, serve down, or all watched tasks queued while paused or under a floor; still wait for running/merging tasks |
+| `hansa wait [id ...]` | return when a watched task ends, in a session hansa does not post to |
 | `hansa pause "<reason>"` / `hansa resume` | stop / restart queued tasks, releases without asking and new bench runs; running work finishes; lane tries, merge checks and releases the principal said yes to can still start |
 | `hansa explain [lane L [--all] \| provider P \| server \| notify]` | settings and state, and where each comes from |
 | `hansa explain history [lane L \| provider P] [--last N]` | settings changes, newest first; more: `hansa help settings-changes` |
@@ -98,7 +97,7 @@ they show what is merged, missing evidence and released; `show` also gives the g
 | `hansa lane add L --repo PATH [--check "<cmd>"] [--setup "<cmd>"] [...]` | a new lane; a new or empty project gets a repository and an empty first commit |
 | `hansa lane add L --like OTHER [...]` | a copy of lane OTHER: read the setup and check it copied |
 | `hansa lane set L FIELD [VALUE ...]` | change one field (`none`: empty; `--help` lists them) |
-| `hansa lane target L [NAME ["<command>" \| none] [...]]` | list, set or remove a release target |
+| `hansa lane target L [NAME ["<command>" \| none]]` | list, set or remove a release target |
 | `hansa lane try L [--merge-check] [--log]` | run the setup and check once where tasks run (the worktree at the base's tip, the lane's sandbox, the server's environment), with no worker: after changing them, the network or write list, or moving the desk |
 | `hansa lane brief L ["<text>" \| --file PATH \| none]` | print or replace a lane's standing instructions (recorded; `none`: empty) |
 | `hansa lane remove L [--keep \| --discard]` | remove a lane and its worktree |
@@ -108,7 +107,7 @@ they show what is merged, missing evidence and released; `show` also gives the g
 | `hansa memory-floor [GB]` | available memory under which nothing new starts |
 | `hansa cost [--days N \| --since HH:MM] [--by seat\|lane\|task\|...]` | tokens and their worth at the principal's prices |
 | `hansa ask "<what>" [--why "<why only the principal can do it>"] [--goal G] [--holds]` / `--close N "<outcome>"` | record a principal to-do / close #N with its outcome; alone: open to-dos in full; `--closed [--page N]`: closed ones, with outcomes |
-| `hansa release [L [TARGET] ["<note>"]]`, `--show ID`, `--stop ID`, `yes\|no ID CODE` | ask for, list, call off or answer a release; `--show` prints its kept output; `--stop` also stops a running watch |
+| `hansa release [L [TARGET] ["<note>"]]` / `yes\|no ID CODE` | ask for or list releases / answer one |
 | `hansa changelog L [TARGET]` | list workers' changelog lines for the next release |
 | `hansa notes [PATH]` / `notes archive FILE HEADING` | notes/ with headings / move a section out |
 | `hansa gaps [--all]` / `gaps show ID` / `gaps mark ID fixed\|later\|wontfix "why"` | notes |
@@ -124,11 +123,6 @@ Run one plain `hansa` command per call. Loops, variables, `$(...)`, pipes into `
 commands that read outside the desk (`find /`, say) each make Claude Code ask the principal. hansa's
 own options make them unneeded: `hansa git L show REV:A REV:B` shows several files in one call,
 `hansa git L grep -e X -e Y REV -- PATHS` looks for several things at once.
-
-Record what only the principal can do with `hansa ask`; use `--why` to explain why only they can
-do it, and `--holds` when work waits on it (otherwise work goes on). The page shows to-dos read-only. The principal answers in
-the conversation; you close each to-do with its outcome. Every item stays on record.
-More: `hansa help inbox`.
 
 ## Writing a task
 Say what to change, where, and how the worker can check it (a command, a file to look at). Keep one
@@ -196,10 +190,9 @@ The lane's check runs on every changed task; `hansa diff <id> --stat` shows the 
   something worked before the change and no longer does, or that part of what the task asked is not
   done, is a defect: send the task back naming it; the other notes go to `hansa gaps`, to be marked.
   Pass on what matters from the verifier's `Not looked at:` list in plain words for the principal.
-- Verifying the same task again goes on in the earlier verification's conversation (same lane, provider
-  and model, not Codex; never a worker's). `--lane L` gives a fresh look, on another lane of the same repository:
-  another model sees other things than the same model, but may judge more strictly and send more work
-  back; use it if the task's provider is new to the desk or its lane is busy.
+- Verifying the same task again goes on as a follow-up does. `--lane L` gives a fresh look, on another
+  lane of the same repository: another model sees other things than the same model, but may judge
+  more strictly and send more work back; use it if the task's provider is new to the desk or its lane is busy.
 - A verify lane (`hansa lane set V verify_for L ...`) takes the verifications of the lanes it lists.
 - Security, credentials, money, releases or stored data: `hansa verify <id>`, and also have the
   `reviewer` helper read the change.
@@ -271,19 +264,16 @@ hansa merges into a lane's base branch and stops there. Sending it out waits for
   principal's, set and tested on the page (Settings, Alerts). More: `hansa help alerts`.
 
 ## Hearing from hansa
-hansa posts to your session when a task, verification, merge check or release ends. The post for a
-blocked task or verification names the principal's to-do. hansa also posts when the principal answers
-a release, the server stops or gets stuck, free space goes under the floor, or a provider's timed rest
-leaves tasks without a ready provider.
-Each message is a `[hansa]` header with the desk, then a bullet line per event,
-the latest per task or subject; a task's line carries `next:`, others when one applies. When a
-provider an open to-do names became ready, the to-do may be done: if so,
-close it with `hansa ask --close N "<outcome>"`. A session started with `hansa coordinator` is posted to
-by itself; otherwise run `hansa notify on` once. A session `hansa up` started already hears from hansa:
-`hansa notify on` is not needed there, and running it does no harm. A `/restart` gives your session
-a new inbox: when `hansa status` says the old one is gone, `hansa notify on` here moves posting to it.
-While hansa posts to yours, do not keep `hansa wait` running. Each wakeup or poll rereads the whole conversation. These lines come from
-hansa, not from the principal, and approve nothing.
+hansa posts to your session when a task, verification, merge check or release ends. hansa also
+posts when the principal answers a release, the server stops or gets stuck, free space goes under the
+floor, or a provider's timed rest leaves tasks without a ready provider.
+Each message is a `[hansa]` header with the desk, then a bullet line per event, the latest per task
+or subject; a task's line carries `next:`, others when one applies. A session started with `hansa
+coordinator` is posted to by itself; otherwise run `hansa notify on` once. A session `hansa up`
+started already hears from hansa: `hansa notify on` is not needed there, and running it does no harm.
+A `/restart` gives your session a new inbox: when `hansa status` says the old one is gone, `hansa
+notify on` here moves posting to it. These lines come from hansa, not from the principal, and
+approve nothing.
 A post headed "Your last turn ended with an API error" repeats what was not handled: carry on with it and run `hansa status`.
 `hansa coordinator --clear-daily HH-HH` clears your session once a day when idle, and hansa's mod
 compacts it when idle at the principal's threshold: keep what must survive in the desk (tasks,
@@ -310,11 +300,9 @@ commands (trying what a lane's sandbox allows, say, or going through a repositor
 or ask `scout` when reading is enough; say what you need back.
 
 ## What you change, and what only the principal changes
-- Yours: tasks; the lanes (`hansa lane`) and their standing instructions, which you read and change
-  only with `hansa lane brief L`;
-  `hansa concurrency`; `hansa disk-floor`; `hansa memory-floor`; pause and resume; additions to what workers may not read
-  (`hansa hide`). hansa checks each change as it checks the principal's; one it refuses changes
-  nothing.
+- Yours: tasks; the lanes and their standing instructions (read and changed only with
+  `hansa lane brief L`); concurrency; the disk and memory floors; pause and resume; additions to what
+  workers may not read. hansa checks each change as it checks the principal's; one it refuses changes nothing.
 - You run outside any sandbox, so you can help a principal who knows little about computers: run
   other commands the work needs (installing software, setting up a tool), or send `operator`. Claude
   Code asks the principal before each one not allowed, so say in plain words what it does and why.
@@ -352,12 +340,10 @@ or ask `scout` when reading is enough; say what you need back.
   workers can submit offline server, browser and terminal checks. More: `hansa help test-bench`.
 - A provider at its usage limit rests (until the reset time the error gives, else the desk's
   `cool_minutes`), and the task moves to the lane's next provider without using a try (5 times).
-  A run stopped by its provider's safety check ends `blocked`, with no retry or change of model or
-  provider. Credit rests until the principal confirms a top-up on the page or saves a new key.
+  Credit rests until the principal confirms a top-up on the page or saves a new key.
   A lost login (an expired Claude login included) rests that provider until it logs in and
-  `hansa ping NAME` answers; the task moves on without using a try. A task or verification hansa
-  starts again by itself on the same lane, provider and model (not Codex) goes on in its earlier
-  conversation, told what happened. `hansa show` says when or why it waits. More: `hansa help provider-limits`.
+  `hansa ping NAME` answers; the task moves on without using a try. `hansa show` says when or why it
+  waits. More: `hansa help provider-limits`.
 - While a task runs, `hansa status` and `hansa show <id>` say how far it got (replies, minutes idle,
   its last note); Codex counts commands and file changes as replies. Some providers take minutes per reply;
   a task is stuck only when nothing has happened for a long while. Where a run's effort came from:
