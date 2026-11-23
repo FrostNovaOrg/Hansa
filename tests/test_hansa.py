@@ -12731,6 +12731,35 @@ def save():'''))
             main(["--desk", str(self.desk.root), "merge", tid])
         self.assertFalse((self.repo / "notes.txt").exists())
 
+    def test_merge_refuses_a_task_whose_record_names_a_key_removed_from_the_desk_since(self):
+        removed = "sk-removed-since-0795"
+        self.desk.write_key("mimo", removed)
+        tid = self.done_with(env={"FAKE_WRITE": removed})
+        self.assertEqual(self.desk.meta(tid)["leaked"], ["mimo"])
+        self.desk.write_key("mimo", "")  # the principal removed the key; the scan of the change finds none now
+        self.assertFalse(self.desk.has_key("mimo"))
+        said = self.refused("merge", tid)
+        self.assertIn(f"hansa: the change in {tid} holds the key of mimo; nothing was merged, and no flag overrides "
+                      "this", said)
+        self.assertNotIn(removed, said)
+        m = self.desk.meta(tid)
+        self.assertEqual((m["state"], m["leaked"]), ("done", ["mimo"]), m)
+        self.assertFalse((self.repo / "notes.txt").exists())
+
+    def test_the_servers_merges_land_a_task_whose_record_names_a_key_no_longer_on_the_desk(self):
+        """Unlike a direct hansa merge (above), a merge check's landing and a merge that waited its turn look only at
+        the keys saved now: a key on the task's record alone does not refuse them."""
+        d, t1, t2 = self.waiting_behind_a_merge_check()
+        self.assertFalse(self.desk.has_key("mimo"))
+        for t in (t1, t2):  # recorded while they wait; hansa merge would have refused them before
+            self.desk.update(t, leaked=["mimo"])
+        m1 = self.settle_merge(d, t1)
+        m2 = self.settle_merge(d, t2)
+        self.assertEqual((m1["state"], m1["leaked"]), ("merged", ["mimo"]), m1)
+        self.assertEqual((m2["state"], m2["leaked"], m2["merge_check"]), ("merged", ["mimo"], None), m2)
+        self.assertTrue([e for e in self.events("task_merged") if e["task"] == t2 and e.get("waited")])
+        self.assertEqual(self.git_out("rev-parse", "main"), m2["merge_commit"])
+
     def forbid(self, *words):
         self.assertEqual(self.page_save(lambda s: s.update(release_forbidden=list(words))), {"ok": True, "problems": []})
 
