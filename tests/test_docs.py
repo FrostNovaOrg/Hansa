@@ -574,9 +574,52 @@ def release_states_written(source):
     return written
 
 
+def goal_counts_given(source):
+    """Every count hansa/goals.py's summaries (given its source) gives a goal: the keys of the dict under "counts",
+    those of a dict spread into it (a count given only when it is not 0), and the names its .update adds."""
+    given = set()
+    for n in ast.walk(function(ast.parse(source), "summaries")):
+        if isinstance(n, ast.Dict):
+            for k, v in zip(n.keys, n.values):
+                if isinstance(k, ast.Constant) and k.value == "counts":
+                    given |= {x.value for d in ast.walk(v) if isinstance(d, ast.Dict)
+                              for x in d.keys if isinstance(x, ast.Constant)}
+        elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "update"
+              and isinstance(n.func.value, ast.Subscript) and isinstance(n.func.value.slice, ast.Constant)
+              and n.func.value.slice.value == "counts"):
+            given |= {k.arg for k in n.keywords}
+    return given
+
+
+def verdict_copies(source, verdicts):
+    """The lines where source writes out more than two of the verdicts by hand: in a tuple, list or set literal,
+    among a dict literal's keys, or in a string as verdict lines (VERDICT: x) or a pattern's alternatives (x|y).
+    The assignment to VERDICTS itself is the one place they are written."""
+    tree = ast.parse(source)
+    own = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
+           and any(isinstance(x, ast.Name) and x.id == "VERDICTS" for x in n.targets)}
+    lines = []
+    for n in ast.walk(tree):
+        if id(n) in own:
+            continue
+        if isinstance(n, (ast.Tuple, ast.List, ast.Set)):
+            named = {x.value for x in n.elts if isinstance(x, ast.Constant)} & set(verdicts)
+        elif isinstance(n, ast.Dict):
+            named = {x.value for x in n.keys if isinstance(x, ast.Constant)} & set(verdicts)
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+            named = {v for v in verdicts if f"VERDICT: {v}\n" in n.value
+                     or re.search(rf"[(|]{re.escape(v)}[|)]", n.value)}
+        else:
+            continue
+        if len(named) > 2:
+            lines.append(n.lineno)
+    return lines
+
+
 class VocabularyTest(unittest.TestCase):
-    """Fixed lists of names hansa produces, tied to the docs that list them and the page's tables for them, as
-    docs/tasks.md's task states are to views.STATES. Only the names are tied, never the wording around them."""
+    """Fixed lists of names hansa produces, tied to the docs that list them, the page's tables for them and other
+    copies in the code, as docs/tasks.md's task states are to views.STATES. Only the names are tied, never the wording
+    around them."""
 
     def test_page_table_reader_finds_the_top_level_keys_only(self):
         with unittest.mock.patch.object(Path, "read_text", return_value=(
@@ -674,6 +717,82 @@ class VocabularyTest(unittest.TestCase):
         self.assertTrue(compared)
         self.assertLessEqual(compared, set(rests.REST_HOWS))
 
+
+    def test_alert_kinds_in_docs_are_the_kinds_and_urgent_kinds_alerts_have(self):
+        from hansa import alert
+        self.assertLessEqual(set(alert.URGENT), set(alert.KINDS))
+        runs = doc_section("releases.md", "How the alert command runs, and the text it gets")
+        kinds = re.search(r"`HANSA_ALERT_KIND` \(([^)]*)\)", runs)
+        self.assertEqual(sorted(re.findall(r"`([a-z_]+)`", kinds[1])), sorted(alert.KINDS))
+        levels = doc_section("releases.md", "Alert levels, and what each service does with them")
+        urgent = re.search(r"^\| `urgent` \| (.*) \|$", levels, re.M)
+        self.assertEqual(sorted(re.findall(r"`([a-z_]+)`", urgent[1])), sorted(alert.URGENT))
+
+    def test_ended_states_in_docs_are_the_ones_the_daily_trim_takes(self):
+        from hansa import disk, views
+        self.assertLessEqual(set(disk.ENDED), set(views.STATES))
+        ended = re.search(r"tasks ended \(([^)]*)\)", doc_section("desk.md", "Where a desk's files grow"))
+        self.assertEqual(sorted(re.split(r",\s*", ended[1])), sorted(disk.ENDED))
+
+    def test_goal_counts_on_the_page_are_the_counts_a_goal_gets(self):
+        given = goal_counts_given((ROOT / "hansa" / "goals.py").read_text(encoding="utf-8"))
+        self.assertIn("blocked", given)  # given only when not 0: the page shows 0 for a count it is not given
+        tables = page_tables("goalCounts")
+        self.assertEqual(len(tables), 2)  # Chinese, then English
+        for language, keys in zip(("zh-CN", "en"), tables):
+            with self.subTest(language=language):
+                self.assertEqual(sorted(keys), sorted(given))
+
+    def test_the_goal_count_scan_finds_a_made_up_count_in_each_place_counts_come_from(self):
+        for change in (('"todos": sum(', '"made_up": sum('), ('**({"blocked": n}', '**({"made_up": n}'),
+                       ("released=sum(", "made_up=sum(")):
+            with self.subTest(change=change[1]):
+                self.assertIn("made_up", goal_counts_given(self.mutated("goals.py", change)))
+
+    def test_verdicts_in_docs_and_page_are_the_ones_a_verification_gives(self):
+        from hansa import cost, run
+        verdicts = set(run.VERDICTS)
+        self.assertEqual(len(verdicts), len(run.VERDICTS))
+        self.assertLessEqual(set(run.HOLDING_VERDICTS), set(run.DEFINITE_VERDICTS))
+        self.assertEqual(verdicts - set(run.DEFINITE_VERDICTS), {"unsure"})
+        self.assertEqual(set(run.UNHELD_VERDICTS), verdicts - set(run.HOLDING_VERDICTS))
+        self.assertEqual(set(cost.VERDICT_COUNTS), verdicts)
+        for verdict in run.VERDICTS:
+            with self.subTest(verdict=verdict):
+                self.assertIn(f"\nVERDICT: {verdict}\n", run.VERIFY_END)
+                self.assertEqual(run.verdict_of(f"Report.\n\nVERDICT: {verdict}"), verdict)
+        ends = re.search(r"A verification ends with (.*?)\. ",
+                         doc_section("tasks.md", "Merging, the merge check and conflicts"), re.S)
+        self.assertEqual(sorted(re.findall(r"`VERDICT: ([^`]+)`", ends[1])), sorted(verdicts))
+        counts = re.search(r"Their `verdict` counts as (.*?)\. A missing verdict",
+                           doc_section("desk.md", "What Work and cost counts"), re.S)
+        self.assertEqual(sorted(set(re.findall(r"`([^`]+)`", counts[1]))), sorted(verdicts))
+        page = (ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
+        labels = [a or b for a, b in re.findall(r'(?<![\w".])(?:v_(\w+)|"v_([^"]+)")\s*:', page)]
+        # the page's labels beside the verdicts: a verification still running, and one that gave none
+        self.assertEqual(sorted(set(labels) - {"running", "none"}), sorted(verdicts))
+        self.assertEqual(sorted(labels), sorted([*verdicts, "running", "none"] * 2))  # Chinese and English
+
+    def test_hansa_writes_the_verdicts_out_only_in_verdicts(self):
+        from hansa import run
+        for path in sorted((ROOT / "hansa").glob("*.py")):
+            with self.subTest(path=path.name):
+                self.assertEqual(verdict_copies(path.read_text(encoding="utf-8"), run.VERDICTS), [])
+        for copy in ('x = ("holds", "does not hold", "unsure")', 'x = {"holds": 1, "holds, with notes": 1, "unsure": 2}',
+                     'x = "VERDICT: holds\\nVERDICT: does not hold\\nVERDICT: unsure\\n"',
+                     'x = r"(holds|does not hold|unsure)"'):
+            with self.subTest(copy=copy):
+                self.assertEqual(verdict_copies(copy, run.VERDICTS), [1])
+        self.assertEqual(verdict_copies("VERDICTS = ('holds', 'does not hold', 'unsure')", run.VERDICTS), [])
+
+    def test_task_states_in_chinese_alerts_are_the_task_states(self):
+        from hansa import alert, views
+        # checking: a phase of running, which run.py's task_finished event names as the state it ended in
+        # replaced: a replaced task never waits for the coordinator (alert._task_waits), so no alert names its state
+        extra, lacking = {"checking"}, {"replaced"}
+        self.assertLessEqual(lacking, set(views.STATES))
+        self.assertFalse(extra & set(views.STATES))
+        self.assertEqual(set(alert.TASK_STATE_ZH), (set(views.STATES) - lacking) | extra)
 
 if __name__ == "__main__":
     unittest.main()

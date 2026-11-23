@@ -253,9 +253,9 @@ the tagline.
 ### The Goals tab
 
 Goals lists the open goals recorded with `hansa goal add`. Each row uses the counts
-from `hansa goal list`: queued/running, waiting for review, merged, failed, open
-to-dos, merged chains missing evidence and released chains, plus its lifetime
-cost. “Show done and dropped goals” includes ended goals with their outcome.
+from `hansa goal list`: queued/running, waiting for review, merged, failed, blocked
+(waiting for the principal), open to-dos, merged chains missing evidence and
+released chains, plus its lifetime cost. “Show done and dropped goals” includes ended goals with their outcome.
 With no goals, the empty state explains how to record one.
 Goal rows and totals use the same “Token usage”, “Estimated value” and “Unpriced
 tokens” labels as Work and cost, in either language, and the same two-decimal
@@ -1969,7 +1969,7 @@ This rule may go when a desk's settings carry the principal's signature.
 
 Once a day `hansa serve` cuts merged tasks' passed setup, check and merge check logs over 289 KB to their
 first 32 KB and last 256 KB, with a line counting the bytes cut. Failed logs wait 30 days; other logs of
-tasks ended (merged, cancelled, failed, replaced) or left at done that long, and ended releases' logs that
+tasks ended (merged, cancelled, failed, replaced, blocked) or left at done that long, and ended releases' logs that
 old, keep their last 256 KB, under a line saying when and how big they were. Task cuts appear in the record
 and `hansa show`, release cuts only in the event. The daily trim cuts each log at most once. Text, records,
 reports, results, the event log and all other logs stay whole.

@@ -851,7 +851,7 @@ sandbox, in a temporary folder of its own under the desk's `secrets/alert-runs` 
 coordinator, workers and verifiers; removed when the command ends, and what a stopped or killed
 `hansa serve` left there is swept when it starts), with hansa's own environment (not a lane's),
 the kind of alert in `HANSA_ALERT_KIND` (`release_waiting`, `release_ended`,
-`release_stopped`, `ask`, `server_stuck`, `sandbox`, `disk`, `coordinator`, `credit`, `model`, `test`; comma-separated when several go
+`release_stopped`, `ask`, `server_stuck`, `sandbox`, `disk`, `coordinator`, `credit`, `model`, `page_held`, `test`; comma-separated when several go
 out together)
 and the level in `HANSA_ALERT_LEVEL` (the highest in a batch; see
 [alert settings](desk.md#settings-on-the-web-page)), and the text on standard input: UTF-8, in the saved
@@ -901,7 +901,7 @@ level, and `HANSA_ALERT_LEVEL` takes the highest in a batch:
 | --- | --- |
 | `passive` | A release that finished successfully; recovery after `disk`, `sandbox`, `server_stuck` or coordinator turn errors |
 | `active` | A waiting release, a to-do, a failed, void, forbidden or stopped release, and the test |
-| `urgent` | Problem notices: `server_stuck`, `coordinator`, `sandbox`, `disk`, `credit`, `model` |
+| `urgent` | Problem notices: `server_stuck`, `coordinator`, `sandbox`, `disk`, `credit`, `model`, `page_held` |
 
 Bark maps these to passive, active and time-sensitive notifications, respectively.
 ntfy uses priorities 2, 3 and 4; Gotify uses 2, 5 and 8. Telegram and Discord
