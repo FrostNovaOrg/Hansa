@@ -30203,7 +30203,7 @@ def save():'''))
         for good in ("haiku", "claude-sonnet-5-5", "opus[1m]", "kimi-k2:latest", "vendor/model.v2"):
             with self.subTest(good=good):
                 self.assertEqual(self.page_save(lambda s: s.update(helpers_model=good)), {"ok": True, "problems": []})
-        for bad in ("-x", "two words", "a\nb", 5, None, ["haiku"], "x" * 201, 'q"uote'):
+        for bad in ("-x", "two words", "a\nb", 5, ["haiku"], "x" * 201, 'q"uote'):  # null: not set (see null test)
             with self.subTest(bad=bad):
                 said = self.page_save(lambda s: s.update(helpers_model=bad))
                 self.assertFalse(said["ok"])
@@ -48560,7 +48560,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             with self.subTest(good=good):
                 self.assertEqual(self.page_save(lambda s: s["coordinator"].update(model=good)),
                                  {"ok": True, "problems": []})
-        for bad in ("-x", "two words", "a\nb", 5, None, ["haiku"], "x" * 201, 'q"uote'):
+        for bad in ("-x", "two words", "a\nb", 5, ["haiku"], "x" * 201, 'q"uote'):  # null: not set (see null test)
             with self.subTest(bad=bad):
                 for field, change in (("model", lambda s: s["coordinator"].update(model=bad)),
                                       ("helpers_model", lambda s: s.update(helpers_model=bad))):
@@ -48575,6 +48575,28 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                     if field == "model":  # the page puts a coordinator: problem at every field whose name it holds
                         self.assertFalse({"provider", "effort"} & set(re.findall(r"\w+", said["problems"][0])))
         self.assertEqual(self.desk.settings()["coordinator"]["model"], "vendor/model.v2")
+
+    def test_a_null_model_by_hand_counts_as_not_set_and_the_desk_still_saves(self):
+        # hansa writes "" for no model; a hand edit may leave null, which the start reads as the provider's model
+        for field, put in (("model", lambda s, v: s["coordinator"].update(model=v)),
+                           ("helpers_model", lambda s, v: s.update(helpers_model=v))):
+            with self.subTest(field=field):
+                s = read_json(self.desk.settings_path, {})
+                put(s, None)
+                write_json(self.desk.settings_path, s)
+                s = self.desk.settings()
+                s["lanes"]["a"]["env"] = {"NULL_MODEL_TEST": field}
+                self.assertEqual(self.desk.save_settings(s), [])  # an unrelated change, as a command saves it
+                self.assertEqual(self.desk.settings()["lanes"]["a"]["env"], {"NULL_MODEL_TEST": field})
+                self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="medium")),
+                                 {"ok": True, "problems": []})  # and as the page saves it
+                self.assertEqual(self.desk.settings()["helpers_effort"], "medium")
+                for bad in (5, 0, ["haiku"]):  # anything else still is refused
+                    said = self.page_save(lambda s: put(s, bad))
+                    self.assertFalse(said["ok"], said)
+                    self.assertEqual(len(said["problems"]), 1, said)
+                    self.assertEqual(said["problem_details"][0]["values"]["field"], field)
+                self.assertEqual(self.page_save(lambda s: put(s, "")), {"ok": True, "problems": []})
 
     def test_watch_none_takes_the_watchs_limit_out_with_it(self):
         self.hansa("lane", "target", "a", "push", "true", "--watch", "true", "--watch-minutes", "17")
