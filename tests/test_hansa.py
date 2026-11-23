@@ -6700,6 +6700,118 @@ class DisplayTextTest(unittest.TestCase):
 
 
 class DeskTest(unittest.TestCase):
+    def display_paths(self, lines):
+        """Supply text at the boundary where each view receives it, before capturing its output."""
+        from hansa import release, run
+
+        sha = "a" * 40
+        tid = self.desk.new_task("Worker output", state="done", lane="a",
+                                 denials=["Bash: make"] * len(lines), denial_reasons=lines)
+        (self.desk.tasks_dir / tid / "result.md").write_bytes("\r\n".join(lines).encode("utf-8"))
+        self.hansa("lane", "set", "a", "check", "true")
+        self.with_targets(push="true")
+        self.assertTrue(self.page_save(lambda s: s.update(release_direct="hold"))["ok"])
+
+        yield "plain", "\n".join(map(views.plain, lines))
+        trial_dir = self.desk.state_dir / "tries" / "a"
+        trial_dir.mkdir(parents=True)
+        (trial_dir / "check.exit").write_text("0 1\n")
+        (trial_dir / "check.log").write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8"))
+        tip = self.git_out("rev-parse", "HEAD")
+        run.ready_worktree(self.desk, self.repo, self.desk.worktrees_dir / "a", "try-a", tip)
+        run.write_try(self.desk, "a", {"phase": "running", "id": "try", "check": "true", "onto": tip})
+        with unittest.mock.patch.object(cli, "_await_try", side_effect=lambda desk, a, _id: run.finish_try(desk, a.name)):
+            yield "lane try", self.hansa("lane", "try", "a")
+        shown = self.hansa("show", tid)
+        yield "worker report", shown.partition("report:\n")[2].partition("\ncalls the worker")[0]
+        yield "short refusal reason", shown.partition("calls the worker")[2]
+        yield "full refusal reason", self.hansa("show", tid, "--full").partition("calls the worker")[2]
+
+        hits = [{"commit": sha, "where": "demo.txt", "line": line, "word": "forbidden"} for line in lines]
+        yield "forbidden words", release.hits_text(self.desk, hits)
+        commits = [{"sha": sha, "subject": line} for line in lines]
+        with unittest.mock.patch.object(release, "direct_commits", return_value=commits):
+            yield "direct commit refusal", self.refused("release", "a", "push")
+        yield "recorded direct commits", "\n".join(release.direct_lines({"direct": commits, "direct_count": len(lines)}))
+
+        ping, status, explain = [], [], []
+        for line in lines:
+            check = {"ok": False, "detail": line, "at": 2}
+            with unittest.mock.patch.object(cli, "check_provider", return_value=check):
+                ping.append(self.hansa("ping", "claude"))
+            self.desk.set_provider_state("claude", check=check, unreachable_since=1, unreachable_reason="connection")
+            status.append(self.hansa("status"))
+            explain.append(self.hansa("explain", "provider", "claude"))
+        yield "ping", "".join(ping)
+        yield "provider status", "".join(status)
+        yield "provider explanation", "".join(explain)
+
+        posts = []
+        for line in lines:
+            self.desk.update(tid, state="cancelled", error=line)
+            event = {"event": "task_finished", "task": tid, "state": "cancelled"}
+            [post] = notify.items_for(self.desk, [event], {"key": "k", "session": None})
+            posts.append(post["line"])
+        yield "cancelled task post", "\n".join(posts)
+        yield "check tail", "\n".join(views.failed_check_lines("", lines, tid))
+
+    def test_external_text_controls_are_visible_on_display_paths(self):
+        hostile = "A\x07B\rC\x1b]0;x\x07D\u202eE\x00F"
+        stripped = r"A\x07B\rCD\u202eE\x00F"
+        whole = r"A\x07B\rC\x1b]0;x\x07D\u202eE\x00F"
+        for path, output in self.display_paths([hostile]):
+            with self.subTest(path=path):
+                self.assertNotRegex(output, r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202e]")
+                if path == "check tail":
+                    self.assertIn(r"A\x07B" + "\n  " + r"CD\u202eE\x00F", output)
+                else:
+                    self.assertIn(stripped if path in ("plain", "lane try", "short refusal reason", "full refusal reason")
+                                  else whole, output)
+
+    def test_external_ordinary_text_keeps_its_display_layout(self):
+        lines = ['中文\t🙂 · "example"', '第二行\t🧪 \\path']
+        single_lines = [line.replace("\t", r"\t") for line in lines]
+        for path, output in self.display_paths(lines):
+            with self.subTest(path=path):
+                shown = {
+                    "plain": single_lines,
+                    "worker report": ["  " + "\n  ".join(lines)],
+                    "lane try": ["    " + "\n    ".join(lines)],
+                    "short refusal reason": ["Claude Code said: " + line for line in lines],
+                    "full refusal reason": ["Claude Code said: " + line for line in lines],
+                    "recorded direct commits": [Desk.display_text(line, width=None) for line in lines],
+                    "check tail": ["  " + "\n  ".join(lines)],
+                }.get(path, lines)
+                for part in shown:
+                    self.assertIn(part, output)
+
+    def test_display_redacts_before_escaping_and_keeps_formatted_provider_detail(self):
+        from hansa import release
+        key = "sk-fixture\u202e-private"
+        self.desk.write_key("fixture", key)
+        hit = {"commit": "abc", "where": "note.txt", "line": key, "word": "forbidden"}
+        with unittest.mock.patch.object(cli, "check_provider", return_value={"ok": False, "detail": key}):
+            for output in (self.hansa("ping", "claude"), release.hits_text(self.desk, [hit])):
+                self.assertIn("[key of fixture]", output)
+                self.assertNotIn("sk-fixture", output)
+
+        detail = "provider message " + Desk.display_text('use "new" plan · C:\\old\x07', quote=True)
+        check = {"ok": False, "detail": detail, "at": 2}
+        self.desk.set_provider_state("claude", check=check, unreachable_since=1)
+        with unittest.mock.patch.object(cli, "check_provider", return_value=check):
+            for output in (self.hansa("ping", "claude"), self.hansa("status"), self.hansa("explain", "provider", "claude")):
+                self.assertIn(detail, output)
+
+    def test_show_report_export_and_page_keep_the_original_report_text(self):
+        tid = self.desk.new_task("Worker output", state="done", lane="a",
+                                 denials=["Bash: make"], denial_reasons=["\x1b[0m"])
+        raw = "report\x07\r\n\t第二行🙂\u202e"
+        (self.desk.tasks_dir / tid / "result.md").write_bytes(raw.encode("utf-8"))
+        self.assertEqual(self.hansa("show", tid, "--report"), raw.replace("\r\n", "\n") + "\n")
+        shown = views.task_page(self.desk, tid)["text"]
+        self.assertIn("  report\x07\n  \t第二行🙂\u202e", shown)
+        self.assertIn("Claude Code said: \n", shown)
+
     def history_entries(self):
         path = self.desk.state_dir / "settings-history.jsonl"
         self.assertTrue(path.exists(), "settings changes must have a dedicated history")
@@ -13855,7 +13967,7 @@ def save():'''))
             r = release.get(c.desk, 1)
             c.assertEqual(r["hits"][-1]["code"], "line")
             c.assertNotIn("Falcon after limit", [h["line"] for h in r["hits"]])
-            grouped(run.words_text("t0001", r["hits"]))
+            grouped(run.words_text(c.desk, "t0001", r["hits"]))
             with small_pattern_limits(), c.assertRaises(SystemExit) as refused:
                 cli._title_allowed(c.desk, c.desk.settings(), "Falcon\n" + "7" * 2000, "Work", "a")
             grouped(str(refused.exception), where="title")
@@ -72663,12 +72775,12 @@ class PageLanguageTest(unittest.TestCase):
     def test_release_refusal_uses_the_pages_forbidden_words_name(self):
         from hansa import release
         hits = [{"commit": "abcdef012345", "where": "note.txt", "line": "private note", "word": "private"}]
-        text = release.hits_text(hits, zh=True)
+        text = release.hits_text(self.desk, hits, zh=True)
         self.assertIn("查到的禁词", text)
         self.assertNotIn("禁发字眼", text)
         for detail in ("abcdef0123", "note.txt", "private note", '"private"'):
             self.assertIn(detail, text)
-        self.assertIn("Words found that must not go out", release.hits_text(hits))
+        self.assertIn("Words found that must not go out", release.hits_text(self.desk, hits))
 
     def test_chinese_prose_names_Hansa_and_keeps_commands_as_typed(self):
         shown = self.copy_page("zh")["texts"]

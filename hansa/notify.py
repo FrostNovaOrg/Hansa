@@ -228,7 +228,8 @@ def task_line(desk: Desk, m: dict) -> str:
     elif st == "failed" and m.get("error") and m["error"] != st:
         head += f" (error {_quoted(desk, str(m['error']))})"
     elif st == "cancelled" and m.get("error") and m["error"] != st:
-        head += f" ({str(m['error'])[:200]})"
+        reason = Desk.display_text(desk.redact(str(m['error'])), width=None, as_written=True)
+        head += f" ({reason[:200]})"
     elif st == "merging":
         from .views import merge_check_waits_for
         ahead = merge_check_waits_for(desk, m)

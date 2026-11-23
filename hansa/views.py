@@ -38,8 +38,9 @@ STATES = {
 
 
 def plain(line: str, width: int | None = 200) -> str:
-    """A last line of a setup or check as shown: without escape sequences (the stored log keeps them)."""
-    return ESCAPES.sub("", line)[:width]
+    """A single display line with terminal sequences removed and other controls written out."""
+    shown = Desk.display_text(line, width=None, strip_escapes=True, as_written=True)
+    return shown.replace("\t", Desk.display_text("\t"))[:width]
 
 
 def _error_text(text: str) -> str:
@@ -210,11 +211,11 @@ def failed_check_lines(log: str, tail: list | None, tid: str, option: str = "--c
     line for each known cause its output shows (output_hints). option: the hansa show option that prints the log."""
     tail = tail or []
     hints = ["  " + h for h in output_hints(log or "\n".join(tail))]
-    lines = [plain(x, None) for x in log.rstrip().splitlines()]
+    lines = [ESCAPES.sub("", x) for x in log.rstrip().splitlines()]
     while lines and not lines[0].strip():
         lines.pop(0)
     if not lines:
-        return [Desk.display_text(plain(x), indent="  ", width=None) for x in tail] + hints
+        return [Desk.display_text(ESCAPES.sub("", x)[:200], indent="  ", width=None) for x in tail] + hints
     saved = [f"  saved output: hansa show {tid} {option}"]
     last = max(0, len(lines) - TAIL_LINES)  # the lines from here are shown as its last lines
     picked, kinds = [], set()
@@ -669,7 +670,7 @@ def ping_text(check) -> str:
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(at)) if isinstance(at, (int, float)) else "at an unknown time"
     secs = check.get("seconds")
     took = f", in {secs:g}s" if isinstance(secs, (int, float)) and not isinstance(secs, bool) else ""
-    detail = str(check.get("detail") or "").strip()
+    detail = Desk.display_text(str(check.get("detail") or "").strip(), width=None, as_written=True)
     return (("answered" if check.get("ok") else "did not answer") + f" {when}" + (f": {detail}" if detail else "")
             + took)
 
@@ -1489,7 +1490,8 @@ def status_text(st: dict) -> str:
     rests = [rest_words(p) for p in st["providers"]]
     wr = max(map(len, rests), default=0)
     for p, rest in zip(st["providers"], rests):
-        out.append(f"  {p['name']:<{wn}}  {p['kind']:<12}  {p['model']:<{wm}}  {rest:<{wr}}  {p['problem'] or 'ready'}"
+        problem = Desk.display_text(p['problem'] or 'ready', width=None, as_written=True)
+        out.append(f"  {p['name']:<{wn}}  {p['kind']:<12}  {p['model']:<{wm}}  {rest:<{wr}}  {problem}"
                    + (f"; {p['automatic_check']}" if p.get("automatic_check") else ""))
     shown_releases = [r for r in st.get("releases") or [] if r["state"] in release.OPEN
                       or any(h.get("kind") == "pattern_limit" for h in r.get("hits") or [])]
@@ -2083,9 +2085,15 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                  for p in task_providers(s, ln, m)}
         out += [f"{p}: {provider_problem(desk, s, p)}" for p in sorted(names)
                 if states.get(p, {}).get("shared_rest")]
-    report = report_of(desk, tid)
+    if page_messages is None:
+        # Keep a lone carriage return in the excerpt so the terminal can show it as an escape.
+        result = d / "result.md"
+        report = (desk.redact(result.read_bytes().decode("utf-8")).replace("\r\n", "\n").strip(" \t\n")
+                  if result.exists() else "")
+    else:
+        report = report_of(desk, tid)
     if report:
-        lines = report.splitlines()
+        lines = report.split("\n") if page_messages is None else report.splitlines()
         shown, size, cut = [], 0, 0
         for x in lines if full else lines[:REPORT_LINES]:
             if not full and size + len(x) + 1 > REPORT_CHARS:
@@ -2096,6 +2104,8 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                 break
             size += len(x) + 1
             shown.append(x)
+        if page_messages is None:
+            shown = [Desk.display_text(x, width=None, as_written=True) for x in shown]
         out += ["report:"] + ["  " + x for x in shown]
         more = len(lines) - len(shown)
         if cut or more:
@@ -2127,18 +2137,22 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     if m.get("setup_exit") is not None and (d / "setup.log").exists():
         tail = read_text(d / "setup.log").strip().splitlines()[-8:]
         out += [f"setup (the lane's command that installs dependencies) failed with exit {m['setup_exit']}; "
-                "its last lines:"] + [Desk.display_text(plain(x), indent="  ", width=None) for x in tail]
+                "its last lines:"] + [Desk.display_text(ESCAPES.sub("", x)[:200], indent="  ", width=None) for x in tail]
     if m.get("denials"):
         out.append(f"calls the worker had no permission for ({len(m['denials'])}):")
         reasons = m.get("denial_reasons") or []
         for i, x in enumerate(m["denials"] if full else m["denials"][:8]):
             first, *more = x.splitlines() or [""]
             why = reasons[i] if i < len(reasons) else ""
+            reason = ""
+            if why:
+                reason = (Desk.display_text(desk.redact(why), width=None, strip_escapes=True, as_written=True)
+                          if page_messages is None else ESCAPES.sub("", why))
             if full:  # whole, so that which part was refused can be seen
-                out.append("  " + "\n    ".join([first, *more]) + (f"\n    Claude Code said: {plain(why, None)}" if why else ""))
+                out.append("  " + "\n    ".join([first, *more]) + (f"\n    Claude Code said: {reason}" if why else ""))
                 continue
             out.append(f"  {first[:160]}" + (f"  (+{len(more)} more lines)" if more else "")
-                       + (f"; Claude Code said: {plain(why)[:200]}" if why else ""))
+                       + (f"; Claude Code said: {reason[:200]}" if why else ""))
         if not full and (len(m["denials"]) > 8 or any(len(x) > 160 or "\n" in x for x in m["denials"][:8])):
             out.append(f"  (whole: hansa show {tid} --full)")
     tmps = m.get("worker_tmps") or []
@@ -2667,6 +2681,7 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             access = [f"  endpoint: {p.get('base_url') or 'no endpoint yet'}"
                       f" · key{f' (of {uses})' if uses else ''}: "
                       f"{'present' if desk.has_key(key_name(name, p)) else 'missing'}"]
+        problem = Desk.display_text(desk.redact(provider_problem(desk, s, name)), width=None, as_written=True)
         return "\n".join([
             f"provider {name} ({provider_origin(desk, name)})",
             f"  kind: {p['kind']} · model: {p['model']} · effort: {p.get('effort') or 'default'}",
@@ -2680,7 +2695,7 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             *access,
             *([f"  {name} reaches Codex the old way; choosing the kind Codex for it on the page replaces the made-up "
                "address and key. More: docs/codex.md"] if old_codex_provider(p) else []),
-            f"  now: {provider_problem(desk, s, name) or 'ready'}",
+            f"  now: {problem or 'ready'}",
             *([f"  {quota_probe_text(st, s)}"] if quota_probe_text(st, s) else []),
             f"  last ping: {ping_text(st.get('check'))}"])
     if what == "task":
@@ -2904,7 +2919,7 @@ def try_text(lane: str, t: dict) -> str:
         how = "interrupted" if x["exit"] is None else f"exit {x['exit']}"
         out.append(f"{step.replace('_', ' ')}: {x['command']}\n  {how}" + (f" in {x['seconds']}s" if x["seconds"] is not None else "")
                    + (", last lines:" if x["tail"] else ", no output"))
-        out += [f"    {plain(line, None)}" for line in x["tail"]]
+        out += ["    " + Desk.display_text(line, width=None, strip_escapes=True, as_written=True) for line in x["tail"]]
         out += [f"  {h}" for h in x.get("hints", [])]
         out += ["  " + line for line in oom_lines(x, step.replace("_", " "))]
     if t.get("log"):

@@ -1035,6 +1035,8 @@ The visible not-read warning says that while the list holds an entry containing
 `hansa ping [PROVIDER]` sends a tiny request through one provider, or all when
 omitted. From a shell it uses the `claude` program the recorded `hansa serve`
 start used, and says when that differs from the one the shell would find.
+Provider diagnostics in `hansa ping`, `hansa status` and `hansa explain provider`
+show control characters as visible escapes.
 
 The directory marks groups with unsaved edits. The save bar distinguishes edits,
 an operation in progress, success and failure; a failed save says that the draft
@@ -1935,6 +1937,7 @@ srt not running; free space went under the floor (`hansa disk-floor`), and then
 that it is back over it. A server busy for less than that is not news, and
 nothing the coordinator did itself and saw is posted to it.
 Time the machine sleeps does not count toward a server being busy or stuck.
+A cancellation reason in a post shows control characters as visible escapes.
 
 A provider starting a timed rest (usage limit, rejected key or lost login) is
 posted when queued tasks have no provider ready in their eligible lanes. Hansa

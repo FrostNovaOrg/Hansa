@@ -773,15 +773,17 @@ def command_hits_text(desk: Desk, lane: str, hits: list) -> str:
           "or could not be checked: change the command, or ask the principal about the word")
 
 
-def hits_text(hits: list, zh: bool = False) -> str:
+def hits_text(desk: Desk, hits: list, zh: bool = False) -> str:
     out = []
     for limit, heading in ((False, "查到的禁词" if zh else "Words found that must not go out"),
                            (True, "这一行无法检查" if zh else "The line could not be checked")):
         group = [h for h in hits if (h.get("kind") == "pattern_limit") == limit]
         if group:
             out.append(heading + ":")
-            out.extend(f"  {h['commit'][:10]} {h['where']}: {h['line']}  (\"{h['word']}\")"
-                       + ("; " + pattern_limit_text(h, zh) if limit else "") for h in group)
+            for h in group:
+                line = (f"  {h['commit'][:10]} {h['where']}: {h['line']}  (\"{h['word']}\")"
+                        + ("; " + pattern_limit_text(h, zh) if limit else ""))
+                out.append(Desk.display_text(desk.redact(line), width=None, as_written=True))
     return "\n".join(out)
 
 
@@ -796,7 +798,7 @@ def pattern_limit_text(hit, zh: bool = False):
     return (hit["reason"] + ". Shorten or split the line, or ask the principal to change the pattern (hansa ask)")
 
 
-def mailbox_refusal(hits: list, tid: str = "") -> str:
+def mailbox_refusal(desk: Desk, hits: list, tid: str = "") -> str:
     """Mailbox-specific reason and remedy; empty for ordinary forbidden-word hits."""
     if not any(h.get("kind") == "mailbox" for h in hits):
         return ""
@@ -810,7 +812,7 @@ def mailbox_refusal(hits: list, tid: str = "") -> str:
               "on the page (hansa ask). " if tid else
               "A task does not help: the commits that hold the mailbox still go out. "
               "Ask the principal to add the address or its domain to the allowlist on the page (hansa ask). ")
-    return f"{reason}\n{hits_text(hits)}\n{remedy}More: hansa help forbidden-words"
+    return f"{reason}\n{hits_text(desk, hits)}\n{remedy}More: hansa help forbidden-words"
 
 
 def title_hits(title: str, words: list, detailed: bool = False) -> list:
@@ -1103,7 +1105,9 @@ def _record(desk: Desk, s: dict, lane: str, a: dict, basis: _OutgoingBasis, key:
         raise SystemExit("hansa: --direct was given, but this release has no direct commits. Nothing was asked")
     held = bool(directs) and s.get("release_direct", "record") != "record"
     if held and direct is None:
-        names = "\n".join(f"  {c['sha'][:10]} {c['subject']}" for c in directs[:10])
+        names = "\n".join(f"  {c['sha'][:10]} "
+                          + Desk.display_text(desk.redact(c['subject']), width=None, as_written=True)
+                          for c in directs[:10])
         raise Hold(desk.redact(
             f"hansa: this release holds {len(directs)} direct commit(s) (the first 10 at most):\n{names}\n"
             f'The principal requires their yes for direct commits; ask with hansa release {lane} {a["target"]} '
@@ -2308,7 +2312,7 @@ def state_text(desk: Desk, r: dict, s: dict | None = None, zh: bool = False, mov
         ordinary = [h for h in hits if h.get("kind") != "pattern_limit"]
         parts = []
         if ordinary or not limits:
-            mailbox = mailbox_refusal(ordinary)
+            mailbox = mailbox_refusal(desk, ordinary)
             parts.append((f"邮箱未使用保留的示例域名，也不在允许名单中（{len(ordinary)} 处）" if zh else
                           mailbox.splitlines()[0]) if mailbox else
                          (f"要发出去的内容里有禁词（{len(ordinary)} 处）" if zh else
@@ -2432,7 +2436,7 @@ def _detail_lines(desk: Desk, r: dict, show: bool = False) -> list:
         out += outside.lines(r)
     out += direct_lines(r)
     if r.get("state") == "forbidden":
-        out += hits_text(r.get("hits", [])).splitlines()
+        out += hits_text(desk, r.get("hits", [])).splitlines()
     if show:
         out += _tail_lines(_output_tail(desk, r))
     elif r.get("state") in ("done", "failed", "stopped"):

@@ -700,7 +700,7 @@ def _title_allowed(desk: Desk, s: dict, title: str | None, text: str, lane: str)
     hits = release.title_hits(title, release.lane_words(s, lane), detailed=True)
     if any(h.get("kind") == "pattern_limit" for h in hits):
         raise SystemExit(desk.redact(
-            f"hansa: the title could not be checked:\n{release.hits_text(hits)}\nNothing was queued"))
+            f"hansa: the title could not be checked:\n{release.hits_text(desk, hits)}\nNothing was queued"))
     found = [h["word"] for h in hits]
     if found:
         where = "--title" if given else "the title (the first line of the text, as no --title was given)"
@@ -1247,7 +1247,7 @@ def _mergeable(desk: Desk, a):
                            merge_message(lane, m["lane"], a.id, m["title"]), lane, m["lane"])
     if words:
         desk.event("merge_forbidden", task=a.id, found=len(words))
-        raise SystemExit(desk.redact(f"hansa: {words_text(a.id, words)}. Nothing was merged"))
+        raise SystemExit(f"hansa: {words_text(desk, a.id, words)}. Nothing was merged")
     v = views.verification(desk, m, latest=True)
     if v and v["state"] in ("queued", "running"):
         raise SystemExit(f"hansa: {v['task']} is still verifying {a.id}; nothing was merged. {_wait_for(desk, v['task'])}")
@@ -2047,7 +2047,7 @@ def cmd_release(a):
                     + ("; its one-time code no longer works." if had_code else "."))
     if r["state"] == "forbidden":
         head += details
-        mailbox = release.mailbox_refusal(r["hits"])
+        mailbox = release.mailbox_refusal(desk, r["hits"])
         if mailbox:
             raise SystemExit(desk.redact(
                 f"hansa: {head}\nrefused: {mailbox}\nNothing waits for the principal and nothing runs"))
@@ -2063,7 +2063,7 @@ def cmd_release(a):
             remedy = f"{command_remedy}. {remedy}" if commit_remedy else f"{command_remedy}, or ask"
         raise SystemExit(desk.redact(
             f"hansa: {head}\n{refusal}, so nothing waits for the principal and nothing runs:\n"
-            f"{release.hits_text(r['hits'])}\n"
+            f"{release.hits_text(desk, r['hits'])}\n"
             f"{remedy} the principal with hansa ask to except the entry for lane {a.lane} or remove it on the page. "
             f"{see_more('forbidden-words')}"))
     heard = notify.hears(desk)
@@ -2332,7 +2332,8 @@ def cmd_ping(a):
               f"this shell's is {mine or 'none'}")
     for n in names:
         r = check_provider(desk, n, claude=served or "")
-        print(f"{n}: {'ok' if r['ok'] else 'NOT ok'} - {r['detail']}")
+        detail = Desk.display_text(desk.redact(r['detail']), width=None, as_written=True)
+        print(f"{n}: {'ok' if r['ok'] else 'NOT ok'} - {detail}")
         if r.get("rest_ended"):
             why = {"quota": "usage limit", "login": "lost login", "model": "unknown model"}[r["rest_ended"]]
             print(f"{n}: ended its rest after the {why}; tasks waiting for it can start again")
