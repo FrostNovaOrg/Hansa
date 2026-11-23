@@ -26122,6 +26122,56 @@ def save():'''))
                 for name in ("kimi", "kimi-two") if kind in ("login", "key", "credit") else ("kimi",):
                     self.assertEqual(states[name].get("rest_kind"), expected)
 
+    def test_provider_rest_starts_agree_across_readers(self):
+        from hansa import page_messages, rests, run
+
+        desk = self.desk
+        other = self.shared_rest_desks()
+        s = desk.settings()
+        name = "claude"
+        task = desk.meta(desk.new_task("Wait for the provider", lane="a"))
+        self.assertEqual(task["state"], "queued")
+        cases = (
+            ("model", "model", "does not know model", "provider_model", "model"),
+            ("credit", "credit", "credit balance too low", "provider_credit", "credit"),
+            ("login", "", "log in with", "provider_login", "rest"),
+            ("key", "", "saving a new key", "provider_save_key", "rest"),
+            ("reset", "reset", "reset time its error gave", "provider_rest", "rest"),
+            ("fixed", "fixed", "no reset time", "provider_rest", "rest"),
+            ("shared", "shared", "another desk found the usage limit", "provider_rest", "rest"),
+            ("credit", "shared", "another desk found it", "provider_credit", "credit"),
+        )
+        for kind, how, words, page_code, waiting_code in cases:
+            with self.subTest(kind=kind, how=how):
+                rests.rests_file().unlink(missing_ok=True)
+                write_json(desk.state_dir / "providers.json", {})
+                origin = other if how == "shared" else desk
+                error = "quota" if kind in ("reset", "fixed", "shared") else kind
+                reset = "resets at 2099-01-01T00:00:00Z" if kind == "reset" else ""
+                # The auth readers must work even when the diagnostic does not name the kind.
+                until = run.rest_provider(origin, origin.settings(), name, error, "provider error", reset)
+
+                state = desk.provider_state()[name]
+                minutes = s["cool_minutes"] if kind == "fixed" else None
+                self.assertEqual(rests.rest_kind(state), kind)
+                self.assertEqual(run.login_rest(state), kind in ("login", "key"))
+                problem = run.provider_problem(desk, s, name)
+                self.assertIn(words, problem)
+                message = page_messages.provider(problem, state, name, entry=s["providers"][name])
+                self.assertEqual(message["code"], page_code)
+
+                waiting = run.waiting_detail(desk, s, task, set())
+                self.assertEqual(waiting["waiting_code"], "lanes")
+                [lane] = waiting["waiting_values"]["reasons"]
+                self.assertEqual((lane["code"], lane["values"]["lane"]), ("providers", "a"))
+                [provider] = lane["values"]["providers"]
+                self.assertEqual((provider["code"], provider["text"]), (waiting_code, problem))
+                values = provider["values"]
+                self.assertEqual((values["provider"], values["until"], values["how"], values["minutes"]),
+                                 (name, until or 0, how, minutes))
+                if kind in ("login", "key"):
+                    self.assertEqual(values["problem_message"], message)
+
     def test_provider_rest_endings_on_an_entry_and_its_connection_peer(self):
         from hansa import page_messages, rests, run, views
         from hansa.desk import provider_entry

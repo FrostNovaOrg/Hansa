@@ -15,6 +15,16 @@ REST_HOWS = ("reset", "fixed", "shared", "credit", "model")
 REST_KINDS = (*REST_HOWS, "login", "key")
 
 
+def rest_fields(kind, reason, *, until=0, minutes=None, how=None) -> dict:
+    if how is None:
+        how = kind if kind in REST_HOWS else ""
+    return dict(cool_until=until, reason=reason, rest_how=how, rest_kind=kind, rest_minutes=minutes)
+
+
+def start_rest(desk, name, kind, reason, *, until=0, minutes=None, how=None, **also) -> None:
+    desk.set_provider_state(name, **rest_fields(kind, reason, until=until, minutes=minutes, how=how), **also)
+
+
 def ended_fields(*, credit=False, model=False) -> dict:
     fields = dict(cool_until=0, reason="", rest_how="", rest_kind="", rest_minutes=None)
     if credit:
@@ -153,10 +163,9 @@ def include(desk, states):
                 credit = 0  # this desk already rests its entries on this login itself (run.rest_provider)
             if credit or until > time.time():
                 if not st.get("credit_since") and (credit or until > st.get("cool_until", 0)):
-                    st.update(credit_since=credit, cool_until=until, shared_rest=True,
-                              reason="another desk found the usage limit", rest_how="shared",
-                              rest_kind="credit" if credit else "shared", rest_minutes=None,
-                              cool_since=since, cool_reset=reset,
+                    st.update(rest_fields("credit" if credit else "shared", "another desk found the usage limit",
+                                          until=until, how="shared"),
+                              credit_since=credit, shared_rest=True, cool_since=since, cool_reset=reset,
                               quota_probe_blocked=entry.get("quota_probe_blocked", False))
         except (OSError, ValueError):
             continue
