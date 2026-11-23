@@ -53,6 +53,7 @@ from pathlib import Path
 from . import account, disk, session_value, without_session
 from .desk import Desk, _above, event_record, lane_targets, mkdir_private, now, read_json, write_json
 from .run import alive, claude_bin, proc_cwd, proc_start, rethink_text, server_state, srt_needed, srt_record
+from .states import UNFINISHED, awaiting_review
 
 LIVE_SECONDS = 30  # a follower not seen for this long is not live (it polls every second or two)
 SEEN_EVERY = 10  # a feed that changes nothing else in the follower's record writes its seen this often
@@ -212,7 +213,7 @@ def task_line(desk: Desk, m: dict) -> str:
         count = len(m["verification_notes"])
         head += f" · kept {count} {'note' if count == 1 else 'notes'} (hansa gaps)"
     chk = m.get("check") or {}
-    if st == "done" and m.get("kind") != "verify":
+    if awaiting_review(m):
         from .views import check_interruption, merge_failure_reason
         mr = m.get("merge_check_result") or {}
         check_note = _quoted(desk, chk["note"]) if chk.get("note") else ""
@@ -308,7 +309,7 @@ def _item(desk: Desk, e: dict, me=None):
             return None
         if kind in ("task_finished", "task_checked"):
             from .run import is_verification_refusal, verification_takes_over
-            if m.get("verify_after") and (m.get("state") in ("queued", "running") or verification_takes_over(m)):
+            if m.get("verify_after") and (m.get("state") in UNFINISHED or verification_takes_over(m)):
                 return None
             # A refusal has its own completion event: an older event read during the error write
             # must not post the same line before that event arrives.
@@ -581,8 +582,7 @@ def waits_review(desk: Desk, tid) -> bool:
         v = verification(desk, m)
     except SystemExit:  # its verification folder is gone
         v = None
-    return (m.get("state") == "done" and m.get("kind") != "verify" and not verification_due(m)
-            and not (v and v["state"] in ("queued", "running")))
+    return awaiting_review(m) and not verification_due(m) and not (v and v["state"] in UNFINISHED)
 
 
 def _srt_ran(desk: Desk):

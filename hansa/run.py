@@ -41,7 +41,7 @@ from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TI
 from .desk import _one_look, lane_env as checked_env
 from .rests import REST_KINDS, rest_kind
 from .srt_output import protected
-from .states import lane_occupied, occupied_lane
+from .states import UNFINISHED, lane_occupied, merge_check_running, occupied_lane
 
 SRT_OUTPUT = shlex.join(protected([]))
 
@@ -1099,7 +1099,7 @@ def hold(desk: Desk, tid: str, lane_name: str, why: str, part: str = "", kind: s
     told once for each lane and reason until a passing sandbox try clears the hold."""
     why = desk.redact(why)[:600]
     held = {"why": why, "part": part, "kind": kind, "lane": lane_name, "at": now()}
-    desk.change(tid, lambda m: None if m["state"] not in ("queued", "running") else
+    desk.change(tid, lambda m: None if m["state"] not in UNFINISHED else
                 {"state": "cancelled", "phase": "", "error": "cancelled before it started", "finished": now()}
                 if m.get("cancel") else
                 {"state": "queued", "phase": "", "pid": None, "pid_start": "", "held": held,
@@ -1116,7 +1116,7 @@ def start_hold(desk: Desk, tid: str, lane_name: str, e: LaneCannotStart, lanes=(
     coordinator is told once for each lane and reason (notify, the event start_held)."""
     why = desk.redact(str(e))[:600]
     held = {"why": why, "part": "", "kind": "", "cause": e.cause, "lane": lane_name, "at": now()}
-    desk.change(tid, lambda m: None if m["state"] not in ("queued", "running") else
+    desk.change(tid, lambda m: None if m["state"] not in UNFINISHED else
                 {"state": "cancelled", "phase": "", "error": "cancelled before it started", "finished": now()}
                 if m.get("cancel") else
                 {"state": "queued", "phase": "", "pid": None, "pid_start": "", "held": held, "error": why})
@@ -4956,7 +4956,7 @@ def not_started(desk: Desk, tid: str, e: Exception) -> None:
     """Record why a task could not start; one cancelled meanwhile stays cancelled."""
     machine = isinstance(e, SrtCannotRun)  # the lane's setup could not run: not the task's doing
     why = desk.redact(f"could not start: the lane's setup could not run: {e}" if machine else f"could not start: {e}")[:600]
-    desk.change(tid, lambda m: None if m["state"] not in ("queued", "running") else
+    desk.change(tid, lambda m: None if m["state"] not in UNFINISHED else
                 {"state": "cancelled", "phase": "", "error": "cancelled before it started", "finished": now()}
                 if m.get("cancel") else {"state": "failed", "phase": "", "error": why, "finished": now(),
                                          "machine_problem": machine})
@@ -8714,8 +8714,7 @@ class Dispatcher:
         free = s["concurrency"] - sum(map(lane_occupied, tasks))
         # one merge check at a time per repository and base branch, in the order the merges were asked: one
         # that ran beside another would be checked on a base that the other's merge then moves
-        held = {merge_target(s, m.get("lane")) for m in tasks
-                if m["state"] == "merging" and (m.get("merge_check") or {}).get("phase") in ("starting", "running")}
+        held = {merge_target(s, m.get("lane")) for m in tasks if merge_check_running(m)}
         # and none, nor a merge, where a release runs: it sends out the commit the principal saw (one that runs
         # from a fixed checkout of that commit holds nothing)
         releasing = {r.get("repo") for r in releases(desk) if holds_repo(r)}

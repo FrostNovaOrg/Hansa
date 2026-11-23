@@ -29,12 +29,13 @@ from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model
 from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO_SUBMODULES,
                   HOLDING_VERDICTS, repo_gone_text, VERIFY_END, VERIFY_TASK, Dispatcher, base_moved, blocked_held, blocked_line, blocked_next, branch_holds, check_provider, close_verification, conflict_advice,
                   conflict_places, conflicted_files, finish_merge_check, rounds_of, git, identity_env, keys_in_change, lane_holder,
-                  lane_identity, lane_occupied, occupied_lane, merge_lane, merge_check_lane,
+                  lane_identity, merge_lane, merge_check_lane,
                   MARKERS_ON_PURPOSE, beat, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, merge_needs_check, merge_target,
                   not_looking, own_merge_check, proc_start, provider_env, pulse,
                   quiet_text, read_try, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, tried_lanes, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_in_merge, words_text, write_try,
                   merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, task_base_problem,
                   is_local, mac_loopback_listeners, worktree_git_settings)
+from .states import IN_PROGRESS, REPLACEABLE, UNFINISHED, awaiting_review, lane_occupied, occupied_lane
 
 CARD = Path(__file__).with_name("card.md")
 DOCS = Path(__file__).resolve().parent.parent / "docs"  # where hansa help TOPIC reads; an install may leave it out
@@ -1249,7 +1250,7 @@ def _mergeable(desk: Desk, a):
         desk.event("merge_forbidden", task=a.id, found=len(words))
         raise SystemExit(f"hansa: {words_text(desk, a.id, words)}. Nothing was merged")
     v = views.verification(desk, m, latest=True)
-    if v and v["state"] in ("queued", "running"):
+    if v and v["state"] in UNFINISHED:
         raise SystemExit(f"hansa: {v['task']} is still verifying {a.id}; nothing was merged. {_wait_for(desk, v['task'])}")
     v = views.verification(desk, m)
     touched, listing = _release_files_touched(repo, m, desk.settings())
@@ -1323,7 +1324,7 @@ def _retry(desk: Desk, a) -> None:
     if m["state"] == "replaced":
         latest = _latest_replacement(desk, m) if m.get("replaced_by") else None
         raise SystemExit(f"hansa: {a.id} was already replaced by {latest}; send that one back instead")
-    if m["state"] in ("queued", "running", "merging"):
+    if m["state"] in IN_PROGRESS:
         raise SystemExit(f"hansa: {a.id} is {m['state']}; a follow-up is for a task that has ended. "
                          f"{_wait_for(desk, a.id)}, or cancel it first (hansa cancel {a.id})")
     if a.update and a.fresh:
@@ -1425,7 +1426,7 @@ def _retry(desk: Desk, a) -> None:
         opts["fresh"] = True
     tid = desk.new_task(text, attach=a.attach, attachments_from=a.id, **opts)
     write_text(desk.tasks_dir / tid / NOTE_FILE, desk.redact(note) + "\n")  # later rounds quote it
-    if m["state"] in ("done", "failed", "cancelled", "blocked"):  # one replacement carries unmerged work on
+    if m["state"] in REPLACEABLE:  # one replacement carries unmerged work on
         desk.update(a.id, state="replaced", replaced_by=tid, ended_as=m["state"])
         close_verification(desk, m, f"closed: {a.id} was replaced by {tid}")
     if a.model:
@@ -1465,7 +1466,7 @@ def _follow_up_start(desk: Desk, m: dict) -> str:
             how = state + f", verified by {vid} (verdict: {verification['verdict']})"
         else:
             stopped = (verification["state"] == "cancelled" or verification.get("cancel")
-                       or verification["state"] in ("queued", "running") and state != "merged")
+                       or verification["state"] in UNFINISHED and state != "merged")
             how = state + f", verification {vid} " + ("stopped before a verdict" if stopped else "without a verdict")
         f = desk.tasks_dir / r["id"] / NOTE_FILE
         if not r.get("parent"):
@@ -1494,7 +1495,7 @@ def cmd_cancel(a):
                     and not m.get("attempts") and not m.get("head")):
                 parent = desk.meta(m["parent"])
                 if (parent["state"] == "replaced" and parent.get("replaced_by") == a.id
-                        and parent.get("ended_as") in ("done", "failed", "cancelled", "blocked")):
+                        and parent.get("ended_as") in REPLACEABLE):
                     restored = parent
             desk.update(a.id, state="cancelled", error="cancelled before it started", finished=now(), cancel_by=by,
                         **({"restored_parent": restored["id"]} if restored else {}))
@@ -1636,7 +1637,7 @@ def queue_verification(desk: Desk, tid: str, *, lane="", effort="", note="", ses
                          + ("" if m.get("commits") else ", with nothing to merge"))
     _refuse_verification_held(desk, m, f"verifying {tid} again")
     v = views.verification(desk, m, latest=True)
-    if v and v["state"] in ("queued", "running"):
+    if v and v["state"] in UNFINISHED:
         raise SystemExit(f"hansa: {v['task']} is already verifying {tid}")
     target, lane = lane, m.get("lane", "")
     s = desk.settings()
@@ -1833,8 +1834,8 @@ def cmd_wait(a):
     """Return when a watched task stops running or time is up.
     Meant to run in the background, so the session is told when there is something to look at."""
     desk = Desk.find(a.desk)
-    live = lambda t: desk.meta(t)["state"] in ("queued", "running", "merging")  # noqa: E731
-    watch = sorted(set(a.ids)) or sorted(m["id"] for m in desk.tasks() if m["state"] in ("queued", "running", "merging"))
+    live = lambda t: desk.meta(t)["state"] in IN_PROGRESS  # noqa: E731
+    watch = sorted(set(a.ids)) or sorted(m["id"] for m in desk.tasks() if m["state"] in IN_PROGRESS)
     done_already = [t for t in watch if not live(t)]
     if not done_already and not any(map(live, watch)):
         print("nothing is queued or running: nothing to wait for")
@@ -3761,7 +3762,7 @@ def _lane_remove(desk: Desk, a, s: dict, new: dict) -> None:
                          "one. Nothing was changed")
     what = f"lane {name}" if known else f"lane {name}, which is gone,"
     tasks = [m for m in desk.tasks() if m.get("lane") == name or (lane_occupied(m) and occupied_lane(m) == name)]
-    busy = [m["id"] for m in tasks if m["state"] in ("queued", "running", "merging")]
+    busy = [m["id"] for m in tasks if m["state"] in IN_PROGRESS]
     if busy:
         raise SystemExit(f"hansa: {what} still has {', '.join(busy)} queued or running; nothing was "
                          f"changed. Wait for them (hansa wait) or cancel them first")
@@ -3771,7 +3772,7 @@ def _lane_remove(desk: Desk, a, s: dict, new: dict) -> None:
         raise SystemExit(f"hansa: {what} still has {', '.join(waiting)} waiting for its worker's process to be "
                          f"known gone; nothing was changed. Wait for hansa serve to find it gone")
     # merging a finished task needs its lane's repo and base
-    review = [m["id"] for m in tasks if m["state"] == "done" and m.get("kind") != "verify"]
+    review = [m["id"] for m in tasks if awaiting_review(m)]
     if review:
         raise SystemExit(f"hansa: {what} still has {', '.join(review)} finished and waiting for review; "
                          f"nothing was changed. Merging needs the lane: clear them first with hansa merge "

@@ -74849,6 +74849,50 @@ class TaskStatesTest(unittest.TestCase):
             self.assertEqual(counts["review"], sum(m["state"] in states.REVIEW for m in work))
             self.assertEqual(menu.busy_counts(desk)["merge"], sum(map(states.merge_check_running, tasks)))
 
+    def test_review_rule_agrees_across_notifications_and_lane_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "project"
+            sh("git", "init", "-q", "-b", "main", str(repo), cwd=tmp)
+            sh("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+               "commit", "-qm", "Initial commit", "--allow-empty", cwd=repo)
+            sh("git", "branch", "dev", cwd=repo)
+            desk = init_desk(Path(tmp) / "desk", str(repo))
+            tid = desk.new_task("Finished work", lane="a", state="done")
+            vid = desk.new_task("Finished verification", lane="a", state="done", kind="verify",
+                                parent=tid, verdict="holds")
+            desk.update(tid, verify=vid)
+
+            with self.subTest(output="notify.waits_review"):
+                self.assertTrue(notify.waits_review(desk, tid))
+                self.assertFalse(notify.waits_review(desk, vid))
+            with self.subTest(output="notify.task_line"):
+                self.assertIn("(no changes)", notify.task_line(desk, desk.meta(tid)))
+                line = notify.task_line(desk, desk.meta(vid))
+                self.assertIn("verdict: holds", line)
+                self.assertNotIn("(no changes)", line)
+
+            lane = ["--desk", str(desk.root), "lane"]
+            with self.subTest(output="lane remove refusal"):
+                with self.assertRaises(SystemExit) as refused:
+                    main([*lane, "remove", "a"])
+                self.assertIn(f"still has {tid} finished and waiting for review", str(refused.exception))
+                self.assertNotIn(vid, str(refused.exception))
+            with self.subTest(output="lane base change refusal"):
+                with self.assertRaises(SystemExit) as refused:
+                    main([*lane, "set", "a", "base", "dev"])
+                self.assertIn(f"cannot change base while {tid} is", str(refused.exception))
+                self.assertNotIn(vid, str(refused.exception))
+
+            desk.update(tid, state="cancelled")
+            with self.subTest(output="lane base change with a finished verification"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    main([*lane, "set", "a", "base", "dev"])
+                self.assertEqual(desk.settings()["lanes"]["a"]["base"], "dev")
+            with self.subTest(output="lane removal with a finished verification"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    main([*lane, "remove", "a"])
+                self.assertNotIn("a", desk.settings()["lanes"])
+
 
 from tests.test_menu import MenuTest  # noqa: E402 - included in the lane's existing test entry point
 from tests.test_doctor import DoctorTest  # noqa: E402 - installation checks in the lane's test entry point
