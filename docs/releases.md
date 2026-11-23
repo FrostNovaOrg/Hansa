@@ -138,7 +138,8 @@ form still counts.
 ### How a one-time code is sent
 
 The code travels only
-to the principal's alert command and enabled Bark entries that encrypt: the queue holds the release ID,
+to the principal's alert command, while the files it names are as the page saved them, and enabled
+Bark entries that encrypt (see Alerts): the queue holds the release ID,
 request time and text without a code. Immediately before the channels start, hansa checks that the
 same request still waits, makes one code per release in that batch for all eligible channels, and rebuilds
 its text in memory. Re-asking after a void gets a new release ID; an old alert
@@ -209,7 +210,8 @@ are read and scanned for forbidden words without holding the desk, each
 commit's own change once (a merge's: only what it adds beyond its parents,
 git's `--cc`), and recorded only if they are still what goes out; hansa
 serve checks again at the start only when the commit, the starting point,
-the words or the command changed.
+the words or their exceptions, the mailbox rule or its allowlist, or the
+target's command or watch command changed.
 
 ### After the answer: the outcome and the next target
 

@@ -1091,10 +1091,9 @@ again in **Settings → Alerts**. See
 refusal cases and what a repair removes.
 
 Every enabled entry with an address receives each gathered batch, even with the
-alert command blank. Sends run independently. One-time release codes go to the
-alert command and to Bark entries that encrypt, inside the ciphertext only; other push entries ask for an
-answer on the page, which is always available.
-See [alerts](releases.md#alerts) for gathering, deadlines, levels and failure
+alert command blank. Sends run independently. See
+[which channels carry one-time release codes](releases.md#which-channels-carry-one-time-release-codes),
+[alerts](releases.md#alerts) for gathering, deadlines, levels and failure
 records, and the [service guide](push-services.md) for what leaves this machine
 and who can read it.
 
@@ -2083,7 +2082,7 @@ Which session hears what: a task or request goes to the session that made it
 that session has a follower; otherwise to every session hansa posts to, as do
 desk-wide events. A queued task cancelled or a finished task closed (`hansa cancel`,
 `hansa close`) is posted like a task that ended, but not to the session whose command
-made it. A session started with `hansa coordinator` is posted to by itself;
+made it. A session started with `hansa coordinator` or `hansa up` is posted to by itself;
 any other session runs `hansa notify on` once (`hansa notify off` stops it).
 `hansa notify` lists the sessions hansa posts to, and `hansa explain notify`
 says all of this.

@@ -254,9 +254,10 @@ class DocsTest(unittest.TestCase):
             example = re.search(r"for example, `([^`]+)`", text)[1]
             self.assertRegex(example, r"0 not on remote mirror,\s*3 not on remote public")
 
-    def test_concepts_close_includes_finished_and_failed_tasks_and_verifications(self):
-        for name, words in (("concepts.md", ("finished or failed", "task or verification", "without merging")),
-                            ("zh-CN/concepts.md", ("已完成或失败", "任务或核验", "不合并"))):
+    def test_concepts_close_includes_finished_failed_and_blocked_tasks_and_verifications(self):
+        for name, words in (("concepts.md", ("finished, failed or blocked", "task or verification", "without merging",
+                                             "once its to-do is closed")),
+                            ("zh-CN/concepts.md", ("已完成、失败或已拦下", "任务或核验", "不合并", "待办关闭后"))):
             with self.subTest(name=name):
                 text = (ROOT / "docs" / name).read_text(encoding="utf-8")
                 row = next(line for line in text.splitlines() if "`hansa close ID`" in line)

@@ -105,8 +105,8 @@ More: [The desk: files, keys and notes](desk.md).
 
 ## Everyday commands
 
-The coordinator runs these; you can too. Every coordinator command is in
-[`hansa/card.md`](../hansa/card.md), which `hansa help card` prints. `hansa help`
+The coordinator runs these; you can too. Every coordinator command but `bench` and
+`doctor` is in [`hansa/card.md`](../hansa/card.md), which `hansa help card` prints. `hansa help`
 lists commands and topics, and `hansa help <topic>` prints one from `docs/`. A
 relative link in a topic prints as its words and where to read the section, so
 it can be followed in a terminal: `hansa help TOPIC` when a topic prints that
@@ -124,7 +124,7 @@ section, else the file under `docs/` and its heading.
 | `hansa verify ID` | Have a worker run a finished task's change to see whether it holds; the verification itself is never merged. Verifying the same task again goes on in the earlier verification's conversation where it can (`--lane L`: other eyes, in a new one) |
 | `hansa merge ID` | Merge a finished task into its lane's base branch |
 | `hansa retry ID "<what to change>"` | Queue a follow-up on top of the earlier task, going on in its conversation where it can (`--fresh`: from the base, in a new conversation; `--update`: with the base merged in) |
-| `hansa cancel ID`, `hansa close ID` | Stop queued, running or merging work; close a finished or failed task or verification without merging |
+| `hansa cancel ID`, `hansa close ID` | Stop queued, running or merging work; close a finished, failed or blocked task or verification without merging (a blocked one once its to-do is closed) |
 | `hansa release L [TARGET] ["<note>"]` | Ask for a release of lane L's base branch; it runs after the principal's yes (a target ticked to go out without asking needs none) |
 | `hansa release yes\|no ID CODE` | Pass on the principal's answer to a release, given in the conversation with their alert's one-time code |
 | `hansa lane ...`, `hansa concurrency [N]` | List, add, change or remove lanes; how many tasks run at once |
