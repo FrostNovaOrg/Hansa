@@ -15,6 +15,19 @@ REST_HOWS = ("reset", "fixed", "shared", "credit", "model")
 REST_KINDS = (*REST_HOWS, "login", "key")
 
 
+def ended_fields(*, credit=False, model=False) -> dict:
+    fields = dict(cool_until=0, reason="", rest_how="", rest_kind="", rest_minutes=None)
+    if credit:
+        fields.update(credit_since=0, credit_plan="")
+    if model:
+        fields.update(model_since=0, model_unknown="")
+    return fields
+
+
+def end_rest(desk, name, *, credit=False, model=False, **also) -> None:
+    desk.set_provider_state(name, **ended_fields(credit=credit, model=model), **also)
+
+
 def rest_kind(state: dict) -> str:
     """Read the saved kind, recognizing old records from before it was stored separately."""
     if "rest_kind" in state:
@@ -131,7 +144,7 @@ def include(desk, states):
             if (cool_cleared and entry.get("model") in (None, fingerprint(p["model"]))
                     and st.get("rest_how") in ("fixed", "reset") and not st.get("credit_since")
                     and st.get("cool_since", 0) <= cool_cleared):
-                st.update(cool_until=0, reason="", rest_how="", rest_kind="", rest_minutes=None)
+                st.update(ended_fields())
             own_desk = entry.get("source") == fingerprint(str(desk.root))
             own_provider = own_desk and entry.get("provider") in (None, fingerprint(name))
             if own_provider or st.get("quota_checked") == fingerprint([key, since]):

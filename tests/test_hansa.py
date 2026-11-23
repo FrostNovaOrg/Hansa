@@ -24445,6 +24445,22 @@ def save():'''))
         self.desk.write_key("claude", "sk-corrected-model-key", by="page")
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), "")
 
+    def test_page_model_change_keeps_the_credit_rest_reason_and_kind(self):
+        from hansa import run
+        s = self.desk.settings()
+        run.rest_provider(self.desk, s, "claude", "model", "unknown model")
+        self.assertTrue(self.desk.provider_state()["claude"]["model_since"])
+        run.rest_provider(self.desk, s, "claude", "credit", run.CREDIT_LOW)
+        before = self.desk.provider_state()["claude"]
+        self.assertGreater(before["credit_since"], 0)
+        self.assertEqual((before["reason"], before["rest_kind"]), (run.CREDIT_LOW, "credit"))
+
+        self.assertTrue(self.page_save(lambda s: s["providers"]["claude"].update(model="sonnet"))["ok"])
+        after = self.desk.provider_state()["claude"]
+        self.assertEqual((after["model_since"], after["model_unknown"]), (0, ""))
+        for key in ("credit_since", "reason", "rest_kind"):
+            self.assertEqual(after[key], before[key])
+
     def test_unknown_model_page_check_and_key_routes(self):
         why = unix_sockets_refused()
         if why:
@@ -26008,6 +26024,102 @@ def save():'''))
                 states = self.desk.provider_state()
                 for name in ("kimi", "kimi-two") if kind in ("login", "key", "credit") else ("kimi",):
                     self.assertEqual(states[name].get("rest_kind"), expected)
+
+    def test_provider_rest_endings_on_an_entry_and_its_connection_peer(self):
+        from hansa import page_messages, rests, run, views
+        from hansa.desk import provider_entry
+        from hansa.web import _top_up_provider
+
+        desk = self.desk
+        owner, peer = "kimi", "kimi-two"
+        s = self.connection_settings()
+        s["providers"][peer]["model"] = s["providers"][owner]["model"]
+        self.assertEqual(desk.save_settings(s), [])
+        key = desk.read_key(owner)
+        other = init_desk(self.tmp / "rest-ending-desk", str(self.repo), "a")
+        other_settings = other.settings()
+        other_settings["providers"][owner] = s["providers"][owner]
+        self.assertEqual(other.save_settings(other_settings), [])
+        other.write_key(owner, key)
+        path = desk.state_dir / "providers.json"
+        at = time.time()
+        until = at + 3600
+
+        def check(target):
+            self.assertTrue(run.check_provider(target, owner)["ok"])
+
+        def shared_check():
+            rests.record(desk, owner, cool_since=at, cool_until=until)
+            check(other)
+
+        def top_up():
+            self.assertEqual(_top_up_provider(desk, owner), {"ok": True})
+
+        def change_model():
+            self.assertTrue(self.page_save(lambda s: s["providers"][owner].update(model="k4"))["ok"])
+
+        kinds = {
+            "reset": ("provider_rest", "usage limit", dict(cool_until=until, rest_how="reset")),
+            "fixed": ("provider_rest", "usage limit", dict(cool_until=until, rest_how="fixed", rest_minutes=30)),
+            "credit": ("provider_credit", "plan is upgraded", dict(credit_since=at, credit_plan="plan required",
+                                                                   rest_how="credit", reason=run.CREDIT_LOW)),
+            "model": ("provider_model", "does not know model", dict(model_since=at, model_unknown="k2",
+                                                                      rest_how="model")),
+            "login": ("provider_save_key", "not logged in", dict(cool_until=until, reason="not logged in")),
+            "key": ("provider_save_key", "key rejected", dict(cool_until=until, reason="key rejected")),
+        }
+        auth = {"login", "key"}
+        all_kinds = set(kinds)
+        endings = (
+            ("new key", lambda: desk.write_key(owner, "sk-kimi-replacement-key", by="page"), all_kinds, auth | {"credit"}),
+            ("top up", top_up, {"credit"}, {"credit"}),
+            ("clear login peers", lambda: run.clear_login_rests(desk, s, owner), set(), auth),
+            ("check", lambda: check(desk), all_kinds - {"credit"}, auth),
+            ("shared usage clear", shared_check, {"reset", "fixed"}, {"reset", "fixed"}),
+            ("page model", change_model, {"model"}, set()),
+        )
+        for action, end, owner_ends, peer_ends in endings:
+            for kind, (code, words, fields) in kinds.items():
+                with self.subTest(action=action, kind=kind):
+                    rests.rests_file().unlink(missing_ok=True)
+                    if desk.read_key(owner) != key:
+                        desk.write_key(owner, key)
+                    if action == "page model":
+                        self.assertEqual(desk.save_settings(s), [])
+                    rest = {"cool_since": at, "cool_until": 0, "reason": words, "rest_kind": kind,
+                            "rest_how": "", "rest_minutes": None, **fields}
+                    write_json(path, {owner: rest, peer: rest})
+
+                    end()
+                    current = desk.settings()
+                    states = desk.provider_state()
+                    rows = {row["name"]: row for row in views.status(desk)["providers"]}
+                    for name, ends in ((owner, owner_ends), (peer, peer_ends)):
+                        with self.subTest(provider=name):
+                            state = states[name]
+                            problem = run.provider_problem(desk, current, name)
+                            message = page_messages.provider(problem, state, name, entry=provider_entry(current, name))
+                            self.assertEqual((rows[name]["problem"], rows[name]["problem_message"]), (problem, message))
+                            if kind in ends:
+                                self.assertEqual((problem, message["code"]), ("", "unknown"))
+                                if action == "page model":
+                                    self.assertEqual((state["model_since"], state["model_unknown"]), (0, ""))
+                                    self.assertEqual(state["rest_kind"], kind)
+                                else:
+                                    self.assertEqual((state["cool_until"], state["reason"], state["rest_kind"]),
+                                                     (0, "", ""))
+                                    if action != "check" or name == peer:
+                                        self.assertEqual((state["rest_how"], state["rest_minutes"]), ("", None))
+                                    if kind == "credit":
+                                        self.assertEqual((state["credit_since"], state["credit_plan"]), (0, ""))
+                                    if kind == "model":
+                                        self.assertEqual((state["model_since"], state["model_unknown"]), (0, ""))
+                            else:
+                                self.assertIn(words, problem)
+                                self.assertEqual(message["code"], code)
+                                self.assertEqual({k: state[k] for k in rest}, rest)
+                    if action == "shared usage clear":
+                        self.assertEqual(read_json(path), {owner: rest, peer: rest})
 
     def test_auth_rest_readers_prefer_the_saved_kind_and_accept_old_records(self):
         from hansa import run
