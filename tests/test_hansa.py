@@ -45628,6 +45628,130 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             self.assertIn("1 of 1 running" if language == "en" else "1/1", text)
             self.assertIn("hansa concurrency", text)
 
+    def test_waiting_task_status_agrees_with_dispatch(self):
+        from hansa import run
+        cases = (
+            ("ready", "ready", None),
+            ("missing_lane", "lanes", "missing_lane"),
+            ("after_lane", "lanes", "after_lane"),
+            ("merge_lane", "lanes", "merge_lane"),
+            ("verify_lane", "lanes", "verify_lane"),
+            ("providers", "lanes", "providers"),
+            ("start", "lanes", "start"),
+            ("sandbox", "lanes", "sandbox"),
+            ("busy", "lanes", "busy"),
+            ("slot", "slot", None),
+            ("paused", "paused", None),
+            ("start+busy", "lanes", "start"),
+            ("recovered_start+busy", "lanes", "start"),
+            ("sandbox+start", "lanes", "start"),
+            ("busy+providers", "lanes", "busy"),
+        )
+        refuse = self.tmp / "refuse-waiting-sandbox"
+        self.refusing_srt(f"os.path.exists({str(refuse)!r}) and settings['filesystem']['denyRead']")
+
+        def reap_workers(dispatcher):
+            for proc in dispatcher.procs.values():
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    raise
+
+        for case, code, lane_code in cases:
+            with self.subTest(case=case), contextlib.ExitStack() as cleanup:
+                conditions = set(case.split("+"))
+                folder = self.tmp / case.replace("+", "-")
+                repo = folder / "repo"
+                shutil.copytree(self.repo, repo)
+                desk = init_desk(folder / "desk", str(repo), "a")
+                settings = desk.settings()
+                lane = "a"
+                if conditions & {"merge_lane", "verify_lane", "slot"}:
+                    settings["lanes"]["b"] = dict(settings["lanes"]["a"])
+                if case == "merge_lane":
+                    settings["lanes"]["b"]["merge_lane"] = True
+                    lane = "b"
+                if case == "verify_lane":
+                    settings["lanes"]["b"]["verify_for"] = ["a"]
+                    lane = "b"
+                if "busy" in conditions:
+                    settings["concurrency"] = 2  # the busy lane leaves a concurrency slot free
+                if "providers" in conditions:
+                    settings["providers"]["backup"] = dict(settings["providers"]["claude"])
+                    settings["lanes"][lane]["providers"] = ["claude", "backup"]
+                self.assertEqual(desk.save_settings(settings), [])
+
+                if case == "after_lane":
+                    first = desk.new_task("Prerequisite", lane=lane)
+                    desk.update(first, state="merged")
+                    tid = desk.new_task("Queued", lane=lane, after=[first])
+                    settings["lanes"][lane]["base"] = "other"
+                    self.assertEqual(desk.save_settings(settings), [])
+                elif case in ("merge_lane", "verify_lane"):
+                    # Queueing and settings saves reject new work on these lane roles. Exercise a stale record.
+                    tid = desk.new_task("Queued")
+                    desk.update(tid, lane=lane)
+                else:
+                    tid = desk.new_task("Queued", lane=lane)
+                if case == "missing_lane":
+                    del settings["lanes"][lane]
+                    self.assertEqual(desk.save_settings(settings), [])
+
+                dispatcher = Dispatcher(desk)
+                cleanup.callback(run.remove_sandbox_tmp, desk, tid, take_pictures=False)
+                cleanup.callback(reap_workers, dispatcher)
+                if "sandbox" in conditions:
+                    refuse.touch()
+                    cleanup.callback(refuse.unlink)
+                    dispatcher.tick()  # fail a real sandbox try through the stand-in srt
+                    self.assertIn("work", run.sandbox_held(desk)[lane])
+                if "start" in conditions:
+                    moved = repo.rename(repo.with_name("repo-moved"))
+                    cleanup.callback(moved.rename, repo)
+                if conditions & {"start", "recovered_start"}:
+                    # For recovered_start, the saved hold remains and the repository is already back.
+                    run.start_hold(desk, tid, lane, run.LaneCannotStart(f"its repository folder {repo} is gone", "repo"))
+                if "providers" in conditions:
+                    for provider in settings["lanes"][lane]["providers"]:
+                        desk.set_provider_state(provider, cool_until=now() + 600, reason="taking a rest")
+                if "busy" in conditions or case == "slot":
+                    other = desk.new_task("Occupying a lane", lane="a" if "busy" in conditions else "b")
+                    desk.update(other, state="running", started=now())
+                    cleanup.enter_context(unittest.mock.patch.object(run, "alive", return_value=True))
+                if case == "paused":
+                    desk.pause("Paused for this test")
+
+                [waiting] = views.status(desk)["queued"]
+                self.assertEqual(waiting["id"], tid)
+                shown = views.show_text(desk, tid)
+                holds = run.sandbox_held(desk)
+                with unittest.mock.patch.object(dispatcher, "sandbox_waits", wraps=dispatcher.sandbox_waits) as sandbox, \
+                        unittest.mock.patch.object(dispatcher, "start_waits", wraps=dispatcher.start_waits) as start:
+                    dispatcher.tick()
+
+                said = waiting["waiting_code"]
+                should_start = said == "ready"
+                self.assertEqual((desk.meta(tid)["state"], tid in dispatcher.procs),
+                                 ("running" if should_start else "queued", should_start), waiting)
+                self.assertIn(said, run.WAITING_CODES)
+                self.assertEqual(said, code)
+                reasons = waiting["waiting_values"].get("reasons", [])
+                self.assertEqual([reason["code"] for reason in reasons], [lane_code] if lane_code else [])
+                if lane_code:
+                    self.assertIn(lane_code, run.WAITING_LANE_CODES)
+                if lane_code == "providers":
+                    self.assertIn("rest", run.WAITING_PROVIDER_CODES)
+                    self.assertEqual([(p["values"]["provider"], p["code"]) for p in reasons[0]["values"]["providers"]],
+                                     [("claude", "rest"), ("backup", "rest")])
+                self.assertIn(f"waits: {waiting['waiting']}", shown.splitlines())
+                if case in ("start+busy", "recovered_start+busy", "sandbox+start"):
+                    self.assertEqual(run.sandbox_held(desk), holds)
+                    start.assert_not_called()
+                if case == "sandbox+start":
+                    sandbox.assert_called_once_with(lane, settings)
+
     def test_waiting_own_lane_merge_slot_in_status_and_reply(self):
         self.hansa("lane", "add", "b", "--like", "a")
         tid = self.desk.new_task("Add hello.txt", lane="a")
