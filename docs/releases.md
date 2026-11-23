@@ -694,7 +694,11 @@ alert command. Supported services are Bark, ntfy, Gotify, PushDeer, Server酱
 (WeChat), WeCom, DingTalk, Feishu/Lark, Telegram, Discord, Slack and a chosen
 JSON webhook. See
 [push setup, privacy, levels, limits and error codes](push-services.md)
-(`hansa help push-services`) for what to paste from each app. To add a push address:
+(`hansa help push-services`) for what to paste from each app.
+
+### Adding a push address
+
+To add a push address:
 
 1. Open **Settings → Alerts → Push addresses → Add an address** on the page.
 2. Paste the whole address from your push app or service. Leave **Recognize it**
@@ -705,6 +709,8 @@ JSON webhook. See
 4. Press **Send a test push** on the entry. It sends even while off, and its
    last result shows sent with the time, or what went wrong.
 
+### Setting up Bark, and encrypting its pushes
+
 For Bark, install and open the Bark app on your iPhone. Copy the whole address
 shown on the Bark app's home screen and paste it into **Add an address**.
 A copied command such as
@@ -713,6 +719,7 @@ also works when the pasted text contains exactly one HTTPS address. Hansa
 retains only the server and device key, dropping example text after the key
 and Bark's query parameters.
 If a self-hosted address cannot be recognized, choose **Bark** and save again.
+
 For encryption, choose **AES-128**, **AES-192** or **AES-256**, mode **CBC**, in
 Bark's encryption settings. Choose **Bark** on hansa's page and paste the same
 16, 24 or 32 character ASCII key into **Encryption key (optional)**, or paste
@@ -723,19 +730,28 @@ encrypted test explains that **Decryption Failed** means the two keys differ.
 The page, `hansa status` and `hansa explain` mark the saved entry **encrypted**.
 See [the Bark guide](push-services.md#bark) for setup and privacy.
 
+### Changing, switching off or removing an address
+
 To replace an address or extra secret, paste the new value into the saved
 entry; leave either field empty to keep its saved value. Switch off, rename
 or remove entries, then **Save settings**. Only the principal changes addresses.
+
+### Where addresses and keys are kept
 
 Each address (and an encryption key, signing secret or access token when needed) is kept
 in a separate 0600 secret file under the desk's 0700 `secrets/` folder. Metadata
 alone enters settings; history records changes without credentials. The page
 and status show secret parts hidden.
 
+### Who can read an alert's text
+
 The desk's name and alert texts leave this machine for each address's service
 and, for phone apps, on to Apple's or Google's push service. Those services can
 read them unless Bark encryption is enabled; then Bark's server and Apple see
 ciphertext and routing information, without the desk name or alert text.
+
+### Which channels carry one-time release codes
+
 One-time release codes go to the alert command and to Bark entries that encrypt, inside the ciphertext
 only. Other push entries get code-free wording asking for an answer on the page. With no alert command
 or enabled Bark entry that encrypts, no code is made. The alert command gets codes only while each text
@@ -749,16 +765,22 @@ Removing an entry's encryption key makes later batches to it code-free. Its test
 carries a release code, even while a release waits. A key file edited by hand to a key the page would
 refuse makes the entry send nothing (`bad_key`) and carry no code.
 
+### How a batch goes to every channel
+
 Each gathered batch goes to every enabled entry with an address. A command
 needs a nonblank command line. Sends run side by side with independent deadlines
 and results. A slow or failed entry does not delay another's send, change its
 result, or send it a failure notice. With neither, nothing is queued.
 
+### Setting the alert command, and what alerts it is run for
+
 The principal may also set one
 alert command line on the page (Settings, Alerts), such as a script that
 sends a phone message; the page records that it saved it, and when. Only the
 page sets it: no `hansa` command sets, changes or clears it, and `hansa lane
-set` has nothing like it. `hansa serve` runs it when a release starts waiting
+set` has nothing like it.
+
+`hansa serve` runs it when a release starts waiting
 for the principal's yes (also when a ticked target's tick no longer holds and
 its release goes back to waiting), when a release ends (done, failed, void or
 forbidden), when the coordinator stops a release, when a to-do for the principal is recorded (`hansa ask`), when a
@@ -771,12 +793,16 @@ its own rounds have stopped for 15 minutes, and when what hansa posts to the coo
 which go to the coordinator. After a passing sandbox try clears a lane's hold, a later hold alerts again,
 including for the same reason.
 
+### Unknown-model and credit alerts
+
 An unknown-model rest sends an urgent `model` alert naming the provider and model, asking you to change
 its model in settings for a Codex provider, or its model or key on the page (**Settings, Providers**) for other kinds.
 Like a `credit` alert, it stays queued if the rest
 ends before delivery, and sends only from the desk that records the event; importing an account's shared
 credit rest sends no extra alert. Unknown-model rests themselves stay local to the desk. With no alert
 command or enabled push address, neither kind is queued.
+
+### Recovery notices after a problem alert
 
 After a `disk`, `sandbox` or `server_stuck` alert, recovery adds one passive line to the next gathered batch:
 free space is back over the floor and its margin, that lane's sandbox passes a try again, or `hansa serve`
@@ -785,15 +811,23 @@ It keeps the same alert kind; sandbox recovery is per lane. The beginning is rem
 and server restarts. A healthy look without an earlier queued alert sends no recovery; recovery while
 channels are off clears the notice without saving it for later. The coordinator's `turn_ok` recovery stays as below.
 
+### Next steps, Chinese wording, and who stopped a release
+
 The principal reads alerts on a phone and need not use a terminal, so a problem alert ends with a next step they
 can take, after `next:` (in Chinese `下一步：`). For `hansa serve` finishing no round, and for a lane held because its
 sandbox cannot start, it says what the trouble means and to tell the coordinator, which can find the cause with
 `hansa explain server`; the sandbox alert adds that the held runs start by themselves once a try of the sandbox
 passes, after a fix, as `hansa serve` starts again or the settings change. A command the principal runs names
-where: `hansa up` in a terminal on the desk's machine. In Chinese alerts hansa's own words are Chinese, while a task's
-title and a program's own message stay as they are, quoted: `其工作智能体的沙箱无法启动：「srt: …」`. A release stopped
+where: `hansa up` in a terminal on the desk's machine.
+
+In Chinese alerts hansa's own words are Chinese, while a task's
+title and a program's own message stay as they are, quoted: `其工作智能体的沙箱无法启动：「srt: …」`.
+
+A release stopped
 with `hansa release --stop` names who stopped it: the coordinator (from a Claude Code session, or with
 `HANSA_ROLE=coordinator`) or a command in a terminal; a stop recorded by an older hansa says a hansa command.
+
+### How the alert command runs, and the text it gets
 
 The command runs as the desk's account, outside the
 sandbox, in a temporary folder of its own under the desk's `secrets/alert-runs` (closed to the
@@ -805,7 +839,11 @@ out together)
 and the level in `HANSA_ALERT_LEVEL` (the highest in a batch; see
 [alert settings](desk.md#settings-on-the-web-page)), and the text on standard input: UTF-8, in the saved
 `alert_language` (`en` by default, or `zh`; set only by the principal beside the command), keys removed,
-within 1,000 characters. A long batch shortens the explanation before each alert's final next step,
+within 1,000 characters.
+
+### How a long batch is shortened
+
+A long batch shortens the explanation before each alert's final next step,
 keeping the step whole and marking omitted text with `…`, only if at least 20 characters of the
 alert's start also fit. Otherwise the alert keeps the existing cut from the end. Code-bearing alerts also keep that
 cut, so codes stay in their original position. Urgent alerts come first, and the header counts the whole batch.
@@ -813,22 +851,33 @@ Short alerts use only the room they need; longer alerts share what remains. When
 fall below 60 characters of alert text (excluding `- ` and the newline), the batch shows as many
 alerts as fit at that minimum, or their full length if shorter, in the same order. Its last line counts
 the rest and names `hansa status`, in the saved alert language. The hourly cap and its held-back
-count are unchanged. A release's text names its lane and target;
+count are unchanged.
+
+### How an alert names a release, the desk and a to-do
+
+A release's text names its lane and target;
 its description, as kept when asked, follows the request, code and instructions, or the result. Alerts use the
 [desk name saved by the principal](desk.md#settings-on-the-web-page), as the
 page title does: `[hansa] desk NAME: ...`. With no name set, they use the last
 two folders of its path: `shop/desk` for `/work/shop/desk`, or `desk` for `/desk`.
 Spaces and non-ASCII letters stay as they are. Desks with the same saved name,
 or the same folders when unnamed, have the same alert name.
+
 A new to-do reads `to-do #N for you: <text>`; the principal
 answers in the conversation. When the gathered alerts go out, to-dos already
 closed are left out. If nothing remains, neither channel sends. Closing a to-do
 after its alert went out sends nothing more.
 
+### Choosing the alert language
+
 The page prefills an unsaved `alert_language` from its own language; alerts stay
 English until the principal saves that choice. Settings history records changes.
 Other values are refused on save; an invalid file value reads as `en`.
-A saved choice also applies to alerts still gathering. Each queued alert has a
+A saved choice also applies to alerts still gathering.
+
+### Alert levels, and what each service does with them
+
+Each queued alert has a
 level, and `HANSA_ALERT_LEVEL` takes the highest in a batch:
 
 | Level | Alerts |
@@ -845,10 +894,14 @@ Slack), urgent batches start with `Urgent: ` or `紧急：` in the principal's
 alert language. These markers do not change the phone's settings. The JSON
 webhook sends the level as a field.
 
+### What a release's alert shows, and its one-time code
+
 For a release refused by the word scan, the alert gives only counts of hits
 and lines that could not be checked against patterns; the entries, lines and
 reasons stay in the page's release list and `hansa release`, so refused
-content does not go out in the alert. A phone shows the first hundred
+content does not go out in the alert.
+
+A phone shows the first hundred
 characters or so, so the alert for a release that waits with a
 code gives the code, and what to do with it, right after the desk's name:
 
@@ -863,14 +916,22 @@ each starting as a single one does. A release that waits with no code reads `rel
 text held it sent successfully. If no channel's final text held it, including after Bark's byte limit,
 the code is void and the page answers. `hansa status`'s line under the waiting releases follows them, not
 the set-up: when none has a live code (none was made, making it failed, or it was voided), it says the
-principal answers on the page. It has 30 seconds; its own exit ends the run, even if it leaves a
+principal answers on the page.
+
+### The command's deadline, gathering, and the hourly limit
+
+It has 30 seconds; its own exit ends the run, even if it leaves a
 child running, and only at the limit is its process group killed. Alerts
 within 20 seconds of each other go out in one run to every channel that is set up,
 one batch at a time, and at most 20 runs an hour: beyond that, alerts are held and go out together in one
 run when the hour frees a run, with a line saying how many were held back
 (the page's test button is not held and is excluded from that count).
 `hansa status`, and the page's status line as a warning, show how many alerts are currently held and when the hourly limit
-frees a run, leaving out answered requests. A run that fails or times out is recorded
+frees a run, leaving out answered requests.
+
+### When an alert fails
+
+A run that fails or times out is recorded
 (event `alert_failed` with `channel: "command"`) and `hansa status` shows the last failure with its exit
 code and last lines (none for an alert that held a release's one-time code:
 then only how it ended is kept). The status and page warning clears at the next successful command run.
@@ -878,20 +939,29 @@ A waiting release whose code-bearing alert failed says that the alert carrying i
 that the code may not have reached the principal, and to answer on the page. A later successful run
 clears the general warning but does not change that release's delivery record.
 The failed alert is never retried: the next alert tries again.
+
 Each push service has a separate 30-second deadline including its transport's at most three
 tries; the batch never retries it. `hansa status` shows each push entry's last result,
 `sent` or the reason it could not send (`bad_key`: a Bark entry's encryption key is not valid; set it
 again on the page). A failed push records `alert_failed` with
 `channel: "push"`, the entry's `id`, `service` and reason, never its address or a code-bearing push's text,
 even when it failed or was cut. Neither channel carries the other's failure.
+
+### Sending a test alert
+
 The page has a button that sends a test alert through every channel that is set
 up; its result lists every channel, and any failed channel makes the test fail.
 No coordinator command sends one.
+
+### Seeing the alert settings in `hansa explain`
+
 The Alerts summary in `hansa explain` says whether the alert command is set and when it was saved, and lists
 each named push address (service, hidden address and on/off). The command's value is withheld from
 this summary and from the settings history (`hansa explain history` and the page's History view);
 the history shows `changed (values withheld)` instead of old and new values. The principal can view
 and edit the command on the page, Settings, Alerts.
+
+### The `coordinator` alert: when hansa cannot reach the coordinator's session
 
 The `coordinator` alert says that what hansa posts to the coordinator's session (see [hearing from
 hansa](desk.md#hearing-from-hansa)) cannot reach it. Its text names the desk, the session (its pid, and its name
@@ -903,20 +973,26 @@ the minutes the principal sets on the page (Settings, Alerts: whole minutes from
   in the event log, and no session hears from hansa (its session ended, or notifications were turned off).
   `hansa serve` sends it once, and again only after a follower has run since, live when it looks or started and
   ended between two of its looks, and the case begins anew.
+
   Only what still waits for the coordinator counts, said as it reads now: a task while it waits for review or has
   failed (not once it is merged, closed or cancelled, nor while a verification of it runs), and the server's stop
   only while `hansa serve` is not running, so a server that starts again after a stop does not alert of its own stop.
-  `hansa status` counts the same way. Its next step: when the session ended, or none has heard yet, to run `hansa
+  `hansa status` counts the same way.
+
+  Its next step: when the session ended, or none has heard yet, to run `hansa
   up` in a terminal on the desk's machine, which starts the session again; when the session runs but does not hear, to
   ask the coordinator in that session to run `hansa notify on`. In Chinese it says the oldest thing in Chinese: a task
   by its ID, its title (quoted) and its state.
   A session that starts hearing still first gets what was missed, as before.
+
   The same minutes also cover a running session whose inbox cannot take posts: its follower alerts once and keeps
   the lines to try again. A post a socket that is there refuses has the next step, if it lasts, to quit that session
   and run `hansa up` in a terminal on the desk's machine; when the path itself is gone (no such file, as after the
   session's restart in place), it says the inbox is gone and to run `hansa notify on` from that session. `hansa
   status` says the missing inbox as soon as a live follower records that failed batch, before these minutes and
-  with alerts off. A successful post ends that stretch; a later stretch
+  with alerts off.
+
+  A successful post ends that stretch; a later stretch
   counts from its own first refusal. A failed startup summary also waits for a successful post before it counts
   as caught up. The refusal's wait and whether it was alerted survive a follower's restart on new code. Only
   refusals while lines wait count; a failed post an older hansa recorded starts none. While its follower tries
@@ -935,7 +1011,9 @@ the minutes the principal sets on the page (Settings, Alerts: whole minutes from
   The alert names the task; when several wait, it gives their count and the oldest task's ID, title and since when.
   Another can come only after none over the minutes remains (merged, closed, cancelled or sent back), and a task
   passes the minutes again.
-  hansa does not post it again; the alert's next step is to ask the coordinator in that session to review it. A task
+  hansa does not post it again; the alert's next step is to ask the coordinator in that session to review it.
+
+  A task
   does not wait for review while a verification of it is queued or running,
   whoever asked for it; its verdict's post starts the wait again. A follower started afresh (the session quit and
   opened again, a reboot, `hansa up`) takes the tasks that already wait for review and would be posted to its
@@ -944,6 +1022,7 @@ the minutes the principal sets on the page (Settings, Alerts: whole minutes from
 - **Its turns fail** (30 minutes, `turn_min`): API errors keep ending the session's turns (case `turn`).
   Errors only the principal can fix alert at once. After an alert, a normal turn
   sends one quiet recovery notice (case `turn_ok`, passive). This also works with push addresses alone.
+
   Before that, hansa tries to get the session going again: when an API error ends a turn hansa started, the
   follower posts again what it posted to the session that a normal turn has not handled yet, headed `Your last
   turn ended with an API error (ERROR) at HH:MM`, once the session is seen idle after the failure. At most three
@@ -972,10 +1051,14 @@ the minutes the principal sets on the page (Settings, Alerts: whole minutes from
   that session`. For an error only the principal can fix, and `authentication_failed`, typing again does nothing
   until the cause is fixed, so the advice for it comes first: `… · its login failed: log in again in that session
   (/login), then type it again in that session`. When things hansa posted meanwhile wait unhandled, it ends with how
-  many: `· 2 thing(s) hansa posted meanwhile wait unhandled`. 0 turns the `turn` and `turn_ok` alerts off; the reposts still go. While a stretch holds, `hansa
+  many: `· 2 thing(s) hansa posted meanwhile wait unhandled`.
+
+  0 turns the `turn` and `turn_ok` alerts off; the reposts still go. While a stretch holds, `hansa
   status` shows one line for the session, such as `the coordinator's session pid 4242 (desk-b4): its turns end with
   an API error (overloaded) since 14:02 (12 min) · hansa posted again what waits 2 time(s) · the principal is not
   alerted yet`, or the principal's own request in the same words as its alert; none once a turn ends normally.
+
+### How often hansa looks at the coordinator's session, and where the minutes show
 
 The session's follower looks the last two up, at most once a minute counting its lookup of the session's name (one
 run of `claude agents --json` serves both), and only while one could hold: something was
