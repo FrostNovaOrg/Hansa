@@ -203,8 +203,15 @@ EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 HELPERS = Path(__file__).with_name("agents")  # the coordinator's shipped helper definitions
 HELPER_EFFORT_LINE = re.compile(r"^effort: (.*)$", re.MULTILINE)
 # A model name as hansa coordinator gives it to Claude Code (--model, and the helpers' definitions): checked at the
-# start, and on save for the helpers' model (helpers_model)
+# start, and on save for the coordinator's model and the helpers' (model_name_ok)
 MODEL_NAME = re.compile(r"[A-Za-z0-9._:/\[\]][A-Za-z0-9._:/\[\]-]*")
+
+
+def model_name_ok(name) -> bool:
+    """Whether hansa coordinator may give this to Claude Code as a model's name (MODEL_NAME, up to 200 characters)."""
+    return isinstance(name, str) and len(name) <= 200 and bool(MODEL_NAME.fullmatch(name))
+
+
 PRICE_FIELDS = ("in", "out", "cache_read", "cache_write", "cache_write_1h")
 MANAGED_ENV = ("CLAUDE_CONFIG_DIR", "HANSA_TASK", "HANSA_RUN")
 # A lane's env reaches only what runs in the sandbox (run.in_sandbox, run.env_file): srt, the worker's Claude
@@ -375,6 +382,21 @@ def compact_settings(s: dict) -> dict:
     return {k: cc[k] if _is_int(cc.get(k), *COMPACT_MOST[k]) else v for k, v in COMPACT_DEFAULTS.items()}
 
 
+def compact_order_problem(new: dict, old: dict | None = None) -> str:
+    """Why a save's idle_at, at or above its working_at, is refused: idle compaction would never come. A pair the
+    saved settings (old) already hold is not, so settings saved before this rule still load and save. Each figure
+    left out is its default; one out of range is validate's to refuse."""
+    cc = new.get("coordinator_compact") if isinstance(new, dict) else None
+    if not isinstance(cc, dict) or not all(_is_int(v, *COMPACT_MOST.get(k, (1, 0))) for k, v in cc.items()):
+        return ""
+    at = compact_settings(new)
+    if at["idle_at"] < at["working_at"] or (old is not None and compact_settings(old) == at):
+        return ""
+    return SettingsProblem(f"coordinator_compact: idle_at ({at['idle_at']:,} tokens) must be below working_at "
+                           f"({at['working_at']:,}): at or above it, the session is never compacted while idle",
+                           "compact_order", **at)
+
+
 def coordinator_alert_settings(s: dict) -> dict:
     """The minutes of each case of the `coordinator` alert (COORDINATOR_ALERT), 0 for off: the settings', each one
     missing or out of range taken as its default."""
@@ -382,9 +404,15 @@ def coordinator_alert_settings(s: dict) -> dict:
     return {k: ca[k] if _is_int(ca.get(k), 0, COORDINATOR_ALERT_MOST) else v for k, v in COORDINATOR_ALERT.items()}
 
 
+# A lane's ceilings per task, as a new lane gets them; also what a lane saved without one of them has
+LANE_MAX_TURNS = 200
+LANE_TIMEOUT_MIN = 240
+
+
 def default_lane(repo: str, base: str = "main", providers: list | None = None) -> dict:
     return {"repo": repo, "base": base, "providers": providers or ["claude"],
-            "allow": list(DEFAULT_ALLOW), "network": [], "env": {}, "max_turns": 200, "timeout_min": 240}
+            "allow": list(DEFAULT_ALLOW), "network": [], "env": {}, "max_turns": LANE_MAX_TURNS,
+            "timeout_min": LANE_TIMEOUT_MIN}
 
 
 def now() -> float:
@@ -1176,15 +1204,15 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
         p += [f"{at}: {f} {message_problem(ln[f])}" for f in MESSAGE_FIELDS if message_problem(ln.get(f, ""))]
         if identity_problem(ln.get("identity", "")):
             p.append(f"{at}: identity {identity_problem(ln['identity'])}")
-        p += [f"{at}: {x}" for x in target_problems(ln)]
+        p += [f"{at}: {x}" for x in target_problems(ln, name)]
         files = ln.get("release_files", [])
         if not isinstance(files, list) or len(files) > MAX_RELEASE_FILES or not all(
                 isinstance(x, str) and release_file_ok(x) for x in files):
             p.append(f"{at}: release_files must be a list of up to {MAX_RELEASE_FILES} paths or globs relative to the "
                      "repository, such as pom.xml, **/pom.xml or tools/release.sh (no leading /, no .., no spaces)")
-        if not _is_int(ln.get("max_turns", 300), 1, 1000):
+        if not _is_int(ln.get("max_turns", LANE_MAX_TURNS), 1, 1000):
             p.append(f"{at}: max_turns must be from 1 to 1000")
-        if not _is_int(ln.get("timeout_min", 240), 1, 1440):
+        if not _is_int(ln.get("timeout_min", LANE_TIMEOUT_MIN), 1, 1440):
             p.append(f"{at}: timeout_min must be from 1 to 1440")
         if "merge_timeout_min" in ln and not _is_int(ln["merge_timeout_min"], 1, 1440):
             p.append(f"{at}: merge_timeout_min must be from 1 to 1440")
@@ -1203,9 +1231,13 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
         if co.get("effort", "") not in EFFORTS:
             p.append(rule("coordinator: effort is not a known level", "effort", "effort", scope="coordinator",
                           choices=[e for e in EFFORTS if e]))
+        if co.get("model", "") != "" and not model_name_ok(co["model"]):
+            # no other field's name in the words: the page shows a coordinator: problem at each field it names
+            p.append(rule("coordinator: model must be empty or a model name (letters, digits and ._:-/[], not "
+                          "starting with -)", "model", "model_name", scope="coordinator"))
 
     hm = s.get("helpers_model", "")
-    if hm != "" and (not isinstance(hm, str) or len(hm) > 200 or not MODEL_NAME.fullmatch(hm)):
+    if hm != "" and not model_name_ok(hm):
         p.append(rule("helpers_model: the helpers' model must be empty (the coordinator's model) or a model name "
                       "(letters, digits and ._:-/[], not starting with -)", "helpers_model", "model_name"))
     he = s.get("helpers_effort", "")
@@ -1937,16 +1969,18 @@ def target_name(target) -> str:
     return f"target {target}" if target else ""
 
 
-def target_problems(ln: dict) -> list:
-    """What is wrong with a lane's named release targets, in words."""
+def target_problems(ln: dict, lane: str = "L") -> list:
+    """What is wrong with a lane's named release targets, in words. lane: its name, for the commands named."""
     named = ln.get("targets", {})
     if not isinstance(named, dict) or len(named) > MAX_TARGETS:
         return [f"targets must be an object of up to {MAX_TARGETS} release targets by name"]
     p = []
+    # loaded and saved settings have had it made target default (migrate_releases), unless that name was taken
     if named and isinstance(ln.get("release"), str) and ln["release"].strip():
-        p.append("has a release command and named release targets: the release command is the lane's one unnamed "
-                 "target, so give it a name (hansa lane target L NAME \"<command>\") and take it out (hansa lane set "
-                 "L release none)")
+        p.append("has a release command, saved before targets had names, beside a release target named default, "
+                 f"the name hansa gives that command: take target default out (hansa lane target {lane} default none) "
+                 "and the release command becomes target default, to keep, change (hansa lane target "
+                 f"{lane} default \"<command>\") or take out the same way")
     for name, t in named.items():
         at = f"release target {name}"
         if not isinstance(name, str) or not NAME.match(name):
@@ -3710,6 +3744,7 @@ class Desk:
             # the page cannot change lanes: a refused rule one holds is the coordinator's to remove, not the page's
             page = by == "page" and new.get("lanes") == old.get("lanes")
             problems = (validate(new, self.root, page=page, before=old, mailbox_key=mailbox_key)
+                        + [x for x in [compact_order_problem(new, old)] if x]
                         + self.keys_in_release(old, new)
                         + self.keys_in_alert(old, new) + answer_names(old, new))
             from .alert_push import entries as push_entries, private_metadata_problems

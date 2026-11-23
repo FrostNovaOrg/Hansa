@@ -70,7 +70,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import outside
-from .desk import (WRITE_FILE, Desk, _is_int, exception_lapsed, forbidden_exceptions_ok, forbidden_pattern, lane_targets, merge_targets_problem, listed_key,
+from .desk import (LANE_TIMEOUT_MIN, WRITE_FILE, Desk, _is_int, exception_lapsed, forbidden_exceptions_ok, forbidden_pattern, lane_targets, merge_targets_problem, listed_key,
                    listed_mismatch, now, plain_git, push_changed, push_record, push_text, read_json, target_name, git_env,
                    write_json, write_text)
 from .run import (LOOK_LIMIT, SWEEP_GRACE, CannotLook, _state, alive, git, git_settings, group_running, has_ended, leader,
@@ -349,7 +349,7 @@ def minutes(s: dict, r: dict) -> tuple:
     own = (lane_targets(ln).get(r.get("target") or "") or {}).get("timeout_min")
     if _is_int(own, 1, 1440):
         return own, f"target {r.get('target')}'s"
-    return ln.get("timeout_min", 240), "the lane's"
+    return ln.get("timeout_min", LANE_TIMEOUT_MIN), "the lane's"
 
 
 def before_it(desk: Desk, s: dict, lane: str, target: str, repo, base: str, commit: str, zh: bool = False) -> str:
@@ -2486,7 +2486,7 @@ def lane_lines(desk: Desk, name: str, ln: dict) -> list:
     out = []
     for target, t in sorted(targets.items()):
         rs = [r for r in releases(desk) if r.get("lane") == name and (r.get("target") or "") == target]
-        limit = t.get("timeout_min") or ln.get("timeout_min", 240)
+        limit = t.get("timeout_min") or ln.get("timeout_min", LANE_TIMEOUT_MIN)
         head = f"  release target {target}" if target else "  release"
         sent = last_out(desk, name, ln["repo"], ln.get("base") or "main", target)
         out += [f"{head}: {t.get('command')}",
@@ -2633,5 +2633,5 @@ def at_work(desk: Desk, s: dict, rs: list | None = None) -> list:
             ln = s["lanes"].get(lane) or {}
             out.append({"kind": "try", "id": None, "lane": lane, "target": None, "started": tr.get("started"),
                         "minutes": mins(tr.get("started")),
-                        "limit_min": merge_minutes(ln) if tr.get("merge") else ln.get("timeout_min", 240)})
+                        "limit_min": merge_minutes(ln) if tr.get("merge") else ln.get("timeout_min", LANE_TIMEOUT_MIN)})
     return out

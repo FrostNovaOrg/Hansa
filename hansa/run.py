@@ -35,7 +35,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import account, after, build, installed, installed_text, pictures, project_files, session_vars, without_session
-from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
+from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
                    WRITE_FILE, copy_file, read_json, release_files_by_lane, release_files_in, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
 from .desk import _one_look, lane_env as checked_env
@@ -4969,7 +4969,7 @@ def total_time_note(lane: dict, meta: dict) -> str:
     included = "lane setup" if verifying else "lane setup and the check after you end"
     report = "your verdict and report" if verifying else "your report"
     verdict = "; a verdict on what you reached is worth more than none" if verifying else ""
-    return (f"- This run may take {lane.get('timeout_min', 240)} minutes in all, counted from {began} "
+    return (f"- This run may take {lane.get('timeout_min', LANE_TIMEOUT_MIN)} minutes in all, counted from {began} "
             f"(this machine's local time), including {included}.\n"
             f"  `date` gives the time now; hansa stops the run when time is up, so write {report} before then{verdict}.\n")
 
@@ -5382,7 +5382,7 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
         system += "\nStanding instructions for this lane:\n" + brief.read_text(encoding="utf-8")
     sid = str(uuid.uuid4())  # known up front, so a worker stopped before its report still has a record
     argv = [provider_program(p), "-p", "--output-format", "json", "--session-id", sid, "--permission-mode", "acceptEdits",
-            "--max-turns", str(meta.get("max_turns") or lane.get("max_turns", 300)),
+            "--max-turns", str(meta.get("max_turns") or lane.get("max_turns", LANE_MAX_TURNS)),
             "--model", model, "--append-system-prompt", system]
     if effort:
         argv += ["--effort", effort]
@@ -5589,7 +5589,7 @@ def resume(desk: Desk, tid: str):
     except (GitFileChanged, OSError, ValueError):  # finish says what happened
         return None
     sweep(desk, tid)  # what the first run left out of its process group: it is run again, not met halfway
-    remaining = max(0, int((meta["started"] + 60 * lane.get("timeout_min", 240) - now()) // 60))
+    remaining = max(0, int((meta["started"] + 60 * lane.get("timeout_min", LANE_TIMEOUT_MIN) - now()) // 60))
     note = RESUME_NOTE.format(left="; ".join(left), bash_ms=60000 * bash_minutes(lane), bash_min=bash_minutes(lane),
                               remaining=remaining)
     env = worker_env(desk, tid, lane_name, lane, pname, p, tmp, wt)
@@ -5655,7 +5655,7 @@ def wrap_up(desk: Desk, tid: str):
     kept += ("\n\n" if kept else "") + call if call else ""
     write_text(raw / CEILING_NOTES, kept)
     sweep(desk, tid)  # what the stopped run left running ends now, as at a run's end
-    limit = lane.get("timeout_min", 240)
+    limit = lane.get("timeout_min", LANE_TIMEOUT_MIN)
     note = WRAP_UP_NOTE.format(cause=f"its limit of {turns} turns" if at_turns else f"its time limit of {limit} minutes",
                                minutes=WRAP_UP_MIN,
                                what=WRAP_UP_VERIFIER if meta.get("kind") == "verify" else WRAP_UP_WORKER)
@@ -6660,7 +6660,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
     elif meta.get("timed_out") or wu:  # at a ceiling, continued after it or not: the one wrap_up named, if it ran
         lane = desk.settings()["lanes"].get(meta.get("lane"), {})
         limit = (f"{wu['limit_turns']} turns" if wu.get("limit_turns")
-                 else f"{wu.get('limit_min') or lane.get('timeout_min', 240)} minutes")
+                 else f"{wu.get('limit_min') or lane.get('timeout_min', LANE_TIMEOUT_MIN)} minutes")
         if wrote and meta.get("kind") == "verify" and fields.get("verdict"):
             state, error = "done", ""  # a verification ends with the verdict it wrote after the stop (wrap_up)
         elif wrote:  # never checked or merged as if it had finished: it failed, with its report
@@ -6671,7 +6671,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
         else:
             state, error = "failed", f"stopped at the ceiling of {limit}: {CEILING}"
     elif run.get("subtype") == "error_max_turns":
-        turns = meta.get("max_turns") or desk.settings()["lanes"].get(meta.get("lane"), {}).get("max_turns", 300)
+        turns = meta.get("max_turns") or desk.settings()["lanes"].get(meta.get("lane"), {}).get("max_turns", LANE_MAX_TURNS)
         state, error = "failed", f"stopped at the ceiling of {turns} turns: {CEILING}"
     elif kind == "model":
         model = meta.get("model_asked") or (p or {}).get("model", "")
@@ -7057,7 +7057,7 @@ def merge_recheck_steps(m: dict, task_lane: dict, check_lane: dict) -> list:
 
 def merge_minutes(lane: dict) -> int:
     """A lane's merge check's time limit in minutes: its merge_timeout_min, else its timeout_min."""
-    return lane.get("merge_timeout_min") or lane.get("timeout_min", 240)
+    return lane.get("merge_timeout_min") or lane.get("timeout_min", LANE_TIMEOUT_MIN)
 
 
 BASH_MARGIN_MIN = 5  # beyond the check's own limit, for one Bash call that runs the lane's check
@@ -7066,7 +7066,7 @@ BASH_MARGIN_MIN = 5  # beyond the check's own limit, for one Bash call that runs
 def bash_minutes(lane: dict) -> int:
     """How long one Bash call of a task or verification worker may run: as long as the lane's check may
     (merge_minutes) plus BASH_MARGIN_MIN, but never past the worker's own limit, the lane's timeout_min."""
-    return min(merge_minutes(lane) + BASH_MARGIN_MIN, lane.get("timeout_min", 240))
+    return min(merge_minutes(lane) + BASH_MARGIN_MIN, lane.get("timeout_min", LANE_TIMEOUT_MIN))
 
 
 BASH_DEFAULT_MIN = 10  # one Bash call that asks for no timeout: a command that hangs holds it no longer
@@ -8289,7 +8289,7 @@ class WorkerBench:
             folder.mkdir(mode=0o700, exist_ok=True)
             m = self.desk.meta(tid)
             worker = Channel(folder, tmp_mark(self.desk, tid, tmp), wt, self.broker.epoch)
-            deadline = time.monotonic() + max(0, m["started"] + 60 * lane.get("timeout_min", 240) - time.time())
+            deadline = time.monotonic() + max(0, m["started"] + 60 * lane.get("timeout_min", LANE_TIMEOUT_MIN) - time.time())
             self.workers[tid] = (worker, deadline)
         worker = self.workers[tid][0]
         return {"HANSA_BENCH_DIR": str(worker.directories[0][0]), "HANSA_BENCH_EPOCH": worker.epoch}
@@ -8801,7 +8801,7 @@ class Dispatcher:
                         continue
                 if t.get("phase") == "running":
                     ln_s = s["lanes"].get(ln, {})
-                    limit = merge_minutes(ln_s) if t.get("merge") else ln_s.get("timeout_min", 240)
+                    limit = merge_minutes(ln_s) if t.get("merge") else ln_s.get("timeout_min", LANE_TIMEOUT_MIN)
                     if t.get("timed_out") or time.time() - (t.get("started") or time.time()) > 60 * limit:
                         proc = self.try_procs.get(ln)
                         if not run_running(t, proc):
@@ -9034,7 +9034,7 @@ class Dispatcher:
             with serve_step():
                 if m["state"] != "running":
                     continue
-                limit = 60 * s["lanes"].get(m.get("lane"), {}).get("timeout_min", 240)
+                limit = 60 * s["lanes"].get(m.get("lane"), {}).get("timeout_min", LANE_TIMEOUT_MIN)
                 began = ((m.get("check_started") or time.time()) if m.get("phase") == "checking" and m.get("check_retry")
                          else m.get("started", time.time()))
                 wu = m.get("wrap_up") if m.get("phase") != "checking" else None  # writing its report after the ceiling
