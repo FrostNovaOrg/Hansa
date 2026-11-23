@@ -5,6 +5,8 @@ from the page. The coordinator's side of it is in [hansa/card.md](../hansa/card.
 
 ## How a release goes out
 
+### Setting a lane's release targets
+
 `hansa lane add X --like a` leaves release targets out; name one deliberately with
 `hansa lane target X NAME "<command>"`. This keeps stale copies off the principal's release list.
 A merge lane releases nothing: remove every target with `hansa lane target L NAME none`
@@ -26,6 +28,9 @@ Other unnamed ticks match nothing, even if `default` has the same command.
 When `default` is already there, the settings are refused until
 `hansa lane target L default none` takes it out: the older release then
 becomes `default`, to keep, change or take out like any target.
+
+### Describing a target with `--about`
+
 `--about "install on the test server; nothing goes outside"` describes a target
 in plain words: one line of up to 120 characters; a longer description or a line
 break is refused without changing anything. `--about none` removes it.
@@ -37,11 +42,17 @@ to an end (when, and done, failed or stopped) or that it was never released.
 A new or changed description holding a key the desk knows is refused to prevent
 storing and showing the key as written; this check is needed while descriptions
 are stored and shown as written.
+
+### Seeing a lane's targets
+
 Settings shows each tick with the target's name, then its lane, its description
 if present, and always its command on a separate line. The command is cut at the
 row's width; hovering shows it whole.
-`hansa lane target L` lists them, each with its description and the way it runs. `hansa
-release L [TARGET] [note]` (TARGET needed when there is more than one, and before a one-word
+`hansa lane target L` lists them, each with its description and the way it runs.
+
+### Asking for a release
+
+`hansa release L [TARGET] [note]` (TARGET needed when there is more than one, and before a one-word
 note that could be a target name, as in `hansa release a public staging`)
 records the request (a new request for the same target replaces one still
 waiting): the target, the commit, the command, the note, the
@@ -55,6 +66,9 @@ and, if it had a one-time code, says that code no longer works. If a request is 
 commit as the last release it uses as a starting point, the reply first says there is nothing new,
 names that release and says it was asked to run again. These remarks appear in the command's reply,
 not in the alert.
+
+### Which commits count as going out
+
 When the command still matches, the range starts after the target's last released commit.
 After a target's first release, an explicit push to a named remote and branch also leaves out commits in
 that branch's local tracking ref. Each request records where git push sends from the repository (every
@@ -67,6 +81,9 @@ every base commit missing from at least one remote's tracking branches is counte
 scanned and checked for direct commits, even if another remote already has it;
 the heading gives each remote's missing count (for example, `0 not on remote mirror, 3 not on remote public`),
 and a remote with no tracking branches lacks the whole history, so an earlier private push cannot hide a first public release.
+
+### Forbidden words and keys in a release
+
 A word from the principal's list of words no
 release may send out, in the release or watch command line or in a line, a file name, a
 message or the author's or committer's name or email of any outgoing commit
@@ -77,11 +94,19 @@ file). A release or watch command that holds one of those words
 is kept when it is set (`hansa lane target`), and hansa says the word and where at once, before
 any release is asked. A command that holds one of the desk's keys is
 refused when it is set, since a command is stored and shown as written: have
-it read the key from where the tool keeps it (its own login or config). A target that must follow another is asked only for
+it read the key from where the tool keeps it (its own login or config).
+
+### When the principal is asked
+
+A target that must follow another is asked only for
 a commit the other one already sent out, and looked at again before it
 starts. Otherwise the page shows it, with its target, with Release and
 Refuse. Release takes one tap; the optional refusal reason and Refuse sit
-together on a separate row. A target the principal ticks as released without asking (each one
+together on a separate row.
+
+### Releases that go out without asking
+
+A target the principal ticks as released without asking (each one
 on its own) needs no answer while the lane's repository and base branch, the
 target's command and watch command, the target it must follow (its `--after`, or none) and
 whether it is `--fixed` are what they were when the list was saved, and where git push sends from the
@@ -96,7 +121,11 @@ target taken out and set again with the same command and `--after` keeps its
 tick. An entry for a target no lane has now (the lane is gone, has no release, or its
 release command became named targets) stays on the list, ticked, among the
 others, said as such with the command it had when saved, until the principal
-unticks it and saves. The principal answers in one of two ways: on the page, or by saying
+unticks it and saves.
+
+### Answering on the page or with a one-time code
+
+The principal answers in one of two ways: on the page, or by saying
 in the conversation the one-time code that comes with the alert for that
 release (6 characters, no look-alikes), which the coordinator passes on
 with `hansa release yes ID CODE` (or `no ID CODE [reason]`). Pass the code as one word,
@@ -104,7 +133,11 @@ with optional dashes and any letter case. A word that, after removing dashes, is
 six characters from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` with at least one letter is
 refused without counting a wrong try, for either answer. This check is needed while
 split or malformed input could use up the principal's three tries. A wrong code of that
-form still counts. The code travels only
+form still counts.
+
+### How a one-time code is sent
+
+The code travels only
 to the principal's alert command and enabled Bark entries that encrypt: the queue holds the release ID,
 request time and text without a code. Immediately before the channels start, hansa checks that the
 same request still waits, makes one code per release in that batch for all eligible channels, and rebuilds
@@ -117,6 +150,9 @@ creates no code. Older queues that contain codes are rewritten on their next
 read under the desk lock: the old code is revoked and both it and its text are
 replaced by a code-free entry, ready for a fresh code when sent. This migration
 is needed while desks may still have queues written by older hansa versions.
+
+### How a one-time code is kept, and when it lapses
+
 hansa keeps only a keyed hash of a code (the key is in
 the desk's `secrets/`, which no agent may read), keeps none of what the
 alert command prints for such an alert (only how it ended), passes its text
@@ -133,7 +169,11 @@ alert for the release brings a new one. With no alert command or enabled Bark en
 code: the page alone answers. The principal's alert command must not keep the alert's
 text anywhere the coordinator can read it (a file, a log, a chat history):
 the code in it approves a release. No lane may be named `yes` or `no`, as
-those words begin the answer. hansa serve runs the
+those words begin the answer.
+
+### How the release command runs
+
+hansa serve runs the
 command only then, and only while the base branch, the command and where git push sends are still
 what the principal saw (else the request is void and the coordinator asks
 again; when the lane or its target was removed, the message says to set it
@@ -145,8 +185,11 @@ such as how ssh logs in, belongs in the repository's own config (`core.sshComman
 limit, its output kept without keys in `.hansa/releases/` (the daily trim keeps
 the last 256 KB once it ended over 30 days ago). One release at a
 time per repository. A release that runs in the repository holds it: none
-starts while a merge or merge check runs there, nor a merge while it runs. A
-target set `--fixed` runs instead in a detached checkout of the release's
+starts while a merge or merge check runs there, nor a merge while it runs.
+
+### Releasing a fixed commit with `--fixed`
+
+A target set `--fixed` runs instead in a detached checkout of the release's
 commit made for it under the desk (removed when it ends, however it ends,
 and swept after a restart), with `HANSA_RELEASE_COMMIT`,
 `HANSA_RELEASE_TARGET` and `HANSA_RELEASE_REPO` in its environment, and
@@ -157,17 +200,28 @@ the base branch, which may have moved past what the principal saw. hansa
 refuses a fixed target whose command line itself names the base branch as
 what to send (`main`, `refs/heads/main`, `main~0`, `main^{commit}`,
 `main@{0}`, or the source of `main:prod`; `HEAD:main` is allowed), but a
-variable the command expands or a script it runs is not looked into. The commits going out
+variable the command expands or a script it runs is not looked into.
+
+### When the outgoing commits are scanned
+
+The commits going out
 are read and scanned for forbidden words without holding the desk, each
 commit's own change once (a merge's: only what it adds beyond its parents,
 git's `--cc`), and recorded only if they are still what goes out; hansa
 serve checks again at the start only when the commit, the starting point,
-the words or the command changed. The coordinator hears when the principal answers
+the words or the command changed.
+
+### After the answer: the outcome and the next target
+
+The coordinator hears when the principal answers
 and when the release ends. When a release passes, the posted line includes
 `next: hansa release L U` for each target U of that lane whose `--after` names
 the passing target, unless U already sent that commit or has a release waiting,
 approved, starting or running. A target
 with `--after` runs only when asked; the hint does not ask for it or start it.
+
+### Following requests in `hansa release`, `hansa status` and `hansa explain lane`
+
 `hansa release` lists them. Void (including replaced) and stopped requests take one line each,
 with their number, target, outcome and reason. A request that still waits but can no longer go out (as above)
 says so, with why, and that a yes now only voids it and it must be asked again, in `hansa release`,
@@ -181,6 +235,8 @@ without asking, then its last successful release (number, commit and time) and t
 if different. `hansa lane target L` shows whether every target goes out without asking, including
 targets without `--after-merge`. When a saved tick has lapsed, both views and a new release ask
 name the reason.
+
+### Ordering a target's command so a failure publishes nothing
 
 Put a step that cannot be taken back (pushing a tag, publishing a package) last in a target's
 command, after the build it depends on has passed, so that a target that fails halfway has published
