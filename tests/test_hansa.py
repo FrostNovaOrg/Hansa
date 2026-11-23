@@ -33542,7 +33542,7 @@ def save():'''))
         card's size when it was last cut, so growing it is a decision made by changing this number; the details go
         under a hansa help topic (CONTRIBUTING.md)."""
         card = Path(__file__).resolve().parent.parent / "hansa" / "card.md"
-        self.assertLessEqual(len(card.read_bytes()), 36203)
+        self.assertLessEqual(len(card.read_bytes()), 33547)
 
     def test_a_topic_link_in_a_topics_help_names_the_topic_that_prints_it(self):
         """hansa help TOPIC follows a relative link to a section that is a help topic: the link's words, then
@@ -67020,8 +67020,13 @@ else:
         self.alert_fake()
         self.assertIn("Bark entries that encrypt", self.hansa("explain"))
         self.assertIn("Bark entries that encrypt", self.hansa("help", "alerts"))
+        self.assertIn("Bark entries that encrypt", self.hansa("help", "release-flow"))
         root = Path(hansa.__file__).parent.parent
-        for file in ("hansa/card.md", "docs/releases.md", "docs/push-services.md"):
+        # the card leaves the channels to those two topics, and points the coordinator to each
+        card = " ".join((root / "hansa/card.md").read_text().split())
+        self.assertIn("The code is one word (dashes allowed, no spaces). More: `hansa help release-flow`", card)
+        self.assertIn("More: `hansa help alerts`", card)
+        for file in ("docs/releases.md", "docs/push-services.md"):
             self.assertIn("Bark entries that encrypt", (root / file).read_text())
         self.assertIn("代码会发给提醒命令", (root / "docs/zh-CN/push-services.md").read_text())
         alert_push.change(self.desk, [{"id": entry["id"], "on": False}], by="page")

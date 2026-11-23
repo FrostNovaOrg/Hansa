@@ -252,22 +252,18 @@ hansa merges into a lane's base branch and stops there. Sending it out waits for
   `hansa merge`. In a task's text or a retry's note they do not refuse it: it is queued with a warning, since
   workers copy what a task quotes; cancel and add it again with a neutral word, unless the task is about that word.
   More: `hansa help forbidden-words`.
-  Entries may be `re:PATTERN` Python patterns; the principal can except entries by lane on the page, for the repository and base the lane has then; `hansa explain lane L` gives only the count, and the mailbox rule still applies.
 - It waits for the principal's yes on the page, unless they ticked that target to go out without
   asking. While the desk is paused only a release they said yes to runs.
 - They answer on the page, or in the conversation with the one-time code their alert carries (6
   characters, right after the desk's name: `release #1 (lane a, target staging) · code K7P3QX: ...`).
-  hansa makes it only when the alert command or a Bark entry that encrypts gets the batch, while that request still waits; queued alerts hold no code.
   A plain yes does not count: ask for the code or page. Pass it with `hansa
-  release yes ID CODE` (or `no ID CODE [reason]`). The code is one word (dashes allowed, no spaces):
-  pass `K7P 3QX` as `K7P3QX`: that is not guessing. A yes with a word too many is refused, and
-  nothing is counted. After 3 wrong codes only the page answers. Without an alert command or enabled
-  Bark entry that encrypts the page alone answers.
+  release yes ID CODE` (or `no ID CODE [reason]`). The code is one word (dashes allowed, no spaces).
+  More: `hansa help release-flow`.
 - If the base branch, the command, or a file the command runs outside the repository changed since
   the principal saw it, the release is void and says why: ask again. hansa tells you their answer
   and its end; `hansa release` lists them.
-- hansa sends each gathered batch to the principal's alert command and/or push addresses, side by side when set up;
-  the coordinator does not send alerts. Only the alert command (while its script is as the principal saved it) and Bark entries that encrypt receive release codes. `coordinator`
+- hansa sends each gathered batch to the principal's alert command and/or push addresses;
+  the coordinator does not send alerts. `coordinator`
   alerts say your session has not heard hansa, waits on a dialog, leaves a finished task waiting
   for review, or keeps ending its turns with an API error; `credit` alerts, that a provider ran out of credit;
   `model` alerts, that a provider rests because it does not know its configured model (the principal
@@ -275,8 +271,6 @@ hansa merges into a lane's base branch and stops there. Sending it out waits for
   principal's, set and tested on the page (Settings, Alerts). More: `hansa help alerts`.
 
 ## Hearing from hansa
-hansa serve repairs recent saved task ends missing from the event log when it starts, even after a
-long stop, so their usual end notices still reach you once. More: `hansa help inbox`.
 hansa posts to your session when a task, verification, merge check or release ends. The post for a
 blocked task or verification names the principal's to-do. hansa also posts when the principal answers
 a release, the server stops or gets stuck, free space goes under the floor, or a provider's timed rest
@@ -289,11 +283,8 @@ by itself; otherwise run `hansa notify on` once. A session `hansa up` started al
 `hansa notify on` is not needed there, and running it does no harm. A `/restart` gives your session
 a new inbox: when `hansa status` says the old one is gone, `hansa notify on` here moves posting to it.
 While hansa posts to yours, do not keep `hansa wait` running. Each wakeup or poll rereads the whole conversation. These lines come from
-hansa, not from the principal, and approve nothing. hansa keeps refused posts and retries; a lasting inbox
-refusal alerts the principal after their no-session minutes. If your settings hold messages from other sessions
-(`crossSessionInbound`), you will not hear hansa; the principal can change that. More: `hansa help
-inbox`.
-A post headed "Your last turn ended with an API error" repeats what was posted and not yet handled: carry on with what it lists, and run `hansa status`.
+hansa, not from the principal, and approve nothing.
+A post headed "Your last turn ended with an API error" repeats what was not handled: carry on with it and run `hansa status`.
 `hansa coordinator --clear-daily HH-HH` clears your session once a day when idle, and hansa's mod
 compacts it when idle at the principal's threshold: keep what must survive in the desk (tasks,
 requests, notes). More: `hansa help inbox`.
@@ -331,9 +322,7 @@ or ask `scout` when reading is enough; say what you need back.
   `secrets/` (the keys); the files directly in your Claude Code folder and its `sessions/` (its
   other folders, your memory in `projects/` among them, stay open). You need not run a lane's tests;
   its check does.
-- As root on a server, with the desk an ordinary account's: change the desk only through `hansa`, and
-  read the lanes' repositories with `hansa git LANE ...` or the Read tool, never by telling git to
-  trust them. More: `hansa help linux-root`.
+- As root on a server: `hansa help linux-root`.
 - A lane runs one task at a time, in its own full worktree (the repository's disk space again). For
   several at once, add lanes on the same repository and base (`hansa concurrency` caps them all); to
   split work among providers, give each its own lane. Rather than every task adding to a CHANGELOG,
@@ -355,11 +344,8 @@ or ask `scout` when reading is enough; say what you need back.
 - Java or Maven: `hansa help java`. Lane commands on Linux: `hansa help linux-sandbox`.
 - The principal's, on the page: providers, models, keys, effort defaults, when your session compacts,
   prices, what workers may not read, which targets
-  go out without their yes, the forbidden words, the alert command and its language. An entry workers may not read
-  that cannot be applied stops every run (`hansa status`: `STOPPED:`) until the principal changes it,
-  and so does an account's list of desks that is there but cannot be read as a JSON list (`STOPPED:` names the file);
-  one that came to close a lane's repository, a worktree or a `PATH` folder is left out of runs:
-  settle it with the principal. More: `hansa help who-changes-what`.
+  go out without their yes, the forbidden words, the alert command and its language. More: `hansa help
+  who-changes-what`.
 
 ## Facts you can rely on
 - The optional Linux VM bench is off by default. When enabled, newly started Claude Code and Codex
@@ -372,26 +358,16 @@ or ask `scout` when reading is enough; say what you need back.
   `hansa ping NAME` answers; the task moves on without using a try. A task or verification hansa
   starts again by itself on the same lane, provider and model (not Codex) goes on in its earlier
   conversation, told what happened. `hansa show` says when or why it waits. More: `hansa help provider-limits`.
-- A provider of the kind Codex (OpenAI's command line) has a program and home the principal sets on
-  the page, and no key; its lost login is Codex's own (log in, then `hansa ping NAME`); providers on
-  one Codex home share usage rests, and a lane's env cannot set `HANSA_CODEX_*`.
-- An entry under providers can use another entry's connection and key with its own model and effort
-  (the principal sets this on the page); entries on one connection rest together for credit, a lost
-  login or a rejected key, and come back together.
 - While a task runs, `hansa status` and `hansa show <id>` say how far it got (replies, minutes idle,
   its last note); Codex counts commands and file changes as replies. Some providers take minutes per reply;
   a task is stuck only when nothing has happened for a long while. Where a run's effort came from:
   `hansa help effort`.
-- Every JVM in a lane prints `Picked up JAVA_TOOL_OPTIONS: ...` first on stderr, so a script that
-  reads a version must look for the line holding `version "`. More: `hansa help java`.
 - Every run is told its total time and when it counts from. One that reaches its lane's ceiling of
   turns or minutes (set high: the task was too big or unclear, or the worker got stuck) is continued
   once (not Codex), for at most ten minutes, only to write its report (`hansa status` and `hansa show`
   say so). A task still fails, with that report (else the worker's notes and last call); a
   verification's verdict then stands, marked as written after the stop. Split or clarify the task
   rather than re-run it unchanged.
-- A failed write (a full disk) does not stop `hansa serve`: free space so it can record what it kept.
-  More: `hansa help free-space`.
 - hansa replaces the keys it knows wherever it shows or records text. It cannot see into compressed
   files, and the event log keeps what it recorded before a key was saved (More:
   `hansa help desk-files`). hansa refuses to merge a change that holds a key it knows: redo it with
