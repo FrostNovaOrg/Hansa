@@ -107,7 +107,7 @@ they show what is merged, missing evidence and released; `show` also gives the g
 | `hansa memory-floor [GB]` | available memory under which nothing new starts |
 | `hansa cost [--days N \| --since HH:MM] [--by seat\|lane\|task\|...]` | tokens and their worth at the principal's prices |
 | `hansa ask "<what>" [--why "<why only the principal can do it>"] [--goal G] [--holds]` / `--close N "<outcome>"` | record a principal to-do / close #N with its outcome; alone: open to-dos in full; `--closed [--page N]`: closed ones, with outcomes |
-| `hansa release [L [TARGET] ["<note>"]]` / `yes\|no ID CODE` | ask for or list releases / answer one |
+| `hansa release [L [TARGET] ["<note>"]]`, `--show ID`, `--stop ID`, `yes\|no ID CODE` | ask for or list releases; `--show`: its kept output; `--stop`: call it off, and stop a running watch; answer one |
 | `hansa changelog L [TARGET]` | list workers' changelog lines for the next release |
 | `hansa notes [PATH]` / `notes archive FILE HEADING` | notes/ with headings / move a section out |
 | `hansa gaps [--all]` / `gaps show ID` / `gaps mark ID fixed\|later\|wontfix "why"` | notes |
@@ -190,9 +190,10 @@ The lane's check runs on every changed task; `hansa diff <id> --stat` shows the 
   something worked before the change and no longer does, or that part of what the task asked is not
   done, is a defect: send the task back naming it; the other notes go to `hansa gaps`, to be marked.
   Pass on what matters from the verifier's `Not looked at:` list in plain words for the principal.
-- Verifying the same task again goes on as a follow-up does. `--lane L` gives a fresh look, on another
-  lane of the same repository: another model sees other things than the same model, but may judge
-  more strictly and send more work back; use it if the task's provider is new to the desk or its lane is busy.
+- Verifying the same task again goes on in the earlier verification's conversation, never a worker's,
+  as a follow-up does. `--lane L` gives a fresh look, on another lane of the same repository: another
+  model sees other things than the same model, but may judge more strictly and send more work back;
+  use it if the task's provider is new to the desk or its lane is busy.
 - A verify lane (`hansa lane set V verify_for L ...`) takes the verifications of the lanes it lists.
 - Security, credentials, money, releases or stored data: `hansa verify <id>`, and also have the
   `reviewer` helper read the change.
