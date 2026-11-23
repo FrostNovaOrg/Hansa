@@ -95,6 +95,13 @@ class ErrorMappings(Scratch):
 class Wordings(unittest.TestCase):
     """Other forms Codex has used, through classify alone."""
 
+    def test_model_error_patterns_match_hansa(self):
+        for name in ("NO_MODEL", "HTTP_STATUS"):
+            with self.subTest(pattern=name):
+                core, adapter = getattr(hansa_run, name, None), getattr(shim, name)
+                self.assertIsNotNone(core, name)
+                self.assertEqual((core.pattern, core.flags), (adapter.pattern, adapter.flags))
+
     def kind(self, text):
         run = {"type": "result", "is_error": True, **shim.classify(text)}
         return hansa_run.unusable_reason(run, "")[0] or hansa_run.network_reason(run, ""), run

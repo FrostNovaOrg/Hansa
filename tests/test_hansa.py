@@ -70666,6 +70666,23 @@ class WorkflowTest(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertRegex(action, r"^[\w-]+/[\w-]+@[0-9a-f]{40}$")
 
+    def test_hansa_does_not_import_contrib(self):
+        # An installed hansa must run without the optional components in contrib.
+        package = Path(hansa.__file__).resolve().parent
+        imports = []
+        for path in sorted(package.rglob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    names = [node.module]
+                else:
+                    continue
+                for name in names:
+                    if name.split(".", 1)[0] == "contrib":
+                        imports.append(f"{path.relative_to(package.parent)}:{node.lineno}: {name}")
+        self.assertEqual(imports, [])
+
     def test_installed_tools_have_exact_versions_and_an_explicit_node(self):
         for name, job in self.jobs:
             with self.subTest(job=name):

@@ -34,8 +34,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from contrib.codex.shim.hansa_codex_shim import model_error
-
 from . import account, after, build, installed, installed_text, pictures, project_files, session_vars, without_session
 from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
@@ -116,6 +114,14 @@ QUOTA_STATUS = {429}
 AUTH = re.compile(r"authentication_error|invalid (x-)?api[ -]key|API Error: 40[13]\b|permission_error", re.I)
 AUTH_STATUS = {401, 403}
 LOGIN = re.compile(r"Not logged in|Please run /login", re.I)  # Claude Code itself has no login for this provider
+# HTTP 400/404 alone can mean a bad request or a missing route. The adapter tests compare these
+# patterns with the standalone Codex shim's copies.
+NO_MODEL = re.compile(r"\bmodel[_ -]not[_ -](?:found|available|supported|exist)\b|"
+                      r"\b(?:unknown|unsupported|no such)[_ -]model\b|\bis not a valid model\b|"
+                      r"\bmodel\b[^\n]{0,120}?\b(?:does not exist|doesn't exist|may not exist|not found|not exist|"
+                      r"(?:is |is currently )?not (?:available|supported))\b", re.I)
+HTTP_STATUS = re.compile(r"(?:\b(?:API Error|Codex failed|status(?: code)?|HTTP)\s*:?\s*|^\s*)([1-5]\d\d)\b|"
+                         r"\b(5\d\d) (?:Internal|Bad Gateway|Service Unavailable|Gateway Time)", re.I | re.M)
 # A subscription's login that has run out: Claude Code says so with HTTP 401 and an authentication_error, which
 # is no key to save but a login to make again (unusable_reason gives it as "login" for a subscription provider)
 LOST_LOGIN = re.compile(r"OAuth token (?:has expired|has been revoked|is expired)", re.I)
@@ -5779,6 +5785,13 @@ def safety_stopped(run) -> bool:
     if SAFETY_NOTICE.match(said.strip()):
         return True
     return str(run.get("api_error_status")) == "400" and bool(SAFETY_400.match(said.strip()))
+
+
+def model_error(text: str, status=None) -> tuple:
+    """The HTTP status and whether the error identifies an unknown model. Keep in step with the Codex shim."""
+    if status is None and (m := HTTP_STATUS.search(text)):
+        status = int(m.group(1) or m.group(2))
+    return status, status in (None, 400, 404) and bool(NO_MODEL.search(text))
 
 
 def unusable_reason(run: dict, err: str, subscription: bool = False, *, codex: bool = False):
