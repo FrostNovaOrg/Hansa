@@ -407,6 +407,12 @@ last check and its last merge check apart, each under a line of its own (`== che
 how it ended, the file in the task's folder with its saved output (`check.log`, `merge-check.log`, or
 `merge-setup.log` when the lane's setup failed before the merge check) with line and byte counts, and up to its
 last 20 lines, indented and with terminal escape sequences stripped.
+`hansa lane try L` shows up to 15 lines per step, each capped at 200 characters.
+Carriage returns split progress updates into lines. The preview strips terminal
+sequences and shows remaining control characters as visible escapes.
+The terminal report in `hansa show ID` keeps line breaks and tabs and shows
+other control characters as visible escapes so they cannot affect the display.
+Use `hansa show ID --report` to read the whole saved report.
 `hansa show ID --check-log` and `hansa show ID --merge-check-log` print the saved output with keys removed.
 For large logs, hansa keeps about 2 MiB from each end and adds a line saying how many bytes it left out.
 For setups and checks, a command killed by a signal exits with 128 plus the signal number on both Linux

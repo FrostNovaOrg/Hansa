@@ -488,6 +488,9 @@ one line, in text read as UTF-8), earlier:
   a merge check looks again at the merge commit it would land; either sends
   the task back for review with the places in its result.
 
+The terminal shows control characters as visible escapes in matching excerpts
+and in commit subjects printed when direct commits require approval.
+
 An entry starting with `re:` is a Python regular expression, matched with
 `re.IGNORECASE` within each line wherever a word is checked; a hit names the
 whole entry as written, including `re:`. For example, `re:第\s*\d+\s*笔`

@@ -3769,18 +3769,18 @@ def words_in_merge(desk: Desk, repo, tip: str, commit: str, message: str = "", l
                     settings.get("release_mailbox_allow") or [])[0]
 
 
-def words_text(tid: str, hits: list) -> str:
+def words_text(desk: Desk, tid: str, hits: list) -> str:
     """What hansa says when a task's merge holds forbidden words: the words, the places, and what to do."""
     from .release import hits_text, mailbox_refusal
-    mailbox = mailbox_refusal(hits, tid)
+    mailbox = mailbox_refusal(desk, hits, tid)
     if mailbox:
         return f"the change in {tid} is not merged: {mailbox}"
     if any(h.get("kind") == "pattern_limit" for h in hits):
-        return (f"the change in {tid} is not merged:\n{hits_text(hits)}\n"
+        return (f"the change in {tid} is not merged:\n{hits_text(desk, hits)}\n"
                 f"For words found in the history, take them out with hansa retry {tid} --fresh \"...\", "
                 "or ask the principal (hansa ask). More: hansa help forbidden-words")
     return (f"the change in {tid} holds words the principal keeps from going out (release_forbidden), so it is not "
-            f"merged: once on the base branch, its history would keep them\n{hits_text(hits)}\nTake them out with "
+            f"merged: once on the base branch, its history would keep them\n{hits_text(desk, hits)}\nTake them out with "
             f"hansa retry {tid} --fresh \"...\" (a retry that continues from {tid} keeps its commits; a word in the "
             f"title or in the lane's merge_message or identity: add the task again with another --title, or change "
             f"the lane), or ask the principal about the words (hansa ask). More: hansa help forbidden-words")
@@ -7457,7 +7457,7 @@ def plain_merge(desk: Desk, tid: str, lane: dict) -> str | None:
                 why = f"the change holds the key of {', '.join(leaked)}"
             elif words:
                 desk.event("merge_forbidden", task=tid, found=len(words))
-                why = desk.redact(words_text(tid, words))
+                why = words_text(desk, tid, words)
         if why:
             end_merge_check(desk, tid, {"ok": False, "onto": tip, "at": now(), "note": f"{why}; nothing was merged"})
             return None
@@ -7747,7 +7747,7 @@ def merge_landing_problem(desk: Desk, m: dict, repo, name: str, onto: str, commi
         return f"the change holds the key of {', '.join(leaked)}"
     if words:
         desk.event("merge_forbidden", task=m["id"], found=len(words))
-        return desk.redact(words_text(m["id"], words))
+        return words_text(desk, m["id"], words)
     return ""
 
 
@@ -8028,8 +8028,9 @@ def finish_try(desk: Desk, lane_name: str) -> dict:
         log = desk.redact(read_bounded(f, TRY_KEEP // 2, TRY_KEEP // 2)).encode("utf-8", errors="replace").decode(
             "utf-8") if f.exists() else ""  # a byte that is not UTF-8 is one "?"
         ran = code is not None or f.exists()
+        tail = log.replace("\r\n", "\n").replace("\r", "\n").strip(" \t\n")
         steps[step] = {"command": t[step], "ran": ran, "exit": code, "seconds": secs,
-                       "tail": log.strip().splitlines()[-15:]}
+                       "tail": tail.split("\n")[-15:] if tail else []}
         if ran and code != 0:
             steps[step]["hints"] = output_hints(log)
         if ran:
