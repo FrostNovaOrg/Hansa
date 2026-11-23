@@ -18583,7 +18583,7 @@ def save():'''))
         self.assertIn(f"{tid} failed the lane's check", said)
         self.assertNotIn("uncommitted", said)
         said = self.refused("merge", tid, "--despite-check")  # the other refusal holds too
-        self.assertIn(f"the checkout at {self.repo} has uncommitted changes; nothing was merged", said)
+        self.assertIn(f"the checkout at {self.repo.resolve()} has uncommitted changes; nothing was merged", said)
 
     def test_a_merge_that_waited_its_turn_names_a_checkout_on_another_branch_before_a_key_saved_meanwhile(self):
         later = "sk-saved-while-it-waited-0793"
