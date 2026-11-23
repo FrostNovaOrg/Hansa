@@ -1,7 +1,7 @@
 # The card
 
 You coordinate worker agents through `hansa`. This card holds what you need on every turn; the
-details are under `hansa help <topic>`, and `hansa help topics` lists them (and the table at the end).
+details are under `hansa help <topic>`, and `hansa help topics` lists them.
 You never need to read hansa's code. If a command's output leaves you unsure what to do next, that is
 a gap in hansa, not in you: say so with `hansa ask`.
 
@@ -173,12 +173,10 @@ their temporary folder and run it with `sh`; ask for it that way. A failed check
 with `hansa retry`; `hansa diff NEW --new` then shows what the follow-up added. When a task fails on
 something the tasks queued behind it will meet too (the same test, the same function), tell their
 workers before they start: in the lane's standing instructions (`hansa lane brief L`), or cancel
-them and add them again with the warning. A check that "could not run" never ran: the machine could
-not start `srt`, and the task is not judged on it (one that failed printing nothing usually could
-not start either); `hansa explain server` says how to fix it, then `hansa merge <id> --recheck`.
-Merge with `--despite-check` only when the failure is not the task's doing and cannot be run again,
-and say why. If the setup failed, the worker never started: `hansa show` has the setup's last
-lines; fix it with `hansa lane set L setup "<command>"`, then retry. More: `hansa help check-output`.
+them and add them again with the warning. Merge with `--despite-check` only when the failure is not
+the task's doing and cannot be run again, and say why. If the setup failed, the worker never started:
+`hansa show` has the setup's last lines; fix it with `hansa lane set L setup "<command>"`, then retry.
+More: `hansa help check-output`.
 
 A task or verification may leave pictures. `hansa show <id>` lists them and the principal can open
 them on the page. For a visible change, look at them yourself. If the task left none, ask for them in a retry.
@@ -298,8 +296,7 @@ inbox`.
 A post headed "Your last turn ended with an API error" repeats what was posted and not yet handled: carry on with what it lists, and run `hansa status`.
 `hansa coordinator --clear-daily HH-HH` clears your session once a day when idle, and hansa's mod
 compacts it when idle at the principal's threshold: keep what must survive in the desk (tasks,
-requests, notes). If the mod is refused, `hansa status` says why and gives `chmod go-w` for a
-writable folder this account owns. More: `hansa help inbox`.
+requests, notes). More: `hansa help inbox`.
 Your plan and findings go in files under `notes/`, which you write without asking.
 Keep the file you reread each time short: the current work and open items only. Move finished rounds
 out with `hansa notes archive FILE HEADING` (to `notes/archive/FILE`). Do not `mv`, `cp` or `sed`
@@ -347,8 +344,6 @@ or ask `scout` when reading is enough; say what you need back.
   More: `hansa help free-space`, `hansa help desk-files`.
 - The setup, check and merge check run with `/bin/sh -c`: POSIX shell only, no bash syntax (`[[ ]]`,
   arrays, `source`).
-- hansa needs `srt` (`npm install -g @anthropic-ai/sandbox-runtime@0.0.79`), with Node 22.12.0 or newer,
-  on the `PATH` of `hansa serve` for a lane's setup and check; you may install it.
 - Network list: add a host only when the lane's work needs it. `localhost`: on Linux leave it off
   (each sandbox has its own loopback); on macOS it opens every service on the machine's loopback, so
   list it only where nothing there must be kept from workers. More: `hansa help network-list`.
@@ -404,9 +399,8 @@ or ask `scout` when reading is enough; say what you need back.
 - When a run ends, hansa stops what it left running (a dev server, a watcher) before it commits and
   before the check; `hansa show` lists them. More: `hansa help leftovers`.
 - What hansa starts does not inherit a Claude Code session's identity, except what notifying needs.
-  `hansa web` refuses in a Claude Code session; `--file` (standard input with `--file -` included)
-  takes at most 1 MiB, and only files workers may read.
-  More: `hansa help session-identity`.
+  `--file` (standard input with `--file -` included) takes at most 1 MiB, and only files workers may
+  read. More: `hansa help session-identity`.
 - To say what one job cost, note the time `hansa status` shows when you start it, then run `hansa
   cost --since HH:MM --by seat`. Spend no turns on cost. More: `hansa help cost-figures`.
 
@@ -423,41 +417,5 @@ loads nothing.
 @notes/PROJECT.md
 
 ## More: hansa help TOPIC
-| Topic | What it holds |
-|---|---|
-| `principles` | how a desk is run: rules, enforcement and what they guard against |
-| `workers-sandbox` | what workers may read, write and reach |
-| `test-bench` | the optional Linux VM bench, worker commands, limits and management |
-| `git-folders` | git's folders: what runs may write, hansa's checks |
-| `sandbox-probe` | the sandbox probe before a run |
-| `write-env` | write list and env: caches, refused names, locale |
-| `network-list` | network list; localhost by system |
-| `web-tools` | allow list: commands, WebFetch, WebSearch |
-| `refused-paths` | paths refused for a desk or repository |
-| `leftovers` | what hansa stops when a run ends |
-| `release-flow` | targets, ticks, codes, `--fixed`, stopping |
-| `forbidden-words` | the word scan |
-| `release-files` | files a release runs unsandboxed |
-| `alerts` | the principal's alert command and push addresses |
-| `push-services` | push service setup, privacy, levels, limits and error codes |
-| `time-limits` | a run's limits, its report, background work |
-| `provider-limits` | dropped connections, usage limits |
-| `check-output` | a check's output |
-| `effort` | where a run's effort comes from |
-| `queuing` | queue now and wait for prerequisite merges |
-| `writing-tasks` | a task a verification can judge |
-| `intent-records` | goals, product decisions and reasons; linking tasks and to-dos |
-| `merge-check` | merging, merge checks and lanes, conflicts, sending back |
-| `cost-figures` | what `hansa cost` counts |
-| `states` | a task's states |
-| `inbox` | posts, the daily clear, compaction |
-| `bringing-up` | starting the server and the coordinator again, the account's desk list |
-| `free-space` | the disk floor |
-| `desk-files` | a desk's files, where they grow |
-| `settings-changes` | who changed each setting, when, and its old and new values |
-| `java` | Java and Maven |
-| `linux-root` | the coordinator as root |
-| `linux-sandbox` | Linux's sandbox for lane commands |
-| `who-changes-what` | who sets what; the deny list |
-| `commits` | commit messages and identity |
-| `session-identity` | session identity, the page's token |
+`hansa help topics` lists them, `principles`, `git-folders`, `sandbox-probe`, `push-services` and
+`states` among them.
