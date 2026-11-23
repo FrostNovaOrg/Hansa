@@ -313,8 +313,6 @@ def change(desk: Desk, rid, decide) -> dict | None:
         fields = decide(r) if r else None
         if fields is None:
             return None
-        if "state" in fields and fields["state"] not in STATES:
-            raise ValueError(f"release state {fields['state']!r} is not in STATES")
         r.update(fields)
         _write(desk, rs)
     return r

@@ -490,13 +490,88 @@ def page_tables(name):
     return tables
 
 
-def string_literals(*functions):
-    """Every string literal in the functions' (or modules') source."""
-    found = set()
-    for function in functions:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
-        found |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-    return found
+def possible_values(expr, names=None, keys=None):
+    """The strings expr can be, read from its source: a constant, either side of `a if c else b`, each side of `or`,
+    the values (and default) of a literal dict's .get, what a name is assigned (names: {name: [expressions]}), and a
+    subscript X["k"] as what the dict literals in keys ({"k": [expressions]}) hold. Anything else fails, so a new
+    way of making a value is followed here by hand, not missed."""
+    names, keys = names or {}, keys or {}
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return {expr.value}
+    if isinstance(expr, ast.IfExp):
+        return possible_values(expr.body, names, keys) | possible_values(expr.orelse, names, keys)
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        return set().union(*(possible_values(x, names, keys) for x in expr.values))
+    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "get"
+            and isinstance(expr.func.value, ast.Dict)):
+        return set().union(*(possible_values(x, names, keys) for x in [*expr.func.value.values, *expr.args[1:]]))
+    if isinstance(expr, ast.Name) and expr.id in names:
+        return set().union(*(possible_values(x, names, keys) for x in names[expr.id]))
+    if (isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Constant)
+            and expr.slice.value in keys):
+        return set().union(*(possible_values(x, names, keys) for x in keys[expr.slice.value]))
+    raise AssertionError(f"cannot tell what values {ast.unparse(expr)!r} has (line {expr.lineno}): follow it in "
+                         "possible_values")
+
+
+def function(tree, name):
+    return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+
+
+def waiting_codes_given(source):
+    """{"result": codes, "reason": codes}: every code hansa/run.py's waiting_detail (given its source) can pass to
+    its result (waiting_code) and to its reason (the lanes' and providers' reasons). A code can come from a name
+    assigned in waiting_detail (the provider code map) or from a dict that waiting_looks builds (the resource
+    codes, resource["code"])."""
+    tree = ast.parse(source)
+    detail, looks = function(tree, "waiting_detail"), function(tree, "waiting_looks")
+    names, keys = {}, {}
+    for n in ast.walk(detail):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            names.setdefault(n.targets[0].id, []).append(n.value)
+    for n in ast.walk(looks):
+        if isinstance(n, ast.Dict):
+            for k, v in zip(n.keys, n.values):
+                if isinstance(k, ast.Constant):
+                    keys.setdefault(k.value, []).append(v)
+    given = {"result": set(), "reason": set()}
+    for n in ast.walk(detail):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in given:
+            given[n.func.id] |= possible_values(n.args[0], names, keys)
+    return given
+
+
+def release_states_written(source):
+    """Every state hansa/release.py (given its source) writes into a release request: a dict literal's "state"
+    (a request record, or the fields a change sets), a .update(state=...) and an x["state"] = .... Left out by
+    name, as they are no request's state: a watch run's own state (the dict under "watch_run", and the fields given
+    to _watch_change, which go there), and stop_release's replies to the command line (its returns, as
+    watch_stopping and stopping), which nothing records."""
+    tree = ast.parse(source)
+    skipped = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Dict):
+            for k, v in zip(n.keys, n.values):
+                if isinstance(k, ast.Constant) and k.value == "watch_run":
+                    skipped |= {id(x) for x in ast.walk(v)}
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_watch_change":
+            skipped |= {id(x) for arg in n.args for x in ast.walk(arg)}
+    for n in ast.walk(function(tree, "stop_release")):
+        if isinstance(n, ast.Return) and n.value is not None:
+            skipped |= {id(x) for x in ast.walk(n.value)}
+    written = set()
+    for n in ast.walk(tree):
+        if id(n) in skipped:
+            continue
+        if isinstance(n, ast.Dict):
+            written.update(*(possible_values(v) for k, v in zip(n.keys, n.values)
+                             if isinstance(k, ast.Constant) and k.value == "state"))
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "update":
+            written.update(*(possible_values(k.value) for k in n.keywords if k.arg == "state"))
+        elif isinstance(n, ast.Assign):
+            written.update(*(possible_values(n.value) for x in n.targets if isinstance(x, ast.Subscript)
+                             and isinstance(x.slice, ast.Constant) and x.slice.value == "state"))
+    return written
 
 
 class VocabularyTest(unittest.TestCase):
@@ -514,8 +589,13 @@ class VocabularyTest(unittest.TestCase):
         lists = [run.WAITING_CODES, run.WAITING_LANE_CODES, run.WAITING_PROVIDER_CODES]
         everything = [code for codes in lists for code in codes]
         self.assertEqual(len(everything), len(set(everything)), "a code is in two lists")
-        self.assertLessEqual(set(everything), string_literals(run.waiting_detail, run.waiting_looks),
-                             "a listed code waiting_detail never gives")
+        given = waiting_codes_given((ROOT / "hansa" / "run.py").read_text(encoding="utf-8"))
+        self.assertLessEqual(given["result"], set(run.WAITING_CODES), "waiting codes missing from WAITING_CODES")
+        self.assertLessEqual(given["reason"], set(run.WAITING_LANE_CODES + run.WAITING_PROVIDER_CODES),
+                             "reasons missing from WAITING_LANE_CODES and WAITING_PROVIDER_CODES")
+        self.assertEqual(given["result"], set(run.WAITING_CODES), "a listed code waiting_detail never gives")
+        self.assertEqual(given["reason"], set(run.WAITING_LANE_CODES + run.WAITING_PROVIDER_CODES),
+                         "a listed reason waiting_detail never gives")
         self.assertEqual(table_names(doc_section("desk.md", "Why a queued task waits")), [list(x) for x in lists])
         tables = page_tables("waitReasons")
         self.assertEqual(len(tables), 2)  # Chinese, then English
@@ -526,8 +606,9 @@ class VocabularyTest(unittest.TestCase):
     def test_release_states_in_docs_and_page_are_the_states_a_release_gets(self):
         from hansa import release
         self.assertEqual(release.STATES[:len(release.OPEN)], release.OPEN)
-        self.assertLessEqual(set(release.STATES) - set(release.OPEN), string_literals(release),
-                             "a listed state nothing sets")
+        written = release_states_written((ROOT / "hansa" / "release.py").read_text(encoding="utf-8"))
+        self.assertLessEqual(written, set(release.STATES), "states hansa/release.py writes that STATES lacks")
+        self.assertEqual(written, set(release.STATES), "a listed state nothing writes")
         self.assertEqual(table_names(doc_section("releases.md", "A request's states")), [list(release.STATES)])
         tables = page_tables("goalReleaseStates")
         self.assertEqual(len(tables), 2)
@@ -535,16 +616,41 @@ class VocabularyTest(unittest.TestCase):
             with self.subTest(language=language):
                 self.assertEqual(keys, list(release.STATES))
 
-    def test_release_change_refuses_a_state_outside_the_list(self):
-        from hansa import release
-        desk = unittest.mock.MagicMock()
-        with unittest.mock.patch.object(release, "releases", return_value=[{"id": 1, "state": "waiting"}]), \
-                unittest.mock.patch.object(release, "_write") as write:
-            with self.assertRaisesRegex(ValueError, "stale"):
-                release.change(desk, 1, lambda r: {"state": "stale"})
-            write.assert_not_called()
-            self.assertEqual(release.change(desk, 1, lambda r: {"state": "void"})["state"], "void")
-            write.assert_called_once()
+    def mutated(self, path, *changes):
+        """hansa/PATH's source with each (old, new) made once; old must be there exactly once."""
+        source = (ROOT / "hansa" / path).read_text(encoding="utf-8")
+        for old, new in changes:
+            self.assertEqual(source.count(old), 1, old)
+            source = source.replace(old, new)
+        return source
+
+    def test_the_waiting_code_scan_finds_a_made_up_code_in_each_place_codes_come_from(self):
+        for change, where in (
+                (('result("paused", ', 'result("made_up", '), "result"),
+                (('result("slot", "waiting for a free slot")', 'result("made_up", "waiting for a free slot")'),
+                 "result"),
+                (('resource = {"code": "memory", ', 'resource = {"code": "made_up", '), "result"),  # waiting_looks
+                (('why.append(reason("busy", ', 'why.append(reason("made_up", '), "reason"),
+                (('"no key": "no_key"', '"no key": "made_up"'), "reason"),  # the provider code map
+                (('else "unknown"))', 'else "made_up"))'), "reason")):
+            with self.subTest(change=change[1]):
+                given = waiting_codes_given(self.mutated("run.py", change))
+                self.assertIn("made_up", given[where])
+        with self.assertRaisesRegex(AssertionError, re.escape("made_up_code()")):
+            waiting_codes_given(self.mutated("run.py", ('result("paused", ', 'result(made_up_code(), ')))
+
+    def test_the_release_state_scan_finds_a_made_up_state_and_leaves_out_watches_and_replies(self):
+        for change in (('{"state": "refused", ', '{"state": "made_up", '),
+                       ('x.update(state="void", ', 'x.update(state="made_up", '),
+                       ('"state": "forbidden" if hits else', '"state": "made_up" if hits else'),
+                       ('"done" if ok else "failed", "exit"', '"done" if ok else "made_up", "exit"')):
+            with self.subTest(change=change[1]):
+                self.assertIn("made_up", release_states_written(self.mutated("release.py", change)))
+        for change in (('{"watch_run": {"state": "starting", ', '{"watch_run": {"state": "made_up", '),
+                       ('_watch_change(desk, rid, {"state": "running", ', '_watch_change(desk, rid, {"state": "made_up", '),
+                       ('"state": "watch_stopping"', '"state": "made_up"')):
+            with self.subTest(change=change[1]):
+                self.assertNotIn("made_up", release_states_written(self.mutated("release.py", change)))
 
     def test_rest_kinds_in_docs_and_page_are_the_ones_providers_rest_for(self):
         from hansa import rests, run

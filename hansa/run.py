@@ -9472,20 +9472,16 @@ WAITING_PROVIDER_CODES = ("missing_provider", "no_endpoint", "no_key", "credit",
 def waiting_detail(desk: Desk, s: dict, m: dict, busy: set, looks: dict | None = None) -> dict:
     """The unchanged command sentence alongside codes and values for the page's dictionaries.
     Nested reasons carry their own English fallback, so newer codes remain readable by older pages.
-    Every code is one of WAITING_CODES, WAITING_LANE_CODES or WAITING_PROVIDER_CODES."""
+    Every code is one of WAITING_CODES, WAITING_LANE_CODES or WAITING_PROVIDER_CODES (tests/test_docs.py checks)."""
     from .page_messages import describe, provider
     lk = looks or waiting_looks(desk, s)
 
     def reason(code, text, **values):
-        if code not in WAITING_LANE_CODES + WAITING_PROVIDER_CODES:
-            raise ValueError(f"waiting reason {code!r} is in neither WAITING_LANE_CODES nor WAITING_PROVIDER_CODES")
         if "why" in values:
             values["why_message"] = describe(values["why"])
         return {"code": code, "values": values, "text": text}
 
     def result(code, text, **values):
-        if code not in WAITING_CODES:
-            raise ValueError(f"waiting code {code!r} is not in WAITING_CODES")
         return {"waiting": text, "waiting_code": code, "waiting_values": values}
 
     dependencies = after.pending(m, lk["tasks"])
