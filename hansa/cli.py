@@ -28,12 +28,12 @@ from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
                    PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, work_lane_problem, write_text, mkdir_private)
 from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO_SUBMODULES,
-                  HOLDING_VERDICTS, repo_gone_text, VERIFY_END, VERIFY_TASK, Dispatcher, base_moved, blocked_held, blocked_line, blocked_next, branch_holds, check_provider, close_verification, conflict_advice,
+                  HOLDING_VERDICTS, repo_gone_text, VERIFY_END, VERIFY_TASK, Dispatcher, blocked_held, blocked_line, blocked_next, branch_holds, busy_lanes, check_provider, close_verification, conflict_advice,
                   conflict_places, conflicted_files, finish_merge_check, rounds_of, git, identity_env, keys_in_change, lane_holder,
                   lane_identity, merge_lane, merge_check_lane,
                   MARKERS_ON_PURPOSE, beat, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, merge_needs_check, merge_target,
                   not_looking, own_merge_check, proc_start, provider_env, pulse,
-                  quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, tried_lanes, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_text, write_try,
+                  quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_text, write_try,
                   merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, landing_problem,
                   is_local, mac_loopback_listeners, worktree_git_settings)
 from .states import IN_PROGRESS, REPLACEABLE, UNFINISHED, awaiting_review, lane_occupied, occupied_lane
@@ -684,8 +684,7 @@ def _waits(desk: Desk, tid: str, *, all_reasons: bool = False) -> str:
     ln = desk.settings()["lanes"].get(m.get("lane") or "")
     if ln and not Path(ln["repo"]).is_dir():  # before hansa serve has tried it and held the lane (run.start)
         return f"\n{tid} waits: lane {m['lane']}'s {repo_gone_text(m['lane'], ln['repo']).removeprefix('its ')}"
-    busy = ({occupied_lane(t) for t in desk.tasks() if lane_occupied(t)} | tried_lanes(desk)
-            if all_reasons else set())
+    busy = busy_lanes(desk, desk.tasks()) if all_reasons else set()
     detail = waiting_detail(desk, desk.settings(), m, busy)
     why = detail["waiting"]
     return (f"\n{tid} waits: {why}" if detail["waiting_code"] == "after" or "no provider ready" in why
@@ -1644,7 +1643,7 @@ def queue_verification(desk: Desk, tid: str, *, lane="", effort="", note="", ses
         candidates = [n for n, ln in s["lanes"].items() if lane in ln.get("verify_for", [])]
         if candidates:
             tasks = desk.tasks()
-            busy = {occupied_lane(t) for t in tasks if lane_occupied(t)}
+            busy = busy_lanes(desk, tasks, tries=False)
             queued = {n: sum(t["state"] == "queued" and t.get("lane") == n for t in tasks) for n in candidates}
             selected = min(candidates, key=lambda n: (n in busy or queued[n] > 0, queued[n]))
     target = target or selected or lane
@@ -1873,7 +1872,7 @@ def cmd_wait(a):
         mins = int((time.time() - m["started"]) // 60) if m.get("started") else 0
         provider_wait = ""
         if m["state"] == "queued":
-            busy = {occupied_lane(t) for t in desk.tasks() if lane_occupied(t)} | tried_lanes(desk)
+            busy = busy_lanes(desk, desk.tasks())
             detail = waiting_detail(desk, desk.settings(), m, busy)
             if detail["waiting_code"] == "lanes" and any(
                     r["code"] == "providers" for r in detail["waiting_values"]["reasons"]):

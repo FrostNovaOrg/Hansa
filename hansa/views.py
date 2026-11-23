@@ -15,10 +15,10 @@ from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    LANE_FIELD_SPECS, LANE_MERGE_BATCH,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
-from .run import (attempt_used_try, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
+from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
                   codex_login, credit_text, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
-                  lane_env, read_task_log, server_text, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
+                  lane_env, read_task_log, server_text, slots_taken, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
 from .states import REVIEW, STATES, UNFINISHED, awaiting_review, lane_occupied, occupied_lane
 
 
@@ -375,7 +375,7 @@ def merge_lane_wait(desk: Desk, m: dict, tasks: list | None = None) -> str:
         return ""
     if lane != m.get("lane") and lane in tried_lanes(desk):
         return "try"
-    return "slot" if sum(lane_occupied(x) for x in (desk.tasks() if tasks is None else tasks)) >= s["concurrency"] else ""
+    return "slot" if slots_taken(desk.tasks() if tasks is None else tasks) >= s["concurrency"] else ""
 
 
 def merge_check_text(desk: Desk, m: dict, tasks: list | None = None, sentence: bool = False) -> str:
@@ -1113,7 +1113,7 @@ def status(desk: Desk) -> dict:
                 "todo": (m.get("blocked") or {}).get("todo"), "next": blocked_next(desk, m)}
                for m in tasks if m["state"] == "blocked" and not m.get("closed") and not blocked_held(desk, m)]
     tried = tried_lanes(desk)
-    busy = {occupied_lane(m) for m in tasks if lane_occupied(m)} | tried
+    busy = busy_lanes(desk, tasks, tries=tried)
     held = sandbox_held(desk)
     last = last_round(desk)
     server = server_state(desk)
@@ -1931,7 +1931,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     if m["state"] == "queued":
         s, states = desk.settings(), desk.provider_state()
         tasks = desk.tasks()
-        busy = {occupied_lane(t) for t in tasks if lane_occupied(t)} | tried_lanes(desk)
+        busy = busy_lanes(desk, tasks)
         waiting = waiting_detail(desk, s, m, busy, waiting_looks(desk, s, tasks))
     verifying = m.get("kind") == "verify"
     meaning = (f"a verification of {m.get('parent')}: a worker ran its change to see whether it holds; never merged"
