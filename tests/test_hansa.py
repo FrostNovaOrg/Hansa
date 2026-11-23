@@ -71560,12 +71560,13 @@ class UntilTest(unittest.TestCase):
         self.assertEqual(seen, ["tick", "look"] * 4)  # a tick before each of the four looks, none after the last
 
     def test_at_the_deadline_it_fails_with_the_failure_text_or_says_what_it_saw(self):
-        r, said = self.run_waiting(lambda t: until(t, lambda: [], 0.2, every=0.01, failure=lambda: "t0001 did not finish"))
-        self.assertEqual((len(r.failures), r.errors, r.skipped), (1, [], []))
-        self.assertIn("t0001 did not finish", said)
-        r, said = self.run_waiting(lambda t: until(t, lambda: [], 0.2, every=0.01))
-        self.assertEqual((len(r.failures), r.errors, r.skipped), (1, [], []))
-        self.assertIn("not within 0.2 s: []", said)
+        # The failure's own message, not a traceback (which quotes this test's source, the texts included).
+        with self.assertRaises(self.failureException) as failed:
+            until(self, lambda: [], 0.2, every=0.01, failure=lambda: "t0001 did not finish")
+        self.assertEqual(str(failed.exception), "t0001 did not finish")
+        with self.assertRaises(self.failureException) as failed:
+            until(self, lambda: [], 0.2, every=0.01)
+        self.assertEqual(str(failed.exception), "not within 0.2 s: []")
 
     def test_the_time_modules_functions_patched_for_hansa_reach_neither_its_clock_nor_its_pause(self):
         looks = []
