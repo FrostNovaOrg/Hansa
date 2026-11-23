@@ -43706,7 +43706,11 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as e:
             self.hansa("lane", "set", "a", "repo", str(self.repo))
         self.assertEqual(e.exception.code, 2)
-        self.assertIn("argument field: invalid choice: 'repo'", errors.getvalue())
+        with unittest.mock.patch("hansa.cli.cmd_help") as helped:
+            main(["help"])
+        field = next(x for x in helped.call_args[0][0].lane_commands["set"]._actions if x.dest == "field")
+        self.assertNotIn("repo", field.choices)  # from the parser: argparse's message differs by Python
+        self.assertIn("repo", errors.getvalue())
         self.assertEqual(self.desk.settings_path.read_bytes(), before)
 
     def test_verify_lane_settings_refuse_invalid_targets_atomically(self):
@@ -48754,14 +48758,21 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
     def test_every_effort_option_offers_the_known_efforts_in_their_order(self):
         options = ((["add", "x"], "--effort"), (["add", "x"], "--verify-effort"), (["retry", "t0001"], "--effort"),
                    (["retry", "t0001"], "--verify-effort"), (["verify", "t0001"], "--effort"))
+        # read from the parser itself, not from argparse's message, whose wording and quoting differ by Python
         for efforts in (EFFORTS, ("", "lo", "hi")):  # as hansa has them, and as it would have others
             with unittest.mock.patch("hansa.cli.EFFORTS", efforts):
+                with unittest.mock.patch("hansa.cli.cmd_help") as helped:
+                    main(["help"])
+                commands = helped.call_args[0][0].commands
                 for args, option in options:
-                    with self.subTest(efforts=efforts, args=args, option=option), \
-                            contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as e:
-                        main(["--desk", str(self.desk.root), *args, option, "nosuch"])
-                    self.assertEqual(e.exception.code, 2)
-                    self.assertIn("(choose from " + ", ".join(f"'{x}'" for x in efforts if x) + ")", error.getvalue())
+                    with self.subTest(efforts=efforts, args=args, option=option):
+                        action = next(x for x in commands[args[0]]._actions if option in x.option_strings)
+                        self.assertEqual(list(action.choices), [x for x in efforts if x])
+                        with contextlib.redirect_stderr(io.StringIO()) as error, \
+                                self.assertRaises(SystemExit) as e:
+                            main(["--desk", str(self.desk.root), *args, option, "nosuch"])
+                        self.assertEqual(e.exception.code, 2)
+                        self.assertIn("nosuch", error.getvalue())
         self.assertEqual(self.desk.tasks(), [])
 
     def test_explain_lane_names_the_command_that_made_or_last_changed_it(self):
@@ -65690,9 +65701,14 @@ else:
         self.assertTrue(any("alert" in x and "principal's" in x for x in said), said)
         self.assertEqual(self.desk.settings()["alert"], {"command": ""})
         err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
             main(["--desk", str(self.desk.root), "lane", "set", "a", "alert", "echo hi"])
-        self.assertIn("invalid choice: 'alert'", err.getvalue())  # lane set has nothing like it
+        self.assertEqual(e.exception.code, 2)
+        with unittest.mock.patch("hansa.cli.cmd_help") as helped:
+            main(["help"])
+        field = next(x for x in helped.call_args[0][0].lane_commands["set"]._actions if x.dest == "field")
+        self.assertNotIn("alert", field.choices)  # lane set has nothing like it
+        self.assertIn("alert", err.getvalue())
         # the page's save is the only way, and it records who saved it and when
         before = time.time()
         out = self.alert_fake()
