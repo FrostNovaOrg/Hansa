@@ -520,14 +520,22 @@ def function(tree, name):
 
 
 def rest_values_written(source, names=None):
-    """Read the kinds and hows of rest starts, using the field builder for omitted hows."""
+    """Read rest kinds and hows from helper calls and direct writes, using the field builder for omitted hows."""
     from hansa.rests import rest_fields
 
     tree = ast.parse(source)
+    written = {"rest_how": set(), "rest_kind": set()}
+    # Scan direct writes outside the field builders. Blank values clear a saved rest.
+    for statement in tree.body:
+        if isinstance(statement, ast.FunctionDef) and statement.name in ("rest_fields", "ended_fields"):
+            continue
+        for n in ast.walk(statement):
+            if isinstance(n, ast.keyword) and n.arg in written:
+                written[n.arg].update(x.value for x in ast.walk(n.value)
+                                      if isinstance(x, ast.Constant) and x.value != "")
     # The wrapper's call to rest_fields forwards its arguments from the starts counted here.
     tree.body = [n for n in tree.body if not isinstance(n, ast.FunctionDef) or n.name != "start_rest"]
     positions = {"start_rest": 2, "rest_fields": 0}
-    written = {"rest_how": set(), "rest_kind": set()}
     for n in ast.walk(tree):
         if not isinstance(n, ast.Call) or not isinstance(n.func, (ast.Name, ast.Attribute)):
             continue
@@ -749,6 +757,12 @@ class VocabularyTest(unittest.TestCase):
         self.assertEqual(written["rest_kind"] | unusable, set(rests.REST_KINDS))
         mutated = self.mutated("run.py", ('start_rest(desk, name, "model",', 'start_rest(desk, name, "made_up",'))
         self.assertIn("made_up", rest_values_written(mutated, names)["rest_kind"])
+        mutated = self.mutated("run.py", ('quota_checked=checked_rest, reason="", rest_kind="",',
+                                         'quota_checked=checked_rest, reason="", rest_kind="made_up", '
+                                         'rest_how="made_up_how",'))
+        values = rest_values_written(mutated, names)
+        self.assertIn("made_up", values["rest_kind"])
+        self.assertIn("made_up_how", values["rest_how"])
         how = re.search(r"`how`\s+\(([^)]*)\)", doc_section("desk.md", "Why a queued task waits"))
         self.assertEqual(re.findall(r"`([a-z_]+)`", how[1]), list(rests.REST_HOWS))
         page = (ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
