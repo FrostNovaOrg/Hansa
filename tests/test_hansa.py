@@ -48937,6 +48937,139 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(self.counted_event_tail(2, 37, limit=37),
                          data.decode("utf-8", "surrogateescape").splitlines())
 
+    def test_top_level_settings_keep_their_keys_and_defaults(self):
+        from hansa.desk import SETTING_SPECS, default_settings
+        expected = {
+            "version": 1,
+            "desk_name": "",
+            "settings_from_outside": False,
+            "concurrency": 1,
+            "disk_floor": 10,
+            "memory_floor": 2,
+            "bench": {"enabled": False, "generation": 0, "build": "absent", "recipe": "",
+                      "acceptance": None, "failure": ""},
+            "cool_minutes": 30,
+            "coordinator": {"provider": "claude", "model": "opus", "effort": "max"},
+            "helpers_model": "",
+            "helpers_effort": "",
+            "coordinator_compact": {"idle_at": 400000, "working_at": 550000},
+            "coordinator_alert": {"no_session_min": 10, "window_min": 10, "review_min": 120, "turn_min": 30},
+            "providers": {"claude": {"kind": "subscription", "model": "opus", "effort": "", "config_dir": ""}},
+            "lanes": {},
+            "workers_may_not_read": [],
+            "releases_without_asking": [],
+            "release_direct": "record",
+            "release_forbidden": [],
+            "release_forbidden_except": [],
+            "release_mailboxes": False,
+            "release_mailbox_allow": [],
+            "alert": {"command": ""},
+            "alert_push": [],
+            "prices": {"claude-haiku-4-5": {"in": 1, "out": 5}, "claude-opus-5": {"in": 5, "out": 25}},
+        }
+        optional = {"alert_language": "en", "workers_may_not_read_added": {}}
+        self.assertEqual(set(SETTING_SPECS), set(expected) | set(optional))
+        self.assertTrue(all(spec.saved_by in ("principal", "coordinator", "either") for spec in SETTING_SPECS.values()))
+        defaults = default_settings()
+        self.assertEqual(list(defaults.items()), list(expected.items()))
+        defaults["providers"]["claude"]["model"] = "changed"
+        defaults["workers_may_not_read"].append("/example/path")
+        defaults["coordinator_compact"]["idle_at"] += 1
+        self.assertEqual(default_settings(), expected)
+
+        settings = {**expected, **optional, "sample_setting": True}
+        self.assertEqual(validate(settings), ["unknown setting: sample_setting"])
+        with unittest.mock.patch.dict(SETTING_SPECS, {"sample_setting": SETTING_SPECS["version"]}):
+            self.assertEqual(validate(settings), [])
+
+    def test_coordinator_cannot_save_any_principal_only_setting(self):
+        from hansa.desk import PRINCIPAL_ONLY
+        self.assertTrue(self.page_save(lambda s: s.update(release_forbidden=["example phrase"]))["ok"])
+        changes = {
+            "releases_without_asking": ["a"],
+            "release_forbidden": ["another phrase"],
+            "release_forbidden_except": [{"entry": "example phrase", "lanes": ["a"]}],
+            "release_mailboxes": True,
+            "release_mailbox_allow": ["test@example.com"],
+            "release_direct": "hold",
+            "alert": {"command": "printf example"},
+            "alert_language": "zh",
+            "alert_push": [{"id": "fixture", "service": "bark", "on": False}],
+            "coordinator_compact": {"idle_at": 300000, "working_at": 500000},
+            "coordinator_alert": {"turn_min": 20},
+            "desk_name": "Example desk",
+            "settings_from_outside": True,
+            "helpers_model": "haiku",
+            "helpers_effort": "low",
+        }
+        self.assertEqual(PRINCIPAL_ONLY, tuple(changes))
+        before = self.desk.settings()
+        rev = self.desk.settings_rev()
+        for key, value in changes.items():
+            with self.subTest(key=key):
+                self.assertNotEqual(value, before[key])
+                candidate = {**before, key: value}
+                self.assertEqual(validate(candidate, self.desk.root), [])
+                problems = self.desk.save_settings(candidate, by="coordinator")
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"{key} is the principal's", problems[0])
+                self.assertEqual(self.desk.settings_rev(), rev)
+
+    def test_page_preserves_every_coordinator_only_setting(self):
+        from hansa.web import NOT_FROM_PAGE
+        before = self.desk.settings()
+        changes = {"lanes": {}, "concurrency": 2, "disk_floor": 11, "memory_floor": 3,
+                   "bench": {**before["bench"], "generation": 1}}
+        self.assertEqual(NOT_FROM_PAGE, tuple(changes))
+        for key, value in changes.items():
+            with self.subTest(key=key):
+                self.assertNotEqual(value, before[key])
+                result = self.page_save(lambda s: s.update({key: value}))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(self.desk.settings()[key], before[key])
+
+    def test_top_level_number_limits_come_from_the_setting_specs(self):
+        from dataclasses import replace
+        from hansa.desk import SETTING_SPECS
+        numeric = {"concurrency": ((1, 8), "whole_number"), "disk_floor": ((0, 100000), "gb_number"),
+                   "memory_floor": ((0, 100000), "gb_number"), "cool_minutes": ((1, 1440), "whole_number")}
+        self.assertEqual({key: spec.limits for key, spec in SETTING_SPECS.items() if spec.limits is not None},
+                         {key: limits for key, (limits, _) in numeric.items()})
+        settings = self.desk.settings()
+        for key, ((lo, hi), code) in numeric.items():
+            with self.subTest(key=key):
+                at_limits = [{**settings, key: value} for value in (lo, hi)]
+                for candidate in at_limits:
+                    self.assertEqual(validate(candidate, self.desk.root), [])
+                narrower = replace(SETTING_SPECS[key], limits=(lo + 1, hi - 1))
+                with unittest.mock.patch.dict(SETTING_SPECS, {key: narrower}):
+                    for candidate in at_limits:
+                        problems = validate(candidate, self.desk.root)
+                        self.assertEqual(len(problems), 1, problems)
+                        self.assertEqual(problems[0].detail, {
+                            "code": code, "values": {"field": key, "min": lo + 1, "max": hi - 1},
+                        })
+
+    def test_page_groups_account_for_every_top_level_setting_once(self):
+        from hansa.desk import SETTING_SPECS
+        from hansa.web import UI
+        page = UI.read_text(encoding="utf-8")
+        table = re.search(r"\nconst GROUP_KEYS = (\{.*?\n\});", page, re.S)
+        self.assertIsNotNone(table)
+        groups = json.loads(re.sub(r"(\w+):", r'"\1":', table[1]))
+        no_section = ["version", "lanes", "concurrency", "disk_floor", "memory_floor", "bench"]
+        self.assertCountEqual([key for keys in groups.values() for key in keys] + no_section, SETTING_SPECS)
+
+    def test_page_efforts_and_provider_kinds_match_the_desk(self):
+        from hansa.desk import PROVIDER_KINDS
+        from hansa.web import UI
+        page = UI.read_text(encoding="utf-8")
+        for name, expected in (("EFFORTS", EFFORTS), ("PROVIDER_KINDS", PROVIDER_KINDS)):
+            with self.subTest(name=name):
+                table = re.search(rf"\nconst {name} = (\[.*?\]);", page, re.S)
+                self.assertIsNotNone(table)
+                self.assertEqual(tuple(json.loads(table[1])), expected)
+
     def test_the_page_cannot_change_lanes_or_concurrency(self):
         skip_unless_ports(self)
         s = self.desk.settings()

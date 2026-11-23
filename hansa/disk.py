@@ -36,12 +36,12 @@ import time
 from pathlib import Path
 
 from . import account
-from .desk import Desk, now, read_json, write_bytes, write_json
+from .desk import DEFAULT_DISK_FLOOR, MAX_FLOOR, Desk, now, read_json, write_bytes, write_json
 from .states import ENDED
 
 GB = 10 ** 9
-DEFAULT_FLOOR = 10  # GB
-MOST_FLOOR = 100000  # GB: a floor past this is a typo
+DEFAULT_FLOOR = DEFAULT_DISK_FLOOR
+MOST_FLOOR = MAX_FLOOR
 MARGIN = 1  # GB over the floor every volume needs before hansa serve starts things again
 SMALL = 4  # a volume smaller than this many times the floor gets 1/SMALL of its size as its floor
 STARTS = "no new task, verification, try, merge or merge check or release"

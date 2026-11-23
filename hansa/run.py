@@ -36,7 +36,7 @@ from pathlib import Path
 
 from . import account, after, build, installed, installed_text, pictures, project_files, session_vars, without_session
 from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
-                   LANE_MERGE_BATCH,
+                   DEFAULT_COOL_MINUTES, LANE_MERGE_BATCH,
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
                    WRITE_FILE, copy_file, read_json, release_files_by_lane, release_files_in, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
 from .desk import _one_look, lane_env as checked_env
@@ -1577,7 +1577,7 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
             until = min(max(reset, t) + 60, t + REST_CAP)
             start_rest(desk, name, "reset", why, until=until, cool_since=t)
         else:
-            minutes = s.get("cool_minutes", 30)
+            minutes = s.get("cool_minutes", DEFAULT_COOL_MINUTES)
             until = t + 60 * minutes
             start_rest(desk, name, "fixed", why, until=until, minutes=minutes, cool_since=t)
         record(desk, name, cool_until=until, cool_since=t, cool_reset=reset or 0,
@@ -1693,7 +1693,7 @@ def quota_probe_reason(st: dict, s: dict, at: float) -> str:
         return "a run hit the usage limit again after a successful automatic check"
     if st.get("rest_how") != "reset" and not st.get("cool_reset"):
         return "no reset time was recorded"
-    if st.get("cool_until", 0) - at <= 60 * s.get("cool_minutes", 30):
+    if st.get("cool_until", 0) - at <= 60 * s.get("cool_minutes", DEFAULT_COOL_MINUTES):
         return "the rest ends within the next check interval"
     return ""
 
@@ -1704,7 +1704,7 @@ def quota_probe_text(st: dict, s: dict) -> str:
     reason = quota_probe_reason(st, s, time.time())
     if reason:
         return f"hansa does not check this rest automatically: {reason}"
-    return f"hansa checks it automatically every {s.get('cool_minutes', 30)} minutes while work waits"
+    return f"hansa checks it automatically every {s.get('cool_minutes', DEFAULT_COOL_MINUTES)} minutes while work waits"
 
 
 def providers_waited_for(desk: Desk, s: dict, tasks: list) -> dict:
@@ -8837,7 +8837,7 @@ class Dispatcher:
                     if not quota_allowed or self.desk.paused():
                         continue
                     if quota_probe_reason(st, s, at) or at - max(st.get("cool_since", at),
-                            st.get("quota_probe_at", 0)) < 60 * s.get("cool_minutes", 30):
+                            st.get("quota_probe_at", 0)) < 60 * s.get("cool_minutes", DEFAULT_COOL_MINUTES):
                         continue
                     if waiting is None:
                         waiting = providers_waited_for(self.desk, s, self.tasks())

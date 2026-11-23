@@ -13,10 +13,10 @@ import sys
 from pathlib import Path
 
 from . import disk
-from .desk import Desk, now, read_json, write_json
+from .desk import DEFAULT_MEMORY_FLOOR, Desk, now, read_json, write_json
 
 GB = disk.GB
-DEFAULT_FLOOR = 2
+DEFAULT_FLOOR = DEFAULT_MEMORY_FLOOR
 MARGIN = 1
 
 
