@@ -167,6 +167,8 @@ If a proxy rewrites `Host` to loopback, add a forwarding header so requests with
 
 ## Status, work and cost on the web page
 
+### Opening the page and its token
+
 For opening the page and setting providers, models and prices, follow
 [Getting started](getting-started.md#open-the-principals-page); for a remote
 desk, use its [SSH tunnel instructions](getting-started.md#work-over-ssh).
@@ -198,6 +200,8 @@ To-dos, Tasks and Cost where a failed load shows, Settings in its error box
 ordinary failure, hansa serve down or answering with an error, still offers
 Retry.
 
+### On a phone
+
 On a phone, the main tabs stay in one row; swipe the row sideways to reach
 the other tabs. The header keeps the desk's name beside the H, cut with an
 ellipsis when it is long (the word Hansa is left out there); the name gets
@@ -209,12 +213,16 @@ cells or cards; in a status pill only a word longer than the pill breaks.
 The Failed panel counts every failed task not closed, and when it lists fewer
 (the latest five) it says how many it shows.
 
+### Renewing or revoking the page's token
+
 After upgrading, restart the desk's server and reopen the printed address:
 the token is renewed automatically when its format changes. A current token
 persists across server restarts. Closing a tab discards its session storage
 unless the browser restores that session. To revoke all copies, stop the
 desk's server, delete `.hansa/web-token`, restart it and open the new address.
 No browser, proxy or server setting is needed for this authentication.
+
+### API errors
 
 The API returns HTTP 400 with JSON fields `ok: false`, `code`, `field` and `problems` for an
 invalid `days` query value (`invalid_query`, field `days`), malformed JSON
@@ -226,6 +234,8 @@ A request the server fails on itself (a record it cannot read, a save without it
 `settings`) gets HTTP 500 with `ok: false`, `error` and `problems` naming the path
 and the failure, and the connection closes after it; the page shows that text where
 the request's answer would go, rather than the browser's "Failed to fetch".
+
+### The tab title and narrow windows
 
 The browser tab and the caption beside Hansa use the
 [desk name saved by the principal](#settings-on-the-web-page). With no name set,
@@ -239,6 +249,8 @@ Up to 860 px wide the tabs wrap onto a second row, so every tab stays in view
 without a sideways scroll; wider windows keep them in one row. Under 640 px a
 page's heading takes one column: on Status, the “Auto updates” note comes below
 the tagline.
+
+### The Goals tab
 
 Goals lists the open goals recorded with `hansa goal add`. Each row uses the counts
 from `hansa goal list`: queued/running, waiting for review, merged, failed, open
@@ -261,6 +273,8 @@ open the existing task details. Tables scroll within the page at phone widths.
 The Chinese labels use the same review, to-do and token price terms as the other tabs.
 See [Goals and product decisions](tasks.md#goals-and-product-decisions) for what
 the counts and evidence mean.
+
+### Pictures in task details and release cards
 
 Task details show the [pictures a run kept](tasks.md#pictures-a-run-keeps) under the report
 ("Pictures"), and a verified task's verification's at its verification step ("What the verifier saw");
@@ -286,6 +300,8 @@ picture file, no git), so a picture gone since keeps its recorded count and open
 task's details show. `/api/status` gives each release row `picture_tasks` (`{id, title, pictures}`, at
 most ten) and `picture_tasks_count`, from outside too; `hansa release --show` is unchanged.
 
+### How the Goals tab updates
+
 The read-only `/api/goals` route requires the usual bearer token. It returns an
 array combining each `goal list --all --json` record (including `counts`) with
 its `goal show G --json` record, including cost. It shares one full events-file
@@ -297,6 +313,8 @@ Returning to the tab or document requests fresh data immediately. Requests do
 not overlap; the next interval starts after the request finishes. Expanded
 decisions stay open across updates, and a 304 leaves the displayed details in
 place. This tab only reads records; changes are recorded through the commands.
+
+### Finding a task in All tasks
 
 All tasks lists every work task, newest queued first, 50 per page through to the
 oldest. Each line shows its number, title, lane, current state, queued time,
@@ -324,6 +342,8 @@ tab refreshes its records while keeping its filters for this page load.
 available page. Invalid page numbers or periods return HTTP 400. It reads task
 metadata once per request, without git history, reports or logs.
 
+### Known gaps
+
 Known gaps lists the verification notes kept by `hansa gaps`, oldest first,
 including notes from closed tasks. Each row shows the note ID, its task's title
 (click to open that task's details), the whole note, the latest mark (none yet,
@@ -336,6 +356,8 @@ for this page load. Text and reasons display as plain text, with the keys hansa
 knows removed. `/api/gaps` reads the same saved notes as the command and requires
 the usual page key.
 
+### How Status refreshes
+
 Status refreshes every five seconds while Status is visible. While an input,
 textarea or select has focus, background refreshes update the header but leave
 the tab's fields in place. With focus on a button or link, the lists keep
@@ -346,12 +368,16 @@ redraws in this page's memory. Each draft stays with its release and action,
 and is dropped when that action is no longer available. Reloading or closing
 the page discards the drafts.
 
+### Provider readiness on Status
+
 In the provider table, a provider without a recorded Ping says “not checked yet”
 in a neutral colour. Green “ready” requires a successful recorded check and no
 current blocking problem. A failed last check has a warning; a current problem
 (such as low credit or a rest) takes precedence. The last check's result, detail
 and time remain visible. These labels do not change which providers can be
 scheduled; an unchecked provider can still be tried.
+
+### The header and its summary line
 
 The header shows the saved desk name under Hansa at every width, or its last
 two path folders, such as `shop/desk`, when no name is set.
@@ -377,6 +403,8 @@ focus to the button that opened the list or menu. On the Chinese page, the desk
 and version items are labelled
 `工作台` and `hansa 版本`; the English current-time item uses `now`, as `hansa status` does.
 
+### Releases, to-dos and top-ups waiting for the principal
+
 When releases await approval, to-dos are open or providers need a credit top-up,
 Status puts them first, before the pipeline and summary cards. Each to-do shows
 its number, what the principal must do, why only they can do it (if given),
@@ -398,6 +426,8 @@ waiting. Folded release lists keep their styling and scrolling. Reloading or
 closing the page discards the fold state. Controls wrap in narrow windows.
 Recent releases stay further down. With nothing waiting, Status keeps its usual order.
 
+### The To-dos tab
+
 The To-dos section lists every item, open and closed, newest first, 50 per page,
 with an all/open/closed filter. It includes the outcome and closure time. Nothing
 is trimmed. Requests recorded by older versions appear here too, and open ones
@@ -406,6 +436,8 @@ The page has no endpoint for recording, answering or closing to-dos;
 `GET /api/todos?page=1&state=open` reads them with the usual bearer key.
 Omit `state` for all items or use `closed`; page numbers are clamped to the
 available pages. Text, reasons and outcomes display as plain text.
+
+### The pipeline strip and lane tracks
 
 Status otherwise starts with a pipeline strip: queued tasks, running workers, running checks,
 awaiting review, running verifications and merge checks. Queued counts the queued
@@ -438,6 +470,9 @@ name, providers and models, and free pill, without a step track; a free merge or
 verify lane also shows its role sentence in the same line. Free and queued lanes
 are dimmed, tries are named, and sandbox holds have a held pill and show their reasons.
 Warning pills, including sandbox holds and queued counts, use a warning triangle.
+
+### When the page cannot reach hansa serve
+
 When `hansa serve` is stopped,
 the picture still shows the desk's records; the page's status line warns once
 that new tasks will not start.
@@ -464,6 +499,8 @@ wrap between words, the principal box follows below the stages, and tracks fit
 the page without horizontal scrolling.
 The picture has no animation and uses the page's English and Chinese dictionaries.
 
+### The 24-hour timeline in Work and cost
+
 Work and cost shows a rolling 24-hour timeline below the totals and their
 explanation, above the breakdown tables. Its window stays at 24 hours for every
 selected cost period. It has one row per current lane
@@ -481,6 +518,8 @@ labels have an opaque background so adjacent grid lines do not cross their text.
 History loads when Work and cost opens, at most once a minute, independently of
 the cost report. Read failures appear in the timeline section, keeping the last
 successful timeline when available.
+
+### The timeline's API and records
 
 `GET /api/timeline` uses the same bearer authorization as the other page endpoints
 and only reads records. Its top-level `start` and `end` are Unix seconds bounding
@@ -531,17 +570,23 @@ remembered boundaries. Thus neither a server restart nor a new unmatched end
 causes a search through the desk's entire history. Existing status responses
 and command output do not include timeline data.
 
+### Status summary cards
+
 Status also shows the last 24 hours in summary cards and puts pending release
 decisions and to-dos first. Its Auto updates mark carries the note about
 five-second updates and keeping controls in place while editing. Empty
 states explain where new activity will appear. Task details remain open across
 refreshes. Release approvals, refusals and stops keep their existing controls.
 
+### Dates, times and durations
+
 Dates and times follow the page's selected Chinese or English language, including
 the lane's estimated start time. In a task box's steps row, times show hours and
 minutes, with the month and day added for a different local calendar day; seconds
 are omitted. Durations below 90 seconds use seconds; longer durations use minutes,
 with one decimal below 10 minutes and whole minutes from 10 minutes onward.
+
+### Why a queued task waits
 
 Queued tasks show their waiting reason in the page's language, both in the queue
 and under a lane's queued count. `/api/status` keeps the English `waiting` field
@@ -568,6 +613,8 @@ as the server sent them.
 Login and rejected-key rests also keep the server's recovery sentence in both
 page languages, including the login command or how saving a new key restores it.
 
+### Messages in the page's language
+
 Status warnings (coordinator reachability and mod startup, server code, srt,
 alert commands, low memory and low disk), task failure and hold reasons, and
 provider problems and check details use the page's language. Settings also
@@ -585,6 +632,8 @@ wording survives a page reload.
 Task details carry `text_parts` for generated reason lines; user text and reports
 stay untouched. Terminal `hansa status` and `hansa show` remain English.
 Settings save errors and push-address refusals keep their existing handling.
+
+### Recent events
 
 Recent events keeps the newest 20, with their times. The page reads the log from
 the end in 64 KiB blocks, reading each byte at most once per request even when an
@@ -621,6 +670,8 @@ result reads as unknown; a check that could not run says so. `task_added` says
 answer again because its target left the releases-without-asking list or no longer
 matches what that list recorded.
 
+### Work and cost periods and the work calendar
+
 Work and cost offers the last 1, 7, 30 or 90 days and **Since the desk began**,
 with token usage, estimated value and unpriced tokens above the six category tables.
 
@@ -643,6 +694,8 @@ endpoint returns `start` and `today` as local date keys and `days` as the report
 error stays in its panel while the period report loads as usual. After a failed
 request, reopening the tab or retrying the period report retries the calendar
 immediately.
+
+### What Work and cost counts
 
 Money on the Status and Work and cost pages uses `US$` before every amount,
 including table cells, chart labels and tooltips (for example, `US$305.31`).
@@ -696,6 +749,8 @@ Alongside these totals it counts:
   `hansa cost --turns` counts them ([What work costs](tasks.md#what-work-costs)
   says which sessions count).
 
+### Cost periods and the cost API
+
 Periods are rolling windows of N × 24 hours, including the starting instant.
 All history uses the same records without a lower time limit and reads no git
 history, the coordinator's and its helpers' session records included (its
@@ -709,6 +764,8 @@ the response); `days=90` selects 90 days. Both use the usual page key, including
 `coordinator_hours`;
 `work_chart` supplies the work chart's `interval` and `buckets`. CSV retains its usage rows and columns;
 all-history export is named `cost-all.csv`.
+
+### Unpriced tokens and the cost chart
 
 Unpriced models and a coordinator that is not counted remain explicit warnings:
 `coordinator_uncounted` says why, `coordinator_uncounted_kind` names the reason
@@ -728,6 +785,8 @@ day appear as empty bars with their date and no amount, using calendar arithmeti
 on the date keys alone. The chart does not extend beyond those dates: the API's
 cost day rows supply no calendar boundaries or desk timezone for the period's ends.
 
+### The work chart
+
 A separate work chart below the cost chart shows finished and merged task
 counts, using the same outcome rules and period boundaries as the totals.
 For 1, 7 and 30 days it has exactly that many rolling 24-hour bars, labeled by
@@ -741,6 +800,8 @@ counts as text; its accessible label carries the same information. The work
 chart also appears when there is no token usage. Counts are supplied by the
 API, rather than derived from usage rows or git history.
 
+### Empty periods, failures and CSV export
+
 A period without usage rows shows the usage empty state. A failed range change
 identifies the old report that remains visible and disables
 export until a report loads successfully. Retry requests the selected range.
@@ -752,6 +813,8 @@ so spreadsheets treat them as text. Keep this prefix when opening the CSV in a
 spreadsheet; actual numeric values stay numeric. Both pages share the settings
 page's native CSS and JavaScript controls and reduced-motion support.
 
+### What the page remembers in a browser tab
+
 The page keeps navigation for the current browser tab in `sessionStorage`:
 `hansa.tab` is written whenever Status, Goals, All tasks, To-dos, Gaps, Notes, Settings or Work and cost is shown (including
 startup), `hansa.settingsSection` whenever a Settings section is shown, and
@@ -760,6 +823,8 @@ a fresh browser tab starts on Status. An address containing a token (`#t=`,
 or an older `?t=`) always opens Status, where releases and to-dos wait for the principal.
 Unknown saved choices fall back to Status, Providers and 7 days.
 Scroll position and expanded Status details are not stored.
+
+### The page's language and the GitHub link
 
 The globe button near the end of the header opens a small menu offering `中文`
 and `English`, with the current language marked. Clicking elsewhere or pressing
