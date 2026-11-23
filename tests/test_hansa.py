@@ -70372,6 +70372,19 @@ class FinishOrderTest(unittest.TestCase):
                       "the setup's last lines", 3), m)
         self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))  # no rest
 
+    def test_a_sandbox_that_could_not_start_wins_over_a_failed_setup(self):
+        from hansa import run
+        err = "hansa: the lane's setup command failed (exit 3)\n"
+        self.assertTrue(run.SETUP_FAILED.search(err))
+        tid, _ = self.task({}, err, sandbox_failed="srt exited 1")
+        m = run.finish(self.desk, tid, 97)
+        self.assertEqual((m["state"], m["setup_exit"]), ("queued", 3), m)
+        self.assertTrue(m["error"].startswith("the sandbox could not start: srt exited 1"), m["error"])
+        self.assertNotIn("setup command failed", m["error"])
+        self.assertIn("the sandbox could not start: srt exited 1", m["held"]["why"])
+        self.assertEqual([e["task"] for e in self.events("sandbox_held")], [tid])
+        self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))  # no rest, no attempt
+
     def test_the_time_ceiling_wins_over_a_usage_limit(self):
         from hansa import run
         limit = self.usage_limit()
@@ -70425,6 +70438,24 @@ class FinishOrderTest(unittest.TestCase):
         self.assertEqual(run.tries_used(m["attempts"]), 0)
         self.assertEqual(self.provider_after(), {**self.UNRESTED, "unreachable_since": 1234.0})  # not made again
         self.assertEqual(self.desk.provider_state()["claude"]["unreachable_reason"], "earlier")
+
+    def test_a_kill_with_a_dropped_connection_in_its_output_ends_as_a_kill(self):
+        # The pair cannot both hold in finish: killed needs no result at all (`killed = not run and ...`), and
+        # network_reason reads nothing unless the result is an error (`if not run.get("is_error"): return ""`).
+        # So the run the system killed wins, whatever its error output says about the connection.
+        from hansa import run
+        err = "API Error: Connection dropped\n"
+        self.assertTrue(run.NETWORK.search(err))  # hansa's pattern sees the dropped connection
+        self.assertTrue(run.network_reason({"is_error": True}, err))  # with a result, it would be one
+        self.assertEqual(run.network_reason({}, err), "")  # with none, as for a kill, it is not
+        self.assertIn(137, run.KILLED_EXITS)
+        tid, _ = self.task({}, err)
+        m = run.finish(self.desk, tid, 137)
+        self.assertEqual((m["state"], m["error"]),
+                         ("queued", "killed by the system (exit 137); queued again once, without using a try"), m)
+        self.assertEqual(self.attempts(m), [("killed", None)])  # no network attempt
+        self.assertEqual(m["attempts"][0]["exit"], 137)
+        self.assertEqual(self.provider_after(), self.UNRESTED)  # not marked unreachable
 
     def lost_conversation(self, run_json, began=True):
         """A task that went on in task t9999's conversation, whose start ended with run_json at once, no reply in
