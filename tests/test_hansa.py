@@ -70271,6 +70271,215 @@ else:
         self.assertNotIn("w", r.stdout.splitlines())  # another run's sandbox cannot read it
 
 
+class FinishOrderTest(unittest.TestCase):
+    """Which ending run.finish chooses when a run ends in two ways at once: its if/elif chain, from `if changed:` to
+    `else: state, error = "done", ""`, decides in order, and only the arm that wins rests a provider, marks it
+    unreachable or appends an attempt record. One test per pair of arms; each first checks that hansa's own
+    readings (unusable_reason, network_reason, conversation_lost, SETUP_FAILED) see both causes, then pins the
+    winner, the attempt record appended and the provider's state after."""
+    setUp_desk = DeskTest.setUp
+    free_for = DeskTest.free_for
+    memory_reading = DeskTest.memory_reading
+    git_out = DeskTest.git_out
+    protected_worktree = DeskTest.protected_worktree
+    REST = ("credit_since", "cool_until", "rest_kind", "unreachable_since")
+    UNRESTED = {"credit_since": False, "cool_until": False, "rest_kind": "", "unreachable_since": 0}
+
+    def setUp(self):
+        self.setUp_desk()
+        s = self.desk.settings()  # the stand-in's session records: the test's, never ~/.claude
+        s["providers"]["claude"]["config_dir"] = str(self.tmp / "claude-home")
+        self.assertEqual(self.desk.save_settings(s), [])
+
+    def task(self, run_json, err="", **meta):
+        """A task whose worker ended with this run.json and error output, its record updated with meta."""
+        tid, wt, base = self.protected_worktree()
+        write_json(self.desk.raw_dir(tid) / "run.json", run_json)
+        (self.desk.raw_dir(tid) / "run.err").write_text(err)
+        if meta:
+            self.desk.update(tid, **meta)
+        return tid, wt
+
+    def provider_after(self):
+        """The provider's rest and unreachable mark: whether credit_since and cool_until are set, rest_kind, and
+        unreachable_since as it is."""
+        st = self.desk.provider_state().get("claude") or {}
+        return {"credit_since": bool(st.get("credit_since")), "cool_until": bool(st.get("cool_until")),
+                "rest_kind": st.get("rest_kind") or "", "unreachable_since": st.get("unreachable_since") or 0}
+
+    def attempts(self, m):
+        return [(a.get("kind"), a.get("counted")) for a in m["attempts"]]
+
+    def subscription(self):
+        from hansa import run
+        return (run.provider_entry(self.desk.settings(), "claude") or {}).get("kind") == "subscription"
+
+    def usage_limit(self, **more):
+        """A result that ended on the provider's usage limit, by the status hansa reads as one."""
+        from hansa import run
+        status = sorted(run.QUOTA_STATUS)[0]
+        return {"is_error": True, "subtype": "success", "result": "", "api_error_status": status, **more}
+
+    def assert_quota(self, run_json, err=""):
+        from hansa import run
+        self.assertEqual(run.unusable_reason(run_json, err, self.subscription())[0], "quota")
+
+    def events(self, name):
+        return [e for e in map(json.loads, self.desk.events_path.read_text().splitlines()) if e.get("event") == name]
+
+    def test_a_changed_git_file_wins_over_a_cancel(self):
+        from hansa import run
+        tid, wt = self.task({"subtype": "success", "result": "Work finished."}, cancel=True)
+        right = (wt / ".git").read_text()
+        (wt / ".git").write_text("gitdir: /elsewhere\n")
+        m = run.finish(self.desk, tid, 0)
+        self.assertEqual(m["state"], "failed", m)
+        self.assertIn("it now points to /elsewhere", m["error"])
+        self.assertNotEqual(m["error"], "cancelled")
+        self.assertEqual((wt / ".git").read_text(), right)  # put back
+        self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))
+
+    def test_a_cancel_wins_over_a_sandbox_that_could_not_start(self):
+        from hansa import run
+        tid, _ = self.task({}, cancel=True, sandbox_failed="srt exited 1")
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual((m["state"], m["error"]), ("cancelled", "cancelled"), m)
+        self.assertIsNone(m.get("held"))
+        self.assertEqual(self.events("sandbox_held"), [])  # no hold made
+        self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))
+
+    def test_a_sandbox_that_could_not_start_wins_over_a_usage_limit(self):
+        from hansa import run
+        limit = self.usage_limit()
+        self.assert_quota(limit)
+        tid, _ = self.task(limit, sandbox_failed="srt exited 1")
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual(m["state"], "queued", m)
+        self.assertIn("the sandbox could not start: srt exited 1", m["error"])
+        self.assertIn("the sandbox could not start: srt exited 1", m["held"]["why"])
+        self.assertEqual([e["task"] for e in self.events("sandbox_held")], [tid])
+        self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))  # no rest
+
+    def test_a_failed_setup_wins_over_not_logged_in(self):
+        from hansa import run
+        err = "hansa: the lane's setup command failed (exit 3)\nNot logged in · Please run /login\n"
+        self.assertTrue(run.SETUP_FAILED.search(err))
+        self.assertEqual(run.unusable_reason({}, err, self.subscription())[0], "login")
+        tid, _ = self.task({}, err)
+        m = run.finish(self.desk, tid, 97)
+        self.assertEqual((m["state"], m["error"], m["setup_exit"]), (
+            "failed", f"the lane's setup command failed (exit 3), so the worker never started; hansa show {tid} has "
+                      "the setup's last lines", 3), m)
+        self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))  # no rest
+
+    def test_the_time_ceiling_wins_over_a_usage_limit(self):
+        from hansa import run
+        limit = self.usage_limit()
+        self.assert_quota(limit)
+        tid, _ = self.task(limit, timed_out=True)
+        m = run.finish(self.desk, tid, -9)
+        minutes = self.desk.settings()["lanes"]["a"].get("timeout_min", run.LANE_TIMEOUT_MIN)
+        self.assertEqual((m["state"], m["error"]),
+                         ("failed", f"stopped at the ceiling of {minutes} minutes: {run.CEILING}"), m)
+        self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))  # no rest, no attempt
+
+    def test_the_turns_ceiling_wins_over_a_usage_limit(self):
+        from hansa import run
+        limit = self.usage_limit(subtype="error_max_turns")
+        self.assert_quota(limit)
+        tid, _ = self.task(limit)
+        m = run.finish(self.desk, tid, 1)
+        turns = self.desk.settings()["lanes"]["a"].get("max_turns", run.LANE_MAX_TURNS)
+        self.assertEqual((m["state"], m["error"]),
+                         ("failed", f"stopped at the ceiling of {turns} turns: {run.CEILING}"), m)
+        self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))  # no rest
+
+    def test_credit_wins_over_a_dropped_connection(self):
+        from hansa import run
+        dropped = "API Error: Connection dropped"
+        self.assertTrue(run.NETWORK.search(dropped))
+        said = {"is_error": True, "subtype": "success", "result": dropped, "api_error_status": 402}
+        self.assertEqual(run.unusable_reason(said, "", self.subscription()), ("credit", run.CREDIT_LOW))
+        self.assertTrue(run.network_reason(said, ""))
+        tid, _ = self.task(said)
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual(m["state"], "queued", m)
+        self.assertTrue(m["error"].startswith(f"claude: {run.CREDIT_LOW}; queued again without using a try"),
+                        m["error"])
+        self.assertEqual(self.attempts(m), [("credit", False)])
+        self.assertEqual(self.provider_after(),  # rested for credit, and not marked unreachable
+                         {"credit_since": True, "cool_until": False, "rest_kind": "credit", "unreachable_since": 0})
+
+    def test_a_dropped_connection_to_a_provider_already_unreachable_uses_no_try_and_marks_nothing_again(self):
+        from hansa import run
+        said = {"is_error": True, "subtype": "success", "result": "", "api_error_status": run.OVERLOADED_STATUS}
+        self.assertEqual(run.unusable_reason(said, "", self.subscription())[0], "")
+        net = run.network_reason(said, "")
+        self.assertTrue(net)
+        self.desk.set_provider_state("claude", unreachable_since=1234.0, unreachable_reason="earlier")
+        tid, _ = self.task(said)
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual((m["state"], m["error"]), (
+            "queued", f"claude: {net}; queued again without using a try; the provider is still unreachable"), m)
+        self.assertEqual(self.attempts(m), [("network", False)])
+        self.assertEqual(run.tries_used(m["attempts"]), 0)
+        self.assertEqual(self.provider_after(), {**self.UNRESTED, "unreachable_since": 1234.0})  # not made again
+        self.assertEqual(self.desk.provider_state()["claude"]["unreachable_reason"], "earlier")
+
+    def lost_conversation(self, run_json, began=True):
+        """A task that went on in task t9999's conversation, whose start ended with run_json at once, no reply in
+        its record; checked to be one conversation_lost names."""
+        from hansa import run
+        tid, _ = self.task(run_json, conversation={"from": "t9999", "own": "sid-x"})
+        if began:  # when Claude Code started, as finish reads it with no duration in the result
+            (self.desk.state_dir / "runs" / tid / "first-message.md").write_text("go on\n")
+        meta = self.desk.meta(tid)
+        p = run.provider_entry(self.desk.settings(), "claude")
+        self.assertTrue(run.conversation_lost(self.desk, meta, run_json, "", run.config_home(self.desk, "claude", p),
+                                              run.own_session(self.desk, meta), time.time()))
+        return tid
+
+    def test_a_kill_wins_over_a_lost_conversation(self):
+        from hansa import run
+        tid = self.lost_conversation({})
+        m = run.finish(self.desk, tid, 137)
+        self.assertEqual((m["state"], m["error"]),
+                         ("queued", "killed by the system (exit 137); queued again once, without using a try"), m)
+        self.assertEqual(self.attempts(m), [("killed", None)])  # no conversation attempt
+        self.assertEqual(m["attempts"][0]["exit"], 137)
+        self.assertEqual(self.provider_after(), self.UNRESTED)
+
+    def test_a_lost_conversation_wins_over_an_error_result(self):
+        from hansa import run
+        tid = self.lost_conversation({"is_error": True, "subtype": "success", "result": "No conversation found",
+                                      "duration_ms": 2000}, began=False)
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual(m["state"], "queued", m)
+        self.assertTrue(m["error"].startswith("Claude Code could not go on in the conversation of task t9999"),
+                        m["error"])
+        self.assertTrue(m["error"].endswith("; queued again once, in a new conversation, without using a try"))
+        self.assertEqual(self.attempts(m), [("conversation", None)])
+        self.assertEqual(self.provider_after(), self.UNRESTED)
+
+    def test_an_error_result_wins_over_work_git_could_not_commit(self):
+        from hansa import run
+        tid, _ = self.task({"is_error": True, "subtype": "success", "result": "Stopped: the build broke"}, worktree="")
+        m = run.finish(self.desk, tid, 1)
+        self.assertEqual((m["state"], m["error"]), ("failed", "error: Stopped: the build broke"), m)
+        self.assertIn("never got a worktree", m["git_error"])  # git could not record the work
+        self.assertNotIn("could not commit", m["error"])
+        self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))
+
+    def test_a_verifier_at_the_ceiling_ends_done_with_the_verdict_it_wrote_after_the_stop(self):
+        from hansa import run
+        tid, _ = self.task({"subtype": "success", "is_error": False, "result": "Ran the tests.\nVERDICT: unsure"},
+                           kind="verify", timed_out=True, wrap_up={"limit_min": 240, "usage": {}, "rows": 0})
+        m = run.finish(self.desk, tid, 0)
+        self.assertEqual((m["state"], m["error"], m["verdict"]), ("done", "", "unsure"), m)
+        self.assertTrue(m["wrap_up"]["wrote"])
+        self.assertEqual((self.attempts(m), self.provider_after()), ([], self.UNRESTED))
+
+
 class CostWindowTest(unittest.TestCase):
     hansa = DeskTest.hansa
 
