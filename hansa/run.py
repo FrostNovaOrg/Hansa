@@ -7711,28 +7711,71 @@ def record_merged(desk: Desk, tid: str, m: dict, *, commit: str, repo, base: str
     return m
 
 
+LANDING_CHECKS = ("branch", "checkout", "key", "words")
+
+
+def landing_problem(desk: Desk, m: dict, repo, base: str, onto: str, commit: str, *, checks, message: str = "",
+                    lane=None, recorded_leak: bool = False):
+    """The landing checks every merge path shares, each written once: runs the named checks in the order given
+    and returns the first (code, detail) found, or None. Each caller words the refusal itself.
+      branch: ("branch", branch_holds's text), then ("base", task_base_problem's text)
+      checkout: ("checkout", the branch the checkout at repo is on when that is not base), then
+                ("uncommitted", "") when it has uncommitted changes to tracked files
+      key: ("key", the key names) when the change holds a stored key; with recorded_leak the keys on the task's
+           record count too (a key removed from the desk since still refuses). Writes leaked when it differs
+           from the record.
+      words: ("words", the hits) when the merge of commit onto onto holds a forbidden word; message and lane are
+             the merge's message and lane, when it is not made yet. Emits merge_forbidden."""
+    for check in checks:
+        if check not in LANDING_CHECKS:
+            raise ValueError(f"no landing check {check}")
+        if check == "branch":
+            why = branch_holds(repo, m)
+            if why:
+                return "branch", why
+            why = task_base_problem(repo, m, base)
+            if why:
+                return "base", why
+        elif check == "checkout":
+            current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=repo)
+            if current != base:
+                return "checkout", current
+            if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
+                return "uncommitted", ""
+        elif check == "key":
+            leaked = keys_in_change(desk, repo, m["base"], m["head"])
+            if recorded_leak:
+                leaked = leaked or m.get("leaked")  # a key on the record counts even once removed from the desk
+            if leaked:
+                if leaked != m.get("leaked"):
+                    desk.update(m["id"], leaked=leaked)
+                return "key", leaked
+        elif check == "words":
+            words = words_in_merge(desk, repo, onto, commit, message, lane, m["lane"])
+            if words:
+                desk.event("merge_forbidden", task=m["id"], found=len(words))
+                return "words", words
+    return None
+
+
 def merge_landing_problem(desk: Desk, m: dict, repo, name: str, onto: str, commit: str, *, message: str = "",
                           lane=None) -> str:
     """Each task's own landing checks, against only what its merge adds; "" when it may land. A merge not made
     yet gives its message and lane, so that message and the lane's identity are scanned for forbidden words too;
     a merge already made (commit is the merge commit) gives neither: the range up to it holds them."""
-    why = branch_holds(repo, m) or task_base_problem(repo, m, name)
-    current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=repo)
-    if why:
-        return why
-    if current != name:
-        return f"the checkout at {repo} is on {current}, not {name}; the principal needs to switch it back"
-    if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
+    found = landing_problem(desk, m, repo, name, onto, commit, checks=LANDING_CHECKS, message=message, lane=lane)
+    if not found:
+        return ""
+    code, detail = found
+    if code == "checkout":
+        return f"the checkout at {repo} is on {detail}, not {name}; the principal needs to switch it back"
+    if code == "uncommitted":
         return f"the checkout at {repo} has uncommitted changes"
-    leaked = keys_in_change(desk, repo, m["base"], m["head"])
-    words = [] if leaked else words_in_merge(desk, repo, onto, commit, message, lane, m["lane"])
-    if leaked:
-        desk.update(m["id"], leaked=leaked)
-        return f"the change holds the key of {', '.join(leaked)}"
-    if words:
-        desk.event("merge_forbidden", task=m["id"], found=len(words))
-        return words_text(desk, m["id"], words)
-    return ""
+    if code == "key":
+        return f"the change holds the key of {', '.join(detail)}"
+    if code == "words":
+        return words_text(desk, m["id"], detail)
+    return detail  # branch, base: their own text
 
 
 def record_batch_landing(desk: Desk, saved: dict, journal: Path) -> dict:

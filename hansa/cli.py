@@ -33,8 +33,8 @@ from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO
                   lane_identity, merge_lane, merge_check_lane,
                   MARKERS_ON_PURPOSE, beat, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, merge_needs_check, merge_target,
                   not_looking, own_merge_check, proc_start, provider_env, pulse,
-                  quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, tried_lanes, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_in_merge, words_text, write_try,
-                  merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, task_base_problem,
+                  quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, tried_lanes, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_text, write_try,
+                  merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, landing_problem,
                   is_local, mac_loopback_listeners, worktree_git_settings)
 from .states import IN_PROGRESS, REPLACEABLE, UNFINISHED, awaiting_review, lane_occupied, occupied_lane
 
@@ -1222,18 +1222,18 @@ def _mergeable(desk: Desk, a):
     if not lane:
         raise SystemExit(f"hansa: lane {m['lane']} is no longer in settings")
     repo, base = lane["repo"], lane.get("base", "main")
-    held = branch_holds(repo, m)  # what is merged is the commit recorded as the task's work, still its branch's
-    if held:
-        raise SystemExit(f"hansa: {held}; nothing was merged. hansa show {a.id} says what it holds; hansa retry "
+    # The landing checks the server's merges share (run.landing_problem), in this path's own order and words.
+    # What is merged is the commit recorded as the task's work, still its branch's; a key saved since counts
+    # too, and so does one on the task's record.
+    code, found = landing_problem(desk, m, repo, base, "", m["head"], checks=("branch", "key"),
+                                  recorded_leak=True) or ("", None)
+    if code == "branch":
+        raise SystemExit(f"hansa: {found}; nothing was merged. hansa show {a.id} says what it holds; hansa retry "
                          f"{a.id} \"...\" continues from the recorded commit")
-    problem = task_base_problem(repo, m, base)
-    if problem:
-        raise SystemExit("hansa: " + problem)
-    leaked = keys_in_change(desk, repo, m["base"], m["head"]) or m.get("leaked")  # a key saved since counts too
-    if leaked:
-        if leaked != m.get("leaked"):
-            desk.update(a.id, leaked=leaked)
-        raise SystemExit(f"hansa: the change in {a.id} holds the key of {', '.join(leaked)}; nothing was merged, "
+    if code == "base":
+        raise SystemExit("hansa: " + found)
+    if code == "key":
+        raise SystemExit(f"hansa: the change in {a.id} holds the key of {', '.join(found)}; nothing was merged, "
                          f"and no flag overrides this. Redo it from the base without the key: hansa retry {a.id} --fresh "
                          f"\"...\", and tell the principal with hansa ask: they may want to change that key.")
     markers = markers_in_change(repo, m["base"], m["head"])
@@ -1243,11 +1243,10 @@ def _mergeable(desk: Desk, a):
         raise SystemExit(f"hansa: the change in {a.id} holds git's conflict markers ({markers_text(markers)}); nothing "
                          f"was merged, and no flag overrides this. Next: hansa retry {a.id} --update \"settle the "
                          f"markers in {', '.join(markers)}\"\n{MARKERS_ON_PURPOSE}\n{see_more('merge-check')}")
-    words = words_in_merge(desk, repo, git("rev-parse", base, cwd=repo), m["head"],
-                           merge_message(lane, m["lane"], a.id, m["title"]), lane, m["lane"])
-    if words:
-        desk.event("merge_forbidden", task=a.id, found=len(words))
-        raise SystemExit(f"hansa: {words_text(desk, a.id, words)}. Nothing was merged")
+    found = landing_problem(desk, m, repo, base, git("rev-parse", base, cwd=repo), m["head"], checks=("words",),
+                            message=merge_message(lane, m["lane"], a.id, m["title"]), lane=lane)
+    if found:
+        raise SystemExit(f"hansa: {words_text(desk, a.id, found[1])}. Nothing was merged")
     v = views.verification(desk, m, latest=True)
     if v and v["state"] in UNFINISHED:
         raise SystemExit(f"hansa: {v['task']} is still verifying {a.id}; nothing was merged. {_wait_for(desk, v['task'])}")
@@ -1296,10 +1295,10 @@ def _mergeable(desk: Desk, a):
                             + f": hansa merge {a.id} --recheck (to merge it anyway: "
                             f"hansa merge {a.id} --despite-check)" if machine else
                             f"To merge it anyway: hansa merge {a.id} --despite-check"))
-    current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=repo)
-    if current != base:
-        raise SystemExit(f"hansa: the checkout at {repo} is on {current}, not {base}; the principal needs to switch it back")
-    if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
+    code, found = landing_problem(desk, m, repo, base, "", m["head"], checks=("checkout",)) or ("", None)
+    if code == "checkout":
+        raise SystemExit(f"hansa: the checkout at {repo} is on {found}, not {base}; the principal needs to switch it back")
+    if code == "uncommitted":
         raise SystemExit(f"hansa: the checkout at {repo} has uncommitted changes; nothing was merged")
     return m, v, chk, repo, base, lane
 

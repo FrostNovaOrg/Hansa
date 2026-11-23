@@ -18552,6 +18552,77 @@ def save():'''))
         self.assertEqual(self.git_out("rev-parse", "main"), m1["merge_commit"])
         self.assertFalse((self.repo / "b.txt").exists())
 
+    # Which refusal wins when two hold at once. A direct hansa merge checks branch, key, markers, words, ...,
+    # the lane's check, then the checkout; the server's merges check branch, checkout, key, words (run.landing_problem
+    # runs both orders).
+    def test_a_direct_merge_names_a_key_saved_since_before_a_checkout_on_another_branch(self):
+        later = "sk-saved-later-direct-0792"
+        tid = self.done_with(env={"FAKE_WRITE": later})
+        self.assertEqual(self.desk.meta(tid)["leaked"], [])
+        self.desk.write_key("mimo", later)
+        sh("git", "checkout", "-q", "-b", "elsewhere", cwd=self.repo)
+        said = self.refused("merge", tid)
+        self.assertIn(f"the change in {tid} holds the key of mimo; nothing was merged", said)
+        self.assertNotIn("is on elsewhere", said)
+        self.assertNotIn(later, said)
+        self.assertEqual(self.desk.meta(tid)["leaked"], ["mimo"])
+
+    def test_a_direct_merge_names_conflict_markers_before_a_forbidden_word(self):
+        tid = self.marker_fixture_task()
+        self.forbid("kept")  # the fixture's middle line
+        said = self.refused("merge", tid)
+        self.assertIn("holds git's conflict markers (fixture.txt lines 1, 3); nothing was merged", said)
+        self.assertNotIn("fixture.txt: kept", said)
+        self.assertEqual(self.events("merge_forbidden"), [])  # the words were never looked for
+
+    def test_a_direct_merge_names_a_failed_check_before_uncommitted_changes(self):
+        tid = self.done_with(check="false")
+        self.assertFalse(self.desk.meta(tid)["check"]["ok"])
+        (self.repo / "README.md").write_text("changed by the principal\n")
+        said = self.refused("merge", tid)
+        self.assertIn(f"{tid} failed the lane's check", said)
+        self.assertNotIn("uncommitted", said)
+        said = self.refused("merge", tid, "--despite-check")  # the other refusal holds too
+        self.assertIn(f"the checkout at {self.repo.resolve()} has uncommitted changes; nothing was merged", said)
+
+    def test_a_merge_that_waited_its_turn_names_a_checkout_on_another_branch_before_a_key_saved_meanwhile(self):
+        later = "sk-saved-while-it-waited-0793"
+        d, t1, t2 = self.waiting_behind_a_merge_check(more={"b": {"env": {"FAKE_HELLO": "b.txt", "FAKE_WRITE": later}}})
+        self.desk.write_key("mimo", later)
+        sh("git", "checkout", "-q", "-b", "elsewhere", cwd=self.repo)
+        self.settle_merge(d, t1)
+        m2 = self.settle_merge(d, t2)
+        self.assertEqual((m2["state"], m2["merge_check_result"]["waited"]), ("done", True), m2)
+        self.assertIn("is on elsewhere, not main; the principal needs to switch it back", m2["merge_check_result"]["note"])
+        self.assertNotIn("key", m2["merge_check_result"]["note"])
+        self.assertEqual(m2["leaked"], [])  # the key check never ran
+
+    def test_a_newly_saved_key_is_refused_by_every_merge_path_each_in_its_own_words(self):
+        """The same landing check (run.landing_problem) refuses a change holding a key saved after it ended: in a
+        merge check's landing, in a merge that waited its turn, and in a direct hansa merge; each records leaked."""
+        later = "sk-saved-for-every-path-0794"
+        d, t1, t2 = self.waiting_behind_a_merge_check(more={"a": {"env": {"FAKE_HELLO": "a.txt", "FAKE_WRITE": later}},
+                                                            "b": {"env": {"FAKE_HELLO": "b.txt", "FAKE_WRITE": later}}})
+        tip = self.git_out("rev-parse", "main")
+        self.assertEqual((self.desk.meta(t1)["leaked"], self.desk.meta(t2)["leaked"]), ([], []))
+        self.desk.write_key("mimo", later)  # while t1's merge check runs and t2 waits behind it
+        m1 = self.settle_merge(d, t1)
+        m2 = self.settle_merge(d, t2)
+        self.assertEqual((m1["state"], m1["leaked"]), ("done", ["mimo"]), m1)
+        self.assertIn("its merge passed the check, but the change holds the key of mimo; nothing was merged",
+                      m1["merge_check_result"]["note"])
+        self.assertEqual((m2["state"], m2["leaked"], m2["merge_check_result"]["waited"]), ("done", ["mimo"], True), m2)
+        self.assertIn("the change holds the key of mimo; nothing was merged", m2["merge_check_result"]["note"])
+        self.assertNotIn("passed the check", m2["merge_check_result"]["note"])
+        self.desk.update(t2, leaked=[])  # as when it ended: the direct path finds and records it again
+        said = self.refused("merge", t2)
+        self.assertIn(f"hansa: the change in {t2} holds the key of mimo; nothing was merged, and no flag overrides "
+                      "this", said)
+        self.assertEqual(self.desk.meta(t2)["leaked"], ["mimo"])
+        for m in (m1, m2, self.desk.meta(t2)):
+            self.assertNotIn(later, json.dumps(m))
+        self.assertEqual(self.git_out("rev-parse", "main"), tip)
+
     def test_one_change_merged_by_every_path_leaves_the_same_record(self):
         """The same kind of change (one new file on the same base) merged at once, after waiting its turn, after a
         merge check, and in a batch: each record holds the same merge fields, the same merge_repo, and each closes
