@@ -45,6 +45,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import outside, without_session
@@ -115,7 +116,6 @@ LISTED_KEYS = ("lane", "target", *LISTED_AS, "release", "outside", "push_to")
 MAX_TARGETS = 20  # named release targets on one lane
 MAX_RELEASE_FILES = 100  # paths or globs on one lane's release_files
 MAX_LISTED_FILES = 1_000_000  # characters of the release_files a tick records, every lane on its base together
-TARGET_FIELDS = ("command", "timeout_min", "after", "fixed", "after_merge_min", "about", "watch", "watch_timeout_min")
 # a lane's forms for the messages hansa writes into its repository; unset, hansa's own (task_message, merge_message)
 MESSAGE_FIELDS = ("commit_message", "merge_message")
 MESSAGE_PLACES = "{task}, {title} and {lane}"
@@ -408,12 +408,65 @@ def coordinator_alert_settings(s: dict) -> dict:
 # A lane's ceilings per task, as a new lane gets them; also what a lane saved without one of them has
 LANE_MAX_TURNS = 200
 LANE_TIMEOUT_MIN = 240
+LANE_MERGE_BATCH = 4
+WATCH_TIMEOUT_MIN = 90
 
 
-def default_lane(repo: str, base: str = "main", providers: list | None = None) -> dict:
-    return {"repo": repo, "base": base, "providers": providers or ["claude"],
-            "allow": list(DEFAULT_ALLOW), "network": [], "env": {}, "max_turns": LANE_MAX_TURNS,
-            "timeout_min": LANE_TIMEOUT_MIN}
+@dataclass(frozen=True)
+class FieldSpec:
+    kind: type
+    default: object = None
+    limits: tuple[int, int] | None = None
+    settable: bool = False
+    unset: bool = False
+    save_default: bool = True  # False keeps a fallback out of new settings
+
+
+# Keep the order of the choices in hansa lane set and of the fields written for a new lane.
+LANE_FIELD_SPECS = {
+    "repo": FieldSpec(str),
+    "base": FieldSpec(str, default="main", settable=True),
+    "providers": FieldSpec(list, default=["claude"], settable=True),
+    "allow": FieldSpec(list, default=DEFAULT_ALLOW, settable=True),
+    "network": FieldSpec(list, default=[], settable=True),
+    "write": FieldSpec(list, settable=True),
+    "env": FieldSpec(dict, default={}, settable=True),
+    "check": FieldSpec(str, settable=True),
+    "merge_check": FieldSpec(str, settable=True, unset=True),
+    "setup": FieldSpec(str, settable=True),
+    "release": FieldSpec(str),
+    "targets": FieldSpec(dict),
+    "release_files": FieldSpec(list, settable=True),
+    "max_turns": FieldSpec(int, default=LANE_MAX_TURNS, limits=(1, 1000), settable=True),
+    "timeout_min": FieldSpec(int, default=LANE_TIMEOUT_MIN, limits=(1, 1440), settable=True),
+    "merge_timeout_min": FieldSpec(int, limits=(1, 1440), settable=True, unset=True),
+    "merge_batch": FieldSpec(int, default=LANE_MERGE_BATCH, limits=(1, 10), settable=True, unset=True, save_default=False),
+    "merge_lane": FieldSpec(bool, settable=True, unset=True),
+    "verify_for": FieldSpec(list, settable=True, unset=True),
+    **{name: FieldSpec(str, settable=True, unset=True) for name in MESSAGE_FIELDS},
+    "identity": FieldSpec(str, settable=True, unset=True),
+}
+
+
+def default_lane(repo: str, base: str = LANE_FIELD_SPECS["base"].default, providers: list | None = None) -> dict:
+    lane = {"repo": repo, **{name: copy.copy(spec.default) for name, spec in LANE_FIELD_SPECS.items()
+                           if spec.save_default and spec.default is not None}}
+    lane["base"] = base
+    lane["providers"] = providers or lane["providers"]
+    return lane
+
+
+TARGET_FIELD_SPECS = {
+    "command": FieldSpec(str),
+    "timeout_min": FieldSpec(int, limits=(1, 1440)),
+    "after": FieldSpec(str),
+    "fixed": FieldSpec(bool),
+    "after_merge_min": FieldSpec(int, limits=(1, 1440)),
+    "about": FieldSpec(str),
+    "watch": FieldSpec(str),
+    "watch_timeout_min": FieldSpec(int, default=WATCH_TIMEOUT_MIN, limits=(1, 1440), save_default=False),
+}
+TARGET_FIELDS = tuple(TARGET_FIELD_SPECS)
 
 
 def now() -> float:
@@ -695,6 +748,18 @@ def read_json(path: Path, default=None):
 
 def _is_int(v, lo: int, hi: int) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+
+
+def _number_field_problems(at: str, values: dict, specs: dict[str, FieldSpec], *names: str) -> list[str]:
+    problems = []
+    for name in names or specs:
+        spec = specs[name]
+        if spec.limits is None or (name not in values and (spec.default is None or not spec.save_default)):
+            continue
+        lo, hi = spec.limits
+        if not _is_int(values.get(name, spec.default), lo, hi):
+            problems.append(f"{at}: {name} must be from {lo} to {hi}")
+    return problems
 
 
 def _finite_number(v) -> bool:
@@ -1129,9 +1194,7 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
         if not isinstance(ln, dict):
             p.append(f"{at}: must be an object")
             continue
-        extra = set(ln) - {"repo", "base", "providers", "allow", "network", "write", "env", "check", "merge_check",
-                           "setup", "release", "targets", "release_files", "max_turns",
-                           "timeout_min", "merge_timeout_min", "merge_batch", "merge_lane", "verify_for", "identity", *MESSAGE_FIELDS}
+        extra = set(ln) - LANE_FIELD_SPECS.keys()
         if extra:
             p.append(f"{at}: unknown field(s): {', '.join(sorted(extra))}")
         if not isinstance(ln.get("repo"), str) or not ln.get("repo", "").startswith("/"):
@@ -1211,14 +1274,7 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
                 isinstance(x, str) and release_file_ok(x) for x in files):
             p.append(f"{at}: release_files must be a list of up to {MAX_RELEASE_FILES} paths or globs relative to the "
                      "repository, such as pom.xml, **/pom.xml or tools/release.sh (no leading /, no .., no spaces)")
-        if not _is_int(ln.get("max_turns", LANE_MAX_TURNS), 1, 1000):
-            p.append(f"{at}: max_turns must be from 1 to 1000")
-        if not _is_int(ln.get("timeout_min", LANE_TIMEOUT_MIN), 1, 1440):
-            p.append(f"{at}: timeout_min must be from 1 to 1440")
-        if "merge_timeout_min" in ln and not _is_int(ln["merge_timeout_min"], 1, 1440):
-            p.append(f"{at}: merge_timeout_min must be from 1 to 1440")
-        if "merge_batch" in ln and not _is_int(ln["merge_batch"], 1, 10):
-            p.append(f"{at}: merge_batch must be from 1 to 10")
+        p += _number_field_problems(at, ln, LANE_FIELD_SPECS)
 
     co = s.get("coordinator")
     if not isinstance(co, dict):
@@ -1998,14 +2054,10 @@ def target_problems(ln: dict, lane: str = "L") -> list:
             p.append(f"{at}: command must be one shell command line (up to 1000 characters)")
         if "about" in t and (not isinstance(t["about"], str) or len(t["about"]) > 120 or _has_control(t["about"])):
             p.append(f"{at}: about must be one line of text, up to 120 characters")
-        if "timeout_min" in t and not _is_int(t["timeout_min"], 1, 1440):
-            p.append(f"{at}: timeout_min must be from 1 to 1440")
+        p += _number_field_problems(at, t, TARGET_FIELD_SPECS, "timeout_min")
         if "watch" in t and (not isinstance(t["watch"], str) or not t["watch"].strip() or len(t["watch"]) > 1000):
             p.append(f"{at}: watch must be one shell command line (up to 1000 characters)")
-        if "watch_timeout_min" in t and not _is_int(t["watch_timeout_min"], 1, 1440):
-            p.append(f"{at}: watch_timeout_min must be from 1 to 1440")
-        if "after_merge_min" in t and not _is_int(t["after_merge_min"], 1, 1440):
-            p.append(f"{at}: after_merge_min must be from 1 to 1440")
+        p += _number_field_problems(at, t, TARGET_FIELD_SPECS, "watch_timeout_min", "after_merge_min")
         if "after_merge_min" in t and t.get("after"):
             p.append(f"{at}: --after-merge cannot be set on a target with --after")
         if "fixed" in t and t["fixed"] is not True:

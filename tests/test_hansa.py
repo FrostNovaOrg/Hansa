@@ -18552,6 +18552,77 @@ def save():'''))
         self.assertEqual(self.git_out("rev-parse", "main"), m1["merge_commit"])
         self.assertFalse((self.repo / "b.txt").exists())
 
+    # Which refusal wins when two hold at once. A direct hansa merge checks branch, key, markers, words, ...,
+    # the lane's check, then the checkout; the server's merges check branch, checkout, key, words (run.landing_problem
+    # runs both orders).
+    def test_a_direct_merge_names_a_key_saved_since_before_a_checkout_on_another_branch(self):
+        later = "sk-saved-later-direct-0792"
+        tid = self.done_with(env={"FAKE_WRITE": later})
+        self.assertEqual(self.desk.meta(tid)["leaked"], [])
+        self.desk.write_key("mimo", later)
+        sh("git", "checkout", "-q", "-b", "elsewhere", cwd=self.repo)
+        said = self.refused("merge", tid)
+        self.assertIn(f"the change in {tid} holds the key of mimo; nothing was merged", said)
+        self.assertNotIn("is on elsewhere", said)
+        self.assertNotIn(later, said)
+        self.assertEqual(self.desk.meta(tid)["leaked"], ["mimo"])
+
+    def test_a_direct_merge_names_conflict_markers_before_a_forbidden_word(self):
+        tid = self.marker_fixture_task()
+        self.forbid("kept")  # the fixture's middle line
+        said = self.refused("merge", tid)
+        self.assertIn("holds git's conflict markers (fixture.txt lines 1, 3); nothing was merged", said)
+        self.assertNotIn("fixture.txt: kept", said)
+        self.assertEqual(self.events("merge_forbidden"), [])  # the words were never looked for
+
+    def test_a_direct_merge_names_a_failed_check_before_uncommitted_changes(self):
+        tid = self.done_with(check="false")
+        self.assertFalse(self.desk.meta(tid)["check"]["ok"])
+        (self.repo / "README.md").write_text("changed by the principal\n")
+        said = self.refused("merge", tid)
+        self.assertIn(f"{tid} failed the lane's check", said)
+        self.assertNotIn("uncommitted", said)
+        said = self.refused("merge", tid, "--despite-check")  # the other refusal holds too
+        self.assertIn(f"the checkout at {self.repo.resolve()} has uncommitted changes; nothing was merged", said)
+
+    def test_a_merge_that_waited_its_turn_names_a_checkout_on_another_branch_before_a_key_saved_meanwhile(self):
+        later = "sk-saved-while-it-waited-0793"
+        d, t1, t2 = self.waiting_behind_a_merge_check(more={"b": {"env": {"FAKE_HELLO": "b.txt", "FAKE_WRITE": later}}})
+        self.desk.write_key("mimo", later)
+        sh("git", "checkout", "-q", "-b", "elsewhere", cwd=self.repo)
+        self.settle_merge(d, t1)
+        m2 = self.settle_merge(d, t2)
+        self.assertEqual((m2["state"], m2["merge_check_result"]["waited"]), ("done", True), m2)
+        self.assertIn("is on elsewhere, not main; the principal needs to switch it back", m2["merge_check_result"]["note"])
+        self.assertNotIn("key", m2["merge_check_result"]["note"])
+        self.assertEqual(m2["leaked"], [])  # the key check never ran
+
+    def test_a_newly_saved_key_is_refused_by_every_merge_path_each_in_its_own_words(self):
+        """The same landing check (run.landing_problem) refuses a change holding a key saved after it ended: in a
+        merge check's landing, in a merge that waited its turn, and in a direct hansa merge; each records leaked."""
+        later = "sk-saved-for-every-path-0794"
+        d, t1, t2 = self.waiting_behind_a_merge_check(more={"a": {"env": {"FAKE_HELLO": "a.txt", "FAKE_WRITE": later}},
+                                                            "b": {"env": {"FAKE_HELLO": "b.txt", "FAKE_WRITE": later}}})
+        tip = self.git_out("rev-parse", "main")
+        self.assertEqual((self.desk.meta(t1)["leaked"], self.desk.meta(t2)["leaked"]), ([], []))
+        self.desk.write_key("mimo", later)  # while t1's merge check runs and t2 waits behind it
+        m1 = self.settle_merge(d, t1)
+        m2 = self.settle_merge(d, t2)
+        self.assertEqual((m1["state"], m1["leaked"]), ("done", ["mimo"]), m1)
+        self.assertIn("its merge passed the check, but the change holds the key of mimo; nothing was merged",
+                      m1["merge_check_result"]["note"])
+        self.assertEqual((m2["state"], m2["leaked"], m2["merge_check_result"]["waited"]), ("done", ["mimo"], True), m2)
+        self.assertIn("the change holds the key of mimo; nothing was merged", m2["merge_check_result"]["note"])
+        self.assertNotIn("passed the check", m2["merge_check_result"]["note"])
+        self.desk.update(t2, leaked=[])  # as when it ended: the direct path finds and records it again
+        said = self.refused("merge", t2)
+        self.assertIn(f"hansa: the change in {t2} holds the key of mimo; nothing was merged, and no flag overrides "
+                      "this", said)
+        self.assertEqual(self.desk.meta(t2)["leaked"], ["mimo"])
+        for m in (m1, m2, self.desk.meta(t2)):
+            self.assertNotIn(later, json.dumps(m))
+        self.assertEqual(self.git_out("rev-parse", "main"), tip)
+
     def test_one_change_merged_by_every_path_leaves_the_same_record(self):
         """The same kind of change (one new file on the same base) merged at once, after waiting its turn, after a
         merge check, and in a batch: each record holds the same merge fields, the same merge_repo, and each closes
@@ -49094,6 +49165,96 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.desk.update(tid, state="cancelled")
         self.hansa("lane", "remove", "b")
         self.assertNotIn("b", self.desk.settings()["lanes"])
+
+    def test_lane_and_target_fields_keep_their_keys_and_cli_order(self):
+        from hansa.desk import LANE_FIELD_SPECS, TARGET_FIELD_SPECS, TARGET_FIELDS
+        fields = ("base", "providers", "allow", "network", "write", "env", "check", "merge_check", "setup",
+                  "release_files", "max_turns", "timeout_min", "merge_timeout_min", "merge_batch", "merge_lane",
+                  "verify_for", "commit_message", "merge_message", "identity")
+        self.assertEqual(cli.LANE_FIELDS, fields)
+        self.assertEqual(cli.LANE_LISTS, ("providers", "allow", "network", "write", "release_files", "verify_for"))
+        self.assertEqual(cli.LANE_NUMBERS, ("max_turns", "timeout_min", "merge_timeout_min", "merge_batch"))
+        self.assertEqual(cli.LANE_UNSET, ("merge_check", "merge_timeout_min", "merge_batch", "merge_lane",
+                                          "verify_for", "commit_message", "merge_message", "identity"))
+        self.assertEqual(set(LANE_FIELD_SPECS), {"repo", "release", "targets", *fields})
+        target_fields = ("command", "timeout_min", "after", "fixed", "after_merge_min", "about", "watch",
+                         "watch_timeout_min")
+        self.assertEqual(TARGET_FIELDS, target_fields)
+        self.assertEqual(set(TARGET_FIELD_SPECS), set(target_fields))
+
+    def test_default_lane_writes_the_same_values_and_uses_fresh_collections(self):
+        from hansa.desk import default_lane
+        defaults = {"repo": str(self.repo), "base": "main", "providers": ["claude"], "allow": [], "network": [],
+                    "env": {}, "max_turns": 200, "timeout_min": 240}
+        lane = default_lane(str(self.repo), providers=[])
+        self.assertEqual(list(lane.items()), list(defaults.items()))
+        for field in ("providers", "network", "allow"):
+            lane[field].append("changed")
+        lane["env"]["CHANGED"] = "1"
+        self.assertEqual(default_lane(str(self.repo)), defaults)
+        providers = ["another"]
+        overridden = default_lane(str(self.repo), "dev", providers)
+        self.assertEqual(overridden, {**defaults, "base": "dev", "providers": providers})
+
+    def test_lane_and_target_number_fields_validate_both_limits(self):
+        from hansa.desk import LANE_FIELD_SPECS, TARGET_FIELD_SPECS
+        for specs, prefix in ((LANE_FIELD_SPECS, "lane a"), (TARGET_FIELD_SPECS, "lane a: release target push")):
+            for name, spec in specs.items():
+                if spec.kind is not int:
+                    continue
+                lo, hi = spec.limits
+                for value in (lo, hi, lo - 1, hi + 1):
+                    with self.subTest(scope=prefix, field=name, value=value):
+                        s = self.desk.settings()
+                        entry = s["lanes"]["a"]
+                        if specs is TARGET_FIELD_SPECS:
+                            entry["targets"] = {"push": {"command": "true", "watch": "true"}}
+                            entry = entry["targets"]["push"]
+                        entry[name] = value
+                        expected = [] if lo <= value <= hi else [f"{prefix}: {name} must be from {lo} to {hi}"]
+                        self.assertEqual(validate(s, self.desk.root), expected)
+
+    def test_lane_help_explain_and_tasks_doc_use_the_field_numbers(self):
+        from hansa.desk import LANE_FIELD_SPECS, TARGET_FIELD_SPECS
+        batch = LANE_FIELD_SPECS["merge_batch"]
+        watch = TARGET_FIELD_SPECS["watch_timeout_min"]
+        root = Path(__file__).resolve().parent.parent
+
+        def help_text(*args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ended:
+                main([*args, "--help"])
+            self.assertEqual(ended.exception.code, 0)
+            return out.getvalue()
+
+        checks = (
+            ("lane set help", help_text("lane", "set"),
+             r"merge_batch is (\d+) to (\d+) \(default (\d+)", (*batch.limits, batch.default)),
+            ("lane target help", help_text("lane", "target"),
+             r"--watch-minutes N sets its own limit \((\d+)-(\d+), default (\d+)\)", (*watch.limits, watch.default)),
+            ("explain lane", self.hansa("explain", "lane", "a"),
+             r"merge_batch: (\d+) on check lane \S+ \((\d+) to (\d+); default (\d+)",
+             (batch.default, *batch.limits, batch.default)),
+            ("docs/tasks.md", (root / "docs" / "tasks.md").read_text(),
+             r"`merge_batch` \(default (\d+)[^)]*\)\. Set `hansa lane set L merge_batch N` to (\d+)–(\d+); "
+             r"`none` restores (\d+)", (batch.default, *batch.limits, batch.default)),
+        )
+        for where, said, pattern, expected in checks:
+            with self.subTest(where=where):
+                match = re.search(pattern, " ".join(said.split()))
+                self.assertIsNotNone(match)
+                self.assertEqual(tuple(map(int, match.groups())), expected)
+
+    def test_the_page_accounts_for_every_lane_field(self):
+        from hansa.desk import LANE_FIELD_SPECS
+        page = (Path(__file__).resolve().parent.parent / "hansa" / "ui.html").read_text()
+        table = re.search(r"const LANE_LABELS = \{([^}]+)\};", page)
+        self.assertIsNotNone(table)
+        labels = set(re.findall(r"\b(\w+):", table[1]))
+        # Advanced settings show these under their own names. The old release field is shown as a target.
+        under_own_name = {"release_files", "merge_batch", "merge_lane", "verify_for", "commit_message",
+                          "merge_message", "identity"}
+        self.assertEqual(LANE_FIELD_SPECS.keys() - labels, under_own_name | {"release"})
 
     def test_a_lane_added_now_stops_at_200_and_saved_lanes_keep_their_limits(self):
         s = self.desk.settings()
