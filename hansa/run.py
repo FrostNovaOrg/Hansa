@@ -1602,11 +1602,11 @@ def adapter_login_hint(reason: str) -> str:
 def clear_login_rests(desk: Desk, s: dict, name: str) -> None:
     """A good check of `name` ends the lost-login or rejected-key rest of the desk's other entries on its
     connection (rests.same_login)."""
-    from .rests import same_login
+    from .rests import end_rest, same_login
     states = desk.provider_state()
     for n in same_login(desk, s, name):
         if login_rest(states.get(n) or {}):
-            desk.set_provider_state(n, cool_until=0, reason="", rest_how="", rest_kind="", rest_minutes=None)
+            end_rest(desk, n)
 
 
 def provider_rest_news(desk: Desk, s: dict, name: str) -> None:
