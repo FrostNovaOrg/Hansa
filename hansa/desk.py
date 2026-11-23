@@ -1231,13 +1231,14 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
         if co.get("effort", "") not in EFFORTS:
             p.append(rule("coordinator: effort is not a known level", "effort", "effort", scope="coordinator",
                           choices=[e for e in EFFORTS if e]))
-        if co.get("model", "") != "" and not model_name_ok(co["model"]):
+        # null (a hand edit) counts as not set, as the empty string does: the start falls back to the provider's model
+        if co.get("model") not in ("", None) and not model_name_ok(co["model"]):
             # no other field's name in the words: the page shows a coordinator: problem at each field it names
             p.append(rule("coordinator: model must be empty or a model name (letters, digits and ._:-/[], not "
                           "starting with -)", "model", "model_name", scope="coordinator"))
 
-    hm = s.get("helpers_model", "")
-    if hm != "" and not model_name_ok(hm):
+    hm = s.get("helpers_model")
+    if hm not in ("", None) and not model_name_ok(hm):  # null counts as not set, as for the coordinator's model
         p.append(rule("helpers_model: the helpers' model must be empty (the coordinator's model) or a model name "
                       "(letters, digits and ._:-/[], not starting with -)", "helpers_model", "model_name"))
     he = s.get("helpers_effort", "")
