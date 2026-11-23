@@ -18511,6 +18511,103 @@ def save():'''))
                       '''reason "the checkout at''', post)
         self.assertIn(f"hansa merge {t2} again", post)
 
+    def waiting_behind_a_merge_check(self, more=None):
+        """Lane a's task t1 in a running merge check (main moved), lane b's t2 (needing no check) queued behind it
+        to go in when its turn comes. Returns d, t1, t2."""
+        d, t1, t2 = self.two_lanes(check="sleep 1; test -f README.md", more=more)
+        s = self.desk.settings()
+        s["lanes"]["b"]["check"] = ""  # t2 needs no check
+        s["concurrency"] = 2
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.move_main()  # so t1 needs a merge check
+        self.hansa("merge", t1)
+        d.tick()
+        self.hansa("merge", t2)
+        self.assertTrue(self.desk.meta(t2)["merge_check"]["plain"])
+        return d, t1, t2
+
+    def test_a_merge_that_waited_its_turn_is_refused_for_a_key_saved_while_it_waited(self):
+        later = "sk-saved-while-it-waited-0791"
+        d, t1, t2 = self.waiting_behind_a_merge_check(more={"b": {"env": {"FAKE_HELLO": "b.txt", "FAKE_WRITE": later}}})
+        self.assertEqual(self.desk.meta(t2).get("leaked"), [])
+        self.desk.write_key("mimo", later)  # that text became a key while t2 waited
+        m1 = self.settle_merge(d, t1)
+        m2 = self.settle_merge(d, t2)
+        self.assertEqual((m1["state"], m2["state"], m2["leaked"]), ("merged", "done", ["mimo"]), m2)
+        self.assertIn("the change holds the key of mimo; nothing was merged", m2["merge_check_result"]["note"])
+        self.assertNotIn(later, json.dumps(m2))
+        self.assertEqual(self.git_out("rev-parse", "main"), m1["merge_commit"])
+        self.assertFalse((self.repo / "notes.txt").exists())
+
+    def test_a_merge_that_waited_its_turn_is_refused_for_a_forbidden_word_only_its_lanes_merge_message_holds(self):
+        d, t1, t2 = self.waiting_behind_a_merge_check()
+        self.hansa("lane", "set", "b", "merge_message", "Merge {task} into heron: {title}")
+        self.forbid("heron")  # set while t2 waits; only lane b's merge message holds it
+        m1 = self.settle_merge(d, t1)
+        m2 = self.settle_merge(d, t2)
+        self.assertEqual((m1["state"], m2["state"]), ("merged", "done"), m2)
+        self.assertIn(f"merge message: Merge {t2} into heron", m2["merge_check_result"]["note"])
+        self.assertIn("nothing was merged", m2["merge_check_result"]["note"])
+        self.assertEqual([e["task"] for e in self.events("merge_forbidden")], [t2])
+        self.assertEqual(self.git_out("rev-parse", "main"), m1["merge_commit"])
+        self.assertFalse((self.repo / "b.txt").exists())
+
+    def test_one_change_merged_by_every_path_leaves_the_same_record(self):
+        """The same kind of change (one new file on the same base) merged at once, after waiting its turn, after a
+        merge check, and in a batch: each record holds the same merge fields, the same merge_repo, and each closes
+        the task's verification."""
+        d, members, gates, runs, checked = self.batch_queue(count=2, start=False)
+        base = self.desk.meta(checked)["base"]
+
+        def finished(i):
+            tid = self.desk.new_task(f"Add file {i}", lane="a")
+            self.git_out("checkout", "-qb", f"task/{tid}", base)
+            (self.repo / f"m{i}.txt").write_text(f"work of {tid}\n")
+            self.git_out("add", f"m{i}.txt")
+            self.git_out("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", f"work {tid}")
+            head = self.git_out("rev-parse", "HEAD")
+            self.git_out("checkout", "-q", "main")
+            self.desk.update(tid, state="done", base=base, head=head, branch=f"task/{tid}", commits=1,
+                             files=[f"m{i}.txt"], check={"ok": True, "seconds": 0, "command": "true"})
+            return tid
+
+        def verified(tid):
+            vid = self.desk.new_task(f"Verify {tid}", lane="a", state="done", verdict="holds")
+            self.desk.update(tid, verify=vid)
+            return vid
+
+        direct, plain, holder = finished(10), finished(11), finished(12)
+        checks = {t: verified(t) for t in (checked, *members, direct, plain)}
+        (gates / checked).touch()
+        self.assertEqual(self.settle_merge(d, checked)["state"], "merged")  # land_merge
+        merged = self.batch_finish(d, members, gates)  # land_merge_batch, record_batch_landing
+        self.assertEqual([m["state"] for m in merged], ["merged"] * 2)
+        self.assertEqual([m["merge_check_result"]["batch"] for m in merged], [members] * 2)
+        self.assertIn(f"{direct} merged into main", self.hansa("merge", direct, "--despite-check"))  # cmd_merge
+        self.hansa("merge", holder)
+        d.tick()
+        self.soon(lambda: holder in runs.read_text())
+        self.assertIn(f"{plain} is not merged yet", self.hansa("merge", plain, "--despite-check"))
+        self.assertTrue(self.desk.meta(plain)["merge_check"]["plain"])
+        (gates / holder).touch()
+        self.assertEqual(self.settle_merge(d, holder)["state"], "merged")
+        self.assertEqual(self.settle_merge(d, plain)["state"], "merged")  # plain_merge
+        self.assertTrue([e for e in self.events("task_merged") if e["task"] == plain and e.get("waited")])
+        records = {t: self.desk.meta(t) for t in (checked, members[0], direct, plain)}
+        fields = {t: sorted(k for k in m if k.startswith("merge") or k in ("state", "merged", "unverified"))
+                  for t, m in records.items()}
+        served = ["merge_base", "merge_check", "merge_check_result", "merge_commit", "merge_message_note",
+                  "merge_repo", "merged", "state", "unverified"]
+        at_once = [k for k in served if k not in ("merge_check", "merge_check_result")]  # hansa merge writes neither
+        self.assertEqual(fields, {checked: served, members[0]: served, direct: at_once, plain: served})
+        self.assertEqual({t: (m["merge_repo"], m["merge_base"], m.get("merge_check")) for t, m in records.items()},
+                         dict.fromkeys(records, (str(self.repo.resolve()), "main", None)))
+        for t, m in records.items():  # each merge commit holds its task's head, and main holds every one
+            self.assertEqual(self.git_out("rev-parse", m["merge_commit"] + "^2"), m["head"], t)
+            self.git_out("merge-base", "--is-ancestor", m["merge_commit"], "main")
+        for t, vid in checks.items():
+            self.assertEqual(self.desk.meta(vid).get("closed"), f"closed: {t} was merged")
+
     def test_a_merge_that_waited_is_checked_when_the_base_moved_meanwhile(self):
         d, t1, _ = self.two_lanes(check="sleep 1; test -f README.md")
         self.move_main()  # so t1 needs a merge check

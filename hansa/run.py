@@ -7441,24 +7441,8 @@ def plain_merge(desk: Desk, tid: str, lane: dict) -> str | None:
             desk.update(tid, merge_check={"phase": "queued", "queued": mc.get("queued"), "moves": 0})
             desk.event("merge_check_queued", task=tid, onto=tip, waited=True, command=merge_command(check_lane))
             return "check"
-        why = branch_holds(repo, m) or task_base_problem(repo, m, name)
-        current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=repo)
-        if why:
-            pass
-        elif current != name:
-            why = f"the checkout at {repo} is on {current}, not {name}; the principal needs to switch it back"
-        elif git("status", "--porcelain", "--untracked-files=no", cwd=repo):
-            why = f"the checkout at {repo} has uncommitted changes"
-        else:
-            leaked = keys_in_change(desk, repo, m["base"], m["head"])  # a key saved meanwhile counts too
-            words = [] if leaked else words_in_merge(desk, repo, tip, m["head"],
-                                                     merge_message(lane, m["lane"], tid, m["title"]), lane, m["lane"])
-            if leaked:
-                desk.update(tid, leaked=leaked)
-                why = f"the change holds the key of {', '.join(leaked)}"
-            elif words:
-                desk.event("merge_forbidden", task=tid, found=len(words))
-                why = words_text(desk, tid, words)
+        why = merge_landing_problem(desk, m, repo, name, tip, m["head"],  # a key saved meanwhile counts too
+                                    message=merge_message(lane, m["lane"], tid, m["title"]), lane=lane)
         if why:
             end_merge_check(desk, tid, {"ok": False, "onto": tip, "at": now(), "note": f"{why}; nothing was merged"})
             return None
@@ -7478,12 +7462,9 @@ def plain_merge(desk: Desk, tid: str, lane: dict) -> str | None:
                                         "conflict" if files else "merge_error":
                                             desk.redact(conflict_advice(tid, name, files, places, str(e)))})
             return None
-        m = desk.update(tid, state="merged", merged=now(), merge_commit=git("rev-parse", "HEAD", cwd=repo),
-                        merge_repo=str(Path(repo).resolve()), merge_base=name,
-                        merge_check=None, merge_check_result=m.get("merge_check_result") if mc.get("despite") else None,
-                        unverified=unverified_note(desk, m) or None,
-                        merge_message_note=message_fallback(lane, m["lane"], "merge_message") or None)
-        close_verification(desk, m, f"closed: {tid} was merged")
+        m = record_merged(desk, tid, m, commit=git("rev-parse", "HEAD", cwd=repo), repo=repo, base=name,
+                          message_note=message_fallback(lane, m["lane"], "merge_message"), merge_check=None,
+                          merge_check_result=m.get("merge_check_result") if mc.get("despite") else None)
     desk.event("task_merged", ts=m["merged"], task=tid, into=name, waited=True, onto=tip,
                **({"despite_check": True} if mc.get("despite_check") or unchecked else {}),
                **({"merge_not_checked": True} if unchecked else {}))
@@ -7731,8 +7712,25 @@ def finish_merge_check(desk: Desk, tid: str) -> dict | None:
             (raw / "merge-check.exit").unlink(missing_ok=True)
 
 
-def merge_landing_problem(desk: Desk, m: dict, repo, name: str, onto: str, commit: str) -> str:
-    """Each task's own landing checks, against only what its merge adds."""
+def record_merged(desk: Desk, tid: str, m: dict, *, commit: str, repo, base: str, message_note, **fields) -> dict:
+    """Write a single merge on a task's record: merged at commit into base at repo, with the note that nothing
+    verified it (read from m, before its verification is closed) and the note on its merge message; fields are
+    what the path that merged it adds (merge_check, merge_check_result). Then close its verification. Returns the
+    new record. record_batch_landing writes the same fields for each member of a batch on its own, inside the
+    batch's lock, where the batch's recovery after a restart reads them."""
+    note = unverified_note(desk, m)
+    m = desk.update(tid, state="merged", merged=now(), merge_commit=commit,
+                    merge_repo=str(Path(repo).expanduser().resolve()), merge_base=base, **fields,
+                    unverified=note or None, merge_message_note=message_note or None)
+    close_verification(desk, m, f"closed: {tid} was merged")
+    return m
+
+
+def merge_landing_problem(desk: Desk, m: dict, repo, name: str, onto: str, commit: str, *, message: str = "",
+                          lane=None) -> str:
+    """Each task's own landing checks, against only what its merge adds; "" when it may land. A merge not made
+    yet gives its message and lane, so that message and the lane's identity are scanned for forbidden words too;
+    a merge already made (commit is the merge commit) gives neither: the range up to it holds them."""
     why = branch_holds(repo, m) or task_base_problem(repo, m, name)
     current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=repo)
     if why:
@@ -7742,7 +7740,7 @@ def merge_landing_problem(desk: Desk, m: dict, repo, name: str, onto: str, commi
     if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
         return f"the checkout at {repo} has uncommitted changes"
     leaked = keys_in_change(desk, repo, m["base"], m["head"])
-    words = [] if leaked else words_in_merge(desk, repo, onto, commit, lane_name=m["lane"])
+    words = [] if leaked else words_in_merge(desk, repo, onto, commit, message, lane, m["lane"])
     if leaked:
         desk.update(m["id"], leaked=leaked)
         return f"the change holds the key of {', '.join(leaked)}"
@@ -7881,11 +7879,9 @@ def land_merge(desk: Desk, tid: str, result: dict) -> dict | None:
         if why:
             return end_merge_check(desk, tid, {**result, "ok": False, "note": f"its merge passed the check, but {why}; "
                                                                               "nothing was merged"})
-        m = desk.update(tid, state="merged", merged=now(), merge_commit=result["commit"], merge_check=None,
-                        merge_repo=str(Path(repo).resolve()), merge_base=name,
-                        merge_check_result=result, unverified=unverified_note(desk, m) or None,
-                        merge_message_note=result.get("message_note") or mc.get("message_note") or None)
-        close_verification(desk, m, f"closed: {tid} was merged")
+        m = record_merged(desk, tid, m, commit=result["commit"], repo=repo, base=name,
+                          message_note=result.get("message_note") or mc.get("message_note"),
+                          merge_check=None, merge_check_result=result)
     desk.event("task_merged", ts=m["merged"], task=tid, into=name, merge_checked=True, onto=result["onto"],
                **({"steps": result["steps"]} if result.get("steps") else {}),
                **({"command": result["command"]} if result.get("command") else {}),

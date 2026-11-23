@@ -32,7 +32,7 @@ from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO
                   lane_identity, lane_occupied, occupied_lane, merge_lane, merge_check_lane,
                   MARKERS_ON_PURPOSE, beat, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, merge_needs_check, merge_target,
                   not_looking, own_merge_check, proc_start, provider_env, pulse,
-                  quiet_text, read_try, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, tried_lanes, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_in_merge, words_text, write_try,
+                  quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, tried_lanes, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_in_merge, words_text, write_try,
                   merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, task_base_problem,
                   is_local, mac_loopback_listeners, worktree_git_settings)
 
@@ -1114,12 +1114,10 @@ def cmd_merge(a):
             desk.update(a.id, merge_check_result=result)
             desk.event("merge_failed", ts=result["at"], task=a.id, **result)
             raise SystemExit(advice)
-        note = unverified_note(desk, m)  # before its verification is closed
         said = message_fallback(lane, m["lane"], "merge_message")
-        m = desk.update(a.id, state="merged", merged=now(), merge_commit=git("rev-parse", "HEAD", cwd=repo),
-                        merge_repo=release.repo_key(repo), merge_base=base,
-                        unverified=note or None, merge_message_note=said or None)
-        close_verification(desk, m, f"closed: {a.id} was merged")
+        m = record_merged(desk, a.id, m, commit=git("rev-parse", "HEAD", cwd=repo), repo=repo, base=base,
+                          message_note=said)
+        note = m["unverified"]
     despite = ((chk and not chk["ok"]) or (v and v["verdict"] == "does not hold") or unchecked
                or (a.despite_check and ((m.get("merge_check_result") or {}).get("ok") is False
                                         or earlier_not_held(desk, m))))
