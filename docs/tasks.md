@@ -407,8 +407,9 @@ last check and its last merge check apart, each under a line of its own (`== che
 how it ended, the file in the task's folder with its saved output (`check.log`, `merge-check.log`, or
 `merge-setup.log` when the lane's setup failed before the merge check) with line and byte counts, and up to its
 last 20 lines, indented and with terminal escape sequences stripped.
-The last lines in `hansa lane try L` also strip terminal sequences and show
-remaining control characters such as a lone carriage return as visible escapes.
+`hansa lane try L` shows up to 15 lines per step, each capped at 200 characters.
+Carriage returns split progress updates into lines. The preview strips terminal
+sequences and shows remaining control characters as visible escapes.
 The terminal report in `hansa show ID` keeps line breaks and tabs and shows
 other control characters as visible escapes so they cannot affect the display.
 Use `hansa show ID --report` to read the whole saved report.

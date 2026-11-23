@@ -6762,10 +6762,11 @@ class DeskTest(unittest.TestCase):
         for path, output in self.display_paths([hostile]):
             with self.subTest(path=path):
                 self.assertNotRegex(output, r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202e]")
-                if path == "check tail":
-                    self.assertIn(r"A\x07B" + "\n  " + r"CD\u202eE\x00F", output)
+                if path in ("check tail", "lane try"):
+                    indent = "    " if path == "lane try" else "  "
+                    self.assertIn(r"A\x07B" + "\n" + indent + r"CD\u202eE\x00F", output)
                 else:
-                    self.assertIn(stripped if path in ("plain", "lane try", "short refusal reason", "full refusal reason")
+                    self.assertIn(stripped if path in ("plain", "short refusal reason", "full refusal reason")
                                   else whole, output)
 
     def test_external_ordinary_text_keeps_its_display_layout(self):
@@ -19473,6 +19474,28 @@ def save():'''))
         self.assertEqual(run.tried_lanes(self.desk), set())
         m = self.settle(d, self.desk.new_task("Add hello.txt"))  # the next task runs there as before
         self.assertEqual((m["state"], m["files"], m["check"]["exit"]), ("done", ["hello.txt"], 3), m)
+
+    def test_lane_try_shows_the_last_fifteen_carriage_return_updates_at_preview_width(self):
+        from hansa import run
+
+        self.hansa("lane", "set", "a", "check", "true")
+        trial_dir = self.desk.state_dir / "tries" / "a"
+        trial_dir.mkdir(parents=True)
+        (trial_dir / "check.exit").write_text("0 1\n")
+        progress = [f"update {n}\x07 " + "x" * 220 for n in range(3000)]
+        (trial_dir / "check.log").write_bytes(("\r".join(progress) + "\r").encode("utf-8"))
+        tip = self.git_out("rev-parse", "HEAD")
+        run.ready_worktree(self.desk, self.repo, self.desk.worktrees_dir / "a", "try-a", tip)
+        run.write_try(self.desk, "a", {"phase": "running", "id": "try", "check": "true", "onto": tip})
+        with unittest.mock.patch.object(cli, "_await_try", side_effect=lambda desk, a, _id: run.finish_try(desk, a.name)):
+            shown = self.hansa("lane", "try", "a")
+
+        excerpt = shown.partition(", last lines:\n")[2].partition("\neach step's whole output")[0]
+        tail = excerpt.split("\n")
+        self.assertNotRegex(shown, r"[\r\x07]")
+        self.assertLessEqual(max(map(len, tail)), 4 + 200)  # indentation plus the preview width
+        self.assertEqual([line.split(r"\x07", 1)[0] for line in tail],
+                         [f"    update {n}" for n in range(2985, 3000)])
 
     def test_lane_try_merge_check_runs_the_setup_and_the_merge_check_in_place_of_the_check(self):
         self.hansa("lane", "set", "a", "setup", "echo set up")

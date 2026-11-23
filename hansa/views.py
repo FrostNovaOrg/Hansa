@@ -37,8 +37,13 @@ STATES = {
 }
 
 
-def plain(line: str, width: int | None = 200) -> str:
-    """A single display line with terminal sequences removed and other controls written out."""
+def plain(line: str, width: int | None = 200, *, indent: str | None = None) -> str:
+    """Text with terminal sequences removed and other controls written out.
+
+    Indented setup and check excerpts keep tabs and breaks within the selected input characters.
+    """
+    if indent is not None:
+        return Desk.display_text(ESCAPES.sub("", line)[:width], indent=indent, width=None)
     shown = Desk.display_text(line, width=None, strip_escapes=True, as_written=True)
     return shown.replace("\t", Desk.display_text("\t"))[:width]
 
@@ -215,7 +220,7 @@ def failed_check_lines(log: str, tail: list | None, tid: str, option: str = "--c
     while lines and not lines[0].strip():
         lines.pop(0)
     if not lines:
-        return [Desk.display_text(ESCAPES.sub("", x)[:200], indent="  ", width=None) for x in tail] + hints
+        return [plain(x, indent="  ") for x in tail] + hints
     saved = [f"  saved output: hansa show {tid} {option}"]
     last = max(0, len(lines) - TAIL_LINES)  # the lines from here are shown as its last lines
     picked, kinds = [], set()
@@ -2137,7 +2142,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     if m.get("setup_exit") is not None and (d / "setup.log").exists():
         tail = read_text(d / "setup.log").strip().splitlines()[-8:]
         out += [f"setup (the lane's command that installs dependencies) failed with exit {m['setup_exit']}; "
-                "its last lines:"] + [Desk.display_text(ESCAPES.sub("", x)[:200], indent="  ", width=None) for x in tail]
+                "its last lines:"] + [plain(x, indent="  ") for x in tail]
     if m.get("denials"):
         out.append(f"calls the worker had no permission for ({len(m['denials'])}):")
         reasons = m.get("denial_reasons") or []
@@ -2919,7 +2924,7 @@ def try_text(lane: str, t: dict) -> str:
         how = "interrupted" if x["exit"] is None else f"exit {x['exit']}"
         out.append(f"{step.replace('_', ' ')}: {x['command']}\n  {how}" + (f" in {x['seconds']}s" if x["seconds"] is not None else "")
                    + (", last lines:" if x["tail"] else ", no output"))
-        out += ["    " + Desk.display_text(line, width=None, strip_escapes=True, as_written=True) for line in x["tail"]]
+        out += ["    " + Desk.display_text(line, strip_escapes=True, as_written=True) for line in x["tail"]]
         out += [f"  {h}" for h in x.get("hints", [])]
         out += ["  " + line for line in oom_lines(x, step.replace("_", " "))]
     if t.get("log"):

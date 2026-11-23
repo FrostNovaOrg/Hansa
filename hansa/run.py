@@ -8024,7 +8024,7 @@ def finish_try(desk: Desk, lane_name: str) -> dict:
         log = desk.redact(read_bounded(f, TRY_KEEP // 2, TRY_KEEP // 2)).encode("utf-8", errors="replace").decode(
             "utf-8") if f.exists() else ""  # a byte that is not UTF-8 is one "?"
         ran = code is not None or f.exists()
-        tail = log.replace("\r\n", "\n").strip(" \t\n")
+        tail = log.replace("\r\n", "\n").replace("\r", "\n").strip(" \t\n")
         steps[step] = {"command": t[step], "ran": ran, "exit": code, "seconds": secs,
                        "tail": tail.split("\n")[-15:] if tail else []}
         if ran and code != 0:
