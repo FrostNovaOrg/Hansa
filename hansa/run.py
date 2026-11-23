@@ -1522,7 +1522,7 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
     a credit rest for a plan that cannot use the provider keeps a quoted excerpt of the adapter's plan_upgrade;
     usage limits use their reset time and a minute (at most REST_CAP), else cool_minutes, and callers announce
     those timed rests with provider_rest_news after saving the task's final state or the completed provider check."""
-    from .rests import record, same_login
+    from .rests import record, same_login, start_rest
     with desk.lock():
         st = desk.provider_state().get(name) or {}
         if st.get("credit_since"):
@@ -1532,9 +1532,8 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
             if not st.get("model_since"):
                 model = model or provider_entry(s, name)["model"]
                 reason = model_text(model, codex=provider_entry(s, name)["kind"] == "codex")
-                desk.set_provider_state(name, model_since=t, model_unknown=model, cool_until=0,
-                                        reason=reason, rest_how="model", rest_kind="model", rest_minutes=None,
-                                        unreachable_since=0, unreachable_reason="")
+                start_rest(desk, name, "model", reason, model_since=t, model_unknown=model,
+                           unreachable_since=0, unreachable_reason="")
                 desk.event("provider_model", provider=name, since=t, model=model,
                            text=f"provider {name}: {reason}")
             return None
@@ -1548,11 +1547,9 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
             upgrade = credit_plan_text(reason) if plan else ""
             others = [n for n in same_login(desk, s, name) if not (states.get(n) or {}).get("credit_since")]
             for n in [name, *others]:
-                desk.set_provider_state(n, credit_since=t, cool_until=0, credit_plan=upgrade,
-                                        credit_plan_quoted=bool(upgrade),
-                                        reason=f"provider message {upgrade}" if upgrade else reason,
-                                        rest_how="credit", rest_kind="credit", rest_minutes=None,
-                                        unreachable_since=0, unreachable_reason="")
+                start_rest(desk, n, "credit", f"provider message {upgrade}" if upgrade else reason,
+                           credit_since=t, credit_plan=upgrade, credit_plan_quoted=bool(upgrade),
+                           unreachable_since=0, unreachable_reason="")
             record(desk, name, credit_since=t, cool_until=0)
             event = {"provider": name, "since": t, **({"plan": upgrade, "plan_quoted": True} if upgrade else {}),
                      **({"providers": [name, *others]} if others else {})}
@@ -1563,7 +1560,7 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
             others = [n for n in same_login(desk, s, name)
                       if not ((states.get(n) or {}).get("credit_since") or (states.get(n) or {}).get("model_since"))]
             for n in [name, *others]:
-                desk.set_provider_state(n, cool_until=until, reason=why, rest_how="", rest_kind=kind, rest_minutes=None)
+                start_rest(desk, n, kind, why, until=until)
             return until
         # A tiny request can succeed while real work still exceeds the limit. Keep this guard
         # for that next rest, including other tasks finishing into it, until it ends or is checked.
@@ -1577,13 +1574,11 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
             reset = None
         if reset is not None:
             until = min(max(reset, t) + 60, t + REST_CAP)
-            desk.set_provider_state(name, cool_until=until, cool_since=t, reason=why, rest_how="reset",
-                                    rest_kind="reset", rest_minutes=None)
+            start_rest(desk, name, "reset", why, until=until, cool_since=t)
         else:
             minutes = s.get("cool_minutes", 30)
             until = t + 60 * minutes
-            desk.set_provider_state(name, cool_until=until, cool_since=t, reason=why, rest_how="fixed",
-                                    rest_kind="fixed", rest_minutes=minutes)
+            start_rest(desk, name, "fixed", why, until=until, minutes=minutes, cool_since=t)
         record(desk, name, cool_until=until, cool_since=t, cool_reset=reset or 0,
                quota_probe_blocked=blocked)
         return until

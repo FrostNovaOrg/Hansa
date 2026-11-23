@@ -519,6 +519,33 @@ def function(tree, name):
     return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
 
 
+def rest_values_written(source, names=None):
+    """Read the kinds and hows of rest starts, using the field builder for omitted hows."""
+    from hansa.rests import rest_fields
+
+    tree = ast.parse(source)
+    # The wrapper's call to rest_fields forwards its arguments from the starts counted here.
+    tree.body = [n for n in tree.body if not isinstance(n, ast.FunctionDef) or n.name != "start_rest"]
+    positions = {"start_rest": 2, "rest_fields": 0}
+    written = {"rest_how": set(), "rest_kind": set()}
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call) or not isinstance(n.func, (ast.Name, ast.Attribute)):
+            continue
+        called = n.func.id if isinstance(n.func, ast.Name) else n.func.attr
+        if called not in positions:
+            continue
+        keywords = {k.arg: k.value for k in n.keywords}
+        kind = keywords["kind"] if "kind" in keywords else n.args[positions[called]]
+        kinds = possible_values(kind, names)
+        how = keywords.get("how", ast.Constant(None))
+        written["rest_kind"].update(kinds)
+        if isinstance(how, ast.Constant) and how.value is None:
+            written["rest_how"].update(rest_fields(k, "")["rest_how"] for k in kinds)
+        else:
+            written["rest_how"].update(possible_values(how, names))
+    return written
+
+
 def waiting_codes_given(source):
     """{"result": codes, "reason": codes}: every code hansa/run.py's waiting_detail (given its source) can pass to
     its result (waiting_code) and to its reason (the lanes' and providers' reasons). A code can come from a name
@@ -707,18 +734,21 @@ class VocabularyTest(unittest.TestCase):
     def test_rest_kinds_in_docs_and_page_are_the_ones_providers_rest_for(self):
         from hansa import rests, run
         self.assertEqual(rests.REST_KINDS[:len(rests.REST_HOWS)], rests.REST_HOWS)
-        written = {"rest_how": set(), "rest_kind": set()}
-        for path in sorted((ROOT / "hansa").glob("*.py")):
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if isinstance(node, ast.keyword) and node.arg in written:
-                    written[node.arg] |= {n.value for n in ast.walk(node.value) if isinstance(n, ast.Constant)}
-        # set as written, or (a lost login or a rejected key) as unusable_reason names it
         returned = [n.value for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(run.unusable_reason))))
                     if isinstance(n, ast.Return) and isinstance(n.value, ast.Tuple)]
-        unusable = {x.elts[0].value for x in returned if isinstance(x.elts[0], ast.Constant)}
+        unusable = set().union(*(possible_values(x.elts[0]) for x in returned)) - {"", "quota"}
         self.assertIn("login", unusable)
+        # rest_provider handles model, credit and quota separately, so the forwarded kind is a credential rest.
+        names = {"kind": [ast.Constant(kind) for kind in sorted(unusable - {"model", "credit"})]}
+        written = {"rest_how": set(), "rest_kind": set()}
+        for path in sorted((ROOT / "hansa").glob("*.py")):
+            values = rest_values_written(path.read_text(encoding="utf-8"), names if path.name == "run.py" else None)
+            for field in written:
+                written[field].update(values[field])
         self.assertEqual(written["rest_how"], {"", *rests.REST_HOWS})
-        self.assertEqual(written["rest_kind"] | (unusable - {"quota"}), {"", *rests.REST_KINDS})
+        self.assertEqual(written["rest_kind"] | unusable, set(rests.REST_KINDS))
+        mutated = self.mutated("run.py", ('start_rest(desk, name, "model",', 'start_rest(desk, name, "made_up",'))
+        self.assertIn("made_up", rest_values_written(mutated, names)["rest_kind"])
         how = re.search(r"`how`\s+\(([^)]*)\)", doc_section("desk.md", "Why a queued task waits"))
         self.assertEqual(re.findall(r"`([a-z_]+)`", how[1]), list(rests.REST_HOWS))
         page = (ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
