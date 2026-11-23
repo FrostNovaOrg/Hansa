@@ -441,17 +441,20 @@ VERIFY_TASK = """Find out, by running things, whether task {id} does what it ask
 2. Read the code only to decide what to run and to explain what you saw.
 3. For text or documentation, compare what it says with the code it describes.
 """
+# The verdicts a verification can give, in the order its prompt lists them. "holds, with notes" comes before "holds"
+# (which it starts with), so that the verdict line's pattern (VERDICT) tries it first. The holding ones come first,
+# then "does not hold", the last definite one; "unsure" settles nothing.
+VERDICTS = ("holds, with notes", "holds", "does not hold", "unsure")
+HOLDING_VERDICTS = VERDICTS[:2]
+DEFINITE_VERDICTS = VERDICTS[:3]  # a verdict that stands until a later definite one (standing_verification)
+UNHELD_VERDICTS = VERDICTS[2:]  # a verdict after which the work goes back, or is merged despite it
 # How a verification ends: after the task and its worker's report, so that hansa's words come last
 VERIFY_END = """## Your report and verdict
 Report what you ran and what happened (the command and the lines that matter); then, for each
 thing the task asked, whether it holds, holds with notes, does not hold or is unsure, with that evidence; then
 anything the change does that the task did not ask for and each part no test watches. End with
 exactly one of these lines, as your report's last line:
-VERDICT: holds, with notes
-VERDICT: holds
-VERDICT: does not hold
-VERDICT: unsure
-Write it in English exactly as shown, whatever the report's language: hansa reads only those words.
+""" + "".join(f"VERDICT: {v}\n" for v in VERDICTS) + """Write it in English exactly as shown, whatever the report's language: hansa reads only those words.
 Say "does not hold" when any of these is true:
 - In ordinary use, something the task asked for does not hold, or something that worked before
   no longer does.
@@ -469,8 +472,7 @@ way does not count against the change; a test whose name promises one case and t
 does, coverage or not.
 """
 # A verdict line: only spaces and the emphasis or code marks *, _ and ` may come before and after "VERDICT:"
-VERDICT = re.compile(r"^[ \t*_`]*VERDICT:[ \t*_`]*(holds, with notes|holds|does not hold|unsure)\b", re.I)
-HOLDING_VERDICTS = ("holds", "holds, with notes")
+VERDICT = re.compile(r"^[ \t*_`]*VERDICT:[ \t*_`]*(" + "|".join(map(re.escape, VERDICTS)) + r")\b", re.I)
 CODEX_WARNED = "Codex warned: "  # the Codex adapter's line after the answer, one for each warning (codex_warnings)
 
 
@@ -7193,15 +7195,14 @@ def standing_verification(desk: Desk, m: dict, records: dict | None = None) -> d
         latest = records.get(vid) if records is not None else desk.meta(vid)
     except SystemExit:
         return None
-    definite = (*HOLDING_VERDICTS, "does not hold")
-    if not latest or latest.get("verdict") in definite:
+    if not latest or latest.get("verdict") in DEFINITE_VERDICTS:
         return latest
     records = records if records is not None else {v["id"]: v for v in desk.tasks()}
     earlier = sorted((v for v in records.values() if v.get("kind") == "verify" and v.get("parent") == m["id"]
                       and int(v["id"][1:]) <= int(vid[1:])), key=lambda v: int(v["id"][1:]), reverse=True)
     unsure = latest if latest.get("verdict") else None
     for v in earlier:
-        if v.get("verdict") in definite:
+        if v.get("verdict") in DEFINITE_VERDICTS:
             return v
         if not unsure and v.get("verdict"):
             unsure = v

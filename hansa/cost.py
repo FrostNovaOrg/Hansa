@@ -30,6 +30,10 @@ from pathlib import Path
 
 from . import account, notify, release, session_value, up
 from .desk import Desk, event_record, provider_entry, read_json, write_json
+from .run import HOLDING_VERDICTS
+
+# what work_history counts a verification's verdict as (run.VERDICTS, each once)
+VERDICT_COUNTS = {**dict.fromkeys(HOLDING_VERDICTS, "held"), "does not hold": "did_not_hold", "unsure": "unsure"}
 
 TOKEN_FIELDS = ("in", "out", "cache_read", "cache_write")
 # Bound the CLI's calendar conversion and chart size; revisit if longer windows are needed.
@@ -521,8 +525,7 @@ def work_history(tasks: list, releases: list, since: float, chart: dict | None =
         if m.get("kind") == "verify":
             if state == "done" and inside(m.get("finished")):
                 out["verifications"] += 1
-                verdict = {"holds": "held", "holds, with notes": "held", "does not hold": "did_not_hold",
-                           "unsure": "unsure"}.get(m.get("verdict"))
+                verdict = VERDICT_COUNTS.get(m.get("verdict"))
                 if verdict:
                     out[verdict] += 1
                     out["verdicts"] += 1

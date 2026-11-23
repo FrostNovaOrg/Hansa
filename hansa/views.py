@@ -14,7 +14,7 @@ from pathlib import Path
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
-from .run import (attempt_used_try, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
+from .run import (attempt_used_try, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
                   codex_login, credit_text, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
                   lane_env, read_task_log, server_text, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
@@ -315,7 +315,7 @@ def _verification_next(task: dict, v: dict) -> str:
         return f"hansa merge {tid}"
     if v.get("verdict") == "holds, with notes":
         return f"{report} (its notes), then hansa merge {tid}"
-    if v.get("verdict") not in ("does not hold", "unsure"):
+    if v.get("verdict") not in UNHELD_VERDICTS:
         return f"{report}, then merge or send back {tid}"
     # Preserve queue-time choices, leaving automatic lane/effort selection automatic.
     # A verification requested by hand has its lane and effort on the verification itself.
@@ -2334,7 +2334,7 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) ->
             return (f"hansa verify {tid} ({before[1]['id']} found that {before[0]['id']}, an earlier round of this "
                     f"change, does not hold; hansa merge {tid} waits for a verification that holds) · "
                     f'hansa retry {tid} "what to change" · hansa merge {tid} --despite-check')
-    if verdict in ("does not hold", "unsure"):
+    if verdict in UNHELD_VERDICTS:
         return _verification_next(m, desk.meta(v["task"]))
     if not m.get("commits"):
         return f'hansa retry {tid} "what to change" · hansa close {tid} to close it'

@@ -55704,9 +55704,9 @@ else if (["goals", "goals-cost", "goals-releases"].includes(ask)) (async () => {
     const labels = zh ? ["Token 用量", "折算金额", "没有价目的 token"] : ["Token usage", "Estimated value", "Unpriced tokens"];
     const expected = `${labels[0]}: 1,107 · ${labels[1]}: US$0.01 · ${labels[2]}: 7`;
     const rows = descendants(root, "tr").slice(1);
-    check(descendants(root, "th")[9].textContent === labels[1], "goal value heading differs from Work and cost");
-    check(rows[0].kids[9].textContent === expected, "goal cost differs from Work and cost: " + rows[0].kids[9].textContent);
-    check(rows[1].kids[9].textContent === `${labels[0]}: 0 · ${labels[1]}: US$0.00`, "zero cost or unpriced tokens incorrect");
+    check(descendants(root, "th")[10].textContent === labels[1], "goal value heading differs from Work and cost");
+    check(rows[0].kids[10].textContent === expected, "goal cost differs from Work and cost: " + rows[0].kids[10].textContent);
+    check(rows[1].kids[10].textContent === `${labels[0]}: 0 · ${labels[1]}: US$0.00`, "zero cost or unpriced tokens incorrect");
     await descendants(rows[0], "button")[0].click();
     const total = descendants(ids["#goal-selected"], "section").at(-1);
     check(descendants(total, "h2")[0].textContent === labels[1] && descendants(total, "p")[0].textContent === expected,
@@ -55741,13 +55741,13 @@ else if (["goals", "goals-cost", "goals-releases"].includes(ask)) (async () => {
   check(rows().length === 2, "closed goal included by default");
   const headers = descendants(root, "th").map(el => el.textContent);
   check(JSON.stringify(headers) === JSON.stringify(zh
-    ? ["目标", "状态", "排队或运行中", "做完待审", "已合并", "失败", "未完成待办", "已合并但缺少证据", "已发布", "折算金额"]
-    : ["Goals", "State", "Queued/running", "Waiting for review", "Merged", "Failed", "Open to-dos", "Merged missing evidence", "Released", "Estimated value"]), "goal columns untranslated");
+    ? ["目标", "状态", "排队或运行中", "做完待审", "已合并", "失败", "已拦下", "未完成待办", "已合并但缺少证据", "已发布", "折算金额"]
+    : ["Goals", "State", "Queued/running", "Waiting for review", "Merged", "Failed", "Blocked", "Open to-dos", "Merged missing evidence", "Released", "Estimated value"]), "goal columns untranslated");
   const g = data[0];
-  for (const [i, k] of ["active", "review", "merged", "failed", "todos", "missing", "released"].entries())
-    check(rows()[0].kids[i + 2].textContent === String(g.counts[k]), "count mismatch: " + k);
-  check(rows()[0].kids[9].textContent.includes("US$0.01") &&
-    rows()[0].kids[9].textContent.includes(zh ? "没有价目的 token: 7" : "Unpriced tokens: 7"), "cost or unpriced tokens missing");
+  for (const [i, k] of ["active", "review", "merged", "failed", "blocked", "todos", "missing", "released"].entries())
+    check(rows()[0].kids[i + 2].textContent === String(g.counts[k] ?? 0), "count mismatch: " + k);
+  check(rows()[0].kids[10].textContent.includes("US$0.01") &&
+    rows()[0].kids[10].textContent.includes(zh ? "没有价目的 token: 7" : "Unpriced tokens: 7"), "cost or unpriced tokens missing");
   check(!root.textContent.includes("Delivered the original format."), "closed outcome visible by default");
   const toggle = async checked => { const input = descendants(root, "input")[0];
     input.checked = checked; await input.on.change({target:input}); };
