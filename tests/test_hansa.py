@@ -203,6 +203,28 @@ def skip_where_processes_refused(test, *desks):
             skip_in_sandbox(test, why, *NEED_PROCESSES)
 
 
+# The clock and the pause of until, taken as the module loads: many tests patch the time module's functions for
+# hansa (cli.time, run.time), and a helper's waits should neither stall, speed up nor be counted by them.
+_MONOTONIC, _SLEEP = time.monotonic, time.sleep
+
+
+def until(test, what, timeout=120, *, every=0.1, tick=None, desks=(), failure=None):
+    """How every waiting helper waits: each look calls tick() (if given), then what(), and returns its first
+    truthy value. After a miss it asks skip_where_processes_refused(test, *desks), then pauses `every` seconds.
+    Past `timeout` seconds it fails the test with failure() or, without one, with what() said. A new wait in a
+    test uses this rather than a loop of its own."""
+    end = _MONOTONIC() + timeout
+    while _MONOTONIC() < end:
+        if tick:
+            tick()
+        got = what()
+        if got:
+            return got
+        skip_where_processes_refused(test, *desks)
+        _SLEEP(every)
+    test.fail(failure() if failure else f"not within {timeout} s: {what()!r}")
+
+
 # What Claude Code writes when a worker starts work in the background: the tool result's text and the row's
 # toolUseResult, used to pair background launches with completion notices.
 BG_SHAPES = r'''
@@ -7410,14 +7432,8 @@ class DeskTest(unittest.TestCase):
         return unittest.mock.patch.dict(os.environ, {"PATH": os.pathsep.join(keep)})
 
     def settle(self, d, tid, timeout=120):
-        end = time.time() + timeout
-        while time.time() < end:
-            d.tick()
-            if self.desk.meta(tid)["state"] not in ("queued", "running"):
-                return self.desk.meta(tid)
-            skip_where_processes_refused(self, self.desk)
-            time.sleep(0.1)
-        self.fail(f"{tid} did not finish: {self.desk.meta(tid)}")
+        return until(self, lambda: (m := self.desk.meta(tid))["state"] not in ("queued", "running") and m, timeout,
+                     tick=d.tick, desks=(self.desk,), failure=lambda: f"{tid} did not finish: {self.desk.meta(tid)}")
 
     def goal_evidence_task(self, gid="g1", *, verdict="holds", check=None, **fields):
         tid = self.desk.new_task("Build the export", goal=gid, lane="a")
@@ -16965,14 +16981,8 @@ def save():'''))
         return d, t1, t2
 
     def settle_merge(self, d, tid, timeout=120):
-        end = time.time() + timeout
-        while time.time() < end:
-            d.tick()
-            if self.desk.meta(tid)["state"] != "merging":
-                return self.desk.meta(tid)
-            skip_where_processes_refused(self, self.desk)
-            time.sleep(0.1)
-        self.fail(f"{tid}'s merge check did not end: {self.desk.meta(tid)}")
+        return until(self, lambda: (m := self.desk.meta(tid))["state"] != "merging" and m, timeout, tick=d.tick,
+                     desks=(self.desk,), failure=lambda: f"{tid}'s merge check did not end: {self.desk.meta(tid)}")
 
     def merge_lane_for_checks(self, command="test -f README.md", **fields):
         self.hansa("lane", "add", "m", "--like", "a", "--merge-lane", "true")
@@ -21999,15 +22009,9 @@ def save():'''))
         return d, desk, tid, root
 
     def oom_settle(self, dispatcher, desk, tid):
-        end = time.time() + 120  # a hang guard only: it returns as soon as the run ends
-        while time.time() < end:
-            dispatcher.tick()
-            m = desk.meta(tid)
-            if m["state"] not in ("queued", "running", "merging"):
-                return m
-            skip_where_processes_refused(self, desk)
-            time.sleep(.05)
-        self.fail(f"run did not end: {desk.meta(tid)}")
+        # 120 s is a hang guard only: it returns as soon as the run ends
+        return until(self, lambda: (m := desk.meta(tid))["state"] not in ("queued", "running", "merging") and m, 120,
+                     every=.05, tick=dispatcher.tick, desks=(desk,), failure=lambda: f"run did not end: {desk.meta(tid)}")
 
     def test_system_killed_checks_retry_by_the_rule_table(self):
         # Rows 1-5, and row 7's first two cases, all with real check commands and fake /proc/vmstat.
@@ -28191,15 +28195,7 @@ def save():'''))
         return [json.loads(r["line"])["message"]["content"] for r in rows if r["socket"] == sock]
 
     def soon(self, what, timeout=120):
-        desks = waited_desks(self.desk, what)
-        end = time.time() + timeout
-        while time.time() < end:
-            got = what()
-            if got:
-                return got
-            skip_where_processes_refused(self, *desks)
-            time.sleep(0.1)
-        self.fail(f"not within {timeout} s: {what()!r}")
+        return until(self, what, timeout, desks=waited_desks(self.desk, what))
 
     def stop_before_end_event(self, tid, kind, ending):
         """Really lose the process after its metadata write; no exception unwinding or mocked recovery."""
@@ -50292,15 +50288,9 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
 
     def settle_release(self, d, rid, timeout=120):
         from hansa import release
-        end = time.time() + timeout
-        while time.time() < end:
-            d.tick()
-            r = release.get(self.desk, rid)
-            if r["state"] not in ("approved", "starting", "running"):
-                return r
-            skip_where_processes_refused(self, self.desk)
-            time.sleep(0.1)
-        self.fail(f"release #{rid} did not end: {release.get(self.desk, rid)}")
+        return until(self, lambda: (r := release.get(self.desk, rid))["state"] not in ("approved", "starting", "running")
+                     and r, timeout, tick=d.tick, desks=(self.desk,),
+                     failure=lambda: f"release #{rid} did not end: {release.get(self.desk, rid)}")
 
     def refused(self, *args) -> str:
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
@@ -71789,6 +71779,7 @@ class ProcessSkipTest(unittest.TestCase):
         "settle_merge": lambda t, d, timeout: DeskTest.settle_merge(t, d, "t0001", timeout),
         "settle_release": lambda t, d, timeout: DeskTest.settle_release(t, d, 1, timeout),
         "soon": lambda t, d, timeout: DeskTest.soon(t, lambda: False, timeout),
+        "until": lambda t, d, timeout: until(t, lambda: False, timeout, tick=d.tick, desks=(t.desk,)),
     }
     AT_ONCE = {**HELPERS, "oom_settle": lambda t, d, timeout: DeskTest.oom_settle(t, d, t.desk, "t0001")}  # 120 s
 
@@ -71870,6 +71861,58 @@ class ProcessSkipTest(unittest.TestCase):
                     self.assertNotIn("process list", r.failures[0][1])
                     self.assertGreaterEqual(took, 1)  # its whole timeout
                     self.assertEqual(looked, 1 if failing else 0)  # probed once, and only when the lookup fails
+
+
+class UntilTest(unittest.TestCase):
+    """until, the one loop every waiting helper waits through: what it returns, when it ticks, how it fails, and
+    that the time module's functions patched for hansa do not reach its clock or its pause."""
+
+    def run_waiting(self, wait):
+        """Run wait(case) as a test of its own; the result, and the case's failure text or None."""
+
+        class Waiting(unittest.TestCase):
+            def runTest(self):
+                wait(self)
+        result = unittest.TestResult()
+        Waiting().run(result)
+        return result, (result.failures[0][1] if result.failures else None)
+
+    def test_the_first_true_look_is_returned_at_once_without_a_pause(self):
+        looks = []
+        with unittest.mock.patch.object(sys.modules[__name__], "_SLEEP") as pause:
+            got = until(self, lambda: looks.append(1) or {"state": "done"}, 5)
+        self.assertEqual((got, len(looks), pause.call_count), ({"state": "done"}, 1, 0))
+
+    def test_it_ticks_before_every_look_and_returns_the_first_truthy_value(self):
+        seen = []
+        values = iter([None, 0, "", "third", "fourth"])
+
+        def look():
+            seen.append("look")
+            return next(values)
+        got = until(self, look, 30, every=0.001, tick=lambda: seen.append("tick"))
+        self.assertEqual(got, "third")
+        self.assertEqual(seen, ["tick", "look"] * 4)  # a tick before each of the four looks, none after the last
+
+    def test_at_the_deadline_it_fails_with_the_failure_text_or_says_what_it_saw(self):
+        # The failure's own message, not a traceback (which quotes this test's source, the texts included).
+        with self.assertRaises(self.failureException) as failed:
+            until(self, lambda: [], 0.2, every=0.01, failure=lambda: "t0001 did not finish")
+        self.assertEqual(str(failed.exception), "t0001 did not finish")
+        with self.assertRaises(self.failureException) as failed:
+            until(self, lambda: [], 0.2, every=0.01)
+        self.assertEqual(str(failed.exception), "not within 0.2 s: []")
+
+    def test_the_time_modules_functions_patched_for_hansa_reach_neither_its_clock_nor_its_pause(self):
+        looks = []
+        with unittest.mock.patch.object(cli.time, "sleep") as sleep, \
+                unittest.mock.patch.object(cli.time, "monotonic", return_value=0.0) as monotonic, \
+                unittest.mock.patch.object(cli.time, "time", return_value=0.0):
+            got = until(self, lambda: looks.append(1) or len(looks) >= 3, 30, every=0.001)
+            r, said = self.run_waiting(lambda t: until(t, lambda: False, 0.05, every=0.001))
+        self.assertEqual((got, len(looks)), (True, 3))
+        self.assertIn("not within 0.05 s", said)  # the real clock ran out, though the patched one stood still
+        self.assertEqual((sleep.call_count, monotonic.call_count), (0, 0))
 
 
 class LaneEnvTest(unittest.TestCase):
