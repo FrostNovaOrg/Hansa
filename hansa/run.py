@@ -114,12 +114,12 @@ QUOTA_STATUS = {429}
 AUTH = re.compile(r"authentication_error|invalid (x-)?api[ -]key|API Error: 40[13]\b|permission_error", re.I)
 AUTH_STATUS = {401, 403}
 LOGIN = re.compile(r"Not logged in|Please run /login", re.I)  # Claude Code itself has no login for this provider
-# Keep this about the model, not HTTP 400/404 alone: other bad requests still fail normally.
+# HTTP 400/404 alone can mean a bad request or a missing route. The adapter tests compare these
+# patterns with the standalone Codex shim's copies.
 NO_MODEL = re.compile(r"\bmodel[_ -]not[_ -](?:found|available|supported|exist)\b|"
                       r"\b(?:unknown|unsupported|no such)[_ -]model\b|\bis not a valid model\b|"
                       r"\bmodel\b[^\n]{0,120}?\b(?:does not exist|doesn't exist|may not exist|not found|not exist|"
                       r"(?:is |is currently )?not (?:available|supported))\b", re.I)
-# Model wording in a server error must keep the outage handling, not start an indefinite model rest.
 HTTP_STATUS = re.compile(r"(?:\b(?:API Error|Codex failed|status(?: code)?|HTTP)\s*:?\s*|^\s*)([1-5]\d\d)\b|"
                          r"\b(5\d\d) (?:Internal|Bad Gateway|Service Unavailable|Gateway Time)", re.I | re.M)
 # A subscription's login that has run out: Claude Code says so with HTTP 401 and an authentication_error, which
@@ -5836,6 +5836,13 @@ def safety_stopped(run) -> bool:
     return str(run.get("api_error_status")) == "400" and bool(SAFETY_400.match(said.strip()))
 
 
+def model_error(text: str, status=None) -> tuple:
+    """The HTTP status and whether the error identifies an unknown model. Keep in step with the Codex shim."""
+    if status is None and (m := HTTP_STATUS.search(text)):
+        status = int(m.group(1) or m.group(2))
+    return status, status in (None, 400, 404) and bool(NO_MODEL.search(text))
+
+
 def unusable_reason(run: dict, err: str, subscription: bool = False, *, codex: bool = False):
     """Why this provider cannot be used: ("credit" | "quota" | "key" | "login" | "model" | "", words).
     Codex's 401/403 and a subscription's expired OAuth token need a login rather than a new key."""
@@ -5864,10 +5871,7 @@ def unusable_reason(run: dict, err: str, subscription: bool = False, *, codex: b
             # Keep an adapter's remedy in the rest reason; provider_problem adds this provider's ping command.
             return "login", f"not logged in; {run['login_hint']}"
         return "login", "not logged in (Please run /login)"
-    model_status = status
-    if model_status is None and (m := HTTP_STATUS.search(text)):
-        model_status = int(m.group(1) or m.group(2))
-    if model_status in (None, 400, 404) and NO_MODEL.search(text):
+    if model_error(text, status)[1]:
         return "model", "the provider does not know the model"
     return "", ""
 

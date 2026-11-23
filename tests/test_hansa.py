@@ -6561,6 +6561,7 @@ class LauncherTest(unittest.TestCase):
         code = Path(__file__).resolve().parent.parent
         self.install = self.tmp / "installation with spaces"
         shutil.copytree(code / "hansa", self.install / "hansa", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(code / "contrib", self.install / "contrib", ignore=shutil.ignore_patterns("__pycache__"))
         (self.install / "hansa/BUILD").write_text("launcher-test\n")
         (self.install / "bin").mkdir()
         self.launcher = self.install / "bin/hansa"
@@ -29312,8 +29313,9 @@ def save():'''))
 
     def test_a_follower_restarts_on_new_code_and_keeps_its_position(self):
         code = self.tmp / "code"  # hansa's code as installed: a copy, so the test can upgrade it
-        shutil.copytree(Path(__file__).resolve().parent.parent / "hansa", code / "hansa",
-                        ignore=shutil.ignore_patterns("__pycache__"))
+        source = Path(__file__).resolve().parent.parent
+        for folder in ("hansa", "contrib"):
+            shutil.copytree(source / folder, code / folder, ignore=shutil.ignore_patterns("__pycache__"))
         p, sock = self.session()
         r = subprocess.run([sys.executable, "-m", "hansa", "--desk", str(self.desk.root), "notify", "on"], cwd=self.tmp,
                            env={**os.environ, "PYTHONPATH": str(code), "CLAUDE_PID": str(p.pid),
@@ -70930,6 +70932,23 @@ class WorkflowTest(unittest.TestCase):
         for action in actions:
             with self.subTest(action=action):
                 self.assertRegex(action, r"^[\w-]+/[\w-]+@[0-9a-f]{40}$")
+
+    def test_hansa_does_not_import_contrib(self):
+        # An installed hansa must run without the optional components in contrib.
+        package = Path(hansa.__file__).resolve().parent
+        imports = []
+        for path in sorted(package.rglob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    names = [node.module]
+                else:
+                    continue
+                for name in names:
+                    if name.split(".", 1)[0] == "contrib":
+                        imports.append(f"{path.relative_to(package.parent)}:{node.lineno}: {name}")
+        self.assertEqual(imports, [])
 
     def test_installed_tools_have_exact_versions_and_an_explicit_node(self):
         for name, job in self.jobs:

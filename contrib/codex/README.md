@@ -198,7 +198,8 @@ codex's stderr, and classed on the whole text, so that hansa's own readings take
 | a dropped stream, idle timeout | connection dropped | tries once more on the same provider |
 | refused, reset or timed-out connection; `workspace routing discovery failed`; a 5xx | connection error, server error | tries once more |
 | a token that cannot be refreshed, 401, 403, not logged in | login | rests the provider until it is logged in again and `hansa ping NAME` answers; the rest gives the login command |
-| 404 (no such model), a refused configuration, anything else | neither | the task fails, saying why |
+| unknown model, with no status or HTTP 400/404 | model | requeues without using a try and rests the provider until the model is corrected |
+| a generic 404, a refused configuration, anything else | task failure | the task fails, saying why |
 
 Codex's reset time (`try again at 3:05 PM`, or with a date) is read by the adapter and passed on as `resets_at`,
 which hansa reads. A model warning is said in the result and `codex_warnings`; it never fails a run alone.
