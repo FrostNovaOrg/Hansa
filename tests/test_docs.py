@@ -1,12 +1,16 @@
 """Check local Markdown links and Chinese translations without network requests."""
+import ast
 import html
+import inspect
 from itertools import zip_longest
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import textwrap
 import unicodedata
 import unittest
+import unittest.mock
 from urllib.parse import unquote, urlsplit
 
 
@@ -394,6 +398,281 @@ class DocsTest(unittest.TestCase):
             page_anchors = anchors((root / "guide/page.md").read_text(encoding="utf-8"))
             for hidden in ("hidden", "also-hidden", "fake"):
                 self.assertNotIn(hidden, page_anchors)
+
+
+def doc_section(name, heading):
+    """docs/NAME's section under the heading `heading` (any level), to the next heading of its level or above."""
+    lines = (ROOT / "docs" / name).read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if re.fullmatch(rf"(#+) {re.escape(heading)}", line))
+    level = len(lines[start]) - len(lines[start].lstrip("#"))
+    end = next((i for i in range(start + 1, len(lines))
+                if re.match(rf"#{{1,{level}}} ", lines[i])), len(lines))
+    return "\n".join(lines[start + 1:end])
+
+
+def table_names(text):
+    """The `name` in the first cell of each row of each Markdown table in text, one list per table."""
+    tables, rows = [], None
+    for line in text.splitlines() + [""]:
+        if line.startswith("|"):
+            rows = [] if rows is None else rows
+            m = re.match(r"\| `([a-z_]+)` \|", line)
+            if m:
+                rows.append(m[1])
+        elif rows is not None:
+            tables.append(rows)
+            rows = None
+    return tables
+
+
+def _js_string_end(src, i):
+    """The index after the JavaScript string literal that starts at i, template substitutions included."""
+    quote, i = src[i], i + 1
+    while src[i] != quote:
+        if src[i] == "\\":
+            i += 2
+        elif quote == "`" and src.startswith("${", i):
+            i = _js_block_end(src, i + 2)
+        else:
+            i += 1
+    return i + 1
+
+
+def _js_block_end(src, i):
+    """The index after the bracket that closes the code starting at i."""
+    depth = 0
+    while True:
+        c = src[i]
+        if c in "\"'`":
+            i = _js_string_end(src, i)
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return i + 1
+            depth -= 1
+        i += 1
+
+
+def page_tables(name):
+    """The keys of every `name:{...}` object literal in hansa/ui.html, in order, one list per literal (one per
+    language)."""
+    src = (ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
+    tables = []
+    for start in re.finditer(rf"\b{name}:\{{", src):
+        keys, i, depth, at_key = [], start.end(), 0, True
+        while True:
+            c = src[i]
+            if c in "\"'`":
+                i, at_key = _js_string_end(src, i), False
+                continue
+            if depth == 0 and at_key and not c.isspace():
+                key = re.compile(r"(\w+)\s*:").match(src, i)
+                if key:
+                    keys.append(key[1])
+                    i, at_key = key.end(), False
+                    continue
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c == "," and depth == 0:
+                at_key = True
+                i += 1
+                continue
+            if not c.isspace():
+                at_key = False
+            i += 1
+        tables.append(keys)
+    return tables
+
+
+def possible_values(expr, names=None, keys=None):
+    """The strings expr can be, read from its source: a constant, either side of `a if c else b`, each side of `or`,
+    the values (and default) of a literal dict's .get, what a name is assigned (names: {name: [expressions]}), and a
+    subscript X["k"] as what the dict literals in keys ({"k": [expressions]}) hold. Anything else fails, so a new
+    way of making a value is followed here by hand, not missed."""
+    names, keys = names or {}, keys or {}
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return {expr.value}
+    if isinstance(expr, ast.IfExp):
+        return possible_values(expr.body, names, keys) | possible_values(expr.orelse, names, keys)
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        return set().union(*(possible_values(x, names, keys) for x in expr.values))
+    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "get"
+            and isinstance(expr.func.value, ast.Dict)):
+        return set().union(*(possible_values(x, names, keys) for x in [*expr.func.value.values, *expr.args[1:]]))
+    if isinstance(expr, ast.Name) and expr.id in names:
+        return set().union(*(possible_values(x, names, keys) for x in names[expr.id]))
+    if (isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Constant)
+            and expr.slice.value in keys):
+        return set().union(*(possible_values(x, names, keys) for x in keys[expr.slice.value]))
+    raise AssertionError(f"cannot tell what values {ast.unparse(expr)!r} has (line {expr.lineno}): follow it in "
+                         "possible_values")
+
+
+def function(tree, name):
+    return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+
+
+def waiting_codes_given(source):
+    """{"result": codes, "reason": codes}: every code hansa/run.py's waiting_detail (given its source) can pass to
+    its result (waiting_code) and to its reason (the lanes' and providers' reasons). A code can come from a name
+    assigned in waiting_detail (the provider code map) or from a dict that waiting_looks builds (the resource
+    codes, resource["code"])."""
+    tree = ast.parse(source)
+    detail, looks = function(tree, "waiting_detail"), function(tree, "waiting_looks")
+    names, keys = {}, {}
+    for n in ast.walk(detail):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            names.setdefault(n.targets[0].id, []).append(n.value)
+    for n in ast.walk(looks):
+        if isinstance(n, ast.Dict):
+            for k, v in zip(n.keys, n.values):
+                if isinstance(k, ast.Constant):
+                    keys.setdefault(k.value, []).append(v)
+    given = {"result": set(), "reason": set()}
+    for n in ast.walk(detail):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in given:
+            given[n.func.id] |= possible_values(n.args[0], names, keys)
+    return given
+
+
+def release_states_written(source):
+    """Every state hansa/release.py (given its source) writes into a release request: a dict literal's "state"
+    (a request record, or the fields a change sets), a .update(state=...) and an x["state"] = .... Left out by
+    name, as they are no request's state: a watch run's own state (the dict under "watch_run", and the fields given
+    to _watch_change, which go there), and stop_release's replies to the command line (its returns, as
+    watch_stopping and stopping), which nothing records."""
+    tree = ast.parse(source)
+    skipped = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Dict):
+            for k, v in zip(n.keys, n.values):
+                if isinstance(k, ast.Constant) and k.value == "watch_run":
+                    skipped |= {id(x) for x in ast.walk(v)}
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_watch_change":
+            skipped |= {id(x) for arg in n.args for x in ast.walk(arg)}
+    for n in ast.walk(function(tree, "stop_release")):
+        if isinstance(n, ast.Return) and n.value is not None:
+            skipped |= {id(x) for x in ast.walk(n.value)}
+    written = set()
+    for n in ast.walk(tree):
+        if id(n) in skipped:
+            continue
+        if isinstance(n, ast.Dict):
+            written.update(*(possible_values(v) for k, v in zip(n.keys, n.values)
+                             if isinstance(k, ast.Constant) and k.value == "state"))
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "update":
+            written.update(*(possible_values(k.value) for k in n.keywords if k.arg == "state"))
+        elif isinstance(n, ast.Assign):
+            written.update(*(possible_values(n.value) for x in n.targets if isinstance(x, ast.Subscript)
+                             and isinstance(x.slice, ast.Constant) and x.slice.value == "state"))
+    return written
+
+
+class VocabularyTest(unittest.TestCase):
+    """Fixed lists of names hansa produces, tied to the docs that list them and the page's tables for them, as
+    docs/tasks.md's task states are to views.STATES. Only the names are tied, never the wording around them."""
+
+    def test_page_table_reader_finds_the_top_level_keys_only(self):
+        with unittest.mock.patch.object(Path, "read_text", return_value=(
+                'const T = ZH ? {probe:{a:v => `x ${v.b ? {c:1}.c : "}"}`, "d:e":1, f:(g, h) => g ? h : "i,j:",\n'
+                "  k:'}', l:{m:2}}} : {probe:{n:1}};")):
+            self.assertEqual(page_tables("probe"), [["a", "f", "k", "l"], ["n"]])
+
+    def test_waiting_codes_in_docs_and_page_are_what_waiting_detail_gives(self):
+        from hansa import run
+        lists = [run.WAITING_CODES, run.WAITING_LANE_CODES, run.WAITING_PROVIDER_CODES]
+        everything = [code for codes in lists for code in codes]
+        self.assertEqual(len(everything), len(set(everything)), "a code is in two lists")
+        given = waiting_codes_given((ROOT / "hansa" / "run.py").read_text(encoding="utf-8"))
+        self.assertLessEqual(given["result"], set(run.WAITING_CODES), "waiting codes missing from WAITING_CODES")
+        self.assertLessEqual(given["reason"], set(run.WAITING_LANE_CODES + run.WAITING_PROVIDER_CODES),
+                             "reasons missing from WAITING_LANE_CODES and WAITING_PROVIDER_CODES")
+        self.assertEqual(given["result"], set(run.WAITING_CODES), "a listed code waiting_detail never gives")
+        self.assertEqual(given["reason"], set(run.WAITING_LANE_CODES + run.WAITING_PROVIDER_CODES),
+                         "a listed reason waiting_detail never gives")
+        self.assertEqual(table_names(doc_section("desk.md", "Why a queued task waits")), [list(x) for x in lists])
+        tables = page_tables("waitReasons")
+        self.assertEqual(len(tables), 2)  # Chinese, then English
+        for language, keys in zip(("zh-CN", "en"), tables):
+            with self.subTest(language=language):
+                self.assertEqual(sorted(keys), sorted(everything))
+
+    def test_release_states_in_docs_and_page_are_the_states_a_release_gets(self):
+        from hansa import release
+        self.assertEqual(release.STATES[:len(release.OPEN)], release.OPEN)
+        written = release_states_written((ROOT / "hansa" / "release.py").read_text(encoding="utf-8"))
+        self.assertLessEqual(written, set(release.STATES), "states hansa/release.py writes that STATES lacks")
+        self.assertEqual(written, set(release.STATES), "a listed state nothing writes")
+        self.assertEqual(table_names(doc_section("releases.md", "A request's states")), [list(release.STATES)])
+        tables = page_tables("goalReleaseStates")
+        self.assertEqual(len(tables), 2)
+        for language, keys in zip(("zh-CN", "en"), tables):
+            with self.subTest(language=language):
+                self.assertEqual(keys, list(release.STATES))
+
+    def mutated(self, path, *changes):
+        """hansa/PATH's source with each (old, new) made once; old must be there exactly once."""
+        source = (ROOT / "hansa" / path).read_text(encoding="utf-8")
+        for old, new in changes:
+            self.assertEqual(source.count(old), 1, old)
+            source = source.replace(old, new)
+        return source
+
+    def test_the_waiting_code_scan_finds_a_made_up_code_in_each_place_codes_come_from(self):
+        for change, where in (
+                (('result("paused", ', 'result("made_up", '), "result"),
+                (('result("slot", "waiting for a free slot")', 'result("made_up", "waiting for a free slot")'),
+                 "result"),
+                (('resource = {"code": "memory", ', 'resource = {"code": "made_up", '), "result"),  # waiting_looks
+                (('why.append(reason("busy", ', 'why.append(reason("made_up", '), "reason"),
+                (('"no key": "no_key"', '"no key": "made_up"'), "reason"),  # the provider code map
+                (('else "unknown"))', 'else "made_up"))'), "reason")):
+            with self.subTest(change=change[1]):
+                given = waiting_codes_given(self.mutated("run.py", change))
+                self.assertIn("made_up", given[where])
+        with self.assertRaisesRegex(AssertionError, re.escape("made_up_code()")):
+            waiting_codes_given(self.mutated("run.py", ('result("paused", ', 'result(made_up_code(), ')))
+
+    def test_the_release_state_scan_finds_a_made_up_state_and_leaves_out_watches_and_replies(self):
+        for change in (('{"state": "refused", ', '{"state": "made_up", '),
+                       ('x.update(state="void", ', 'x.update(state="made_up", '),
+                       ('"state": "forbidden" if hits else', '"state": "made_up" if hits else'),
+                       ('"done" if ok else "failed", "exit"', '"done" if ok else "made_up", "exit"')):
+            with self.subTest(change=change[1]):
+                self.assertIn("made_up", release_states_written(self.mutated("release.py", change)))
+        for change in (('{"watch_run": {"state": "starting", ', '{"watch_run": {"state": "made_up", '),
+                       ('_watch_change(desk, rid, {"state": "running", ', '_watch_change(desk, rid, {"state": "made_up", '),
+                       ('"state": "watch_stopping"', '"state": "made_up"')):
+            with self.subTest(change=change[1]):
+                self.assertNotIn("made_up", release_states_written(self.mutated("release.py", change)))
+
+    def test_rest_kinds_in_docs_and_page_are_the_ones_providers_rest_for(self):
+        from hansa import rests, run
+        self.assertEqual(rests.REST_KINDS[:len(rests.REST_HOWS)], rests.REST_HOWS)
+        written = {"rest_how": set(), "rest_kind": set()}
+        for path in sorted((ROOT / "hansa").glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.keyword) and node.arg in written:
+                    written[node.arg] |= {n.value for n in ast.walk(node.value) if isinstance(n, ast.Constant)}
+        # set as written, or (a lost login or a rejected key) as unusable_reason names it
+        returned = [n.value for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(run.unusable_reason))))
+                    if isinstance(n, ast.Return) and isinstance(n.value, ast.Tuple)]
+        unusable = {x.elts[0].value for x in returned if isinstance(x.elts[0], ast.Constant)}
+        self.assertIn("login", unusable)
+        self.assertEqual(written["rest_how"], {"", *rests.REST_HOWS})
+        self.assertEqual(written["rest_kind"] | (unusable - {"quota"}), {"", *rests.REST_KINDS})
+        how = re.search(r"`how`\s+\(([^)]*)\)", doc_section("desk.md", "Why a queued task waits"))
+        self.assertEqual(re.findall(r"`([a-z_]+)`", how[1]), list(rests.REST_HOWS))
+        page = (ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
+        compared = set(re.findall(r"\bhow === \"([a-z_]*)\"", page))
+        self.assertTrue(compared)
+        self.assertLessEqual(compared, set(rests.REST_HOWS))
 
 
 if __name__ == "__main__":

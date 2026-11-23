@@ -220,6 +220,23 @@ the passing target, unless U already sent that commit or has a release waiting,
 approved, starting or running. A target
 with `--after` runs only when asked; the hint does not ask for it or start it.
 
+### A request's states
+
+A release request's `state` is one of these:
+
+| State | Meaning |
+|---|---|
+| `waiting` | waits for the principal's answer |
+| `approved` | goes out without asking, or the principal said yes; waits its turn |
+| `starting` | its command is being started |
+| `running` | its command runs |
+| `done` | its command succeeded |
+| `failed` | its command failed, or it could not run |
+| `refused` | the principal said no |
+| `stopped` | stopped before its command ended, or before it ran |
+| `void` | no longer valid: replaced by a newer request, or what it would send changed |
+| `forbidden` | the word scan found a forbidden word or a key in what goes out |
+
 ### Following requests in `hansa release`, `hansa status` and `hansa explain lane`
 
 `hansa release` lists them. Void (including replaced) and stopped requests take one line each,

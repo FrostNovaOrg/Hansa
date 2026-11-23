@@ -39,7 +39,7 @@ from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TI
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
                    WRITE_FILE, copy_file, read_json, release_files_by_lane, release_files_in, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
 from .desk import _one_look, lane_env as checked_env
-from .rests import rest_kind
+from .rests import REST_KINDS, rest_kind
 from .srt_output import protected
 
 SRT_OUTPUT = shlex.join(protected([]))
@@ -9457,9 +9457,22 @@ def waiting_looks(desk: Desk, s: dict, tasks: list | None = None, server: dict |
             "provider_state": desk.provider_state()}
 
 
+# The codes waiting_detail gives (waiting_code), in the order it tries them; docs/desk.md's tables and the page's
+# waitReasons hold these names, and a test ties them together.
+WAITING_CODES = ("after", "paused", "desks_list", "disk", "memory", "no_work_lanes", "no_lanes", "slot", "ready",
+                 "lanes")
+# a lane's reason in a `lanes` code's reasons
+WAITING_LANE_CODES = ("missing_lane", "after_lane", "merge_lane", "verify_lane", "start", "sandbox", "busy",
+                      "providers")
+# a provider's reason in a `providers` lane reason's providers
+WAITING_PROVIDER_CODES = ("missing_provider", "no_endpoint", "no_key", "credit", "model", "rest", "unreachable",
+                          "unknown")
+
+
 def waiting_detail(desk: Desk, s: dict, m: dict, busy: set, looks: dict | None = None) -> dict:
     """The unchanged command sentence alongside codes and values for the page's dictionaries.
-    Nested reasons carry their own English fallback, so newer codes remain readable by older pages."""
+    Nested reasons carry their own English fallback, so newer codes remain readable by older pages.
+    Every code is one of WAITING_CODES, WAITING_LANE_CODES or WAITING_PROVIDER_CODES (tests/test_docs.py checks)."""
     from .page_messages import describe, provider
     lk = looks or waiting_looks(desk, s)
 

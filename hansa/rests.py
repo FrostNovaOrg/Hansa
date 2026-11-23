@@ -7,6 +7,13 @@ from pathlib import Path
 
 from .desk import claude_home, connected_providers, key_name, provider_entry, read_json, stored, write_json
 
+# How a provider rests (a provider state's rest_how, the page's `how`; blank when it does not, or for the kinds
+# below): until the reset time its error gave, for cool_minutes, for another desk's limit, for credit, or for an
+# unknown model. docs/desk.md lists these names, and a test ties them together.
+REST_HOWS = ("reset", "fixed", "shared", "credit", "model")
+# Why it rests (rest_kind; blank when it does not): those, a lost login or a rejected key.
+REST_KINDS = (*REST_HOWS, "login", "key")
+
 
 def rest_kind(state: dict) -> str:
     """Read the saved kind, recognizing old records from before it was stored separately."""
