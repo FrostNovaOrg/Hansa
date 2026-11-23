@@ -1,12 +1,16 @@
 """Check local Markdown links and Chinese translations without network requests."""
+import ast
 import html
+import inspect
 from itertools import zip_longest
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import textwrap
 import unicodedata
 import unittest
+import unittest.mock
 from urllib.parse import unquote, urlsplit
 
 
@@ -394,6 +398,175 @@ class DocsTest(unittest.TestCase):
             page_anchors = anchors((root / "guide/page.md").read_text(encoding="utf-8"))
             for hidden in ("hidden", "also-hidden", "fake"):
                 self.assertNotIn(hidden, page_anchors)
+
+
+def doc_section(name, heading):
+    """docs/NAME's section under the heading `heading` (any level), to the next heading of its level or above."""
+    lines = (ROOT / "docs" / name).read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if re.fullmatch(rf"(#+) {re.escape(heading)}", line))
+    level = len(lines[start]) - len(lines[start].lstrip("#"))
+    end = next((i for i in range(start + 1, len(lines))
+                if re.match(rf"#{{1,{level}}} ", lines[i])), len(lines))
+    return "\n".join(lines[start + 1:end])
+
+
+def table_names(text):
+    """The `name` in the first cell of each row of each Markdown table in text, one list per table."""
+    tables, rows = [], None
+    for line in text.splitlines() + [""]:
+        if line.startswith("|"):
+            rows = [] if rows is None else rows
+            m = re.match(r"\| `([a-z_]+)` \|", line)
+            if m:
+                rows.append(m[1])
+        elif rows is not None:
+            tables.append(rows)
+            rows = None
+    return tables
+
+
+def _js_string_end(src, i):
+    """The index after the JavaScript string literal that starts at i, template substitutions included."""
+    quote, i = src[i], i + 1
+    while src[i] != quote:
+        if src[i] == "\\":
+            i += 2
+        elif quote == "`" and src.startswith("${", i):
+            i = _js_block_end(src, i + 2)
+        else:
+            i += 1
+    return i + 1
+
+
+def _js_block_end(src, i):
+    """The index after the bracket that closes the code starting at i."""
+    depth = 0
+    while True:
+        c = src[i]
+        if c in "\"'`":
+            i = _js_string_end(src, i)
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return i + 1
+            depth -= 1
+        i += 1
+
+
+def page_tables(name):
+    """The keys of every `name:{...}` object literal in hansa/ui.html, in order, one list per literal (one per
+    language)."""
+    src = (ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
+    tables = []
+    for start in re.finditer(rf"\b{name}:\{{", src):
+        keys, i, depth, at_key = [], start.end(), 0, True
+        while True:
+            c = src[i]
+            if c in "\"'`":
+                i, at_key = _js_string_end(src, i), False
+                continue
+            if depth == 0 and at_key and not c.isspace():
+                key = re.compile(r"(\w+)\s*:").match(src, i)
+                if key:
+                    keys.append(key[1])
+                    i, at_key = key.end(), False
+                    continue
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c == "," and depth == 0:
+                at_key = True
+                i += 1
+                continue
+            if not c.isspace():
+                at_key = False
+            i += 1
+        tables.append(keys)
+    return tables
+
+
+def string_literals(*functions):
+    """Every string literal in the functions' (or modules') source."""
+    found = set()
+    for function in functions:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+        found |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    return found
+
+
+class VocabularyTest(unittest.TestCase):
+    """Fixed lists of names hansa produces, tied to the docs that list them and the page's tables for them, as
+    docs/tasks.md's task states are to views.STATES. Only the names are tied, never the wording around them."""
+
+    def test_page_table_reader_finds_the_top_level_keys_only(self):
+        with unittest.mock.patch.object(Path, "read_text", return_value=(
+                'const T = ZH ? {probe:{a:v => `x ${v.b ? {c:1}.c : "}"}`, "d:e":1, f:(g, h) => g ? h : "i,j:",\n'
+                "  k:'}', l:{m:2}}} : {probe:{n:1}};")):
+            self.assertEqual(page_tables("probe"), [["a", "f", "k", "l"], ["n"]])
+
+    def test_waiting_codes_in_docs_and_page_are_what_waiting_detail_gives(self):
+        from hansa import run
+        lists = [run.WAITING_CODES, run.WAITING_LANE_CODES, run.WAITING_PROVIDER_CODES]
+        everything = [code for codes in lists for code in codes]
+        self.assertEqual(len(everything), len(set(everything)), "a code is in two lists")
+        self.assertLessEqual(set(everything), string_literals(run.waiting_detail, run.waiting_looks),
+                             "a listed code waiting_detail never gives")
+        self.assertEqual(table_names(doc_section("desk.md", "Why a queued task waits")), [list(x) for x in lists])
+        tables = page_tables("waitReasons")
+        self.assertEqual(len(tables), 2)  # Chinese, then English
+        for language, keys in zip(("zh-CN", "en"), tables):
+            with self.subTest(language=language):
+                self.assertEqual(sorted(keys), sorted(everything))
+
+    def test_release_states_in_docs_and_page_are_the_states_a_release_gets(self):
+        from hansa import release
+        self.assertEqual(release.STATES[:len(release.OPEN)], release.OPEN)
+        self.assertLessEqual(set(release.STATES) - set(release.OPEN), string_literals(release),
+                             "a listed state nothing sets")
+        self.assertEqual(table_names(doc_section("releases.md", "A request's states")), [list(release.STATES)])
+        tables = page_tables("goalReleaseStates")
+        self.assertEqual(len(tables), 2)
+        for language, keys in zip(("zh-CN", "en"), tables):
+            with self.subTest(language=language):
+                self.assertEqual(keys, list(release.STATES))
+
+    def test_release_change_refuses_a_state_outside_the_list(self):
+        from hansa import release
+        desk = unittest.mock.MagicMock()
+        with unittest.mock.patch.object(release, "releases", return_value=[{"id": 1, "state": "waiting"}]), \
+                unittest.mock.patch.object(release, "_write") as write:
+            with self.assertRaisesRegex(ValueError, "stale"):
+                release.change(desk, 1, lambda r: {"state": "stale"})
+            write.assert_not_called()
+            self.assertEqual(release.change(desk, 1, lambda r: {"state": "void"})["state"], "void")
+            write.assert_called_once()
+
+    def test_rest_kinds_in_docs_and_page_are_the_ones_providers_rest_for(self):
+        from hansa import rests, run
+        self.assertEqual(rests.REST_KINDS[:len(rests.REST_HOWS)], rests.REST_HOWS)
+        written = {"rest_how": set(), "rest_kind": set()}
+        for path in sorted((ROOT / "hansa").glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.keyword) and node.arg in written:
+                    written[node.arg] |= {n.value for n in ast.walk(node.value) if isinstance(n, ast.Constant)}
+        # set as written, or (a lost login or a rejected key) as unusable_reason names it
+        returned = [n.value for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(run.unusable_reason))))
+                    if isinstance(n, ast.Return) and isinstance(n.value, ast.Tuple)]
+        unusable = {x.elts[0].value for x in returned if isinstance(x.elts[0], ast.Constant)}
+        self.assertIn("login", unusable)
+        self.assertEqual(written["rest_how"], {"", *rests.REST_HOWS})
+        self.assertEqual(written["rest_kind"] | (unusable - {"quota"}), {"", *rests.REST_KINDS})
+        how = re.search(r"`how`\s+\(([^)]*)\)", doc_section("desk.md", "Why a queued task waits"))
+        self.assertEqual(re.findall(r"`([a-z_]+)`", how[1]), list(rests.REST_HOWS))
+        page = (ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
+        compared = set(re.findall(r"\bhow === \"([a-z_]*)\"", page))
+        self.assertTrue(compared)
+        self.assertLessEqual(compared, set(rests.REST_HOWS))
 
 
 if __name__ == "__main__":

@@ -80,6 +80,9 @@ from .run import (LOOK_LIMIT, SWEEP_GRACE, CannotLook, _state, alive, git, git_s
                   stop, stop_recorded)
 
 OPEN = ("waiting", "approved", "starting", "running")
+# every state a release request has (its `state`): the open ones, then the ends. docs/releases.md's table and the
+# page's goalReleaseStates hold these names, and a test ties them together.
+STATES = (*OPEN, "done", "failed", "refused", "stopped", "void", "forbidden")
 WATCH_OPEN = ("waiting", "starting", "running")
 MOST_COMMITS = 200  # of the outgoing commits kept on the request (all are checked for forbidden words)
 MOST_FILES = 500
@@ -310,6 +313,8 @@ def change(desk: Desk, rid, decide) -> dict | None:
         fields = decide(r) if r else None
         if fields is None:
             return None
+        if "state" in fields and fields["state"] not in STATES:
+            raise ValueError(f"release state {fields['state']!r} is not in STATES")
         r.update(fields)
         _write(desk, rs)
     return r

@@ -595,18 +595,46 @@ same English sentence. Codes and values are:
 
 | Code | Values |
 |---|---|
-| `paused`, `no_lanes`, `no_work_lanes`, `slot` | none |
-| `ready` | `lane`, `provider`, `server` (up, busy, gone or stuck), `seconds` since the last round |
+| `after` | `task`, `base`, `dependencies`: each has `task`, `latest`, `state`, `why`, `held` |
+| `paused` | none |
+| `desks_list` | none; `waiting` says why the account's list of desks cannot be read |
 | `disk` | `volumes`: each has `mount`, `free`, `floor`, `again` (the free space needed to resume) |
 | `memory` | `available`, `floor`, `again` |
+| `no_work_lanes` | none |
+| `no_lanes` | none |
+| `slot` | `running`, `concurrency`, or none |
+| `ready` | `lane`, `provider`, `server` (up, busy, gone or stuck), `seconds` since the last round |
 | `lanes` | `reasons`: ordered `{code, values, text}` objects, with each English clause in `text` |
 
-Lane reasons use `missing_lane`, `merge_lane`, `verify_lane` or `busy` with
-`lane`; `sandbox` has `lane`, `kind` and the sandbox's `why`; `providers` has
-`lane` and ordered `providers` reason objects. Provider codes are `refused`,
-`missing_provider`, `no_endpoint`, `no_key`, `credit`, `rest`, `unreachable` and
-`unknown`. Their values have `provider`, `since`, `until`, `minutes`, `how`
-(fixed, reset, credit or blank) and `why`; unused values can be null or blank.
+Lane reasons in `reasons` are:
+
+| Lane reason | Values |
+|---|---|
+| `missing_lane` | `lane` |
+| `after_lane` | `lane`, and the dependencies' `repo` and `base` |
+| `merge_lane` | `lane` |
+| `verify_lane` | `lane` |
+| `start` | `lane`, `cause` and the hold's `why` |
+| `sandbox` | `lane`, `kind` and the sandbox's `why` |
+| `busy` | `lane` |
+| `providers` | `lane` and ordered `providers` reason objects |
+
+Provider reasons in `providers` are:
+
+| Provider reason |
+|---|
+| `missing_provider` |
+| `no_endpoint` |
+| `no_key` |
+| `credit` |
+| `model` |
+| `rest` |
+| `unreachable` |
+| `unknown` |
+
+Their values have `provider`, `since`, `until`, `minutes`, `how`
+(`reset`, `fixed`, `shared`, `credit`, `model` or blank) and `why`; `credit` can add `plan` and
+`model` adds `model`; unused values can be null or blank.
 Sizes include their units, and times are Unix seconds. Unknown codes, including
 nested ones, keep the server's English sentence. Error details and names remain
 as the server sent them.

@@ -551,6 +551,7 @@ const T = ZH ? {
         : `等待 ${name} 合并到 ${v.base}`;
     }).join("；"),
     after_lane:v => `工作线 ${v.lane} 不在依赖任务的仓库和基础分支 ${v.base}（${v.repo}）上`,
+    desks_list:(v, render, text) => `无法读取账户的工作台列表，新任务暂不开始：${text}`,
     disk:v => `磁盘空间低于下限，暂停新任务：${v.volumes.map(x => `${x.mount}${x.places?.length ? "（" + x.places.map(p => messageText(p)).join("、") + "）" : ""} 可用 ${x.free}，下限 ${x.floor}，恢复需 ${x.again}${x.total ? "，总容量 " + x.total : ""}`).join("；")}`,
     memory:v => `可用内存 ${v.available} 低于下限 ${v.floor}，暂停新任务，等待恢复到 ${v.again}`,
     ready:v => `工作线 ${v.lane} 和服务商 ${v.provider} 已就绪；` + (v.server === "gone" ? "后台未运行，请运行 hansa up"
@@ -568,7 +569,8 @@ const T = ZH ? {
     rest:(v, render, text) => v.problem_message ? `休息到 ${when(v.until)}（${messageText(v.problem_message)}）`
       : `休息到 ${when(v.until)}（${v.why}）` + (v.how === "reset" ? "；按错误给的重置时间再加一分钟"
         : v.minutes ? `；错误没给重置时间，休息 ${v.minutes} 分钟` : "；修复登录或密钥后运行 hansa ping " + v.provider + (text ? `；${text}` : "")),
-    unreachable:v => `自 ${when(v.since)} 起无法连接（${v.why}），定时重试`
+    unreachable:v => `自 ${when(v.since)} 起无法连接（${v.why}），定时重试`,
+    unknown:(v, render, text) => text
   },
   task:"任务", provider:"服务商", titleCol:"内容", changes:"改动", refused:"被拒的命令", error:"原因",
   taskSteps:"任务步骤", taskQueued:"排队", taskRun:n => `运行 ${n}`, taskLaneCheck:"工作线检查", taskVerification:"核验", taskMergeCheck:"合并检查", taskMerged:"已合并",
@@ -767,6 +769,7 @@ const T = ZH ? {
     paused:() => "dispatch is paused", no_lanes:() => "no lanes in settings", no_work_lanes:() => "no lanes that take work in settings", slot:v => v.concurrency == null ? "waiting for a free slot" : `waits for a free slot (${v.running} of ${v.concurrency} running; hansa concurrency)`,
     after:(v, render, text) => text,
     after_lane:(v, render, text) => text,
+    desks_list:(v, render, text) => text,
     disk:v => `Free disk space is below its floor; new work waits: ${v.volumes.map(x => `${x.mount}: ${x.free} free, floor ${x.floor}, resumes at ${x.again}`).join("; ")}`,
     memory:v => `Available memory ${v.available} is below its floor ${v.floor}; new work waits for ${v.again}`,
     ready:v => `ready for lane ${v.lane} on ${v.provider}; ` + (v.server === "gone" ? "server is not running: run hansa up"
@@ -774,6 +777,7 @@ const T = ZH ? {
     lanes:(v, render) => v.reasons.map(render).join("; "),
     missing_lane:v => `lane ${v.lane} is not in settings`, merge_lane:v => `lane ${v.lane} is a merge lane and takes no work`,
     verify_lane:v => `lane ${v.lane} is a verify lane and takes only verifications`, busy:v => `lane ${v.lane} is busy`,
+    start:(v, render, text) => text,
     sandbox:v => `HELD: lane ${v.lane} cannot run: ${v.why}; resumes after a sandbox try passes (restart hansa serve after a fix)`,
     providers:(v, render) => `lane ${v.lane} has no provider ready (${v.providers.map(p => `${p.values.provider}: ${render(p)}`).join("; ")})`,
     missing_provider:() => "not in settings", no_endpoint:() => "no endpoint address", no_key:() => "no key",
@@ -782,7 +786,8 @@ const T = ZH ? {
     model:v => `the provider does not know model ${v.model}; rests until a check answers or the principal changes its model or key on the page (Settings, Providers)`,
     rest:(v, render, text) => `resting until ${when(v.until)} (${v.why})` + (v.how === "reset" ? "; the reset time its error gave, and a minute"
       : v.minutes ? `; no reset time in its error, so its rest of ${v.minutes} minutes` : "; fix the login or key, then run hansa ping " + v.provider + (text ? `; ${text}` : "")),
-    unreachable:v => `unreachable since ${when(v.since)} (${v.why}); checked periodically`
+    unreachable:v => `unreachable since ${when(v.since)} (${v.why}); checked periodically`,
+    unknown:(v, render, text) => text
   },
   task:"Task", provider:"Provider", titleCol:"Task", changes:"Changes", refused:"Refused", error:"Why",
   taskSteps:"Task steps", taskQueued:"Queued", taskRun:n => `Run ${n}`, taskLaneCheck:"Lane check", taskVerification:"Verification", taskMergeCheck:"Merge check", taskMerged:"Merged",
@@ -1317,7 +1322,7 @@ Object.assign(T, ZH ? {
   goalVerificationOf:"核验对象", goalRoles:{principal:"负责人", coordinator:"协调员", assumption:"待确认的假设"},
   goalChecks:{passed:"通过", failed:"失败", "could not run":"无法运行", "not run yet":"尚未运行", "not run":"未运行", none:"无"},
   goalMerges:{"not merged":"尚未合并", "merged despite a failed check or verdict":"检查或核验未通过仍合并", "merged after its merge check":"合并检查通过后合并", "merged without one":"未做合并检查就合并"},
-  goalReleaseStates:{waiting:"待批准", running:"运行中", done:"已完成", failed:"失败", refused:"已拒绝", stopped:"已停止", cancelled:"已取消", stale:"已变更"}
+  goalReleaseStates:{waiting:"待批准", approved:"已批准", starting:"启动中", running:"运行中", done:"已完成", failed:"失败", refused:"已拒绝", stopped:"已停止", void:"已作废", forbidden:"因禁词被阻止"}
 } : {
   goals:"Goals", goalsIntro:"Read the principal’s intent, decisions along the way and evidence for the work. Read only; record goals with hansa goal add.",
   goalsRefresh:"Updates once a minute while this tab is visible.", goalsAll:"Show done and dropped goals", noGoals:"No goals yet",
@@ -1332,7 +1337,7 @@ Object.assign(T, ZH ? {
   goalVerificationOf:"Verification of", goalRoles:{principal:"principal", coordinator:"coordinator", assumption:"assumption"},
   goalChecks:{passed:"passed", failed:"failed", "could not run":"could not run", "not run yet":"not run yet", "not run":"not run", none:"none"},
   goalMerges:{"not merged":"not merged", "merged despite a failed check or verdict":"merged despite a failed check or verdict", "merged after its merge check":"merged after its merge check", "merged without one":"merged without one"},
-  goalReleaseStates:{waiting:"waiting", running:"running", done:"done", failed:"failed", refused:"refused", stopped:"stopped", cancelled:"cancelled", stale:"stale"}
+  goalReleaseStates:{waiting:"waiting", approved:"approved", starting:"starting", running:"running", done:"done", failed:"failed", refused:"refused", stopped:"stopped", void:"void", forbidden:"forbidden"}
 });
 const EFFORTS = ["", "low", "medium", "high", "xhigh", "max"];
 const $ = s => document.querySelector(s);
