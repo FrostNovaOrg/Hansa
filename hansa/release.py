@@ -78,6 +78,7 @@ from .run import (LOOK_LIMIT, SWEEP_GRACE, CannotLook, _state, alive, git, git_s
                   run_running, save_stopped, serve_step, recording_start, retry_start_failure,
                   merge_check_lane, merge_minutes, merge_target, pids_with_arg, proc_start, read_try, record_descendants,
                   stop, stop_recorded)
+from .states import merge_check_running
 
 OPEN = ("waiting", "approved", "starting", "running")
 # every state a release request has (its `state`): the open ones, then the ends. docs/releases.md's table and the
@@ -399,8 +400,7 @@ def merging_on(desk: Desk, s: dict, repo, tasks=None):
     """The task whose merge check starts or runs on this repository, if any: no release starts there meanwhile."""
     key = repo_key(repo)
     return next((m for m in (desk.tasks() if tasks is None else tasks)
-                 if m["state"] == "merging" and (m.get("merge_check") or {}).get("phase") in ("starting", "running")
-                 and (merge_target(s, m.get("lane")) or ("",))[0] == key), None)
+                 if merge_check_running(m) and (merge_target(s, m.get("lane")) or ("",))[0] == key), None)
 
 
 # -- what goes out ---------------------------------------------------------------------------------------------
