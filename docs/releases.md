@@ -23,6 +23,9 @@ and optionally another target of the lane
 that must have sent out the same commit first. An older unnamed release
 moves to `default` if absent, taking only its tick for the same command.
 Other unnamed ticks match nothing, even if `default` has the same command.
+When `default` is already there, the settings are refused until
+`hansa lane target L default none` takes it out: the older release then
+becomes `default`, to keep, change or take out like any target.
 `--about "install on the test server; nothing goes outside"` describes a target
 in plain words: one line of up to 120 characters; a longer description or a line
 break is refused without changing anything. `--about none` removes it.
@@ -186,7 +189,7 @@ nothing.
 ### Watching CI after a push
 
 Set `hansa lane target L NAME --watch "<command>"` to check the pushed commit
-after the release command exits 0; `--watch none` removes it. The watch runs
+after the release command exits 0; `--watch none` removes it and its limit. The watch runs
 outside the repository's queue: merges and later releases go ahead, and each
 release keeps its own watch. hansa runs it outside the sandbox, with its own
 environment (without any `GIT_` variable) and `HANSA_RELEASE_COMMIT`, `HANSA_RELEASE_TARGET` and

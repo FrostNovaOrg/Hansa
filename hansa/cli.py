@@ -22,7 +22,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
-from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, MODEL_NAME, Desk, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
+from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model_name_ok, Desk, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
                    lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
                    PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, work_lane_problem, write_text, mkdir_private)
@@ -1555,7 +1555,7 @@ def cmd_close(a):
         _refuse_replaced(desk, m)
         _refuse_blocked(desk, m, "close")
         if m["state"] not in ("done", "failed", "blocked"):
-            raise SystemExit(f"hansa: {a.id} is {m['state']}; only finished or failed tasks or verifications can be "
+            raise SystemExit(f"hansa: {a.id} is {m['state']}; only finished, failed or blocked tasks or verifications can be "
                              "closed; nothing was changed")
         if m["state"] == "blocked":  # the principal decided: it stays blocked, closed, and what was set aside stays
             if m.get("closed"):
@@ -2582,7 +2582,7 @@ def cmd_coordinator(a):
     from .run import PROVIDER_VARS, claude_bin, no_read_rules
     # the plan may be the account's to write, and it goes on root's command line and into root's environment
     model, effort = plan.get("model"), plan.get("effort") or ""
-    if not isinstance(model, str) or not MODEL_NAME.fullmatch(model):
+    if not model_name_ok(model):
         raise SystemExit(f"hansa: the coordinator's model {model!r} is not a model name "
                          "(letters, digits and ._:-/[], not starting with -)")
     if effort not in EFFORTS:
@@ -2809,7 +2809,7 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
     if p["kind"] == "codex":  # also refuse a hand-edited file before preparing a Claude Code session
         raise SystemExit(f"hansa: coordinator provider {co['provider']} is codex; the coordinator's session is Claude Code")
     helpers_model = s.get("helpers_model") or ""
-    if not isinstance(helpers_model, str) or (helpers_model and not MODEL_NAME.fullmatch(helpers_model)):
+    if helpers_model and not model_name_ok(helpers_model):
         raise SystemExit(f"hansa: the helpers' model {helpers_model!r} is not a model name (letters, digits and "
                          "._:-/[], not starting with -); the principal changes it on the page (Settings, Coordinator)")
     helpers_effort = s.get("helpers_effort", "")
@@ -3571,7 +3571,7 @@ def _forget_missing_worktree(repo, wt: Path) -> None:
 
 def _target_text(name: str, t: dict, ln: dict) -> str:
     return (f"{name or '(unnamed: the release command)'}: {t.get('command')}  "
-            f"[{t.get('timeout_min') or ln.get('timeout_min', 240)} min"
+            f"[{t.get('timeout_min') or ln.get('timeout_min', LANE_TIMEOUT_MIN)} min"
             + ("" if t.get("timeout_min") else ", the lane's") + "]"
             + (f"  after {t['after']}" if t.get("after") else "")
             + (f"  after merges: {t['after_merge_min']} min" if t.get("after_merge_min") else "")
@@ -3643,8 +3643,12 @@ def _lane_target(desk: Desk, a, new: dict) -> None:
         else:
             t["about"] = a.about
     if a.watch is not None:
-        if a.watch == "none":
+        if a.watch == "none":  # and its time limit with it
+            if a.watch_minutes is not None:
+                raise SystemExit("hansa: --watch none takes the watch out with its time limit, so it cannot come with "
+                                 "--watch-minutes. Nothing was changed. " + see_more("release-flow"))
             t.pop("watch", None)
+            t.pop("watch_timeout_min", None)
         else:
             t["watch"] = a.watch
     if a.watch_minutes is not None:
@@ -4317,7 +4321,7 @@ def main(argv=None):
         p.add_argument("--verify", action="store_true", help="queue a verification after the check passes (or "
                        "there is no check), if the task has changes; never merge it automatically")
         p.add_argument("--verify-lane", metavar="L", help="verify on lane L, as hansa verify --lane L; implies --verify")
-        p.add_argument("--verify-effort", metavar="E", choices=["low", "medium", "high", "xhigh", "max"],
+        p.add_argument("--verify-effort", metavar="E", choices=[e for e in EFFORTS if e],
                        help="the verification's effort; implies --verify")
         p.add_argument("--verify-note", metavar="TEXT", help="what the verification should look at in particular; "
                        "implies --verify. These options apply only to this task, never to a follow-up")
@@ -4367,7 +4371,7 @@ def main(argv=None):
                                   "queued: changing the file afterwards changes nothing (hansa show ID gives the text "
                                   "hansa read)")
     p.add_argument("--lane")
-    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    p.add_argument("--effort", choices=[e for e in EFFORTS if e])
     p.add_argument("--model", help="the model for this one task; it counts only when a Claude subscription "
                    "provider runs the task (the lane's provider order says which runs it): other providers use their "
                    "own model")
@@ -4449,7 +4453,7 @@ def main(argv=None):
     p.add_argument("--fresh", action="store_true", help="start from the base branch, not the earlier task")
     p.add_argument("--update", action="store_true", help="continue from the earlier task with the base as it is "
                    "now merged into its branch; a conflict is left in the files for the worker to settle")
-    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    p.add_argument("--effort", choices=[e for e in EFFORTS if e])
     p.add_argument("--model", help="override the earlier task's model for this follow-up; as with add --model, "
                    "it applies only when a Claude subscription provider runs the task; other providers use "
                    "their own model")
@@ -4465,7 +4469,7 @@ def main(argv=None):
                      "stronger one, and an idle lane starts it sooner.")
     p.add_argument("id")
     p.add_argument("note", nargs="*", help="what to look at in particular")
-    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    p.add_argument("--effort", choices=[e for e in EFFORTS if e])
     p.add_argument("--lane", help="run the verification on this lane, with its provider, model, effort, sandbox and "
                    "lists, overriding verify lanes. A lane on the same repository as the task's; "
                    "use it to have another model check the task, or when the task's lane is busy")
@@ -4473,7 +4477,7 @@ def main(argv=None):
     p = add("cancel", cmd_cancel, "stop a queued or running task or verification; on a merging task, stop its merge "
             "check and return it to review; finished work needs close")
     p.add_argument("id")
-    p = add("close", cmd_close, "close a finished or failed task or verification without merging")
+    p = add("close", cmd_close, "close a finished, failed or blocked task or verification without merging")
     p.description += ". Names queued tasks waiting for its merge; they stay held until a follow-up merges or are cancelled"
     p.add_argument("id")
     p = add("pause", cmd_pause, "stop new tasks from starting")
@@ -4798,7 +4802,7 @@ def main(argv=None):
         "--fixed none runs it in the repository again. --watch COMMAND checks the pushed commit after exit 0, "
         "outside the repository's merge and release queue, from the release's own checkout with hansa's environment "
         "and HANSA_RELEASE_COMMIT. hansa posts passed, failed (exit code and last lines, keys removed), or timed out "
-        "to the coordinator. --watch-minutes N sets its own limit (1-1440, default 90). --watch none removes it. "
+        "to the coordinator. --watch-minutes N sets its own limit (1-1440, default 90). --watch none removes it and its limit. "
         "A watch interrupted by a server restart starts again from the beginning"))
     q.add_argument("name")
     q.add_argument("target", nargs="?", metavar="NAME")

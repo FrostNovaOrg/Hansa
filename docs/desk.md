@@ -2098,7 +2098,9 @@ coordinator's model and effort; the coordinator cannot change them:
   seconds with no new turn, while the whole context is still in the prompt cache.
 - **Compact while working at** (default 550,000 tokens): Claude Code's own auto-compact, given as `--autocompact`.
 
-Both take 100,000 to 1,000,000 tokens. A new turn cancels the wait; after a compact (done, skipped or refused) the
+Both take 100,000 to 1,000,000 tokens, and the first must be below the second: at or above it, idle compaction would
+never come, so a save that sets that is refused (a pair saved before this rule still loads, and other changes still
+save beside it). A new turn cancels the wait; after a compact (done, skipped or refused) the
 mod asks again only after a new turn. It reads the first in the desk's settings file at each decision (a turn or a
 wait ends): a missing value is its default, a file it cannot read or parse means no idle compact. The second applies
 from the next start. The mod needs Claude Code 2.1.306 or later, and `--autocompact` 2.1.290 or later; `--autocompact`

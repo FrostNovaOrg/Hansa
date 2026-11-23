@@ -39688,7 +39688,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual([e["task"] for e in self.events("verification_closed")], [vid])
         self.assertIn("only a finished", self.refused("merge", tid))
         queued = self.desk.new_task("Still queued")
-        self.assertIn("only finished or failed tasks or verifications", self.refused("close", queued))
+        self.assertIn("only finished, failed or blocked tasks or verifications", self.refused("close", queued))
         self.assertEqual(self.desk.meta(queued)["state"], "queued")
 
     FAILURES = {"ceiling": "stopped at the ceiling of 3 tries; its notes say what it reached",
@@ -48313,6 +48313,100 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         m = self.settle(Dispatcher(self.desk), self.desk.new_task("Stop at the limit", lane="b"))
         self.assertTrue(m["error"].startswith("stopped at the ceiling of 200 turns"), m)
         self.assertEqual(self.desk.settings()["lanes"]["a"]["max_turns"], 300)
+
+    def test_a_lane_written_without_its_limits_has_a_new_lanes_limits_in_every_place(self):
+        # a hand-edited lane with neither max_turns nor timeout_min: its worker runs, and explain and the stop say,
+        # the limits a lane made now is given (default_lane)
+        from hansa.desk import default_lane
+        new = default_lane(str(self.repo))
+        seen = self.tmp / "argv.jsonl"
+        s = self.desk.settings()
+        s["providers"]["mimo"] = {"kind": "compatible", "model": "mimo-x", "effort": "", "base_url": "https://x"}
+        s["lanes"]["a"]["providers"] = ["mimo"]
+        s["lanes"]["a"]["env"] = {"FAKE_SHOW_ARGV": str(seen)}
+        for field in ("max_turns", "timeout_min"):
+            s["lanes"]["a"].pop(field)
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assertFalse({"max_turns", "timeout_min"} & set(read_json(self.desk.settings_path, {})["lanes"]["a"]))
+        self.assertIn(f"stopped at {new['max_turns']} turns or {new['timeout_min']} minutes",
+                      views.explain_text(self.desk, "lane", "a"))
+        self.desk.write_key("mimo", "sk-test-01")
+        self.settle(Dispatcher(self.desk), self.desk.new_task("Add hello.txt", lane="a"))
+        argv = json.loads(seen.read_text().splitlines()[0])
+        self.assertEqual(argv[argv.index("--max-turns") + 1], str(new["max_turns"]))
+        s = self.desk.settings()
+        s["lanes"]["a"]["env"] = {"FAKE_STOP_AT_TURNS": "1"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        m = self.settle(Dispatcher(self.desk), self.desk.new_task("Stop at the limit", lane="a"))
+        self.assertTrue(m["error"].startswith(f"stopped at the ceiling of {new['max_turns']} turns"), m)
+
+    def test_a_release_command_beside_a_default_target_goes_with_the_command_its_problem_names(self):
+        # saved before targets had names, beside a target named default: hansa cannot read it as that target
+        s = read_json(self.desk.settings_path, {})
+        s["lanes"]["a"].update(release="sh legacy.sh",
+                               targets={"default": {"command": "sh new.sh"}, "pub": {"command": "sh pub.sh"}})
+        write_json(self.desk.settings_path, s)
+        problem = next(x for x in validate(self.desk.settings(), self.desk.root) if "release command" in x)
+        fixes = [c for c in re.findall(r"\((hansa lane [^)]*)\)", problem) if "<" not in c]
+        self.assertTrue(fixes, problem)
+        for fix in fixes:
+            self.hansa(*shlex.split(fix)[1:])
+        saved = read_json(self.desk.settings_path, {})["lanes"]["a"]
+        self.assertNotIn("release", saved)
+        self.assertEqual(saved["targets"], {"default": {"command": "sh legacy.sh"}, "pub": {"command": "sh pub.sh"}})
+        self.assertEqual(validate(self.desk.settings(), self.desk.root), [])
+
+    def test_the_coordinators_model_is_checked_on_save_by_the_helpers_models_rule(self):
+        for good in ("", "haiku", "claude-sonnet-5-5", "opus[1m]", "vendor/model.v2"):
+            with self.subTest(good=good):
+                self.assertEqual(self.page_save(lambda s: s["coordinator"].update(model=good)),
+                                 {"ok": True, "problems": []})
+        for bad in ("-x", "two words", "a\nb", 5, None, ["haiku"], "x" * 201, 'q"uote'):
+            with self.subTest(bad=bad):
+                for field, change in (("model", lambda s: s["coordinator"].update(model=bad)),
+                                      ("helpers_model", lambda s: s.update(helpers_model=bad))):
+                    said = self.page_save(change)
+                    self.assertFalse(said["ok"])
+                    self.assertEqual(len(said["problems"]), 1, said)
+                    self.assertTrue(said["problems"][0].startswith("coordinator: model " if field == "model"
+                                                                   else "helpers_model: "), said)
+                    detail = said["problem_details"][0]
+                    self.assertEqual((detail["code"], detail["values"]["field"], detail["values"]["reason"]),
+                                     ("field_rule", field, "model_name"))
+                    if field == "model":  # the page puts a coordinator: problem at every field whose name it holds
+                        self.assertFalse({"provider", "effort"} & set(re.findall(r"\w+", said["problems"][0])))
+        self.assertEqual(self.desk.settings()["coordinator"]["model"], "vendor/model.v2")
+
+    def test_watch_none_takes_the_watchs_limit_out_with_it(self):
+        self.hansa("lane", "target", "a", "push", "true", "--watch", "true", "--watch-minutes", "17")
+        self.assertEqual(self.desk.settings()["lanes"]["a"]["targets"]["push"],
+                         {"command": "true", "watch": "true", "watch_timeout_min": 17})
+        before = self.desk.settings_path.read_bytes()
+        self.assertIn("--watch-minutes", self.refused("lane", "target", "a", "push", "--watch", "none",
+                                                      "--watch-minutes", "5"))
+        self.assertEqual(self.desk.settings_path.read_bytes(), before)
+        self.hansa("lane", "target", "a", "push", "--watch", "none")
+        self.assertEqual(self.desk.settings()["lanes"]["a"]["targets"]["push"], {"command": "true"})
+
+    def test_close_says_a_blocked_task_can_be_closed(self):
+        self.assertIn("close a finished, failed or blocked task or verification without merging",
+                      " ".join(self.hansa("help", "close").split()))
+        queued = self.desk.new_task("Still queued")
+        self.assertIn(f"{queued} is queued; only finished, failed or blocked tasks or verifications can be closed",
+                      self.refused("close", queued))
+
+    def test_every_effort_option_offers_the_known_efforts_in_their_order(self):
+        options = ((["add", "x"], "--effort"), (["add", "x"], "--verify-effort"), (["retry", "t0001"], "--effort"),
+                   (["retry", "t0001"], "--verify-effort"), (["verify", "t0001"], "--effort"))
+        for efforts in (EFFORTS, ("", "lo", "hi")):  # as hansa has them, and as it would have others
+            with unittest.mock.patch("hansa.cli.EFFORTS", efforts):
+                for args, option in options:
+                    with self.subTest(efforts=efforts, args=args, option=option), \
+                            contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as e:
+                        main(["--desk", str(self.desk.root), *args, option, "nosuch"])
+                    self.assertEqual(e.exception.code, 2)
+                    self.assertIn("(choose from " + ", ".join(f"'{x}'" for x in efforts if x) + ")", error.getvalue())
+        self.assertEqual(self.desk.tasks(), [])
 
     def test_explain_lane_names_the_command_that_made_or_last_changed_it(self):
         first = views.explain_text(self.desk, "lane", "a").splitlines()[0]
@@ -62183,8 +62277,26 @@ else if (ask === "task-steps")'''))
         edges = {"idle_at": 100000, "working_at": 1_000_000}
         self.assertEqual(self.page_save(lambda s: s.update(coordinator_compact=edges)), {"ok": True, "problems": []})
         self.assertEqual(self.desk.settings()["coordinator_compact"], edges)
+        # at or above the working threshold, the idle one never comes: refused, naming both, and nothing is written
+        before = self.desk.settings_path.read_bytes()
+        for pair in ({"idle_at": 1_000_000, "working_at": 100000}, {"idle_at": 550000}, {"working_at": 400000}):
+            with self.subTest(pair=pair):
+                said = self.page_save(lambda s: s.update(coordinator_compact=pair))
+                self.assertFalse(said["ok"])
+                self.assertEqual(len(said["problems"]), 1, said)
+                self.assertTrue(said["problems"][0].startswith("coordinator_compact: "), said)
+                for name in ("idle_at", "working_at"):
+                    self.assertIn(name, said["problems"][0])
+                self.assertEqual(self.desk.settings_path.read_bytes(), before)
+        # a pair saved before this rule still loads, and other changes are still saved beside it
         edges = {"idle_at": 1_000_000, "working_at": 100000}
-        self.assertEqual(self.page_save(lambda s: s.update(coordinator_compact=edges)), {"ok": True, "problems": []})
+        write_json(self.desk.settings_path, {**read_json(self.desk.settings_path, {}), "coordinator_compact": edges})
+        self.assertEqual((self.desk.settings()["coordinator_compact"], compact_settings(self.desk.settings())),
+                         (edges, edges))
+        self.assertEqual(public_settings(self.desk)["problems"], [])
+        self.assertEqual(self.page_save(lambda s: s.update(cool_minutes=31)), {"ok": True, "problems": []})
+        self.assertEqual(self.desk.settings()["coordinator_compact"], edges)
+        self.assertFalse(self.page_save(lambda s: s.update(coordinator_compact={**edges, "idle_at": 999_999}))["ok"])
         self.assertFalse(self.page_save(lambda s: s.update(coordinator_compact={"idle_at": 50_000}))["ok"])
         s = self.desk.settings()
         s["coordinator_compact"] = {"idle_at": 100000, "working_at": 100000}
@@ -72200,6 +72312,20 @@ class PageLanguageTest(unittest.TestCase):
                     for word in words:
                         self.assertIn(word, message)
                     self.assertNotIn(terminal[0], message)
+
+    def test_an_idle_threshold_at_or_above_the_working_one_is_refused_in_the_pages_language(self):
+        reply = save_from_page(self.desk, {"settings": {**self.desk.settings(),
+                                                        "coordinator_compact": {"idle_at": 600000}}})
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["problem_details"][0]["code"], "compact_order")
+        for lang, words in (("en", ("Compact when idle at", "Compact while working at", "below", "never")),
+                            ("zh", ("空闲时压缩于", "工作中压缩于", "小于", "不会"))):
+            with self.subTest(lang=lang):
+                shown = self.page([{"turn_min": "45"}, {"reply": reply, "save": True}], lang)
+                message = " ".join(shown["problems"])
+                for word in words:
+                    self.assertIn(word, message)
+                self.assertNotIn(reply["problems"][0], message)
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
     def test_settings_page_from_outside_shows_values_and_disables_save_and_keys(self):

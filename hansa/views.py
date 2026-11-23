@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
-from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
+from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
 from .run import (attempt_used_try, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
@@ -1197,7 +1197,7 @@ def status(desk: Desk) -> dict:
                    "low_text": memory.held_text(desk) if memory.held(desk) else "",
                    "unknown": memory.unknown_lines(desk)},
         "lanes": [{"name": n, "providers": ln["providers"], "repo": ln["repo"],
-                   "timeout_min": ln.get("timeout_min", 240),
+                   "timeout_min": ln.get("timeout_min", LANE_TIMEOUT_MIN),
                    "task": next((m["id"] for m in tasks if lane_occupied(m) and occupied_lane(m) == n), None),
                    **({"merge_lane": True, "merge_for": merge_served_lanes(s, n)}
                       if ln.get("merge_lane") else {}),
@@ -1219,7 +1219,7 @@ def status(desk: Desk) -> dict:
         "running": [{"id": m["id"], "title": m["title"], "lane": m.get("lane"), "provider": m.get("provider"),
                      "cancel": bool(m.get("cancel")),
                      "model": m.get("model_asked"), "minutes": _mins(m.get("started")),
-                     "limit_min": s["lanes"].get(m.get("lane"), {}).get("timeout_min", 240),
+                     "limit_min": s["lanes"].get(m.get("lane"), {}).get("timeout_min", LANE_TIMEOUT_MIN),
                      "effort": m.get("effort_used", ""), "effort_from": m.get("effort_from"),
                      "effort_said": effort_text(m.get("effort_used", ""), m.get("effort_from"),
                                                 provider_entry(s, m.get("provider") or "")),
@@ -2572,7 +2572,7 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
                            f" in the repository's own config (an account's global identity is never taken)"),
             f"  providers, in order: {' > '.join(ln['providers'])} (the next one takes over when one hits its limit)",
             *([] if ln.get("merge_lane") else  # it takes no work; its merge check's limit is below
-              [f"  per task: stopped at {ln.get('max_turns', 300)} turns or {ln.get('timeout_min', 240)} minutes"
+              [f"  per task: stopped at {ln.get('max_turns', LANE_MAX_TURNS)} turns or {ln.get('timeout_min', LANE_TIMEOUT_MIN)} minutes"
                " (check included); set high, so reaching it means something went wrong"]),
             "  work: none; a merge lane takes no work" if ln.get("merge_lane") else
             "  check after each task: " + (f"{ln['check']} (hansa runs it in the worktree after the worker ends,"
