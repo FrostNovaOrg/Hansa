@@ -67031,9 +67031,8 @@ else:
         card = " ".join((root / "hansa/card.md").read_text().split())
         self.assertIn("The code is one word (dashes allowed, no spaces). More: `hansa help release-flow`", card)
         self.assertIn("More: `hansa help alerts`", card)
-        for file in ("docs/releases.md", "docs/push-services.md"):
-            self.assertIn("Bark entries that encrypt", (root / file).read_text())
-        self.assertIn("代码会发给提醒命令", (root / "docs/zh-CN/push-services.md").read_text())
+        # releases.md tells which channels carry codes; the service guides point to it
+        self.assertIn("Bark entries that encrypt", (root / "docs/releases.md").read_text())
         alert_push.change(self.desk, [{"id": entry["id"], "on": False}], by="page")
         self.assertTrue(views.status(self.desk)["release_codes"])
         self.page_save(lambda s: s.update(alert={"command": ""}))

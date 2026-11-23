@@ -342,7 +342,8 @@ If a provider does not know its configured model (`model_not_found`, or equivale
 HTTP 400 or 404), the task returns to the queue for the lane's next ready provider without using a try.
 Compatible, subscription and Codex providers, including the legacy Codex adapter, rest without a deadline. A passing
 `hansa ping NAME` or page **Check**, or the principal changing that provider's model in settings, ends this rest.
-For compatible and subscription providers, saving its key on the page (**Settings, Providers**) also ends it.
+For a compatible provider, saving its key on the page (**Settings, Providers**) also ends it; a subscription
+provider's card there has a login folder and no key, so change its model or press **Check**.
 Failed checks and time do not end it; hansa does not
 check it automatically. Status, explain, waiting reasons and the provider's row name the model and remedy.
 Once per rest, hansa posts the reason to the coordinator through the same event inbox as a credit rest;

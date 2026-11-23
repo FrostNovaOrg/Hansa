@@ -91,7 +91,7 @@ desk/
 
 ## 日常命令
 
-这些命令由协调员运行，你也可以自己用。协调员的全部命令都在 [`hansa/card.md`（英文）](../../hansa/card.md)里，运行 `hansa help card` 可以打印这份说明。`hansa help` 列出命令和帮助主题，`hansa help <topic>` 打印 `docs/` 里对应的一篇文档。文档里的相对链接会打印成链接文字和查找该小节的位置，方便在终端里照着查找：如果该小节是帮助主题，就打印 `hansa help TOPIC`；否则打印 `docs/` 下的文件和标题。`hansa --help` 列出所有命令，包括负责人使用的 `init`、`serve`、`web`、`coordinator` 和 `ping`；`hansa <command> --help` 或 `hansa help <command>` 显示该命令的选项。
+这些命令由协调员运行，你也可以自己用。除 `bench` 和 `doctor` 外，协调员的命令都在 [`hansa/card.md`（英文）](../../hansa/card.md)里，运行 `hansa help card` 可以打印这份说明。`hansa help` 列出命令和帮助主题，`hansa help <topic>` 打印 `docs/` 里对应的一篇文档。文档里的相对链接会打印成链接文字和查找该小节的位置，方便在终端里照着查找：如果该小节是帮助主题，就打印 `hansa help TOPIC`；否则打印 `docs/` 下的文件和标题。`hansa --help` 列出所有命令，包括负责人使用的 `init`、`serve`、`web`、`coordinator` 和 `ping`；`hansa <command> --help` 或 `hansa help <command>` 显示该命令的选项。
 
 | 命令 | 用途 |
 |---|---|
@@ -102,7 +102,7 @@ desk/
 | `hansa verify ID` | 让另一个工作智能体实际试用已完成任务的改动，看是否站得住；核验本身的改动不会合并。再次核验同一件任务时，能接着上一次核验的对话就接着做（`--lane L`：换一双眼睛，开新对话） |
 | `hansa merge ID` | 把已完成的任务合并进工作线的基础分支 |
 | `hansa retry ID "<what to change>"` | 在原任务的改动上安排后续任务，能接着原任务的对话时就接着做（`--fresh`：从基础分支重新开始，开新对话；`--update`：先合入基础分支的更新） |
-| `hansa cancel ID`, `hansa close ID` | 停止排队、运行或合并中的任务；关闭已完成或失败的任务或核验，不合并 |
+| `hansa cancel ID`, `hansa close ID` | 停止排队、运行或合并中的任务；关闭已完成、失败或已拦下的任务或核验，不合并（已拦下的要等它的待办关闭后） |
 | `hansa release L [TARGET] ["<note>"]` | 请求发布工作线 L 的基础分支，负责人同意后才会运行（负责人已勾选为免询问的发布目标无需再次同意） |
 | `hansa release yes\|no ID CODE` | 转达负责人在对话中给出的发布答复，用提醒里的一次性代码确认 |
 | `hansa lane ...`, `hansa concurrency [N]` | 列出、添加、修改或移除工作线；设置同时运行的任务数量 |

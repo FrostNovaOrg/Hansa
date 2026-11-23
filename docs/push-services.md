@@ -19,10 +19,9 @@ address. While they remain, `hansa status` names the entries sharing each addres
 on one line and asks you to remove one on the page (**Settings → Alerts**).
 
 Hansa sends the desk name and alert text. Your saved alert language controls the
-wording. One-time codes used to approve releases go to the alert command and to Bark entries that encrypt,
-inside their ciphertext only. All other push entries get code-free wording asking for an answer on the page.
-Answering on the page is always available; the code is a second way to answer, by giving it to the coordinator
-in the conversation. Addresses and extra secrets are stored privately on
+wording. For which channels carry the one-time codes used to approve releases, see
+[which channels carry one-time release codes](releases.md#which-channels-carry-one-time-release-codes).
+Addresses and extra secrets are stored privately on
 this machine, with secret parts hidden on the page and in status. Do not put a
 key, topic or token in an entry's name.
 
