@@ -6,6 +6,7 @@ import time
 
 from . import cost, notify, release
 from .desk import Desk, event_record, now, read_json, write_json
+from .states import REVIEW, UNFINISHED
 
 
 def entries(desk: Desk) -> list:
@@ -94,7 +95,7 @@ def still_open(desk: Desk, gid: str, tasks: list | None = None) -> list:
                   for a in desk.asks() if a.get("goal") == gid and not a.get("closed")]
 
 
-OPEN_STATES = {"queued": "queued", "running": "running", "done": "waiting for review", "merging": "waiting for review"}
+OPEN_STATES = {**{state: state for state in UNFINISHED}, **dict.fromkeys(REVIEW, "waiting for review")}
 
 
 def end(desk: Desk, gid: str, state: str, outcome: str) -> list:
@@ -265,8 +266,8 @@ def summaries(desk: Desk, tasks: list | None = None, *, all_: bool = False, evid
         # Verifications are shown under the goal, but do not count as product work twice.
         work = [m for m in latest_tasks(tasks, g["id"]) if m.get("kind") != "verify"]
         out.append({**g, "counts": {
-            "active": sum(m["state"] in ("queued", "running") for m in work),
-            "review": sum(m["state"] in ("done", "merging") for m in work),
+            "active": sum(m["state"] in UNFINISHED for m in work),
+            "review": sum(m["state"] in REVIEW for m in work),
             "merged": sum(m["state"] == "merged" for m in work),
             # a blocked one is the principal's while held (run.blocked_held), then an ended one as a failed one is
             "failed": sum(m["state"] == "failed" or (m["state"] == "blocked" and not blocked_held(desk, m))
@@ -374,7 +375,7 @@ def task_evidence(desk: Desk, m: dict, context: dict) -> dict:
     check = m.get("check") or {}
     if check:
         checked = "could not run" if check.get("could_not_run") else "passed" if check.get("ok") else "failed"
-    elif m["state"] in ("queued", "running"):
+    elif m["state"] in UNFINISHED:
         checked = "not run yet"
     else:
         if "lanes" not in context:
@@ -383,7 +384,7 @@ def task_evidence(desk: Desk, m: dict, context: dict) -> dict:
         # "none" says the lane has no check; a lane with one whose check never ran on this task says so.
         checked = "not run" if lane.get("check") and m.get("kind") != "verify" else "none"
     v = standing_verification(desk, m)
-    verdict = ("running" if v and v["state"] in ("queued", "running") else
+    verdict = ("running" if v and v["state"] in UNFINISHED else
                (v.get("verdict") or "none") if v else "none")
     merge, missing = "not merged", None
     marks = context["merges"].get(m["id"], {})

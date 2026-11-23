@@ -15,6 +15,7 @@ import unicodedata
 from . import account, notify, release, session_vars, up, views
 from .desk import Desk, listed_desks, program, read_json
 from .run import server_state
+from .states import merge_check_running
 
 
 def available():
@@ -153,8 +154,7 @@ def busy_counts(desk):
     return {
         "task": sum(m.get("state") == "running" and m.get("kind") != "verify" for m in tasks),
         "verify": sum(m.get("state") == "running" and m.get("kind") == "verify" for m in tasks),
-        "merge": sum(m.get("state") == "merging" and (m.get("merge_check") or {}).get("phase")
-                     in ("starting", "running") for m in tasks),
+        "merge": sum(map(merge_check_running, tasks)),
         "release": sum(r.get("state") in ("starting", "running") for r in release.releases(desk)),
         "try": sum((read_json(f, {}) or {}).get("phase") == "running"
                    for f in (desk.state_dir / "tries").glob("*.json")),

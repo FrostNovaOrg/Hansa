@@ -41,6 +41,7 @@ from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TI
 from .desk import _one_look, lane_env as checked_env
 from .rests import REST_KINDS, rest_kind
 from .srt_output import protected
+from .states import lane_occupied, occupied_lane
 
 SRT_OUTPUT = shlex.join(protected([]))
 
@@ -7108,22 +7109,10 @@ def merge_needs_check(lane: dict, m: dict, repo, tip: str, check_lane: dict | No
     return "own" if own_merge_check(command_lane, lane if check_lane is not None else None) else ""
 
 
-def lane_occupied(m: dict) -> bool:
-    """Whether this task holds its lane's worktree now: a worker or check on it, its merge check, or a task
-    that failed while hansa could not look for its worker, until that process is known to be gone."""
-    return (m["state"] == "running" or bool(m.get("lane_wait_since")) or
-            (m["state"] == "merging" and (m.get("merge_check") or {}).get("phase") in ("starting", "running")))
-
-
 def lane_wait_text(m: dict) -> str:
     """Why a lane waits for a task that failed while hansa could not look for its worker; '' when it does not."""
     return ("its worker's process is not known to be gone (hansa could not look for it for "
             f"{LOOK_LIMIT // 60} minutes)") if m.get("lane_wait_since") else ""
-
-
-def occupied_lane(m: dict):
-    """The lane a task holds; a running merge check holds its recorded lane, even if unmarked meanwhile."""
-    return ((m.get("merge_check") or {}).get("lane") or m.get("lane")) if m["state"] == "merging" else m.get("lane")
 
 
 def merge_target(s: dict, lane_name) -> tuple | None:

@@ -74779,6 +74779,77 @@ class ParallelRunnerTest(unittest.TestCase):
         self.assertIn("Ran 3 tests", r.stdout)
 
 
+class TaskStatesTest(unittest.TestCase):
+    def test_state_groups_use_known_task_states(self):
+        from hansa import states
+        for name, expected in (
+                ("ENDED", ("merged", "cancelled", "failed", "replaced", "blocked")),
+                ("UNFINISHED", ("queued", "running")),
+                ("IN_PROGRESS", ("queued", "running", "merging")),
+                ("STARTED", ("running", "merging")),
+                ("REVIEW", ("done", "merging")),
+                ("REPLACEABLE", ("done", "failed", "cancelled", "blocked"))):
+            with self.subTest(group=name):
+                group = getattr(states, name)
+                self.assertLessEqual(set(group), states.STATES.keys())
+                self.assertEqual(group, expected)
+
+    def test_state_predicates_and_occupied_lane(self):
+        from hansa import states
+        # Expected values in order: awaiting review, active merge check, holds a lane, which lane.
+        for name, record, expected in (
+                ("queued with an old check", {"state": "queued", "merge_check": {"phase": "running", "lane": "b"}},
+                 (False, False, False, "a")),
+                ("running", {"state": "running"}, (False, False, True, "a")),
+                ("done work", {"state": "done"}, (True, False, False, "a")),
+                ("done verification", {"state": "done", "kind": "verify"}, (False, False, False, "a")),
+                ("merging without a check", {"state": "merging", "merge_check": None}, (False, False, False, "a")),
+                ("merge check queued", {"state": "merging", "merge_check": {"phase": "queued", "lane": "b"}},
+                 (False, False, False, "b")),
+                ("merge check starting", {"state": "merging", "merge_check": {"phase": "starting"}},
+                 (False, True, True, "a")),
+                ("merge check running elsewhere", {"state": "merging", "merge_check": {"phase": "running", "lane": "b"}},
+                 (False, True, True, "b")),
+                ("failed", {"state": "failed"}, (False, False, False, "a")),
+                ("failed and waiting for its process", {"state": "failed", "lane_wait_since": 1},
+                 (False, False, True, "a"))):
+            with self.subTest(record=name):
+                m = {"lane": "a", **record}
+                self.assertEqual((states.awaiting_review(m), states.merge_check_running(m),
+                                  states.lane_occupied(m), states.occupied_lane(m)), expected)
+
+    def test_state_counts_agree_across_outputs(self):
+        from hansa import goals, states
+        from hansa.desk import desks_file
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+            desk = init_desk(Path(tmp) / "desk")
+            desks_file().parent.mkdir(parents=True)
+            write_json(desks_file(), [{"desk": str(desk.root)}])
+            gid = goals.add(desk, "Example goal")
+            ids = {state: desk.new_task(state, state=state, goal=gid) for state in states.STATES}
+            vid = desk.new_task("Finished verification", state="done", kind="verify", parent=ids["done"],
+                                verdict="holds")
+            desk.update(ids["done"], verify=vid)
+            merging = desk.new_task("Live merge check", state="merging", goal=gid,
+                                    merge_check={"phase": "running", "lane": "b"})
+            tasks = desk.tasks()
+            work = [m for m in tasks if m.get("kind") != "verify"]
+            review = [m["id"] for m in tasks if states.awaiting_review(m)]
+            self.assertEqual(review, [ids["done"]])
+            status = views.status(desk)
+            self.assertEqual([row["id"] for row in status["review"]], review)
+            self.assertEqual([row["id"] for row in status["merging"]], [ids["merging"], merging])
+            self.assertEqual(views.desks()["desks"][0]["review"], len(review))
+            summary = plugin.summary(desk)
+            self.assertEqual(summary["running"], sum(m["state"] in states.STARTED for m in tasks))
+            self.assertEqual(summary["review"], len(review))
+            counts = goals.summaries(desk)[0]["counts"]
+            self.assertEqual(counts["active"], sum(m["state"] in states.UNFINISHED for m in work))
+            self.assertEqual(counts["active"], 2)
+            self.assertEqual(counts["review"], sum(m["state"] in states.REVIEW for m in work))
+            self.assertEqual(menu.busy_counts(desk)["merge"], sum(map(states.merge_check_running, tasks)))
+
+
 from tests.test_menu import MenuTest  # noqa: E402 - included in the lane's existing test entry point
 from tests.test_doctor import DoctorTest  # noqa: E402 - installation checks in the lane's test entry point
 from tests.test_install import InstallTest  # noqa: E402 - account installer, using local git repositories
