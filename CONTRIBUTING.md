@@ -8,7 +8,7 @@ follow [SECURITY.md](SECURITY.md).
 - Change a task through the desk (`Desk.change`, under the desk lock); the event log is append-only.
 - `hansa/card.md` and `hansa help` are the coordinator's interface. Document changes to what the coordinator can rely on in the relevant `hansa help` topic. Nobody should need to read the code to use hansa.
 - `README.md` is the front page: what hansa is, how to start, where to read more. Keep it short. The details of how hansa behaves go in the matching file under `docs/` (the sandbox, releases and alerts, how a task runs, Linux servers, and so on), linked from the README's Documentation table.
-- The coordinator carries the whole card on every turn, so keep only standing instructions there. Put details once in `docs/`, reached by `hansa help <topic>`, with a pointer in the card (`More: hansa help TOPIC`). If the card and a document state the same fact, change both in the same commit.
+- The coordinator carries the whole card on every turn, so keep only standing instructions there; a test (`test_the_card_is_no_larger_than_its_limit`) caps its size, and raising that number is a decision. Put details once in `docs/`, reached by `hansa help <topic>`, with a pointer in the card (`More: hansa help TOPIC`). If the card and a document state the same fact, change both in the same commit.
 - Document each new check or rule in hansa with the kind of problem it guards against and when it may be removed. A check that would need a check of its own belongs in the tests instead.
 - Keep private identities, deployment details and real transcripts out of this repository. Supported tools, ordinary platform paths and invented protocol fixtures are fine.
 

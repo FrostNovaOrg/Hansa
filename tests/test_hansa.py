@@ -33507,8 +33507,15 @@ def save():'''))
             for n in names:
                 self.assertNotIn(t, (n, n + "s", n + "es"), f"topic {t} and {n}")
                 self.assertFalse(n.startswith(t), f"topic {t} is a prefix of {n}")
+        # the card names every topic: its body as hansa help TOPIC, the rest in its last line, which points to hansa
+        # help topics; each name there is a topic (the pointers above are checked to resolve with the other files)
         card = (top / "hansa" / "card.md").read_text(encoding="utf-8")
-        self.assertEqual([t for t in cli.TOPICS if f"| `{t}` |" not in card], [])
+        last = " ".join(card.split("\n## ")[-1].split("\n", 1)[1].split())
+        self.assertIn("`hansa help topics` lists them", last)
+        named = re.findall(r"`([a-z][a-z0-9-]*)`", last)
+        self.assertEqual([t for t in named if t not in cli.TOPICS], [])
+        named += re.findall(r"hansa help ([a-z][a-z0-9-]*)", " ".join(card.split()))
+        self.assertEqual([t for t in cli.TOPICS if t not in named], [])
         self.assertIn("`hansa help topics` lists them", card.split("\n## ")[0])
         # a refused lane change points to the topic of each field with a problem, once
         with self.assertRaises(SystemExit) as e:
@@ -33529,6 +33536,13 @@ def save():'''))
                 text = f.read_text(encoding="utf-8")
                 self.assertEqual(re.findall(r"`hansa explain`[^.;]{0,60}?\b(?:address|host|port|web page)\b", text),
                                  [], f.name)
+
+    def test_the_card_is_no_larger_than_its_limit(self):
+        """The coordinator rereads the whole card on every turn, and it grew back after it was cut: the limit is the
+        card's size when it was last cut, so growing it is a decision made by changing this number; the details go
+        under a hansa help topic (CONTRIBUTING.md)."""
+        card = Path(__file__).resolve().parent.parent / "hansa" / "card.md"
+        self.assertLessEqual(len(card.read_bytes()), 36203)
 
     def test_a_topic_link_in_a_topics_help_names_the_topic_that_prints_it(self):
         """hansa help TOPIC follows a relative link to a section that is a help topic: the link's words, then
