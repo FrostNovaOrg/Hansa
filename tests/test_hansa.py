@@ -43884,6 +43884,22 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             self.desk.update(busy, state="running")
         self.assert_verifies_on(tid, first)  # ties among busy lanes follow the same order
 
+    def test_verify_lane_with_a_queued_try_is_chosen_as_free(self):
+        from hansa import run
+        d, tid = self.verify_lane_task()
+        self.add_verify_lane("v1")
+        self.add_verify_lane("v2")
+        first = next(n for n, ln in self.desk.settings()["lanes"].items() if ln.get("verify_for"))
+        run.write_try(self.desk, first, {"id": "y1", "phase": "queued", "asked": now()})
+        vid = self.assert_verifies_on(tid, first)
+        with unittest.mock.patch.object(run, "start_try", return_value=None), \
+                unittest.mock.patch.object(run, "start", return_value=None) as start:
+            d.tick()
+        start.assert_not_called()
+        self.assertEqual(self.desk.meta(vid)["state"], "queued")
+        run.end_try(self.desk, first, {"ok": True})
+        self.assertEqual(self.settle(d, vid)["state"], "done")
+
     def test_verify_without_verify_lanes_uses_own_lane(self):
         _, tid = self.verify_lane_task()
         self.assert_verifies_on(tid, "a", automatic=False)
@@ -45801,6 +45817,48 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                     start.assert_not_called()
                 if case == "sandbox+start":
                     sandbox.assert_called_once_with(lane, settings)
+
+    def test_queued_try_holds_lane_in_waiting_reasons_and_dispatch(self):
+        from hansa import run
+        d, merge = self.merge_check_lane(merge_check="true")
+        s = self.desk.settings()
+        s["providers"]["spare"] = {**s["providers"]["claude"], "config_dir": str(self.tmp / "spare")}
+        s["lanes"]["b"] = {**s["lanes"]["a"], "providers": ["spare"]}
+        self.assertEqual(self.desk.save_settings(s), [])
+        # Wait prints the lane reasons when at least one of them is about a provider.
+        self.desk.set_provider_state("spare", cool_until=now() + 600, reason="taking a rest")
+        self.hansa("merge", merge)
+        run.write_try(self.desk, "a", {"id": "y1", "phase": "queued", "asked": now()})
+        added = self.hansa("add", "Waiting for a lane")
+        [waiting] = views.status(self.desk)["queued"]
+        tid = waiting["id"]
+        with self.subTest(output="add"):
+            self.assertIn("lane a is busy", added)
+        with self.subTest(output="status"):
+            self.assertEqual(waiting["waiting_code"], "lanes")
+            self.assertEqual([(r["values"]["lane"], r["code"]) for r in waiting["waiting_values"]["reasons"]],
+                             [("a", "busy"), ("b", "providers")])
+        with self.subTest(output="show"):
+            self.assertIn("lane a is busy", views.show_text(self.desk, tid))
+        with self.subTest(output="wait"), cli.hold_server_lock(self.desk):
+            self.round_at(0)
+            self.assertIn("lane a is busy", self.hansa("wait", tid, "--timeout", "0"))
+        with self.subTest(output="provider rest"):
+            run.provider_rest_news(self.desk, s, "spare")
+            self.assertEqual([e["tasks"] for e in self.events("provider_rested")], [[tid]])
+
+        # Keep the try queued and observe dispatch decisions before anything starts.
+        with unittest.mock.patch.object(run, "start_try", return_value=None), \
+                unittest.mock.patch.object(run, "start", return_value=None) as start, \
+                unittest.mock.patch.object(run, "start_merge_check", return_value=None) as start_merge:
+            d.tick()
+        self.assertEqual(run.read_try(self.desk, "a")["phase"], "queued")
+        with self.subTest(output="task dispatch"):
+            start.assert_not_called()
+            self.assertEqual(self.desk.meta(tid)["state"], "queued")
+        with self.subTest(output="merge dispatch"):
+            start_merge.assert_not_called()
+            self.assertEqual(self.desk.meta(merge)["merge_check"]["phase"], "queued")
 
     def test_waiting_own_lane_merge_slot_in_status_and_reply(self):
         self.hansa("lane", "add", "b", "--like", "a")

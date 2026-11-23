@@ -1628,7 +1628,7 @@ def provider_rest_news(desk: Desk, s: dict, name: str) -> None:
         if not queued:
             return
         looks = waiting_looks(desk, s, tasks)
-        busy = {occupied_lane(m) for m in tasks if lane_occupied(m)} | tried_lanes(desk)
+        busy = busy_lanes(desk, tasks)
         waiting = []
         for m in queued:
             detail = waiting_detail(desk, s, m, busy, looks)
@@ -7902,6 +7902,20 @@ def tried_lanes(desk: Desk) -> set:
             if (read_json(f, {}) or {}).get("phase") in ("queued", "running")}
 
 
+def busy_lanes(desk: Desk, tasks, *, tries: bool | set = True) -> set:
+    """Lanes occupied by tasks, plus queued or running tries unless disabled. Accept an existing try snapshot."""
+    busy = {occupied_lane(m) for m in tasks if lane_occupied(m)}
+    if tries is True:
+        tries = tried_lanes(desk)
+    if tries:
+        busy.update(tries)
+    return busy
+
+
+def slots_taken(tasks) -> int:
+    return sum(lane_occupied(m) for m in tasks)
+
+
 def lane_holder(desk: Desk, lane_name: str):
     """The task holding the lane's worktree now, if any."""
     return next((m for m in desk.tasks() if occupied_lane(m) == lane_name and lane_occupied(m)), None)
@@ -8701,8 +8715,8 @@ class Dispatcher:
             return
         from .release import holds_repo, releases
         tasks = self.tasks()
-        busy = {occupied_lane(m) for m in tasks if lane_occupied(m)} | tried_lanes(desk)
-        free = s["concurrency"] - sum(map(lane_occupied, tasks))
+        busy = busy_lanes(desk, tasks)
+        free = s["concurrency"] - slots_taken(tasks)
         # one merge check at a time per repository and base branch, in the order the merges were asked: one
         # that ran beside another would be checked on a base that the other's merge then moves
         held = {merge_target(s, m.get("lane")) for m in tasks if merge_check_running(m)}
@@ -9050,9 +9064,9 @@ class Dispatcher:
             plugin.write_summary(desk, s, self.tasks(), seen[1] if seen and seen[0] == desk.writes else None)
         if desk.paused() or low:  # disk or memory under its floor: existing work goes on
             return
-        running = [m for m in self.tasks() if lane_occupied(m)]
-        free = s["concurrency"] - len(running)
-        busy = {occupied_lane(m) for m in running} | tried_lanes(desk)
+        tasks = self.tasks()
+        free = s["concurrency"] - slots_taken(tasks)
+        busy = busy_lanes(desk, tasks)
         waits = {}  # this round's answer of start_waits, by lane
         for m in self.tasks():
             with serve_step():
@@ -9514,7 +9528,7 @@ def waiting_detail(desk: Desk, s: dict, m: dict, busy: set, looks: dict | None =
         probs = {p: lk["problems"][p] for p in order}
         ready = [p for p, prob in probs.items() if not prob]
         if ready:
-            running = sum(lane_occupied(x) for x in lk["tasks"])
+            running = slots_taken(lk["tasks"])
             if running >= s["concurrency"]:
                 return result("slot", f"waits for a free slot ({running} of {s['concurrency']} running; hansa concurrency)",
                               running=running, concurrency=s["concurrency"])
