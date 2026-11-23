@@ -14,27 +14,11 @@ from pathlib import Path
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
-from .run import (attempt_used_try, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, lane_occupied, occupied_lane, merge_lane, merge_check_lane, merge_target, last_round,
+from .run import (attempt_used_try, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
                   codex_login, credit_text, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
                   lane_env, read_task_log, server_text, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
-
-STATES = {
-    "queued": "waiting for a free lane and a ready provider",
-    "running": "a worker is on it, or hansa is running the lane's check on its work",
-    "done": "the worker finished; waiting for the coordinator's review (hansa show / hansa merge / hansa retry)",
-    "merging": ("hansa merge is checking it, as the base's tip is not in the task's recorded head or the lane has a "
-                "merge_check of its own: merged onto the base as it is now, with that merge_check (else the lane's "
-                "check) run there; it merges if that passes. Or it needs no check (a task with no commits never does) "
-                "and waits behind other merges on the same repository and base, or a release running there"),
-    "failed": ("the run ended with an error; hansa show says why. hansa retry sends it back; hansa close puts it "
-               "away (a task becomes cancelled, a verification stays failed), and hansa show still says why it failed"),
-    "merged": "merged into the lane's base branch",
-    "cancelled": "stopped or closed on request",
-    "replaced": "a follow-up task took its place",
-    "blocked": ("its provider's safety check stopped the run: it is over, nothing tries it again, its output is set "
-                "aside where this session does not read, and a to-do is open for the principal"),
-}
+from .states import REVIEW, STATES, UNFINISHED, awaiting_review, lane_occupied, occupied_lane
 
 
 def plain(line: str, width: int | None = 200, *, indent: str | None = None) -> str:
@@ -267,7 +251,7 @@ def verification(desk: Desk, m: dict, *, latest: bool = False):
     if latest:
         return newest
     v = row(standing_verification(desk, m))
-    if v["task"] != vid and newest["state"] in ("queued", "running"):
+    if v["task"] != vid and newest["state"] in UNFINISHED:
         return {**newest, "standing": v}
     return {**v, **({"latest": newest} if v["task"] != vid else {})}
 
@@ -301,7 +285,7 @@ def _verification_line(v) -> str:
                 + _verification_line({k: value for k, value in v.items() if k != "standing"}))
     if v.get("latest"):
         return _verification_line({k: value for k, value in v.items() if k != "latest"}) + "; latest: " + _verification_line(v["latest"])
-    if v["state"] in ("queued", "running"):
+    if v["state"] in UNFINISHED:
         return f"{v['task']} {v['state']}"
     return (f"{v['task']}: {v['verdict']}{v.get('after_ceiling') or ''}" if v["verdict"]
             else f"{v['task']} {v['state']} without a verdict")
@@ -1084,7 +1068,7 @@ def desks() -> dict:
                        version=code.get("build") if server["state"] != "gone" and code.get("pid") == server["pid"] else None,
                        running=sum(m.get("state") == "running" for m in tasks),
                        waiting=sum(m.get("state") == "queued" for m in tasks),
-                       review=sum(m.get("state") == "done" and m.get("kind") != "verify" for m in tasks),
+                       review=sum(map(awaiting_review, tasks)),
                        releases=sum(r.get("state") == "waiting" for r in release.releases(desk)),
                        todos=sum(not a.get("closed") for a in desk.asks()))
             held = sum(m.get("state") == "blocked" and blocked_held(desk, m) for m in tasks)
@@ -1259,7 +1243,7 @@ def status(desk: Desk) -> dict:
                     "merge_waited": bool((m.get("merge_check_result") or {}).get("waited")),
                     "merge_note": (m.get("merge_check_result") or {}).get("note")
                     or f"exit {(m.get('merge_check_result') or {}).get('exit')}"}
-                   for m in tasks if m["state"] == "done" and m.get("kind") != "verify"],
+                   for m in tasks if awaiting_review(m)],
         # failed work not put away (hansa close): the latest five, and how many there are in all
         # and blocked work whose to-do the coordinator closed, with what to do next (run.blocked_next)
         "failed": [{"id": m["id"], "title": m["title"], "lane": m.get("lane"), "error": m.get("error", "")}
@@ -1599,7 +1583,7 @@ def branch_moved(desk: Desk, m: dict) -> str:
     work (run.branch_holds), or ''."""
     ln = desk.settings()["lanes"].get(m.get("lane"))
     repo = m.get("repo") or (ln or {}).get("repo")  # the repository the task ran in, where its branch is
-    if m.get("state") not in ("done", "merging") or not m.get("head") or not repo or not Path(repo).is_dir():
+    if m.get("state") not in REVIEW or not m.get("head") or not repo or not Path(repo).is_dir():
         return ""
     return branch_holds(repo, m)
 
@@ -1955,7 +1939,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     if verifying:
         verified_task = read_json(desk.tasks_dir / str(m.get("parent")) / "meta.json", {}) or {}
         own = verified_task.get("lane") or ""
-        on = "runs" if m["state"] in ("queued", "running") else "ran"
+        on = "runs" if m["state"] in UNFINISHED else "ran"
         meaning += (f"; it {on} on lane {m.get('lane') or 'any'}"
                     + (f", not {m['parent']}'s own lane {own}" if own and own != m.get("lane") else ""))
     elif waiting.get("waiting_code") == "after":
@@ -2270,7 +2254,7 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) ->
             return _verification_next(verified_task, m)
         if state == "failed":
             return f"hansa verify {m.get('parent')} to try again"
-        if state not in ("queued", "running"):
+        if state not in UNFINISHED:
             return None
     if state == "queued":
         return "hansa status shows what it is waiting for"
@@ -2324,7 +2308,7 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) ->
     if v is None:
         v = verification(desk, m)
     newest = (v.get("latest") or v) if v else None
-    if newest and newest["state"] in ("queued", "running"):
+    if newest and newest["state"] in UNFINISHED:
         return (f"wait for the verification: {notify.wait_step(desk, newest['task'], heard)} "
                 f"(hansa merge {tid} is held until it ends)")
     chk = m.get("check") or {}

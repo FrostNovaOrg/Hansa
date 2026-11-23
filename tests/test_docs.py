@@ -628,6 +628,14 @@ class VocabularyTest(unittest.TestCase):
                 "  k:'}', l:{m:2}}} : {probe:{n:1}};")):
             self.assertEqual(page_tables("probe"), [["a", "f", "k", "l"], ["n"]])
 
+    def test_task_states_on_the_page_are_the_states_a_task_gets(self):
+        from hansa.states import STATES
+        tables = page_tables("taskStates")
+        self.assertEqual(len(tables), 2)
+        for language, keys in zip(("zh-CN", "en"), tables):
+            with self.subTest(language=language):
+                self.assertEqual(sorted(keys), sorted(STATES))
+
     def test_waiting_codes_in_docs_and_page_are_what_waiting_detail_gives(self):
         from hansa import run
         lists = [run.WAITING_CODES, run.WAITING_LANE_CODES, run.WAITING_PROVIDER_CODES]

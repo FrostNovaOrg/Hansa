@@ -71,6 +71,7 @@ from pathlib import Path
 
 from . import account, up
 from .desk import Desk, compact_settings, mkdir_private, now, write_json
+from .states import STARTED, awaiting_review
 
 MOD = Path(__file__).with_name("mod")
 NEEDS = (2, 1, 290)  # Claude Code's version --autocompact needs, on a compatible endpoint too
@@ -512,10 +513,10 @@ def summary(desk: Desk, s: dict | None = None, tasks: list | None = None, releas
             "no_channel": not alert.configured(desk, s),
             "releases": sum(r.get("state") == "waiting" for r in rs),
             "todos": sum(not a.get("closed") for a in desk.asks()),
-            "running": sum(m["state"] in ("running", "merging") for m in tasks),
+            "running": sum(m["state"] in STARTED for m in tasks),
             "at_work": work,
             "queued": sum(m["state"] == "queued" for m in tasks),
-            "review": sum(m["state"] == "done" and m.get("kind") != "verify" for m in tasks),
+            "review": sum(map(awaiting_review, tasks)),
             "failed_24h": sum(m["state"] == "failed" and _number(m.get("finished")) and m["finished"] >= day
                               for m in tasks),
             "usd_24h": int(round(sum(r["usd"] for r in rows if r["usd"] is not None)))}
