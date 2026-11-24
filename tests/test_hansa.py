@@ -28226,6 +28226,14 @@ def save():'''))
     def soon(self, what, timeout=120):
         return until(self, what, timeout, desks=waited_desks(self.desk, what))
 
+    def posted_through(self, *socks):
+        """Wait until the followers have posted through this point in the event log."""
+        marker = f"inbox marker {uuid.uuid4().hex}"
+        # This event belongs to no session and posts in any server state.
+        self.desk.event("release_after_merge_waits", lane="test", target="inbox", merges="none", why=marker)
+        until(self, lambda: all(any(marker in post for post in self.posts(sock)) for sock in socks),
+              desks=(self.desk,), failure=lambda: f"{marker} did not reach every inbox")
+
     def stop_before_end_event(self, tid, kind, ending):
         """Really lose the process after its metadata write; no exception unwinding or mocked recovery."""
         script = textwrap.dedent('''\
@@ -28776,19 +28784,26 @@ def save():'''))
             self.assertIn("now posts to this session", self.hansa_out("notify", "on"))
             self.hansa_out("add", "Add hello.txt")
         self.assertEqual(self.desk.meta("t0001")["session"]["pid"], p.pid)
-        m = self.settle(Dispatcher(self.desk), "t0001")
+        d = Dispatcher(self.desk)
+        until(self, lambda: self.desk.meta("t0001").get("phase") == "checking", tick=d.tick, desks=(self.desk,))
+        self.posted_through(sock)  # the follower sees the worker's end before the dispatcher records the check's end
+        before_check = len(self.posts(sock))
+        m = self.settle(d, "t0001")
         self.assertEqual((m["state"], m["check"]["ok"]), ("done", True))
-        first = self.soon(lambda: self.posts(sock))
-        time.sleep(1.5)  # nothing more comes: not when the worker ended, before the check
-        self.assertEqual(self.posts(sock), first)
+        first = self.soon(lambda: self.posts(sock)[before_check:])
         self.assertEqual(len(first), 1, first)
         self.assertTrue(first[0].startswith(f"[hansa] desk {self.desk.root}\n"), first[0])
         self.assertIn("- t0001 done: Add hello.txt (check passed) · next: hansa show t0001 · hansa diff t0001 --stat, "
                       "then hansa verify t0001", first[0])
+        self.soon(lambda: any((r.get("last_post") or {}).get("text", "").startswith("t0001 done")
+                              for r in notify.live_records(self.desk)))
         self.assertIn(f"since {time.strftime('%m-%d')}", self.hansa_out("notify"))
         self.assertIn("last post: ", self.hansa_out("notify"))
         self.assertIn("t0001 done", self.hansa_out("notify"))
         self.assertIn(f"hansa posts to: pid {p.pid} (no name yet)\n", self.hansa_out("status"))
+        self.posted_through(sock)
+        posts = self.posts(sock)
+        self.assertEqual(sum(post.count("\n- t0001 ") for post in posts), 1, posts)
 
     def test_task_post_gives_review_guidance_with_multiline_file_names(self):
         tid = self.desk.new_task("Add a file", lane="a", state="done", commits=1,
@@ -28953,12 +28968,11 @@ def save():'''))
 
     def test_posting_does_not_wait_for_a_name_lookup(self):
         release = threading.Event()
+        self.addCleanup(release.set)
         namer = notify.Namer(1, "old", first=0, look=lambda: release.wait(10) and "desk-87")
-        t0 = time.time()
         self.assertEqual(namer.tick(), "old")  # the lookup started, and runs on by itself
-        self.assertTrue(namer.thread.is_alive())
         self.assertEqual(namer.tick(), "old")
-        self.assertLess(time.time() - t0, 3)  # waiting for the ten-second name lookup
+        self.assertTrue(namer.thread.is_alive())
         release.set()
         namer.thread.join()
         self.assertEqual(namer.tick(), "desk-87")
@@ -29025,13 +29039,14 @@ def save():'''))
         d = Dispatcher(self.desk)
         for tid in ("t0001", "t0002", "t0003"):
             self.settle(d, tid)
-        heard_a = self.soon(lambda: "t0003 done" in "".join(self.posts(sa)) and "t0001 done" in "".join(self.posts(sa))
-                            and "".join(self.posts(sa)))
-        heard_b = self.soon(lambda: "t0003 done" in "".join(self.posts(sb)) and "t0002 done" in "".join(self.posts(sb))
-                            and "".join(self.posts(sb)))
-        time.sleep(1)
-        self.assertNotIn("t0002", "".join(self.posts(sa)), heard_a)
-        self.assertNotIn("t0001", "".join(self.posts(sb)), heard_b)
+        self.posted_through(sa, sb)
+        heard_a, heard_b = "".join(self.posts(sa)), "".join(self.posts(sb))
+        self.assertIn("t0001 done", heard_a)
+        self.assertIn("t0003 done", heard_a)
+        self.assertIn("t0002 done", heard_b)
+        self.assertIn("t0003 done", heard_b)
+        self.assertNotIn("t0002", heard_a)
+        self.assertNotIn("t0001", heard_b)
         self.assertEqual(sorted(r["session"]["pid"] for r in notify.live_records(self.desk)), sorted([a.pid, b.pid]))
         self.assertIn("hansa notifies 2 session(s)", self.hansa_out("notify"))
 
@@ -29326,10 +29341,10 @@ def save():'''))
         self.soon(told)
         tried(False)
         tried(False)
-        time.sleep(1.5)
+        self.posted_through(sock)
         self.assertEqual(len(told()), 1)
         tried(True)
-        time.sleep(1)
+        self.posted_through(sock)
         tried(False)  # it ran in between: this is news again
         self.soon(lambda: len(told()) == 2)
 
@@ -29372,10 +29387,12 @@ def save():'''))
         self.assertEqual((st["state"], st["pid"]), ("busy", srv.pid))
         self.assertLess(st["quiet"], 70)  # counted from the server's start, not from 1970
         self.assertLess(views.status(self.desk)["server_seconds_ago"], 70)
+        self.posted_through(sock)
+        self.assertNotIn("busy or stuck", self.server_posts(sock))
         (self.desk.state_dir / "heartbeat").unlink()  # none at all: the same
         self.assertLess(run.server_state(self.desk)["quiet"], 70)
         self.assertLess(views.status(self.desk)["server_seconds_ago"], 70)
-        time.sleep(4)  # the follower looked a few times, and would have posted by now
+        self.posted_through(sock)
         self.assertNotIn("busy or stuck", self.server_posts(sock))
         self.assertNotIn("stuck", self.hansa_out("status"))
 
@@ -29633,7 +29650,7 @@ def save():'''))
         self.assertTrue(views.status(self.desk)["server_up"])
         self.assertIn("server up (pid %d) but busy: no round finished for 45 seconds" % srv.pid,
                       self.hansa_out("status"))
-        time.sleep(4)  # the follower looked a few times, and would have posted by now
+        self.posted_through(sock)
         self.assertNotIn("hansa serve", self.server_posts(sock))
         self.round_at(run.STUCK_AFTER + 60)
         told = self.soon(lambda: "busy or stuck" in self.server_posts(sock) and self.server_posts(sock))
@@ -29644,11 +29661,11 @@ def save():'''))
                       self.hansa_out("status"))
         self.assertIn("now: hansa serve (pid", self.hansa_out("explain", "server"))
         self.assertEqual(views.status(self.desk)["server"]["state"], "stuck")
-        time.sleep(2)
+        self.posted_through(sock)
         self.assertEqual(self.server_posts(sock).count("busy or stuck"), 1)  # said once
         self.round_at(0)  # its round came
         self.soon(lambda: "hansa serve runs again" in self.server_posts(sock))
-        time.sleep(2)
+        self.posted_through(sock)
         self.assertEqual(self.server_posts(sock).count("hansa serve runs again"), 1)
         self.assertIn("server up · ", self.hansa_out("status"))
 
