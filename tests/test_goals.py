@@ -870,6 +870,7 @@ class GoalTest(DeskCase):
                 self.assertEqual(self.hansa("help", *args), out.getvalue())
         self.assertIn("Goals and product decisions", self.hansa("help", "intent-records"))
 
+    # -- hansa hide: the coordinator adds to what workers may not read; only the principal removes ----------------
     def test_cost_counts_a_blocked_runs_usage_and_goals_count_it(self):
         from hansa import goals
         self.hansa("goal", "add", "Export reports")
@@ -1127,6 +1128,7 @@ class GoalTest(DeskCase):
                 self.assertEqual(output["delays"], [60000, 120000, 240000, 480000, 600000, 600000])
                 self.assertTrue(output["ok"])
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_goals_tab_is_restored_on_reload(self):
         output = self.page_preferences(actions=[{"tab": "goals"}, {"reload": True}])
         self.assertEqual([s["tab"] for s in output["snapshots"]], ["status", "goals", "goals"])

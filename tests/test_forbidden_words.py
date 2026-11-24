@@ -35,6 +35,7 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class ForbiddenWordsTest(DeskCase):
+    # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_hansa_git_refuses_grep_pattern_files_and_submodule_options(self):
         patterns = self.tmp / "patterns"
         patterns.write_text("demo\n")
@@ -1914,6 +1915,7 @@ class ForbiddenWordsTest(DeskCase):
         self.assertNotIn("fixture.txt: kept", said)
         self.assertEqual(self.events("merge_forbidden"), [])  # the words were never looked for
 
+    # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
     @unittest.skipIf(sys.platform.startswith("linux"), "Linux reads /proc")
     def test_without_proc_a_word_is_found_in_arguments_but_not_in_the_environment(self):
         from hansa.run import pids_with_arg
@@ -1925,6 +1927,7 @@ class ForbiddenWordsTest(DeskCase):
         self.assertEqual(pids_with_arg(word), [p.pid])
         self.assertEqual(pids_with_arg(f"HANSA_TEST_WORD={word}"), [])  # the same word, in its environment
 
+    # -- the status line's summary, which hansa serve writes at each round (plugin.summary) --------------------------
     def test_the_status_lines_summary_counts_what_status_shows_in_short_words(self):
         from hansa import disk, memory
         t = self.summary_desk()
@@ -1954,6 +1957,7 @@ class ForbiddenWordsTest(DeskCase):
                                "releases": 0, "todos": 0, "running": 0, "queued": 0, "review": 0, "failed_24h": 0,
                                "usd_24h": 0, "at_work": []})
 
+    # -- a Linux server: the desk belongs to an account, the coordinator is root ---------------------
     def test_merge_retry_and_verify_help_use_the_words_the_commands_mean(self):
         merge = " ".join(self.hansa("help", "merge").split())
         self.assertIn("merge now with no merge check, despite a failed check or a 'does not hold' verdict", merge)
@@ -2081,6 +2085,7 @@ class ForbiddenWordsTest(DeskCase):
             (self.tmp / "lodd").unlink()
         self.assertEqual(write_problems([str(good / "caf\u00e9"), str(good / "\u30ad\u30e3\u30c3\u30b7\u30e5")]), [])
 
+    # -- hansa hide: the coordinator adds to what workers may not read; only the principal removes ----------------
     def test_the_git_deny_patterns_keep_the_same_names_as_macos_reads_their_classes(self):
         from hansa import run
 
@@ -2297,6 +2302,7 @@ class ForbiddenWordsTest(DeskCase):
         self.assertIn("first line", said)
         self.assertEqual(self.desk.tasks(), [])
 
+    # -- releases (hansa release; hansa/release.py) --------------------------------------------------------------
     def test_release_word_refusal_points_to_the_principals_lane_exception_or_removal(self):
         self.with_release("true")
         self.forbid("falcon")
@@ -2417,6 +2423,7 @@ class ForbiddenWordsTest(DeskCase):
         self.assertEqual(refused["hits"][0]["word"], "jane@realmail.hansa")
         self.assertEqual(self.events("release_started"), [])
 
+    # -- free space: the floor, and what old tasks kept (hansa/disk.py) ----------------------------------------------
     def test_a_forbidden_word_in_an_authors_email_or_a_committers_name_refuses_a_release(self):
         from hansa import release
         self.with_release("true")
@@ -2670,6 +2677,7 @@ class ForbiddenWordsTest(DeskCase):
         self.assertEqual(release.get(self.desk, r["id"])["state"], "forbidden")
         self.assertEqual(release.get(self.desk, r["id"])["hits"][0]["where"], "watch command")
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_the_forbidden_word_scan_does_not_hold_the_desk_lock(self):
         from hansa import release
         real, wrote, writers = release.forbidden_in, [], []
@@ -2926,6 +2934,7 @@ class ForbiddenWordsTest(DeskCase):
                         for label in ("完整邮箱地址允许该地址", "@域名允许该域名及其子域名", "每行一项", "忽略大小写"):
                             self.assertIn(label, saved["allowLabel"])
 
+    # -- release targets (hansa lane target; hansa release L TARGET) ---------------------------------------------
     def test_release_unknown_target_word(self):
         self.refuse_unknown_release_target("staging")
 
@@ -3012,6 +3021,7 @@ class ForbiddenWordsTest(DeskCase):
         self.assertIn(expected, post["line"])
         self.assertIn(expected, self.hansa("status"))
 
+    # -- the principal's alert command (hansa/alert.py) ------------------------------------------------------------
     def test_malformed_release_code_words_are_never_counted(self):
         from hansa import alert, release
         self.alert_fake()
@@ -3036,6 +3046,7 @@ class ForbiddenWordsTest(DeskCase):
         self.assertEqual(self.code_answer("no", "1", code[:3].lower() + "-" + code[3:].lower(), "not today")[1], "")
         self.assertEqual(release.get(self.desk, 1)["state"], "refused")
 
+    # -- the one-time code of a release's alert --
     def test_a_code_given_as_two_words_is_refused_without_counting_a_wrong_code(self):
         from hansa import alert, release
         self.alert_fake()
@@ -3068,6 +3079,7 @@ class ForbiddenWordsTest(DeskCase):
                 self.assertNotIn(f"there is no lane {word}", said)
         self.assertEqual(release.releases(self.desk), [])
 
+    # -- the coordinator alert: what hansa posts cannot reach the coordinator's session (alert.py, notify.Watch) ------
     def test_no_session_hears_counts_only_what_still_waits_in_its_present_wording(self):
         from hansa import alert
         unheard = "no session hears from hansa"
@@ -3120,6 +3132,7 @@ class ForbiddenWordsTest(DeskCase):
             self.assertEqual(self.coordinator_alerts(), [])
             self.assertNotIn(unheard, self.status_at(t + 12 * 3600))
 
+    # -- what an alert asks of the principal, who reads it on a phone in the alert language ---------------------------
     def test_who_stopped_a_release_is_said_in_words(self):
         from hansa import release
         self.release_listing_history()

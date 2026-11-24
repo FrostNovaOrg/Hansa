@@ -45,6 +45,7 @@ class ReleaseTest(DeskCase):
     def test_linux_run_command_lines_raise_the_oom_score_but_releases_do_not(self):
         self.assert_oom_launches(linux=True)
 
+    # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_an_idle_round_reads_the_tasks_once_and_the_releases_once_for_each_of_their_rounds(self):
         from hansa import release
         for i in range(3):  # a desk with a history, and nothing to do
@@ -277,6 +278,7 @@ class ReleaseTest(DeskCase):
                 hits, _ = release.words_in(self.repo, [f"{base}..{head}", "--"], ["find-me"])
                 self.assertEqual(sorted(h["where"] for h in hits), sorted(names))
 
+    # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
     def test_linux_oom_counts_workers_verifications_tries_and_releases(self):
         # Row 9, plus verification records. Lane tries and releases never retry a kill.
         from hansa import release, run
@@ -326,6 +328,7 @@ class ReleaseTest(DeskCase):
             event = self.events("release_ended")[-1]
             self.assertIn("out-of-memory killer", notify._item(self.desk, event)[1])
 
+    # -- hansa hide: the coordinator adds to what workers may not read; only the principal removes ----------------
     def test_verify_lane_settings_refuse_invalid_targets_atomically(self):
         self.hansa("lane", "add", "v1", "--like", "a")
         self.hansa("lane", "add", "b", "--like", "a")
@@ -540,6 +543,7 @@ class ReleaseTest(DeskCase):
         self.hansa("lane", "target", "a", "push", "--watch", "none")
         self.assertEqual(self.desk.settings()["lanes"]["a"]["targets"]["push"], {"command": "true"})
 
+    # -- releases (hansa release; hansa/release.py) --------------------------------------------------------------
     def test_release_listing_direct_preview_and_git_pointer(self):
         from hansa import release
         self.release_listing_history()
@@ -852,6 +856,7 @@ class ReleaseTest(DeskCase):
         self.assertEqual(self.settle_release(d, 2)["state"], "done")
         self.assertEqual(out.read_text(), "x\nx\n")
 
+    # -- free space: the floor, and what old tasks kept (hansa/disk.py) ----------------------------------------------
     def test_low_memory_holds_verifications_tries_and_releases(self):
         from hansa import release, run
         out = self.tmp / "released.txt"
@@ -3340,12 +3345,14 @@ class ReleaseTest(DeskCase):
         d.tick()
         self.assertIn("main moved since it was asked", release.get(self.desk, rid)["void"])
 
+    # -- the repository's git hooks never run in hansa's own git, in the lane's own checkout too ------------------
     def test_a_fixed_releases_checkout_runs_no_hook_with_core_hookspath(self):
         self.fixed_release_runs_no_hook("tracked")
 
     def test_a_fixed_releases_checkout_runs_no_hook_of_the_repositorys_hooks_folder(self):
         self.fixed_release_runs_no_hook("own")
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_a_fixed_target_runs_in_its_own_checkout_and_merges_go_through_while_it_runs(self):
         from hansa import release
         go, seen = self.tmp / "go", self.tmp / "seen.txt"
@@ -5061,6 +5068,7 @@ class ReleaseTest(DeskCase):
         self.assertEqual((release.lane_listed(s, "a", "test"), release.lane_listed(s, "a", "prod")), (True, False))
         self.assertEqual([u["target"] for u in public_settings(self.desk)["release_unmatched"]], ["prod"])
 
+    # -- stopping a release (hansa release --stop; Stop on the page) ----------------------------------------------
     def test_a_release_not_started_yet_is_stopped_at_once_and_never_runs(self):
         from hansa import release
         ran, go = self.tmp / "quick-ran", self.tmp / "go"
@@ -5270,6 +5278,7 @@ class ReleaseTest(DeskCase):
                 scenario="stop-watch"):
             self.assertTrue(result["ok"])
 
+    # -- the principal's alert command (hansa/alert.py) ------------------------------------------------------------
     def test_release_description_follows_request_code_action_and_result(self):
         from hansa import alert, release
         out = self.alert_fake()
@@ -5336,6 +5345,7 @@ class ReleaseTest(DeskCase):
         self.assertTrue(release.code_live(release.get(self.desk, 1)))
         self.assertIn(said, self.hansa("status"))
 
+    # -- the one-time code of a release's alert --
     def test_a_waiting_release_queues_no_code_and_makes_it_only_when_sent(self):
         from hansa import alert, release
         out = self.alert_fake()

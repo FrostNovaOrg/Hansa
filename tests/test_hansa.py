@@ -5815,15 +5815,15 @@ class DeskTest(DeskCase):
         self.assertIn("ignored", views.explain_text(self.desk, "lane", "a"))
 
     # The table maps protected-index regression cases to the tests that cover them:
-    # | # | Case | Test below |
-    # | 1 | cacheinfo .claude/settings.json, absent on disk, skip-worktree | protected_blobs |
-    # | 2 | .mcp.json, .vscode/settings.json, .Claude/Settings.json | protected_blobs |
-    # | 3 | tracked, newly ignored .gitmodules removed from index | protected_deletions |
-    # | 4 | newly ignored .claude/agents/x.md renamed through index | protected_deletions |
-    # | 5 | retry --update carries the base's protected change | retry_update below |
-    # | 6 | lane remove --keep holds a staged .idea/x.xml | lane_remove below |
-    # | 7 | ordinary add/change/delete/rename and .vscodex | ordinary_work |
-    # | 8 | worker-staged empty .bashrc and .claude/settings.json | staged_placeholders |
+    # | # | Case | Test, and where it is |
+    # | 1 | cacheinfo .claude/settings.json, absent on disk, skip-worktree | protected_blobs, tests/test_sandbox.py |
+    # | 2 | .mcp.json, .vscode/settings.json, .Claude/Settings.json | protected_blobs, tests/test_sandbox.py |
+    # | 3 | tracked, newly ignored .gitmodules removed from index | protected_deletions, tests/test_sandbox.py |
+    # | 4 | newly ignored .claude/agents/x.md renamed through index | protected_deletions, tests/test_sandbox.py |
+    # | 5 | retry --update carries the base's protected change | retry_update_leaves_the_conflict..., tests/test_merge.py |
+    # | 6 | lane remove --keep holds a staged .idea/x.xml | lane_remove_keep_refuses..., tests/test_sandbox.py |
+    # | 7 | ordinary add/change/delete/rename and .vscodex | ordinary_work, below |
+    # | 8 | worker-staged empty .bashrc and .claude/settings.json | staged_placeholders, below |
 
     def test_historical_task_metadata_and_events_render_without_live_features(self):
         from hansa import web
@@ -6948,7 +6948,9 @@ class DeskTest(DeskCase):
                 self.assertEqual(run.pids_with_arg(m["launch"], m["started"]), [orphan.pid])
         self.assertIsNone(other.poll())
 
-    # Start-record failures (ENOSPC, both one failed write and no writes until space returns):
+    # Start-record failures (ENOSPC, both one failed write and no writes until space returns); the tests are in
+    # tests/test_providers.py (failed_start_record, failed_recovery_record, restart_before_a_failed_...), and
+    # the resumed worker/verify row's (failed_resume_pid_record) in tests/test_verify.py:
     # | kind                    | its start record fails                         |
     # | worker                  | stopped group; failed; no second start         |
     # | verification worker     | stopped group; failed; no second start         |
@@ -6983,7 +6985,9 @@ class DeskTest(DeskCase):
     # | releases          | releases.json                         | matrix       |
     # | starting new work | task's claim, before any process starts| matrix      |
     # Every cell checks later steps in base order, continued rounds, stops, actual ends after recovery,
-    # and no second start. The focused tests below cover retained exits, restarts and the serve loop.
+    # and no second start (test_serve_round_write_failure_table, in tests/test_server.py). The focused tests on
+    # retained exits are in tests/test_verify.py and tests/test_providers.py, those on restarts and the serve loop
+    # in tests/test_providers.py.
 
     def test_a_failed_timeout_mark_still_stops_and_later_records_the_timeout(self):
         d = Dispatcher(self.desk)

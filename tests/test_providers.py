@@ -53,6 +53,7 @@ class ProviderTest(DeskCase):
             for output in (self.hansa("ping", "claude"), self.hansa("status"), self.hansa("explain", "provider", "claude")):
                 self.assertIn(detail, output)
 
+    # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_a_change_holding_a_stored_key_is_never_merged_and_the_key_is_never_shown(self):
         key = "sk-test-0123456789"
         self.desk.write_key("mimo", key)
@@ -632,6 +633,7 @@ class ProviderTest(DeskCase):
             self.assertNotIn(later, json.dumps(m))
         self.assertEqual(self.git_out("rev-parse", "main"), tip)
 
+    # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
     def test_the_lane_setup_runs_before_every_task_without_provider_keys(self):
         trace = self.tmp / "setup-trace.txt"
         s = self.desk.settings()
@@ -2892,6 +2894,7 @@ class ProviderTest(DeskCase):
         self.assertEqual(len(sleeps), 2)
         self.assertIn(f"{tid} done", out)
 
+    # -- hansa posts to a coordinator's session (hansa/notify.py) ------------------------------------------
     def test_notify_on_from_a_session_restarted_in_place_posts_to_its_new_inbox(self):
         a, sa = self.session()
         key = notify.key_of({"pid": a.pid, "start": notify.proc_start(a.pid)})
@@ -3196,6 +3199,7 @@ class ProviderTest(DeskCase):
         self.assertEqual(up.read_coordinator(self.desk)["kind"], "unrecorded")
         self.assertNotIn(key, (self.desk.state_dir / "coordinator-start.json").read_text())
 
+    # -- the coordinator's mod (hansa/plugin.py, hansa/mod/) ------------------------------------------------------
     def test_the_page_key_file_is_made_0600_or_refused_when_another_account_owns_it(self):
         f = self.desk.state_dir / "web-token"
         token = self.desk.web_token()
@@ -3209,6 +3213,7 @@ class ProviderTest(DeskCase):
         self.assertIn("key file", str(said.exception))
         self.assertIn("does not serve the page", str(said.exception))
 
+    # -- a Linux server: the desk belongs to an account, the coordinator is root ---------------------
     def test_root_takes_only_the_providers_variables_and_a_sound_model_and_effort_from_the_accounts_plan(self):
         self.as_root()
 
@@ -3550,6 +3555,7 @@ class ProviderTest(DeskCase):
         self.assertRegex(told, r"\(built in\): \d+ names.* \(the whole list: hansa explain lane a --all\)")
         self.assertIn("~/.tsh", self.hansa("explain", "lane", "a", "--all"))
 
+    # -- hansa hide: the coordinator adds to what workers may not read; only the principal removes ----------------
     def test_a_restart_tries_each_held_lanes_sandbox_again_and_clears_or_renews_the_hold(self):
         from hansa import run
         self.assertEqual(self.settle(Dispatcher(self.desk), self.desk.new_task("Add hello.txt"))["state"], "done")
@@ -4176,6 +4182,7 @@ class ProviderTest(DeskCase):
         self.assertEqual(m["state"], "done", m)
         self.assertIn("hello.txt", m["files"])
 
+    # -- releases (hansa release; hansa/release.py) --------------------------------------------------------------
     def test_the_scan_key_holds_the_mailbox_rule_and_sorted_casefolded_allowlist(self):
         from hansa import release
         head = self.git_out("rev-parse", "HEAD")
@@ -4192,6 +4199,7 @@ class ProviderTest(DeskCase):
         self.assertEqual(release.scan_key(self.repo, "", head, ["Falcon", "SECRET"], "true"),
                          release.scan_key(self.repo, "", head, ["secret", "FALCON"], "true"))
 
+    # -- free space: the floor, and what old tasks kept (hansa/disk.py) ----------------------------------------------
     def test_serve_trims_the_logs_of_tasks_that_ended_over_30_days_ago_and_keeps_the_rest_whole(self):
         from hansa import disk
         day = 86400
@@ -4304,6 +4312,7 @@ class ProviderTest(DeskCase):
         self.hansa("lane", "target", "a", "default", "./deploy --token-file ~/.config/deploy/token")  # a key read by the tool
         self.assertEqual(self.desk.settings()["lanes"]["a"]["targets"]["default"]["command"], "./deploy --token-file ~/.config/deploy/token")
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_a_fixed_targets_checkout_is_gone_after_success_failure_timeout_and_a_restart(self):
         from hansa import release
         self.fixed_target("install", 'test "$X" != fail || exit 3; test "$X" != wait || sleep 60')
@@ -4714,6 +4723,7 @@ class ProviderTest(DeskCase):
                     self.assertIn(why, self.page_save(lambda s: None)["problems"])
                     self.assertEqual(self.desk.settings_path.read_bytes(), saved)
 
+    # -- release targets (hansa lane target; hansa release L TARGET) ---------------------------------------------
     def test_release_stop_running_watch_and_restart_preserve_done(self):
         from hansa import release, run
         go, ready = self.tmp / "watch-go", self.tmp / "watch-ready"
@@ -4805,6 +4815,7 @@ class ProviderTest(DeskCase):
                 self.assertEqual(self.desk.settings_path.read_bytes(), before)
                 self.assertEqual(self.desk.events_path.read_bytes(), events)
 
+    # -- a tick counts only while the target's order (after) is what the principal ticked ----------------------------
     def test_dropping_after_unticks_a_target_and_its_release_waits_for_the_yes(self):
         from hansa import release
         self.with_targets(test="true", prod=("true", {"after": "test"}))
@@ -4835,6 +4846,7 @@ class ProviderTest(DeskCase):
         self.assertEqual(self.desk.settings()["releases_without_asking"][0]["after"], "")
         self.assertTrue(release.lane_listed(self.desk.settings(), "a", "prod"))
 
+    # -- the principal's alert command (hansa/alert.py) ------------------------------------------------------------
     def test_chinese_credit_alert_addresses_the_principal_as_you(self):
         from hansa import alert, run
         out = self.alert_fake()
@@ -4908,6 +4920,7 @@ class ProviderTest(DeskCase):
                 self.assertNotIn("code", release.get(self.desk, 1))
                 self.assertIn("answers on the page only", self.hansa("status"))
 
+    # -- the one-time code of a release's alert --
     def test_a_capped_release_alert_survives_restart_without_a_code(self):
         from hansa import alert, release
         out = self.alert_fake()
@@ -4943,6 +4956,7 @@ class ProviderTest(DeskCase):
         self.assertIn("1 held back", self.alerted(out)[-1]["text"])
         self.assertEqual(alert.queued(self.desk), [])
 
+    # -- the coordinator alert: what hansa posts cannot reach the coordinator's session (alert.py, notify.Watch) ------
     def test_refused_lines_and_their_alert_survive_a_code_restart(self):
         self.coordinator_desk("inbox-restart", no_session_min=1, window_min=0, review_min=0)
         got = self.follow_with_refusing_inbox(300, lambda _: False, restart_at=90, at={
@@ -4971,6 +4985,7 @@ class ProviderTest(DeskCase):
                     0.5: lambda: self.coordinator_task_ended("After restart")})
                 self.assertEqual(len(self.coordinator_alerts()), 1)
 
+    # -- the coordinator's turns end with API errors (notify.Turns) --------------------------------------------------
     def test_turns_carry_over_a_restart_in_the_middle_of_a_stretch(self):
         turns = self.turns_after_a_post()
         fail = lambda m, n: self.turn(self.T0 + m * 60, since=self.T0, last_ok=self.T0 - 200, fails=n)
@@ -4983,6 +4998,7 @@ class ProviderTest(DeskCase):
         self.assertEqual(self.at_minutes(turns, self.turn(self.T0 + 40000, ok=True), [700, 701], carry=True),
                          [(700, None, ["turn_ok"])])
 
+    # -- what an alert asks of the principal, who reads it on a phone in the alert language ---------------------------
     def test_chinese_no_session_alert_names_the_provider_and_lanes_the_english_names(self):
         from hansa import alert
         self.coordinator_desk("zh-names")

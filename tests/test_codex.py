@@ -26,6 +26,7 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class CodexTest(DeskCase):
+    # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
     def test_total_time_instructions_reach_codex(self):
         from hansa import run
         from contrib.codex.tests.codexkit import FAKES, FIXTURES, WRAPPER, shim
@@ -1584,6 +1585,7 @@ class CodexTest(DeskCase):
             self.assertIn(word, result.stdout)
         self.assertNotIn("Traceback", result.stdout + result.stderr)
 
+    # -- hansa hide: the coordinator adds to what workers may not read; only the principal removes ----------------
     def test_project_settings_the_start_commit_does_not_hold_are_cleared_before_a_codex_run(self):
         from contrib.codex.tests.codexkit import FAKES
         expected = self.commit_project_files()
@@ -1631,6 +1633,7 @@ class CodexTest(DeskCase):
         self.assertIn(self.quoted(text, self.REPORT_LIKE_HANSA, "the worker who did it") + "\n\n" + VERIFY_END, stdin)
         self.assertIn(text.strip(), stdin)
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_rows_on_compatible_subscription_and_codex_cards_stay_intact_when_other_settings_save(self):
         self.run_settings_fix_scenario("models-kinds")
 

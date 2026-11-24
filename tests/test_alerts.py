@@ -32,6 +32,7 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class AlertTest(DeskCase):
+    # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
     def test_a_release_the_alert_and_git_get_no_claude_code_session(self):
         from hansa import alert, release
         import hansa.run as run
@@ -58,6 +59,7 @@ class AlertTest(DeskCase):
             self.assertEqual(names & set(self.SESSION_ENV), set(), f.name)
         self.assertIn("HANSA_RELEASE", seen.read_text())
 
+    # -- hansa posts to a coordinator's session (hansa/notify.py) ------------------------------------------
     def test_ask_records_why_holds_defaults_and_the_same_alert(self):
         from hansa import alert
         self.desk.write_key("mimo", "sk-todo-test-12345678")
@@ -75,6 +77,7 @@ class AlertTest(DeskCase):
                          ["to-do #1 for you: Review <b>x</b>",
                           "to-do #2 for you: Pick a name"])
 
+    # -- the status line's summary, which hansa serve writes at each round (plugin.summary) --------------------------
     def test_the_status_lines_summary_says_a_failed_alert_command_until_a_later_run_goes_out(self):
         from hansa import alert
         s = self.desk.settings()
@@ -88,6 +91,7 @@ class AlertTest(DeskCase):
         self.assertEqual(alert.failure_line(self.desk), "")
         self.assertEqual(views.status(self.desk)["alert_failed"], "")
 
+    # -- a Linux server: the desk belongs to an account, the coordinator is root ---------------------
     def test_start_holds_tell_the_coordinator_without_alerting_the_principal(self):
         from hansa import alert, run
         with unittest.mock.patch("hansa.alert.command", return_value="true"):
@@ -172,6 +176,7 @@ class AlertTest(DeskCase):
         self.assertIn("Bash(hansa status:*)", cli.permissions(self.desk)["allow"])
         self.assertNotIn("Bash(hansa:*)", cli.permissions(self.desk)["allow"])
 
+    # -- hansa hide: the coordinator adds to what workers may not read; only the principal removes ----------------
     def test_two_lanes_held_for_the_same_reason_each_alert_once(self):
         from hansa import alert, run
         s = self.desk.settings()
@@ -239,6 +244,7 @@ class AlertTest(DeskCase):
     def test_outside_locked_refuses_push_preview_without_parsing(self):
         self.assert_outside_action_refused(*self.OUTSIDE_CLOSED_POSTS[2])
 
+    # -- releases (hansa release; hansa/release.py) --------------------------------------------------------------
     def test_release_push_destination_words_and_advice(self):
         destination = self.tmp / "outside.git"
         self.git_out("init", "--bare", "-q", str(destination))
@@ -296,6 +302,7 @@ class AlertTest(DeskCase):
         self.assertEqual(outside.push_branch('git push --repo public "$HANSA_RELEASE_COMMIT:refs/heads/preview"', "main"),
                          ("public", "preview"))
 
+    # -- free space: the floor, and what old tasks kept (hansa/disk.py) ----------------------------------------------
     def test_push_by_address_after_merge_does_not_hold_direct_commits_already_sent(self):
         from hansa import release
         destination = self.tmp / "delivery.git"
@@ -402,6 +409,7 @@ class AlertTest(DeskCase):
         r = release.get(self.desk, 2)
         self.assertEqual((r["state"], r["checked"], r["hits"][0]["where"]), ("forbidden", 1, "note.txt"))
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_header_says_how_many_alerts_the_hourly_limit_holds_and_until_when_in_both_languages(self):
         until = 1793000000
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(until))
@@ -418,6 +426,7 @@ class AlertTest(DeskCase):
                 [page] = self.interactive_header(language, alert_held=None)["snapshots"]
                 self.assertEqual(page["dot"], "muted")
 
+    # -- release targets (hansa lane target; hansa release L TARGET) ---------------------------------------------
     def test_documented_github_watch_retries_absent_runs_and_network_errors_for_the_pushed_commit(self):
         from hansa import release
         guide = (Path(__file__).resolve().parent.parent / "docs" / "releases.md").read_text()
@@ -556,6 +565,7 @@ else:
             self.assertNotIn("\x1b", shown)
             self.assertNotIn("next:", shown)
 
+    # -- the principal's alert command (hansa/alert.py) ------------------------------------------------------------
     def test_alert_channels_command_only_keeps_command_behavior(self):
         from hansa import alert
         out = self.alert_fake("sys.exit(7)\n")
@@ -2356,6 +2366,7 @@ else:
             self.assertTrue(release.answer(self.desk, rid, True, "", r["commit"], r["command"])["ok"])
             self.assertFalse(release.answer_by_code(self.desk, rid, True, code)["ok"])
 
+    # -- the one-time code of a release's alert --
     def test_duplicate_waiting_alerts_make_only_one_code_per_release_per_run(self):
         from hansa import alert, release
         out = self.alert_fake()
@@ -2591,6 +2602,7 @@ else:
         self.assertIn("(timed out after 0.5 s)", status)
         self.assertNotIn(f"after {alert.TIMEOUT} s", status)
 
+    # -- the coordinator alert: what hansa posts cannot reach the coordinator's session (alert.py, notify.Watch) ------
     def test_coordinator_status_polls_without_alerts_or_pending_work(self):
         for command in (False, True):
             with self.subTest(command=command):
@@ -3242,6 +3254,7 @@ else:
                 if not another:
                     self.assertIn("t0001 has waited for review for 3 min", alerts[1])
 
+    # -- the coordinator's turns end with API errors (notify.Turns) --------------------------------------------------
     def test_turns_failures_still_going_turn_min_after_they_began_alert_once(self):
         turns = self.turns_after_a_post()
         fail = lambda m, n: self.turn(self.T0 + m * 60, since=self.T0, last_ok=self.T0 - 200, fails=n)
@@ -3447,6 +3460,7 @@ else:
                 rec = self.turn(self.T0 + 3700, last_ok=self.T0 + 3650)
                 self.assertEqual(self.at_minutes(turns, rec, [62, 64], turn_min=0), [(64, "wait", [])])
 
+    # -- what an alert asks of the principal, who reads it on a phone in the alert language ---------------------------
     def test_alerts_send_a_session_of_the_desktop_app_back_to_the_app_not_to_hansa_up(self):
         from hansa import alert
         self.coordinator_desk("desktop")
