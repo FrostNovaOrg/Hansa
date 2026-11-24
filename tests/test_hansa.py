@@ -65688,7 +65688,7 @@ else:
         self.hansa("release", "a", "install")
         d = Dispatcher(self.desk)
         d.tick()
-        self.soon(lambda: stopped.exists())
+        self.soon(lambda: stopped.exists() and stopped.read_text().strip())  # away.py makes it empty, then writes
         ended = gone(stopped)
         d.tick()  # its round records what the command started
         self.assertTrue(release.get(self.desk, 1).get("started_procs"))
@@ -65702,7 +65702,7 @@ else:
         self.fixed_target("install", cmd)
         self.hansa("release", "a", "install")
         with unittest.mock.patch("hansa.release.SWEEP_GRACE", 1):
-            self.soon(lambda: d.tick() or done.exists())
+            self.soon(lambda: d.tick() or (done.exists() and done.read_text().strip()))
             ended = gone(done)
             r = self.settle_release(d, 2, timeout=20)
         self.assertEqual(r["state"], "done", r)
