@@ -19895,22 +19895,31 @@ def save():'''))
         d.tick()  # a round, so the server is seen to run
         run.write_try(self.desk, "a", {"id": "t0", "phase": "running", "asked": time.time(), "onto": old,
                                        "check": "echo checked here", "started": time.time()})
+        waiting_for_old_try = threading.Event()
         stop_serving = threading.Event()
+        real_await_try = cli._await_try
+
+        def await_try(desk, a, tid, other=False):
+            if other:
+                waiting_for_old_try.set()
+            return real_await_try(desk, a, tid, other=other)
 
         def serve():  # the try at the older commit passes; only then does the server run rounds again
-            time.sleep(0.4)
+            if not waiting_for_old_try.wait(60):
+                return
             run.write_try(self.desk, "a", {"id": "t0", "phase": "done", "ok": True, "onto": old, "steps": {}})
             while not stop_serving.is_set():
                 d.tick()
-                time.sleep(0.05)
+                stop_serving.wait(0.05)
         server = threading.Thread(target=serve)
-        server.start()
-        try:
-            code, said = self.lane_try("--at", tip[:8])
-        finally:
-            stop_serving.set()
-            server.join()
-            held.close()
+        with unittest.mock.patch.object(cli, "_await_try", await_try):
+            server.start()
+            try:
+                code, said = self.lane_try("--at", tip[:8])
+            finally:
+                stop_serving.set()
+                server.join()
+                held.close()
         self.assertEqual(code, 0, said)
         self.assertIn(f"a try of lane a is running at {old[:10]}, not the one asked for at {tip[:10]}; waiting for "
                       f"it to end, then trying at {tip[:10]}", said)
@@ -20851,19 +20860,18 @@ def save():'''))
 
     def test_a_cancel_during_setup_leaves_nothing_committed(self):
         s = self.desk.settings()
-        s["lanes"]["a"]["setup"] = "echo 'lock v2' >> README.md; sleep 5"
+        s["lanes"]["a"]["setup"] = "echo 'lock v2' >> README.md; sleep 30"
         self.assertEqual(self.desk.save_settings(s), [])
         tid = self.desk.new_task("Add hello.txt")
         (self.desk.raw_dir(tid) / "setup.log.done").touch()  # an earlier try's, left by a server that stopped
         d = Dispatcher(self.desk)
         d.tick()
         readme = self.desk.worktrees_dir / "a" / "README.md"
-        end = time.time() + 10
-        while "lock v2" not in readme.read_text() and time.time() < end:
-            time.sleep(0.1)
+        until(self, lambda: readme.is_file() and "lock v2" in readme.read_text(), desks=(self.desk,),
+              failure=lambda: f"setup did not write 'lock v2' to {readme}")
         with contextlib.redirect_stdout(io.StringIO()):
             main(["--desk", str(self.desk.root), "cancel", tid])
-        m = self.settle(d, tid, timeout=2)
+        m = self.settle(d, tid)
         self.assertEqual((m["state"], m["commits"], m["files"]), ("cancelled", 0, []), m)
 
     def test_keys_are_kept_out_of_task_texts_and_requests(self):
@@ -20894,13 +20902,19 @@ def save():'''))
     def test_a_second_server_waits_for_the_lock_by_the_clock_not_by_counting_sleeps(self):
         held = cli.hold_server_lock(self.desk)
         self.addCleanup(held.close)
-        real = time.sleep
-        with unittest.mock.patch.object(cli.time, "sleep", lambda s: real(s * 3)):  # as macOS overshoots short sleeps
-            t0 = time.monotonic()
+        elapsed = 0.0
+
+        def sleep(seconds):  # as macOS overshoots short sleeps
+            nonlocal elapsed
+            elapsed += 3 * seconds
+
+        clock = unittest.mock.Mock(wraps=time, monotonic=lambda: elapsed)
+        clock.sleep.side_effect = sleep
+        with unittest.mock.patch.object(cli, "time", clock):
             self.assertIsNone(cli.hold_server_lock(self.desk))
-            took = time.monotonic() - t0
-        self.assertGreaterEqual(took, cli.LOCK_WAIT)
-        self.assertLess(took, cli.LOCK_WAIT + 3)  # counting sleeps would take 6 s
+        self.assertGreaterEqual(elapsed, cli.LOCK_WAIT)
+        [seconds] = clock.sleep.call_args.args
+        self.assertLess(elapsed, cli.LOCK_WAIT + 3 * seconds)
 
     def test_a_server_on_a_port_another_holds_says_so_in_one_line(self):
         skip_unless_ports(self)
@@ -31624,22 +31638,34 @@ def save():'''))
         import hansa.desk as hdesk
         self.desk.event("first")
         released = []
-        with unittest.mock.patch.object(hdesk, "_old_lock_held_long", set()):
-            old = open(self.desk.events_path, "a+b")
+        lock_refused = threading.Event()
+
+        def sleep(seconds):  # event_log_lock pauses after it was refused the old lock
+            lock_refused.set()
+            time.sleep(seconds)
+
+        clock = unittest.mock.Mock(wraps=time, sleep=sleep)
+        with open(self.desk.events_path, "a+b") as old, \
+                unittest.mock.patch.object(hdesk, "_old_lock_held_long", set()), \
+                unittest.mock.patch.object(hdesk, "time", clock), \
+                unittest.mock.patch.object(hdesk, "OLD_LOG_LOCK_WAIT", 60):
             fcntl.flock(old, fcntl.LOCK_EX)  # an older hansa process, mid-line
 
             def release():
-                time.sleep(0.2)
-                old.write(b'{"event": "older"}\n')
-                old.flush()
-                released.append(time.monotonic())
-                fcntl.flock(old, fcntl.LOCK_UN)
-                old.close()
-            t = threading.Thread(target=release, daemon=True)
+                try:
+                    if lock_refused.wait(60):
+                        old.write(b'{"event": "older"}\n')
+                        old.flush()
+                        released.append(time.monotonic())
+                finally:
+                    fcntl.flock(old, fcntl.LOCK_UN)
+            t = threading.Thread(target=release)
             t.start()
-            self.desk.event("newer")
-            wrote = time.monotonic()
-            t.join(10)
+            try:
+                self.desk.event("newer")
+                wrote = time.monotonic()
+            finally:
+                t.join()
         self.assertTrue(released and wrote >= released[0])
         kinds = [json.loads(x)["event"] for x in self.desk.events_path.read_text().splitlines()]
         self.assertEqual(kinds[-2:], ["older", "newer"])
