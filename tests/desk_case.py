@@ -4167,27 +4167,6 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         return sh_out("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree,
                   *args, "-m", subject, cwd=self.repo).strip()
 
-    def changelog_task(self, report, title="Adds X", lane="a", start=None, **opts):
-        before = self.git_out("rev-parse", "HEAD")
-        base = start or before
-        head = self.changelog_commit(title, base)
-        merge = self.changelog_commit("Landing without a task id", before, head)
-        sh("git", "update-ref", "refs/heads/main", merge, cwd=self.repo)
-        tid = self.desk.new_task(title, lane=lane, base=base, head=head, **opts)
-        self.desk.update(tid, state="merged", merged=now(), merge_commit=merge,
-                         merge_repo=str(self.repo.resolve()), merge_base="main")
-        (self.desk.tasks_dir / tid / "result.md").write_text(report)
-        return tid
-
-    def changelog_release(self, commit, state="done", lane="a", target="default"):
-        from hansa import release
-        rs = release.releases(self.desk)
-        rid = len(rs) + 1
-        write_json(release.releases_file(self.desk), [*rs, {
-            "id": rid, "lane": lane, "target": target, "state": state,
-            "repo": str(self.repo.resolve()), "base": "main", "commit": commit}])
-        return rid
-
     def commit_in_repo(self, name, text, message=None):
         (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
         (self.repo / name).write_text(text)

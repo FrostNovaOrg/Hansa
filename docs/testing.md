@@ -50,11 +50,17 @@ the workflow's "Run the tests" step is `python3 tests/run_parallel.py --jobs 3
 --slowest 15`, with no names, so each job spreads the tests over 3 worker
 processes and ends with the 15 slowest. `WorkflowTest` pins that command and
 checks that it runs every module in `SUITES`. Each job keeps its 110-minute
-limit. `tests/test_menu.py`, `tests/test_doctor.py`, `tests/test_install.py`
-and the files in `tests/bench/` have no entry of their own: `tests.test_hansa`
-imports their test classes, so they run wherever it runs.
+limit. `tests/test_menu.py`, `tests/test_doctor.py`, `tests/test_install.py`,
+the files in `tests/bench/` and the subject files split out of
+`tests/test_hansa.py`, `tests/test_<subject>.py`, have no entry of their own:
+`tests.test_hansa` imports their test classes, so they run wherever it runs.
 `test_every_test_class_under_tests_is_in_those_suites` fails for a test class
 under `tests/` (or `contrib/codex/tests/`) that none of those modules reaches.
+A subject file's class inherits `DeskCase` (`tests/desk_case.py`) and its
+module imports `setUpModule` from `tests/kit.py`: unittest runs a module's
+`setUpModule` only for that module's tests.
+`test_every_module_with_a_desk_case_runs_the_kits_set_up_module` fails for a
+module that defines a `DeskCase` subclass without it.
 
 ## The coordinator's mod
 

@@ -21,8 +21,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.getcwd())  # like python -m unittest, including outside this checkout
 FIELDS = ("failures", "errors", "skipped", "expectedFailures", "unexpectedSuccesses")
 # What a run with no names runs, and GitHub's machines too (.github/workflows/tests.yml): hansa's tests (with the
-# modules tests.test_hansa imports: tests/test_menu.py, test_doctor.py, test_install.py and tests/bench/), its
-# push services', its documentation links, the coordinator's mod (claude plugin validate and test, tests/test_mod.py),
+# modules tests.test_hansa imports: tests/test_menu.py, test_doctor.py, test_install.py, tests/bench/, and the
+# subject files split out of it, tests/test_<subject>.py), its push services', its documentation links, the coordinator's mod (claude plugin validate and test, tests/test_mod.py),
 # then the optional Codex adapter's.
 SUITES = ("tests.test_hansa", "tests.test_push_services", "tests.test_docs", "tests.test_mod", "contrib.codex.tests")
 
