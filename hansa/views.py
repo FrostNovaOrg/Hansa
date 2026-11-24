@@ -1622,10 +1622,17 @@ def task_text_lines(desk: Desk, m: dict, full: bool = False) -> list:
     return out
 
 
+def read_report(f: Path, *, keep_cr: bool = False) -> str:
+    """Read a kept report, replacing invalid UTF-8 and preserving carriage returns when requested."""
+    if keep_cr:
+        return f.read_bytes().decode("utf-8", errors="replace")
+    return f.read_text(encoding="utf-8", errors="replace")
+
+
 def report_of(desk: Desk, tid: str) -> str:
     """The worker's report (tasks/ID/result.md), keys removed as it was kept; empty if there is none yet."""
     f = desk.tasks_dir / tid / "result.md"
-    return f.read_text(encoding="utf-8").strip() if f.exists() else ""
+    return read_report(f).strip() if f.exists() else ""
 
 
 def read_text(f: Path) -> str:
@@ -2078,7 +2085,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     if page_messages is None:
         # Keep a lone carriage return in the excerpt so the terminal can show it as an escape.
         result = d / "result.md"
-        report = (desk.redact(result.read_bytes().decode("utf-8")).replace("\r\n", "\n").strip(" \t\n")
+        report = (desk.redact(read_report(result, keep_cr=True)).replace("\r\n", "\n").strip(" \t\n")
                   if result.exists() else "")
     else:
         report = report_of(desk, tid)
