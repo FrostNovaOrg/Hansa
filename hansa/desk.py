@@ -90,10 +90,6 @@ PROJECT_INTRO = ("<!-- This project's own rules for the coordinator: how it buil
 # Past this, hansa status says the file is long: it is part of the conversation's first message, so every turn
 # rereads it. 8 KB is some 2,000 tokens, about the 200 lines Claude Code itself advises a memory file to stay under
 PROJECT_LONG = 8 * 1024
-# Settings only the principal saves, on the page: no command of the coordinator's changes them
-PRINCIPAL_ONLY = ("releases_without_asking", "release_forbidden", "release_forbidden_except", "release_mailboxes", "release_mailbox_allow",
-                  "release_direct", "alert", "alert_language", "alert_push", "coordinator_compact", "coordinator_alert", "desk_name",
-                  "settings_from_outside", "helpers_model", "helpers_effort")
 # The entries of workers_may_not_read the coordinator added (hansa hide), each with who and when: {entry: {by, at}}.
 # An entry without one is the principal's, saved on the page. The coordinator only adds; the principal removes
 HIDDEN_BY = "workers_may_not_read_added"
@@ -311,69 +307,90 @@ COORDINATOR_ALERT_WHAT = {"no_session_min": "the minutes before an alert that no
                                       "turns"}
 
 
+DEFAULT_COOL_MINUTES = 30
+DEFAULT_DISK_FLOOR = 10  # GB
+DEFAULT_MEMORY_FLOOR = 2  # GB
+MAX_FLOOR = 100000  # GB: a floor past this is a typo
+_NO_DEFAULT = object()
+
+
+@dataclass(frozen=True)
+class SettingSpec:
+    saved_by: str
+    default: object = _NO_DEFAULT
+    limits: tuple[int, int] | None = None
+    restriction_order: int = 0
+
+
+# Table order is the order written for a new desk. The restriction order preserves the order of the
+# principal-only refusals and the coordinator-only tuple. "either" means neither restriction applies.
+SETTING_SPECS = {
+    "version": SettingSpec("either", 1),
+    # A blank display name uses the last two folders.
+    "desk_name": SettingSpec("principal", "", restriction_order=12),
+    # Whether a request from outside this machine may save settings and keys. See web.from_outside for how the
+    # server checks the Host and proxy headers.
+    "settings_from_outside": SettingSpec("principal", False, restriction_order=13),
+    "concurrency": SettingSpec("coordinator", 1, limits=(1, 8), restriction_order=2),
+    # GB of free space or available memory under which hansa serve starts nothing new. Zero turns the floor off.
+    "disk_floor": SettingSpec("coordinator", DEFAULT_DISK_FLOOR, limits=(0, MAX_FLOOR), restriction_order=3),
+    "memory_floor": SettingSpec("coordinator", DEFAULT_MEMORY_FLOOR, limits=(0, MAX_FLOOR), restriction_order=4),
+    "bench": SettingSpec("coordinator", {"enabled": False, "generation": 0, "build": "absent", "recipe": "",
+                                         "acceptance": None, "failure": ""}, restriction_order=5),
+    "cool_minutes": SettingSpec("either", DEFAULT_COOL_MINUTES, limits=(1, 1440)),
+    "coordinator": SettingSpec("either", {"provider": "claude", "model": "opus", "effort": "max"}),
+    # hansa coordinator writes this model into the scout, reviewer and operator definitions at its start.
+    # An empty value uses the coordinator's model.
+    "helpers_model": SettingSpec("principal", "", restriction_order=14),
+    # Empty keeps each helper's shipped effort. A choice applies to all three at the coordinator's next start.
+    "helpers_effort": SettingSpec("principal", "", restriction_order=15),
+    "coordinator_compact": SettingSpec("principal", COMPACT_DEFAULTS, restriction_order=10),
+    "coordinator_alert": SettingSpec("principal", COORDINATOR_ALERT, restriction_order=11),
+    "providers": SettingSpec("either", {
+        "claude": {"kind": "subscription", "model": "opus", "effort": "", "config_dir": ""},
+    }),
+    "lanes": SettingSpec("coordinator", {}, restriction_order=1),
+    # Additional paths no worker, verifier, setup, check or coordinator run may read. The coordinator can add
+    # entries with hansa hide. The page can add or remove entries and retains their recorded authorship.
+    "workers_may_not_read": SettingSpec("either", []),
+    HIDDEN_BY: SettingSpec("either"),
+    # Release targets that go out without the principal's yes, recorded as the page saved them. A target that
+    # no longer matches that record waits for the yes. Empty means every release waits for the yes.
+    "releases_without_asking": SettingSpec("principal", [], restriction_order=1),
+    # Record direct base commits or require a reason and the principal's yes, even for a ticked target.
+    "release_direct": SettingSpec("principal", "record", restriction_order=6),
+    # Words or phrases no release may send out, matched without regard to case. A hit in added lines, file
+    # names, commit messages or identities refuses the release. A hit in a task title refuses hansa add, and a
+    # hit in what a task's merge would bring in refuses the merge.
+    "release_forbidden": SettingSpec("principal", [], restriction_order=2),
+    "release_forbidden_except": SettingSpec("principal", [], restriction_order=3),
+    # Every added line's mailboxes need example domains or the allowlist.
+    "release_mailboxes": SettingSpec("principal", False, restriction_order=4),
+    "release_mailbox_allow": SettingSpec("principal", [], restriction_order=5),
+    # The command hansa runs when something waits for the principal (hansa/alert.py), with when the page saved
+    # it. Empty means no alerts.
+    "alert": SettingSpec("principal", {"command": ""}, restriction_order=7),
+    "alert_language": SettingSpec("principal", restriction_order=8),
+    # Push metadata only. Addresses and extra credentials live under secrets/.
+    "alert_push": SettingSpec("principal", [], restriction_order=9),
+    # US dollars per million tokens. Cache prices default to the usual multiples of the input price when left out.
+    "prices": SettingSpec("either", {
+        "claude-haiku-4-5": {"in": 1, "out": 5},
+        "claude-opus-5": {"in": 5, "out": 25},
+    }),
+}
+
+
+def settings_saved_only_by(role: str) -> tuple[str, ...]:
+    names = (name for name, spec in SETTING_SPECS.items() if spec.saved_by == role)
+    return tuple(sorted(names, key=lambda name: SETTING_SPECS[name].restriction_order))
+
+
+PRINCIPAL_ONLY = settings_saved_only_by("principal")
+
+
 def default_settings() -> dict:
-    return {
-        "version": 1,
-        "desk_name": "",  # the principal's display name, on the page; blank uses the last two folders
-        # Whether a request to the page from outside this machine (a Host that is no loopback name, or a proxy's
-        # headers: web.from_outside) may save settings and keys. The principal's, on the page; off: only this
-        # machine's own address (the SSH tunnel) changes them
-        "settings_from_outside": False,
-        "concurrency": 1,
-        # GB of free space under which hansa serve starts nothing new (hansa/disk.py); 0: off. The coordinator's
-        # (hansa disk-floor), as concurrency is
-        "disk_floor": 10,
-        "memory_floor": 2,  # GB available to new work; coordinator's (hansa memory-floor); 0: off
-        "bench": {"enabled": False, "generation": 0, "build": "absent", "recipe": "",
-                  "acceptance": None, "failure": ""},
-        "cool_minutes": 30,
-        "coordinator": {"provider": "claude", "model": "opus", "effort": "max"},
-        # The model of the coordinator's helpers (scout, reviewer, operator): hansa coordinator writes it into their
-        # definitions at its start. The principal's, on the page; empty: the coordinator's model
-        "helpers_model": "",
-        # Empty keeps each helper's shipped effort. A choice applies to all three at the coordinator's next start.
-        "helpers_effort": "",
-        # When the coordinator's session compacts (COMPACT_DEFAULTS). The principal's, on the page
-        "coordinator_compact": dict(COMPACT_DEFAULTS),
-        # When the principal is alerted that the coordinator's session cannot be reached (COORDINATOR_ALERT). The
-        # principal's, on the page
-        "coordinator_alert": dict(COORDINATOR_ALERT),
-        "providers": {
-            "claude": {"kind": "subscription", "model": "opus", "effort": "", "config_dir": ""},
-        },
-        "lanes": {},
-        # Folders and files no worker, verifier, setup or check may read, besides what hansa always keeps from
-        # them (desk.HOME_SECRETS and the like): full paths, a machine's own folders of keys, say. Read is
-        # denied there to every Claude Code run hansa starts, the coordinator too. The principal's, on the page.
-        "workers_may_not_read": [],
-        # Release targets whose releases (hansa release) go out without the principal's yes on the page: each one as
-        # the page saved it, {lane, target, repo, base, command, after} (target "": the lane's unnamed one, its
-        # release command; after: the target it must follow, "" for none); a target that no longer has that
-        # repository, base branch, command and after waits for the yes. The principal's, on the page; empty: every
-        # release waits for the yes.
-        "releases_without_asking": [],
-        # Direct base commits: record them, or require a reason and the principal's yes, even for a ticked target.
-        "release_direct": "record",
-        # Words or phrases no release may send out (any case): a hit in the lines the outgoing commits add, the
-        # files they name, their messages or identities refuses the release; one in a task's title refuses hansa
-        # add, and one in what a task's merge would bring in refuses the merge. The principal's, on the page.
-        "release_forbidden": [],
-        "release_forbidden_except": [],
-        # Every added line's mailboxes need example domains or the allowlist. The principal's, on the page.
-        "release_mailboxes": False,
-        "release_mailbox_allow": [],
-        # The command hansa runs when something waits for the principal (hansa/alert.py), with when the page saved
-        # it. The principal's, on the page; empty: no alerts.
-        "alert": {"command": ""},
-        # Push metadata only; addresses and extra credentials live under secrets/.
-        "alert_push": [],
-        # US dollars per million tokens. Cache prices default to the usual
-        # multiples of the input price when left out.
-        "prices": {
-            "claude-haiku-4-5": {"in": 1, "out": 5},
-            "claude-opus-5": {"in": 5, "out": 25},
-        },
-    }
+    return {name: copy.deepcopy(spec.default) for name, spec in SETTING_SPECS.items() if spec.default is not _NO_DEFAULT}
 
 
 def compact_settings(s: dict) -> dict:
@@ -1009,17 +1026,13 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
     s = current_settings(s)
     original_key = mailbox_settings(s)
     mailbox_key = mailbox_key or original_key
-    known = {"version", "concurrency", "disk_floor", "memory_floor", "cool_minutes", "coordinator", "providers", "lanes", "prices",
-             "workers_may_not_read", HIDDEN_BY, "releases_without_asking",
-             "release_forbidden", "release_forbidden_except", "release_mailboxes", "release_mailbox_allow", "release_direct", "alert", "coordinator_compact",
-             "coordinator_alert", "alert_language", "alert_push", "bench", "desk_name", "settings_from_outside",
-             "helpers_model", "helpers_effort"}
-    p += [f"unknown setting: {k}" for k in s if k not in known]
+    p += [f"unknown setting: {k}" for k in s if k not in SETTING_SPECS]
     name_problem = desk_name_problem(s.get("desk_name", ""))
     if name_problem:
         p.append(name_problem)
-    bench = s.get("bench", default_settings()["bench"])
-    if (not isinstance(bench, dict) or set(bench) != set(default_settings()["bench"])
+    bench_default = SETTING_SPECS["bench"].default
+    bench = s.get("bench", bench_default)
+    if (not isinstance(bench, dict) or set(bench) != set(bench_default)
             or type(bench["enabled"]) is not bool or type(bench["generation"]) is not int
             or bench["generation"] < 0 or bench["build"] not in ("absent", "building", "ready", "failed")
             or not all(isinstance(bench[k], str) for k in ("recipe", "failure"))
@@ -1131,17 +1144,21 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
                               f"{COORDINATOR_ALERT_MOST}, not {json.dumps(v)}", "whole_number",
                               field=k, min=0, max=COORDINATOR_ALERT_MOST) for k, v in ca.items()
               if not _is_int(v, 0, COORDINATOR_ALERT_MOST)]
-    if not _is_int(s.get("concurrency"), 1, 8):
-        p.append(SettingsProblem("concurrency must be a whole number from 1 to 8", "whole_number",
-                                 field="concurrency", min=1, max=8))
-    for key, default in (("disk_floor", 10), ("memory_floor", 2)):
-        fl = s.get(key, default)
-        if not isinstance(fl, (int, float)) or isinstance(fl, bool) or not 0 <= fl <= 100000 or fl != fl:
-            p.append(SettingsProblem(f"{key} must be a number of GB from 0 (off) to 100000", "gb_number",
-                                     field=key, min=0, max=100000))
-    if not _is_int(s.get("cool_minutes"), 1, 1440):
-        p.append(SettingsProblem("cool_minutes must be a whole number from 1 to 1440", "whole_number",
-                                 field="cool_minutes", min=1, max=1440))
+    lo, hi = SETTING_SPECS["concurrency"].limits
+    if not _is_int(s.get("concurrency"), lo, hi):
+        p.append(SettingsProblem(f"concurrency must be a whole number from {lo} to {hi}", "whole_number",
+                                 field="concurrency", min=lo, max=hi))
+    for key in ("disk_floor", "memory_floor"):
+        spec = SETTING_SPECS[key]
+        lo, hi = spec.limits
+        fl = s.get(key, spec.default)
+        if not isinstance(fl, (int, float)) or isinstance(fl, bool) or not lo <= fl <= hi or fl != fl:
+            p.append(SettingsProblem(f"{key} must be a number of GB from {lo} (off) to {hi}", "gb_number",
+                                     field=key, min=lo, max=hi))
+    lo, hi = SETTING_SPECS["cool_minutes"].limits
+    if not _is_int(s.get("cool_minutes"), lo, hi):
+        p.append(SettingsProblem(f"cool_minutes must be a whole number from {lo} to {hi}", "whole_number",
+                                 field="cool_minutes", min=lo, max=hi))
 
     provs = s.get("providers")
     if not isinstance(provs, dict) or not provs:
@@ -4411,7 +4428,7 @@ def public_settings(desk: Desk) -> dict:
         problems.append(problem)
     for entry in alert_push.entries(s):
         entry["name"] = desk.redact(entry.get("name", ""))
-    return {"settings": s, "settings_defaults": {"cool_minutes": default_settings()["cool_minutes"],
+    return {"settings": s, "settings_defaults": {"cool_minutes": DEFAULT_COOL_MINUTES,
                                                "coordinator_compact": dict(COMPACT_DEFAULTS),
                                                "coordinator_alert": dict(COORDINATOR_ALERT),
                                                "codex": {k: copy.deepcopy(v) for k, v in CODEX_FIELDS.items()

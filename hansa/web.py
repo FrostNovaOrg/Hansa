@@ -26,7 +26,7 @@ import urllib.parse
 from pathlib import Path
 
 from . import alert, cost, disk, gaps, goals, history, notes, pictures, release, views
-from .desk import Desk, KeyScrubError, SettingsError, event_record, lane_warnings, public_settings, read_json
+from .desk import Desk, KeyScrubError, SettingsError, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
 from .run import check_provider
 
 UI = Path(__file__).with_name("ui.html")
@@ -151,8 +151,7 @@ def from_outside(headers) -> bool:
         return True
 
 
-# The coordinator sets these (hansa lane, hansa concurrency, hansa disk-floor, hansa memory-floor).
-NOT_FROM_PAGE = ("lanes", "concurrency", "disk_floor", "memory_floor", "bench")
+NOT_FROM_PAGE = settings_saved_only_by("coordinator")
 
 
 def _save_settings(desk: Desk, body: dict) -> dict:

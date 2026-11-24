@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
-                   LANE_FIELD_SPECS, LANE_MERGE_BATCH,
+                   DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
 from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
@@ -1200,7 +1200,7 @@ def status(desk: Desk) -> dict:
                                     if lane_occupied(m) and occupied_lane(m) == n), "")}
                   for n, ln in sorted(s["lanes"].items())],
         "providers": [{"name": n, "kind": p["kind"], "model": p["model"], "effort": p.get("effort", ""),
-                       "rest_minutes": s.get("cool_minutes", 30),
+                       "rest_minutes": s.get("cool_minutes", DEFAULT_COOL_MINUTES),
                        "credit_since": pst.get(n, {}).get("credit_since", 0),
                        "credit_plan": pst.get(n, {}).get("credit_plan", "") if pst.get(n, {}).get("credit_since") else "",
                        "model_since": pst.get(n, {}).get("model_since", 0),
@@ -2681,7 +2681,7 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             *([f"  its connection is also used by: {', '.join(users)} (each with its own model and effort)"]
               if users else []),
             f"  rest after a usage limit: until the reset time the error gives, and a minute; else "
-            f"{s.get('cool_minutes', 30)} minutes"
+            f"{s.get('cool_minutes', DEFAULT_COOL_MINUTES)} minutes"
             + " (the desk's cool_minutes)",
             *access,
             *([f"  {name} reaches Codex the old way; choosing the kind Codex for it on the page replaces the made-up "
