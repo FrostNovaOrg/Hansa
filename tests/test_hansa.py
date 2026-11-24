@@ -5671,7 +5671,7 @@ class CoordinatorUpTest(unittest.TestCase):
         self.launched = {"env": started["env"], "said": " ".join(said.getvalue().split())}
         return started["argv"]
 
-    def test_the_launcher_gives_its_session_hansas_status_line_and_nothing_else_of_the_mod(self):
+    def test_the_launcher_gives_its_session_hansas_status_line_and_idle_compaction_and_nothing_else_of_the_mod(self):
         from hansa import up
         # Account selection and ancestor permissions have tests of their own; make this copy in our own folder.
         with unittest.mock.patch.object(plugin, "home", return_value=self.tmp / "mod"), \
@@ -5683,12 +5683,19 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertTrue(copy.is_dir())
         self.assertEqual(words[:3], ["claude", "--plugin-dir", str(copy)])  # for this start only
         env = {k: v for k, v in self.launched["env"].items() if k.startswith("HANSA_MOD")}
-        # the line alone: no settings file for idle compaction and no window for the daily clear, not even an outer
-        # session's
+        # the line, and the desk's own settings file, where the mod reads idle_at, as hansa coordinator gives it (not
+        # an outer session's); no window for the daily clear, not even an outer session's
         self.assertEqual(env, {"HANSA_MOD_SUMMARY": str(self.desk.root / "statusline.json"),
                                "HANSA_MOD_DESK": "/".join(self.desk.root.parts[-2:]), "HANSA_MOD_LANGUAGE": "en",
-                               "HANSA_MOD_EFFORT": "high", "HANSA_MOD_LINE_ONLY": "1"})
+                               "HANSA_MOD_EFFORT": "high", "HANSA_MOD_LINE_ONLY": "1",
+                               "HANSA_MOD_SETTINGS": str(self.desk.settings_path)})
         self.assertNotIn("did not", self.launched["said"])
+        # the record says the mod was given, and hansa status says what the session has
+        self.assertIs(up.read_coordinator(self.desk)["mod"], True)
+        line = plugin.status_line(plugin.status(self.desk))
+        self.assertIn("hansa up started", line)
+        self.assertIn("compaction when idle, at the desk's idle_at", line)
+        self.assertIn("it has no daily clear", line)
         # what it did before stays: the deny rules, the turn hooks, and the record without the mod's folder
         rules = cli.launch_rules(self.desk, str(self.tmp))
         self.assertEqual(words[words.index("--disallowedTools") + 1:words.index("--settings")], rules)
@@ -5707,9 +5714,27 @@ class CoordinatorUpTest(unittest.TestCase):
             self.assertNotIn("--plugin-dir", words)
             self.assertEqual(list(folder.glob("plugin*")), [copy])
             self.assertFalse([k for k in self.launched["env"] if k.startswith("HANSA_MOD")])
+            self.assertNotIn("mod", up.read_coordinator(self.desk))  # nor does its record, nor hansa status, say so
+            self.assertIn("the page's compaction setting does not reach it",
+                          plugin.status_line(plugin.status(self.desk)))
             self.assertEqual(self.launched["said"],
                              f"hansa: hansa did not load the coordinator's mod, because {says}. More: hansa help inbox")
             self.assertEqual(words[words.index("--disallowedTools") + 1:words.index("--settings")], rules)
+
+    def test_hansa_notify_on_in_the_launchers_session_keeps_that_it_has_the_mod(self):
+        from hansa import up
+        folder = str(self.own_folder())
+        me = {"pid": os.getpid(), "start": hansa.run.proc_start(os.getpid())}
+        with unittest.mock.patch.object(plugin, "home", return_value=self.tmp / "mod"), \
+                unittest.mock.patch.object(plugin, "folder_problem", return_value=""):
+            first = self.launch("claude", "--name", "desk b", version="2.1.306")
+        self.assertIs(up.read_coordinator(self.desk)["mod"], True)
+        said, rec, _ = self.notify_on(first, folder, me)  # in that session: still the mod's
+        self.assertIs(rec["mod"], True)
+        self.assertIn("hansa up started", plugin.status_line(plugin.status(self.desk)))
+        said, rec, _ = self.notify_on(["claude"], folder)  # in another session: no mod
+        self.assertNotIn("mod", rec)
+        self.assertIn("recorded with hansa notify on", plugin.status_line(plugin.status(self.desk)))
 
     def test_a_session_started_recorded_again_and_started_again_carries_one_copy_of_the_hooks(self):
         from hansa import up
@@ -61865,6 +61890,39 @@ else if (ask === "task-steps")'''))
         self.start_with_mod()
         self.assertIn("the mod reads it", views.status(self.desk)["compact_line"])
 
+    def test_hansa_status_says_which_part_of_the_mod_each_kind_of_session_has(self):
+        """Started by hansa coordinator; by hansa up's launcher with the mod; recorded with hansa notify on."""
+        from hansa import up
+        self.start_with_mod("--clear-daily", "04-09")
+        printed = " ".join(self.hansa("status").split())
+        self.assertIn("hansa loaded the coordinator's mod", printed)
+        self.assertIn("the mod reads it", printed)  # the desk's idle_at
+        self.assertNotIn("outside hansa coordinator", printed)
+        sess = {"pid": 12345, "start": "other-session"}
+        self.assertEqual(up.record_session(self.desk, sess, ["claude"], str(self.desk.root), [], mod=True), "")
+        printed = " ".join(self.hansa("status").split())
+        self.assertIn("which hansa up started, works as it is", printed)
+        self.assertIn("compaction when idle, at the desk's idle_at", printed)
+        self.assertIn("it has no daily clear", printed)
+        self.assertNotIn("does not reach it", printed)
+        self.assertNotIn("hansa loaded the coordinator's mod", printed)
+        self.assertNotIn("daily clear 04-09", printed)
+        if shutil.which("node"):
+            status = views.status(self.desk)
+            for language, words in (("en", ("hansa up started", "idle_at", "no daily clear")),
+                                    ("zh", ("由 hansa up 启动", "空闲压缩阈值", "没有每日清空"))):
+                [page] = self.page_header("notify-status", status, language)
+                for w in words:
+                    self.assertIn(w, page["text"], language)
+                self.assertNotIn("管不到它", page["text"])
+        self.assertEqual(up.record_session(self.desk, sess, ["claude"], str(self.desk.root)), "")
+        printed = " ".join(self.hansa("status").split())
+        self.assertIn("recorded with hansa notify on, works as it is", printed)
+        self.assertIn("the coordinator's mod (which compacts the session when it is idle) and the daily clear are "
+                      "not in it", printed)
+        self.assertIn("the page's compaction setting does not reach it", printed)
+        self.assertNotIn("hansa up started", printed)
+
     def test_notify_session_replaces_old_coordinator_mod_and_daily_clear_status(self):
         from hansa import up
         self.start_with_mod("--clear-daily", "04-09")
@@ -61881,7 +61939,8 @@ else if (ask === "task-steps")'''))
             # a plain fact first, then what is not in it, then how to have it
             said = [line.index(x) for x in ("works as it is", "nothing needs doing", "outside hansa coordinator",
                                             "coordinator's mod", "compacts the session when it is idle",
-                                            "daily clear are not in it", "hansa's status line is",
+                                            "daily clear are not in it",
+                                            "the page's compaction setting does not reach it",
                                             "start the session with hansa coordinator")]
             self.assertEqual(said, sorted(said), line)
             self.assertIn(status["mod_line"], printed)
@@ -61892,7 +61951,7 @@ else if (ask === "task-steps")'''))
                 for language, words in (("en", ("works as it is", "nothing needs doing", "daily clear",
                                                  "start the session with hansa coordinator")),
                                         ("zh", ("协调员会话照常工作", "无需处理", "协调员的 mod", "空闲时", "每日清空",
-                                                "状态行", "用 hansa coordinator 启动协调员会话"))):
+                                                "页面上的压缩设置也管不到它", "用 hansa coordinator 启动协调员会话"))):
                     [page] = self.page_header("notify-status", status, language)
                     said = [page["text"].index(w) for w in words]
                     self.assertEqual(said, sorted(said), page["text"])
@@ -74016,7 +74075,7 @@ class PageLanguageTest(unittest.TestCase):
     const run = code => vm.runInContext(code, ctx);
     await run('show("cost")');
     console.log(JSON.stringify({ahead:run('T.mcQueuedAhead({id:"t123", lane:"b"})'), soon:run("T.mcQueuedSoon"),
-      outside:run("T.modOutside"), cost:ids["#tab-cost"].textContent,
+      outside:run("T.modOutside"), launched:run("T.modLaunched"), cost:ids["#tab-cost"].textContent,
       texts:run(`Object.values(T).filter(v => typeof v === "string").concat([
         T.releaseChecked(2, 1), T.waitReasons.after_lane({lane:"a", base:"main", repo:"repo"}),
         T.waitReasons.after({dependencies:[{task:"t1", latest:"t1", held:true, state:"elsewhere"}]}),
@@ -74041,8 +74100,11 @@ class PageLanguageTest(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertNotIn(extra, shown[key])
         with self.subTest(key="modOutside"):
-            for word in ("hansa up", "状态行"):
-                self.assertIn(word, shown["outside"])
+            self.assertIn("页面上的压缩设置也管不到它", shown["outside"])
+            self.assertNotIn("状态行", shown["outside"])
+        with self.subTest(key="modLaunched"):
+            for word in ("hansa up", "状态行", "空闲压缩阈值", "没有每日清空"):
+                self.assertIn(word, shown["launched"])
         with self.subTest(key="coordinatorUncounted"):
             self.assertIn("另一用户", shown["cost"])
             self.assertNotIn("以  身份", shown["cost"])

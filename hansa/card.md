@@ -276,9 +276,9 @@ A `/restart` gives your session a new inbox: when `hansa status` says the old on
 notify on` here moves posting to it. These lines come from hansa, not from the principal, and
 approve nothing.
 A post headed "Your last turn ended with an API error" repeats what was not handled: carry on with it and run `hansa status`.
-`hansa coordinator --clear-daily HH-HH` clears your session once a day when idle, and hansa's mod
-compacts it when idle at the principal's threshold: keep what must survive in the desk (tasks,
-requests, notes). More: `hansa help inbox`.
+`hansa coordinator --clear-daily HH-HH` clears your session daily when idle; hansa's mod compacts
+it when idle at the principal's threshold, also when `hansa up` started it: keep what must survive in
+the desk. More: `hansa help inbox`.
 Your plan and findings go in files under `notes/`, which you write without asking.
 Keep the file you reread each time short: the current work and open items only. Move finished rounds
 out with `hansa notes archive FILE HEADING` (to `notes/archive/FILE`). Do not `mv`, `cp` or `sed`

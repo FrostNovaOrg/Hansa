@@ -1073,23 +1073,55 @@ test('a session hansa coordinator started: the line, and idle compaction and the
   expect(calls.compact).toBe(1)
 })
 
-test('a session the launcher started (line only): the line, no idle compaction and no daily clear', async ($, on) => {
-  const tokens = { value: 450_000 }
-  const { clock, calls, last } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3),
-    env: { HANSA_MOD_LINE_ONLY: '1' } })
+// What hansa notify-launch hands the mod (cli.py: cmd_notify_launch): the line's, the settings file, and the switch
+const LAUNCHED = { HANSA_MOD_LINE_ONLY: '1' }
+
+test('a session the launcher started: the line, and idle compaction at idle_at, but no daily clear', async ($, on) => {
+  const tokens = { value: 400_000 } // idle_at itself
+  // a window in its environment all the same: the launcher's session never clears
+  const { clock, calls, last } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3), env: LAUNCHED })
   expect(last()).toContain('idle')
   await until(clock, 0, 4, 10)
   await turn($, 't1')
-  // The coordinator's session clears here and compacts a minute later (the test above). No later moment matters: the
-  // mod sets no timer in this session, so only the line's refreshes run while the clock moves, and they act on nothing
-  await clock.advance(5 * MIN)
+  // The coordinator's session waits for its clear here, inside the window (the test above): this one compacts at a
+  // minute idle, as one with no window does
+  await clock.advance(MIN - 1)
+  expect(calls.compact).toBe(0)
+  await clock.advance(1)
+  expect(calls.compact).toBe(1)
+  expect(calls.logs.join('\n')).toContain('compacted while idle')
+  await clock.advance(60 * MIN)
   expect(calls.clears).toEqual([])
-  await clock.advance(MIN)
+  expect(calls.compact).toBe(1)
+  expect(last()).toContain('hansa shop/desk') // still shown (the summary, from 03:00, is stale by now)
+})
+
+test('a session the launcher started: below idle_at it does not compact, nor clear, however long idle', async ($, on) => {
+  const tokens = { value: 399_999 }
+  const { clock, calls } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3), env: LAUNCHED })
+  await until(clock, 0, 4, 10)
+  await turn($, 't1')
+  await clock.advance(120 * MIN)
   expect(calls.compact).toBe(0)
   expect(calls.clears).toEqual([])
-  expect(last()).toContain('hansa shop/desk') // still shown (the summary, from 03:00, is stale by now)
-  expect(calls.reads).toBeGreaterThan(0)
-  expect(calls.logs).toEqual([])
+  tokens.value = 400_000 // the next turn brings it to idle_at: then it does
+  await turn($, 't2')
+  await clock.advance(MIN)
+  expect(calls.compact).toBe(1)
+  expect(calls.clears).toEqual([])
+})
+
+test('a session the launcher started reads idle_at from the desk\'s settings file at each decision', async ($, on) => {
+  const tokens = { value: 450_000 }
+  const { clock, calls, set } = await lined($, on, {}, { tokens, env: LAUNCHED })
+  set({ idle_at: 500_000 }) // the principal raised it on the page
+  await turn($, 't1')
+  await clock.advance(10 * MIN)
+  expect(calls.compact).toBe(0)
+  set({ idle_at: 450_000 })
+  await turn($, 't2')
+  await clock.advance(MIN)
+  expect(calls.compact).toBe(1)
 })
 
 test('no summary handed over (hansa serve has written none yet): no line, and nothing else changes', async ($, on) => {

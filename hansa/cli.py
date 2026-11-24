@@ -2214,18 +2214,20 @@ def cmd_notify_launch(a):
     # the Stop and StopFailure hooks that record how its turns end; none when its words give a --settings of their
     # own (not merged), and left out of what hansa notify on records, as the rules are
     settings = None if up.has_settings(a.rest[1:]) else json.dumps({"hooks": turn_hooks(desk, os.getpid())})
+    # hansa's status line and idle compaction at the desk's idle_at, and nothing else of the mod (no daily clear),
+    # for this start only; preparing it never stops the session, and what it did not do is said in one line
+    mod = plugin.plan(desk, claude)  # a copy only on a Claude Code new enough for the mod (plugin.MOD_NEEDS)
+    shown = mod["on"]
+    # the record says the mod was given, so hansa status says what this session has
     unrecorded = up.record_session(desk, {"pid": os.getpid(), "start": proc_start(os.getpid())}, a.rest, os.getcwd(),
-                                   rules, settings)
+                                   rules, settings, mod=shown)
     if unrecorded:
         print(f"hansa: hansa up will not start this session again after a restart: {unrecorded}; nothing was "
               "recorded", file=sys.stderr)
     words = up.with_rules(a.rest[1:], rules)
-    # hansa's status line and nothing else of the mod (no idle compaction, no daily clear), for this start only;
-    # preparing it never stops the session, and what it did not do is said in one line
     env = {k: v for k, v in os.environ.items() if not k.startswith("HANSA_MOD_")}
-    mod = plugin.plan(desk, claude)  # a copy only on a Claude Code new enough for the mod (plugin.MOD_NEEDS)
-    shown = mod["on"]
     if shown:
+        env["HANSA_MOD_SETTINGS"] = str(desk.settings_path)  # idle_at, read at each decision, as hansa coordinator's
         env.update(plugin.line_env(desk, plugin.given_effort(a.rest[1:]), desk.settings().get("alert_language"),
                                    only=True))
     for line in [plugin.left_text(mod)] + plugin.mod_lines(mod):
