@@ -17,7 +17,7 @@
 # run them.
 # Tool versions and the upgrade checks are recorded in docs/sandbox.md, under Tools and upgrades.
 # The tests a sandboxed run cannot run are the ones that call skip_in_sandbox or skip_unless_ports
-# (tests/test_hansa.py): they listen on the loopback, make a Unix socket or run the real srt. Unlike a sandboxed
+# (tests/kit.py): they listen on the loopback, make a Unix socket or run the real srt. Unlike a sandboxed
 # run, ports on the loopback work here, on Ubuntu and on macOS, so the tests that serve the web page run too;
 # HANSA_TESTS_NEED_PORTS makes them fail rather than skip if not. So do Unix sockets, which srt on Linux refuses:
 # HANSA_TESTS_NEED_UNIX_SOCKETS makes the tests that make one fail rather than skip too. Every job sets both, and

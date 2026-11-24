@@ -1854,7 +1854,7 @@ class ForkedSession(str):
     """The session id of a follow-up that went on in its parent's conversation (continuation), with the uuids of
     the rows its record copied from the parent's: Claude Code's forked record begins with copies of the parent's
     user and assistant rows, under their uuids there, relabelled with the new session (FORK_FACTS 1 in
-    tests/test_hansa.py). Every reading of a record (_rows, _record) leaves those rows out, so what hansa reads of
+    tests/kit.py). Every reading of a record (_rows, _record) leaves those rows out, so what hansa reads of
     the follow-up's record (tokens, replies, notes, leftovers, sandbox failures) is its own only."""
     copied: frozenset = frozenset()
 
@@ -5717,7 +5717,7 @@ def continued_usage(desk: Desk, tid: str, run: dict, before: dict, home, sid: st
     """A continued run's own tokens (resume, wrap_up): the session record's rows after it began (rows); when
     those carry no counts, its answer's, less the part before it (`before`) where the answer holds that part:
     a resumed call's modelUsage and total_cost_usd cover the whole conversation, earlier calls included (RESUME_FACTS 2
-    in tests/test_hansa.py), while what Claude Code restores of a stopped call's totals is not known."""
+    in tests/kit.py), while what Claude Code restores of a stopped call's totals is not known."""
     forked = isinstance(sid, ForkedSession)  # its record, less the parent's rows, is its own from its first row
     own = read_detail(desk, tid, "usage", {}, usage_from_record, home, sid, rows) \
         if home is not None and (rows or forked) else {}

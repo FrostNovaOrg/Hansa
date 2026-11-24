@@ -27,7 +27,7 @@ from hansa.desk import Desk, desks_file, write_json
 
 def skip_in_sandbox(test, why):
     # Import after test_hansa has loaded this class into the lane's test entry point.
-    from tests.test_hansa import skip_in_sandbox as skip
+    from tests.kit import skip_in_sandbox as skip
     skip(test, why)
 
 
