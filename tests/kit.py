@@ -205,7 +205,7 @@ def until(test, what, timeout=120, *, every=0.1, tick=None, desks=(), failure=No
 
 
 def patch_for_this_thread(target, name, action):
-    """Patch target.name for the calling thread only, as DeskTest.patch_sleeps does for the time module's sleep: this
+    """Patch target.name for the calling thread only, as DeskCase.patch_sleeps does for the time module's sleep: this
     thread's calls go to action and are recorded (their arguments), while another thread of this process — a
     follower or stand-in server an earlier test left running, say — reaches the real one, unrecorded. Returns the
     patcher and the list of this thread's calls."""

@@ -17,8 +17,8 @@ from hansa.desk import write_json
 
 class BenchIntegrationTest(unittest.TestCase):
     def setUp(self):
-        from tests.test_hansa import DeskTest
-        self.c = DeskTest()
+        from tests.desk_case import DeskCase
+        self.c = DeskCase()
         self.addCleanup(self.c.doCleanups)
         self.c.setUp()
         self.desk, self.dispatch = self.c.desk, run.Dispatcher(self.c.desk)
