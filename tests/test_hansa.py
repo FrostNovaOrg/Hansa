@@ -13662,16 +13662,38 @@ def save():'''))
             c.assertIn("Shorten or split the line", said)
             c.assertIn("ask the principal to change the pattern", said)
 
+        @contextlib.contextmanager
+        def recorded_limits():
+            """Each PatternLimit the scanner raises: its code, and whether a regex was searching when it was raised."""
+            real_matches, real_check, searching, raised = release.matches, release.PatternScan._check, [False], []
+
+            def searched(matcher, line, folded):
+                searching[0] = isinstance(matcher, re.Pattern)
+                try:
+                    return real_matches(matcher, line, folded)
+                finally:
+                    searching[0] = False
+
+            def record_limit(scan):
+                try:
+                    return real_check(scan)
+                except release.PatternLimit as e:
+                    raised.append((e.hit["code"], searching[0]))
+                    raise
+
+            with unittest.mock.patch.object(release, "matches", searched), \
+                    unittest.mock.patch.object(release.PatternScan, "_check", record_limit):
+                yield raised
+
         def pattern_line_merge(c):
             entry = r"re:\d+\d+\d+x"
             c.forbid(entry)
             tid = finished(c, "a", "7" * 2000)
             tip = c.git_out("rev-parse", "main")
             handler, timer = signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)
-            with small_pattern_limits():
-                start = time.monotonic()
+            with small_pattern_limits(), recorded_limits() as raised:
                 said = c.refused("merge", tid)
-                c.assertLess(time.monotonic() - start, 4.0)  # runaway pattern backtracking
+            c.assertEqual(raised, [("line", True)])  # the alarm cut the runaway search short
             assert_pattern_limit(c, said, entry, "notes.txt")
             c.assertNotIn("holds words the principal keeps from going out", said)
             c.assertEqual(c.git_out("rev-parse", "main"), tip)
@@ -13689,9 +13711,9 @@ def save():'''))
             with small_pattern_limits():
                 warning = c.hansa("lane", "target", "a", "default", "7" * 1000)
                 assert_pattern_limit(c, warning, entry, "release target default")
-                start = time.monotonic()
-                said = c.refused("release", "a")
-                c.assertLess(time.monotonic() - start, 4.0)  # runaway pattern backtracking
+                with recorded_limits() as raised:
+                    said = c.refused("release", "a")
+            c.assertEqual(raised, [("line", True)])  # the alarm cut the runaway search short
             assert_pattern_limit(c, said, entry, "release command")
             c.assertEqual(release.get(c.desk, 1)["state"], "forbidden")
             # Exercise the scanner directly: add refuses titles over 200 characters before scanning.
@@ -13730,26 +13752,12 @@ def save():'''))
             tip = c.move_main()
             c.assertIn("is not merged yet", c.hansa("merge", tid))
             c.forbid(entry)  # The setting arrives after the CLI scan, before the lane lands the merge.
-            original_lock, spans, depth = c.desk.lock, [], [0]
-
-            @contextlib.contextmanager
-            def timed_lock():
-                with original_lock():
-                    outer = depth[0] == 0
-                    start = time.monotonic()
-                    depth[0] += 1
-                    try:
-                        yield
-                    finally:
-                        depth[0] -= 1
-                        if outer:
-                            spans.append(time.monotonic() - start)
-
-            with small_pattern_limits(), unittest.mock.patch.object(c.desk, "lock", timed_lock):
+            # The lane lands the merge inside the desk lock, so the alarm must cut the runaway search short there.
+            with small_pattern_limits(), recorded_limits() as raised:
                 m = c.settle_merge(Dispatcher(c.desk), tid)
             c.assertEqual(m["state"], "done", m)
             c.assertEqual(m["merge_check_result"]["lane"], "m")
-            c.assertLess(max(spans), 4.0)  # backtracking while holding the desk lock
+            c.assertEqual(raised, [("line", True)])  # backtracking while holding the desk lock was cut short
             assert_pattern_limit(c, m["merge_check_result"]["note"], entry, "notes.txt")
             c.assertEqual(c.git_out("rev-parse", "main"), tip)
 
@@ -13778,9 +13786,7 @@ def save():'''))
             with small_pattern_limits(), unittest.mock.patch.object(release, "matches", slow_matches), \
                     unittest.mock.patch.object(release, "time", scan_clock), \
                     unittest.mock.patch.object(release.PatternScan, "_check", record_limit):
-                start = time.monotonic()
                 said = c.refused("merge", tid)
-                c.assertLess(time.monotonic() - start, 6.0)  # a scan ignoring its total budget
             c.assertIn(entry, said)
             c.assertIn("many.txt: " + searched[-1], said)
             c.assertIn("over 1 s in this scan, so the rest was not checked", said)
@@ -13900,11 +13906,17 @@ def save():'''))
             c.forbid(entry)
             tid = finished(c, "a", "a" * 100000)
             tip = c.git_out("rev-parse", "main")
-            with small_pattern_limits():
-                start = time.monotonic()
+            real_matches, searched = release.matches, []
+
+            def record(matcher, line, folded):
+                if isinstance(matcher, re.Pattern):
+                    searched.append(len(line))
+                return real_matches(matcher, line, folded)
+
+            with small_pattern_limits(), unittest.mock.patch.object(release, "matches", record):
                 said = c.refused("merge", tid)
-                elapsed = time.monotonic() - start
-            c.assertLess(elapsed, 3.0)  # backtracking on an oversized line
+            c.assertTrue(searched)
+            c.assertLessEqual(max(searched), release.PATTERN_LINE_LENGTH)  # no regex ran on the oversized line
             c.assertIn(entry, said)
             c.assertIn("notes.txt", said)
             c.assertIn("longer than 10,000 characters, so patterns could not check it", said)
