@@ -3,63 +3,6 @@
 Up to 0.4 this project was called Bellhop, and its command was `bellhop`. The
 entries for those versions keep the names of their time. Commits up to 9 October 2026 carry the licence of their time, the AGPL-3.0-or-later with a commercial licence; from then until 3 November 2026, the Apache License 2.0; since then, the MIT License.
 
-## 0.5.0a1 update — 2026-11-24
-
-### Goals, the coordinator and releases
-
-- The Goals page has a Blocked column.
-- A coordinator's session started by `hansa up` is now compacted when idle at the principal's setting;
-  `hansa status` and the page say which sessions have that.
-- A waiting release request that can no longer go out (its base moved, or its command or push destination
-  changed) says why and that it must be asked again, in `hansa release`, `hansa status` and `hansa explain lane`.
-  The principal is no longer sent an alert or a new one-time code for it.
-- An automatic release held because its tick lapsed starts as soon as the outside file or push destination is put
-  back as it was, as status already said, instead of waiting for a new merge or a settings change.
-- Moving a lane to another base or removing it records and reports when that takes release files off the base and
-  stops the principal's ticks there; `hansa explain` gives the real reason each tick stopped counting.
-- `hansa show` and posts recommend verification for changes to release files, including text files listed by
-  a sibling lane.
-
-### Fixes
-
-- After a provider's key or connection changes, late worker results update only the tasks that produced them.
-- An interrupted notice that a verification was refused is delivered once, when the server restarts.
-- `hansa show` identifies runs that used no try, and provider rest messages use the saved rest kind to show
-  the right remedy.
-- Hansa starts without the optional Codex adapter, and the adapter and hansa agree on which model errors rest
-  a provider.
-- Hand-edited lanes without limits stop at 200 turns, like new lanes. Saving settings refuses a bad coordinator
-  model and an idle compaction threshold at or above the working one. `--watch none` also removes the watch's
-  time limit. Help and error messages give commands and states that work.
-- A desk whose settings.json holds `null` for the coordinator's model or the helpers' model can save settings
-  again: `null` counts as not set, like an empty value.
-- Previews and diagnostics show control characters visibly, and lane tries keep carriage-return progress readable.
-- The Goals view on the page names every release state in both languages; approved, starting, void and forbidden
-  were shown untranslated in Chinese.
-- Claude Code workers and verifiers keep private account and provider files closed to their file tools even under
-  a lane's broad Read grants. They can start with thousands of past sessions and still read their own saved tool
-  output.
-
-### Documentation
-
-- `hansa help release-flow` (how a release goes out) has a subheading for each subject; `hansa help alerts` and
-  the Alerts section of [the releases guide](docs/releases.md) are split into subsections, such as adding a push
-  address, setting up Bark, alert levels and when an alert fails. No wording changed.
-- The alert docs list the `page_held` alert kind, the docs on log trimming include blocked tasks, and the desk
-  guide's list of waiting codes matches what hansa produces.
-- Six statements now match what hansa does: when a release start rescans, when the alert command gets release
-  codes, how a subscription provider's unknown-model rest ends, which sessions need `hansa notify on`, what
-  `hansa close` closes and which commands the card lists.
-
-### Tests and CI
-
-- Tests that need to read the process list skip at once, with the reason, in a sandbox that hides it, and fail
-  on CI, where `HANSA_TESTS_NEED_PROCESSES=1` is set.
-- GitHub's test checks run the suite with `tests/run_parallel.py` over 3 worker processes, list the 15 slowest
-  tests and still run every suite the runner runs by default.
-- Running only some tests with `-k` no longer makes a later full load of the test suites, in the same process,
-  see only those tests.
-
 ## 0.5.0a1 — alpha, unreleased
 
 Hansa is a rewrite: one directory holds a desk, with a command line for the coordinator,
@@ -113,6 +56,8 @@ Upgrading needs a few things done:
 
 ### Tasks and workers
 
+- Hand-edited lanes without limits stop at 200 turns, like new lanes.
+- An interrupted notice that a verification was refused is delivered once, when the server restarts.
 - `hansa cancel` says “restored to closed” for closed work; `hansa goal show` marks closed work `(closed)`.
 - Uncommitted work keeps up to 600 characters of git's error.
 - `hansa add` refuses an empty task, words beside `--file`, `--max-turns` under 1 and titles over one line or 200 characters.
@@ -121,11 +66,13 @@ Upgrading needs a few things done:
 - Text workers choose (titles, file names, notes, errors) shows its control characters visibly in task views,
   status, gaps, changelog and release views; check, setup and error tails keep their punctuation as written,
   and changelog sentences keep a middle dot and quotes as written, for release notes.
+  Previews and diagnostics show control characters visibly, and lane tries keep carriage-return progress readable.
 - Task ids are `t` and digits; other spellings are refused unread. Commands on a replaced task name its last follow-up.
 - `hansa retry` keeps the turn ceiling and refuses, without `--fresh`, a change holding a known key.
 - `hansa add` and `hansa retry` warn right after queuing if the task text or retry note contains a word
   the principal keeps from going out.
-- `hansa show` marks a requested cancel and lists a task's options and each try's start.
+- `hansa show` marks a requested cancel, lists a task's options and each try's start, and identifies runs
+  that used no try.
 - Pictures a worker or verifier saves for you stay with the task after the run ends.
   `hansa show` lists the pictures and where to find them.
 - A finished verification's next step fits its verdict; `hansa wait` gives the verdict.
@@ -210,6 +157,9 @@ Upgrading needs a few things done:
 ### The sandbox
 
 - Security: four fixes.
+- Claude Code workers and verifiers keep private account and provider files closed to their file tools even under
+  a lane's broad Read grants. They can start with thousands of past sessions and still read their own saved tool
+  output.
 - hansa refuses a worker's changes to `.claude`, `.codex` and `.agents` paths at any depth, leaving the work staged.
   A run loads only the project settings its starting commit holds, never ones an earlier run, check or setup left
   in the lane's folder; skills kept as a submodule stay, and `hansa show` says what was removed.
@@ -299,7 +249,10 @@ Upgrading needs a few things done:
 - A file listed in `release_files` by any lane merging into the same repository and base needs a holding
   verification before a task from any of those lanes can merge a change to it. Changes to a lane's list are
   recorded and shown on the page; taking an entry out makes the principal's ticks on that base stop counting
-  until they tick again.
+  until they tick again. Moving a lane to another base or removing it records and reports when that takes release
+  files off the base and stops the principal's ticks there; `hansa explain` gives the real reason each tick
+  stopped counting. `hansa show` and posts recommend verification for changes to release files, including text
+  files listed by a sibling lane.
 - `hansa merge` refuses a follow-up of a task that did not hold until the follow-up's verification holds,
   unless you use `--despite-check`.
 - The last definite verification verdict stands until another definite verdict replaces it.
@@ -320,10 +273,19 @@ Upgrading needs a few things done:
 - Push checks run on GitHub's Ubuntu machine for tests a sandbox cannot run, plus adapter and plugin
   checks. Pull requests run the full suite on Ubuntu; manual runs add macOS and its real sandbox
   runtime. See [contributing](CONTRIBUTING.md).
-- GitHub's checks run the documentation tests; their time limit is 110 minutes.
+- GitHub's checks run the documentation tests; their time limit is 110 minutes. They run the suite with
+  `tests/run_parallel.py` over 3 worker processes, list the 15 slowest tests and still run every suite the runner
+  runs by default.
+- Tests that need to read the process list skip at once, with the reason, in a sandbox that hides it, and fail
+  on CI, where `HANSA_TESTS_NEED_PROCESSES=1` is set.
+- Running only some tests with `-k` no longer makes a later full load of the test suites, in the same process,
+  see only those tests.
 
 ### Releases and alerts
 
+- A waiting release request that can no longer go out (its base moved, or its command or push destination
+  changed) says why and that it must be asked again, in `hansa release`, `hansa status` and `hansa explain lane`.
+  The principal is no longer sent an alert or a new one-time code for it.
 - When the forbidden words are only in the release or watch command, `hansa release` offers taking them out
   or asking the principal as alternatives, in one sentence.
 - Shortened alert batches keep each alert's next step when its start stays readable; short alerts use only the room they need, and alerts beyond what fits are counted with a pointer to `hansa status`.
@@ -361,12 +323,15 @@ Upgrading needs a few things done:
   including for fixed-checkout targets; the request and page show how many each remote lacks.
 - Approve on the page or pass the one-time code from the principal's alert through the coordinator.
   A target ticked on the page may run without asking, including after merges settle; changes
-  to commands, inputs or permissions invalidate approval.
+  to commands, inputs or permissions invalidate approval. An automatic release held because its tick lapsed
+  starts as soon as the outside file or push destination is put back as it was, as status already said,
+  instead of waiting for a new merge or a settings change.
   Settings shows each target's last release time and outcome; missing descriptions prompt `--about` there and in `hansa lane target`.
 - Release commands run outside the sandbox. Ordinary releases hold their repository; fixed-checkout
   targets let merges continue. Releases can be stopped; results return to the coordinator.
 - After a push, a target's `--watch` command follows CI without holding other work and posts whether it passed.
   The [CI watch example](docs/releases.md#watching-ci-after-a-push) keeps waiting through network errors until the run ends.
+  `--watch none` also removes the watch's time limit.
 - `hansa release --show ID` shows a request and all retained release and watch output, keys removed, including output
   so far while running. Failed release lists and posts point to it for more; the whole log stays the principal's.
 - `hansa release --stop ID` and Stop on the page also end a running watch, keeping the release done and recording
@@ -461,7 +426,8 @@ Upgrading needs a few things done:
 - Name the desk on the page; alerts, push titles, the page, `hansa status`, `hansa desks` and the menu use it.
   Status, the desk list and the menu also show the folder.
 - The Goals tab shows each goal's decisions, its work's checks, merges and releases, what is missing and its cost.
-  See [goals on the page](docs/desk.md#status-work-and-cost-on-the-web-page).
+  See [goals on the page](docs/desk.md#status-work-and-cost-on-the-web-page). The tab has a Blocked column and names
+  every release state in both languages; approved, starting, void and forbidden were shown untranslated in Chinese.
 - Work and cost includes a work calendar, lane timeline, outcomes, token usage and CSV export.
   All attempts count; whole history includes identifiable coordinator and helper sessions, including
   recorded working folders outside the desk. Missing usage and unpriced models are explained.
@@ -472,7 +438,9 @@ Upgrading needs a few things done:
 - Save settings adds typed provider and price names even if Add has not been pressed.
 - Mailbox allow-list lines are trimmed before saving.
 - Blank rest minutes, coordinator-alert minutes and compaction thresholds use the defaults shown beside their fields.
-- Saving an idle compaction threshold at or above the working threshold warns that idle compaction will not happen.
+- Saving settings refuses a bad coordinator model and an idle compaction threshold at or above the working one.
+- A desk whose settings.json holds `null` for the coordinator's model or the helpers' model can save settings
+  again: `null` counts as not set, like an empty value.
 - Settings save errors use the page's field labels and selected language.
 - Push addresses show the recognized service while typing. Bare Bark keys need at least eight characters;
   Bark and ntfy refuse each other's official addresses and name the service to choose.
@@ -510,6 +478,8 @@ Upgrading needs a few things done:
 
 ### Providers and usage limits
 
+- After a provider's key or connection changes, late worker results update only the tasks that produced them.
+- Provider rest messages use the saved rest kind to show the right remedy.
 - A provider entry can name another entry under `connection` to use its endpoint, login or Codex setup and its key,
   with its own model and effort, so one connection serves several models. `hansa explain provider` shows whose
   connection an entry uses. See [the desk guide](docs/desk.md).
@@ -552,6 +522,9 @@ Upgrading needs a few things done:
 
 ### The terminal menu and `hansa doctor`
 
+- A coordinator's session started by `hansa up` is now compacted when idle at the principal's setting;
+  `hansa status` and the page say which sessions have that.
+- Help and error messages give commands and states that work.
 - `hansa status` and the page show running releases, checks after a push and `hansa lane try` with minutes run and limits; `hansa status --json` lists them in `at_work`. The coordinator's status line names them instead of `idle`.
 - `hansa status` and the page's header show the coordinator's session at work, idle or waiting for an answer in its own window, and since when; `hansa status --json` gives `coordinator_session`.
 - The installer's SSH line forwards both page ports. `hansa doctor` on macOS without Homebrew says where to get it,
@@ -621,6 +594,14 @@ Upgrading needs a few things done:
 
 ### Documentation
 
+- `hansa help release-flow` (how a release goes out) has a subheading for each subject; `hansa help alerts` and
+  the Alerts section of [the releases guide](docs/releases.md) are split into subsections, such as adding a push
+  address, setting up Bark, alert levels and when an alert fails. No wording changed.
+- The alert docs list the `page_held` alert kind, the docs on log trimming include blocked tasks, and the desk
+  guide's list of waiting codes matches what hansa produces.
+- Six statements now match what hansa does: when a release start rescans, when the alert command gets release
+  codes, how a subscription provider's unknown-model rest ends, which sessions need `hansa notify on`, what
+  `hansa close` closes and which commands the card lists.
 - The coordinator's card lists goal, decision and ping commands, `add --goal`/`--after`, `ask --closed` and `lane brief L none`.
 - The card says to read each note of a “holds, with notes” verdict before merging and to send the task back when one
   reports something that worked before and no longer does, or part of the task not done; to warn tasks queued behind
@@ -642,6 +623,8 @@ Upgrading needs a few things done:
 
 ### Codex, a provider of its own kind
 
+- Hansa starts without the optional Codex adapter, and the adapter and hansa agree on which model errors rest
+  a provider.
 - When Ping finds no login for a Codex provider, the page shows the login command for that provider's home and
   program, beside the button and in Status, in the page's language. The setup guide says a plain `codex login`
   uses Codex's default home and does not log in the provider.
