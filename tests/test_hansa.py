@@ -6562,12 +6562,6 @@ class DeskTest(DeskCase):
         self.assertLess(len(line), 400)
         self.assertNotIn("test_long.py", line)
 
-    def test_a_run_stopped_at_the_time_ceiling_with_no_call_has_its_notes_alone(self):
-        from hansa import run
-        rows = [{"type": "assistant", "timestamp": "2026-10-21T15:35:18.038Z", "message": {"content": [
-            {"type": "text", "text": "Reading the task."}]}}]
-        self.assertEqual(self.stopped_at_the_time_ceiling(rows), run.STOPPED_NOTE + "Reading the task.\n")
-
     def test_hansas_commit_names_every_protected_path_and_refuses_link_types(self):
         tid, wt, base = self.protected_worktree()
         paths = [".idea/" + "x" * 180 + ".xml", ".vscode/" + "y" * 180 + ".json", ".claude"]
@@ -7474,30 +7468,6 @@ class DeskTest(DeskCase):
         self.assertEqual(notify._next_step(self.desk, tid), f"hansa show {tid} · " + next_step["text"])
         self.assertEqual(self.desk.meta(tid)["markers"], {name: [2]})
 
-    def test_show_escapes_errors_and_background_notes(self):
-        first = "first " * 45 + "detail"
-        error = first + "\n\tline\x1b[2K\u202e"
-        reason = first + "\n  \tline\\x1b[2K\\u202e"
-        attempt = 'use another plan · "details"\n' + error
-        shown_attempt = 'use another plan · "details"\n  ' + reason
-        tid = self.desk.new_task("Read the run", state="failed", lane="a", error=error,
-                                 attempts=[{"kind": "credit", "provider": "claude", "error": attempt}],
-                                 earlier_runs=[{"why": "closed\nagain\x08"}],
-                                 background_left=["finish\nchecking"])
-        shown = self.hansa("show", tid)
-        self.assertIn(f"\nerror: {reason}\n", shown)
-        self.assertIn(f"\nlast run on claude: {shown_attempt} (credit; no try used)\n", shown)
-        self.assertIn(r'''(worker's description "finish\nchecking"); its report may be incomplete''', shown)
-        page = views.task_page(self.desk, tid)
-        part = next(p for p in page["text_parts"] if isinstance(p, dict) and p["code"] == "task_error")
-        self.assertEqual(part["values"]["reason"]["text"], reason)
-        self.assertEqual(page["meta"]["error"], reason)
-        self.assertEqual(page["meta"]["attempts"][0]["error"], shown_attempt)
-        self.assertEqual(page["meta"]["earlier_runs"][0]["why"], r"closed\nagain\x08")
-        self.assertEqual(self.desk.meta(tid)["error"], error)
-        self.desk.update(tid, state="cancelled", error="", failed_error=error)
-        self.assertIn(f"\nit had failed before it was closed: {reason}\n", self.hansa("show", tid))
-
     def test_show_keeps_full_indented_git_and_verification_errors(self):
         first = "details " * 30 + "end"
         error = f"{first}\nlast\x08 detail\u2066"
@@ -7689,25 +7659,6 @@ class DeskTest(DeskCase):
                     repo = self.tmp / f"{mode}-missing" / "parents" / "project"
                     lane, said = self.start_empty_project(mode, repo, f"{mode}-missing", "--base", "start/here")
                     self.assert_empty_first_commit(repo, lane, said, "start/here")
-
-    def test_init_notes_when_it_creates_a_missing_project_and_gives_recovery_paths(self):
-        for existed in (False, True):
-            with self.subTest(existed=existed):
-                name = f"project-notice-{int(existed)}"
-                repo = self.tmp / name
-                if existed:
-                    repo.mkdir()
-                lane, said = self.start_empty_project("init", repo, name, "--base", "start")
-                self.assert_empty_first_commit(repo, lane, said, "start")
-                self.assertIn("desk ready", said)
-                notices = [line for line in said.splitlines() if "did not exist" in line]
-                self.assertEqual(len(notices), 0 if existed else 1)
-                if not existed:
-                    self.assertTrue(notices[0].startswith("note:"), notices[0])
-                    self.assertNotIn("warning:", notices[0])
-                    for words in (str(repo.resolve()), "made", "new project", "existing repository", "remove",
-                                  str((self.tmp / f"{name}-desk").resolve()), "desk", "again", "--repo"):
-                        self.assertIn(words, notices[0])
 
     def test_init_beside_a_new_project_makes_private_parents_under_a_group_umask(self):
         old = os.umask(0o002)
@@ -8162,166 +8113,6 @@ class DeskTest(DeskCase):
         self.assertEqual(list((repo / ".git" / "refs" / "heads").iterdir()), [])
         self.assertNotIn("refused", self.desk.settings()["lanes"])
 
-    def test_hansa_notes_lists_files_with_sizes_lines_and_headings(self):
-        (self.desk.notes_dir / "plan.md").write_text(self.NOTES)
-        (self.desk.notes_dir / "archive").mkdir()
-        (self.desk.notes_dir / "archive" / "plan.md").write_text("## Round 0\nold\n")
-        code, out, _ = self.hansa_notes()
-        self.assertEqual(code, 0)
-        self.assertIn(f"notes/plan.md  {len(self.NOTES)} bytes, 16 lines", out)
-        self.assertRegex(out, r"\n +4 ## Round 1\n +6 ### Detail\n +12 ## Round 2\n +15 ## Round 12")
-        self.assertNotIn("in code", out)
-        self.assertIn("notes/archive/plan.md  15 bytes, 2 lines (headings not listed", out)
-        self.assertNotIn("Round 0", out)
-        self.assertIn("1 ## Round 0", self.hansa_notes("archive/plan.md")[1])
-
-    def test_hansa_notes_archive_moves_a_section_with_its_subsections(self):
-        src, dst = self.desk.notes_dir / "plan.md", self.desk.notes_dir / "archive" / "plan.md"
-        src.write_text(self.NOTES)
-        code, out, _ = self.hansa_notes("archive", "plan.md", "Round 1")  # in the middle, with a subsection
-        self.assertEqual(code, 0, out)
-        self.assertIn("lines 4-11", out)
-        self.assertIn("made now", out)
-        self.assertEqual(src.read_text(), "# Plan\nintro\n\n## Round 2\nopen\n\n## Round 12\nlast\n")
-        moved = dst.read_text().splitlines()
-        self.assertEqual(moved[0], "## Round 1")
-        self.assertRegex(moved[1], r"moved here from notes/plan.md on \d{4}-\d\d-\d\d \d\d:\d\d")
-        self.assertEqual(moved[2:], ["done one", "### Detail", "x", "```", "## in code, not a heading", "```", ""])
-        # the whole heading wins over the longer one it starts; the last section; added to the file now there
-        self.assertEqual(self.hansa_notes("archive", "plan.md", "## Round 12")[0], 0)
-        self.assertEqual(src.read_text(), "# Plan\nintro\n\n## Round 2\nopen\n\n")
-        self.assertIn("\n## Round 12\n", dst.read_text())
-        self.assertTrue(dst.read_text().startswith("## Round 1\n"))
-        self.assertTrue(dst.read_text().endswith("last\n"))
-        # --to another file, made with its folder
-        self.assertEqual(self.hansa_notes("archive", "plan.md", "Round 2", "--to", "done/r2.md")[0], 0)
-        self.assertTrue((self.desk.notes_dir / "done" / "r2.md").read_text().startswith("## Round 2\n"))
-        self.assertEqual(src.read_text(), "# Plan\nintro\n\n")
-        self.assertFalse(list(self.desk.notes_dir.rglob("*.hansa-tmp")))
-
-    def test_hansa_notes_archive_moves_only_a_whole_heading_so_a_second_run_moves_nothing(self):
-        src, dst = self.desk.notes_dir / "plan.md", self.desk.notes_dir / "archive" / "plan.md"
-        src.write_text("# Plan\n## Round 1\na\n## Round 10\nb\n")
-        self.assertEqual(self.hansa_notes("archive", "plan.md", "Round 1")[0], 0)
-        before = self.notes_state()
-        code, _, err = self.hansa_notes("archive", "plan.md", "Round 1")  # run again: Round 10 only starts so
-        self.assertEqual(code, 1)
-        self.assertIn("matches 'Round 1' whole", err)
-        self.assertIn("othing was changed", err)
-        self.assertRegex(err, r"2 ## Round 10$")  # the heading that starts so, listed
-        self.assertEqual(self.notes_state(), before)
-        self.assertEqual(src.read_text(), "# Plan\n## Round 10\nb\n")
-        self.assertNotIn("Round 10", dst.read_text())
-
-    def test_hansa_notes_quotes_a_path_with_a_space_in_its_hint(self):
-        (self.desk.notes_dir / "archive").mkdir()
-        (self.desk.notes_dir / "archive" / "my notes.md").write_text("# Old\n")
-        out = self.hansa_notes()[1]
-        hint = out.split("headings not listed; hansa notes ", 1)[1].split(" lists them", 1)[0]
-        self.assertEqual(shlex.split(hint), ["archive/my notes.md"])  # runs as copied: one argument
-        self.assertIn("1 # Old", self.hansa_notes(*shlex.split(hint))[1])
-
-    def test_hansa_notes_archives_at_the_same_moment_lose_and_double_nothing(self):
-        import multiprocessing
-        src = self.desk.notes_dir / "r.md"
-        src.write_text("# R\n## A\na\n## B\nb\n## C\nc\n")
-        ctx = multiprocessing.get_context("fork")
-        start = ctx.Event()
-        def run(heading):
-            start.wait(60)
-            try:
-                main(["--desk", str(self.desk.root), "notes", "archive", "r.md", heading])
-            except SystemExit as e:
-                os._exit(e.code if isinstance(e.code, int) else 1)
-            os._exit(0)
-        from hansa import notes
-        real = notes._write
-        def wide(p, data, mode):  # widen the window between reading and the two writes
-            real(p, data, mode)
-            time.sleep(0.2)
-        with unittest.mock.patch.object(notes, "_write", wide):
-            procs = [ctx.Process(target=run, args=(h,)) for h in ("A", "B")]
-            for p in procs:
-                p.start()
-            start.set()
-            for p in procs:
-                p.join(120)
-        self.assertEqual([p.exitcode for p in procs], [0, 0])
-        archived = (self.desk.notes_dir / "archive" / "r.md").read_text()
-        rest = src.read_text()
-        for h in ("## A\n", "## B\n"):
-            self.assertEqual(archived.count(h) + rest.count(h), 1, (h, archived, rest))
-            self.assertIn(h, archived)
-        self.assertEqual(rest, "# R\n## C\nc\n")
-
-    def test_hansa_notes_archive_writes_the_other_file_first(self):
-        from hansa import notes
-        src, dst = self.desk.notes_dir / "plan.md", self.desk.notes_dir / "archive" / "plan.md"
-        src.write_text(self.NOTES)
-        real, calls = notes._write, []
-
-        def crash_second(p, data, mode):
-            calls.append(p)
-            if len(calls) == 2:
-                raise KeyboardInterrupt  # stopped between the two
-            real(p, data, mode)
-        with unittest.mock.patch.object(notes, "_write", crash_second), self.assertRaises(KeyboardInterrupt):
-            self.hansa_notes("archive", "plan.md", "Round 2")
-        self.assertEqual(src.read_text(), self.NOTES)  # the section is in both files, not in neither
-        self.assertIn("## Round 2\n", dst.read_text())
-
-    def test_hansa_notes_archive_picks_a_headings_level_by_its_hashes(self):
-        src = self.desk.notes_dir / "plan.md"
-        src.write_text("# Round 1\ntop\n## Round 1\nsub\n# Round 2\nnext\n")
-        code, _, err = self.hansa_notes("archive", "plan.md", "Round 1")
-        self.assertEqual(code, 1)
-        self.assertIn("2 headings in notes/plan.md match 'Round 1'", err)
-        code, out, _ = self.hansa_notes("archive", "plan.md", "## Round 1")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(src.read_text(), "# Round 1\ntop\n# Round 2\nnext\n")
-        self.assertTrue((self.desk.notes_dir / "archive" / "plan.md").read_text().startswith("## Round 1\n"))
-        self.assertEqual(self.hansa_notes("archive", "plan.md", "# Round")[0], 1)  # two at level 1 start so
-        self.assertEqual(self.hansa_notes("archive", "plan.md", "#Round 1")[0], 0)
-        self.assertEqual(src.read_text(), "# Round 2\nnext\n")
-
-    def test_hansa_notes_archive_refuses_and_changes_nothing(self):
-        (self.desk.notes_dir / "plan.md").write_text(self.NOTES)
-        (self.desk.notes_dir / "twice.md").write_text("# Todo\na\n# Todo\nb\n")
-        (self.desk.notes_dir / "archive").mkdir()
-        (self.desk.notes_dir / "archive" / "plan.md").write_text("## Round 0\n")
-        outside = self.tmp / "outside"
-        outside.mkdir()
-        (self.desk.notes_dir / "out").symlink_to(outside)
-        (self.desk.notes_dir / "out.md").symlink_to(self.tmp / "elsewhere.md")
-        before = self.notes_state()
-        for args, says in ((["plan.md", "Round 3"], "no heading in notes/plan.md matches 'Round 3'"),
-                           (["plan.md", "Round"], "no heading in notes/plan.md matches 'Round' whole"),
-                           (["twice.md", "Todo"], "2 headings in notes/twice.md match 'Todo'"),
-                           (["plan.md", "in code"], "no heading"),
-                           (["../settings.json", "Plan"], "../settings.json is refused"),
-                           ([str(self.desk.notes_dir / "plan.md"), "Plan"], "is refused"),
-                           (["plan.md", "Round 1", "--to", "../x.md"], "../x.md is refused"),
-                           (["plan.md", "Round 1", "--to", str(self.tmp / "x.md")], "is refused"),
-                           (["plan.md", "Round 1", "--to", "out/x.md"], "a link that leads out of notes/"),
-                           (["plan.md", "Round 1", "--to", "out.md"], "a link that leads out of notes/"),
-                           (["out/a.md", "Round 1"], "a link that leads out of notes/"),
-                           (["missing.md", "Round 1"], "there is no file notes/missing.md"),
-                           (["plan.md", "Round 1", "--to", "plan.md"], "the file it is in"),
-                           (["plan.md", "Round 1", "--to", "twice.md/z"], "notes/twice.md is a file"),
-                           (["plan.md", "Round 1", "--to", "twice.md/y/z.md"], "notes/twice.md is a file"),
-                           (["plan.md", "### Round 1"], "no heading in notes/plan.md matches '### Round 1'")):
-            code, _, err = self.hansa_notes("archive", *args)
-            self.assertEqual(code, 1, args)
-            self.assertIn(says, err, args)
-            self.assertIn("othing was changed", err, args)
-            self.assertEqual(self.notes_state(), before, args)
-        self.assertFalse((self.tmp / "x.md").exists())
-        self.assertEqual(list(outside.iterdir()), [])
-        err = self.hansa_notes("archive", "plan.md", "Round")[2]
-        self.assertRegex(err, r"4 ## Round 1\n +12 ## Round 2\n +15 ## Round 12$")  # those that start so, to pick from
-        err = self.hansa_notes("archive", "plan.md", "Nothing")[2]
-        self.assertIn("4 ## Round 1", err)  # all the file's headings
-
     def test_hansa_git_refuses_commands_and_options_that_write_or_run_and_changes_nothing(self):
         tid = self.desk.new_task("Add hello.txt")
         m = self.settle(Dispatcher(self.desk), tid)
@@ -8632,25 +8423,6 @@ class DeskTest(DeskCase):
                     self.assertNotIn("converted text", patch)
                 self.assertFalse(ran.exists())
             self.git_out("config", "--unset", key)
-
-    def test_page_token_and_release_key_are_replaced_in_output_and_events(self):
-        from hansa import release
-        token, code_key = self.desk.web_token(), release._code_key(self.desk).decode()
-        self.commit_in_repo("fixture.txt", f"page {token}\nrelease {code_key}\n")
-        code, out, err = self.hansa_git("a", "show", "HEAD:fixture.txt")
-        self.assertEqual((code, err), (0, ""))
-        self.desk.event("fixture", detail=f"page {token}, release {code_key}")
-        [event] = self.events("fixture")
-        for shown in (out, event["detail"]):
-            self.assertNotIn(token, shown)
-            self.assertNotIn(code_key, shown)
-            self.assertIn("page [key of ", shown)
-            self.assertIn("release [key of ", shown)
-        exit_code, out, err = self.hansa_git("a", "blame", f"--contents={token}-{code_key}", "README.md")
-        self.assertEqual((exit_code, out), (1, ""))
-        self.assertNotIn(token, err)
-        self.assertNotIn(code_key, err)
-        self.assertIn("--contents=[key of the page]-[key of release codes] is refused", err)
 
     def test_redact_replaces_the_longer_of_two_keys_with_the_same_prefix_first(self):
         shorter = "fixture-shared-prefix"
@@ -10181,26 +9953,6 @@ class DeskTest(DeskCase):
         self.assertEqual(said.count(", holds "), release.MOST_HITS)
         # a clean text: nothing said
         self.assertNotIn("warning", self.hansa("add", "Fix the badge"))
-
-    def test_a_forbidden_word_in_a_retrys_note_is_queued_with_a_warning(self):
-        tid = self.done_with()
-        self.forbid("Falcon")
-        said = self.hansa("retry", tid, "--fresh", "Rename it\nto falcon")
-        t2 = self.desk.meta(tid)["replaced_by"]
-        self.assertGreater(said.index("warning: words the principal keeps"), said.index(f"{t2} queued"))
-        for x in ('the note, line 2, holds "Falcon": "to falcon"', "Workers copy what a task quotes",
-                  f"cancel {t2} (hansa cancel {t2})", f"send {tid} back again with a neutral one",
-                  "go on"):
-            self.assertIn(x, said)
-        self.hansa("cancel", t2)  # a follow-up cancelled before it starts restores the task it followed
-        note = self.tmp / "note.md"
-        note.write_text("Rename it\n\nto FALCON\n")
-        self.assertIn("the note, line 3, holds", self.hansa("retry", tid, "--fresh", "--file", str(note)))
-        t3 = self.desk.meta(tid)["replaced_by"]
-        self.hansa("cancel", t3)
-        # the task's own text (carried into the follow-up) is not looked at again: only the note
-        self.forbid("hello")  # "Add hello.txt", the done task's text
-        self.assertNotIn("warning", self.hansa("retry", tid, "--fresh", "Make it longer"))
 
     def test_a_task_adding_a_line_with_a_forbidden_word_is_not_merged_and_hansa_says_where(self):
         tid = self.done_with(env={"FAKE_WRITE": "the Falcon plan"})
@@ -15788,27 +15540,6 @@ class DeskTest(DeskCase):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
             main(["--desk", str(self.desk.root), "merge", tid, "stray"])  # other commands still refuse extra words
 
-    def test_a_retry_note_can_come_from_a_file_or_standard_input(self):
-        d = Dispatcher(self.desk)
-        tid = self.desk.new_task("Add hello.txt")
-        self.settle(d, tid)
-        note = self.tmp / "note.md"
-        note.write_text("Make the greeting longer.\n\n- keep it on one line\n- say `hello` first\n")
-        self.assertIn("from the base branch", self.hansa("retry", "--file", str(note), tid, "--fresh"))
-        t2 = self.desk.meta(tid)["replaced_by"]
-        text = (self.desk.tasks_dir / t2 / "task.md").read_text()
-        self.assertIn("What to change: Make the greeting longer.\n\n- keep it on one line\n- say `hello` first", text)
-        self.settle(d, t2)
-        with unittest.mock.patch("sys.stdin", io.StringIO("Now in French, from standard input.")):
-            self.assertIn("with the current main merged", self.hansa("retry", t2, "--update", "--file", "-"))
-        t3 = self.desk.meta(t2)["replaced_by"]
-        self.assertIn("What to change: Now in French, from standard input.",
-                      (self.desk.tasks_dir / t3 / "task.md").read_text())
-        self.settle(d, t3)
-        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
-            main(["--desk", str(self.desk.root), "retry", t3, "words", "--file", str(note)])  # one or the other
-        self.assertEqual(self.desk.meta(t3)["state"], "done")
-
     def test_a_file_that_is_missing_or_a_folder_is_said_in_one_line_and_nothing_changes(self):
         tid = self.desk.new_task("Add hello.txt")
         self.settle(Dispatcher(self.desk), tid)
@@ -15863,13 +15594,6 @@ class DeskTest(DeskCase):
             r = run.check_provider(self.desk, "mimo")
         self.assertIn("changed while this check ran", r["detail"])
         self.assertFalse(provider_problem(self.desk, self.desk.settings(), "mimo"))
-
-    def test_coordinator_cost_keeps_a_provider_the_principal_removed(self):
-        proj = self.desk.state_dir / "claude-old" / "projects" / cost.slug(self.desk.root)
-        proj.mkdir(parents=True)
-        (proj / "s.jsonl").write_text(json.dumps({"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
-            "message": {"id": "m9", "model": "claude-x", "usage": {"input_tokens": 7, "output_tokens": 1}}}) + "\n")
-        self.assertIn(("old", 7), [(r["provider"], r["in"]) for r in cost.transcript_rows(self.desk, 0)])
 
     def test_a_cancel_during_setup_leaves_nothing_committed(self):
         s = self.desk.settings()
@@ -18313,39 +18037,6 @@ class DeskTest(DeskCase):
                     self.assertIn(f"{minutes} minutes in all", call["system"])
                     self.assertIn("counted from " + time.strftime("%H:%M", time.localtime(began)), call["system"])
 
-    def test_total_time_instructions_reach_codex(self):
-        from hansa import run
-        from contrib.codex.tests.codexkit import FAKES, FIXTURES, WRAPPER, shim
-        record = self.tmp / "codex-time.json"
-        s = self.desk.settings()
-        s["providers"]["codex"] = {"kind": "compatible", "model": "codex", "effort": "",
-                                   "base_url": shim.PLACEHOLDER}
-        s["lanes"]["a"]["timeout_min"] = 83
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.desk.write_key("codex", "sk-placeholder-1234")
-        os.environ["HANSA_CLAUDE"] = str(WRAPPER)
-        adapter_env = dict(HANSA_CODEX_BIN=str(FAKES / "codex"), HANSA_CODEX_HOME=str(self.tmp / "codex-home"),
-                           HANSA_CODEX_LOGS=str(self.tmp / "codex-logs"), HANSA_CODEX_SRT=str(FAKES / "srt"),
-                           HANSA_REAL_CLAUDE=str(FAKES / "claude"), FAKE_CODEX_RECORD=str(record),
-                           FAKE_CODEX_FIXTURE=str(FIXTURES / "success.jsonl"))
-        given = run.provider_env
-        for kind in ("task", "verify"):
-            with self.subTest(kind=kind):
-                tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a")
-                with unittest.mock.patch.object(run, "provider_env", lambda *a: {**given(*a), **adapter_env}), \
-                        unittest.mock.patch.object(run, "now", return_value=1900000000):
-                    proc = run.start(self.desk, tid, "a", "codex")
-                self.addCleanup(run.remove_sandbox_tmp, self.desk, tid)
-                self.addCleanup(proc.wait, timeout=15)
-                self.addCleanup(lambda p=proc: p.kill() if p.poll() is None else None)
-                self.assertEqual(proc.wait(timeout=60), 0, (self.desk.raw_dir(tid) / "run.err").read_text())
-                argv = json.loads(record.read_text())["argv"]
-                [system] = [json.loads(arg.split("=", 1)[1]) for arg in argv
-                            if arg.startswith("developer_instructions=")]
-                self.assertIn("83 minutes in all", system)
-                self.assertIn("counted from " + time.strftime("%H:%M", time.localtime(self.desk.meta(tid)["started"])), system)
-                self.assertIn("verdict and report" if kind == "verify" else "write your report", system)
-
     def test_workers_and_verifiers_get_bash_limits_from_the_lanes_check_limit(self):
         from hansa import run
         seen, argvs = self.tmp / "bash.jsonl", self.tmp / "argv.jsonl"
@@ -19051,56 +18742,6 @@ class DeskTest(DeskCase):
                                   "Claude AI usage limit reached|" + str(int(t0) + 90 * 86400))
         self.assertAlmostEqual(until, t0 + 31 * 86400, delta=5)
 
-    def test_a_usage_limit_costs_no_try_and_the_task_starts_again_after_the_rest(self):
-        from hansa import run
-        seen = self.tmp / "limit-starts.jsonl"
-        count = self.net_lane("limit", 1, FAKE_NET_SEE=str(seen))
-        s = self.desk.settings()
-        s["lanes"]["a"]["env"]["FAKE_LIMIT_TEXT"] = "You've hit your session limit · resets 3pm (Europe/Berlin)"
-        self.assertEqual(self.desk.save_settings(s), [])
-        tid = self.desk.new_task("Add hello.txt")
-        d = Dispatcher(self.desk)
-        end = time.time() + 20
-        while time.time() < end and not self.desk.meta(tid).get("attempts"):
-            d.tick()
-            time.sleep(0.1)
-        m = self.desk.meta(tid)
-        self.assertEqual(m["state"], "queued", m)
-        self.assertEqual([(a["kind"], a["counted"]) for a in m["attempts"]], [("limit", False)])
-        self.assertEqual(run.tries_used(m["attempts"]), 0)
-        self.assertIn("queued again without using a try", m["error"])
-        st = self.desk.provider_state()["claude"]
-        self.assertEqual(st["rest_how"], "reset")
-        reset = run.reset_time(s["lanes"]["a"]["env"]["FAKE_LIMIT_TEXT"])
-        self.assertAlmostEqual(st["cool_until"], max(reset, time.time()) + 60, delta=30)
-        when = time.strftime("%m-%d %H:%M", time.localtime(st["cool_until"]))
-        shown = views.show_text(self.desk, tid)
-        self.assertIn(f"waits for the rest of claude after its usage limit, until {when} (the reset time its error "
-                      "gave, and a minute)", shown)
-        self.assertIn("That return used no try.", shown)
-        self.assertIn("earlier run on claude: out of quota (HTTP 429) (its usage limit; no try used)", shown)
-        out = views.status_text(views.status(self.desk))  # until when, and why
-        self.assertIn(f"resting until {when} (out of quota (HTTP 429)): the reset time its error gave, and a minute", out)
-        d.tick()
-        self.assertEqual(self.desk.meta(tid)["state"], "queued")  # not while its only provider rests
-        self.assertEqual(count.read_text(), "1")
-        self.desk.set_provider_state("claude", cool_until=time.time() - 1)  # the rest ran out
-        m = self.settle(d, tid)
-        self.assertEqual((m["state"], m["error"]), ("done", ""), m)
-        self.assertEqual(count.read_text(), "2")
-        first, second = map(json.loads, seen.read_text().splitlines())
-        kept = self.git_out("rev-parse", f"task/{tid}-try1")
-        self.assertEqual((first["head"], second["head"]), (m["base"], kept))
-        self.assertNotEqual(kept, m["base"])
-        self.assertEqual(second["partial"], f"half done for {tid}\n")
-        self.assertEqual(m["files"], ["hello.txt", "partial.txt"])
-        self.assertIn("You carry on an interrupted run of this same task, from that run's commits "
-                      f"({kept[:12]}).", second["system"])
-        shown = views.show_text(self.desk, tid)
-        self.assertIn(f"  started from: base {m['base'][:12]}", shown)
-        self.assertIn(f"run started from: earlier run's commit {kept[:12]}", shown)
-        self.assertNotIn("waits for the rest", views.show_text(self.desk, tid))
-
     def test_show_reports_no_try_for_lost_login_and_uncounted_network_attempts(self):
         from hansa import run
         cases = (
@@ -19501,154 +19142,6 @@ class DeskTest(DeskCase):
                 self.assertEqual(count.read_text(), "1")
                 self.desk.update(tid, state="cancelled")
 
-    def test_codex_shared_rests_same_home_on_one_and_two_desks(self):
-        from hansa import rests, run
-        other = self.codex_rest_desks()
-        home = Path(self.desk.settings()["providers"]["codex"]["codex_home"])
-        home.mkdir()
-        link = self.tmp / "codex-link"
-        link.symlink_to(home, target_is_directory=True)
-        spellings = [str(home), str(home) + "/", str(link), str(link) + "/"]
-        if self.ignores_case():
-            spellings.append(str(home).swapcase())
-        for spelling in spellings:
-            with self.subTest(spelling=spelling):
-                for desk in (self.desk, other):
-                    s = desk.settings()
-                    s["providers"]["peer"]["codex_home"] = spelling
-                    self.assertEqual(desk.save_settings(s), [])
-                until = run.rest_provider(self.desk, self.desk.settings(), "codex", "quota", "usage limit")
-                for desk, name in ((self.desk, "peer"), (other, "codex"), (other, "peer")):
-                    st = Desk(desk.root).provider_state().get(name, {})
-                    self.assertEqual(st.get("cool_until"), until)
-                    self.assertTrue(st.get("shared_rest"))
-                    self.assertEqual(st.get("rest_how"), "shared")
-                    self.assertEqual(st.get("rest_kind"), "shared")
-                self.assertEqual(len(rests.read()), 1)
-                self.assertNotIn(str(home), rests.rests_file().read_text())
-                rests.record(other, "peer", checked=True)
-                for desk in (self.desk, other):
-                    for name in ("codex", "peer"):
-                        self.assertFalse(Desk(desk.root).provider_state().get(name, {}).get("cool_until"))
-        run.rest_provider(self.desk, self.desk.settings(), "codex", "credit", "credit too low")
-        since = self.desk.provider_state()["codex"]["credit_since"]
-        for name in ("codex", "peer"):
-            self.assertEqual(other.provider_state()[name]["credit_since"], since)
-        from hansa.web import _top_up_provider
-        self.assertTrue(_top_up_provider(other, "peer")["ok"])
-        for desk in (self.desk, other):
-            self.assertFalse(desk.provider_state().get("codex", {}).get("credit_since"))
-
-    def test_codex_shared_rests_different_homes_stay_separate(self):
-        from hansa import rests, run
-        other = self.codex_rest_desks()
-        home = Path(self.desk.settings()["providers"]["codex"]["codex_home"])
-        home.mkdir()
-        # On a case-sensitive volume even case-only differences name separate logins.
-        separate = home.with_name(home.name.upper()) if not self.ignores_case() else self.tmp / "other-login"
-        separate.mkdir()
-        s = other.settings()
-        for name in ("codex", "peer"):
-            s["providers"][name]["codex_home"] = str(separate)
-        self.assertEqual(other.save_settings(s), [])
-        until = run.rest_provider(self.desk, self.desk.settings(), "codex", "quota", "usage limit")
-        self.assertEqual(len(rests.read()), 1)
-        for name in ("codex", "peer"):
-            self.assertFalse(other.provider_state().get(name, {}).get("cool_until"))
-        other_until = run.rest_provider(other, s, "codex", "quota", "usage limit")
-        self.assertEqual(len(rests.read()), 2)
-        for desk, expected in ((self.desk, until), (other, other_until)):
-            self.assertEqual(desk.provider_state()["peer"]["cool_until"], expected)
-
-    def test_codex_shared_rests_never_share_with_other_kinds(self):
-        from hansa import rests, run
-        other = self.codex_rest_desks()
-        for desk in (self.desk, other):
-            s = desk.settings()
-            s["providers"]["claude"]["config_dir"] = s["providers"]["codex"]["codex_home"]
-            s["providers"]["api"] = {"kind": "compatible", "model": "gpt-example",
-                                     "base_url": "https://codex.example.invalid"}
-            self.assertEqual(desk.save_settings(s), [])
-            desk.write_key("api", "sk-codex-rest-test")
-        until = run.rest_provider(self.desk, self.desk.settings(), "codex", "quota", "usage limit")
-        self.assertEqual(len(rests.read()), 1)
-        self.assertEqual(other.provider_state()["codex"]["cool_until"], until)
-        for name in ("claude", "api"):
-            self.assertFalse(other.provider_state().get(name, {}).get("cool_until"))
-        rests.record(other, "codex", checked=True)
-        for name in ("claude", "api"):
-            run.rest_provider(other, other.settings(), name, "quota", "usage limit")
-            for codex in ("codex", "peer"):
-                self.assertFalse(self.desk.provider_state().get(codex, {}).get("cool_until"))
-        self.assertEqual(len(rests.read()), 3)
-
-    def test_codex_shared_rests_missing_home_has_no_runtime_default(self):
-        from hansa import rests, run
-        self.codex_rest_desks()
-        run.rest_provider(self.desk, self.desk.settings(), "codex", "quota", "usage limit")
-        original = rests.read()
-        for value in (None, "", 42, False, "relative-home"):
-            with self.subTest(home=value):
-                s = self.desk.settings()
-                if value is None:
-                    del s["providers"]["peer"]["codex_home"]
-                else:
-                    s["providers"]["peer"]["codex_home"] = value
-                problems = validate(s, self.desk.root)
-                self.assertTrue(any(p.detail["values"].get("provider") == "peer" and
-                                    p.detail["values"].get("field") == "codex_home"
-                                    for p in problems))
-                # A hand-written invalid provider must not acquire another login's rest or break its desk's reads.
-                write_json(self.desk.settings_path, s)
-                self.assertFalse(self.desk.provider_state().get("peer", {}).get("cool_until"))
-                rests.record(self.desk, "peer", cool_until=time.time() + 3600)
-                self.assertEqual(rests.read(), original)
-
-    def test_codex_shared_rests_leave_subscription_and_compatible_identities_unchanged(self):
-        from hansa import rests, run
-        from hansa.desk import claude_home
-        for compatible in (False, True):
-            with self.subTest(compatible=compatible):
-                other = self.shared_rest_desks(compatible)
-                p = self.desk.settings()["providers"]["claude"]
-                identity = ([p["base_url"], self.desk.read_key("claude")] if compatible else
-                            str(claude_home(self.desk.state_dir, "claude", p).resolve()))
-                self.assertEqual(rests.login(self.desk, "claude", p), rests.fingerprint(identity))
-                until = run.rest_provider(self.desk, self.desk.settings(), "claude", "quota", "usage limit")
-                st = other.provider_state()["claude"]
-                self.assertEqual(st["cool_until"], until)
-                self.assertTrue(st["shared_rest"])
-
-    def test_shared_usage_rest_holds_another_desk_and_explains_show_and_status(self):
-        from hansa import rests, run
-        other = self.shared_rest_desks()
-        tid = other.new_task("Wait for the shared login")
-        reset = int(time.time()) + 3600
-        until = run.rest_provider(self.desk, self.desk.settings(), "claude", "quota", "out of quota",
-                                  f"usage limit reached|{reset}")
-        self.assertEqual(until, reset + 60)
-        self.assertEqual(other.provider_state()["claude"]["cool_until"], until)
-        self.assertIn("another desk", provider_problem(other, other.settings(), "claude"))
-        self.assertIn("another desk", views.show_text(other, tid))
-        self.assertIn("another desk", views.status_text(views.status(other)))
-        with unittest.mock.patch("hansa.run.start") as start:
-            Dispatcher(other).tick()
-            start.assert_not_called()
-        self.assertEqual(other.meta(tid)["state"], "queued")
-        self.assertFalse((other.state_dir / "providers.json").exists())  # shared rests stay in the account file
-        other.set_provider_state("claude", check={"ok": True})
-        self.assertNotIn("cool_until", json.loads((other.state_dir / "providers.json").read_text())["claude"])
-        self.assertEqual(other.provider_state()["claude"]["cool_until"], until)
-        # A different folder is a different subscription, even with the same provider name.
-        s = other.settings()
-        s["providers"]["claude"]["config_dir"] = str(self.tmp / "another-login")
-        self.assertEqual(other.save_settings(s), [])
-        self.assertEqual(provider_problem(other, s, "claude"), "")
-        s["providers"]["claude"]["config_dir"] = str(self.tmp / "shared-login")
-        self.assertEqual(other.save_settings(s), [])
-        with unittest.mock.patch.object(rests.time, "time", return_value=until + 1):
-            self.assertEqual(provider_problem(other, s, "claude"), "")
-
     def test_shared_key_rest_matches_endpoint_and_key_and_stores_only_hashes_and_times(self):
         from hansa import rests, run, up
         other = self.shared_rest_desks(compatible=True)
@@ -19708,130 +19201,6 @@ class DeskTest(DeskCase):
                 self.assertEqual(_top_up_provider(other, "claude"), {"ok": True})
                 self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), "")
 
-    def test_shared_usage_ping_on_source_clears_both_desks(self):
-        from hansa import run
-        other = self.shared_rest_desks()
-        run.rest_provider(self.desk, self.desk.settings(), "claude", "quota", "usage limit")
-        self.assertIn("another desk", provider_problem(other, other.settings(), "claude"))
-        self.assertIn("claude: ok", self.hansa("ping", "claude"))
-        for desk in (self.desk, Desk(other.root)):
-            self.assertEqual(provider_problem(desk, desk.settings(), "claude"), "")
-
-    def test_shared_usage_ping_on_peer_clears_source_local_rest(self):
-        from hansa import run
-        for compatible in (False, True):
-            with self.subTest(compatible=compatible):
-                other = self.shared_rest_desks(compatible)
-                run.rest_provider(self.desk, self.desk.settings(), "claude", "quota", "usage limit")
-                run.rest_provider(other, other.settings(), "claude", "quota", "usage limit")
-                self.assertIn("claude: ok", self.hansa("ping", "claude"))
-                for desk in (self.desk, Desk(other.root)):
-                    self.assertEqual(provider_problem(desk, desk.settings(), "claude"), "")
-
-    def test_shared_usage_other_model_ping_stays_ready_until_new_limit(self):
-        from hansa import rests, run
-        other = self.shared_rest_desks()
-        s = self.desk.settings()
-        s["providers"]["claude"]["model"] = "sonnet"
-        self.assertEqual(self.desk.save_settings(s), [])
-        reset = f"usage limit reached|{int(time.time()) + 3600}"
-        until = run.rest_provider(other, other.settings(), "claude", "quota", "usage limit", reset)
-        before = rests.rests_file().read_bytes()
-        self.assertIn("claude: ok", self.hansa("ping", "claude"))
-        self.assertEqual(rests.rests_file().read_bytes(), before)
-        for _ in range(2):
-            fresh = Desk(self.desk.root)
-            self.assertEqual(provider_problem(fresh, fresh.settings(), "claude"), "")
-            self.assertEqual(other.provider_state()["claude"]["cool_until"], until)
-        # Even an identical reset deadline is a new limit, not the one this check answered.
-        self.assertEqual(run.rest_provider(other, other.settings(), "claude", "quota", "usage limit", reset), until)
-        for desk in (self.desk, other):
-            self.assertIn("resting", provider_problem(desk, desk.settings(), "claude"))
-
-    def test_shared_usage_page_check_clears_source_local_rest(self):
-        why = unix_sockets_refused()
-        if why:
-            skip_in_sandbox(self, why, *NEED_UNIX_SOCKETS)
-        from hansa import run
-        other = self.shared_rest_desks()
-        run.rest_provider(other, other.settings(), "claude", "quota", "usage limit")
-        self.assertTrue(self.page_post("/api/check", {"provider": "claude"})["ok"])
-        for desk in (self.desk, other):
-            self.assertEqual(provider_problem(desk, desk.settings(), "claude"), "")
-
-    def test_shared_usage_failed_check_preserves_both_rests(self):
-        from hansa import rests, run
-        other = self.shared_rest_desks()
-        run.rest_provider(other, other.settings(), "claude", "quota", "usage limit")
-        before = rests.rests_file().read_bytes()
-        states = [d.provider_state()["claude"] for d in (self.desk, other)]
-        with unittest.mock.patch.object(run.subprocess, "run", side_effect=subprocess.TimeoutExpired("claude", 90)):
-            self.assertFalse(run.check_provider(self.desk, "claude")["ok"])
-        self.assertEqual(rests.rests_file().read_bytes(), before)
-        for desk, state in zip((self.desk, other), states):
-            after = desk.provider_state()["claude"]
-            after.pop("check", None)
-            self.assertEqual(after, state)
-
-    def test_shared_usage_two_providers_on_one_desk(self):
-        from hansa import run
-        self.shared_rest_desks()
-        s = self.desk.settings()
-        s["providers"]["peer"] = dict(s["providers"]["claude"])
-        self.assertEqual(self.desk.save_settings(s), [])
-        for model in ("opus", "sonnet"):
-            with self.subTest(model=model):
-                s["providers"]["peer"]["model"] = model
-                self.assertEqual(self.desk.save_settings(s), [])
-                run.rest_provider(self.desk, s, "claude", "quota", "usage limit")
-                self.assertIn("resting", provider_problem(self.desk, s, "peer"))
-                self.assertTrue(run.check_provider(self.desk, "peer")["ok"])
-                self.assertEqual(provider_problem(self.desk, s, "peer"), "")
-                self.assertEqual(bool(provider_problem(self.desk, s, "claude")), model != "opus")
-
-    def test_shared_usage_legacy_record_without_model_clears_both_desks(self):
-        from hansa import rests, run
-        other = self.shared_rest_desks()
-        s = self.desk.settings()
-        s["providers"]["claude"]["model"] = "sonnet"
-        self.assertEqual(self.desk.save_settings(s), [])
-        until = time.time() + 3600
-        other.set_provider_state("claude", cool_until=until, reason="usage limit", rest_how="fixed")
-        key = rests.login(other, "claude", other.settings()["providers"]["claude"])
-        rests.rests_file().parent.mkdir(parents=True, exist_ok=True)
-        write_json(rests.rests_file(), {key: {"source": rests.fingerprint(str(other.root)), "cool_until": until}})
-        self.assertTrue(run.check_provider(self.desk, "claude")["ok"])
-        for desk in (self.desk, Desk(other.root)):
-            self.assertEqual(provider_problem(desk, desk.settings(), "claude"), "")
-
-    def test_shared_usage_new_limit_after_clear_rests_every_desk_again(self):
-        from hansa import run
-        other = self.shared_rest_desks()
-        reset = f"usage limit reached|{int(time.time()) + 3600}"
-        until = run.rest_provider(other, other.settings(), "claude", "quota", "usage limit", reset)
-        self.assertTrue(run.check_provider(self.desk, "claude")["ok"])
-        self.assertEqual(provider_problem(other, other.settings(), "claude"), "")
-        self.assertEqual(run.rest_provider(other, other.settings(), "claude", "quota", "usage limit", reset), until)
-        for desk in (self.desk, other):
-            self.assertEqual(desk.provider_state()["claude"]["cool_until"], until)
-            self.assertIn("resting", provider_problem(desk, desk.settings(), "claude"))
-
-    def test_shared_usage_clear_preserves_credit_key_and_login_rests(self):
-        from hansa import run
-        other = self.shared_rest_desks()
-        for kind in ("key", "login"):
-            with self.subTest(kind=kind):
-                run.rest_provider(other, other.settings(), "claude", "quota", "usage limit")
-                until = run.rest_provider(other, other.settings(), "claude", kind, "fix credentials")
-                self.assertTrue(run.check_provider(self.desk, "claude")["ok"])
-                self.assertEqual(other.provider_state()["claude"]["cool_until"], until)
-                self.assertTrue(run.check_provider(other, "claude")["ok"])
-                self.assertEqual(provider_problem(other, other.settings(), "claude"), "")
-        run.rest_provider(other, other.settings(), "claude", "credit", "credit too low")
-        self.assertTrue(run.check_provider(self.desk, "claude")["ok"])
-        for desk in (self.desk, other):
-            self.assertIn("topped up", provider_problem(desk, desk.settings(), "claude"))
-
     def test_shared_rest_unavailable_or_damaged_preserves_local_rests(self):
         from hansa import rests, run
         other = self.shared_rest_desks()
@@ -19869,16 +19238,6 @@ class DeskTest(DeskCase):
         self.assertEqual(sorted(e["cool_until"] for e in rests.read().values()), sorted(untils))
         for desk, until in zip((self.desk, other), untils):
             self.assertEqual(desk.provider_state()["claude"]["cool_until"], until)
-
-    def test_shared_rests_exclude_login_errors_and_top_up_preserves_usage_limits(self):
-        from hansa import run
-        from hansa.web import _top_up_provider
-        other = self.shared_rest_desks()
-        run.rest_provider(self.desk, self.desk.settings(), "claude", "login", "not logged in")
-        self.assertEqual(provider_problem(other, other.settings(), "claude"), "")
-        run.rest_provider(self.desk, self.desk.settings(), "claude", "quota", "usage limit")
-        self.assertEqual(_top_up_provider(other, "claude"), {"ok": True})
-        self.assertIn("another desk", provider_problem(other, other.settings(), "claude"))
 
     def test_shared_rest_file_is_hidden_from_workers_setups_and_checks(self):
         from hansa import rests, run, up
@@ -20038,21 +19397,6 @@ class DeskTest(DeskCase):
         self.assertTrue(_top_up_provider(self.desk, "claude")["ok"])
         self.assertEqual(self.desk.provider_state()["claude"], before)
 
-    def test_429_and_usage_limits_keep_their_timed_rests(self):
-        from hansa import run
-        for text in ("API Error: 429", "usage limit reached", "rate_limit_error", "You've hit your session limit",
-                     "quota exceeded", "too many requests", "额度不足", "额度已用"):
-            with self.subTest(text=text):
-                self.assertEqual(run.unusable_reason({"is_error": True, "result": text}, "")[0], "quota")
-                t = time.time()
-                until = run.rest_provider(self.desk, self.desk.settings(), "claude", "quota", text, text)
-                self.assertAlmostEqual(until, t + 30 * 60, delta=5)
-                self.assertEqual(self.desk.provider_state()["claude"]["rest_how"], "fixed")
-                until = run.rest_provider(self.desk, self.desk.settings(), "claude", "quota", text,
-                                          text + "; resets in 10 minutes")
-                self.assertAlmostEqual(until, t + 11 * 60, delta=5)
-                self.assertEqual(self.desk.provider_state()["claude"]["rest_how"], "reset")
-
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
     def test_settings_provider_row_shows_credit_and_a_top_up_control(self):
         self.credit_run()
@@ -20193,12 +19537,6 @@ class DeskTest(DeskCase):
         write_json(self.desk.tasks_dir / tid / "meta.json", meta)
         self.desk.write_key("kimi", "sk-kimi-replacement")
         self.assert_provider_rests_after_rejection(tid)
-
-    def test_an_old_usage_limit_does_not_rest_a_replacement_key(self):
-        tid = self.provider_result_run(env={"FAKE_QUOTA_ON_COMPAT": "1"})
-        self.desk.write_key("kimi", "sk-kimi-replacement")
-        m = self.assert_stale_provider_result(tid, "kimi", "out of quota", attempt_kind="limit", tries=0)
-        self.assertIsNone(m["attempts"][0]["rest_until"])
 
     def test_an_old_unknown_model_result_does_not_rest_a_replacement_key(self):
         tid = self.provider_result_run(env={"FAKE_NET": f"model:1:{self.tmp / 'starts'}", "FAKE_NET_NO_COMMIT": "1"})
@@ -20544,38 +19882,6 @@ class DeskTest(DeskCase):
         self.hansa("status")  # one row each, without failing on an entry that holds no kind of its own
         self.assertIn("kimi-two", self.hansa("status"))
 
-    def test_a_codex_connection_entry_runs_the_named_entrys_program_and_home_with_its_own_model(self):
-        from hansa import run
-        from hansa.desk import provider_entry
-        s = self.codex_settings()
-        program = Path(s["providers"]["codex"]["codex_path"])
-        program.parent.mkdir(parents=True, exist_ok=True)
-        program.write_text("#!/bin/sh\n")
-        program.chmod(0o755)
-        s["providers"]["codex-two"] = {"connection": "codex", "model": "gpt-other", "effort": "low"}
-        self.assertEqual(self.desk.save_settings(s), [])
-        s = self.desk.settings()
-        p = provider_entry(s, "codex-two")
-        env = run.provider_env(self.desk, "codex-two", p)
-        self.assertEqual((env["HANSA_CODEX_BIN"], env["HANSA_CODEX_HOME"]),
-                         (str(program), s["providers"]["codex"]["codex_home"]))
-        self.assertEqual(Path(env["CLAUDE_CONFIG_DIR"]).name, "claude-codex-two")
-        self.assertEqual((p["model"], p["effort"]), ("gpt-other", "low"))
-        with self.assertRaises(ValueError):  # Codex has no key, through a connection neither
-            self.desk.write_key("codex-two", "sk-any-key-at-all")
-        seen = []
-
-        def answer(argv, **kwargs):
-            seen.append((argv, kwargs["env"]))
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"type": "result", "result": "OK"}), "")
-        with unittest.mock.patch.object(run.subprocess, "run", answer):
-            self.assertTrue(run.check_provider(self.desk, "codex-two")["ok"])
-        [(argv, env)] = seen
-        self.assertEqual((argv[0], argv[argv.index("--model") + 1]), (str(run.CODEX_ADAPTER), "gpt-other"))
-        self.assertEqual(env["HANSA_CODEX_HOME"], s["providers"]["codex"]["codex_home"])
-        # the worker's read fence keeps the named entry's home closed, as for the entry itself
-        self.assertIn(s["providers"]["codex"]["codex_home"], [str(x) for x in run.worker_read_denials(self.desk)])
-
     def test_entries_on_one_connection_rest_together_out_of_credit_with_one_alert(self):
         from hansa import alert, notify, run
         from hansa.web import _top_up_provider
@@ -20844,32 +20150,6 @@ class DeskTest(DeskCase):
                 self.desk.write_key("kimi", "sk-kimi-new-connection-key")
                 self.assertEqual(self.desk.provider_state()["kimi-two"]["cool_until"], 0)
 
-    def test_entries_on_one_connection_keep_their_own_model_usage_and_outage_rests(self):
-        from hansa import rests, run
-        s = self.one_connection()
-        # the provider does not know this entry's model: only this entry rests
-        run.rest_provider(self.desk, s, "kimi-two", "model", "", model="k3")
-        said = self.resting("kimi", "kimi-two", "kimi-old")
-        self.assertIn("k3", said["kimi-two"])
-        self.assertEqual((said["kimi"], said["kimi-old"]), ("", ""))
-        self.desk.set_provider_state("kimi-two", model_since=0, model_unknown="", reason="", rest_how="")
-        # a usage limit: shared on the login, as before
-        run.rest_provider(self.desk, s, "kimi", "quota", "usage limit reached")
-        for n in ("kimi-two", "kimi-old"):
-            self.assertIn("resting", self.resting(n)[n])
-        self.assertEqual(self.resting("apart")["apart"], "")
-        rests.record(self.desk, "kimi", checked=True)  # its end, for the rows below
-        self.desk.set_provider_state("kimi", cool_until=0, reason="", rest_how="")
-        # an unreachable endpoint: this entry alone, as before
-        self.desk.set_provider_state("kimi-old", unreachable_since=time.time(), unreachable_reason="ECONNRESET")
-        self.assertIn("unreachable", self.resting("kimi-old")["kimi-old"])
-        self.assertNotIn("unreachable", self.resting("kimi")["kimi"])
-        # a task waiting for a resting entry starts on the lane's next ready provider, using no try
-        self.desk.set_provider_state("kimi-old", unreachable_since=0, unreachable_reason="")
-        run.rest_provider(self.desk, s, "kimi", "credit", run.CREDIT_LOW)
-        ready = [n for n in s["lanes"]["a"]["providers"] if not provider_problem(self.desk, s, n)]
-        self.assertEqual(ready, ["apart"])
-
     def test_the_coordinator_starts_on_an_entry_with_connection(self):
         from hansa import cli
         s = self.connection_settings()
@@ -20915,1026 +20195,6 @@ class DeskTest(DeskCase):
         dirs = dict(cost.coordinator_dirs(self.desk))
         self.assertEqual(dirs["claude-two"], login / "projects" / cost.slug(self.desk.root))
 
-    def test_every_codex_refusal_gives_the_page_a_rule_it_words_in_both_languages(self):
-        # The page words a refused Codex field from its rule and values (validationCodex), not from the English sentence.
-        page = (Path(__file__).resolve().parent.parent / "hansa" / "ui.html").read_text(encoding="utf-8")
-        tables = re.findall(r"validationCodex:\{(.*?)\},\n", page, re.DOTALL)
-        self.assertEqual(len(tables), 2)  # Chinese and English
-        worded = [set(re.findall(r"(?:^|,)\s*(\w+):(?:\(\)|v) =>", t)) for t in tables]
-        s = self.codex_settings()
-        own = self.tmp / "account"
-        (own / ".codex").mkdir(parents=True)
-        link = self.tmp / "desk-link"
-        link.symlink_to(self.desk.root)
-        cases = {"path": {"codex_path": "relative/codex"}, "web_search": {"web_search": "sometimes"},
-                 "features": {"disabled_features": ["not a name"]}, "account_home": {"codex_home": str(own)},
-                 "account_codex": {"codex_home": str(own / ".codex" / "x")},
-                 "overlaps": {"codex_home": str(link / "inner")},
-                 "inside_denied": {"codex_path": str(self.tmp / "codex-login" / "codex")}}
-        seen = {}
-        with as_home(own):
-            for rule, fields in cases.items():
-                changed = copy.deepcopy(s)
-                changed["providers"]["codex"].update(fields)
-                details = [p.detail for p in validate(changed, self.desk.root) if str(p).startswith("provider codex:")]
-                self.assertTrue(details, rule)
-                for d in details:
-                    self.assertEqual((d["code"], d["values"]["reason"], d["values"]["provider"]), ("field_rule", "codex", "codex"))
-                    seen.setdefault(d["values"]["rule"], d["values"])
-        self.assertEqual(set(seen), set(cases))
-        for table in worded:
-            self.assertEqual(table, set(cases))
-        self.assertEqual(seen["overlaps"]["place"], "desk")
-        alias = seen["overlaps"]["alias"]  # the folder spelled two ways: the page names both
-        self.assertEqual(len(alias), 2)
-        self.assertIn(str(link), alias[0] + " " + alias[1])
-        self.assertEqual(seen["inside_denied"]["path"], str(self.tmp / "codex-login"))
-
-    def test_the_settings_answer_names_the_codex_homes_kept_from_workers_in_the_tilde_form(self):
-        own = self.tmp / "account"
-        own.mkdir()
-        s = self.desk.settings()
-        s["providers"]["cx"] = {"kind": "codex", "model": "gpt-example", "effort": "",
-                                "codex_path": str(self.tmp / "tools" / "codex"), "codex_home": str(own / "codex-home")}
-        s["providers"]["outside"] = {**s["providers"]["cx"], "codex_home": str(self.tmp / "other-home")}
-        with as_home(own):
-            self.assertEqual(self.desk.save_settings(s), [])
-            homes = public_settings(self.desk)["codex_homes_no_read"]
-        self.assertEqual(homes, [{"provider": "cx", "path": "~/codex-home"},
-                                 {"provider": "outside", "path": str(self.tmp / "other-home")}])
-
-    def test_codex_login_check_carries_the_status_login_remedy(self):
-        from hansa import run
-        for status, said in ((None, ""), (401, ""), (403, ""), (401, "fixture auth detail")):
-            with self.subTest(status=status, said=said):
-                result = self.codex_login_check(status, said)
-                reason = "not logged in" + (f" (HTTP {status})" if status else "")
-                reason += f": {said}" if said else ""
-                self.assertEqual((result["ok"], result["detail"]), (False, reason))
-                self.assertEqual(self.desk.provider_state()["codex"]["reason"], reason)
-                with unittest.mock.patch("hansa.cli.check_provider", return_value=result):
-                    self.assertEqual(self.hansa("ping", "codex"), f"codex: NOT ok - {reason}\n")
-                message = result["detail_message"]
-                self.assertEqual(message["code"], "provider_login")
-                self.assertEqual(message["text"], provider_problem(self.desk, self.desk.settings(), "codex"))
-                self.assertEqual(message["values"]["login"],
-                                 f"`{run.codex_login(self.desk.settings()['providers']['codex'])}`")
-
-    def test_codex_login_ping_and_status_read_in_the_page_language(self):
-        from hansa import run
-        for status, said in ((None, ""), (401, ""), (403, ""), (401, "fixture auth detail")):
-            result = self.codex_login_check(status, said)
-            command = run.codex_login(self.desk.settings()["providers"]["codex"])
-            for language in ("zh", "en"):
-                with self.subTest(status=status, said=said, language=language):
-                    shown = self.message_page(check=result, language=language)
-                    for where in ("check", "status"):
-                        self.assertIn(command, shown[where])
-                        self.assertIn("hansa ping codex", shown[where])
-                        if language == "zh":
-                            self.assertIn("尚未登录", shown[where])
-                            self.assertNotIn("not logged in", shown[where])
-                            self.assertNotIn("/login", shown[where])
-                        else:
-                            self.assertIn("not logged in", shown[where])
-                        if status:
-                            self.assertIn(f"HTTP {status}", shown[where])
-                        if said:
-                            self.assertIn(said, shown[where])
-
-    def test_codex_login_note_explains_the_default_home_in_both_languages(self):
-        self.codex_login_check()
-        for language, words in (("en", ("codex login", "Codex's default home", "does not log in this provider")),
-                                ("zh", ("codex login", "Codex 自己的默认主目录", "不算这家服务商的登录"))):
-            with self.subTest(language=language):
-                text = self.message_page(language=language)["providers"]
-                for word in words:
-                    self.assertIn(word, text)
-
-    def test_codex_rest_messages_name_no_key_and_keep_the_login_command(self):
-        from hansa import page_messages, run as hansa_run
-        s = self.codex_settings()
-        program = Path(s["providers"]["codex"]["codex_path"])
-        program.parent.mkdir(parents=True)
-        program.write_text("#!/bin/sh\n")
-        program.chmod(0o755)
-        self.assertEqual(self.desk.save_settings(s), [])
-        s = self.desk.settings()
-        # A lost login after its timed rest has ended still gives the page the login command hansa built.
-        self.desk.set_provider_state("codex", reason="not logged in (HTTP 401)", cool_until=time.time() - 60)
-        text = provider_problem(self.desk, s, "codex")
-        said = page_messages.provider(text, self.desk.provider_state()["codex"], "codex", codex=True)
-        self.assertEqual(said["code"], "provider_login")
-        self.assertIn("CODEX_HOME=", said["values"]["login"])
-        self.assertIn(" login", said["values"]["login"])
-        self.assertIn(said["values"]["login"], text)
-        # An unknown model: the settings answer's words for a Codex provider name no key.
-        hansa_run.rest_provider(self.desk, s, "codex", "model", "", model="gpt-missing")
-        message = public_settings(self.desk)["provider_model_messages"]["codex"]
-        self.assertEqual((message["code"], message["values"]["codex"]), ("provider_model", True))
-        self.assertNotIn("key", message["text"])
-        self.assertNotIn("endpoint", message["text"])
-        # An installation problem still takes precedence over an expired login rest in Status.
-        self.desk.set_provider_state("codex", model_since=0, model_unknown="", reason="The session has expired",
-                                     rest_kind="login", cool_until=time.time() - 60)
-        program.unlink()
-        row = next(row for row in views.status(self.desk)["providers"] if row["name"] == "codex")
-        self.assertIn("cannot be run", row["problem"])
-        self.assertEqual(row["problem_message"]["code"], "unknown")
-
-    def test_codex_accepts_paths_and_defaults_without_existing_files(self):
-        s = self.codex_settings()
-        self.assertFalse(Path(s["providers"]["codex"]["codex_path"]).exists())
-        self.assertFalse(Path(s["providers"]["codex"]["codex_home"]).exists())
-        self.assertEqual(self.desk.save_settings(s), [])
-        write_json(self.desk.settings_path, s)  # a hand-written file without the optional fields loads too
-        loaded = Desk(self.desk.root).settings()["providers"]["codex"]
-        self.assertEqual((loaded["ca_file"], loaded["web_search"]), ("", "disabled"))
-        self.assertEqual(loaded["disabled_features"], ["apps", "plugins", "browser_use", "computer_use",
-                                                     "image_generation", "multi_agent", "hooks"])
-        loaded["disabled_features"].append("another")
-        self.assertNotIn("another", self.desk.settings()["providers"]["codex"]["disabled_features"])
-        for field, value in (("model", ""), ("effort", "unknown")):
-            with self.subTest(field=field):
-                changed = self.codex_settings()
-                changed["providers"]["codex"][field] = value
-                self.codex_refusal(changed, field)
-
-    def test_codex_requires_absolute_program_and_home(self):
-        s = self.codex_settings()
-        for field in ("codex_path", "codex_home"):
-            old = s["providers"]["codex"][field]
-            for value in (None, "", "codex", "~/.codex", 42, False, "/bad\0path"):
-                with self.subTest(field=field, value=value):
-                    if value is None:
-                        s["providers"]["codex"].pop(field, None)
-                    else:
-                        s["providers"]["codex"][field] = value
-                    self.codex_refusal(s, field, "full path", "/")
-            s["providers"]["codex"][field] = old
-
-    def test_codex_home_cannot_be_account_home_or_ancestor(self):
-        from hansa.desk import account_home
-        s = self.codex_settings()
-        own = Path(account_home())
-        for path in ("/", str(own), str(own.parent), str(own / "child" / "..")):
-            with self.subTest(path=path):
-                s["providers"]["codex"]["codex_home"] = path
-                self.codex_refusal(s, "codex_home", path, "account", str(own))
-
-    def test_codex_home_cannot_use_accounts_codex_folder(self):
-        from hansa.desk import account_home
-        s = self.codex_settings()
-        own = account_home() + "/.codex"
-        for path in (own, own + "/child", own + "/../.codex//child/."):
-            with self.subTest(path=path):
-                s["providers"]["codex"]["codex_home"] = path
-                self.codex_refusal(s, "codex_home", path, own)
-
-    def test_codex_save_refuses_programs_in_builtin_no_read_folders(self):
-        s = self.codex_settings()
-        own = self.tmp / "account"
-        own.mkdir()
-        link = own / "codex-link"
-        with as_home(own):
-            for folder in (own / ".codex", own / ".codex" / "packages-next", own / ".ssh", own / ".aws"):
-                target = folder / "bin" / "codex"
-                link.symlink_to(target)
-                for path in (str(target), str(link)):
-                    with self.subTest(path=path, target=target):
-                        s["providers"]["codex"]["codex_path"] = path
-                        problems = self.desk.save_settings(s)
-                        matching = [p for p in problems if p.detail.get("values", {}).get("field") == "codex_path"]
-                        self.assertTrue(matching, problems)
-                        values = matching[0].detail["values"]
-                        self.assertEqual((values["reason"], values["rule"], values["value"]),
-                                         ("codex", "inside_denied", path))
-                        self.assertEqual(values["path"], str(own / (".codex" if ".codex" in str(folder) else folder.name)))
-                        if path == str(link):
-                            self.assertIn("alias", values)
-                link.unlink()
-
-    def test_codex_save_accepts_standard_package_install_and_keeps_principal_denials(self):
-        s = self.codex_settings()
-        own = self.tmp / "account"
-        packages = own / ".codex" / "packages"
-        target = packages / "standalone" / "v1" / "bin" / "codex"
-        target.parent.mkdir(parents=True)
-        target.write_text("#!/bin/sh\n")
-        (packages / "standalone" / "current").symlink_to("v1", target_is_directory=True)
-        link = own / "codex-link"
-        link.symlink_to(packages / "standalone" / "current" / "bin" / "codex")
-        alias = own / "packages-alias"
-        alias.symlink_to(packages, target_is_directory=True)
-        with as_home(own):
-            for path in (str(target), str(link)):
-                s["providers"]["codex"]["codex_path"] = path
-                self.assertEqual(self.desk.save_settings(s), [])
-                for entry in (own / ".codex", packages, packages / "codex-resources", target, alias):
-                    with self.subTest(path=path, entry=entry):
-                        changed = copy.deepcopy(s)
-                        changed["workers_may_not_read"] = [str(entry)]
-                        self.codex_refusal(changed, "codex_path", path, str(entry))
-
-    def test_codex_detection_uses_server_env_path_and_local_bin_without_opening_codex(self):
-        from hansa.desk import codex_suggestion, program
-        own = self.tmp / "server-account"
-        tools = own / "path-bin"
-        local = own / ".local" / "bin" / "codex"
-        target = own / ".codex" / "packages" / "v1" / "codex"
-        override = own / "override" / "codex"
-        for path in (target, tools / "codex", override):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("#!/bin/sh\nexit 99\n")
-            path.chmod(0o755)
-        local.parent.mkdir(parents=True)
-        local.symlink_to(target)
-        env = {"PATH": str(tools), "HANSA_CODEX_BIN": str(override)}
-        s = self.desk.settings()
-        with as_home(own), unittest.mock.patch("builtins.open", side_effect=AssertionError("detection opened a file")), \
-                unittest.mock.patch("io.open", side_effect=AssertionError("detection opened a file")), \
-                unittest.mock.patch("subprocess.run", side_effect=AssertionError("detection ran a program")), \
-                unittest.mock.patch("os.listdir", side_effect=AssertionError("detection scanned a folder")):
-            self.assertEqual(program("codex", env), str(override))
-            env["HANSA_CODEX_BIN"] = str(own / "missing")
-            self.assertEqual(program("codex", env), str(tools / "codex"))
-            env["PATH"] = str(own / "empty-path")
-            suggestion = codex_suggestion(s, env=env)
-            self.assertEqual(suggestion, {"codex_path": str(local), "codex_home": str(own / "codex-home")})
-            s["workers_may_not_read"] = [str(target.parent / "private")]
-            refused = codex_suggestion(s, env=env)
-            self.assertEqual((refused["codex_path"], refused["problem"]["values"]["rule"]), ("", "overlaps"))
-            s["workers_may_not_read"] = []
-            target.chmod(0o644)
-            self.assertEqual(codex_suggestion(s, env=env)["codex_path"], "")
-            target.unlink()
-            target.mkdir()
-            self.assertEqual(program("codex", env), "")  # an executable directory is not a program
-            self.assertFalse((own / "codex-home").exists())
-
-    def test_codex_detection_refuses_the_same_paths_as_save_and_keeps_existing_login(self):
-        from hansa.desk import codex_suggestion
-        own = self.tmp / "server-account"
-        home = own / "codex-home"
-        home.mkdir(parents=True)
-        auth = home / "auth.json"
-        auth.write_text("existing login")
-        hidden = own / ".ssh" / "codex"
-        hidden.parent.mkdir()
-        hidden.write_text("#!/bin/sh\n")
-        hidden.chmod(0o755)
-        s = self.codex_settings()
-        before, rev = self.desk.settings_path.read_bytes(), self.desk.settings_rev()
-        with as_home(own):
-            suggestion = codex_suggestion(s, self.desk.root, {"PATH": "", "HANSA_CODEX_BIN": str(hidden)})
-            self.assertEqual((suggestion["codex_path"], suggestion["found"], suggestion["codex_home"]),
-                             ("", str(hidden), str(home)))
-            s["providers"]["codex"]["codex_path"] = str(hidden)
-            [refusal] = [p for p in self.desk.save_settings(s) if p.detail["values"].get("field") == "codex_path"]
-            for key in ("rule", "value", "path"):
-                self.assertEqual(suggestion["problem"]["values"][key], refusal.detail["values"][key])
-        self.assertEqual(auth.read_text(), "existing login")
-        self.assertEqual((self.desk.settings_path.read_bytes(), self.desk.settings_rev()), (before, rev))
-
-    def test_codex_save_refuses_programs_in_desk_other_desk_and_provider_homes(self):
-        from hansa.desk import desks_file
-        s = self.codex_settings()
-        other = self.tmp / "another-desk"
-        (other / "tasks").mkdir(parents=True)
-        write_json(other / "settings.json", {})
-        desks_file().parent.mkdir(parents=True, exist_ok=True)
-        write_json(desks_file(), [{"desk": str(self.desk.root)}, {"desk": str(other)}])
-        second = self.tmp / "second-login"
-        s["providers"]["second"] = {**s["providers"]["codex"], "codex_home": str(second)}
-        s["providers"]["claude"]["config_dir"] = str(self.tmp / "claude-login")
-        before = self.desk.settings_path.read_bytes()
-        for i, folder in enumerate((self.desk.state_dir, self.desk.secrets_dir, other, second,
-                                    Path(s["providers"]["claude"]["config_dir"]))):
-            folder.mkdir(parents=True, exist_ok=True)
-            alias = self.tmp / f"denied-program-link-{i}"
-            alias.symlink_to(folder, target_is_directory=True)
-            for path in (folder / "codex", alias / "codex"):
-                with self.subTest(path=path):
-                    s["providers"]["codex"]["codex_path"] = str(path)
-                    problems = self.desk.save_settings(s)
-                    matching = [p for p in problems if p.detail.get("values", {}).get("field") == "codex_path"]
-                    self.assertTrue(matching, problems)
-                    self.assertTrue(any(p.detail["values"]["rule"] == "inside_denied" for p in matching))
-                    self.assertTrue(any(str(folder) in str(p) or str(self.desk.root) in str(p) for p in matching))
-        self.assertEqual(self.desk.settings_path.read_bytes(), before)
-
-    def test_codex_detection_refuses_packages_aliasing_desk_state(self):
-        from hansa.desk import codex_suggestion
-        own = self.tmp / "server-account"
-        packages = own / ".codex" / "packages"
-        packages.parent.mkdir(parents=True)
-        packages.symlink_to(self.desk.state_dir, target_is_directory=True)
-        target = packages / "codex"
-        target.write_text("#!/bin/sh\n")
-        target.chmod(0o755)
-        with as_home(own):
-            suggestion = codex_suggestion(self.desk.settings(), self.desk.root,
-                                          {"PATH": "", "HANSA_CODEX_BIN": str(target)})
-        self.assertEqual((suggestion["codex_path"], suggestion["found"]), ("", str(target)))
-        self.assertEqual(suggestion["problem"]["values"]["rule"], "inside_denied")
-
-    def test_settings_answer_codex_suggestion_uses_server_paths_without_saving(self):
-        own = self.tmp / "server-account"
-        local = own / ".local" / "bin" / "codex"
-        local.parent.mkdir(parents=True)
-        local.write_text("#!/bin/sh\nexit 99\n")
-        local.chmod(0o755)
-        before, rev = self.desk.settings_path.read_bytes(), self.desk.settings_rev()
-        with as_home(own, PATH="", HANSA_CODEX_BIN=""):
-            public = public_settings(self.desk)
-        self.assertEqual(public["codex_suggestion"],
-                         {"codex_path": str(local), "codex_home": str(own / "codex-home")})
-        self.assertNotIn("codex_suggestion", public["settings"])
-        self.assertEqual((self.desk.settings_path.read_bytes(), self.desk.settings_rev()), (before, rev))
-        self.assertFalse((own / "codex-home").exists())
-
-    def test_codex_detection_reuses_settings_home_name_lookups(self):
-        from hansa.desk import _one_look, built_in_no_read, codex_suggestion
-        own = self.tmp / "server-account"
-        local = own / ".local" / "bin" / "codex"
-        local.parent.mkdir(parents=True)
-        local.write_text("#!/bin/sh\n")
-        local.chmod(0o755)
-
-        @_one_look
-        def load():
-            built_in_no_read()
-            return codex_suggestion({"providers": {}, "lanes": {}}, env={"PATH": ""})
-
-        with as_home(own), unittest.mock.patch("os.stat", wraps=os.stat) as stat_call, \
-                unittest.mock.patch("os.lstat", wraps=os.lstat) as lstat_call:
-            self.assertEqual(load()["codex_path"], str(local))
-        for name in (".ssh", ".aws", ".netrc"):
-            calls = [c for c in [*stat_call.call_args_list, *lstat_call.call_args_list] if str(c.args[0]) == str(own / name)]
-            self.assertEqual(len(calls), 1, (name, calls))  # the page's existing summary lookup only
-
-    def test_codex_detected_executable_keeps_aliased_and_missing_builtin_paths_closed(self):
-        from hansa.desk import codex_suggestion
-        own = self.tmp / "server-account"
-        packages = own / ".codex" / "packages"
-        binary = packages / "v1" / "codex"
-        binary.parent.mkdir(parents=True)
-        binary.write_text("#!/bin/sh\n")
-        binary.chmod(0o755)
-        s = self.codex_settings()
-        s["providers"]["codex"]["codex_path"] = str(binary)
-        with as_home(own):
-            for name, target, rule in ((".ssh", binary.parent, "inside_denied"),
-                                       (".ssh", packages / "missing", "overlaps"),
-                                       (".config", packages, "overlaps")):
-                with self.subTest(name=name, target=target):
-                    alias = own / name
-                    alias.symlink_to(target, target_is_directory=True)
-                    suggestion = codex_suggestion(s, self.desk.root, {"PATH": "", "HANSA_CODEX_BIN": str(binary)})
-                    self.assertEqual(suggestion["codex_path"], "")
-                    self.assertEqual(suggestion["problem"]["values"]["rule"], rule)
-                    self.codex_refusal(s, "codex_path", str(own / name))
-                    alias.unlink()
-
-    def test_codex_package_read_policy_reaches_new_and_legacy_adapters_only(self):
-        from hansa import run
-        s = self.codex_settings()
-        s["providers"]["legacy"] = {"kind": "compatible", "base_url": "http://codex.invalid", "model": "gpt-example"}
-        s["workers_may_not_read"] = [str(self.tmp / "private")]
-        self.desk.write_key("legacy", "placeholder")
-        self.assertEqual(self.desk.save_settings(s), [])
-        for check in (False, True):
-            for name in ("codex", "legacy", "claude"):
-                with self.subTest(check=check, name=name):
-                    env = run.provider_env(self.desk, name, self.desk.settings()["providers"][name], check=check)
-                    if name == "claude":
-                        self.assertNotIn("HANSA_CODEX_READ_POLICY", env)
-                    else:
-                        expected = {"home": run.account_home(), "denied": s["workers_may_not_read"]}
-                        if check:
-                            expected["check_denied"] = run.worker_read_denials(self.desk, account_codex=False)
-                        self.assertEqual(json.loads(env["HANSA_CODEX_READ_POLICY"]), expected)
-
-    def test_codex_save_refuses_package_links_opening_other_codex_entries(self):
-        s = self.codex_settings()
-        own = self.tmp / "account"
-        codex = own / ".codex"
-        codex.mkdir(parents=True)
-        packages = codex / "packages"
-        with as_home(own):
-            for target in (own, codex, codex / "private", own / ".ssh"):
-                target.mkdir(exist_ok=True)
-                packages.symlink_to(target, target_is_directory=True)
-                s["providers"]["codex"]["codex_path"] = str(packages / "bin" / "codex")
-                self.codex_refusal(s, "codex_path", str(packages), str(codex))
-                packages.unlink()
-
-    def test_codex_package_policy_keeps_another_builtin_aliased_by_codex_closed(self):
-        from contrib.codex.tests.codexkit import shim
-        from hansa import run
-        own = self.tmp / "account"
-        secret = own / ".cursor"  # a worker built-in beyond the check's shorter list
-        packages = secret / "packages"
-        packages.mkdir(parents=True)
-        (own / ".codex").symlink_to(secret, target_is_directory=True)
-        s = self.codex_settings()
-        s["providers"]["legacy"] = {"kind": "compatible", "base_url": "http://codex.invalid", "model": "gpt-example"}
-        self.desk.write_key("legacy", "placeholder")
-        with as_home(own):
-            self.assertEqual(self.desk.save_settings(s), [])
-            policy = json.loads(run.provider_env(self.desk, "legacy", self.desk.settings()["providers"]["legacy"])[shim.READ_POLICY])
-            self.assertIn(str(secret), policy["denied"])
-            opened, blocked = shim.packages_read(str(packages / "codex"), str(own),
-                                                 run.worker_read_denials(self.desk), policy["denied"])
-            self.assertEqual(opened, [])
-            self.assertEqual(blocked, str(secret))
-
-    def test_codex_package_policy_keeps_desk_state_aliased_by_codex_closed(self):
-        from contrib.codex.tests.codexkit import shim
-        from hansa import run
-        own = self.tmp / "account"
-        own.mkdir()
-        s = self.codex_settings()
-        self.assertEqual(self.desk.save_settings(s), [])
-        with as_home(own):
-            for target in (self.desk.state_dir, self.desk.root):
-                with self.subTest(target=target):
-                    (own / ".codex").symlink_to(target, target_is_directory=True)
-                    policy = json.loads(run.provider_env(self.desk, "codex", self.desk.settings()["providers"]["codex"])[shim.READ_POLICY])
-                    opened, blocked = shim.packages_read(str(own / ".codex" / "packages" / "codex"), str(own),
-                                                         run.worker_read_denials(self.desk), policy["denied"])
-                    self.assertEqual(opened, [])
-                    self.assertEqual(blocked, str(target))
-                    (own / ".codex").unlink()
-
-    def test_codex_packages_stay_closed_in_hansas_shared_worker_and_lane_sandboxes(self):
-        from hansa import run
-        own = self.tmp / "account"
-        packages = own / ".codex" / "packages"
-        packages.mkdir(parents=True)
-        lane_tmp = self.tmp / "lane-tmp"
-        lane_tmp.mkdir()
-        s = self.codex_settings()
-        s["providers"]["codex"]["codex_path"] = str(packages / "codex")
-        s["providers"]["second"] = {**s["providers"]["codex"], "codex_path": str(self.tmp / "other-codex")}
-        with as_home(own):
-            self.assertEqual(self.desk.save_settings(s), [])
-            for name in ("claude", "codex", "second"):
-                p, lane = s["providers"][name], s["lanes"]["a"]
-                # Workers and verifiers share sandbox_settings; every setup and lane check uses srt_settings.
-                worker = run.sandbox_settings(self.desk, lane, name, p, self.repo)["sandbox"]["filesystem"]
-                commands = run.srt_settings(self.desk, lane, name, p, self.repo, str(lane_tmp))["filesystem"]
-                for fs in (worker, commands):
-                    for path in run.full_paths([own / ".codex"]):
-                        self.assertIn(path, fs["denyRead"])
-                    for path in run.full_paths([packages]):
-                        self.assertFalse(any(run._above(grant, path) for grant in fs["allowRead"]))
-
-    def test_codex_home_cannot_overlap_desk_repo_or_worktrees(self):
-        s = self.codex_settings()
-        for fence, words in ((self.desk.root, "desk"), (Path(s["lanes"]["a"]["repo"]), "lane a"),
-                             (self.desk.worktrees_dir, "worktrees")):
-            for path in (str(fence), str(fence / "child"), str(fence / "child" / ".."), str(fence.parent)):
-                with self.subTest(fence=fence, path=path):
-                    s["providers"]["codex"]["codex_home"] = path
-                    self.codex_refusal(s, "codex_home", path, str(fence), words)
-        s["providers"]["codex"]["codex_home"] = str(self.tmp / "repository-next-door")
-        self.assertEqual(validate(s, self.desk.root), [])
-        # Every lane's repository is fenced, including one unused by this provider.
-        s["lanes"]["b"] = {**s["lanes"]["a"], "repo": str(self.tmp / "other-repo")}
-        s["providers"]["codex"]["codex_home"] = str(self.tmp / "other-repo" / "login")
-        self.codex_refusal(s, "codex_home", "lane b", "other-repo")
-
-    def test_codex_home_cannot_contain_hidden_entries(self):
-        from hansa.desk import HIDDEN_BY
-        s = self.codex_settings()
-        home = s["providers"]["codex"]["codex_home"]
-        for added in (False, True):
-            entry = home + "/private"
-            s["workers_may_not_read"] = [entry]
-            s[HIDDEN_BY] = {entry: {"by": "coordinator", "at": now()}} if added else {}
-            self.codex_refusal(s, "codex_home", home, entry)
-        # Even an entry a run would leave out must participate in the settings fence.
-        s["providers"]["codex"]["codex_home"] = "/opt"
-        s["workers_may_not_read"] = ["/opt/tools/private"]
-        with unittest.mock.patch.dict(os.environ, {"PATH": "/opt/tools/private/bin"}):
-            self.codex_refusal(s, "codex_home", "/opt/tools/private")
-
-    def test_codex_home_cannot_lie_inside_hidden_entries(self):
-        from hansa.desk import HIDDEN_BY
-        s = self.codex_settings()
-        entry = str(self.tmp / "hidden")
-        for added in (False, True):
-            s["providers"]["codex"]["codex_home"] = entry + "/codex"
-            s["workers_may_not_read"] = [entry]
-            s[HIDDEN_BY] = {entry: {"by": "coordinator", "at": now()}} if added else {}
-            self.codex_refusal(s, "codex_home", entry, entry + "/codex")
-
-    def test_codex_home_can_equal_hidden_entry(self):
-        from hansa.desk import HIDDEN_BY
-        s = self.codex_settings()
-        home = s["providers"]["codex"]["codex_home"]
-        for added in (False, True):
-            s["workers_may_not_read"] = [home + "/child/..//"]
-            s[HIDDEN_BY] = {s["workers_may_not_read"][0]: {"by": "coordinator", "at": now()}} if added else {}
-            self.assertEqual(validate(s, self.desk.root), [])
-        self.assertEqual(self.desk.save_settings(s, by="page"), [])
-
-    def test_codex_home_cannot_contain_hidden_entries_in_another_case(self):
-        if not self.ignores_case():
-            self.skipTest("this disk tells names apart by case")
-        s = self.codex_settings()
-        home = str(self.tmp.resolve() / "codex-login")
-        entry = home + "/auth"  # the missing suffix follows the volume's case rule too
-        s["workers_may_not_read"] = [entry]
-        spellings = [home.upper()]
-        if home.startswith("/private/"):
-            spellings.append("/PRIVATE/" + home[len("/private/"):])
-        for spelling in spellings:
-            with self.subTest(spelling=spelling):
-                s["providers"]["codex"]["codex_home"] = spelling
-                self.codex_refusal(s, "codex_home", spelling, entry, home, "same folder as")
-        s["workers_may_not_read"] = [home]
-        self.assertEqual(validate(s, self.desk.root), [])  # another case is equal, not strictly inside
-
-    def test_codex_home_cannot_use_accounts_codex_folder_in_another_case(self):
-        if not self.ignores_case():
-            self.skipTest("this disk tells names apart by case")
-        s = self.codex_settings()
-        own = self.tmp / "account"
-        own.mkdir()
-        with as_home(own):
-            for existing in (False, True):
-                with self.subTest(existing=existing):
-                    if existing:
-                        (own / ".codex").mkdir()
-                    s["providers"]["codex"]["codex_home"] = str(own / ".CODEX")
-                    self.codex_refusal(s, "codex_home", str(own / ".CODEX"), str(own / ".codex"),
-                                       "same folder as")
-
-    def test_codex_home_cannot_overlap_hidden_entries_through_links(self):
-        s = self.codex_settings()
-        home = self.tmp / "codex-login"
-        home.mkdir()
-        link = self.tmp / "login-link"
-        link.symlink_to(home)
-        for path, entry in ((link, home / "auth"), (link / "login", home),
-                            (home, link / "auth"), (home / "login", link)):
-            with self.subTest(path=path, entry=entry):
-                s["providers"]["codex"]["codex_home"] = str(path)
-                s["workers_may_not_read"] = [str(entry)]
-                self.codex_refusal(s, "codex_home", str(path), str(entry), "same folder as")
-
-    def test_codex_home_cannot_use_accounts_codex_folder_through_a_link(self):
-        s = self.codex_settings()
-        own = self.tmp / "account"
-        (own / ".codex").mkdir(parents=True)
-        link = self.tmp / "account-codex-link"
-        link.symlink_to(own / ".codex")
-        with as_home(own):
-            for path in (str(link), str(link / "missing")):
-                with self.subTest(path=path):
-                    s["providers"]["codex"]["codex_home"] = path
-                    self.codex_refusal(s, "codex_home", path, str(own / ".codex"), "same folder as")
-
-    def test_codex_home_cannot_be_account_home_or_ancestor_through_links(self):
-        s = self.codex_settings()
-        own = self.tmp / "account"
-        own.mkdir()
-        with as_home(own):
-            for i, target in enumerate((own, own.parent, Path("/"))):
-                with self.subTest(target=target):
-                    link = self.tmp / f"account-link-{i}"
-                    link.symlink_to(target)
-                    s["providers"]["codex"]["codex_home"] = str(link)
-                    self.codex_refusal(s, "codex_home", str(link), str(own), "account", "same folder as")
-
-    def test_codex_home_cannot_overlap_desk_repo_or_worktrees_through_links(self):
-        s = self.codex_settings()
-        for i, (fence, words) in enumerate(((self.desk.root, "desk"), (self.repo, "lane a"),
-                                           (self.desk.worktrees_dir, "worktrees"))):
-            link = self.tmp / f"work-link-{i}"
-            link.symlink_to(fence)
-            for path in (str(link), str(link / "missing")):
-                with self.subTest(fence=fence, path=path):
-                    s["providers"]["codex"]["codex_home"] = path
-                    self.codex_refusal(s, "codex_home", path, str(fence), words, "same folder as")
-
-    def test_codex_home_can_equal_hidden_entry_through_a_link(self):
-        s = self.codex_settings()
-        home = self.tmp / "codex-login"
-        home.mkdir()
-        link = home / "same-home"
-        link.symlink_to(home)
-        for path, entry in ((home, link), (link, home)):
-            with self.subTest(path=path, entry=entry):
-                s["providers"]["codex"]["codex_home"] = str(path)
-                s["workers_may_not_read"] = [str(entry)]
-                self.assertEqual(validate(s, self.desk.root), [])
-        self.assertEqual(self.desk.save_settings(s), [])
-
-    def test_codex_missing_home_through_a_link_still_loads(self):
-        s = self.codex_settings()
-        link = self.tmp / "missing-login-link"
-        link.symlink_to(self.tmp / "missing-parent")
-        home = str(link / "missing-home")
-        s["providers"]["codex"]["codex_home"] = home
-        s["providers"]["codex"]["ca_file"] = str(self.tmp / "missing-ca.pem")
-        self.assertFalse(Path(home).exists())
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.assertEqual(Desk(self.desk.root).settings()["providers"]["codex"]["codex_home"], home)
-
-    def test_codex_program_and_ca_cannot_use_hidden_entries_or_home_through_links(self):
-        s = self.codex_settings()
-        hidden = self.tmp / "hidden"
-        hidden.mkdir()
-        s["workers_may_not_read"] = [str(hidden)]
-        home = Path(s["providers"]["codex"]["codex_home"])
-        home.mkdir()
-        for i, fence in enumerate((home, hidden)):
-            link = self.tmp / f"file-link-{i}"
-            link.symlink_to(fence)
-            for field in ("codex_path", "ca_file"):
-                for path in (str(link), str(link / "missing-file")):
-                    with self.subTest(field=field, path=path):
-                        changed = json.loads(json.dumps(s))
-                        changed["providers"]["codex"][field] = path
-                        self.codex_refusal(changed, field, path, str(fence), "same folder as")
-                # A fence named through a link also keeps the file's spelling in the refusal.
-                changed = json.loads(json.dumps(s))
-                changed["providers"]["codex"][field] = str(fence / "missing-file")
-                changed["workers_may_not_read"] = [str(link)]
-                if fence == home:
-                    changed["providers"]["codex"]["codex_home"] = str(link)
-                self.codex_refusal(changed, field, str(fence / "missing-file"), str(link), "same folder as")
-
-    def test_codex_program_and_ca_cannot_use_hidden_entries_or_home_in_another_case(self):
-        if not self.ignores_case():
-            self.skipTest("this disk tells names apart by case")
-        s = self.codex_settings()
-        hidden = str(self.tmp.resolve() / "hidden")
-        s["workers_may_not_read"] = [hidden]
-        for fence in (s["providers"]["codex"]["codex_home"], hidden):
-            for field in ("codex_path", "ca_file"):
-                with self.subTest(fence=fence, field=field):
-                    changed = json.loads(json.dumps(s))
-                    path = fence.upper() + "/missing-file"
-                    changed["providers"]["codex"][field] = path
-                    self.codex_refusal(changed, field, path, fence, "same folder as")
-
-    def test_codex_program_and_ca_cannot_be_hidden_or_inside_home(self):
-        s = self.codex_settings()
-        home, hidden = s["providers"]["codex"]["codex_home"], str(self.tmp / "hidden")
-        s["workers_may_not_read"] = [hidden]
-        for field in ("codex_path", "ca_file"):
-            old = s["providers"]["codex"].get(field)
-            for entry in (home, hidden):
-                for path in (entry, entry + "/file", entry + "/other/../file"):
-                    with self.subTest(field=field, path=path):
-                        s["providers"]["codex"][field] = path
-                        self.codex_refusal(s, field, path, entry)
-            if old is None:
-                s["providers"]["codex"].pop(field)
-            else:
-                s["providers"]["codex"][field] = old
-        s["providers"]["codex"]["codex_path"] = hidden + "-tools/codex"
-        s["providers"]["codex"]["ca_file"] = home + "-certs/ca.pem"
-        self.assertEqual(validate(s, self.desk.root), [])
-
-    def test_codex_ca_file_requires_an_absolute_path_when_given(self):
-        s = self.codex_settings()
-        for path in ("ca.pem", "~/ca.pem", 12, None, ["/ca.pem"]):
-            with self.subTest(path=path):
-                s["providers"]["codex"]["ca_file"] = path
-                self.codex_refusal(s, "ca_file", "full path", "/")
-        for path in ("", str(self.tmp / "missing-ca.pem")):
-            s["providers"]["codex"]["ca_file"] = path
-            self.assertEqual(validate(s, self.desk.root), [])
-
-    def test_codex_web_search_and_disabled_features_validate_values(self):
-        s = self.codex_settings()
-        for value in ("disabled", "cached", "live"):
-            s["providers"]["codex"]["web_search"] = value
-            self.assertEqual(validate(s, self.desk.root), [])
-        for value in (None, True, "enabled", [], {}):
-            s["providers"]["codex"]["web_search"] = value
-            self.codex_refusal(s, "web_search", "disabled", "cached", "live")
-        s["providers"]["codex"]["web_search"] = "disabled"
-        for value in ("apps", None, {}, [1], [True], [""], ["--apps"], ["apps plugins"], ["apps\nhooks"],
-                      ["apps=on"], [["apps"]]):
-            with self.subTest(value=value):
-                s["providers"]["codex"]["disabled_features"] = value
-                self.codex_refusal(s, "disabled_features", "list", "names")
-        for value in ([], ["apps", "future_feature", "feature2"]):
-            s["providers"]["codex"]["disabled_features"] = value
-            self.assertEqual(validate(s, self.desk.root), [])
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.assertEqual(self.desk.settings()["providers"]["codex"]["disabled_features"], value)
-
-    def test_codex_refuses_claude_fields(self):
-        s = self.codex_settings()
-        for field in ("base_url", "config_dir"):
-            s["providers"]["codex"][field] = ""
-            self.codex_refusal(s, field, "unknown field")
-            del s["providers"]["codex"][field]
-
-    def test_codex_fields_do_not_belong_to_other_provider_kinds(self):
-        from hansa.desk import CODEX_FIELDS
-        s = self.codex_settings()
-        for kind in ("subscription", "compatible"):
-            for field, default in CODEX_FIELDS.items():
-                with self.subTest(kind=kind, field=field):
-                    s["providers"]["codex"] = {"kind": kind, "model": "example", field: default}
-                    self.codex_refusal(s, field, "unknown field")
-        s["providers"]["codex"] = {"kind": "unknown", "model": "example"}
-        self.codex_refusal(s, "kind", "subscription", "compatible", "codex")
-
-    def test_codex_has_no_key_and_is_not_in_key_settings(self):
-        s = self.codex_settings()
-        self.assertEqual(self.desk.save_settings(s), [])
-        for key in ("sk-unused", ""):
-            with self.assertRaises(ValueError) as raised:
-                self.desk.write_key("codex", key)
-            for word in ("codex", "no key"):
-                self.assertIn(word, str(raised.exception))
-        self.assertFalse(self.desk.key_file("codex").exists())
-        self.assertNotIn("codex", public_settings(self.desk)["keys"])
-
-    def test_saving_a_provider_as_codex_clears_its_key_and_keeps_its_rests(self):
-        from hansa import run
-        for kind in ("compatible", "subscription"):
-            with self.subTest(kind=kind):
-                s = self.codex_settings()
-                codex = s["providers"].pop("codex")
-                s["providers"]["adapter"] = {"kind": kind, "model": codex["model"],
-                                              "base_url": "http://codex.invalid"}
-                self.assertEqual(self.desk.save_settings(s), [])
-                key = "sk-made-up-for-codex-" + kind
-                self.desk.write_key("adapter", key)
-                self.desk.write_key("claude", "sk-other-provider-keeps-its-key")
-                self.desk.set_provider_state("adapter", cool_until=time.time() + 3600, reason="usage limit",
-                                             credit_since=123, credit_plan="old plan", model_since=456,
-                                             model_unknown="old model", rest_how="minutes", rest_minutes=60)
-                rests = (self.desk.state_dir / "providers.json").read_bytes()
-                base = sh_out("git", "rev-parse", "HEAD", cwd=self.repo)
-                (self.repo / "example.txt").write_text(key + "\n")
-                sh("git", "add", "example.txt", cwd=self.repo)
-                sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Example text", cwd=self.repo)
-                self.assertEqual(run.keys_in_change(self.desk, self.repo, base, "HEAD"), ["adapter"])
-                before = len(self.history_entries())
-                s["providers"]["adapter"] = codex
-                self.assertEqual(self.desk.save_settings(s, by="page", dry=True), [])
-                self.assertEqual(self.desk.read_key("adapter"), key)
-                self.assertEqual(len(self.history_entries()), before)
-                self.assertTrue(save_from_page(self.desk, {"settings": s, "rev": self.desk.settings_rev()})["ok"])
-                self.assertFalse(self.desk.key_file("adapter").exists())
-                self.assertNotIn("adapter", self.desk.keys())
-                self.assertEqual(self.desk.read_key("claude"), "sk-other-provider-keeps-its-key")
-                self.assertEqual((self.desk.state_dir / "providers.json").read_bytes(), rests)
-                self.assertEqual(run.keys_in_change(self.desk, self.repo, base, "HEAD"), [])
-                [entry] = [e for e in self.history_entries()[before:] if e["path"] == "providers.adapter.key"]
-                self.assertEqual((entry["by"], entry["secret_action"], entry["redacted"]),
-                                 ("principal", "cleared", True))
-                self.assertNotIn("old", entry)
-                self.assertNotIn("new", entry)
-                self.assertNotIn(key, (self.desk.state_dir / "settings-history.jsonl").read_text())
-
-    def test_saving_settings_clears_leftover_codex_keys_and_keeps_their_rests(self):
-        for by in ("page", "coordinator"):
-            with self.subTest(by=by):
-                s = self.codex_settings()
-                s["providers"]["second"] = dict(s["providers"]["codex"])
-                self.assertEqual(self.desk.save_settings(s), [])
-                self.desk.write_key("claude", "sk-other-provider-keeps-its-key")
-                keys = {name: "sk-leftover-for-" + name for name in ("codex", "second")}
-                for name, key in keys.items():
-                    # A previous switch wrote settings but left the key behind.
-                    self.desk.key_file(name).write_text(key + "\n")
-                    self.desk.set_provider_state(name, cool_until=time.time() + 3600, reason="usage limit",
-                                                 credit_since=123, credit_plan="old plan", model_since=456,
-                                                 model_unknown="old model", rest_how="minutes", rest_minutes=60)
-                files = [self.desk.settings_path, *(self.desk.key_file(name) for name in keys),
-                         self.desk.state_dir / "providers.json", self.desk.state_dir / "settings-history.jsonl"]
-                unchanged = [f.read_bytes() for f in files]
-                s["cool_minutes"] += 1
-                refused = copy.deepcopy(s)
-                refused["providers"]["codex"]["codex_home"] = "relative/login"
-                problems = self.desk.save_settings(refused, by=by)
-                self.assertTrue(any("codex_home" in p for p in problems), problems)
-                self.assertEqual([f.read_bytes() for f in files], unchanged)
-                self.assertEqual(self.desk.save_settings(s, by=by, dry=True), [])
-                self.assertEqual([f.read_bytes() for f in files], unchanged)
-                before = len(self.history_entries())
-                if by == "page":
-                    self.assertTrue(save_from_page(self.desk, {"settings": s, "rev": self.desk.settings_rev()})["ok"])
-                else:
-                    self.assertEqual(self.desk.save_settings(s, by=by), [])
-                self.assertEqual(self.desk.settings()["cool_minutes"], s["cool_minutes"])
-                self.assertEqual(files[-2].read_bytes(), unchanged[-2])
-                self.assertEqual(self.desk.read_key("claude"), "sk-other-provider-keeps-its-key")
-                entries = self.history_entries()[before:]
-                for name, key in keys.items():
-                    self.assertFalse(self.desk.key_file(name).exists())
-                    self.assertNotIn(name, self.desk.keys())
-                    [entry] = [e for e in entries if e["path"] == f"providers.{name}.key"]
-                    self.assertEqual((entry["by"], entry["secret_action"], entry["redacted"]),
-                                     ("principal" if by == "page" else by, "cleared", True))
-                    self.assertNotIn("old", entry)
-                    self.assertNotIn("new", entry)
-                    self.assertNotIn(key, files[-1].read_text())
-                before = len(self.history_entries())
-                self.assertEqual(self.desk.save_settings(s, by=by), [])
-                self.assertEqual(len(self.history_entries()), before)
-
-    def test_a_refused_change_to_codex_keeps_the_key_settings_and_rests(self):
-        s = self.codex_settings()
-        codex = s["providers"].pop("codex")
-        s["providers"]["adapter"] = {"kind": "compatible", "model": codex["model"],
-                                      "base_url": "http://codex.invalid"}
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.desk.write_key("adapter", "sk-made-up-for-codex")
-        self.desk.set_provider_state("adapter", cool_until=time.time() + 3600, reason="usage limit")
-        files = [self.desk.settings_path, self.desk.key_file("adapter"),
-                 self.desk.state_dir / "providers.json", self.desk.state_dir / "settings-history.jsonl"]
-        before = [f.read_bytes() for f in files]
-        codex["codex_home"] = "relative/login"
-        s["providers"]["adapter"] = codex
-        reply = save_from_page(self.desk, {"settings": s, "rev": self.desk.settings_rev()})
-        self.assertFalse(reply["ok"])
-        self.assertTrue(any("codex_home" in p for p in reply["problems"]), reply)
-        self.assertEqual([f.read_bytes() for f in files], before)
-
-    def test_codex_effort_has_no_endpoint_warning_and_compatible_effort_keeps_it(self):
-        for kind, address in (("codex", ""), ("subscription", ""),
-                              ("compatible", "https://example.invalid"), ("compatible", "http://codex.invalid")):
-            with self.subTest(kind=kind, address=address):
-                provider = {"kind": kind, "base_url": address}
-                for effort, source in (("high", "task"), ("", "provider")):
-                    shown = views.effort_text(effort, source, provider)
-                    self.assertIn("effort high from the task's --effort" if effort else "claude's default effort", shown)
-                    self.assertEqual("may ignore effort" in shown, kind == "compatible")
-                    self.assertEqual("endpoint is not Claude's own" in shown, kind == "compatible")
-
-    def test_codex_cannot_be_coordinators_provider(self):
-        s = self.codex_settings()
-        s["coordinator"]["provider"] = "codex"
-        self.codex_refusal(s, "coordinator", "Claude Code")
-        write_json(self.desk.settings_path, s)
-        result = subprocess.run([sys.executable, "-m", "hansa", "--desk", str(self.desk.root), "coordinator", "-p", "hi"],
-                                capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(result.returncode, 0)
-        for word in ("coordinator", "codex", "Claude Code"):
-            self.assertIn(word, result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-
-    def test_codex_home_is_fenced_from_lane_write_lists(self):
-        s = self.codex_settings()
-        s["providers"]["codex"]["codex_home"] = str(self.tmp / "codex-logins" / "login")
-        home = s["providers"]["codex"]["codex_home"]
-        for path in (home, home + "/child", home + "/child/..", str(Path(home).parent)):
-            with self.subTest(path=path):
-                s["lanes"]["a"]["write"] = [path]
-                problems = validate(s, self.desk.root)
-                self.assertTrue(any(all(word in str(p) for word in ("lane a", "provider codex", "Codex home", home))
-                                    for p in problems), problems)
-        s["lanes"]["a"]["write"] = [home + "-cache"]
-        self.assertEqual(validate(s, self.desk.root), [])
-
-    def test_codex_providers_can_share_a_home(self):
-        s = self.codex_settings()
-        s["providers"]["second"] = dict(s["providers"]["codex"])
-        self.assertEqual(self.desk.save_settings(s), [])
-        loaded = self.desk.settings()["providers"]
-        self.assertEqual(loaded["codex"]["codex_home"], loaded["second"]["codex_home"])
-
-    def test_codex_legacy_compatible_endpoint_is_unchanged(self):
-        s = self.codex_settings()
-        s["providers"]["adapter"] = {"kind": "compatible", "model": "example", "base_url": "http://codex.invalid"}
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.desk.write_key("adapter", "sk-example")
-        self.assertEqual(provider_problem(self.desk, self.desk.settings(), "adapter"), "")
-        self.assertEqual(self.desk.settings()["providers"]["adapter"]["base_url"], "http://codex.invalid")
-
-    def test_old_codex_provider_explains_how_to_change_it_without_changing_it(self):
-        s = self.desk.settings()
-        s["providers"]["adapter"] = {"kind": "compatible", "model": "example", "base_url": "http://codex.invalid"}
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.desk.write_key("adapter", "sk-made-up-for-codex")
-        self.desk.set_provider_state("adapter", cool_until=time.time() + 3600, reason="usage limit")
-        for kind, address, matches in (("compatible", "http://codex.invalid", True),
-                                       ("compatible", "http://codex.invalid/", True),
-                                       ("compatible", "https://codex.invalid", False),
-                                       ("compatible", "http://codex.invalid/api", False),
-                                       ("compatible", "http://codex.invalid.example", False),
-                                       ("subscription", "http://codex.invalid", False)):
-            with self.subTest(kind=kind, address=address):
-                s["providers"]["adapter"]["kind"] = kind
-                s["providers"]["adapter"]["base_url"] = address
-                self.assertEqual(self.desk.save_settings(s), [])
-                files = [self.desk.settings_path, self.desk.key_file("adapter"), self.desk.events_path,
-                         self.desk.state_dir / "providers.json", self.desk.state_dir / "settings-history.jsonl"]
-                before = [f.read_bytes() for f in files]
-                shown = self.hansa("explain", "provider", "adapter")
-                notes = [line for line in shown.splitlines() if "docs/codex.md" in line]
-                self.assertEqual(len(notes), int(matches))
-                if matches:
-                    for part in ("adapter", "Codex", "old way", "choosing", "kind Codex", "page", "replaces",
-                                 "made-up address and key", "More: docs/codex.md"):
-                        self.assertIn(part, notes[0])
-                    self.assertNotIn("automatically", notes[0])
-                    self.assertEqual(public_settings(self.desk)["old_codex_providers"], ["adapter"])
-                else:
-                    self.assertEqual(public_settings(self.desk)["old_codex_providers"], [])
-                self.assertEqual([f.read_bytes() for f in files], before)
-
-    def test_codex_explain_provider_names_program_home_and_own_login(self):
-        s = self.codex_runtime_settings(codex_home=str(self.tmp / "codex login"))
-        program = self.tmp / "tools with spaces" / "codex"
-        program.parent.mkdir()
-        shutil.copy2(s["providers"]["codex"]["codex_path"], program)
-        s["providers"]["codex"]["codex_path"] = str(program)
-        self.assertEqual(self.desk.save_settings(s), [])
-        shown = self.hansa("explain", "provider", "codex")
-        self.assertIn(str(program), shown)
-        self.assertIn(s["providers"]["codex"]["codex_home"], shown)
-        self.assertIn("Codex's own login", shown)
-        self.assertIn(f"CODEX_HOME={shlex.quote(s['providers']['codex']['codex_home'])} "
-                      f"{shlex.quote(str(program))} login", shown)
-        for word in ("key", "endpoint", "CLAUDE_CONFIG_DIR"):
-            self.assertNotIn(word, self.own_words(shown))
-
-    def test_codex_explain_lane_names_all_provider_homes_for_every_run(self):
-        s = self.codex_runtime_settings()
-        s["providers"]["second"] = {**s["providers"]["codex"], "codex_home": str(self.tmp / "second-login")}
-        for provider in ("claude", "codex"):
-            with self.subTest(provider=provider):
-                s["lanes"]["a"]["providers"] = [provider]
-                self.assertEqual(self.desk.save_settings(s), [])
-                shown = self.hansa("explain", "lane", "a")
-                denial = next((line for line in shown.splitlines() if "Codex homes" in line), "")
-                self.assertIn("every run", denial)
-                for name in ("codex", "second"):
-                    self.assertIn(s["providers"][name]["codex_home"], denial)
-
-    def test_codex_model_reminders_and_alerts_use_pings_model_only_remedy(self):
-        from hansa import run
-        self.codex_runtime_settings()
-        out = self.alert_fake()
-        answer = subprocess.CompletedProcess([], 1, json.dumps({
-            "is_error": True, "api_error_status": 404, "result": "model_not_found"}), "")
-        with unittest.mock.patch.object(run.subprocess, "run", return_value=answer):
-            ping = self.hansa("ping", "codex")
-        tid = self.desk.new_task("Wait for a known model", lane="a")
-        self.desk.update(tid, attempts=[{"provider": "codex", "kind": "model", "at": now(),
-                                        "error": "unknown model gpt-example"}])
-        for command, shown in (("ping", ping), ("status", self.hansa("status")),
-                               ("explain provider", self.hansa("explain", "provider", "codex")),
-                               ("explain task", self.hansa("explain", "task", tid))):
-            with self.subTest(command=command):
-                line = next(line for line in shown.splitlines() if "does not know model" in line)
-                self.assertIn("gpt-example", line)
-                self.assertIn("its model in settings", line)
-                self.assertNotIn("key", line)
-                self.assertNotIn("endpoint", line)
-        [event] = self.events("provider_model")
-        post = notify._item(self.desk, event)[1]
-        self.assertIn("its model in settings", post)
-        self.assertNotIn("key", post)
-        for language in ("en", "zh"):
-            with self.subTest(language=language):
-                if language == "zh":
-                    s = self.desk.settings()
-                    s["alert_language"] = language
-                    self.assertEqual(self.desk.save_settings(s, by="page"), [])
-                    self.desk.set_provider_state("codex", model_since=0)
-                    run.rest_provider(self.desk, self.desk.settings(), "codex", "model", "missing")
-                self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
-                sent = self.alerted(out)[-1]
-                self.assertEqual(sent["kind"], "model")
-                for word in ("codex", "gpt-example", "its model in settings" if language == "en" else "模型"):
-                    self.assertIn(word, sent["text"])
-                for word in ("key", "endpoint", "密钥"):
-                    self.assertNotIn(word, sent["text"])
-
-    def test_codex_ping_changed_settings_does_not_name_a_key(self):
-        from hansa import run
-        self.codex_runtime_settings()
-
-        def changed_meanwhile(argv, **kwargs):
-            s = self.desk.settings()
-            s["providers"]["codex"]["model"] = "new-model"
-            self.assertEqual(self.desk.save_settings(s), [])
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "OK"}), "")
-
-        with unittest.mock.patch.object(run.subprocess, "run", side_effect=changed_meanwhile):
-            shown = self.hansa("ping", "codex")
-        self.assertIn("codex: NOT ok", shown)
-        self.assertIn("settings changed", shown)
-        self.assertIn("check again", shown)
-        self.assertNotIn("key", shown)
-        self.assertNotIn("endpoint", shown)
-        self.assertNotIn("check", self.desk.provider_state().get("codex", {}))
-
     def test_missing_lane_providers_does_not_break_missing_claude_hold(self):
         from hansa import run
         self.hansa("lane", "add", "b", "--like", "a")
@@ -21954,35 +20214,6 @@ class DeskTest(DeskCase):
         self.assertEqual(self.events("task_not_started"), [])
         for lane in ("a", "b"):
             self.assertEqual(run.sandbox_held(self.desk)[lane]["start"]["cause"], "claude")
-
-    def test_codex_legacy_key_rejection_names_configured_login_and_ping(self):
-        s = self.codex_runtime_settings(codex_home=str(self.tmp / "codex login"))
-        self.desk.set_provider_state("codex", cool_until=time.time() + 3600,
-                                     reason="key rejected (HTTP 401)")
-        problem = provider_problem(self.desk, s, "codex")
-        command = f"CODEX_HOME={shlex.quote(s['providers']['codex']['codex_home'])} " \
-                  f"{shlex.quote(s['providers']['codex']['codex_path'])} login"
-        self.assertIn(command, problem)
-        self.assertIn("hansa ping codex", problem)
-        self.assertIn("401", problem)
-        self.assertNotIn("key", self.own_words(problem))
-        self.assertNotIn("endpoint", problem)
-
-    def test_codex_legacy_key_rejection_rest_expires_without_ping(self):
-        s = self.codex_runtime_settings(codex_home=str(self.tmp / "codex login"))
-        p = s["providers"]["codex"]
-        self.desk.set_provider_state("codex", cool_until=time.time() + 3600,
-                                     reason="key rejected (HTTP 401)")
-        problem = provider_problem(self.desk, s, "codex")
-        self.assertIn(f"CODEX_HOME={shlex.quote(p['codex_home'])} {shlex.quote(p['codex_path'])} login", problem)
-        self.assertIn("hansa ping codex", problem)
-        self.assertNotIn("key", self.own_words(problem))
-        self.desk.set_provider_state("codex", cool_until=time.time() - 3600)
-        self.assertEqual(provider_problem(self.desk, s, "codex"), "")
-        shown = self.hansa("explain", "provider", "codex")
-        self.assertIn("now: ready", shown)
-        self.assertNotIn("key", self.own_words(shown))
-        self.assertNotIn("endpoint", shown)
 
     def test_task_on_lane_without_providers_waits_and_other_lanes_start(self):
         self.hansa("lane", "add", "b", "--like", "a")
@@ -22025,341 +20256,6 @@ class DeskTest(DeskCase):
             self.desk.set_provider_state("claude", cool_until=time.time() + 3600, reason="usage limit")
             run.provider_rest_news(self.desk, s, "claude")
             self.assertEqual(self.events("provider_rested"), [])
-
-    def test_codex_queued_worker_uses_own_adapter_and_provider_environment(self):
-        from hansa import run
-        s = self.codex_runtime_settings(web_search="cached", disabled_features=["apps", "hooks"])
-        os.environ.update(HANSA_CLAUDE=str(self.tmp / "missing-claude"), ANTHROPIC_API_KEY="not-for-codex",
-                          HANSA_CODEX_BIN="ignored", HANSA_CODEX_CA_FILE="ignored",
-                          HANSA_CODEX_DISABLE="ignored", HANSA_CODEX_WEB_SEARCH="live")
-        tid = self.desk.new_task("Report the result", lane="a")
-        with self.codex_runtime() as (calls, record):
-            m = self.settle(Dispatcher(self.desk), tid)
-        self.assertEqual((m["state"], m["provider"]), ("done", "codex"), m)
-        self.assertEqual(len(calls), 1)
-        self.assert_codex_adapter_env(calls[0], s["providers"]["codex"])
-        home = s["providers"]["codex"]["codex_home"]
-        self.assertEqual(json.loads(record.read_text())["env"]["CODEX_HOME"], home)
-        argv = calls[0]["argv"]
-        worker_fs = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]
-        adapter_fs = self.srt_calls()[-1]["settings"]["filesystem"]
-        self.assertEqual(adapter_fs["denyRead"], [p for p in worker_fs["denyRead"] if p not in run.full_paths([home])])
-        self.assertTrue((self.desk.tasks_dir / tid / "result.md").read_text().strip())
-        self.assertTrue(m["usage"])
-
-    def test_codex_provider_check_opens_only_packages_with_the_worker_read_rules(self):
-        from hansa import run
-        s = self.codex_runtime_settings()
-        own = self.tmp / "account"
-        packages = own / ".codex" / "packages"
-        packages.mkdir(parents=True)
-        program = packages / "codex"
-        shutil.copy2(s["providers"]["codex"]["codex_path"], program)
-        s["providers"]["codex"]["codex_path"] = str(program)
-        with as_home(own):
-            self.assertEqual(self.desk.save_settings(s), [])
-            with self.codex_runtime("check_ok.jsonl"):
-                result = run.check_provider(self.desk, "codex")
-        self.assertTrue(result["ok"], result)
-        fs = self.srt_calls()[-1]["settings"]["filesystem"]
-        self.assertEqual(fs["allowRead"], run.full_paths([packages]))
-        for path in run.full_paths([own / ".codex", self.desk.secrets_dir]):
-            self.assertIn(path, fs["denyRead"])
-
-    def test_codex_checks_use_own_adapter_for_ping_page_and_automatic_probe(self):
-        from hansa import run, up
-        s = self.codex_runtime_settings()
-        os.environ["HANSA_CLAUDE"] = str(self.tmp / "missing-claude")
-        with self.codex_runtime("check_ok.jsonl") as (calls, record), \
-                unittest.mock.patch.object(up, "recorded_program", return_value="/missing/recorded-claude"):
-            shown = self.hansa("ping", "codex")
-            self.assertIn("codex: ok", shown)
-            self.assertNotIn("/missing/recorded-claude", shown)
-            self.assertTrue(run.check_provider(self.desk, "codex", claude="/missing/page-claude")["ok"])
-            self.desk.set_provider_state("codex", unreachable_since=time.time() - 3600, probe_at=0)
-            d = Dispatcher(self.desk)
-            d.probe_providers(s)
-            for th in d.probes.values():
-                th.join(60)
-                self.assertFalse(th.is_alive(), "automatic provider check did not finish")
-        self.assertEqual(len(calls), 3)
-        for call in calls:
-            self.assert_codex_adapter_env(call, s["providers"]["codex"], check=True)
-            argv = call["argv"]
-            self.assertEqual(argv[argv.index("--tools") + 1], "")
-            self.assertEqual(argv[argv.index("--max-turns") + 1], "1")
-            self.assertNotIn("--session-id", argv)
-        self.assertTrue(self.desk.provider_state()["codex"]["check"]["ok"])
-        self.assertEqual(json.loads(record.read_text())["stdin"], "Reply with the single word OK.")
-
-    def test_codex_worker_is_not_held_when_another_lane_cannot_find_claude(self):
-        self.codex_runtime_settings()
-        self.hansa("lane", "add", "b", "--like", "a")
-        s = self.desk.settings()
-        s["lanes"]["b"]["providers"] = ["claude"]
-        self.assertEqual(self.desk.save_settings(s), [])
-        os.environ["HANSA_CLAUDE"] = str(self.tmp / "missing-claude")
-        blocked = self.desk.new_task("Wait for Claude", lane="b")
-        tid = self.desk.new_task("Report the result", lane="a")
-        # An unrelated, hand-edited provider without a kind must not break the shared hold either.
-        s["providers"]["unfinished"] = {"model": "example"}
-        s["lanes"]["b"]["providers"].append("unfinished")
-        write_json(self.desk.settings_path, s)
-        d = Dispatcher(self.desk)
-        with self.codex_runtime():
-            d.tick()
-            self.assertEqual(self.desk.meta(tid)["state"], "running")
-            self.assertEqual(self.settle(d, tid)["state"], "done")
-        self.assertEqual(self.desk.meta(blocked)["state"], "queued")
-
-    def test_codex_certificate_and_empty_features_are_passed_only_from_settings(self):
-        from hansa import run
-        ca = self.tmp / "ca.pem"
-        ca.write_text("fixture certificate")
-        for cert in (str(ca), ""):
-            with self.subTest(cert=cert):
-                s = self.codex_runtime_settings(ca_file=cert, web_search="live", disabled_features=[])
-                os.environ.update(HANSA_CODEX_CA_FILE="/ignored/ca.pem", HANSA_CODEX_DISABLE="apps")
-                with self.codex_runtime("check_ok.jsonl") as (calls, record):
-                    self.assertTrue(run.check_provider(self.desk, "codex")["ok"])
-                self.assert_codex_adapter_env(calls[0], s["providers"]["codex"], check=True)
-                argv = json.loads(record.read_text())["argv"]
-                self.assertIn('web_search="live"', argv)
-                self.assertNotIn("apps", argv)
-                actual_ca = json.loads(record.read_text())["env"]["CODEX_CA_CERTIFICATE"]
-                default = "/etc/ssl/cert.pem" if Path("/etc/ssl/cert.pem").is_file() else None
-                self.assertEqual(actual_ca, cert or default)
-
-    def test_codex_missing_installation_or_program_waits_with_path_and_no_start(self):
-        from hansa import run
-        self.codex_runtime_settings()
-        tid = self.desk.new_task("Wait for installation", lane="a")
-        bad = self.tmp / "bad-program"
-        cases = (("missing", None), ("not-executable", "#!/bin/sh\n"), ("directory", None))
-        for which in ("adapter", "codex"):
-            for state, text in cases:
-                path = bad / which / state
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if text:
-                    path.write_text(text)
-                    path.chmod(0o644)
-                elif state == "directory":
-                    path.mkdir()
-                s = self.desk.settings()
-                if which == "codex":
-                    s["providers"]["codex"]["codex_path"] = str(path)
-                    self.assertEqual(self.desk.save_settings(s), [])
-                with self.subTest(which=which, state=state), \
-                        unittest.mock.patch.object(run, "CODEX_ADAPTER", path if which == "adapter" else run.CODEX_ADAPTER), \
-                        unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")):
-                    problem = provider_problem(self.desk, self.desk.settings(), "codex")
-                    self.assertIn(str(path), problem)
-                    self.assertIn("cannot be run", problem)
-                    self.assertFalse(run.check_provider(self.desk, "codex")["ok"])
-                    Dispatcher(self.desk).tick()
-                    self.assertEqual(self.desk.meta(tid)["state"], "queued")
-                    self.assertIn(str(path), waiting_reason(self.desk, self.desk.settings(), self.desk.meta(tid), set()))
-                    self.assertIn(str(path), self.hansa("ping", "codex"))
-                    self.assertNotIn("Traceback", self.hansa("ping", "codex"))
-        self.codex_runtime_settings()
-        wrapper = self.tmp / "incomplete" / "bin" / "claude-or-codex"
-        wrapper.parent.mkdir(parents=True)
-        wrapper.write_text("#!/bin/sh\n")
-        wrapper.chmod(0o755)
-        with unittest.mock.patch.object(run, "CODEX_ADAPTER", wrapper):
-            self.assertIn(str(wrapper.parent.parent / "shim" / "hansa_codex_shim.py"),
-                          provider_problem(self.desk, self.desk.settings(), "codex"))
-
-    def test_codex_usage_credit_plan_model_and_login_rests_record_real_adapter_results(self):
-        from hansa import run
-        self.codex_runtime_settings()
-        cases = (("usage_limit.jsonl", "limit", "cool_until"),
-                 ("out_of_credits.jsonl", "credit", "credit_since"),
-                 ("plan_upgrade.jsonl", "credit", "credit_since"),
-                 ("model_not_found.jsonl", "model", "model_since"),
-                 ("not_logged_in.jsonl", "login", "cool_until"))
-        for fixture, kind, field in cases:
-            with self.subTest(fixture=fixture):
-                write_json(self.desk.state_dir / "providers.json", {})
-                with self.codex_runtime(fixture):
-                    m = self.codex_attempt()
-                self.assertEqual((m["state"], m["attempts"][-1]["kind"], run.tries_used(m["attempts"])),
-                                 ("queued", kind, 0), m)
-                st = self.desk.provider_state()["codex"]
-                self.assertGreater(st[field], time.time() if field == "cool_until" else 0)
-                problem = provider_problem(self.desk, self.desk.settings(), "codex")
-                self.assertNotIn("key", self.own_words(problem))
-                self.assertNotIn("endpoint", problem)
-                if kind == "limit":
-                    self.assertEqual(st["rest_how"], "reset")
-                    self.assertAlmostEqual(st["cool_until"], time.time() + 3 * 3600 + 60, delta=180)
-                if fixture == "plan_upgrade.jsonl":
-                    self.assertIn("plan", st["credit_plan"])
-                with self.codex_runtime("check_ok.jsonl"):
-                    checked = run.check_provider(self.desk, "codex")
-                    if kind == "credit":
-                        self.assertNotIn("key", self.own_words(self.hansa("ping", "codex")))
-                self.assertTrue(checked["ok"])
-                self.assertEqual(checked.get("rest_kept") if kind == "credit" else checked.get("rest_ended"),
-                                 "credit" if kind == "credit" else "quota" if kind == "limit" else kind)
-                self.assertEqual(bool(provider_problem(self.desk, self.desk.settings(), "codex")), kind == "credit")
-
-    def test_codex_401_and_403_are_login_rests_until_ping_with_configured_command(self):
-        from hansa import run
-        s = self.codex_runtime_settings()
-        p = s["providers"]["codex"]
-        for status in (401, 403):
-            with self.subTest(status=status):
-                write_json(self.desk.state_dir / "providers.json", {})
-                fixture = self.tmp / f"http-{status}.jsonl"
-                fixture.write_text(json.dumps({"type": "turn.failed", "error": {
-                    "message": f"unexpected status {status}: authentication_error"}}) + "\n")
-                with self.codex_runtime(str(fixture)):
-                    m = self.codex_attempt()
-                self.assertEqual((m["state"], m["attempts"][-1]["kind"], run.tries_used(m["attempts"])),
-                                 ("queued", "login", 0), m)
-                self.desk.set_provider_state("codex", cool_until=time.time() - 1)
-                problem = provider_problem(self.desk, self.desk.settings(), "codex")
-                command = f"CODEX_HOME={shlex.quote(p['codex_home'])} {shlex.quote(p['codex_path'])} login"
-                self.assertIn(command, problem)
-                self.assertIn("hansa ping codex", problem)
-                self.assertNotIn("key", self.own_words(problem))
-                self.assertNotIn("/login", problem)
-                with self.codex_runtime(str(fixture)):
-                    self.assertFalse(run.check_provider(self.desk, "codex")["ok"])
-                self.desk.set_provider_state("codex", cool_until=time.time() - 1)
-                with self.codex_runtime("check_ok.jsonl"):
-                    shown = self.hansa("ping", "codex")
-                    self.assertIn("codex: ok", shown)
-                    self.assertIn("lost login", shown)
-                self.assertEqual(provider_problem(self.desk, self.desk.settings(), "codex"), "")
-
-    def test_codex_task_model_uses_provider_model(self):
-        s = self.codex_runtime_settings()
-        with self.codex_runtime() as (calls, record):
-            m = self.codex_attempt(model="task-model-ignored")
-        self.assertEqual(m["state"], "done", m)
-        self.assert_codex_adapter_env(calls[0], s["providers"]["codex"])
-        self.assertEqual(m["model_asked"], s["providers"]["codex"]["model"])
-        self.assertNotIn("task-model-ignored", json.loads(record.read_text())["argv"])
-
-    def test_codex_homes_are_denied_to_all_runs_and_adapter_opens_only_its_own(self):
-        from hansa import run
-        s = self.codex_runtime_settings()
-        s["providers"]["second"] = {**s["providers"]["codex"], "codex_home": str(self.tmp / "second-login")}
-        # The principal need not list either home; a linked spelling must also be fenced.
-        own = Path(s["providers"]["codex"]["codex_home"])
-        own.mkdir()
-        alias = self.tmp / "login-alias"
-        alias.symlink_to(own)
-        s["providers"]["codex"]["codex_home"] = str(alias)
-        self.assertEqual(self.desk.save_settings(s), [])
-        denied = run.worker_read_denials(self.desk)
-        homes = run.full_paths([alias, s["providers"]["second"]["codex_home"]])
-        self.assertIn(str(own.resolve()), homes)
-        for home in homes:
-            self.assertIn(home, denied)
-        self.assertEqual(s["workers_may_not_read"], [])
-        wt = run.prepare(self.desk, "a", s["lanes"]["a"], self.desk.meta(self.desk.new_task("Prepare sandbox")))[0]
-        for pname in ("claude", "codex", "second"):
-            for fs in (run.sandbox_settings(self.desk, s["lanes"]["a"], pname, s["providers"][pname], wt)["sandbox"]["filesystem"],
-                       run.srt_settings(self.desk, s["lanes"]["a"], pname, s["providers"][pname], wt, str(self.tmp))["filesystem"]):
-                for home in homes:
-                    self.assertIn(home, fs["denyRead"])
-        with self.codex_runtime():
-            m = self.codex_attempt()
-        self.assertEqual(m["state"], "done", m)
-        adapter_box = self.srt_calls()[-1]["settings"]["filesystem"]
-        self.assertNotIn(str(own.resolve()), adapter_box["denyRead"])
-        self.assertNotIn(str(alias), adapter_box["denyRead"])
-        self.assertIn(s["providers"]["second"]["codex_home"], adapter_box["denyRead"])
-
-    def test_codex_homes_and_shell_startup_files_are_kept_from_workers(self):
-        from hansa import run
-        home = self.tmp / "shell-home"
-        home.mkdir()
-        startup = home / ".zshenv"
-        startup.write_text("export EXAMPLE=value\n")
-        s = self.codex_settings()
-        self.assertEqual(self.desk.save_settings(s), [])
-        with unittest.mock.patch("hansa.run.account_home", return_value=str(home)):
-            box = run.sandbox_settings(self.desk, s["lanes"]["a"], "claude", s["providers"]["claude"], self.repo)
-        for path in run.full_paths([s["providers"]["codex"]["codex_home"], startup]):
-            self.assertIn(path, box["sandbox"]["filesystem"]["denyRead"])
-
-    def test_codex_lane_env_is_refused_and_old_values_are_filtered_before_adapter(self):
-        from hansa import run
-        self.codex_runtime_settings()
-        reserved = {"HANSA_CODEX_": "prefix", "HANSA_CODEX_RUN": "0", "HANSA_CODEX_BIN": "/bad/codex",
-                    "HANSA_CODEX_HOME": "/bad/home", "HANSA_CODEX_CA_FILE": "/bad/ca",
-                    "HANSA_CODEX_DISABLE": "apps", "HANSA_CODEX_FUTURE_SETTING": "ignored"}
-        for key, value in reserved.items():
-            with self.subTest(key=key), self.assertRaises(SystemExit) as e:
-                self.hansa("lane", "set", "a", "env", f"{key}={value}")
-            self.assertIn(key, str(e.exception))
-            self.assertIn("provider", str(e.exception))
-        s = self.desk.settings()
-        s["lanes"]["a"]["env"] = {**reserved, "FROM_LANE_ENV": "lane value"}
-        write_json(self.desk.settings_path, s)
-        loaded = Desk(self.desk.root).settings()
-        self.assertEqual(loaded["lanes"]["a"]["env"], s["lanes"]["a"]["env"])
-        self.assertEqual(run.lane_env(self.desk, loaded["lanes"]["a"])[0], {"FROM_LANE_ENV": "lane value"})
-        with self.codex_runtime() as (calls, record):
-            m = self.codex_attempt()
-        self.assertEqual(m["state"], "done", m)
-        self.assert_codex_adapter_env(calls[0], loaded["providers"]["codex"])
-        self.assertTrue(all(any(k in line for line in m["env_left_out"]) for k in reserved))
-        called = json.loads(record.read_text())
-        self.assertEqual(called["env"]["FROM_LANE_ENV"], "lane value")
-        self.assertIsNone(called["env"]["HANSA_CODEX_BIN"])
-        self.assertIsNone(called["env"]["HANSA_CODEX_RUN"])
-
-    def test_codex_legacy_compatible_adapter_start_still_runs_alongside_native_kind(self):
-        from contrib.codex.tests.codexkit import FAKES, WRAPPER
-        from hansa import run
-        s = self.codex_runtime_settings()
-        s["providers"]["adapter"] = {"kind": "compatible", "model": "gpt-example", "base_url": "http://codex.invalid"}
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.desk.write_key("adapter", "sk-example")
-        os.environ["HANSA_CLAUDE"] = str(WRAPPER)
-        # The legacy adapter gets these from codex.env in a real desk; supply them at the same boundary.
-        with self.codex_runtime("check_ok.jsonl", HANSA_CODEX_BIN=str(FAKES / "codex"),
-                                HANSA_CODEX_HOME=s["providers"]["codex"]["codex_home"], HANSA_CODEX_SRT=run.srt_bin()):
-            self.assertTrue(run.check_provider(self.desk, "adapter")["ok"])
-            self.assertTrue(run.check_provider(self.desk, "codex")["ok"])
-        with self.codex_runtime(HANSA_CODEX_BIN=str(FAKES / "codex"),
-                                HANSA_CODEX_HOME=s["providers"]["codex"]["codex_home"], HANSA_CODEX_SRT=run.srt_bin()):
-            tid = self.desk.new_task("Legacy report", lane="a")
-            proc = run.start(self.desk, tid, "a", "adapter")
-            m = run.finish(self.desk, tid, proc.wait(timeout=60))
-        self.assertEqual((m["state"], m["provider"]), ("done", "adapter"), m)
-
-    def test_codex_native_provider_works_when_serve_was_started_with_adapter(self):
-        from contrib.codex.tests.codexkit import WRAPPER
-        self.codex_runtime_settings()
-        os.environ["HANSA_CLAUDE"] = str(WRAPPER)
-        with self.codex_runtime():
-            m = self.settle(Dispatcher(self.desk), self.desk.new_task("Report the result", lane="a"))
-        self.assertEqual((m["state"], m["provider"]), ("done", "codex"), m)
-
-    def test_codex_check_does_not_crash_a_resting_provider_without_kind(self):
-        from hansa import run
-        s = self.desk.settings()
-        del s["providers"]["claude"]["kind"]
-        write_json(self.desk.settings_path, s)  # hand-edited settings, not a valid save
-        self.desk.set_provider_state("claude", cool_until=time.time() + 3600, reason="old rest")
-        with unittest.mock.patch.object(run.subprocess, "run", side_effect=AssertionError("ran a program")):
-            self.assertIn("kind", provider_problem(self.desk, self.desk.settings(), "claude"))
-            self.assertIn("kind", views.provider_status_problem(self.desk, self.desk.settings(), "claude", []))
-            checked = run.check_provider(self.desk, "claude")
-            self.assertFalse(checked["ok"])
-            self.assertIn("kind", checked["detail"])
-        result = subprocess.run([sys.executable, "-m", "hansa", "--desk", str(self.desk.root), "ping", "claude"],
-                                capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for word in ("claude: NOT ok", "kind"):
-            self.assertIn(word, result.stdout)
-        self.assertNotIn("Traceback", result.stdout + result.stderr)
 
     def test_patch_sleeps_lets_another_thread_sleep_without_counting_it(self):
         slept = threading.Event()
@@ -24300,17 +22196,6 @@ class DeskTest(DeskCase):
         self.desk.write_key("mimo", "sk-mimo-12345678")  # a closed request is not told
         self.assertEqual(len(self.events("ask_ready")), 2)
 
-    def test_a_request_naming_a_provider_not_set_up_yet_gets_the_note_once_it_is_ready(self):
-        self.desk.add_ask("Please set up provider kimi and its key")
-        self.assertNotIn("kimi", self.desk.asks()[0]["ready_then"])
-        s = self.desk.settings()
-        s["providers"]["kimi"] = {"kind": "compatible", "model": "m", "effort": "", "base_url": "https://x"}
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.assertEqual([a["note"] for a in views.status(self.desk)["asks"]], [""])  # no key yet
-        self.desk.write_key("kimi", "sk-kimi-12345678")
-        self.assertEqual([a["note"] for a in views.status(self.desk)["asks"]], ["kimi is ready now: done?"])
-        self.assertEqual([(e["provider"], e["ids"]) for e in self.events("ask_ready")], [("kimi", [1])])
-
     def test_a_provider_ready_again_after_its_rest_is_posted_once(self):
         s = self.desk.settings()
         s["providers"]["mimo"] = {"kind": "compatible", "model": "m", "effort": "", "base_url": "https://x"}
@@ -25238,16 +23123,6 @@ class DeskTest(DeskCase):
             self.assertEqual(plan["no_read"], [secret])
             self.assertEqual(cli.no_read_paths(self.desk, plan, "someone"), ([secret], []))
 
-    def test_hansa_notes_lists_a_file_whose_links_cannot_be_followed_as_such(self):
-        (self.desk.notes_dir / "plan.md").write_text("# Plan\n")
-        (self.desk.notes_dir / "odd.md").write_text("# Odd\n")
-        with self.unfollowable(self.desk.notes_dir.resolve() / "odd.md"):
-            code, out, _ = self.hansa_notes()
-        self.assertEqual(code, 0)
-        self.assertIn("odd.md  (hansa cannot follow its links to see where it leads; not read)", out)
-        self.assertNotIn("leads out of notes/", out)
-        self.assertIn("plan.md", out)
-
     def test_a_system_folder_named_through_a_link_is_named_as_the_path_spells_it_too(self):
         # as /lib, a link to /usr/lib on many Linux systems, is to /usr/lib/x
         from hansa import desk
@@ -25339,39 +23214,6 @@ class DeskTest(DeskCase):
         self.assertIn(f"Read(//{root}/.hansa/**)", s["permissions"]["deny"])
         self.assertEqual(s["env"], {"KEEP": "1"})  # other settings there stay
         self.assertEqual(len(list(self.desk.state_dir.glob("coordinator-settings.json.*"))), 1)  # the old one, kept once
-
-    def test_the_coordinator_writes_its_notes_without_asking_and_loads_no_connectors_or_guesses(self):
-        show = self.tmp / "argv-claude"  # the session: the one variable, then its options one per line
-        show.write_text("#!/bin/sh\necho \"$CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION\"\n"
-                        "for x in \"$@\"; do echo \"$x\"; done\n")
-        show.chmod(0o755)
-        notes = self.desk.root / "notes"
-        self.assertTrue(notes.is_dir())  # a new desk has it
-        shutil.rmtree(notes)  # a desk made before notes/ (and before notes/PROJECT.md)
-        mine = self.desk.root / ".claude" / "settings.json"
-        mine.write_text(json.dumps({"permissions": {"allow": ["Bash(hansa:*)"], "deny": []}}))
-        r = subprocess.run([str(Path(__file__).resolve().parent.parent / "bin" / "hansa"), "--desk", str(self.desk.root),
-                            "coordinator"], capture_output=True, text=True,
-                           env={**os.environ, "HANSA_CLAUDE": str(show), "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION": "1"})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(notes.is_dir())  # made when it starts
-        self.assertEqual(notes.stat().st_uid, self.desk.root.stat().st_uid)
-        self.assertFalse((notes / "PROJECT.md").exists())  # only init writes it, once
-        root = str(self.desk.root).lstrip("/")
-        rules = json.loads(mine.read_text())["permissions"]
-        self.assertIn(f"Edit(//{root}/notes/**)", rules["allow"])  # one Edit rule: Write and Edit alike
-        self.assertTrue(self.covered(rules["allow"], "Edit", f"/{root}/notes/plan.md"))
-        for closed in ("settings.json", "tasks/t0001/task.md", "lanes/a/brief.md", "events.jsonl", "secrets/x.key",
-                       ".hansa/web-token"):  # only notes/ is allowed; these stay denied
-            self.assertFalse(self.covered(rules["allow"], "Edit", f"/{root}/{closed}"), closed)
-            self.assertTrue(self.covered(rules["deny"], "Edit", f"/{root}/{closed}"), closed)
-        out = r.stdout.splitlines()
-        self.assertEqual(out[0], "false")  # over the principal's own setting
-        argv = out[1:]
-        given = json.loads(argv[argv.index("--settings") + 1])
-        self.assertIs(given["disableClaudeAiConnectors"], True)
-        self.assertIs(given["promptSuggestionEnabled"], False)
-        self.assertNotIn("--strict-mcp-config", argv)  # the machine's MCP servers stay
 
     def test_the_coordinator_session_gets_a_follower_at_an_inbox_path_hansa_chose(self):
         echo = self.tmp / "echo-claude"  # the session: its pid (hansa's own, which it became) and its options
@@ -26209,17 +24051,6 @@ class DeskTest(DeskCase):
         self.assertEqual(plugin.summary(self.desk)["push_failed"], [])
         self.assertEqual(alert.failure_line(self.desk), "")
         self.assertEqual(views.status(self.desk)["alert_failed"], "")
-
-    def test_the_status_lines_summary_holds_no_code_key_token_address_or_title(self):
-        self.summary_desk()
-        plugin.write_summary(self.desk)
-        path = self.desk.root / "statusline.json"
-        self.assertEqual(plugin.summary_path(self.desk), path)
-        text = path.read_text()
-        for secret in ("493817", "sk-provider-key-123456", "fixture-push-key-7788", "api.day.app",
-                       self.desk.web_token(), "?t=", "#t=", "Title", "Ask text"):
-            self.assertNotIn(secret, text)
-        self.assertEqual(json.loads(text)["page"], "http://127.0.0.1:8790/")
 
     def test_hansa_serve_writes_the_status_lines_summary_at_each_round_with_the_time(self):
         path = self.desk.root / "statusline.json"
@@ -27144,28 +24975,6 @@ class DeskTest(DeskCase):
         perms = json.loads((self.desk.root / ".claude" / "settings.json").read_text())["permissions"]
         self.assertIn(f"Edit(//{str(self.desk.root).lstrip('/')}/lanes/**)", perms["deny"])  # one way to change them
 
-    def test_cost_says_the_coordinators_usage_is_not_counted_when_it_runs_as_another_user(self):
-        echo = self.tmp / "echo-claude"
-        echo.write_text("#!/bin/sh\necho \"$@\"\n")
-        echo.chmod(0o755)
-        start = [str(Path(__file__).resolve().parent.parent / "bin" / "hansa"), "--desk", str(self.desk.root), "coordinator"]
-        r = subprocess.run(start, capture_output=True, text=True, env={**os.environ, "HANSA_CLAUDE": str(echo)})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(cost.report(self.desk)["coordinator_uncounted"], "")  # the same user: counted
-        # now root starts it on the account's Linux desk: the account's hansa (through runuser) does the desk's part
-        self.stand_in_runuser()
-        me = os.getuid()
-        with unittest.mock.patch.object(account, "LINUX", True), unittest.mock.patch.object(account, "uid", lambda: 0), \
-                unittest.mock.patch.object(account, "owner", lambda path: me):
-            self.coordinator_as_root({})
-        rep = cost.report(self.desk)
-        self.assertIn("not counted", rep["coordinator_uncounted"])
-        self.assertIn("runs as root", rep["coordinator_uncounted"])
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            main(["--desk", str(self.desk.root), "cost"])
-        self.assertIn("coordinator's own usage and its helpers' are not counted", out.getvalue())
-
     def test_a_lane_repository_must_belong_to_the_user_hansa_runs_as(self):
         with unittest.mock.patch.object(account, "owner", lambda path: 4242):
             with self.assertRaises(SystemExit) as e:
@@ -27316,9 +25125,6 @@ class DeskTest(DeskCase):
         self.assertEqual(self.argv[self.argv.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", self.argv)  # its other options stay
 
-    def test_ping_says_it_ended_the_usage_limit_rest(self):
-        self.ping_ends_rest("quota", "out of quota (HTTP 429)", "usage limit")
-
     def test_ping_says_it_ended_the_lost_login_rest(self):
         self.ping_ends_rest("login", "not logged in (Please run /login)", "lost login")
 
@@ -27342,17 +25148,6 @@ class DeskTest(DeskCase):
         self.assertIn("topped up", provider_problem(self.desk, self.desk.settings(), "claude"))
         Dispatcher(self.desk).tick()
         self.assertEqual(self.desk.meta(tid)["state"], "queued")
-
-    def test_ping_reports_an_imported_usage_rest(self):
-        from hansa import run
-        other = self.shared_rest_desks()
-        run.rest_provider(other, other.settings(), "claude", "quota", "usage limit")
-        self.assertTrue(self.desk.provider_state()["claude"]["shared_rest"])
-        out = self.hansa("ping", "claude")
-        for part in ("claude: ok", "ended", "rest", "usage limit"):
-            self.assertIn(part, out)
-        self.assertEqual(self.desk.provider_state()["claude"]["check"]["rest_ended"], "quota")
-        self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), "")
 
     def test_credit_ping_keeps_the_pages_ok_result_and_rest_notice(self):
         from hansa import run
@@ -28347,31 +26142,6 @@ class DeskTest(DeskCase):
             self.assertIn("If a command you need is refused", prompt)
         self.assertIn("Bash(git commit:*)", self.denied_by(task))
         self.assertIn("Bash(git checkout:*)", self.allowed_by(verify))
-
-    def test_workers_and_verifiers_cannot_read_the_desks_notes_or_card(self):
-        from hansa import run
-        seen = self.tmp / "argv.jsonl"
-        s = self.desk.settings()
-        s["lanes"]["a"]["env"] = {"FAKE_SHOW_ARGV": str(seen)}
-        self.assertEqual(self.desk.save_settings(s), [])
-        tid = self.desk.new_task("Add hello.txt")
-        self.assertEqual(self.settle(Dispatcher(self.desk), tid)["state"], "done")
-        with contextlib.redirect_stdout(io.StringIO()):
-            main(["--desk", str(self.desk.root), "verify", tid])
-        self.settle(Dispatcher(self.desk), self.desk.meta(tid)["verify"])
-        task, verify = [json.loads(x) for x in seen.read_text().splitlines()[-2:]]
-        notes, card = self.desk.notes_dir, self.desk.root / "CLAUDE.md"
-        rules = [run.rule("Read", notes), f"Read(//{str(card).lstrip('/')})"]
-        for argv in (task, verify):
-            for r in rules:
-                self.assertIn(r, self.denied_by(argv))
-            deny = self.sandbox_of(argv)["filesystem"]["denyRead"]  # their commands too
-            self.assertIn(str(notes), deny)
-            self.assertIn(str(card), deny)
-        lane, p = self.desk.settings()["lanes"]["a"], self.desk.settings()["providers"]["claude"]
-        srt = run.srt_settings(self.desk, lane, "claude", p, self.repo, str(self.tmp / "t"))["filesystem"]["denyRead"]
-        self.assertIn(str(notes), srt)  # the setup and the check
-        self.assertIn(str(card), srt)
 
     def test_the_coordinator_cannot_push_or_publish_from_its_own_shell(self):
         self.assertEqual(self.echo_coordinator().returncode, 0)  # the desk's permissions brought up to date
@@ -32258,20 +30028,6 @@ class DeskTest(DeskCase):
                 self.assertTrue(any(e["event"] == "project_files_cleared" and e["task"] == run_id
                                     for e in map(json.loads, self.desk.events_path.read_text().splitlines())))
 
-    def test_project_settings_the_start_commit_does_not_hold_are_cleared_before_a_codex_run(self):
-        from contrib.codex.tests.codexkit import FAKES
-        expected = self.commit_project_files()
-        record = self.tmp / "seen.jsonl"
-        s = self.codex_runtime_settings()
-        s["providers"]["codex"]["codex_path"] = str(self.project_observer(FAKES / "codex", record))
-        self.assertEqual(self.desk.save_settings(s), [])
-        with self.codex_runtime():
-            self.assertEqual(self.codex_attempt()["state"], "done")
-            record.unlink()
-            sh(sys.executable, str(self.plant_script()), cwd=self.desk.worktrees_dir / "a")
-            m = self.codex_attempt()
-        self.assert_project_files_cleared(m, record, expected, before_run=True)
-
     def test_project_settings_the_lanes_setup_leaves_are_cleared_before_the_run_starts(self):
         # the setup runs just before the worker, in the same process: hansa clears after it, outside the sandbox
         from contrib.codex.tests.codexkit import FAKES
@@ -32422,12 +30178,6 @@ class DeskTest(DeskCase):
                 self.assertEqual(m.get("files") or [], [])
                 (wt / ".codex" / "locked").chmod(0o700)
                 shutil.rmtree(wt / ".codex")
-
-    def test_the_project_names_hansa_clears_are_those_the_codex_adapter_protects(self):
-        from contrib.codex.tests.codexkit import shim
-        from hansa import project_files, run
-        self.assertEqual({n.split("/")[0] for n in shim.NESTED_CONFIG}, set(run.PROJECT_SETTINGS_NAMES))
-        self.assertEqual(set(project_files.NAMES), {*run.PROJECT_SETTINGS_NAMES, ".mcp.json"})
 
     def test_a_branch_ref_that_leads_to_another_ref_does_not_lead_hansas_commit_onto_it(self):
         # commit hansa's end-of-session commit onto the base, while HEAD still names the session's branch
@@ -33172,17 +30922,6 @@ class DeskTest(DeskCase):
                 self.assertEqual((n["state"], n.get("leftovers"), n["files"]), ("done", None, ["hello.txt"]), n)
                 self.assert_no_git_trace(mark, m["id"])
 
-    def test_a_blocked_end_that_cannot_clear_the_worktree_notes_it_in_hansas_words_only(self):
-        from hansa import run
-        m, mark, _ = self.blocked_run(Dispatcher(self.desk), "work", "start", self.SAFETY_SHAPES[0][1],
-                                      more={"moved": "garbage"})
-        self.assertEqual((m["state"], m["blocked"].get("note")), ("blocked", "its worktree could not be cleared; the "
-                                                                  "lane's next task removes what is left there"), m)
-        [ev] = [e for e in self.events("blocked_set_aside") if e["task"] == m["id"]]
-        self.assertEqual(ev["note"], m["blocked"]["note"])
-        for f in [self.desk.tasks_dir / m["id"] / "meta.json", self.desk.events_path]:
-            self.assertNotIn(mark, f.read_text(), f)
-
     def test_a_branch_a_blocked_run_made_and_left_is_removed_and_its_commits_kept_in_a_patch(self):
         # checkout -b where the run began, a commit, back on its branch: the branch holds none of HEAD's commits
         shape = self.SAFETY_SHAPES[0][1]
@@ -33745,16 +31484,6 @@ class DeskTest(DeskCase):
             self.assertIn(words, text)
         self.assertIn("VERDICT: does not hold", text)
 
-    def test_verification_instructions_allow_notes_but_keep_ordinary_and_unsafe_failures(self):
-        from hansa.run import VERIFY_END, VERIFY_TASK
-        text = " ".join((VERIFY_TASK + VERIFY_END).split())  # the verifier's instructions, before and after the task
-        for words in ('VERDICT: holds, with notes', 'In ordinary use', 'something that worked before',
-                      'In any state', 'merges into the wrong branch', 'loses work', 'shows a key',
-                      'reports a check passed that did not pass', 'rare combinations of states',
-                      'a cancel, a restart, a failed write', 'settings left from before the change',
-                      'a setting made by hand', 'under "Notes"', 'each with what it would take to meet it'):
-            self.assertIn(words, text)
-
     def test_retry_replaces_the_original(self):
         m = self.settle(Dispatcher(self.desk), self.desk.new_task("Add hello.txt"))
         main(["--desk", str(self.desk.root), "retry", m["id"], "also", "add", "a", "second", "line"])
@@ -34247,79 +31976,6 @@ class DeskTest(DeskCase):
             self.settle(d, new)
             tid = new
 
-    def test_a_follow_up_gives_the_original_one_line_per_earlier_round_this_note_and_two_reports(self):
-        tid = self.desk.new_task(self.ORIGINAL, lane="a")
-        chain, texts = [tid], {}
-        # each round: how the earlier task ended, its verification's verdict (None: not verified) and report,
-        # and the form of the follow-up
-        plan = [("done", None, "", ()), ("failed", "does not hold", "V1 found the badge missing", ("--fresh",)),
-                ("done", "holds", "V2 saw the badge", ()), ("done", "unsure", "V3 could not start the page", ()),
-                ("done", "", "", ()), ("done", "", "V5 wrote no verdict", ())]
-        for k, (state, verdict, vreport, form) in enumerate(plan):
-            prev = chain[-1]
-            vid = self.ended(prev, state, f"R{k}: the report of round {k}.", verdict, vreport)
-            note = f"N{k} start of the note. " + "x" * 200 + f" N{k}-TAIL"
-            texts.update({t: (self.desk.tasks_dir / t / "task.md").read_text() for t in chain})
-            new, text = self.follow_up(prev, *form, note)
-            earlier = [f"N{j}-TAIL" for j in range(k)] + [f"R{j}:" for j in range(k)] + \
-                [p[2] for p in plan[:k] if p[2]]
-            carried = ["The earlier task's report:\n"
-                       + self.quoted(text, f"R{k}: the report of round {k}.", "the earlier task's worker")]
-            if vreport:
-                carried.append(f"The report of {vid}, the verification of the earlier task (a worker who ran the "
-                               f"change to see whether it holds; its verdict: {verdict or 'none'}):\n"
-                               + self.quoted(text, vreport, f"the worker who verified it ({vid})"))
-            else:
-                earlier.append("the verification of the earlier task")
-            self.assert_follow_up(new, text, chain, note, carried, earlier)
-            line = next(line for line in text.splitlines() if line.startswith(f"- {prev}:"))
-            self.assertIn(state, line)
-            if verdict is None:
-                self.assertIn("not verified", line)
-            elif verdict:
-                for part in (f"verified by {vid}", f"verdict: {verdict}"):
-                    self.assertIn(part, line)
-            else:
-                for part in (vid, "without a verdict"):
-                    self.assertIn(part, line)
-                self.assertNotIn("verified by", line)
-            self.assertIn(f"\n- {tid}: ", text)
-            self.assertIn("; the original task, above; ", text)
-            for j, t in enumerate(chain[1:]):  # each earlier follow-up's line: the start of its note, cut
-                self.assertIn(f"\n- {t}: ", text)
-                self.assertIn(f"; its note: \"N{j} start of the note. {'x' * 128} ...\"; its whole text: "
-                              f"hansa show {t} --full\n", text)
-            self.assertEqual({t: (self.desk.tasks_dir / t / "task.md").read_text() for t in chain}, texts)  # kept
-            self.assertEqual(self.desk.meta(prev)["state"], "replaced")
-            chain.append(new)
-        self.assertIn(f"\n- {chain[1]}: failed, verified by ", text)  # how it ended, though replaced since
-        self.assertNotIn("You start from", text)  # nothing ran: no commit to start from
-
-    def test_a_follow_up_of_a_chain_made_before_notes_were_recorded_says_only_what_is_known(self):
-        tid = self.desk.new_task(self.ORIGINAL, lane="a")
-        self.ended(tid, "done", "OLD REPORT 1")
-        old = self.desk.new_task(self.ORIGINAL + f"\n\n---\nFollow-up to {tid} (done). What to change: OLD NOTE 1"
-                                 + "\nThe earlier task's report:\nOLD REPORT 1", parent=tid, lane="a")
-        self.desk.update(tid, state="replaced", replaced_by=old)  # as hansa did then: no record of how it ended
-        self.ended(old, "done", "OLD REPORT 2")
-        new, text = self.follow_up(old, "the new note")
-        self.assert_follow_up(new, text, [tid, old], "the new note", ["OLD REPORT 2"], ["OLD NOTE 1", "OLD REPORT 1"])
-        self.assertIn(f"\n- {tid}: replaced, not verified; the original task, above; ", text)
-        self.assertIn(f"\n- {old}: done, not verified; its note was not recorded on its own (it was sent back before "
-                      f"hansa recorded notes); its whole text: hansa show {old} --full\n", text)
-        self.ended(new, "failed", "NEW REPORT 3")
-        third, text = self.follow_up(new)  # no note this time
-        self.assertEqual(text.count(self.ORIGINAL), 1)
-        self.assertEqual(re.findall(r"^- (t\d+): ", text, re.M), [tid, old, new])
-        self.assertIn(f"\n- {new}: failed, not verified; its note: \"the new note\"; ", text)
-        self.assertIn(f"\nFollow-up to {new} (failed).\nThe earlier task's report:\n"
-                      + self.quoted(text, "NEW REPORT 3", "the earlier task's worker"), text)
-        for x in ("OLD NOTE 1", "OLD REPORT", "What to change"):
-            self.assertNotIn(x, text)
-        self.ended(third, "done", "REPORT 4")
-        _, text = self.follow_up(third, "fourth")
-        self.assertIn(f"\n- {third}: done, not verified; no note; its whole text: hansa show {third} --full\n", text)
-
     def test_a_follow_up_with_update_or_from_the_previous_commit_is_built_the_same_way(self):
         d = Dispatcher(self.desk)
         tid = self.desk.new_task(self.ORIGINAL)
@@ -34478,18 +32134,6 @@ class DeskTest(DeskCase):
         self.assertEqual(text.count("## Your report and verdict\n"), 2)  # the worker's, quoted, and hansa's, last
         self.assertGreater(text.rindex("## Your report and verdict\n"), text.index(f"END REPORT {token}"))
 
-    def test_a_report_that_holds_the_token_is_quoted_with_another(self):
-        from hansa import cli
-        taken, fresh = "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"
-        report = f"It printed BEGIN REPORT {taken} once."
-        drawn = iter([taken, fresh])
-        with unittest.mock.patch.object(cli, "secrets", types.SimpleNamespace(token_hex=lambda n: next(drawn))):
-            _, text = self.verification_text(report)
-        self.assertIn(f"\nBEGIN REPORT {fresh}\n{report}\nEND REPORT {fresh}\n", text)
-        self.assertNotIn(f"END REPORT {taken}", text)
-        self.assertEqual(text.count(taken), 1)  # only within the report
-        self.assertEqual(cli.quoted_report("x", "w").count("BEGIN REPORT "), 2)  # the real module again
-
     def test_a_verification_of_a_task_with_no_report_says_none_then_how_to_end(self):
         from hansa.run import VERIFY_END
         for report in (None, "  \n"):
@@ -34527,47 +32171,6 @@ class DeskTest(DeskCase):
         self.assertTrue(text.endswith("\n## The report of the worker who did it\n"
                                       + self.quoted(text, own, "the worker who did it") + "\n\n" + VERIFY_END), text)
         self.assertEqual(len(set(re.findall(r"^BEGIN REPORT (\S+)$", text, re.M))), 3)
-
-    def test_a_codex_verifier_is_given_the_quoted_report_and_how_to_end(self):
-        from hansa import run
-        from hansa.run import VERIFY_END
-        from contrib.codex.tests.codexkit import FAKES, FIXTURES, WRAPPER, shim
-        tid, text = self.verification_text(self.REPORT_LIKE_HANSA)
-        vid = self.desk.meta(tid)["verify"]
-        record = self.tmp / "codex-verify.json"
-        s = self.desk.settings()
-        s["providers"]["codex"] = {"kind": "compatible", "model": "codex", "effort": "", "base_url": shim.PLACEHOLDER}
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.desk.write_key("codex", "sk-placeholder-1234")
-        os.environ["HANSA_CLAUDE"] = str(WRAPPER)
-        adapter_env = dict(HANSA_CODEX_BIN=str(FAKES / "codex"), HANSA_CODEX_HOME=str(self.tmp / "codex-home"),
-                           HANSA_CODEX_LOGS=str(self.tmp / "codex-logs"), HANSA_CODEX_SRT=str(FAKES / "srt"),
-                           HANSA_REAL_CLAUDE=str(FAKES / "claude"), FAKE_CODEX_RECORD=str(record),
-                           FAKE_CODEX_FIXTURE=str(FIXTURES / "success.jsonl"))
-        given = run.provider_env
-        with unittest.mock.patch.object(run, "provider_env", lambda *a: {**given(*a), **adapter_env}):
-            proc = run.start(self.desk, vid, "a", "codex")
-        self.addCleanup(run.remove_sandbox_tmp, self.desk, vid)
-        self.addCleanup(proc.wait, timeout=15)
-        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
-        self.assertEqual(proc.wait(timeout=60), 0, (self.desk.raw_dir(vid) / "run.err").read_text())
-        stdin = json.loads(record.read_text())["stdin"]
-        self.assertIn(self.quoted(text, self.REPORT_LIKE_HANSA, "the worker who did it") + "\n\n" + VERIFY_END, stdin)
-        self.assertIn(text.strip(), stdin)
-
-    def test_a_key_saved_after_a_note_that_held_it_is_removed_from_the_note(self):
-        later = "sk-noted-later-0731"
-        tid = self.desk.new_task(self.ORIGINAL, lane="a")
-        self.ended(tid, "done", "R0")
-        new, _ = self.follow_up(tid, f"upload with {later} as before")
-        note = self.desk.tasks_dir / new / "note.md"
-        self.assertEqual(note.read_text(), f"upload with {later} as before\n")  # not a key yet
-        self.desk.write_key("mimo", later)
-        self.assertEqual(note.read_text(), "upload with [key of mimo] as before\n")
-        self.ended(new, "done", "R1")
-        _, text = self.follow_up(new, "next")  # the next round quotes the note as it is now
-        self.assertIn(f"\n- {new}: done, not verified; its note: \"upload with [key of mimo] as before\"; ", text)
-        self.assertNotIn(later, text)
 
     def test_stopped_worker_still_hands_in_what_it_wrote(self):
         s = self.desk.settings()
@@ -35335,16 +32938,6 @@ class DeskTest(DeskCase):
                       notify.task_line(self.desk, m)):
             self.assertIn("unsure (written after the stop at the ceiling of 200 turns)", shown)
 
-    def test_the_note_after_the_turn_ceiling_names_its_limit_of_turns(self):
-        from hansa import run
-        m, [call] = self.turns_run(max_turns=7)
-        prompt = " ".join(call["prompt"].split())
-        for words in ("its limit of 7 turns", "has been stopped", f"{run.WRAP_UP_MIN} minutes", "will not ask again",
-                      "start nothing long", "half-edited", "what is done"):
-            self.assertIn(words, prompt)
-        self.assertNotIn("time limit", prompt)
-        self.assertTrue(m["error"].startswith("stopped at the ceiling of 7 turns;"), m["error"])
-
     def test_a_run_at_the_turn_ceiling_keeps_its_own_minutes_and_is_continued_once(self):
         from hansa import run
         seen = {}
@@ -35416,19 +33009,6 @@ class DeskTest(DeskCase):
                 self.assertIn("report was written after the stop", m["error"])
                 self.assertEqual((m["usage"]["mimo-x"]["in"], m["usage"]["mimo-x"]["out"]), (300 + 10 + 10, 60 + 5 + 5))
                 self.assertEqual(self.counted(m), (320, 320))
-
-    def test_a_failed_continuation_that_wrote_to_the_record_ends_with_the_notes_from_before_it(self):
-        from hansa import run
-        m, calls = self.ceiling_run(env={"FAKE_RESUME_FAIL": "1", "FAKE_RESUME_FAIL_ROWS": "1"})
-        self.assertEqual(len(calls), 1)
-        self.assertEqual((m["state"], m["error"]), ("failed", f"stopped at the ceiling of 240 minutes: {run.CEILING}"))
-        text = (self.desk.tasks_dir / m["id"] / "result.md").read_text()
-        self.assertTrue(text.startswith(run.STOPPED_NOTE + "Working through the slow tests."), text)
-        self.assertIn("Bash: python3 -m unittest tests.test_slow", text)
-        self.assertNotIn("Half a report", text)
-        # the record does hold what the failed continuation wrote: read afresh, the notes would have it
-        home = run.config_home(self.desk, "mimo", self.desk.settings()["providers"]["mimo"])
-        self.assertIn("Half a report", run.notes_of(home, m["session_id"]))
 
     def test_a_follow_up_goes_on_in_its_parents_conversation_and_counts_its_own_part(self):
         from hansa import run
@@ -36066,14 +33646,6 @@ class DeskTest(DeskCase):
         self.assertNotIn("committed what you had left", told)
         self.assertIn(m["worktree"], told)
         self.assertIn(parent["head"][:12], told)
-
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
-    def test_cost_counts_a_resumed_run_whose_answer_covers_the_whole_conversation_once(self):
-        # RESUME_FACTS 2: a resumed call's modelUsage covers the run before it too; its own part is counted once
-        m = self.resumed_tries(FAKE_RESUME_WHOLE="1")
-        self.assertTrue(m["resumed"])
-        self.assertEqual((m["usage"]["mimo-x"]["in"], m["usage"]["mimo-x"]["out"]), (300 + 10, 60 + 5))
-        self.assertEqual(self.counted(m), (310, 310))
 
     def test_a_cancelled_run_is_not_continued(self):
         seen = self.tmp / "resumed.jsonl"
@@ -36932,15 +34504,6 @@ class DeskTest(DeskCase):
         self.assertNotIn("next:", shown)  # nothing left to do with it
         self.assertNotIn(vid, [m["id"] for m in views.status(self.desk)["review"]])
 
-    def test_a_verification_holds_with_notes_and_suggests_merging(self):
-        _, tid, vid = self.task_with_verdict("holds, with notes")
-        self.assertEqual(self.desk.meta(vid)["verdict"], "holds, with notes")
-        self.assertIn(f"{vid}: holds, with notes", self.hansa("show", tid))
-        self.assertIn(f"next: hansa merge {tid}", self.hansa("show", tid))
-        self.assertIn(f"{vid} · done", self.hansa("show", vid))
-        self.assertIn("verdict: holds, with notes", self.hansa("show", vid))
-        self.assertIn("VERDICT: holds, with notes", self.hansa("show", vid, "--report"))
-
     def test_show_finished_verification_does_not_offer_close(self):
         for verdict in ("holds", "holds, with notes", "does not hold", "unsure", ""):
             with self.subTest(verdict=verdict):
@@ -36956,14 +34519,6 @@ class DeskTest(DeskCase):
         self.assertNotIn("hansa show", nxt)
         self.assertNotIn("hansa close", nxt)
         self.assertNotIn("send back", nxt)
-
-    def test_verification_with_notes_post_reads_notes_before_merge(self):
-        tid, vid, nxt = self.verdict_message("holds, with notes")
-        self.assertIn(f"hansa show {vid} --report", nxt)
-        self.assertIn("its notes", nxt)
-        self.assertIn(f"hansa merge {tid}", nxt)
-        self.assertLess(nxt.index("--report"), nxt.index("hansa merge"))
-        self.assertNotIn("hansa close", nxt)
 
     def test_failed_verification_suggested_retry_keeps_verification_request(self):
         self.hansa("lane", "add", "b", "--like", "a")
@@ -37069,293 +34624,6 @@ class DeskTest(DeskCase):
             self.assertIn(pending, str(refused.exception))
         self.assertIn(pending, self.hansa("show", tid))
         self.assertEqual(views.verification(self.desk, self.desk.meta(tid))["state"], "queued")
-
-    def test_verification_gaps_collect_three_items_and_post_the_count(self):
-        from hansa import notify
-        before = now()
-        tid, vid = self.gaps_verification("## Notes\n- Restart during cleanup.\n- Old settings.\n- Failed write.")
-        self.assertEqual(self.hansa("gaps").splitlines(), [
-            f"{vid}.1  {tid}  - Restart during cleanup.",
-            f'next: hansa gaps mark {vid}.1 fixed|later|wontfix "why"',
-            f"{vid}.2  {tid}  - Old settings.",
-            f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"',
-            f"{vid}.3  {tid}  - Failed write.",
-            f'next: hansa gaps mark {vid}.3 fixed|later|wontfix "why"'])
-        shown = self.hansa("gaps", "show", f"{vid}.1")
-        for word in (f"{vid}.1", tid, "Add hello.txt", "not marked", "why: —", "kept:", "- Restart during cleanup."):
-            self.assertIn(word, shown)
-        self.assertEqual(shown.splitlines()[-1],
-                         f'next: hansa gaps mark {vid}.1 fixed|later|wontfix "why"')
-        notes = self.desk.meta(vid)["verification_notes"]
-        self.assertEqual([(n["id"], n["task"], n["title"]) for n in notes],
-                         [(f"{vid}.{i}", tid, "Add hello.txt") for i in (1, 2, 3)])
-        self.assertTrue(all(before <= n["kept"] <= now() for n in notes))
-        post = notify.task_line(self.desk, self.desk.meta(vid))
-        self.assertIn("kept 3 notes (hansa gaps)", post)
-
-    def test_verification_gaps_give_each_unmarked_note_the_mark_command(self):
-        tid, vid = self.gaps_verification("## Notes\n- First gap.\n- Second gap.")
-        self.assertEqual(self.hansa("gaps").splitlines(), [
-            f"{vid}.1  {tid}  - First gap.",
-            f'next: hansa gaps mark {vid}.1 fixed|later|wontfix "why"',
-            f"{vid}.2  {tid}  - Second gap.",
-            f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"'])
-        shown = self.hansa("gaps", "show", f"{vid}.2")
-        self.assertEqual(shown.splitlines()[-1],
-                         f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"')
-
-    def test_verification_gaps_show_indents_note_lines_under_a_note_label(self):
-        copied = 'next: hansa gaps mark t9999.1 fixed|later|wontfix "why"'
-        _, vid = self.gaps_verification("## Notes\n- A gap.\n" + copied)
-        nid = f"{vid}.1"
-        self.assertEqual(self.desk.meta(vid)["verification_notes"][0]["text"], "- A gap.\n" + copied)
-        lines = self.hansa("gaps", "show", nid).splitlines()
-        label = lines.index("note:")
-        self.assertEqual(lines[label + 1:label + 3], ["  - A gap.", "  " + copied])
-        self.assertEqual([x for x in lines if x.startswith("next:")],
-                         [f'next: hansa gaps mark {nid} fixed|later|wontfix "why"'])
-        self.assertEqual(lines[-1], f'next: hansa gaps mark {nid} fixed|later|wontfix "why"')
-
-    def test_verification_gaps_show_and_list_write_escapes_as_text(self):
-        tid, vid = self.gaps_verification("## Notes\n- Seen \x1b[31mred\x1b[0m twice.")
-        nid = f"{vid}.1"
-        listed = self.hansa("gaps")
-        shown = self.hansa("gaps", "show", nid)
-        self.assertIn(f"{nid}  {tid}  - Seen \\x1b[31mred\\x1b[0m twice.", listed.splitlines())
-        self.assertIn("  - Seen \\x1b[31mred\\x1b[0m twice.", shown.splitlines())
-        for text in (listed, shown):
-            self.assertNotIn("\x1b", text)
-
-    def test_verification_gaps_show_and_all_write_a_mark_why_escapes_as_text(self):
-        _, vid = self.gaps_verification("## Notes\n- A gap.")
-        nid = f"{vid}.1"
-        with unittest.mock.patch.dict(os.environ, {"HANSA_ROLE": "coordinator"}):
-            self.hansa("gaps", "mark", nid, "later", "because \x1b[31mred\x1b[0m")
-        shown = self.hansa("gaps", "show", nid)
-        listed = self.hansa("gaps", "--all")
-        self.assertIn("why: because \\x1b[31mred\\x1b[0m", shown.splitlines())
-        self.assertIn("[later] because \\x1b[31mred\\x1b[0m", listed)
-        for text in (shown, listed):
-            self.assertNotIn("\x1b", text)
-
-    def test_verification_gaps_marked_notes_show_their_mark_and_no_mark_command(self):
-        tid, vid = self.gaps_verification("## Notes\n- A gap.")
-        nid = f"{vid}.1"
-        self.hansa("gaps", "mark", nid, "later", "when that code changes")
-        listed = self.hansa("gaps", "--all")
-        self.assertIn(f"{vid}.1  {tid}  - A gap.  [later] when that code changes", listed)
-        for out in (listed, self.hansa("gaps", "show", nid)):
-            self.assertIn("later", out)
-            self.assertIn("when that code changes", out)
-            self.assertNotIn("next: hansa gaps mark", out)
-        self.assertNotIn(nid, self.hansa("gaps"))
-
-    def test_verification_gaps_split_a_plain_notes_line(self):
-        tid, vid = self.gaps_verification(
-            "Evidence first.\n\nNotes:\n- Restart during cleanup.\n- Old settings.\n- Failed write.")
-        self.assertEqual([n["text"] for n in self.desk.meta(vid)["verification_notes"]],
-                         ["- Restart during cleanup.", "- Old settings.", "- Failed write."])
-        self.assertEqual(len(self.hansa("gaps").splitlines()), 6)
-        self.assertIn(f"{vid}.3  {tid}  - Failed write.", self.hansa("gaps"))
-
-    def test_verification_gaps_stop_at_not_looked_at(self):
-        tid = None
-        gap = "- A gap."
-        for before, expected, after in (
-            ("Notes:", [gap], "\nNot looked at:\n- Phone width"),
-            ("## Notes", [gap], "\nNot looked at: nothing I know of"),
-            ("## Notes", [gap], "\n## Not looked at:\n- Phone width"),
-            ("## Notes", [gap], "\nNot looked at:\n- Phone width"),
-            ("Notes:", [gap], "Not looked at: phone"),
-            ("Not looked at:\n- Phone width\n\n## Notes", [gap], ""),
-            ("## Notes", [f"{gap}\n  Not looked at: phone", "- Another gap."], ""),
-            ("## Notes", [gap], "\n**Not looked at**:\n- Phone width"),
-            ("## Notes", [gap], "\n__Not looked at__:\n- Phone width"),
-        ):
-            report = "\n".join([before, *expected, after]).rstrip()
-            with self.subTest(report=report):
-                tid, vid = self.gaps_verification(report, tid=tid)
-                listed = self.hansa("gaps")
-                notes = self.desk.meta(vid)["verification_notes"]
-                self.assertEqual([n["text"] for n in notes], expected, listed)
-                for i, note in enumerate(expected, 1):
-                    self.assertIn(f"{vid}.{i}  {tid}  {note.splitlines()[0]}", listed)
-                    self.assertIn("\n".join("  " + line for line in note.splitlines()),
-                                  self.hansa("gaps", "show", f"{vid}.{i}"))
-                if after:
-                    self.assertIn(after.strip(), self.hansa("show", vid, "--report"))
-
-    def test_verification_gaps_recognize_formatted_not_looked_at_outside_code(self):
-        from hansa.gaps import split_notes
-
-        report = "```md\nNot looked at: an example\n```\n## Notes\n- A gap.\n"
-        for marker in ("not looked at:", "**Not looked at:**", "### __not looked at:__"):
-            with self.subTest(marker=marker):
-                self.assertEqual(split_notes(report + f"{marker}\n- Phone width\n## Notes\n- Later text"),
-                                 ["- A gap."])
-
-    def test_verification_gaps_split_a_bold_notes_line_and_numbered_items(self):
-        tid, vid = self.gaps_verification(
-            "**Notes:**\n1. Restart during cleanup.\n2. Old settings.\n3. Failed write.")
-        self.assertEqual([n["text"] for n in self.desk.meta(vid)["verification_notes"]],
-                         ["1. Restart during cleanup.", "2. Old settings.", "3. Failed write."])
-
-    def test_verification_gaps_prefer_a_notes_heading_after_a_plain_line(self):
-        tid, vid = self.gaps_verification("Notes:\n- Plain gap.\n\n## Notes\n- Heading gap.")
-        self.assertEqual([n["text"] for n in self.desk.meta(vid)["verification_notes"]], ["- Heading gap."])
-
-    def test_verification_gaps_plain_line_without_a_list_keeps_the_report_pointer(self):
-        tid, vid = self.gaps_verification("Notes:\nJust prose.")
-        notes = self.desk.meta(vid)["verification_notes"]
-        self.assertEqual(len(notes), 1)
-        self.assertIn("notes could not be split", self.hansa("gaps", "show", f"{vid}.1"))
-
-    def test_verification_gaps_keep_subitems_and_use_the_last_notes_heading(self):
-        tid, vid = self.gaps_verification(
-            "# Notes\n- Superseded.\n# Evidence\n```md\n## Notes\n- Quoted.\n```\n"
-            "###### Notes ######\n- Restart.\n  Continued evidence.\n  - A sub-item.\n    1. More evidence.\n\n"
-            "- " + "x" * 180 + "\n# After\n- Not a note.")
-        self.assertEqual(self.hansa("gaps").splitlines(),
-                         [f"{vid}.1  {tid}  - Restart.",
-                          f'next: hansa gaps mark {vid}.1 fixed|later|wontfix "why"',
-                          f"{vid}.2  {tid}  - " + "x" * 157 + "…",
-                          f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"'])
-        shown = self.hansa("gaps", "show", f"{vid}.1")
-        self.assertIn("  - Restart.\n    Continued evidence.\n    - A sub-item.\n      1. More evidence.", shown)
-        for word in ("Superseded", "Quoted", "Not a note", "VERDICT:"):
-            self.assertNotIn(word, shown)
-
-    def test_verification_gaps_unsplittable_reports_point_to_the_report(self):
-        tid = None
-        for report in ("No heading.", "## Notes\nNo list.", "## 附注\n- A gap.",
-                       "# Notes\n- Earlier list.\n## Notes\n", "## Notes\n```\n- Example only.\n```"):
-            with self.subTest(report=report):
-                tid, vid = self.gaps_verification(report, tid=tid)
-                notes = self.desk.meta(vid).get("verification_notes", [])
-                self.assertEqual(len(notes), 1)
-                shown = self.hansa("gaps", "show", f"{vid}.1")
-                self.assertIn("notes could not be split", shown)
-                self.assertIn(f"hansa show {vid} --report", shown)
-
-    def test_verification_gaps_ignore_other_verdicts_and_old_verifications(self):
-        tid = None
-        for verdict in ("holds", "does not hold", "unsure"):
-            tid, vid = self.gaps_verification("## Notes\n- A gap.", verdict, tid)
-            self.assertNotIn("verification_notes", self.desk.meta(vid))
-        old = self.desk.new_task("Old verification", kind="verify", parent=tid, state="done")
-        self.desk.update(old, verdict="holds, with notes", finished=now() - 86400)
-        (self.desk.tasks_dir / old / "result.md").write_text("## Notes\n- An old gap.")
-        restarted = Dispatcher(Desk(self.desk.root))
-        restarted.tick()
-        self.assertEqual(self.hansa("gaps").strip(), "no verification notes not marked")
-        self.assertEqual(self.hansa("gaps", "--all").strip(), "no verification notes")
-        self.assertNotIn("verification notes:", self.hansa("status"))
-
-    def test_verification_gaps_two_verifications_keep_distinct_ids_oldest_first(self):
-        tid, first = self.gaps_verification("## Notes\n1. First gap.")
-        _, second = self.gaps_verification("Notes\n=====\n* Second gap.", tid=tid)
-        self.assertEqual(self.hansa("gaps").splitlines(),
-                         [f"{first}.1  {tid}  1. First gap.",
-                          f'next: hansa gaps mark {first}.1 fixed|later|wontfix "why"',
-                          f"{second}.1  {tid}  * Second gap.",
-                          f'next: hansa gaps mark {second}.1 fixed|later|wontfix "why"'])
-        self.assertIn("verification notes: 2 not marked (hansa gaps)", self.hansa("status"))
-
-    def test_verification_gaps_marks_replace_and_survive_a_server_restart(self):
-        tid, vid = self.gaps_verification("## Notes\n- A gap.")
-        nid = f"{vid}.1"
-        for kind, why in (("later", "when that code changes next"), ("fixed", "covered by the next change"),
-                          ("wontfix", "outside the supported states")):
-            before = now()
-            with unittest.mock.patch.dict(os.environ, {"HANSA_ROLE": "coordinator"}):
-                self.hansa("gaps", "mark", nid, kind, why)
-            self.assertNotIn(nid, self.hansa("gaps"))
-            for out in (self.hansa("gaps", "--all"), self.hansa("gaps", "show", nid)):
-                self.assertIn(kind, out)
-                self.assertIn(why, out)
-            mark = self.desk.meta(vid)["verification_notes"][0]["mark"]
-            self.assertEqual((mark["kind"], mark["why"], mark["by"]), (kind, why, "coordinator"))
-            self.assertTrue(before <= mark["at"] <= now())
-            self.assertIn("coordinator", self.hansa("gaps", "show", nid))
-        before_restart = self.hansa("gaps", "--all")
-        self.desk = Desk(self.desk.root)
-        Dispatcher(self.desk).tick()
-        self.assertEqual(self.hansa("gaps", "--all"), before_restart)
-        self.assertNotIn("verification notes:", self.hansa("status"))
-
-    def test_verification_gaps_refuse_invalid_marks_without_changes(self):
-        _, vid = self.gaps_verification("## Notes\n- A gap.")
-        nid = f"{vid}.1"
-        before = (self.desk.tasks_dir / vid / "meta.json").read_bytes()
-        for args, words in (((nid, "later"), "why is required"),
-                            ((nid, "later", "   "), "why is required"),
-                            ((nid, "unknown", "a reason"), "mark must be fixed, later or wontfix"),
-                            ((f"{vid}.99", "later", "a reason"), f"no verification note {vid}.99"),
-                            (("../../bad.1", "fixed", "a reason"), "no verification note")):
-            with self.subTest(args=args):
-                self.assertIn(words, self.refused("gaps", "mark", *args))
-                self.assertEqual((self.desk.tasks_dir / vid / "meta.json").read_bytes(), before)
-        self.assertIn("no verification note", self.refused("gaps", "show", "t9999.1"))
-
-    def test_verification_gaps_empty_desk_has_no_status_line(self):
-        self.assertEqual(self.hansa("gaps").strip(), "no verification notes not marked")
-        self.assertEqual(self.hansa("gaps", "--all").strip(), "no verification notes")
-        self.assertNotIn("verification notes:", self.hansa("status"))
-
-    def test_merging_with_notes_accepts_checks_and_release_files_and_names_the_report(self):
-        for name, release_files, recheck in (("change.py", False, False), ("build.sh", True, False),
-                                              ("other.py", False, True)):
-            with self.subTest(name=name):
-                d, tid, vid = self.task_with_verdict("holds, with notes", name, release_files)
-                self.assertTrue(self.desk.meta(tid)["check"]["ok"])
-                out = self.hansa("merge", tid, *(["--recheck"] if recheck else []))
-                self.assertIn(f"{vid}: holds, with notes", out)
-                self.assertIn(f"hansa show {vid} --report", out)
-                self.assertNotIn("nothing verified", out)
-                m = self.settle_merge(d, tid) if recheck else self.desk.meta(tid)
-                self.assertEqual(m["state"], "merged")
-                self.assertIsNone(m.get("unverified"))
-                event = [e for e in self.events("task_merged") if e["task"] == tid][-1]
-                self.assertNotIn("despite_check", event)
-
-    def test_a_follow_up_counts_only_does_not_hold_after_holding_with_notes(self):
-        d, tid, vid = self.task_with_verdict("holds, with notes")
-        self.assertEqual(self.desk.meta(vid)["verdict"], "holds, with notes")
-        new, text = self.follow_up(tid, "Cover the notes")
-        self.assertIn(f"its verdict: holds, with notes", text)
-        s = self.desk.settings()
-        s["lanes"]["a"]["env"] = {"FAKE_VERDICT": "does not hold", "FAKE_HELLO": "follow.py"}
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.settle(d, new)
-        from hansa.run import unverified_note
-        note = unverified_note(self.desk, self.desk.meta(new))
-        self.assertIn(f"{vid} verified {tid}", note)
-        self.assertIn("not this one: what came after that verification", note)
-        self.hansa("verify", new)
-        vnew = self.desk.meta(new)["verify"]
-        self.assertEqual(self.settle(d, vnew)["verdict"], "does not hold")
-        self.assertIn('judged 0 of them "does not hold"', self.rounds_line(new)[0])  # earlier rounds only
-        self.assert_rethink(new, vnew, None)  # one failed verification across both rounds
-        later, _ = self.follow_up(new, "Try again")
-        self.assertIn('judged 1 of them "does not hold"', self.rounds_line(later)[0])
-        self.assert_rethink(later, None, None)
-
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_the_page_shows_holds_with_notes_and_the_verification_with_the_report(self):
-        _, tid, vid = self.task_with_verdict("holds, with notes")
-        harness = self.tmp / "page.js"
-        harness.write_text(self.PAGE_HARNESS)
-        page = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
-        for language, verdict in (("en", "holds, with notes"), ("zh", "通过，有备注")):
-            with self.subTest(language=language):
-                r = subprocess.run(["node", str(harness), str(page), "status", language],
-                                   input=json.dumps({"/api/status": views.status(self.desk)}),
-                                   capture_output=True, text=True, timeout=60)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                text = json.loads(r.stdout)
-                self.assertIn(verdict, text)
-                self.assertIn(tid, text)
-                self.assertIn(vid, text)
 
     def test_existing_verdicts_keep_their_record_display_and_merge_behaviour(self):
         for i, verdict in enumerate(("holds", "does not hold", "unsure")):
@@ -37729,30 +34997,6 @@ class DeskTest(DeskCase):
         out = self.hansa("merge", t7)
         self.assertIn(f"{t7} merged into main", out)
         self.assertNotIn("note:", out)  # only text: nothing to verify
-
-    def test_the_unverified_note_names_the_nearest_verdict_along_the_chain_even_one_that_did_not_hold(self):
-        from hansa.run import unverified_note
-        ids = []
-        for i, verdict in enumerate(("holds", "does not hold", None)):  # t1 verified; its retry t2 failed; t3 retries t2
-            tid = self.desk.new_task(f"Add a.py {i}", parent=ids[-1] if ids else None)
-            fields = {"state": "done", "files": ["a.py"]}
-            if verdict:
-                v = self.desk.new_task("Run it", kind="verify", parent=tid)
-                self.desk.update(v, state="done", verdict=verdict)
-                fields["verify"] = v
-            self.desk.update(tid, **fields)
-            ids.append(tid)
-        t1, t2, t3 = ids
-        v2 = self.desk.meta(t2)["verify"]
-        note = unverified_note(self.desk, self.desk.meta(t3))
-        self.assertEqual(note, f"{t3} changed a.py, and no verification of {t3} held; {v2} verified {t2}, the earlier "
-                               f"task it retries, and found it does not hold")
-        self.assertNotIn(t1, note)  # the older verification that held says nothing of what came after
-        self.desk.update(self.desk.meta(t2)["verify"], verdict="unsure")
-        self.assertIn(f"{v2} verified {t2}, the earlier task it retries, and could not tell whether it holds",
-                      unverified_note(self.desk, self.desk.meta(t3)))
-        self.assertEqual(unverified_note(self.desk, self.desk.meta(t2)),
-                         f"{t2} changed a.py, and its verification {v2} could not tell whether it holds")
 
     def test_a_follow_up_of_a_round_that_did_not_hold_is_not_merged_until_a_verification_holds(self):
         d = Dispatcher(self.desk)
@@ -38874,44 +36118,6 @@ class DeskTest(DeskCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(problem, json.loads(result.stdout))
 
-    def test_prices_require_finite_numbers_in_every_field(self):
-        from hansa.desk import PRICE_FIELDS
-        saved = self.desk.settings_path.read_bytes()
-        for field in PRICE_FIELDS:
-            for value in (float("nan"), float("inf"), -float("inf"), 10 ** 400, -1, True, "1"):
-                with self.subTest(field=field, value=str(value)):
-                    s = self.desk.settings()
-                    s["prices"]["example/model"] = {"in": 0, "out": 0.25, field: value}
-                    self.assertTrue(any("finite" in p and field in p for p in validate(s)))
-                    self.assertTrue(self.desk.save_settings(s))
-                    self.assertEqual(self.desk.settings_path.read_bytes(), saved)
-
-    def test_page_refuses_nonfinite_prices_and_keeps_zero_and_decimals(self):
-        saved, data = self.desk.settings(), self.desk.settings_path.read_bytes()
-        headers = {"Authorization": "Bearer " + self.desk.web_token(), "X-Hansa": "1"}
-        for token in ("NaN", "Infinity", "-Infinity", "1e309"):
-            body = json.dumps({"settings": saved}).replace('"in": 1', '"in": ' + token, 1).encode()
-            code, reply, _ = self.web_request("/api/settings", method="POST", headers=headers, data=body)
-            self.assertEqual(code, 200)
-            self.assertFalse(reply["ok"], token)
-            self.assertIn("finite", " ".join(reply["problems"]))
-            self.assertEqual(self.desk.settings_path.read_bytes(), data)
-        saved["prices"]["example/model"] = {"in": 0, "out": 0.25, "cache_read": 0.125}
-        self.assertEqual(self.desk.save_settings(saved), [])
-        self.assertEqual(self.desk.settings()["prices"], saved["prices"])
-        json.dumps(public_settings(self.desk), allow_nan=False)
-
-    def test_saved_prices_must_be_finite_before_they_are_used(self):
-        from hansa.desk import PRICE_FIELDS
-        saved = self.desk.settings()
-        for field in PRICE_FIELDS:
-            for token in ("NaN", "Infinity", "1e309"):
-                with self.subTest(field=field, token=token):
-                    s = {**saved, "prices": {"example/model": {"in": 0, "out": 0.25, field: "PRICE"}}}
-                    self.desk.settings_path.write_text(json.dumps(s).replace('"PRICE"', token))
-                    with self.assertRaisesRegex(ValueError, "finite"):
-                        self.desk.settings()
-
     def test_key_that_does_not_look_like_a_key_is_refused(self):
         for bad in ("MIMO_API_KEY=abc", "sk-abc def", '"sk-abc"', "sk-ab***yz", "Bearer sk-abc"):
             with self.assertRaises(ValueError):
@@ -39259,39 +36465,6 @@ class DeskTest(DeskCase):
         self.assertEqual(cost.report(self.desk, None)["work"],
                          {key: value * 1.5 for key, value in expected.items()})
 
-    def test_work_history_run_hours_include_retries_without_usage_or_double_counting(self):
-        boundary = time.time() - 3600
-        tid = self.desk.new_task("Retry the work")
-        prior = {"ran_from": boundary - 7200, "ended": boundary - 3600}
-        attempt = {"ran_from": boundary - 3600, "ended": boundary + 1, "usage": {}}
-        self.desk.update(tid, state="queued", started=attempt["ran_from"], finished=attempt["ended"],
-                         attempts=[prior, attempt], earlier_runs=[{"ran_from": boundary - 7200, "ended": boundary}])
-        # The current timestamps remain on a queued retry, but the run has moved to its attempt record.
-        work = cost.report(self.desk, since=boundary)["work"]
-        self.assertAlmostEqual(work["worker_hours"], 3 + 1 / 3600)
-        self.assertEqual((work["finished"], work["failed"]), (0, 0))
-        self.desk.update(tid, state="done", started=boundary + 2, finished=boundary + 362)
-        vid = self.desk.new_task("Verify the work", kind="verify")
-        self.desk.update(vid, state="done", started=boundary - 1800, finished=boundary + 1800, verdict="holds")
-        running = self.desk.new_task("Still running")
-        self.desk.update(running, state="running", started=boundary, finished=None)
-        work = cost.report(self.desk, since=boundary)["work"]
-        self.assertAlmostEqual(work["worker_hours"], 4.1 + 1 / 3600)
-        self.assertAlmostEqual(cost.report(self.desk, None)["work"]["worker_hours"], 5.1 + 1 / 3600)
-
-    def test_work_history_all_keeps_usage_and_export_rows(self):
-        tid = self.desk.new_task("Old work")
-        self.desk.update(tid, state="done", started=1, finished=3601, provider="claude",
-                         usage={"unpriced-engine": {"in": 10, "out": 5}})
-        with unittest.mock.patch("hansa.run.git", side_effect=AssertionError("must not read git history")):
-            rep = cost.report(self.desk, None)
-        self.assertNotIn("transcripts_omitted", rep)  # the coordinator's records are read since the desk began too
-        self.assertEqual((rep["work"]["finished"], rep["work"]["worker_hours"]), (1, 1))
-        self.assertEqual(rep["total"]["tokens"], 15)
-        self.assertEqual(rep["unpriced_models"], ["unpriced-engine"])
-        self.assertEqual(rep["rows"][0]["task"], tid)
-        self.assertEqual(rep["by"]["task"][tid]["tokens"], 15)
-
     def test_work_history_api_requires_page_key_for_every_period_and_export(self):
         headers = {"Authorization": "Bearer " + self.desk.web_token()}
         for period in ("90", "all"):
@@ -39306,492 +36479,6 @@ class DeskTest(DeskCase):
                 self.assertEqual("rows" in rep, bool(suffix))
                 self.assertTrue(all(value == 0 for key, value in rep["work"].items() if key != "usd_per_merged"))
                 self.assertIsNone(rep["work"]["usd_per_merged"])
-
-    def test_cache_price_defaults_and_explicit_one_hour_prices(self):
-        for model, entry, write5m, write1h in (
-                ("claude-opus-5-5", {"in": 4, "out": 20, "cache_read": 0.2, "cache_write": 5}, 5, 8),
-                ("claude-opus-5-5", {"in": 4, "out": 20, "cache_write": 5, "cache_write_1h": 9}, 5, 9),
-                ("claude-opus-5-5", {"in": 4, "out": 20, "cache_write_1h": 0}, 5, 0),
-                ("claude-opus-5-5", {"in": 4, "out": 20}, 5, 8),
-                ("other-model", {"in": 4, "out": 20, "cache_write": 3}, 3, 3),
-                ("other-model", {"in": 4, "out": 20}, 5, 8)):
-            with self.subTest(model=model, entry=entry):
-                for name in (model, model + "-20261001"):
-                    pr = cost.price_for(name, {model: entry})
-                    self.assertEqual(pr["cache_write"], write5m)
-                    self.assertEqual(pr["cache_write_1h"], write1h)
-                    self.assertEqual(pr["cache_read"], entry.get("cache_read", 0.4))
-
-    def test_cost_split_cache_writes_use_each_durations_price(self):
-        prices = {"claude-opus-5-5": {"in": 4, "out": 20, "cache_read": 0.2, "cache_write": 5}}
-        usage = {"in": 1000000, "out": 1000000, "cache_read": 1000000,
-                 "cache_write": 3000000, "cache_write_5m": 1000000, "cache_write_1h": 2000000}
-        self.assertEqual(cost.parts("claude-opus-5-5", usage, prices),
-                         {"in": 4, "out": 20, "cache_read": 0.2, "cache_write": 21})
-        self.assertAlmostEqual(cost.value("claude-opus-5-5", usage, prices), 45.2)
-
-    def test_cost_unsplit_cache_writes_keep_using_one_hour_price(self):
-        for model, entry, expected in (
-                ("claude-opus-5-5", {"in": 4, "out": 20, "cache_write": 5}, 8),
-                ("claude-opus-5-5", {"in": 4, "out": 20, "cache_write_1h": 9}, 9),
-                ("claude-opus-5-5", {"in": 4, "out": 20}, 8),
-                ("other-model", {"in": 4, "out": 20, "cache_write": 3}, 3)):
-            with self.subTest(model=model, entry=entry):
-                self.assertEqual(cost.value(model, {"cache_write": 1000000}, {model: entry}), expected)
-
-    def test_cost_worker_claude_fallback_preserves_recorded_value_and_table_priority(self):
-        tid = self.desk.new_task("Price the worker")
-        self.desk.update(tid, finished=time.time(), provider="claude", usage={
-            "claude-opus-5": {"in": 5000, "claude_code_usd": .37},
-            "claude-new": {"in": 5000, "claude_code_usd": .38},
-            "mimo-x": {"in": 5000, "claude_code_usd": .99}})
-        s = self.desk.settings()
-        s["prices"] = {}
-        self.assertEqual(self.desk.save_settings(s), [])
-        rows = {r["model"]: r for r in cost.worker_rows(self.desk, 0)}
-        for model, expected in (("claude-opus-5", .37), ("claude-new", .38)):
-            self.assertEqual((rows[model]["usd"], rows[model]["priced_by"]),
-                             (expected, "Claude Code list price"))
-        self.assertEqual((rows["mimo-x"]["usd"], rows["mimo-x"]["priced_by"]), (None, "no price"))
-        s["prices"]["claude-opus-5"] = {"in": 0, "out": 0}
-        self.assertEqual(self.desk.save_settings(s), [])
-        row = cost.worker_rows(self.desk, 0)[0]
-        self.assertEqual((row["usd"], row["priced_by"]), (0, "price table"))
-
-    def test_cost_worker_claude_without_recorded_figure_has_no_price(self):
-        tid = self.desk.new_task("Worker without a recorded cost")
-        self.desk.update(tid, finished=time.time(), provider="claude", usage={
-            "claude-opus-5": {"in": 5000, "cache_read": 10000, "cache_write": 5000}})
-        s = self.desk.settings()
-        s["prices"] = {}
-        self.assertEqual(self.desk.save_settings(s), [])
-        rep = json.loads(self.hansa("cost", "--json", "--rows"))
-        row = rep["rows"][0]
-        self.assertEqual((row["usd"], row["priced_by"]), (None, "no price"))
-        self.assertEqual(rep["unpriced_models"], ["claude-opus-5"])
-        shown = self.hansa("cost", "--by", "model")
-        row = next(line for line in shown.splitlines() if line.lstrip().startswith("claude-opus-5"))
-        self.assertEqual(row.split(), ["claude-opus-5", "20,000", "no", "price"])
-
-    def test_cost_worker_claude_fallback_survives_provider_rename_or_removal(self):
-        tid = self.desk.new_task("Price earlier runs")
-        self.desk.update(tid, finished=time.time(), provider="old", usage={
-            "claude-opus-5": {"in": 5000, "claude_code_usd": .37},
-            "claude-haiku-4-5-20251001": {"in": 5000},
-            "mimo-x": {"in": 5000, "claude_code_usd": .99}},
-            attempts=[{"ended": time.time() - 60, "provider": "old",
-                       "usage": {"claude-new": {"in": 5000, "claude_code_usd": .38}}}])
-        for remaining in ("renamed", None, "old"):
-            with self.subTest(provider_now=remaining):
-                s = self.desk.settings()
-                s["prices"] = {}
-                if remaining:
-                    s["providers"][remaining] = {"kind": "compatible", "model": "mimo-x", "effort": "",
-                                                  "base_url": "https://example.invalid"}
-                self.assertEqual(self.desk.save_settings(s), [])
-                rows = {r["model"]: r for r in cost.worker_rows(self.desk, 0)}
-                self.assertEqual((rows["claude-opus-5"]["usd"], rows["claude-opus-5"]["priced_by"]),
-                                 (.37, "Claude Code list price"))
-                self.assertEqual((rows["claude-new"]["usd"], rows["claude-new"]["priced_by"]),
-                                 (.38, "Claude Code list price"))
-                self.assertEqual((rows["claude-haiku-4-5-20251001"]["usd"],
-                                  rows["claude-haiku-4-5-20251001"]["priced_by"]),
-                                 (None, "no price"))
-                self.assertEqual((rows["mimo-x"]["usd"], rows["mimo-x"]["priced_by"]), (None, "no price"))
-
-    def test_cost_coordinator_claude_without_table_entry_has_no_price(self):
-        conf = self.tmp / "conf"
-        proj = conf / "projects" / cost.slug(self.desk.root)
-        proj.mkdir(parents=True)
-        line = {"type": "assistant", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
-                "message": {"id": "main", "model": "claude-opus-5-20261001", "usage": {
-                    "input_tokens": 1000000, "output_tokens": 1000000, "cache_read_input_tokens": 1000000,
-                    "cache_creation_input_tokens": 3000000,
-                    "cache_creation": {"ephemeral_5m_input_tokens": 1000000,
-                                       "ephemeral_1h_input_tokens": 2000000}}}}
-        (proj / "s.jsonl").write_text((json.dumps(line) + "\n") * 2)
-        helper = proj / "s" / "subagents"
-        helper.mkdir(parents=True)
-        (helper / "agent-1.jsonl").write_text(json.dumps({
-            **line, "message": {**line["message"], "id": "helper"}}) + "\n")
-        s = self.desk.settings()
-        s["providers"]["claude"]["config_dir"] = str(conf)
-        s["prices"] = {}
-        self.assertEqual(self.desk.save_settings(s), [])
-        rep = json.loads(self.hansa("cost", "--json", "--rows"))
-        self.assertEqual({r["seat"] for r in rep["rows"]}, {"coordinator", "helper"})
-        for row in rep["rows"]:
-            self.assertEqual((row["usd"], row["priced_by"]), (None, "no price"))
-        self.assertEqual(rep["total"]["tokens"], 12000000)
-        self.assertEqual(rep["unpriced_models"], ["claude-opus-5-20261001"])
-        shown = self.hansa("cost", "--by", "model")
-        row = next(line for line in shown.splitlines() if line.lstrip().startswith("claude-opus-5"))
-        self.assertEqual(row.split(), ["claude-opus-5-20261001", "12,000,000", "no", "price"])
-        self.assertIn("no price yet for: claude-opus-5-20261001", shown)
-        self.assertIn("the principal sets prices on the page", shown)
-        self.assertIn("figure Claude Code recorded for a worker's run", rep["note"])
-        self.assertIn("regardless of the provider's current settings", rep["note"])
-        self.assertIn("The coordinator's own usage and its helpers need an entry in the table", rep["note"])
-        turns = cost.turns(self.desk)
-        self.assertEqual(turns["total"]["usd"], 0)
-        self.assertEqual(turns["helpers"]["helper"]["usd"], 0)
-        self.assertEqual(turns["unpriced_models"], ["claude-opus-5-20261001"])
-        self.assertTrue(all(share == 0 for share in turns["token_shares"].values()))
-        # The principal's prices still win, including free tokens.
-        s["prices"]["claude-opus-5"] = {"in": 0, "out": 0}
-        self.assertEqual(self.desk.save_settings(s), [])
-        for row in cost.transcript_rows(self.desk, 0):
-            self.assertEqual((row["usd"], row["priced_by"]), (0, "price table"))
-
-    def test_cost_coordinator_unknown_models_keep_no_price_in_json(self):
-        proj = self.desk.state_dir / "claude-removed" / "projects" / cost.slug(self.desk.root)
-        proj.mkdir(parents=True)
-        (proj / "s.jsonl").write_text("".join(json.dumps({
-            "type": "assistant", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
-            "message": {"id": model, "model": model, "usage": {"input_tokens": 5000}}}) + "\n"
-            for model in ("mimo-x", "claude-unknown", "claude-sonnet-4-6")))
-        rep = json.loads(self.hansa("cost", "--json", "--rows"))
-        rows = {r["model"]: r for r in rep["rows"]}
-        for model in ("mimo-x", "claude-unknown", "claude-sonnet-4-6"):
-            self.assertEqual((rows[model]["usd"], rows[model]["priced_by"]), (None, "no price"))
-        self.assertEqual(rep["unpriced_models"], ["claude-sonnet-4-6", "claude-unknown", "mimo-x"])
-
-    def test_status_unpriced_tokens_have_no_dollar_value(self):
-        tid = self.desk.new_task("Unpriced work")
-        self.desk.update(tid, state="done", finished=time.time(), provider="missing",
-                         usage={"mimo-x": {"in": 5000}})
-        line = self.hansa("status").splitlines()[-1]
-        self.assertIn("workers used 5,000 tokens", line)
-        self.assertIn("5,000 tokens have no price yet", line)
-        self.assertIn("the principal sets prices on the page", line)
-        self.assertNotIn("$", line)
-
-    def test_status_partly_priced_tokens_show_worth_and_missing_count(self):
-        tid = self.desk.new_task("Partly priced work")
-        self.desk.update(tid, state="done", finished=time.time(), provider="claude",
-                         usage={"claude-opus-5": {"in": 10000}, "mimo-x": {"in": 5000}})
-        line = self.hansa("status").splitlines()[-1]
-        self.assertIn("workers used 15,000 tokens", line)
-        self.assertIn("worth $0.05", line)
-        self.assertIn("5,000 tokens have no price yet", line)
-        self.assertIn("the principal sets prices on the page", line)
-
-    def test_cost_unpriced_model_prints_tokens_once_and_json_keeps_no_price(self):
-        tid = self.desk.new_task("Unpriced work")
-        self.desk.update(tid, finished=time.time(), provider="missing", usage={"mimo-x": {"in": 5000}})
-        text = self.hansa("cost", "--by", "model")
-        row = next(line for line in text.splitlines() if line.lstrip().startswith("mimo-x"))
-        self.assertEqual(row.split(), ["mimo-x", "5,000", "no", "price"])
-        self.assertNotIn("$0.00", text)
-        rep = json.loads(self.hansa("cost", "--json", "--rows"))
-        self.assertEqual((rep["rows"][0]["usd"], rep["rows"][0]["priced_by"]), (None, "no price"))
-
-    def test_cost_partly_priced_row_counts_missing_tokens_as_part_of_total(self):
-        tid = self.desk.new_task("Partly priced work")
-        self.desk.update(tid, finished=time.time(), provider="claude",
-                         usage={"claude-new": {"in": 10000, "claude_code_usd": .05}},
-                         earlier_runs=[{"ended": time.time() - 60, "provider": "removed",
-                                        "usage": {"claude-new": {"in": 5000}}}])
-        text = self.hansa("cost", "--by", "model")
-        row = next(line for line in text.splitlines() if line.lstrip().startswith("claude"))
-        self.assertIn("15,000", row)
-        self.assertIn("$0.05", row)
-        self.assertIn("5,000 tokens with no price", row)
-        self.assertNotIn("+5,000", row)
-
-    def test_cost_zero_priced_tokens_and_empty_status_keep_zero_dollars(self):
-        self.assertIn("worth $0.00", self.hansa("status").splitlines()[-1])
-        tid = self.desk.new_task("Free work")
-        self.desk.update(tid, finished=time.time(), provider="claude", usage={"free-model": {"in": 5000}})
-        s = self.desk.settings()
-        s["prices"]["free-model"] = {"in": 0, "out": 0}
-        self.assertEqual(self.desk.save_settings(s), [])
-        self.assertIn("worth $0.00", self.hansa("status").splitlines()[-1])
-        row = next(line for line in self.hansa("cost", "--by", "model").splitlines()
-                   if line.lstrip().startswith("free-model"))
-        self.assertEqual(row.split(), ["free-model", "5,000", "$0.00"])
-
-    def test_cost_counts_workers_and_coordinator_once(self):
-        tid = self.desk.new_task("Add hello.txt")
-        self.settle(Dispatcher(self.desk), tid)
-        conf = self.tmp / "conf"
-        proj = conf / "projects" / cost.slug(self.desk.root)
-        proj.mkdir(parents=True)
-        line = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), "message": {
-            "id": "msg_1", "model": "claude-opus-5", "usage": {"input_tokens": 100, "output_tokens": 10,
-                                                               "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}
-        (proj / "s.jsonl").write_text((json.dumps(line) + "\n") * 3)  # one message, logged three times
-        helper = proj / "s" / "subagents"
-        helper.mkdir(parents=True)
-        (helper / "agent-1.jsonl").write_text(json.dumps({**line, "message": {**line["message"], "id": "msg_2"}}) + "\n")
-        (helper / "agent-1.meta.json").write_text(json.dumps({"agentType": "scout"}))
-        s = self.desk.settings()
-        s["providers"]["claude"]["config_dir"] = str(conf)
-        self.desk.save_settings(s)
-        rep = cost.report(self.desk, 1)
-        self.assertEqual(rep["by"]["seat"]["coordinator"]["tokens"], 110)
-        self.assertEqual(rep["by"]["seat"]["helper:scout"]["tokens"], 110)
-        later = cost.report(self.desk, 1, since=time.time() + 60)  # hansa cost --since: nothing after "now"
-        self.assertEqual((later["total"]["tokens"], later["window"][:6]), (0, "since "))
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            main(["--desk", str(self.desk.root), "cost", "--since", time.strftime("%H:%M"), "--by", "seat"])
-        self.assertIn("since ", out.getvalue())
-        self.assertAlmostEqual(rep["by"]["seat"]["coordinator"]["usd"], (100 * 5 + 10 * 25) / 1e6, places=6)
-        self.assertEqual(rep["by"]["seat"]["worker"]["tokens"], 6300)
-        self.assertEqual(rep["unpriced_models"], [])
-
-    def test_cost_turns_shows_where_the_coordinators_money_goes(self):
-        conf = self.tmp / "conf"
-        proj = conf / "projects" / cost.slug(self.desk.root)
-        proj.mkdir(parents=True)
-        t0 = time.time() - 3600
-
-        def at(n):
-            return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t0 + n * 60))
-
-        def call(n, mid, u, tool=None, side=False):
-            usage = {"input_tokens": u[0], "output_tokens": u[1], "cache_read_input_tokens": u[2],
-                     "cache_creation_input_tokens": u[3],
-                     "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": u[3]}}
-            content = [{"type": "tool_use", "id": f"tu_{mid}_{tool}", "name": tool, "input": {}}] if tool else \
-                [{"type": "text", "text": "SECRET-ANSWER"}]
-            return {"type": "assistant", "timestamp": at(n), "isSidechain": side,
-                    "message": {"id": mid, "model": "claude-opus-5", "content": content, "usage": usage}}
-
-        def user(n, kind=None, meta=False, content="SECRET-PROMPT", side=False):
-            return {"type": "user", "timestamp": at(n), "isSidechain": side, **({"isMeta": True} if meta else {}),
-                    **({"origin": {"kind": kind}} if kind else {}), "message": {"role": "user", "content": content}}
-
-        result = [{"type": "tool_result", "tool_use_id": "x", "content": "SECRET-OUTPUT"}]
-        lines = [
-            user(0, "human"),  # typed: one message over three lines, then a tool result and a second step
-            {**call(0, "m1", (10, 50, 1000, 200)), "message": {**call(0, "m1", (10, 50, 1000, 200))["message"],
-                                                               "content": [{"type": "thinking", "thinking": "SECRET"}]}},
-            call(0, "m1", (10, 50, 1000, 200), "Bash"),
-            call(0, "m1", (10, 50, 1000, 200), "Read"),
-            user(1, content=result),
-            call(1, "m2", (5, 20, 1400, 100), "Bash"),
-            {"type": "queue-operation", "timestamp": at(2)},
-            user(3, "peer", meta=True),  # a hansa post: isMeta, yet a turn of its own
-            call(3, "m3", (4, 30, 1500, 300)),
-            {"type": "system", "subtype": "scheduled_task_fire", "timestamp": at(5)},  # a scheduled wakeup
-            user(5, meta=True),  # the note that follows a wakeup: no origin, carries on
-            call(5, "m4", (3, 10, 1800, 50)),
-            user(5, "peer", meta=True),  # a post right after a wakeup: its own turn, not the wakeup's
-            call(5, "m6", (1, 5, 1860, 20), "Bash"),
-            user(6, "task-notification"),  # a helper's result
-            user(6, content="SECRET-SIDE", side=True),  # a sidechain: a helper's, not a turn
-            call(6, "s1", (7, 70, 700, 70), "Grep", side=True),
-            call(7, "m5", (2, 40, 1900, 400), "Agent"),
-        ]
-        text = "\n".join(json.dumps(x) for x in lines) + "\n" + json.dumps(user(8, "human"))[:40]  # half-written
-        (proj / "sess-1234abcd.jsonl").write_text(text)
-        helper = proj / "sess-1234abcd" / "subagents"
-        helper.mkdir(parents=True)
-        (helper / "agent-1.jsonl").write_text(json.dumps(call(6, "h1", (1, 10, 100, 10), "Glob", side=True)) + "\n")
-        (helper / "agent-1.meta.json").write_text(json.dumps({"agentType": "scout"}))
-        s = self.desk.settings()
-        s["providers"]["claude"]["config_dir"] = str(conf)
-        self.desk.save_settings(s)
-        rep = cost.turns(self.desk, 1)
-        got = [(t["kind"], t["steps"], t["length"], t["tools"]) for t in rep["turns"]]
-        self.assertEqual(got, [("typed", 2, 1210, {"Bash": 2, "Read": 1}), ("peer", 1, 1804, {}),
-                               ("wakeup", 1, 1853, {}), ("peer", 1, 1881, {"Bash": 1}),
-                               ("helper result", 1, 2302, {"Agent": 1})])
-        prices = s["prices"]
-
-        def worth(u):
-            return cost.value("claude-opus-5", {"in": u[0], "out": u[1], "cache_read": u[2], "cache_write": u[3],
-                                                "cache_write_5m": 0, "cache_write_1h": u[3]}, prices)
-        typed = worth((10, 50, 1000, 200)) + worth((5, 20, 1400, 100))
-        self.assertAlmostEqual(rep["turns"][0]["usd"], typed, places=6)
-        self.assertEqual({k: (v["turns"], v["steps"]) for k, v in rep["by_kind"].items()},
-                         {"typed": (1, 2), "peer": (2, 2), "wakeup": (1, 1), "helper result": (1, 1)})
-        self.assertAlmostEqual(sum(v["share"] for v in rep["by_kind"].values()), 1.0, places=6)
-        self.assertAlmostEqual(rep["by_kind"]["typed"]["share"], typed / rep["total"]["usd"], places=4)
-        self.assertAlmostEqual(sum(rep["token_shares"].values()), 1.0, places=6)
-        steps = [(10, 50, 1000, 200), (5, 20, 1400, 100), (4, 30, 1500, 300), (3, 10, 1800, 50), (1, 5, 1860, 20),
-                 (2, 40, 1900, 400)]
-        pr = cost.price_for("claude-opus-5", prices)
-        reads = sum(u[2] for u in steps) * pr["cache_read"] / 1e6
-        self.assertAlmostEqual(rep["token_shares"]["cache_read"], reads / rep["total"]["usd"], places=4)
-        self.assertEqual((rep["total"]["turns"], rep["total"]["steps"]), (5, 6))
-        self.assertEqual({k: v["steps"] for k, v in rep["helpers"].items()}, {"helper": 1, "helper:scout": 1})
-        seat = cost.report(self.desk, 1)["by"]["seat"]
-        self.assertAlmostEqual(rep["total"]["usd"], seat["coordinator"]["usd"], places=6)
-        self.assertEqual(seat["coordinator"]["tokens"], sum(sum(u) for u in steps))
-        self.assertAlmostEqual(rep["helpers"]["helper"]["usd"], seat["helper"]["usd"], places=6)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            main(["--desk", str(self.desk.root), "cost", "--turns", "--days", "1"])
-        text = out.getvalue()
-        self.assertNotIn("SECRET", text)
-        self.assertIn("helper result", text)
-        self.assertIn("Bash 2, Read 1", text)
-        self.assertIn(f"worth ${seat['coordinator']['usd']:.2f}", text)
-        later = cost.turns(self.desk, 1, since=t0 + 4 * 60)  # --since: the wakeup, the post and the helper's result
-        self.assertEqual([t["kind"] for t in later["turns"]], ["wakeup", "peer", "helper result"])
-
-    def test_cost_rows_add_up_to_the_total_in_every_view(self):
-        tid = self.desk.new_task("Add hello.txt")
-        self.settle(Dispatcher(self.desk), tid)
-        conf = self.tmp / "conf"
-        proj = conf / "projects" / cost.slug(self.desk.root)
-        proj.mkdir(parents=True)
-        (proj / "s.jsonl").write_text(json.dumps({"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
-            "message": {"id": "msg_1", "model": "claude-opus-5", "usage": {"input_tokens": 100, "output_tokens": 10}}}) + "\n")
-        s = self.desk.settings()
-        s["providers"]["claude"]["config_dir"] = str(conf)
-        self.desk.save_settings(s)
-        rep = cost.report(self.desk, 1)
-        self.assertEqual(rep["total"]["tokens"], 6300 + 110)
-        for key in ("day", "seat", "lane", "task", "goal", "model", "provider"):
-            rows = rep["by"][key].values()
-            self.assertEqual(sum(v["tokens"] for v in rows), rep["total"]["tokens"], key)
-            self.assertAlmostEqual(sum(v["usd"] for v in rows), rep["total"]["usd"], places=5, msg=key)
-        self.assertEqual({k: v["tokens"] for k, v in rep["by"]["task"].items()}, {tid: 6300, "(coordinator)": 110})
-        self.assertEqual(rep["by"]["lane"]["(coordinator)"]["tokens"], 110)
-        self.assertEqual({r["goal"] for r in rep["rows"]}, {""})
-        self.assertEqual(rep["by"]["goal"]["(no goal)"]["tokens"], rep["total"]["tokens"])
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            main(["--desk", str(self.desk.root), "cost", "--days", "1", "--by", "task"])
-        self.assertIn("  (coordinator) ", out.getvalue())
-        with contextlib.redirect_stdout(out := io.StringIO()):
-            main(["--desk", str(self.desk.root), "cost", "--days", "1", "--json"])
-        self.assertEqual(json.loads(out.getvalue())["by"]["task"]["(coordinator)"]["tokens"], 110)
-        with contextlib.redirect_stdout(out := io.StringIO()), self.assertRaises(SystemExit):
-            main(["--desk", str(self.desk.root), "cost", "--help"])
-        self.assertIn("counted only when it runs with the workers' Claude login", " ".join(out.getvalue().split()))
-
-    def test_verifications_are_their_own_seat_in_the_cost(self):
-        tid = self.desk.new_task("Run the change", kind="verify", parent="t0000")
-        self.desk.update(tid, state="done", finished=time.time(), provider="claude",
-                         usage={"claude-x": {"in": 10, "out": 1, "cache_read": 0, "cache_write": 0}})
-        self.assertEqual([r["seat"] for r in cost.worker_rows(self.desk, 0)], ["verify"])
-
-    def test_coordinator_cost_counts_every_provider_it_ran_on(self):
-        s = self.desk.settings()
-        s["providers"]["claude"]["config_dir"] = str(self.tmp / "cc")
-        s["providers"]["mimo"] = {"kind": "compatible", "model": "mimo-x", "effort": "", "base_url": "https://example.invalid"}
-        self.assertEqual(self.desk.save_settings(s), [])
-        for home, mid in ((self.tmp / "cc", "m1"), (self.desk.state_dir / "claude-mimo", "m2")):
-            proj = home / "projects" / cost.slug(self.desk.root)
-            proj.mkdir(parents=True)
-            (proj / "s.jsonl").write_text(json.dumps({"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
-                "message": {"id": mid, "model": "claude-x", "usage": {"input_tokens": 10, "output_tokens": 2}}}) + "\n")
-        rows = cost.transcript_rows(self.desk, 0)  # the coordinator ran on claude, then on mimo
-        self.assertEqual(sorted((r["provider"], r["in"]) for r in rows), [("claude", 10), ("mimo", 10)])
-
-    def test_cost_counts_the_coordinator_started_outside_the_desk_by_its_sessions_and_their_folders_others(self):
-        conf, proj = self.coordinator_outside()
-        t0 = time.time() - 3 * 3600
-        self.desk_began_at(t0 - 3600)
-        self.transcript(proj / "sid-coord-1.jsonl", t0, [(0, "human", [(10, "c1", 100), (70, "c2", 200)])])
-        self.transcript(proj / "sid-coord-1" / "subagents" / "agent-1.jsonl", t0, [(1, "human", [(5, "h1", 7)])])
-        (proj / "sid-coord-1" / "subagents" / "agent-1.meta.json").write_text(json.dumps({"agentType": "scout"}))
-        # the same session after a /clear: the same process, a new id and file
-        self.transcript(proj / "sid-coord-2.jsonl", t0, [(10, "peer", [(0, "c3", 1000), (60, "c4", 2000), (300, "c5", 3000)])])
-        # another session in the same folder: the coordinator's working folder's, counted once one is tied
-        self.transcript(proj / "sid-other-1.jsonl", t0, [(5, "human", [(1, "o1", 50000)])])
-        rep = cost.report(self.desk, 1)
-        self.assertNotIn("coordinator", rep["by"]["seat"])  # hansa does not know its session yet, and says so
-        self.assertEqual(rep["coordinator_uncounted_kind"], "untied")
-        self.assertIn(str(self.desk.root.parent), rep["coordinator_uncounted"])
-        self.assertIn("not counted", self.hansa_in_session("sid-other-1", "cost", "--days", "1", pid=os.getppid()))
-        self.assertEqual(cost.known_sessions(self.desk), [])  # another process's command notes nothing
-        text = self.hansa_in_session("sid-coord-1", "cost", "--days", "1", "--by", "seat")
-        self.assertRegex(text, r"\n  coordinator +56,300 ")  # the whole folder: both sides of the clear and the other
-        self.assertIn("helper:scout", text)
-        self.assertNotIn("not counted", text)
-        self.assertIn(" 2 step(s)", self.hansa_in_session("sid-coord-2", "cost", "--turns", "--days", "1"))
-        self.assertEqual([x["id"] for x in cost.known_sessions(self.desk)], ["sid-coord-1", "sid-coord-2"])
-        for days in (1, None):  # since the desk began too
-            rep = cost.report(self.desk, days)
-            self.assertEqual((rep["by"]["seat"]["coordinator"]["tokens"], rep["by"]["seat"]["helper:scout"]["tokens"]),
-                             (56300, 7), days)
-            self.assertEqual(rep["coordinator_uncounted"], "")
-            self.assertEqual(rep["work"]["coordinator_turns"], 3)  # one turn each side of the clear, and the other's
-            self.assertAlmostEqual(rep["work"]["coordinator_hours"], (60 + 300) / 3600)
-        turns = cost.turns(self.desk, 1)
-        self.assertEqual([(t["session"], t["steps"], t["seconds"]) for t in turns["turns"]],
-                         [("sid-coord-1", 2, 60), ("sid-other-1", 1, 0), ("sid-coord-2", 3, 300)])
-        self.assertEqual(turns["total"]["seconds"], 360)
-        self.assertIn("3 turn(s), 0.10 hour(s) of work", views.cost_text(cost.report(self.desk, 1), "seat"))
-        # a window that starts inside the second turn: its steps and time from there
-        later = cost.report(self.desk, since=t0 + 10 * 60 + 30)["work"]
-        self.assertEqual((later["coordinator_turns"], later["coordinator_hours"] * 3600), (1, 240))
-
-    def test_cost_counts_every_session_in_the_coordinators_working_folder_while_it_is_that_since_the_desk_began(self):
-        conf, a = self.coordinator_outside()
-        t = time.time() - 10 * 3600
-        self.desk_began_at(t)
-        h = 60  # minutes
-        self.transcript(a / "sid-tied-1.jsonl", t, [(1 * h, "human", [(1, "t1", 100)])])
-        self.transcript(a / "sid-tied-1" / "subagents" / "agent-1.jsonl", t, [(1 * h, "human", [(2, "t1h", 7)])])
-        (a / "sid-tied-1" / "subagents" / "agent-1.meta.json").write_text(json.dumps({"agentType": "scout"}))
-        self.transcript(a / "sid-free-1.jsonl", t, [(2 * h, "human", [(1, "f1", 200)])])  # never tied
-        self.transcript(a / "sid-free-1" / "subagents" / "agent-2.jsonl", t, [(2 * h, "human", [(2, "f1h", 9)])])
-        # began before the desk and went on after it: its turns since the desk began
-        self.transcript(a / "sid-free-2.jsonl", t, [(-2 * h, "human", [(1, "f2a", 1000)]), (3 * h, "peer", [(1, "f2b", 400)])])
-        self.transcript(a / "sid-old-1.jsonl", t, [(-5 * h, "human", [(1, "o1", 5000)])])  # all before the desk
-        self.transcript(conf / "projects" / cost.slug(self.tmp / "elsewhere") / "sid-x.jsonl", t,
-                        [(1 * h, "human", [(1, "x1", 30000)])])  # another folder's: never counted
-        self.assertNotIn("coordinator", cost.report(self.desk, None)["by"]["seat"])  # none tied: the desk's folder
-        self.hansa_in_session("sid-tied-1", "status")
-        rep = cost.report(self.desk, None)
-        self.assertEqual({k: v["tokens"] for k, v in rep["by"]["seat"].items()},
-                         {"coordinator": 700, "helper:scout": 7, "helper": 9})
-        self.assertEqual((rep["work"]["coordinator_turns"], rep["coordinator_uncounted"]), (3, ""))
-        # the working folder changes from a to b: a's sessions up to the change, b's from then on
-        b = conf / "projects" / cost.slug(self.tmp / "b")
-        self.transcript(b / "sid-tied-2.jsonl", t, [(5 * h + 10, "human", [(1, "t2", 2000)])])
-        self.transcript(b / "sid-free-3.jsonl", t, [(6 * h, "human", [(1, "f3", 3000)])])
-        self.transcript(b / "sid-free-5.jsonl", t, [(4 * h, "human", [(1, "f5", 600000)])])  # b before the change
-        self.transcript(a / "sid-free-4.jsonl", t, [(4 * h, "human", [(1, "f4a", 40)]), (7 * h, "human", [(1, "f4b", 80000)])])
-        known = cost.known_sessions(self.desk)
-        write_json(self.desk.state_dir / cost.SESSIONS,
-                   [{**known[0], "at": t + 3600}, {**known[0], "id": "sid-tied-2", "at": t + 5 * 3600}])
-        self.assertEqual([w[0] for w in cost.working_folders(self.desk, cost.coordinator_dirs(self.desk))],
-                         [a.name, b.name])
-        rep = cost.report(self.desk, None)
-        self.assertEqual(rep["by"]["seat"]["coordinator"]["tokens"], 100 + 200 + 400 + 40 + 2000 + 3000)
-        self.assertEqual(cost.report(self.desk, since=t + 4.5 * 3600)["by"]["seat"]["coordinator"]["tokens"], 5000)
-        turns = cost.turns(self.desk, since=t)
-        self.assertEqual(sum(x["steps"] for x in turns["turns"]), 6)
-        self.assertNotIn("sid-x", {x["session"] for x in turns["turns"]})
-
-    def test_cost_counts_a_coordinator_started_in_the_desk_as_before(self):
-        conf, proj = self.coordinator_outside(self.desk.root)
-        t0 = time.time() - 3600
-        self.transcript(proj / "any-session.jsonl", t0, [(0, "human", [(1, "d1", 40)])])
-        rep = cost.report(self.desk, 1)
-        self.assertEqual((rep["by"]["seat"]["coordinator"]["tokens"], rep["coordinator_uncounted"]), (40, ""))
-
-    def test_cost_says_why_the_coordinator_on_another_login_or_with_unreadable_records_is_not_counted(self):
-        conf, proj = self.coordinator_outside()
-        other = self.tmp / "other-login"
-        t0 = time.time() - 3600
-        self.transcript(other / "projects" / cost.slug(self.desk.root.parent) / "sid-elsewhere.jsonl", t0,
-                        [(0, "human", [(1, "e1", 40)])])
-        text = self.hansa_in_session("sid-elsewhere", "cost", "--days", "1", "--by", "seat", login=other)
-        self.assertIn("not counted", text)
-        self.assertIn(f"Claude login in {other}", text)
-        rep = cost.report(self.desk, 1)
-        self.assertEqual((rep["coordinator_uncounted_kind"], rep["coordinator_uncounted_where"]), ("login", str(other)))
-        self.assertNotIn("coordinator", rep["by"]["seat"])
-        self.hansa_in_session("sid-gone-1", "status")  # its records are not under the workers' login
-        self.assertEqual(cost.report(self.desk, 1)["coordinator_uncounted_kind"], "missing")
-        if os.geteuid() == 0:
-            self.skipTest("root reads a file its mode closes")
-        self.transcript(proj / "sid-shut-1.jsonl", t0, [(0, "human", [(1, "s1", 40)])])
-        (proj / "sid-shut-1.jsonl").chmod(0)
-        self.addCleanup((proj / "sid-shut-1.jsonl").chmod, 0o600)
-        text = self.hansa_in_session("sid-shut-1", "cost", "--days", "1")
-        self.assertIn("cannot read", text)
-        self.assertIn("sid-shut-1.jsonl", text)
-        self.assertEqual(cost.report(self.desk, None)["coordinator_uncounted_kind"], "unreadable")
 
     def test_settings_saved_from_a_stale_page_are_refused(self):
         first, second = public_settings(self.desk), public_settings(self.desk)  # two tabs, opened together
@@ -40219,20 +36906,6 @@ class DeskTest(DeskCase):
                 self.assertIn("actor [key]", output)
                 self.assertIn("hansa example [key]", output)
                 self.assertIn("lanes.a.[key]", output)
-
-    def test_web_history_compression_revalidation_and_token(self):
-        auth = {"Authorization": "Bearer " + self.desk.web_token(), "Accept-Encoding": "gzip"}
-        code, _, headers = self.web_request("/api/history", headers=auth)
-        self.assertEqual(code, 200)
-        self.assertEqual(headers["Content-Encoding"], "gzip")
-        condition = {"If-None-Match": headers["ETag"]}
-        self.assertEqual(self.web_request("/api/history", headers={**auth, **condition})[:2], (304, b""))
-        for credentials in ({}, {"Authorization": "Bearer wrong"}):
-            self.assertEqual(self.web_request("/api/history", headers={**credentials, **condition})[0], 403)
-        self.hansa("concurrency", "2")
-        self.assertEqual(self.web_request("/api/history", headers={**auth, **condition})[0], 200)
-        for query in ("last=0", "last=no", "kind=other&name=a", "kind=lane", "name=a"):
-            self.assertEqual(self.web_request("/api/history?" + query, headers=auth)[0], 400)
 
     def test_web_history_does_not_create_a_missing_history(self):
         path = self.desk.state_dir / "settings-history.jsonl"
@@ -40691,268 +37364,6 @@ class DeskTest(DeskCase):
                     self.assertEqual(page["settingsGets"], 1)
                     self.assertEqual(page["posts"], [{"path": "/api/pause", "body": {"reason": "While settings load"}}])
 
-    def test_web_gaps_api_requires_page_key_and_is_read_only(self):
-        from hansa import gaps
-        token = self.desk.web_token()
-        for headers, query in (({}, ""), ({}, "?t=" + token), ({"Cookie": "hansa_t=" + token}, ""),
-                               ({"Authorization": "Bearer wrong"}, "")):
-            with unittest.mock.patch.object(gaps, "all_notes") as reader:
-                self.assertEqual(self.web_request("/api/gaps" + query, headers=headers)[0], 403)
-                reader.assert_not_called()
-        headers = {"Authorization": "Bearer " + token}
-        self.assertEqual(self.web_request("/api/gaps", headers=headers)[:2], (200, []))
-        _, vid = self.known_gap_records()
-        path = self.desk.tasks_dir / vid / "meta.json"
-        before = path.read_bytes()
-        self.assertEqual(len(self.web_request("/api/gaps", headers=headers)[1]), 3)
-        self.assertEqual(self.web_request("/api/gaps", method="POST", headers={**headers, "X-Hansa": "1"},
-                                         data=json.dumps({"id": f"{vid}.1", "kind": "fixed", "why": "No"}).encode())[0], 404)
-        self.assertEqual(path.read_bytes(), before)
-
-    def test_web_gaps_latest_mark_redacts_keys_and_keeps_closed_tasks(self):
-        from hansa import gaps
-        tid, vid = self.known_gap_records()
-        nid = f"{vid}.3"
-        key = 'example-gap-"quoted"-key'
-        self.desk.change(vid, lambda m: {"verification_notes": [
-            {**n, "text": n["text"] + key, "title": n["title"] + key} for n in m["verification_notes"]]})
-        with unittest.mock.patch.dict(os.environ, {"HANSA_ROLE": "coordinator"}), \
-                unittest.mock.patch("hansa.gaps.now", return_value=1700000000):
-            self.hansa("gaps", "mark", nid, "fixed", "<i>covered-now-key</i> " + key)
-        # A key saved after the mark must also be scrubbed when the page reads the records.
-        self.desk.secrets_dir.mkdir(exist_ok=True)
-        self.desk.key_file("mimo").write_text("covered-now-key\n")
-        self.desk.key_file("other").write_text(key + "\n")
-        before = (self.desk.tasks_dir / vid / "meta.json").read_bytes()
-        self.desk = Desk(self.desk.root)
-        headers = {"Authorization": "Bearer " + self.desk.web_token()}
-        code, rows, _ = self.web_request("/api/gaps", headers=headers)
-        self.assertEqual(code, 200)
-        self.assertEqual([n["id"] for n in rows], [f"{vid}.{i}" for i in (1, 2, 3)])
-        self.assertEqual(rows, gaps.page_list(self.desk))
-        self.assertEqual(rows[2]["mark"], {"kind": "fixed", "why": "<i>[key of mimo]</i> [key of other]",
-                                           "by": "coordinator", "at": 1700000000})
-        self.assertIn("<b>x</b>", rows[0]["text"])
-        self.assertNotIn(key, json.dumps(rows))
-        self.assertNotIn("covered-now-key", json.dumps(rows))
-        self.assertEqual((self.desk.tasks_dir / vid / "meta.json").read_bytes(), before)
-        self.assertEqual(rows[0]["task"], tid)
-        self.assertIn("[key of other]", rows[0]["title"])
-        code, detail, _ = self.web_request("/api/task?id=" + tid, headers=headers)
-        self.assertEqual(code, 200)
-        self.assertEqual(detail["meta"]["closed"], "no further work")
-        self.assertIn("Closed <b>task</b>", detail["text"])
-
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_web_gaps_page_filters_translates_plain_text_and_opens_closed_task_details(self):
-        from hansa import web
-        tid, _ = self.known_gap_records()
-        headers = {"Authorization": "Bearer " + self.desk.web_token()}
-        replies = {"/api/gaps": self.web_request("/api/gaps", headers=headers)[1],
-                   "/api/task?id=" + tid: self.web_request("/api/task?id=" + tid, headers=headers)[1],
-                   "pagePreferences": {"session": {"hansa.token": "example-page-key"}}}
-        harness = self.tmp / "gaps-page.js"
-        harness.write_text(self.PAGE_HARNESS)
-        for language in ("en", "zh"):
-            with self.subTest(language=language):
-                result = subprocess.run(["node", str(harness), str(web.UI), "gaps", language],
-                                        input=json.dumps(replies), capture_output=True, text=True, timeout=60)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout), {"ok": True})
-
-    def test_web_notes_missing_and_empty(self):
-        from hansa import notes
-        (self.desk.notes_dir / "PROJECT.md").unlink()
-        self.assertEqual(notes.page_list(self.desk), [])
-        self.desk.notes_dir.rmdir()
-        self.assertEqual(notes.page_list(self.desk, True), [])
-        self.assertFalse(self.desk.notes_dir.exists())
-
-    def test_web_notes_list_headings_dates_order_and_archive(self):
-        from hansa import notes
-        root = self.desk.notes_dir
-        (root / "PROJECT.md").unlink()
-        text = "# 当前工作\n待办\n```\n# not a heading\n```\n## 下一步 ###\n"
-        (root / "中文.md").write_text(text, encoding="utf-8")
-        (root / "older.md").write_text("# Older\n")
-        (root / "archive").mkdir()
-        (root / "archive" / "done.md").write_text("# Done\n")
-        (root / "other").mkdir()
-        (root / "other" / "hidden.md").write_text("# Hidden\n")
-        os.utime(root / "older.md", (10, 10))
-        os.utime(root / "中文.md", (20, 20))
-        (root / "notes-sub").mkdir()
-        (root / "notes-sub" / "deep").mkdir()
-        (root / "notes-sub" / "deep" / "deep.md").write_text("# Deep\n")
-        (root / "archive" / "sub").mkdir()
-        (root / "archive" / "sub" / "old.md").write_text("# Old\n")
-        for p in ((root / "other" / "hidden.md"), root / "notes-sub" / "deep" / "deep.md",
-                  root / "archive" / "sub" / "old.md"):
-            os.utime(p, (5, 5))
-        files = notes.page_list(self.desk)
-        self.assertEqual([f["name"] for f in files], ["中文.md", "older.md", "notes-sub/deep/deep.md",
-                                                      "other/hidden.md"])
-        deep = next(f for f in files if f["name"] == "notes-sub/deep/deep.md")
-        self.assertEqual(notes.page_note(self.desk, "", deep["id"])["text"], "# Deep\n")
-        self.assertIn("notes/notes-sub/deep/deep.md", notes.list_text(self.desk))
-        self.assertEqual(files[0]["size"], len(text.encode()))
-        self.assertEqual(files[0]["modified"], 20)
-        self.assertEqual(files[0]["headings"], notes.headings(text.splitlines(keepends=True)))
-        self.assertIn("## 下一步", notes.list_text(self.desk))
-        self.assertEqual(notes.page_note(self.desk, "中文.md")["text"], text)
-        self.assertEqual(notes.page_note(self.desk, "", files[0]["id"])["text"], text)
-        self.assertEqual({f["name"] for f in notes.page_list(self.desk, True)},
-                         {"中文.md", "older.md", "archive/done.md", "archive/sub/old.md", "other/hidden.md",
-                          "notes-sub/deep/deep.md"})
-        self.assertEqual(notes.page_note(self.desk, "archive/done.md")["text"], "# Done\n")
-
-    def test_web_notes_links_and_special_files_are_never_opened(self):
-        from hansa import notes
-        root = self.desk.notes_dir
-        (root / "PROJECT.md").unlink()
-        (root / "good.md").write_text("# Good\n")
-        outside = self.tmp / "outside-note"
-        outside.write_text("private")
-        (root / "inside-link").symlink_to(root / "good.md")
-        (root / "outside-link").symlink_to(outside)
-        os.link(outside, root / "hard-link")
-        os.mkfifo(root / "pipe")
-        real_open, opened = os.open, []
-        def tracked(path, *args, **kwargs):
-            opened.append(path)
-            return real_open(path, *args, **kwargs)
-        with unittest.mock.patch.object(notes.os, "open", tracked):
-            self.assertEqual([f["name"] for f in notes.page_list(self.desk)], ["good.md"])
-            for name in ("inside-link", "outside-link", "hard-link", "pipe"):
-                with self.subTest(name=name), self.assertRaises((OSError, ValueError)):
-                    notes.page_note(self.desk, name)
-                self.assertNotIn(name, opened)
-        self.assertEqual(outside.read_text(), "private")
-
-    def test_web_notes_refuse_directory_links(self):
-        from hansa import notes
-        root = self.desk.notes_dir
-        (root / "PROJECT.md").unlink()
-        outside = self.tmp / "outside-notes"
-        outside.mkdir()
-        (outside / "private.md").write_text("private")
-        (root / "archive").symlink_to(outside, target_is_directory=True)
-        self.assertEqual(notes.page_list(self.desk, True), [])
-        with self.assertRaises(OSError):
-            notes.page_note(self.desk, "archive/private.md")
-        (root / "archive").unlink()
-        root.rmdir()
-        root.symlink_to(outside, target_is_directory=True)
-        self.assertEqual(notes.page_list(self.desk, True), [])
-        with self.assertRaises(OSError):
-            notes.page_note(self.desk, "private.md")
-
-    def test_web_notes_refuse_paths_before_opening_anything(self):
-        from hansa import notes
-        for name in ("../settings.json", str(self.desk.settings_path), "other/note.md", "archive/../note.md",
-                     "archive/sub/note.md", "", ".", "archive/", "archive//note.md", "bad\0name"):
-            with self.subTest(name=name), unittest.mock.patch.object(notes.os, "open") as opened:
-                with self.assertRaises(ValueError):
-                    notes.page_note(self.desk, name)
-                opened.assert_not_called()
-
-    def test_web_notes_recheck_inode_when_a_file_is_replaced_during_open(self):
-        from hansa import notes
-        root = self.desk.notes_dir
-        outside = self.tmp / "outside-note"
-        outside.write_text("private")
-        original_open = os.open
-        for replacement in ("symlink", "hardlink"):
-            path = root / (replacement + ".md")
-            path.write_text("safe")
-            def swapped(name, *args, **kwargs):
-                if name == path.name:
-                    path.unlink()
-                    if replacement == "symlink":
-                        path.symlink_to(outside)
-                    else:
-                        os.link(outside, path)
-                return original_open(name, *args, **kwargs)
-            with self.subTest(replacement=replacement), unittest.mock.patch.object(notes.os, "open", swapped):
-                with self.assertRaises((OSError, ValueError)):
-                    notes.page_note(self.desk, path.name)
-            path.unlink()
-
-        (root / "fresh.md").write_text("# Safe\n")
-        original_headings = notes.headings
-        def linked_during_read(lines):
-            found = original_headings(lines)
-            os.link(root / "fresh.md", self.tmp / "second-link")
-            return found
-        with unittest.mock.patch.object(notes, "headings", linked_during_read):
-            with self.assertRaises(ValueError):
-                notes.page_note(self.desk, "fresh.md")
-
-    def test_web_notes_limit_utf8_and_list_binaries_without_text(self):
-        from hansa import notes
-        root, limit = self.desk.notes_dir, notes.PAGE_LIMIT
-        (root / "large.md").write_bytes(b"x" * (5 * limit) + b"\n# Beyond preview\n")
-        large = notes.page_note(self.desk, "large.md")
-        self.assertEqual(large["text"], "x" * limit)
-        self.assertTrue(large["truncated"])
-        self.assertEqual(large["headings"][-1][2], "Beyond preview")
-        (root / "split.md").write_bytes(b"x" * (limit - 1) + "中文".encode())
-        split = notes.page_note(self.desk, "split.md")
-        self.assertFalse(split["binary"])
-        self.assertEqual(split["text"], "x" * (limit - 1))
-        for name, raw in (("nul.bin", b"# heading\n\0"), ("invalid.bin", b"\xff\xfe"),
-                          ("tail.bin", b"x" * (limit + 1) + b"\xff")):
-            (root / name).write_bytes(raw)
-            with self.subTest(name=name):
-                item = notes.page_note(self.desk, name)
-                self.assertTrue(item["binary"])
-                self.assertEqual(item["text"], "")
-                self.assertEqual(item["headings"], [])
-                listed = next(f for f in notes.page_list(self.desk) if f["name"] == name)
-                self.assertTrue(listed["binary"])
-
-    def test_web_notes_redact_keys_in_names_headings_text_and_cut_boundary_without_writing(self):
-        from hansa import notes
-        key = "sk-test-notes-0123456789"
-        self.desk.write_key("mimo", key)
-        name = key + ".md"
-        raw = f"# {key}\n中文 <b> {key}\n".encode()
-        path = self.desk.notes_dir / name
-        path.write_bytes(raw)
-        listed = notes.page_list(self.desk)
-        self.assertNotIn(key, json.dumps(listed))
-        entry = next(item for item in listed if item["name"] == "[key of mimo].md")
-        item = notes.page_note(self.desk, "", entry["id"])
-        self.assertNotIn(key, json.dumps(item))
-        self.assertIn("[key of mimo]", item["text"])
-        self.assertEqual(path.read_bytes(), raw)
-        cut = self.desk.notes_dir / "cut.md"
-        cut.write_bytes(b"x" * (notes.PAGE_LIMIT - 10) + key.encode())
-        self.assertNotIn(key[:10], notes.page_note(self.desk, "cut.md")["text"])
-
-    def test_web_notes_api_requires_bearer_and_refuses_unsafe_names(self):
-        from hansa import notes
-        headers = {"Authorization": "Bearer " + self.desk.web_token()}
-        (self.desk.notes_dir / "read.md").write_text("# Read\n")
-        for path in ("/api/notes", "/api/notes?archived=1", "/api/note?name=read.md"):
-            for credentials in ({}, {"Authorization": "Bearer wrong"}):
-                with unittest.mock.patch.object(notes, "_page_folder") as folder:
-                    self.assertEqual(self.web_request(path, headers=credentials)[0], 403)
-                    folder.assert_not_called()
-            self.assertEqual(self.web_request(path, headers=headers)[0], 200)
-        # The request runs in this thread (web_request): only its opens are caught. notes.os is the os module, so
-        # a background thread's (the server's pulse, say) open goes on to the real one, unseen by the test.
-        real_open, request_thread = os.open, threading.get_ident()
-        for name in ("../settings.json", str(self.desk.settings_path), "other/note.md"):
-            opened = unittest.mock.Mock(name="os.open in the request's thread")
-            def watched(*args, **kwargs):
-                return (opened if threading.get_ident() == request_thread else real_open)(*args, **kwargs)
-            with unittest.mock.patch.object(notes.os, "open", watched):
-                self.assertEqual(self.web_request("/api/note?" + urllib.parse.urlencode({"name": name}),
-                                                 headers=headers)[0], 404)
-                opened.assert_not_called()
-        self.assertEqual(self.web_request("/api/note?id=unknown", headers=headers)[0], 404)
-
     def test_web_api_uses_bearer_authorization(self):
         import hashlib
         previous = "previous-page-token"
@@ -41140,23 +37551,6 @@ class DeskTest(DeskCase):
                                     for r in output["requests"]))
                 self.assertNotIn("hansa.token", output["snapshots"][-1]["local"])
 
-    def test_web_cost_rejects_invalid_days_with_a_structured_error(self):
-        token = self.desk.web_token()
-        headers = {"Authorization": "Bearer " + token}
-        path = "/api/cost?t=" + token
-        for value in ("abc", "", "1.5", "NaN"):
-            with self.subTest(value=value):
-                code, body, _ = self.web_request(path + "&days=" + value, headers=headers)
-                self.assertEqual(code, 400)
-                self.assertFalse(body["ok"])
-                self.assertEqual((body["code"], body["field"]), ("invalid_query", "days"))
-                self.assertIn("whole number", body["problems"][0])
-        for query, days in (("", 7), ("&days=0", 1), ("&days=999", 90), ("&days=30", 30)):
-            with unittest.mock.patch("hansa.web.cost.report", return_value={"rows": []}) as report:
-                self.assertEqual(self.web_request(path + query, headers=headers)[:2], (200, {}))
-                report.assert_called_once_with(self.desk, days)
-        self.assertEqual(self.web_request("/api/status?t=" + token, headers=headers)[0], 200)
-
     def test_web_post_requires_a_json_object(self):
         token = self.desk.web_token()
         headers = {"Authorization": "Bearer " + token, "X-Hansa": "1"}
@@ -41185,63 +37579,6 @@ class DeskTest(DeskCase):
                 self.assertIn("JSON", body["problems"][0])
                 self.assertFalse(self.desk.paused())
         self.assertEqual(self.web_request(path, method="POST", headers=headers)[0], 200)
-
-    def test_web_needs_token_and_header(self):
-        skip_unless_ports(self)
-        httpd = start_web(self.desk, "127.0.0.1", 0)
-        port = httpd.server_address[1]
-        base = f"http://127.0.0.1:{port}"
-        try:
-            with self.assertRaises(urllib.error.HTTPError) as e:
-                urllib.request.urlopen(base + "/api/status")
-            self.assertEqual(e.exception.code, 403)
-            tok = self.desk.web_token()
-            with urllib.request.urlopen(urllib.request.Request(f"{base}/api/status",
-                                        headers={"Authorization": "Bearer " + tok})) as r:
-                self.assertIn("lanes", json.load(r))
-            req = urllib.request.Request(f"{base}/api/pause", data=b"{}", method="POST",
-                                         headers={"Authorization": "Bearer " + tok})
-            with self.assertRaises(urllib.error.HTTPError) as e:
-                urllib.request.urlopen(req)
-            self.assertEqual(e.exception.code, 403)
-            req.add_header("X-Hansa", "1")
-            with urllib.request.urlopen(req) as r:
-                self.assertTrue(json.load(r)["ok"])
-            self.assertTrue(self.desk.paused())
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
-
-    def test_two_desks_pages_each_use_their_own_token(self):
-        skip_unless_ports(self)
-        self.desk.web_token()
-        tokf = self.desk.state_dir / "web-token"
-        servers = []
-        try:
-            for tok in ("v2_" + "a" * 43, "v2_" + "b" * 43):  # two desks: each has a token of its own
-                tokf.write_text(tok)
-                httpd = start_web(self.desk, "127.0.0.1", 0)
-                servers.append((httpd, f"http://127.0.0.1:{httpd.server_address[1]}", tok))
-            for _, base, tok in servers:
-                with urllib.request.urlopen(f"{base}/?t={tok}") as r:
-                    self.assertIsNone(r.headers.get("Set-Cookie"))
-
-            def status(base, bearer):
-                req = urllib.request.Request(f"{base}/api/status", headers={"Authorization": "Bearer " + bearer})
-                try:
-                    with urllib.request.urlopen(req) as r:
-                        return r.status
-                except urllib.error.HTTPError as e:
-                    self.assertEqual(e.read().decode(), "Open the address that `hansa web` prints.")
-                    return e.code
-            for i, (_, base, tok) in enumerate(servers):
-                self.assertEqual(status(base, tok), 200)
-                self.assertEqual(status(base, servers[1 - i][2]), 403)
-                self.assertEqual(status(base, ""), 403)
-        finally:
-            for httpd, _, _ in servers:
-                httpd.shutdown()
-                httpd.server_close()
 
     def test_the_latest_events_are_read_from_the_end_of_the_log_as_the_whole_log_gives_them(self):
         from hansa import web
@@ -47924,151 +44261,6 @@ class DeskTest(DeskCase):
                     [("/api/pause", {"reason": "Review queue <&>"})] * 3 + [("/api/resume", {})] * 3])
                 self.assertIn("Paused elsewhere", page["reopened"]["text"])
 
-    def test_cost_timeline_errors_stay_in_section_and_recover_in_both_languages(self):
-        for language in ("en", "zh"):
-            with self.subTest(language=language):
-                page = self.relocated_panels_page("cost-timeline-errors", language)
-                self.assertTrue(page["inside"])
-                self.assertIn("example timeline unavailable", page["initial"])
-                self.assertNotIn("example timeline unavailable", page["recovered"])
-                self.assertIn("No work" if language == "en" else "没有工作", page["recovered"])
-                self.assertIn(page["recovered"], page["retained"])
-                self.assertIn("example timeline unavailable", page["retained"])
-                self.assertEqual(page["alerts"], 1)
-                self.assertNotIn("example timeline unavailable", page["state"])
-
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_cost_timeline_kinds_and_empty_window_in_both_languages(self):
-        from hansa import web
-        at, tasks, events, releases = self.timeline_fixture()
-        # A wire fixture independent of the view: this test also runs before the view exists.
-        kinds = ["worker", "check", "verification", "merge", "try", "release"]
-        segments = [{"kind": kind, "start": at - 3600, "end": at - 1800, "started": at - 3600,
-                     "ended": at - 1800, "minutes": 30, "running": False, "failed": kind == "check",
-                     "could_not_run": kind == "check", "result": "failed" if kind == "check" else "done",
-                     "tasks": [] if kind in ("try", "release") else [{"id": "t0001", "title": "Two runs <&>"}],
-                     "release": {"id": 7, "target": "preview"} if kind == "release" else None} for kind in kinds]
-        segments[0].update(running=True, ended=None, end=at)
-        harness = self.tmp / "timeline-page.js"
-        harness.write_text(self.PAGE_HARNESS)
-        for language in ("en", "zh"):
-            for empty in (False, True):
-                with self.subTest(language=language, empty=empty):
-                    timeline = {"start": at - 86400, "end": at, "lanes": [
-                        {"lane": "a", "segments": [] if empty else segments}, {"lane": "empty", "segments": []}]}
-                    result = subprocess.run(["node", str(harness), str(web.UI), "timeline", language],
-                        input=json.dumps({"/api/status": self.picture_status(), "/api/timeline": timeline,
-                                          "/api/events": [], "/api/task": {"text": "Task opened"}}),
-                        capture_output=True, text=True, timeout=60, env={**os.environ, "TZ": "Asia/Kolkata"})
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    page = json.loads(result.stdout)
-                    self.assertEqual(page["rows"], ["a", "empty"])
-                    self.assertEqual([s["kind"] for s in page["segments"]], [] if empty else kinds)
-                    self.assertEqual(page["gets"].count("/api/timeline"), 1)
-                    self.assertEqual(page["refreshGets"], 2)
-                    self.assertEqual(page["statusGets"], 0)
-                    self.assertEqual(page["statusReturnGets"], 2)
-                    self.assertEqual(page["reopenGets"], 2)
-                    self.assertEqual(page["staleReopenGets"], 3)
-                    self.assertTrue(page["focused"])
-                    self.assertTrue(all(period["before"] and period["after"] for period in page["periods"]))
-                    self.assertTrue(all(period["window"] == 86400 for period in page["periods"]))
-                    self.assertEqual([p for p in page["gets"] if p.startswith("/api/timeline")], ["/api/timeline"])
-                    self.assertEqual(len(page["marks"]), 24)
-                    self.assertTrue(all(label.endswith(":00") for label in page["marks"]))
-                    self.assertIn("24", page["text"])
-                    if empty:
-                        self.assertIn("No work" if language == "en" else "没有工作", page["text"])
-                    else:
-                        labels = ["Worker", "Check", "Verification", "Merge check", "Lane try", "Release"] if language == "en" else ["工作智能体", "检查", "核验", "合并检查", "工作线试跑", "发布"]
-                        for segment, label in zip(page["segments"], labels):
-                            self.assertEqual(segment["text"], "")
-                            self.assertEqual(segment["aria"], segment["label"])
-                            self.assertEqual(segment["hover"], segment["label"])
-                            self.assertEqual(segment["tap"], segment["label"])
-                            self.assertIn(label, segment["label"])
-                            self.assertIn("30 min" if language == "en" else "30 分钟", segment["label"])
-                            self.assertIn("Started" if language == "en" else "开始", segment["label"])
-                            self.assertIn(("could not run" if language == "en" else "无法运行") if segment["kind"] == "check"
-                                          else ("Done" if language == "en" else "完成"), segment["label"])
-                            if segment["kind"] not in ("try", "release"):
-                                self.assertTrue(segment["opened"])
-                                self.assertEqual(segment["detail"], "Task opened")
-                        self.assertEqual(len({re.search(r"top:(\d+)px", s["style"])[1] for s in page["segments"]}), 6)
-                        self.assertIn("timeline-failed", page["segments"][1]["tone"])
-                        self.assertIn("timeline-running", page["segments"][0]["tone"])
-                        self.assertIn("could not run" if language == "en" else "无法运行", page["segments"][1]["label"])
-                        self.assertIn("Two runs <&>", page["segments"][0]["label"])
-                        self.assertIn("preview", page["segments"][-1]["label"])
-                        self.assertIn("/api/task?id=t0001", page["gets"])
-                        self.assertIn("Task opened", page["text"])
-                    for css in (".timeline-row { display:grid; grid-template-columns:72px minmax(0,1fr)",
-                                ".timeline-track { position:relative; min-width:0;", ".timeline-legend { display:flex; flex-wrap:wrap;",
-                                '.timeline-hour:not([data-mobile="true"]) { font-size:0; }'):
-                        self.assertIn(css, page["css"])
-
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_cost_timeline_task_details_survive_delayed_replies(self):
-        harness = self.PAGE_HARNESS.replace(
-            'return {status: 200, json: async () => JSON.parse(JSON.stringify(snapshot))};',
-            '''return {status: 200, json: async () => {
-              if (path.startsWith("/api/task")) {
-                for (let turn = 0; turn < 3; turn++) await new Promise(resolve => setImmediate(resolve));
-              }
-              return JSON.parse(JSON.stringify(snapshot));
-            }};''')
-        self.assertNotEqual(harness, self.PAGE_HARNESS)
-        with unittest.mock.patch.object(self, "PAGE_HARNESS", harness):
-            self.test_cost_timeline_kinds_and_empty_window_in_both_languages()
-
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_cost_timeline_hour_titles_follow_page_language(self):
-        from hansa import web
-        harness = self.tmp / "timeline-hour-language.js"
-        harness.write_text(self.PAGE_HARNESS)
-        for language, title in (("zh-CN", "2026/10/23 18:00:00"), ("en", "10/23/2026, 6:00:00 PM")):
-            with self.subTest(language=language):
-                replies = {"/api/status": self.picture_status(), "/api/events": [],
-                           "/api/timeline": {"start": 1792781777 - 3600, "end": 1792781777, "lanes": []},
-                           "pagePreferences": {"local": {"hansa.language": language}},
-                           "pageClock": {"now": "2026-10-23T18:56:17Z", "browserLanguage": "en"}}
-                result = subprocess.run(["node", str(harness), str(web.UI), "timeline", "en"],
-                                        input=json.dumps(replies), capture_output=True, text=True, timeout=60,
-                                        env={**os.environ, "TZ": "UTC"})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                shown = json.loads(result.stdout)
-                self.assertEqual([mark["title"] for mark in shown["hourMarks"]], [title])
-
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_cost_timeline_last_hour_label_stays_inside_in_both_languages(self):
-        from datetime import datetime, timezone
-        from hansa import web
-        at = datetime(2026, 10, 23, 22, 8, tzinfo=timezone.utc).timestamp()
-        harness = self.tmp / "timeline-page.js"
-        harness.write_text(self.PAGE_HARNESS)
-        for language in ("en", "zh"):
-            with self.subTest(language=language):
-                result = subprocess.run(["node", str(harness), str(web.UI), "timeline", language],
-                    input=json.dumps({"/api/status": self.picture_status(), "/api/events": [],
-                                      "/api/timeline": {"start": at - 86400, "end": at, "lanes": []}}),
-                    capture_output=True, text=True, timeout=60, env={**os.environ, "TZ": "UTC"})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                page = json.loads(result.stdout)
-                last = page["hourMarks"][-1]
-                self.assertEqual(last["text"], "22:00")
-                self.assertEqual(last["labelClass"], "timeline-hour-label")
-                self.assertAlmostEqual(float(re.search(r"left:([\d.]+)%", last["style"])[1]),
-                                       (1 - 8 / 1440) * 100)
-                # PAGE_HARNESS has no layout engine. Guard the rendered label's CSS:
-                # auto margin holds it at its tick when it fits; flex-end aligns it
-                # to the track's right edge when the remaining 8 minutes are too narrow.
-                hour_css = re.search(r"\.timeline-hour\s*\{([^}]+)\}", page["css"])[1]
-                label_css = re.search(r"\.timeline-hour-label\s*\{([^}]+)\}", page["css"])[1]
-                for declaration in ("right:0;", "display:flex;", "justify-content:flex-end;"):
-                    self.assertIn(declaration, hour_css)
-                for declaration in ("white-space:nowrap;", "flex-shrink:0;", "margin-right:auto;"):
-                    self.assertIn(declaration, label_css)
-
     def test_status_waiting_reason_codes_and_values_render_in_both_languages(self):
         from hansa import disk, memory, run
         import copy
@@ -48277,52 +44469,11 @@ class DeskTest(DeskCase):
         self.assertEqual([s["tab"] for s in output["snapshots"]], ["status", "tasks", "tasks"])
         self.assertEqual(output["snapshots"][-1]["session"]["hansa.tab"], "tasks")
 
-    def test_known_gaps_tab_is_restored_on_reload(self):
-        output = self.page_preferences(actions=[{"tab": "gaps"}, {"reload": True}])
-        self.assertEqual([s["tab"] for s in output["snapshots"]], ["status", "gaps", "gaps"])
-        self.assertEqual(output["snapshots"][-1]["session"]["hansa.tab"], "gaps")
-
-    def test_web_notes_page_is_plain_text_localized_authenticated_and_read_only(self):
-        from hansa import notes, web
-        if not shutil.which("node"):
-            self.skipTest("needs node to run the page's script")
-        root = self.desk.notes_dir
-        (root / "中文.md").write_text("# 当前工作\n<b>待办</b> & <script>text</script>\n", encoding="utf-8")
-        (root / "large.md").write_bytes(b"x" * (5 * notes.PAGE_LIMIT))
-        (root / "binary").write_bytes(b"\xff\0")
-        files = notes.page_list(self.desk)
-        replies = {"/api/notes": files, "noteReplies": {
-            f["id"]: notes.page_note(self.desk, "", f["id"]) for f in files},
-            "pagePreferences": {"session": {"hansa.token": "example-page-key"}}}
-        harness = self.tmp / "notes-page.js"
-        harness.write_text(self.PAGE_HARNESS)
-        for language in ("en", "zh"):
-            with self.subTest(language=language):
-                result = subprocess.run(["node", str(harness), str(web.UI), "notes", language],
-                                        input=json.dumps(replies), capture_output=True, text=True, timeout=60)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout), {"ok": True})
-
-    def test_web_notes_tab_is_restored_on_reload(self):
-        output = self.page_preferences(actions=[{"tab": "notes"}, {"reload": True}])
-        self.assertEqual([s["tab"] for s in output["snapshots"]], ["status", "notes", "notes"])
-        self.assertEqual(output["snapshots"][-1]["session"]["hansa.tab"], "notes")
-
-    def test_page_keeps_cost_tab_and_period_on_reload(self):
-        output = self.page_preferences(actions=[{"tab": "cost"}, {"period": 30}, {"reload": True}])
-        self.assertEqual([s["tab"] for s in output["snapshots"]], ["status", "cost", "cost", "cost"])
-        self.assertEqual(output["snapshots"][-1]["period"], "30")
-        self.assertEqual(output["snapshots"][-1]["session"], {"hansa.tab": "cost", "hansa.costPeriod": "30"})
-
     def test_page_keeps_settings_section_on_reload(self):
         output = self.page_preferences(actions=[{"tab": "settings"}, {"group": "security"}, {"reload": True}])
         self.assertEqual(output["snapshots"][-1]["group"], "security")
         self.assertEqual(output["snapshots"][-1]["tab"], "settings")
         self.assertEqual(output["snapshots"][-1]["session"], {"hansa.tab": "settings", "hansa.settingsSection": "security"})
-
-    def test_page_keeps_cost_period_independently_of_tab(self):
-        output = self.page_preferences(session={"hansa.costPeriod": "1"}, actions=[{"tab": "cost"}])
-        self.assertEqual(output["snapshots"][-1]["period"], "1")
 
     def test_page_restored_navigation_still_populates_header(self):
         for tab in ("tasks", "settings", "cost"):
@@ -48345,17 +44496,6 @@ class DeskTest(DeskCase):
         self.assertEqual(output["snapshots"][-1]["tab"], "status")
         self.assertEqual(output["snapshots"][-1]["language"], "zh-CN")
         self.assertNotIn("hansa.costPeriod", output["snapshots"][-1]["session"])
-
-    def test_page_token_address_always_opens_status(self):
-        for search in ("?t=", "?t=example-token", "?other=1&t=example-token"):
-            with self.subTest(search=search):
-                output = self.page_preferences(session={"hansa.tab": "cost", "hansa.costPeriod": "30"}, search=search)
-                self.assertEqual(output["snapshots"][0]["tab"], "status")
-                self.assertEqual(output["snapshots"][0]["session"]["hansa.tab"], "status")
-                self.assertEqual(output["historyReplacements"], [[None, "", "/"]])
-        output = self.page_preferences(session={"hansa.tab": "cost"}, search="?not=token")
-        self.assertEqual(output["snapshots"][0]["tab"], "cost")
-        self.assertEqual(output["historyReplacements"], [])
 
     def test_page_ignores_obsolete_tab_section_and_period(self):
         for value in ("old", "", "__proto__", "constructor", "toString", "0", "7.0", "NaN"):
@@ -48521,21 +44661,6 @@ class DeskTest(DeskCase):
                 self.assertIn(running, out["back"]["header"]["parts"])
                 self.assertNotIn(unreached, out["back"]["header"]["text"])
 
-    def test_a_refused_token_says_only_how_to_open_the_page_and_stops_polling_in_both_languages(self):
-        for language in ("en", "zh"):
-            with self.subTest(language=language):
-                out = self.stopped_server_page("token-refused", language)
-                forbidden = ("没有权限：请用 hansa web 给的地址打开" if language == "zh"
-                             else "Forbidden: open the address printed by hansa web")
-                self.assertEqual(out["header"], forbidden)
-                self.assertEqual(out["parts"], [forbidden])
-                self.assertIn(forbidden, out["status"])
-                self.assertTrue(out["notice"]["hidden"])
-                for words in ("Reconnecting", "重新连接", "No data received", "尚未收到数据"):
-                    self.assertNotIn(words, out["notice"]["text"] + out["status"])
-                self.assertEqual(out["after"], out["gets"])  # five minutes and a return to the tab ask nothing more
-                self.assert_header_github_link(out["links"], language)
-
     def test_an_answer_not_from_hansa_serve_says_so_offers_reload_and_clears_in_both_languages(self):
         # A redirect (opaque, as redirect:"manual" gives it), a sign-in page with 200, a 401, a 403 without
         # hansa serve's header: what a sign-in proxy in front of the page answers once its sign-in has ended.
@@ -48688,29 +44813,6 @@ class DeskTest(DeskCase):
         self.hansa_out("close", "t0001")
         [e] = [e for e in map(json.loads, self.desk.events_path.read_text().splitlines()) if e["event"] == "task_cancel"]
         self.assertEqual((e["task"], e.get("closed"), e.get("ended")), ("t0001", True, True))
-
-    def test_web_shell_failure_only_discloses_error_details_with_the_bearer_token(self):
-        from hansa import web
-        token = self.desk.web_token()
-        missing = self.tmp / "private-page.html"
-        with unittest.mock.patch.object(web, "UI", missing):
-            for path, auth, allowed in (("/", {}, False),
-                                        ("/", {"Authorization": "Bearer wrong"}, False),
-                                        ("/?t=" + token, {}, False),
-                                        ("/", {"Cookie": "hansa_t=" + token}, False),
-                                        ("/", {"Authorization": "Bearer " + token}, True)):
-                with self.subTest(path=path, auth=auth):
-                    code, body, headers = self.web_request(path, headers=auth)
-                    self.assertEqual(code, 500)
-                    self.assertFalse(body["ok"])
-                    self.assertEqual(body["problems"], [body["error"]])
-                    self.assertEqual(headers["Cache-Control"], "no-store")
-                    self.assertEqual(headers["Connection"], "close")
-                    for detail in (str(missing), "FileNotFoundError", "No such file"):
-                        if allowed:
-                            self.assertIn(detail, body["error"])
-                        else:
-                            self.assertNotIn(detail, json.dumps(body))
 
     def test_an_endpoint_that_fails_on_a_record_answers_an_error_rather_than_dropping_the_connection(self):
         auth = {"Authorization": "Bearer " + self.desk.web_token()}
@@ -49105,14 +45207,8 @@ class DeskTest(DeskCase):
     def test_with_no_connection_entries_each_card_shows_its_own_row_and_add_a_model_without_a_connection_choice(self):
         self.run_settings_fix_scenario("models-none")
 
-    def test_rows_on_compatible_subscription_and_codex_cards_stay_intact_when_other_settings_save(self):
-        self.run_settings_fix_scenario("models-kinds")
-
     def test_changing_a_rows_model_and_effort_saves_only_that_entrys_model_and_effort(self):
         self.run_settings_fix_scenario("models-edit")
-
-    def test_a_cards_endpoint_codex_home_and_key_are_one_change_for_all_its_rows(self):
-        self.run_settings_fix_scenario("models-card")
 
     def test_a_rows_rest_for_an_unknown_model_shows_at_that_row_in_the_pages_words(self):
         self.run_settings_fix_scenario("models-rest")
@@ -49165,9 +45261,6 @@ class DeskTest(DeskCase):
     def test_draft_markers_compare_values_and_ignore_blank_optional_fields(self):
         self.run_settings_fix_scenario("values")
 
-    def test_labels_use_the_desks_groups_and_describe_model_key_and_price_behavior(self):
-        self.run_settings_fix_scenario("labels")
-
     def test_provider_key_use_guidance_is_visible_before_entry(self):
         self.run_settings_fix_scenario("key-use")
 
@@ -49186,9 +45279,6 @@ class DeskTest(DeskCase):
     def test_successful_save_reports_a_failed_reload_as_saved(self):
         self.run_settings_fix_scenario("reload")
 
-    def test_price_save_explains_immediate_historical_repricing_with_pending_key(self):
-        self.run_settings_fix_scenario("saved-prices")
-
     def test_security_save_explains_new_runs_and_other_changed_settings(self):
         self.run_settings_fix_scenario("saved-security")
 
@@ -49204,17 +45294,11 @@ class DeskTest(DeskCase):
     def test_the_outside_page_shows_helpers_effort_read_only_in_both_languages(self):
         self.run_settings_fix_scenario("helpers-effort-outside")
 
-    def test_discard_confirms_unadded_provider_and_price_names(self):
-        self.run_settings_fix_scenario("discard")
-
     def test_remove_refuses_the_coordinators_provider_and_select_shows_the_draft(self):
         self.run_settings_fix_scenario("remove-coordinator")
 
     def test_remove_refuses_a_lanes_provider_and_names_all_lanes(self):
         self.run_settings_fix_scenario("remove-lanes")
-
-    def test_save_adds_pending_provider_and_price_names_and_keeps_refused_entries(self):
-        self.run_settings_fix_scenario("pending-names")
 
     def test_save_refuses_invalid_pending_names_with_adds_reason_and_keeps_text(self):
         self.run_settings_fix_scenario("invalid-pending-names")
@@ -49231,59 +45315,8 @@ class DeskTest(DeskCase):
     def test_save_warns_when_idle_compaction_cannot_happen(self):
         self.run_settings_fix_scenario("compact-warning")
 
-    def test_the_kind_codex_shows_its_own_fields_and_help_and_no_key(self):
-        self.run_settings_fix_scenario("codex-card")
-
-    def test_codex_page_fills_server_program_and_home_only_until_save(self):
-        self.run_settings_fix_scenario("codex-detect-found")
-
-    def test_codex_page_explains_detected_program_refusal_in_both_languages(self):
-        self.run_settings_fix_scenario("codex-detect-refused")
-
-    def test_codex_page_missing_program_keeps_install_help_and_proposes_home(self):
-        self.run_settings_fix_scenario("codex-detect-missing")
-
-    def test_codex_page_preserves_typed_program_and_home(self):
-        self.run_settings_fix_scenario("codex-detect-typed")
-
-    def test_codex_page_does_not_fill_previously_saved_codex_provider(self):
-        self.run_settings_fix_scenario("codex-detect-saved")
-
-    def test_codex_page_does_not_fill_paths_from_an_older_server(self):
-        self.run_settings_fix_scenario("codex-detect-legacy")
-
-    def test_codex_page_does_not_fill_or_show_detection_refusal_when_locked(self):
-        self.run_settings_fix_scenario("codex-detect-locked")
-
-    def test_the_old_codex_provider_card_says_how_to_change_it_in_both_languages(self):
-        self.run_settings_fix_scenario("old-codex")
-
-    def test_a_saved_codex_provider_reloads_with_its_values(self):
-        self.run_settings_fix_scenario("codex-reload")
-
-    def test_a_refused_codex_field_shows_its_problem_at_the_field(self):
-        self.run_settings_fix_scenario("codex-problem")
-
-    def test_codex_builtin_program_refusal_shows_at_its_field_in_both_languages(self):
-        self.run_settings_fix_scenario("codex-builtin-problem")
-
-    def test_the_coordinator_is_not_offered_a_codex_provider(self):
-        self.run_settings_fix_scenario("codex-coordinator")
-
-    def test_switching_a_provider_to_codex_drops_its_unsaved_key(self):
-        self.run_settings_fix_scenario("codex-key")
-
     def test_fields_set_aside_by_a_kind_switch_do_not_come_back_after_a_reload(self):
         self.run_settings_fix_scenario("codex-aside")
-
-    def test_the_built_in_part_names_the_homes_of_the_codex_providers(self):
-        self.run_settings_fix_scenario("codex-homes")
-
-    def test_the_dashboards_check_button_checks_a_codex_provider(self):
-        self.run_settings_fix_scenario("codex-check")
-
-    def test_cost_tasks_show_turns_when_they_have_runs(self):
-        self.run_settings_fix_scenario("turns")
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
     def test_settings_drafts_survive_navigation_and_clear_only_after_discard_or_save(self):
@@ -49367,17 +45400,6 @@ class DeskTest(DeskCase):
             self.assertNotIn("usage", principal["text"])
             self.assertEqual(page["settingsCount"], 1)
             self.assertEqual(page["posts"], [])
-
-    def test_principal_usage_rest_not_waiting(self):
-        for problem in ("", "usage limit rest"):
-            for page in self.principal_layout_page(providers=[{"credit_since": 0, "problem": problem}],
-                                                  scenario="principal-credit"):
-                self.assertFalse(page["before"]["title"].startswith("("))
-                self.assertEqual(page["before"]["pipeline"], "0")
-                self.assertEqual(page["before"]["root"]["kids"][0]["attrs"]["id"], "status-picture")
-                self.assertFalse(any("data-principal-provider" in n["attrs"]
-                                     for n in self.page_nodes(page["before"]["root"])))
-                self.assertEqual(page["settingsCount"], 0)
 
     def test_principal_top_up_matches_settings_request(self):
         for button in ("clickTopUp", "clickSettingsTopUp"):
@@ -49537,30 +45559,6 @@ class DeskTest(DeskCase):
             self.assertRegex(page["css"], r"\.release-refusal\s*\{[^}]*display:flex;[^}]*flex-wrap:nowrap")
             self.assertRegex(page["css"], r"\.release-refusal > input\s*\{[^}]*min-width:0")
 
-    def test_phone_release_stop_note_is_visible_and_expandable_in_both_languages(self):
-        releases = [{"state": "approved", "what": "approved"},
-                    {"id": 18, "state": "done", "what": "done", "watch_run": {"state": "running"}}]
-        for language, page in zip(("en", "zh"), self.principal_layout_page(releases=releases)):
-            nodes = list(self.page_nodes(page["root"]))
-            for rid in (17, 18):
-                button = next(n for n in nodes if n["attrs"].get("data-status-focus") == f"release:{rid}:stop")
-                self.assertNotIn("title", button["attrs"], "the explanation must work without hover")
-                note = next(n for n in nodes if n["attrs"].get("data-principal-fold") == f"release-stop:{rid}:note")
-                self.assertEqual(note["tag"], "details")
-                self.assertNotIn("open", note["attrs"])
-                self.assertEqual(note["kids"][0]["tag"], "summary")
-                self.assertIn("Stop" if language == "en" else "叫停", note["kids"][0]["text"])
-                self.assertIn("TERM", note["kids"][1]["text"])
-                self.assertIn("KILL", note["kids"][1]["text"])
-                self.assertIn("30", note["kids"][1]["text"])
-                self.assertIn("half-switched" if language == "en" else "部分更新", note["kids"][1]["text"])
-
-    def test_phone_release_stop_note_stays_open_while_reading(self):
-        for release in ({"state": "approved", "what": "approved"},
-                        {"state": "done", "what": "done", "watch_run": {"state": "running"}}):
-            for result in self.principal_layout_page(releases=[release], scenario="phone-stop-note"):
-                self.assertEqual(result, {"touch": True, "refresh": True, "fullNote": True})
-
     def test_principal_release_and_two_requests_come_before_other_sections(self):
         asks = [{"id": 7, "text": "Review <b>x</b>\n" + "\n".join(f"Request detail {i}" for i in range(20)),
                  "note": "Ready now", "why": "<i>Only you</i>", "holds": True, "created": 1700000000}, {"id": 8, "text": "Review access\nSecond request detail"}]
@@ -49598,17 +45596,6 @@ class DeskTest(DeskCase):
             self.assertIn("#17", children[4]["text"])
             self.assertNotIn("Closed request", children[4]["text"])
 
-    def test_status_heading_stacks_its_auto_updates_note_under_the_tagline_on_a_phone(self):
-        for page in self.principal_layout_page():
-            head = next(n for n in page["root"]["kids"] if n["className"] == "page-head")
-            intro, aside = head["kids"]
-            self.assertEqual(intro["kids"][1]["tag"], "h1")
-            self.assertTrue(any((n.get("className") or "").startswith("status-pill") for n in self.page_nodes(aside)))
-            # The harness has no layout engine: the phone block's rule puts the aside below the intro,
-            # while the wider page keeps the two side by side.
-            self.assertRegex(page["css"], r"\.page-head\s*\{\s*display:flex;\s*justify-content:space-between;")
-            self.assertRegex(page["css"], r"@media \(max-width:640px\)\s*\{[^@]*?\.page-head\s*\{[^}]*flex-direction:column")
-
     def test_principal_requests_without_a_release_still_come_first(self):
         for page in self.principal_layout_page(asks=[{"id": 7, "text": "Review account"}]):
             [card] = self.assert_principal_layout(page, 1)
@@ -49638,30 +45625,6 @@ class DeskTest(DeskCase):
             self.assertEqual(card["kids"][2]["tag"], "pre")
             self.assertEqual(card["kids"][2]["text"], text.split("\n", 1)[1])
             self.assertFalse(any(n["tag"] == "details" for n in self.page_nodes(card)))
-
-    def test_principal_warnings_and_notes_stay_visible_and_folded_lists_keep_their_style(self):
-        release = {"moved": "\n".join(f"Moved target {i}" for i in range(8)),
-                   "outside": [{"path": f"/outside/file-{i}", "why": "not readable"} for i in range(8)],
-                   "outside_folders": [f"/outside/folder-{i}" for i in range(8)],
-                   "direct_count": 8, "direct": [{"sha": "b" * 40, "subject": f"Direct commit {i}"} for i in range(8)],
-                   "direct_reason": "\n".join(f"Direct reason {i}" for i in range(8)), "direct_hold": True,
-                   "named": ["file-5.txt"]}
-        request_note = "\n".join(f"Request note {i}" for i in range(8))
-        for page in self.principal_layout_page(releases=[release], asks=[{"id": 7, "text": "Review", "note": request_note}]):
-            card, request = self.assert_principal_layout(page, 2)
-            visible = "".join(n["text"] for n in card["kids"][4:] if n["tag"] != "details")
-            for text in ("Changelog line 7", "Moved target 7", "/outside/file-7", "/outside/folder-7",
-                         "Direct commit 7", "Direct reason 7"):
-                self.assertIn(text, visible)
-            self.assertTrue(any(n["className"] == "bad" and "Moved target 7" in n["text"] for n in card["kids"]))
-            self.assertEqual(request["kids"][2]["text"], request_note)
-            self.assertEqual(request["kids"][2]["className"], "ok")
-            for fold in (n for n in card["kids"] if n["tag"] == "details"):
-                self.assertEqual(fold["kids"][1]["className"], "mono")
-                self.assertIn("max-height:14em;overflow:auto", fold["kids"][1]["attrs"].get("style", ""))
-            self.assertRegex(page["css"], r"\.release-card > \.principal-details > \.mono\s*\{[^}]*padding:8px 10px;[^}]*background:var\(--surface\)")
-            named = next(n for n in self.page_nodes(card) if n["className"] == "warn" and "file-5.txt" in n["text"])
-            self.assertEqual(named["kids"][0]["tag"], "strong")
 
     def test_status_refresh_keeps_drafts_with_their_release(self):
         self.status_refresh_page("status-drafts")
@@ -49997,35 +45960,6 @@ class DeskTest(DeskCase):
                 self.assertEqual(output["posted"]["settings"]["prices"], public["settings"]["prices"])
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_cost_page_periods_breakdowns_warnings_and_csv_round_trip(self):
-        aggregate = {"tokens": 2345, "usd": 2.34, "unpriced_tokens": 345, "runs": 3, "turns": 9}
-        row = {"day": "2026-10-21", "seat": "worker", "lane": "a,b", "task": 't"001',
-               "provider": "provider\nnext", "model": "unpriced-engine", "in": 12, "out": 34,
-               "cache_read": 56, "cache_write": 78, "usd": None, "priced_by": 'table,"manual"', "runs": 2, "turns": 3}
-        report = {"days": 7, "total": {"tokens": 1234567, "usd": 12.34, "runs": 3, "turns": 9},
-                  "by": {category: {name: aggregate} for category, name in (
-                      ("seat", "helper:operator"), ("day", "2026-10-21"), ("model", "unpriced-engine"),
-                      ("lane", "lane-a"), ("provider", "provider-p"), ("task", "t-cost"))},
-                  "unpriced_models": ["unpriced-engine"], "coordinator_user": "auditor",
-                  "coordinator_uncounted": "Coordinator records unavailable for auditor", "rows": [row]}
-        harness = self.tmp / "cost-interactions-page.js"
-        harness.write_text(self.PAGE_HARNESS)
-        page = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
-        columns = ["day", "seat", "lane", "task", "provider", "model", "in", "out", "cache_read", "cache_write",
-                   "usd", "priced_by", "runs", "turns"]
-        for language in ("en", "zh"):
-            with self.subTest(language=language):
-                result = subprocess.run(["node", str(harness), str(page), "cost-interactions", language],
-                                        input=json.dumps({"/api/cost": report}), capture_output=True, text=True, timeout=60)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                output = json.loads(result.stdout)
-                self.assertEqual({key: output[key] for key in ("periods", "breakdowns", "warnings", "recovery")},
-                                 {"periods": True, "breakdowns": True, "warnings": True, "recovery": True})
-                self.assertEqual(output["name"], "cost-30d.csv")
-                self.assertEqual(list(csv.reader(io.StringIO(output["csv"]))),
-                                 [columns, ["" if row[column] is None else str(row[column]) for column in columns]])
-
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
     def test_work_history_page_translates_counts_periods_and_exports(self):
         report = {"total": {"tokens": 10, "usd": 1}, "by": {}, "rows": [], "unpriced_models": [],
                   "work": {"finished": 11, "merged": 4, "merged_first_try": 3, "failed": 3, "verifications": 4,
@@ -50087,134 +46021,6 @@ class DeskTest(DeskCase):
                         self.assertIn(label, output["text"])
                     self.assertIn("≈ 12", output["text"])
                     self.assertIn("≈ 3", output["text"])
-
-    def test_cost_csv_marks_formula_text_in_every_text_column(self):
-        columns = ("day", "seat", "lane", "task", "provider", "model", "priced_by")
-        rows = [{c: prefix + '1,"two"\nnext' for c in columns} for prefix in ("=", "+", "-", "@")]
-        self.assertEqual([{c: row[c] for c in columns} for row in self.cost_csv_rows(rows)],
-                         [{c: "'" + row[c] for c in columns} for row in rows])
-
-    def test_cost_csv_marks_text_with_leading_whitespace_and_controls(self):
-        values = [prefix + "=1+1" for prefix in (" ", "\t", "\r", "\n", "\x1f", "\x7f", " \t", "\u00a0")]
-        values += ["\tplain", "\rplain", "\nplain"]
-        self.assertEqual([row["model"] for row in self.cost_csv_rows([{"model": v} for v in values])],
-                         ["'" + v for v in values])
-
-    def test_cost_csv_keeps_numeric_and_ordinary_values(self):
-        row = {"day": "2026-10-21", "seat": "worker", "lane": "", "task": None, "provider": 'a,"b"\rnext',
-               "model": "-12", "priced_by": "price table", "in": -12, "out": 0, "cache_read": 34,
-               "cache_write": 56, "usd": -0.25, "runs": 1, "turns": 2}
-        self.assertEqual(self.cost_csv_rows([row]),
-                         [{**{c: "" if v is None else str(v) for c, v in row.items()}, "model": "'-12"}])
-
-    def test_cost_chart_bars_match_day_rows_for_each_period_in_both_languages(self):
-        for language in ("en", "zh"):
-            for days in (1, 7, 30):
-                with self.subTest(language=language, days=days):
-                    # Reverse the reply to check chronological bars without reordering the day table.
-                    rows = {f"2026-10-{day:02}": {"tokens": day * 100, "usd": 0 if day == 2 else day * 0.25,
-                                                 "unpriced_tokens": 0} for day in range(days, 0, -1)}
-                    output = self.cost_chart_page(days, rows, language)
-                    self.assertEqual(output["charts"], 1, "daily cost chart missing")
-                    self.assertEqual(output["name"], "每日折算金额" if language == "zh" else "Daily estimated value")
-                    self.assertEqual(len(output["bars"]), days)
-                    self.assertEqual(output["plot"], f"grid-template-columns:repeat({days},minmax(0,1fr))")
-                    maximum = max(row["usd"] for row in rows.values()) or 1
-                    for bar, (day, row) in zip(output["bars"], sorted(rows.items())):
-                        self.assertEqual(bar["label"], f"{day} · US${row['usd']:.2f}")
-                        self.assertEqual(bar["title"], bar["label"])
-                        height = float(re.search(r"height:([\d.]+)%", bar["style"])[1])
-                        self.assertAlmostEqual(height, row["usd"] / maximum * 100)
-                    self.assertEqual(output["table"], [[day, format(row["tokens"], ","), f"US${row['usd']:.2f}", ""]
-                                                       for day, row in rows.items()])
-                    self.assertEqual(output["order"], ["chart", "table"])
-                    self.assertEqual(output["gets"][-1], f"/api/cost?days={days}")
-                    self.assertEqual(sum(label["mobile"] for label in output["labels"]), min(3, days))
-                    self.assertTrue(output["labels"][0]["mobile"] and output["labels"][-1]["mobile"])
-                    for label in output["labels"]:
-                        day = "2026-" + label["text"][:5]
-                        self.assertEqual(label["text"], f"{day[5:]}US${rows[day]['usd']:.2f}")
-                    if days == 30:
-                        self.assertLess(len(output["labels"]), days)
-                    # PAGE_HARNESS has no layout engine: verify shrinking tracks and mobile label thinning.
-                    for rule in ("minmax(0,1fr)", ".cost-chart { min-width:0; max-width:100%;",
-                                 ".cost-chart-bar { width:100%;", "@media (max-width:640px)",
-                                 '.cost-chart-label:not([data-mobile="true"]) { display:none; }'):
-                        self.assertIn(rule, output["css"])
-
-    def test_cost_chart_last_label_has_width_and_does_not_wrap_in_both_languages(self):
-        for language in ("en", "zh"):
-            for days in (7, 30):
-                with self.subTest(language=language, days=days):
-                    rows = {f"2026-10-{day:02}": {"tokens": 100, "usd": 1.25, "unpriced_tokens": 0}
-                            for day in range(1, days + 1)}
-                    output = self.cost_chart_page(days, rows, language)
-                    last = output["labels"][-1]
-                    self.assertEqual(last["edge"], "last")
-                    self.assertEqual(last["text"], f"10-{days:02}US$1.25")
-                    # The harness cannot lay out text: require a right anchor, real width and no wrapping.
-                    self.assertEqual(last["style"], "right:0")
-                    rule = re.search(r"\.cost-chart-label\[data-edge=last\]\s*\{([^}]+)\}", output["css"])[1]
-                    declarations = dict(part.strip().split(":", 1) for part in rule.split(";") if part.strip())
-                    self.assertEqual(declarations["width"], "33%")
-                    self.assertEqual(declarations["white-space"], "nowrap")
-                    self.assertEqual(declarations["transform"], "none")
-
-    def test_cost_chart_fills_interior_date_gaps_in_both_languages(self):
-        for language in ("en", "zh"):
-            for days, dates in ((7, ["2026-10-31", "2026-11-01", "2026-11-02"]),
-                                (30, ["2028-02-28", "2028-02-29", "2028-03-01"]),
-                                (7, ["2026-12-31", "2027-01-01", "2027-01-02"]),
-                                (7, ["2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22"])):
-                with self.subTest(language=language, days=days, dates=dates):
-                    rows = {dates[-1]: {"tokens": 200, "usd": 2, "unpriced_tokens": 0},
-                            dates[0]: {"tokens": 100, "usd": 1, "unpriced_tokens": 0}}
-                    output = self.cost_chart_page(days, rows, language)
-                    self.assertEqual(len(output["bars"]), len(dates), "interior empty days must keep their own tracks")
-                    self.assertEqual(output["plot"], f"grid-template-columns:repeat({len(dates)},minmax(0,1fr))")
-                    self.assertEqual([bar["label"] for bar in output["bars"]],
-                                     [f"{dates[0]} · US$1.00", *dates[1:-1], f"{dates[-1]} · US$2.00"])
-                    for bar, day in zip(output["bars"][1:-1], dates[1:-1]):
-                        self.assertEqual(bar["title"], day)
-                        self.assertEqual(bar["style"], "height:0%")
-                        self.assertNotIn("unpriced", bar["tone"].split())
-                    self.assertEqual([label["text"] for label in output["labels"]],
-                                     [f"{dates[0][5:]}US$1.00", *[day[5:] for day in dates[1:-1]], f"{dates[-1][5:]}US$2.00"])
-                    self.assertEqual(output["table"], [[day, str(row["tokens"]), f"US${row['usd']:.2f}", ""]
-                                                       for day, row in rows.items()])
-
-    def test_cost_chart_marks_days_with_unpriced_tokens_in_both_languages(self):
-        unpriced = {"2026-10-20": {"tokens": 1200, "usd": 0, "unpriced_tokens": 1200}}
-        mixed = {**unpriced, "2026-10-22": {"tokens": 3000, "usd": 1.75, "unpriced_tokens": 500}}
-        for language in ("en", "zh"):
-            for rows in (unpriced, mixed):
-                with self.subTest(language=language, rows=len(rows)):
-                    output = self.cost_chart_page(7, rows, language)
-                    self.assertEqual(output["charts"], 1, "daily cost chart missing for unpriced usage")
-                    self.assertEqual(len(output["bars"]), 1 if len(rows) == 1 else 3)
-                    warning = "token 没价目" if language == "zh" else "tokens without a price"
-                    bars_by_day = {bar["label"][:10]: bar for bar in output["bars"]}
-                    for day, row in rows.items():
-                        bar = bars_by_day[day]
-                        self.assertIn(f"{day} · US${row['usd']:.2f}", bar["label"])
-                        self.assertIn(warning, bar["label"])
-                        self.assertIn(format(row["unpriced_tokens"], ","), bar["label"])
-                        self.assertIn("unpriced", bar["tone"].split())
-                        self.assertEqual(bar["title"], bar["label"])
-                    self.assertIn(warning, output["text"])
-                    self.assertEqual([row[-1] for row in output["table"]],
-                                     [format(row["unpriced_tokens"], ",") for row in rows.values()])
-                    self.assertIn("height:0%", output["bars"][0]["style"])
-
-    def test_cost_chart_empty_period_in_both_languages(self):
-        for language in ("en", "zh"):
-            with self.subTest(language=language):
-                output = self.cost_chart_page(30, {}, language)
-                self.assertEqual(output["charts"], 1, "empty period has no daily chart state")
-                self.assertEqual(output["bars"], [])
-                self.assertEqual(output["labels"], [])
-                self.assertEqual(output["table"], [])
-                self.assertIn("这段时间还没有用量" if language == "zh" else "No usage in this period", output["text"])
 
     def test_both_page_languages_name_ping_and_operator(self):
         ui = (Path(__file__).resolve().parent.parent / "hansa" / "ui.html").read_text()
@@ -52532,80 +48338,6 @@ else:
             httpd.server_close()
         r = release.get(self.desk, 1)
         self.assertEqual((r["state"], r["stopped_by"], r["stop_reason"]), ("stopped", "page", "wrong night"))
-
-    # -- cost across tries ---------------------------------------------------------------------------------------
-    def test_cost_counts_every_try_of_a_task_and_the_run_before_a_resume_once(self):
-        conf = self.tmp / "conf"
-        s = self.desk.settings()
-        s["providers"]["claude"]["config_dir"] = str(conf)
-        self.desk.save_settings(s)
-        self.net_lane("econnreset", 1)
-        s = self.desk.settings()
-        s["lanes"]["a"]["env"]["FAKE_NET_USAGE"] = "1"  # the dropped try used tokens: 42
-        self.assertEqual(self.desk.save_settings(s), [])
-        tid = self.desk.new_task("Add hello.txt")
-        # an earlier hansa serve started its worker and stopped before it recorded it: the run before the resume
-        rec = conf / "projects" / "-work" / "lost-sid.jsonl"
-        rec.parent.mkdir(parents=True)
-        rec.write_text(json.dumps({"type": "assistant", "message": {"id": "m1", "model": "claude-x",
-                                   "usage": {"input_tokens": 500, "output_tokens": 50}}}) + "\n")
-        self.desk.update(tid, state="running", phase="starting", lane="a", provider="claude", launch="lost-sid",
-                         session_id="lost-sid", started=time.time(), model_asked="claude-x")
-        d = Dispatcher(self.desk)
-        m = self.settle(d, tid)
-        self.assertEqual(m["state"], "done", m)
-        self.assertEqual([r["usage"]["claude-x"]["in"] for r in m["earlier_runs"]], [500])
-        [a] = m["attempts"]
-        self.assertEqual((a["kind"], a["usage"]["claude-x"]["in"], a["turns"]), ("network", 40, 3))
-        self.assertEqual(list(m["usage"]), ["claude-haiku-4-5-20251001"])  # the last run's own: not the earlier ones
-        rep = cost.report(self.desk, 1)
-        total = 550 + 42 + 6300
-        self.assertEqual(rep["total"]["tokens"], total)
-        task = rep["by"]["task"][tid]
-        self.assertEqual((task["tokens"], task["runs"], task["turns"]), (total, 3, 6))
-        for key in ("day", "seat", "lane", "task", "model", "provider"):
-            self.assertEqual(sum(v["tokens"] for v in rep["by"][key].values()), total, key)
-        self.assertEqual(views.status(self.desk)["last_24h"]["worker_tokens"], total)
-        out = self.hansa("cost", "--days", "1", "--by", "task")
-        self.assertIn(f"{total:,}", out)
-        self.assertIn("3 run(s), 6 turn(s)", out)
-        # looked at again (another restart, another round): nothing is counted twice
-        from hansa import run
-        self.assertEqual(run.keep_lost_run(self.desk, self.desk.meta(tid)), {})
-        self.desk.update(tid, launch="lost-sid", session_id="lost-sid")
-        self.assertEqual(run.keep_lost_run(self.desk, self.desk.meta(tid)), {})
-        d.tick()
-        self.assertEqual(cost.report(self.desk, 1)["total"]["tokens"], total)
-
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
-    def test_cost_counts_a_resumed_run_and_the_tries_around_it_once(self):
-        from hansa import run
-        # resumed, and the resumed run ends without its totals: its part of the session record, after the resume
-        m = self.resumed_tries(FAKE_RESUME_NO_TOTALS="1")
-        self.assertTrue(m["resumed"])
-        self.assertEqual((m["usage"]["mimo-x"]["in"], m["usage"]["mimo-x"]["out"]), (300 + 10, 60 + 5))
-        self.assertEqual(self.counted(m), (310, 310))
-        # resumed, the resumed run drops its connection: queued again, a new session, resumed in its turn
-        m = self.resumed_tries(FAKE_RESUMED=str(self.tmp / "r1.jsonl"), FAKE_RESUME_DROP=str(self.tmp / "dropped"))
-        [a] = m["attempts"]
-        self.assertEqual((a["kind"], a["usage"]["mimo-x"]["in"]), ("network", 300))  # the dropped run counted nothing
-        self.assertEqual(m["usage"]["mimo-x"]["in"], 310)
-        self.assertEqual(self.counted(m), (610, 610))
-        self.assertIn("(2 runs, every try)", views.show_text(self.desk, m["id"]))
-        # resumed, the resumed run hits the provider's usage limit: queued again without a try, resumed in its turn
-        m = self.resumed_tries(FAKE_RESUME_LIMIT=str(self.tmp / "limited"))
-        [a] = m["attempts"]
-        self.assertEqual((a["kind"], a["usage"]["mimo-x"]["in"], a["turns"]), ("limit", 310, 5 + 1))
-        self.assertEqual(self.counted(m), (620, 620))
-        self.assertEqual(cost.report(self.desk, 1)["by"]["task"][m["id"]]["runs"], 2)
-        # a run lost as it started is kept by its launch: a kept try of the same session but another launch is not it
-        sid = "s-same"
-        m = {**m, "state": "running", "phase": "starting", "launch": sid, "session_id": sid, "resumed": None,
-             "attempts": [{**a, "session_id": sid, "launch": "s-earlier"}], "earlier_runs": []}
-        with unittest.mock.patch.object(run, "usage_from_record", lambda home, s_, after=0: {"mimo-x": {"in": 1}}):
-            self.assertEqual(run.keep_lost_run(self.desk, m)["earlier_runs"][0]["launch"], sid)
-            m["attempts"][0]["launch"] = sid
-            self.assertEqual(run.keep_lost_run(self.desk, m), {})
 
     # -- the principal's alert command (hansa/alert.py) ------------------------------------------------------------
     def test_alert_channels_command_only_keeps_command_behavior(self):
@@ -56433,23 +52165,6 @@ else:
             self.assertEqual(self.at_minutes(turns, self.turn(self.T0, error=login), [0.1, 1]), [])
             self.assertEqual(self.at_minutes(turns, self.turn(self.T0 + 90, ok=True), [2, 10, 60]), [])
 
-    def test_turns_max_output_tokens_is_posted_again_once_saying_go_on(self):
-        turns = self.turns_after_a_post()
-        rec = self.turn(self.T0, error=notify.TURN_LONG, last_ok=self.T0 - 200)
-        repost, cases = turns.tick(self.T0 + 30, rec, "idle", self.T0 + 20, 30)
-        self.assertEqual((repost["why"], repost["go_on"], cases), ("long", True, []))
-        self.assertTrue(notify.repost_text("/d", repost).endswith("\n- t0001 done: Add a\ngo on"))
-        turns.went(self.T0 + 31, "long")
-        self.assertEqual(self.at_minutes(turns, rec, [1, 5]), [])
-        again = self.turn(self.T0 + 200, error=notify.TURN_LONG, since=self.T0, fails=2)
-        self.assertEqual(self.at_minutes(turns, again, [4, 10]), [(4, None, ["turn"])])
-        with self.subTest("the next failure is another: as that one's"):
-            turns = self.turns_after_a_post()
-            turns.tick(self.T0 + 30, rec, "idle", self.T0 + 20, 30)
-            turns.went(self.T0 + 31, "long")
-            other = self.turn(self.T0 + 200, since=self.T0, fails=2)
-            self.assertEqual(self.at_minutes(turns, other, [4, 10, 29]), [(10, "wait", [])])
-
     def test_turns_a_failure_of_a_turn_the_principal_started_is_not_posted_again(self):
         for error in ("overloaded", "rate_limit", notify.TURN_LONG, "billing_error"):
             with self.subTest(error=error):
@@ -56950,24 +52665,6 @@ else:
         for zh in (False, True):
             self.assertNotIn("cli", release.state_text(self.desk, old, zh=zh))
 
-    def test_the_card_says_to_read_notes_warn_queued_tasks_and_find_out_before_designing(self):
-        """Each in its own section: a note that something broke is sent back, not marked for later; a failure
-        the queued tasks will meet goes to their workers first; what is not known is looked up by a task."""
-        text = (Path(__file__).resolve().parent.parent / "hansa" / "card.md").read_text()
-        section = {s.split("\n", 1)[0]: " ".join(s.split()) for s in text.split("\n## ")}
-        merge = section["Checking before you merge"]
-        self.assertIn('"Holds, with notes" counts as "holds"', merge)
-        self.assertIn("read each note in its report first", merge)
-        self.assertIn("worked before the change and no longer does", merge)
-        self.assertIn("send the task back naming it; the other notes go to `hansa gaps`", merge)
-        result = section["Reading the result"]
-        self.assertIn("the tasks queued behind it will meet too", result)
-        self.assertIn("`hansa lane brief L`", result)
-        self.assertIn("cancel them and add them again with the warning", result)
-        writing = section["Writing a task"]
-        self.assertIn("do not design from memory", writing)
-        self.assertIn("a task that only looks and reports (or ask `scout`)", writing)
-
     def test_status_shows_the_coordinator_alert_minutes_with_the_alert_settings(self):
         self.assertNotIn("Coordinator alerts after", self.hansa_out("status"))  # no alert channel: none goes out
         self.alert_fake()
@@ -57126,60 +52823,6 @@ else:
                   "mod/.claude/.cc-writes/x"):
             self.assertFalse(hansa.shipped(Path(f)), f)
 
-    def test_the_coordinators_notes_rule_is_given_for_each_spelling_of_the_desk(self):
-        link = self.tmp / "desk-link"
-        link.symlink_to(self.desk.root)
-        allow = cli.permissions(Desk(str(link)))["allow"]
-        for root in (self.desk.root.resolve(), link):
-            self.assertIn(f"Edit(//{str(root).lstrip('/')}/notes/**)", allow)
-        self.assertEqual(cli.permissions(Desk(str(self.desk.root.resolve())))["allow"].count(
-            f"Edit(//{str(self.desk.root.resolve()).lstrip('/')}/notes/**)"), 1)
-        real = Path("/private/tmp/x")  # macOS: /tmp leads to /private/tmp
-        with unittest.mock.patch.object(Desk, "__init__", lambda d, root: None):
-            d = Desk("/private/tmp/x")
-        d.root, d.given = real, real
-        with unittest.mock.patch.object(cli, "resolved", lambda x: str(real) if x == "/tmp/x" else x):
-            self.assertEqual(cli.desk_spellings(d), ["/private/tmp/x", "/tmp/x"])
-        with unittest.mock.patch.object(cli, "resolved", lambda x: x):  # where /tmp is a folder of its own
-            self.assertEqual(cli.desk_spellings(d), ["/private/tmp/x"])
-
-    def test_cost_turns_heads_each_session_once_marks_a_turn_cut_by_since_and_takes_no_by(self):
-        conf = self.tmp / "conf"
-        proj = conf / "projects" / cost.slug(self.desk.root)
-        proj.mkdir(parents=True)
-        t0 = time.time() - 3600
-
-        def at(n):
-            return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t0 + n * 60))
-
-        def turn(n, mid):
-            usage = {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 100,
-                     "cache_creation_input_tokens": 0}
-            return [{"type": "user", "timestamp": at(n), "origin": {"kind": "human"},
-                     "message": {"role": "user", "content": "hi"}},
-                    {"type": "assistant", "timestamp": at(n), "message": {"id": mid, "model": "claude-opus-5",
-                                                                         "content": [], "usage": usage}}]
-        cut = turn(0, "a0") + [{**turn(10, "a1")[1], "message": {**turn(10, "a1")[1]["message"], "usage": {
-            "input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 0}}}]
-        for name, lines in (("aaaaaaaa-1", cut + turn(20, "a2")), ("bbbbbbbb-1", turn(15, "b1") + turn(25, "b2"))):
-            (proj / f"{name}.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
-        s = self.desk.settings()
-        s["providers"]["claude"]["config_dir"] = str(conf)
-        self.assertEqual(self.desk.save_settings(s), [])
-        rep = cost.turns(self.desk, 1, since=t0 + 5 * 60)  # the first turn started before, its second step after
-        self.assertEqual([(t["session"][:1], t["before_window"], t["length"]) for t in rep["turns"]],
-                         [("a", True, 5001), ("b", False, 101), ("a", False, 101), ("b", False, 101)])
-        text = views.cost_turns_text(rep)
-        self.assertEqual((text.count("session aaaaaaaa"), text.count("session bbbbbbbb")), (1, 1))
-        lines = text.splitlines()
-        a, b = lines.index("session aaaaaaaa"), lines.index("session bbbbbbbb")
-        self.assertEqual(b - a, 3)  # a's two turns under its heading, then b's
-        self.assertIn("(from before the window: its steps, worth and length from its first step in it)", lines[a + 1])
-        self.assertNotIn("before the window", lines[a + 2])
-        with self.assertRaises(SystemExit) as e:
-            main(["--desk", str(self.desk.root), "cost", "--turns", "--by", "lane"])
-        self.assertIn("--turns lists the coordinator's turns session by session", str(e.exception))
-
     def test_a_follower_restarted_before_posting_the_srt_line_posts_it_after_the_restart(self):
         srt = {"key": ["srt"], "line": "- srt could not run: setups and checks wait"}
         restarts, delivered = [], []
@@ -57226,19 +52869,6 @@ else:
         run_follower([(100, [srt])], ["new"], gather="0")
         self.assertEqual(len(delivered), 1)
         self.assertIn("srt could not run", delivered[0])
-
-    def test_closing_a_task_keeps_the_note_its_closed_verification_already_has(self):
-        d = Dispatcher(self.desk)
-        t1 = self.desk.new_task("Add hello.txt")
-        self.settle(d, t1)
-        self.hansa("verify", t1)
-        vid = self.desk.meta(t1)["verify"]
-        self.assertEqual(self.settle(d, vid)["state"], "done")
-        self.hansa("close", vid)  # the verification itself, closed first
-        self.assertEqual(self.desk.meta(vid)["closed"], f"closed: {vid} was closed with hansa close")
-        self.hansa("close", t1)
-        self.assertEqual(self.desk.meta(t1)["state"], "cancelled")
-        self.assertEqual(self.desk.meta(vid)["closed"], f"closed: {vid} was closed with hansa close")
 
     def test_workers_may_not_read_mavens_master_password_but_may_read_the_build_settings(self):
         from hansa.desk import home_secrets
@@ -62485,6 +58115,9 @@ from tests.test_settings_history import SettingsHistoryTest  # noqa: E402 - hans
 from tests.test_attachments import AttachmentTest  # noqa: E402 - a task's attachments, split out of DeskTest
 from tests.test_pictures import PictureTest  # noqa: E402 - pictures, split out of DeskTest
 from tests.test_goals import GoalTest  # noqa: E402 - goals and decisions, split out of DeskTest
+from tests.test_notes import NotesTest  # noqa: E402 - notes and gaps, split out of DeskTest
+from tests.test_codex import CodexTest  # noqa: E402 - the Codex provider, split out of DeskTest
+from tests.test_cost import CostTest  # noqa: E402 - cost, prices and the work calendar, split out of DeskTest
 from tests.bench.test_1 import BenchChannelTest  # noqa: E402 - local bench queue, no VM
 from tests.bench.test_2 import BenchSnapshotTest  # noqa: E402 - local admission snapshots, no VM
 from tests.bench.test_3 import BenchArchiveTest  # noqa: E402 - local tar and delivery boundaries, no VM
