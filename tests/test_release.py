@@ -540,7 +540,6 @@ class ReleaseTest(DeskCase):
         self.hansa("lane", "target", "a", "push", "--watch", "none")
         self.assertEqual(self.desk.settings()["lanes"]["a"]["targets"]["push"], {"command": "true"})
 
-    # -- releases (hansa release; hansa/release.py) --------------------------------------------------------------
     def test_release_listing_direct_preview_and_git_pointer(self):
         from hansa import release
         self.release_listing_history()
@@ -3347,7 +3346,6 @@ class ReleaseTest(DeskCase):
     def test_a_fixed_releases_checkout_runs_no_hook_of_the_repositorys_hooks_folder(self):
         self.fixed_release_runs_no_hook("own")
 
-    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_a_fixed_target_runs_in_its_own_checkout_and_merges_go_through_while_it_runs(self):
         from hansa import release
         go, seen = self.tmp / "go", self.tmp / "seen.txt"
@@ -3790,6 +3788,8 @@ class ReleaseTest(DeskCase):
                       "its release command changed since the list was saved", told)
         self.assertEqual(self.page_save(lambda s: s.update(releases_without_asking=["a"])), {"ok": True, "problems": []})
         self.assertIn("for lanes a target default, which the principal lets go out without asking", self.hansa("explain"))
+
+    # -- release targets (hansa lane target; hansa release L TARGET) ---------------------------------------------
 
     def test_release_quoted_note(self):
         from hansa import release
@@ -5061,7 +5061,6 @@ class ReleaseTest(DeskCase):
         self.assertEqual((release.lane_listed(s, "a", "test"), release.lane_listed(s, "a", "prod")), (True, False))
         self.assertEqual([u["target"] for u in public_settings(self.desk)["release_unmatched"]], ["prod"])
 
-    # -- stopping a release (hansa release --stop; Stop on the page) ----------------------------------------------
     def test_a_release_not_started_yet_is_stopped_at_once_and_never_runs(self):
         from hansa import release
         ran, go = self.tmp / "quick-ran", self.tmp / "go"

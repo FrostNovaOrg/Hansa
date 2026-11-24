@@ -31354,6 +31354,7 @@ class DeskTest(DeskCase):
         self.assertEqual(self.desk.settings()["concurrency"], 3)
 
 
+    # -- releases (hansa release; hansa/release.py) --------------------------------------------------------------
     def test_a_lane_the_principal_lists_goes_out_without_asking(self):
         from hansa import release
         out = self.tmp / "ran.txt"
@@ -32535,6 +32536,7 @@ class DeskTest(DeskCase):
     def test_the_landing_of_a_checked_merge_runs_no_hook_of_the_repositorys_hooks_folder(self):
         self.landing_runs_no_hook("own")
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_page_status_warning_messages(self):
         from hansa import run, plugin, alert, memory, disk
         samples = [
@@ -34720,10 +34722,8 @@ class DeskTest(DeskCase):
             self.assertEqual(save_from_page(self.desk, out["posted"]), {"ok": True, "problems": []})
             self.assertEqual(json.loads(self.desk.settings_path.read_text())["coordinator_compact"], kept)
 
-    # -- release targets (hansa lane target; hansa release L TARGET) ---------------------------------------------
 
-
-
+    # -- stopping a release (hansa release --stop; Stop on the page) ----------------------------------------------
     def test_a_stop_that_comes_after_the_command_ended_records_its_real_end(self):
         from hansa import release
         os.environ["HANSA_ROLE"] = "coordinator"
