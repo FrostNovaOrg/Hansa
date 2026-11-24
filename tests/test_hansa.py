@@ -66787,7 +66787,8 @@ else:
             self.assertIsNone(alert.send_due(self.desk, gather=0))
             fcntl.flock(f, fcntl.LOCK_UN)
         self.assertEqual(len(alert.queued(self.desk)), 2)
-        time.sleep(0.3)
+        # the newest came 0.3 s ago: older than gather
+        write_json(alert.queue_file(self.desk), [{**x, "at": x["at"] - 0.3} for x in alert.queued(self.desk)])
         self.assertTrue(alert.send_due(self.desk, gather=0.2)["ok"])
         [a] = self.alerted(out)
         self.assertEqual(a["kind"], "ask")
@@ -66887,27 +66888,28 @@ else:
 
     def test_an_alert_command_that_exits_leaving_a_child_ends_with_its_own_exit(self):
         from hansa import alert
-        mark = self.tmp / "child-done"
-        cmd = f"(sleep 3; touch {shlex.quote(str(mark))}) & echo sent; exit 0"
+        mark, gate, gate2 = (self.tmp / x for x in ("child-done", "child-gate", "child-gate-2"))
+        # The children wait for gates the test opens only after send_due returned: a send_due that waited for a
+        # child could end only at its time limit (30 s here, a hang guard), so timed_out False shows it did not.
+        self.addCleanup(lambda: (gate.touch(), gate2.touch()))  # no child outlives the test
+        wait = "while [ ! -e {} ]; do sleep 0.05; done"
+        cmd = f"({wait.format(shlex.quote(str(gate)))}; touch {shlex.quote(str(mark))}) & echo sent; exit 0"
         self.assertEqual(self.page_save(lambda s: s.update(alert={"command": cmd})), {"ok": True, "problems": []})
         self.desk.add_ask("are you there")
-        t0 = time.time()
-        r = alert.send_due(self.desk, gather=0, timeout=2)
-        self.assertLess(time.time() - t0, 2.5)  # waiting for the alert's three-second child
+        r = alert.send_due(self.desk, gather=0, timeout=30)
         self.assertEqual((r["ok"], r["exit"], r["timed_out"], r["tail"]), (True, 0, False, ["sent"]))
+        self.assertFalse(mark.exists())  # the child still waits at its gate
         self.assertEqual(self.events("alert_failed"), [])
         self.assertNotIn("FAILED", self.hansa("status"))
         # the same, with the child holding stdin and output and the exit code its own
-        self.assertEqual(self.page_save(lambda s: s.update(alert={"command": "(sleep 5 &); echo nope; exit 6"})),
-                         {"ok": True, "problems": []})
+        cmd2 = f"exec 3<&0; ({wait.format(shlex.quote(str(gate2)))}) <&3 & exec 3<&-; echo nope; exit 6"
+        self.assertEqual(self.page_save(lambda s: s.update(alert={"command": cmd2})), {"ok": True, "problems": []})
         self.desk.add_ask("again")
-        r = alert.send_due(self.desk, gather=0, timeout=2)
+        r = alert.send_due(self.desk, gather=0, timeout=30)
         self.assertEqual((r["ok"], r["exit"], r["timed_out"], r["tail"]), (False, 6, False, ["nope"]))
         # the child is left alone: only the time limit kills the group
-        deadline = time.time() + 10
-        while not mark.exists() and time.time() < deadline:
-            time.sleep(0.2)
-        self.assertTrue(mark.exists())
+        gate.touch()
+        until(self, mark.exists, 30)
 
     def test_at_most_twenty_alert_runs_an_hour_and_what_is_held_back_goes_out_together(self):
         from hansa import alert
