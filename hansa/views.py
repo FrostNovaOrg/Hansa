@@ -292,7 +292,18 @@ def _verification_line(v) -> str:
             else f"{v['task']} {v['state']} without a verdict")
 
 
-def _verification_next(task: dict, v: dict) -> str:
+def _release_held(s: dict, task: dict, verdict: str) -> bool:
+    if verdict in HOLDING_VERDICTS:
+        return False
+    repo = s["lanes"].get(task.get("lane"), {}).get("repo")
+    return bool(repo and release_files_touched(repo, task, s)[0])
+
+
+def _release_verify(tid: str) -> str:
+    return f"hansa verify {tid} (release files need a verification that holds before merging)"
+
+
+def _verification_next(task: dict, v: dict, *, release_held: bool) -> str:
     """Verdict guidance shared by the task, its verification and the completion post."""
     tid, vid = task.get("id") or v.get("parent"), v["id"]
     report = f"hansa show {vid} --report"
@@ -309,9 +320,11 @@ def _verification_next(task: dict, v: dict) -> str:
     for field in ("lane", "effort"):
         if request.get(field):
             flags += f" --verify-{field} {shlex.quote(request[field])}"
-    merge = f"hansa merge {tid}" + (" --despite-check" if v["verdict"] == "does not hold" else "")
-    return (f'{report}, then hansa retry {tid} "fix what {vid} found: ..." {flags}'
-            f" · {merge}")
+    step = f'{report}, then hansa retry {tid} "fix what {vid} found: ..." {flags}'
+    unheld = v["verdict"] == "does not hold"
+    if release_held:
+        return step if unheld else f"{step} · {_release_verify(tid)}"
+    return f"{step} · hansa merge {tid}" + (" --despite-check" if unheld else "")
 
 
 def _progress_line(p: dict) -> str:
@@ -2252,7 +2265,11 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) ->
         if state == "done":
             if verified_task is None:
                 verified_task = read_json(desk.tasks_dir / str(m.get("parent")) / "meta.json", {}) or {}
-            return _verification_next(verified_task, m)
+            release_held = False
+            if m.get("verdict") in UNHELD_VERDICTS:
+                standing = standing_verification(desk, verified_task) or {}
+                release_held = _release_held(desk.settings(), verified_task, standing.get("verdict", ""))
+            return _verification_next(verified_task, m, release_held=release_held)
         if state == "failed":
             return f"hansa verify {m.get('parent')} to try again"
         if state not in UNFINISHED:
@@ -2299,10 +2316,16 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) ->
     if merge_next := interruption_next(s, m, mr, merge=True):
         return merge_next
     if mr and not mr.get("ok"):
-        if machine_hint(mr):
+        machine = machine_hint(mr)
+        retry = (f'hansa retry {tid} "..."' if machine else
+                 f'hansa retry {tid} --update "make it work with what the base has now: ..."')
+        standing = (v.get("standing") or v) if v else standing_verification(desk, m)
+        if _release_held(s, m, (standing or {}).get("verdict", "")):
+            return f"{retry} · {_release_verify(tid)}"
+        if machine:
             return (f"{recheck_step(mr, tid)} (runs the check again and merges if it passes) · "
-                    f'hansa retry {tid} "..." · hansa merge {tid} --despite-check')
-        return (f'hansa retry {tid} --update "make it work with what the base has now: ..." · '
+                    f"{retry} · hansa merge {tid} --despite-check")
+        return (f"{retry} · "
                 f"hansa merge {tid} again (it checks the merge again) · hansa merge {tid} --despite-check")
     if verification_due(m):
         return "wait for hansa serve to queue the requested verification"
@@ -2316,27 +2339,34 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) ->
     verdict = v["verdict"] if v else ""
     if m.get("commits") and (not chk or chk["ok"]) and verdict != "does not hold":
         if before := earlier_not_held(desk, m):
-            return (f"hansa verify {tid} ({before[1]['id']} found that {before[0]['id']}, an earlier round of this "
-                    f"change, does not hold; hansa merge {tid} waits for a verification that holds) · "
-                    f'hansa retry {tid} "what to change" · hansa merge {tid} --despite-check')
+            release_held = _release_held(s, m, verdict)
+            waiting = "merging" if release_held else f"hansa merge {tid}"
+            step = (f"hansa verify {tid} ({before[1]['id']} found that {before[0]['id']}, an earlier round of this "
+                    f"change, does not hold; {waiting} waits for a verification that holds) · "
+                    f'hansa retry {tid} "what to change"')
+            return step if release_held else f"{step} · hansa merge {tid} --despite-check"
     if verdict in UNHELD_VERDICTS:
-        return _verification_next(m, desk.meta(v["task"]))
+        return _verification_next(m, desk.meta(v["task"]), release_held=_release_held(s, m, verdict))
     if not m.get("commits"):
         return f'hansa retry {tid} "what to change" · hansa close {tid} to close it'
     if chk and not chk["ok"]:
         if check_next := interruption_next(s, m, chk):
             return check_next
-        if machine_hint(chk):
+        retry = f'hansa retry {tid} "make the check pass: ..."'
+        machine = machine_hint(chk)
+        if _release_held(s, m, verdict):
+            diff = "" if machine else f" · hansa diff {tid}"
+            return f"{retry}{diff} · {_release_verify(tid)}"
+        if machine:
             return (f"{recheck_step(chk, tid)} (runs the check again and merges if it passes) · "
-                    f'hansa retry {tid} "make the check pass: ..." · hansa merge {tid} --despite-check')
-        return f'hansa retry {tid} "make the check pass: ..." · hansa diff {tid} · hansa merge {tid} --despite-check'
+                    f"{retry} · hansa merge {tid} --despite-check")
+        return f"{retry} · hansa diff {tid} · hansa merge {tid} --despite-check"
 
     if verdict in HOLDING_VERDICTS:
         review = f"hansa merge {tid}"
     else:
         review = f"hansa diff {tid} --stat, then hansa verify {tid}"
-        repo = s["lanes"].get(m.get("lane"), {}).get("repo")
-        if not repo or not release_files_touched(repo, m, s)[0]:
+        if not _release_held(s, m, verdict):
             review += f" (code or tests) or hansa merge {tid} (text only)"
     return f'{review} · hansa retry {tid} "what to change"'
 

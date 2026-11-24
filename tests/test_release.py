@@ -2617,6 +2617,100 @@ class ReleaseTest(DeskCase):
         self.assertIn(f"then hansa verify {tid}", step)
         self.assertNotIn(f"hansa merge {tid}", step)
 
+    def test_show_and_posts_do_not_offer_refused_merges_for_release_files(self):
+        self.hansa("lane", "add", "b", "--like", "a")
+        release_file = "build.sh"
+        self.hansa("lane", "set", "a", "release_files", release_file)
+
+        def done(name=release_file, **fields):
+            tid = self.desk.new_task("Change a file", lane="b")
+            base = self.git_out("rev-parse", "main")
+            branch = f"task/{tid}"
+            self.git_out("checkout", "-qb", branch, base)
+            head = self.commit_in_repo(name, f"change by {tid}\n")
+            self.git_out("checkout", "-q", "main")
+            # The advice and the guard both need to find the release file even when it wasn't recorded.
+            self.desk.update(tid, state="done", base=base, head=head, branch=branch, commits=1, files=[], markers={},
+                             **fields)
+            return tid
+
+        def steps_for(tid, event="task_finished"):
+            [post] = notify.items_for(self.desk, [{"event": event, "task": tid, "state": "done"}], {})
+            return {"show": self.hansa("show", tid).splitlines()[-1],
+                    "task page": views.task_page(self.desk, tid)["text_parts"][-1],
+                    "post": post["line"].partition(" · next: ")[2]}
+
+        failed = {"ok": False, "exit": 1, "seconds": 1, "command": "false", "tail": ["assertion failed"]}
+        machine = {"ok": None, "could_not_run": True, "note": "missing runner", "command": "true"}
+        despite, recheck, plain = ("--despite-check",), ("--recheck",), ()
+        cases = (
+            ("failed check", {"check": failed}, "", False, (despite,)),
+            ("machine check failure", {"check": machine}, "", False, (recheck, despite)),
+            ("failed merge check", {"merge_check_result": failed}, "", False, (plain, despite)),
+            ("machine merge check failure", {"merge_check_result": machine}, "", False, (recheck, despite)),
+            ("earlier round did not hold", {}, "", False, (despite,)),
+            ("does not hold", {}, "does not hold", False, (despite,)),
+            ("unsure", {}, "unsure", False, (plain,)),
+            ("verification of a change that does not hold", {}, "does not hold", True, (despite,)),
+            ("verification of a change that may hold", {}, "unsure", True, (plain,)),
+        )
+        for case, fields, verdict, show_verification, old_flags in cases:
+            with self.subTest(case=case):
+                if case == "earlier round did not hold":
+                    earlier = self.desk.new_task("Earlier change", lane="b")
+                    earlier_verify = self.ended(earlier, "done", "Earlier report", "does not hold")
+                    fields = {"parent": earlier}
+                tid = done(**fields)
+                vid = self.ended(tid, "done", "Changed the release script", verdict) if verdict else None
+                event = ("merge_check_ended" if "merge_check_result" in fields else
+                         "task_checked" if "check" in fields else "task_finished")
+                steps = steps_for(vid if show_verification else tid, event)
+                for flags in old_flags:
+                    refused = self.refused("merge", tid, *flags)
+                    for part in (release_file, "release_files", "no flag overrides this", f"hansa verify {tid}"):
+                        self.assertIn(part, refused)
+                self.assertFalse({source: step for source, step in steps.items() if f"hansa merge {tid}" in step})
+                for step in steps.values():
+                    if verdict:
+                        self.assertIn(f"hansa show {vid} --report", step)
+                        self.assertIn(f'hansa retry {tid} "fix what {vid} found: ..." --verify', step)
+                    elif "check" in fields:
+                        self.assertIn(f'hansa retry {tid} "make the check pass: ..."', step)
+                        if fields["check"] is failed:
+                            self.assertIn(f"hansa diff {tid}", step)
+                    elif "merge_check_result" in fields:
+                        retry = '"..."' if fields["merge_check_result"] is machine else '--update "make it work'
+                        self.assertIn(f"hansa retry {tid} {retry}", step)
+                    else:
+                        self.assertIn(f"{earlier_verify} found that {earlier}", step)
+                        self.assertIn(f'hansa retry {tid} "what to change"', step)
+                    self.assertEqual(step.count(f"hansa verify {tid}"), int(verdict != "does not hold"), step)
+                    if verdict != "does not hold":
+                        self.assertIn("verification that holds", step)
+                        if not fields.get("parent"):
+                            self.assertIn("release files", step)
+
+        with self.subTest(case="no release file"):
+            tid = done("notes.txt", check=failed)
+            for step in steps_for(tid, "task_checked").values():
+                for part in (f'hansa retry {tid} "make the check pass: ..."', f"hansa diff {tid}",
+                             f"hansa merge {tid} --despite-check"):
+                    self.assertIn(part, step)
+            self.assertIn(f"{tid} merged into main", self.hansa("merge", tid, *despite))
+
+        with self.subTest(case="release file with a standing verification that holds"):
+            tid = done(merge_check_result=machine)
+            self.ended(tid, "done", "Changed the release script", "holds, with notes")
+            vid = self.ended(tid, "done", "Changed the release script", "unsure")
+            for step in steps_for(tid, "merge_check_ended").values():
+                for part in (f"hansa merge {tid} --recheck", f'hansa retry {tid} "..."',
+                             f"hansa merge {tid} --despite-check"):
+                    self.assertIn(part, step)
+            for step in steps_for(vid).values():
+                self.assertIn(f'hansa retry {tid} "fix what {vid} found: ..." --verify --verify-lane a', step)
+                self.assertTrue(step.endswith(f" · hansa merge {tid}"), step)
+            self.assertIn(f"{tid} merged into main", self.hansa("merge", tid, *despite))
+
     def test_another_lanes_release_files_on_another_base_do_not_hold_a_merge(self):
         from hansa.cli import _release_files_touched
         self.hansa("lane", "set", "a", "release_files", "tools/release.sh")

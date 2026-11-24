@@ -605,9 +605,10 @@ touching one of them, or one listed by another lane that merges into the
 same repository and base branch, until a verification of that change holds
 (`hansa verify ID`), naming the files and the lanes that list them;
 `--despite-check` does not let it through, nor does anything else. When a
-finished change touches one of these files and has yet to be verified, the
-review advice in `hansa show` and in completion posts points to `hansa verify ID`
-even for a text file. A change to a lane's list (other than its order) is
+finished change touches one of these files and still needs a verification that
+holds, ordinary review advice in `hansa show`, on the task page and in
+completion posts points to `hansa verify ID` or a retry with `--verify`, even
+for a text file. A change to a lane's list (other than its order) is
 recorded and shown with the page's recent lane changes; the coordinator is
 told to tell the principal. Moving a lane to another base (`hansa lane set L
 base ...`) or removing it is recorded the same way when that takes entries out
