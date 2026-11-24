@@ -32,9 +32,11 @@ Read on: Claude Code does not say whether a mod's $.fs is held to the session's 
 where either way it can be read (the session may read it, not change it). The mod reads it every 15 seconds and when
 a turn ends; missing or older than two minutes, the line says hansa serve is not running. In the alert language. The
 line comes with the mod whenever it loads (MOD_NEEDS is the line's floor too). A session hansa up starts through its
-launcher (`hansa notify-launch`) gets a copy of the mod with HANSA_MOD_LINE_ONLY=1, prepared only on a Claude Code of
-MOD_NEEDS or later: the line and nothing else, no idle compaction and no daily clear; its deny rules and turn hooks
-are as before. Below it, the launcher's start says it did not load the mod, as hansa coordinator's does (mod_lines).
+launcher (`hansa notify-launch`) gets a copy of the mod with HANSA_MOD_LINE_ONLY=1 and HANSA_MOD_SETTINGS, prepared
+only on a Claude Code of MOD_NEEDS or later: the line, and idle compaction at idle_at read as above; no daily clear
+(the mod gives none with HANSA_MOD_LINE_ONLY) and no --autocompact (hansa up starts the recorded command as it was);
+its deny rules and turn hooks are as before. Its record keeps "mod": true, so status_line says what it has. Below it,
+the launcher's start says it did not load the mod, as hansa coordinator's does (mod_lines).
 
 Where things are kept:
     plugin-XXXXXX/   the copy --plugin-dir loads (home), made new at each start in a folder hansa creates, readable and
@@ -370,9 +372,11 @@ def status(desk: Desk) -> dict | None:
     at that start (loaded), and why not; the --autocompact options of its command line, quoted ('' when none); and its
     daily clear (_clear). None for what that start's record does not tell (none, an earlier start's, or one that does
     not hold it); None in all before a coordinator was started. A notify record names another session: only its
-    kind is returned, so neither the earlier coordinator's start nor its clears describe it."""
-    if up.read_coordinator(desk).get("kind") == "notify":
-        return {"kind": "notify"}
+    kind is returned, and whether hansa up's launcher gave it the mod (mod), so neither the earlier coordinator's start
+    nor its clears describe it."""
+    rec = up.read_coordinator(desk)
+    if rec.get("kind") == "notify":
+        return {"kind": "notify", "mod": rec.get("mod") is True}
     who = _read(desk.state_dir / "coordinator.json")
     start = who.get("at") if isinstance(who, dict) else None
     if not _number(start):
@@ -417,11 +421,17 @@ def _clear(desk: Desk, r: dict, start: float, loaded) -> dict:
 def status_line(st: dict) -> str:
     """The line on the coordinator's session, in hansa status and on the page: what hansa did at its start, and
     nothing else."""
+    if st.get("kind") == "notify" and st.get("mod"):
+        # hansa up started it through its launcher, with the mod's line and idle compaction
+        return ("the coordinator's session, which hansa up started, works as it is; nothing needs doing. It was "
+                "started outside hansa coordinator, through hansa up's launcher, which gave it hansa's status line "
+                "and the coordinator's mod's compaction when idle, at the desk's idle_at; it has no daily clear. To "
+                "have one, start the session with hansa coordinator --clear-daily.")
     if st.get("kind") == "notify":
         # A plain fact, not a fault: it reads first that nothing needs doing (a principal took it for one).
         return ("the coordinator's session, recorded with hansa notify on, works as it is; nothing needs doing. "
                 "It was started outside hansa coordinator, so the coordinator's mod (which compacts the session when "
-                "it is idle) and the daily clear are not in it; hansa's status line is, when hansa up started it. "
+                "it is idle) and the daily clear are not in it, and the page's compaction setting does not reach it. "
                 "To have them, start the session with hansa coordinator.")
     if st["loaded"] is None:
         mod = "whether hansa loaded the coordinator's mod: not known"
@@ -541,7 +551,8 @@ def given_effort(words: list) -> str:
 def line_env(desk: Desk, effort: str, language, only: bool = False) -> dict:
     """What a start hands the mod for its line, in the environment: the summary's path, the desk's name and the
     alert language (the desk's settings', read by the desk's owner) until the summary has them, the effort the start
-    gave; only, the launcher's start: the line and nothing else of the mod."""
+    gave; only, the launcher's start: the line and idle compaction, nothing else of the mod (its caller hands the
+    settings file)."""
     from . import alert
     return {"HANSA_MOD_SUMMARY": str(summary_path(desk)), "HANSA_MOD_DESK": alert.desk_name(desk),
             "HANSA_MOD_LANGUAGE": "zh" if language == "zh" else "en", "HANSA_MOD_EFFORT": effort,

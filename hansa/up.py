@@ -979,7 +979,7 @@ def record_coordinator(desk: Desk, clear: str, words: list) -> str:
 
 
 def record_session(desk: Desk, sess: dict, argv: list = None, folder: str = None, rules: list = None,
-                   settings: str = None, sid: str = "", entrypoint: str = "") -> str:
+                   settings: str = None, sid: str = "", entrypoint: str = "", mod: bool = False) -> str:
     """How a session hansa did not start began, for hansa up: its claude's replay arguments and folder, read from
     its process unless given (notify-launch gives its own), tmux, and the launch settings of this command's
     environment, which it has from the session. rules: the deny rules notify-launch starts it with (launch_rules),
@@ -987,7 +987,8 @@ def record_session(desk: Desk, sess: dict, argv: list = None, folder: str = None
     with the Stop and StopFailure hooks notify-launch gave it (turn_hooks), kept and left out the same way. sid: the
     session's id, as Claude Code gives it to a command run in the session (hansa notify on); else the conversation
     is the one its words pick. entrypoint: the session's CLAUDE_CODE_ENTRYPOINT (hansa notify on), kept when given:
-    "claude-desktop" for the Claude desktop app (in_desktop). '' when recorded, else why not."""
+    "claude-desktop" for the Claude desktop app (in_desktop). mod: notify-launch gave it the coordinator's mod (its
+    line and idle compaction: plugin.status_line), kept as "mod": true. '' when recorded, else why not."""
     argv = proc_args(sess["pid"]) if argv is None else argv
     folder = proc_cwd(sess["pid"]) if folder is None else folder
     words = notify_replay_words(desk, argv[1:], folder) if argv and folder else []
@@ -999,7 +1000,7 @@ def record_session(desk: Desk, sess: dict, argv: list = None, folder: str = None
            "folder": folder, "tmux": record_tmux(), "env": env, "session": sess,
            **({"launch_rules": rules} if rules is not None else {}),
            **({"launch_settings": settings, "turn_hooks": True} if isinstance(settings, str) else {}),
-           **({"entrypoint": entrypoint} if entrypoint else {}), **conv}
+           **({"entrypoint": entrypoint} if entrypoint else {}), **({"mod": True} if mod else {}), **conv}
     if not argv:
         return _keep(desk, rec, "the arguments of its claude process cannot be read", unread=True)
     if not folder or not os.path.isdir(folder):
@@ -1127,7 +1128,8 @@ def notify_on_line(desk: Desk, card: bool | None = None) -> str:
         and isinstance(rec.get("launch_rules"), list) else None
     settings = rec.get("launch_settings") if rules is not None and isinstance(rec.get("launch_settings"), str) else None
     why = record_session(desk, sess, rules=rules, settings=settings, sid=session_value("CLAUDE_CODE_SESSION_ID"),
-                         entrypoint=session_value("CLAUDE_CODE_ENTRYPOINT"))
+                         entrypoint=session_value("CLAUDE_CODE_ENTRYPOINT"),
+                         mod=rules is not None and rec.get("mod") is True)  # and the mod it gave it
     rec = read_coordinator(desk)
     kept = rec.get("kind") == "notify" and notify.same(rec.get("session"), sess)
     desktop = in_desktop(rec) and notify.same(rec.get("session"), sess)

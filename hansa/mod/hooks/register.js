@@ -28,8 +28,11 @@
 // as /model shows it, and the effort of the latest model request (before the first, the one the start gave,
 // HANSA_MOD_EFFORT); then what is wrong, what waits for the principal, the work and the last 24 h's cost; last, the
 // page's address, never its key. A summary missing or older than STALE_MS: hansa serve is not running. Words in the
-// alert language (the summary's; HANSA_MOD_LANGUAGE until there is one). With HANSA_MOD_LINE_ONLY=1 (a session hansa
-// up starts through hansa notify-launch) the line is all it does: no idle compaction and no daily clear.
+// alert language (the summary's; HANSA_MOD_LANGUAGE until there is one).
+//
+// The launcher's session: with HANSA_MOD_LINE_ONLY=1 (a session hansa up starts through hansa notify-launch, which
+// gives it HANSA_MOD_SETTINGS as hansa coordinator does) it pins the line and compacts when idle at idle_at, as above,
+// and never clears daily, even with a window in its environment; nor does it hold the desk's helpers to subagents.
 
 const IDLE_MS = 60_000 // shorter than the prompt cache's lifetime
 const MINUTE_MS = 60_000
@@ -186,8 +189,9 @@ async function check($, st) {
   const tried = st.tried
   const moved = () => !idle(st) || st.clearing || st.tried !== tried // a turn started, or another check acted, meanwhile
   try {
-    if (await $.env.get('HANSA_MOD_LINE_ONLY') === '1') return // the launcher's session: the line alone
-    const win = st.clearFailed ? null : window(await $.env.get('HANSA_MOD_CLEAR_DAILY'))
+    // the launcher's session: idle compaction as here, never the daily clear, whatever window it may have been given
+    const launched = await $.env.get('HANSA_MOD_LINE_ONLY') === '1'
+    const win = st.clearFailed || launched ? null : window(await $.env.get('HANSA_MOD_CLEAR_DAILY'))
     if (tried && !win) return
     if (moved()) return // not even a read of the settings
     const t = tried ? null : await thresholds($)

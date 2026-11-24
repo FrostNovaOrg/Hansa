@@ -2184,9 +2184,9 @@ the section in both files, never in neither. It does not `mv`, `cp` or `sed` the
 ### Compaction
 
 `hansa coordinator` loads hansa's mod, a Claude Code plugin, into the coordinator's session only (workers,
-verifications never get it; a session `hansa up` starts through its launcher gets only its
-[status line](#the-status-line)). The principal sets two values on the page, next to the
-coordinator's model and effort; the coordinator cannot change them:
+verifications never get it; a session `hansa up` starts through its launcher gets its
+[status line](#the-status-line) and its idle compaction, below, but no daily clear). The principal sets two values on
+the page, next to the coordinator's model and effort; the coordinator cannot change them:
 
 - **Compact when idle at** (default 400,000 tokens): once a turn has ended with an answer and the session is idle
   (no turn running, and the last `Stop` listed no background tasks and no session crons), the mod compacts after 60
@@ -2203,6 +2203,13 @@ is given whenever Claude Code is new enough, whether or not the mod loads. On a 
 start says that hansa did not load the coordinator's mod, with the version, 2.1.306 and `claude update`. When hansa skips it, the start, `hansa status` and
 the page say why. A session whose settings turn hooks off runs without the mod's rules, and hansa cannot see that;
 Claude Code's own auto-compact still applies to it.
+
+A session `hansa up` starts through its launcher (`hansa notify-launch`, for a session recorded with `hansa notify
+on`) compacts when idle at the same **compact when idle at**: the launcher hands the mod the desk's settings file, as
+`hansa coordinator` does, and the mod reads it there at each decision. It gets no `--autocompact` (`hansa up` starts
+the recorded command as it was) and no daily clear. `hansa status` says so for such a session; for one only recorded
+with `hansa notify on`, which has no mod, it says it has neither and that the page's compaction setting does not
+reach it.
 
 The mod's copy is under `.hansa/coordinator-mod/` in the desk, or
 `~/.hansa/coordinator-mod/<hash>/` for root on another account's desk.
@@ -2265,9 +2272,9 @@ stuck), and for how many minutes it has not written; when it is missing, that `h
 written nothing yet, with no minutes. The words are in the principal's alert language
 (`alert_language`, English or Chinese, on the page).
 
-A session `hansa up` starts through its launcher (one recorded with `hansa notify on`) gets the line too, and nothing
-else of the mod: no idle compaction and no daily clear, which stay with sessions `hansa coordinator` starts. Its deny
-rules and turn hooks are as before.
+A session `hansa up` starts through its launcher (one recorded with `hansa notify on`) gets the line too, and
+[idle compaction](#compaction) at the desk's **compact when idle at**; the daily clear stays with sessions
+`hansa coordinator` starts. Its deny rules and turn hooks are as before.
 
 The line comes with the mod: both need Claude Code 2.1.306 or later, the oldest release checked to have what the
 mod's hooks use (an event the engine does not know would keep the whole mod from loading). On an older one neither
