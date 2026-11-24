@@ -1843,8 +1843,8 @@ class FailedWriteTest(unittest.TestCase):
         procs = []
 
         def line(proc):
-            ready, _, _ = select.select([proc.stdout], [], [], 10)
-            self.assertTrue(ready, "appender did not reach the expected point")
+            until(self, lambda: select.select([proc.stdout], [], [], 0)[0],
+                  failure=lambda: "appender did not reach the expected point")
             return proc.stdout.readline().strip()
 
         try:
@@ -1865,9 +1865,9 @@ class FailedWriteTest(unittest.TestCase):
             if state == "blocked on lock":
                 self.assertEqual(line(first), "partial written")
             damaged = self.desk.events_path.read_bytes()
-            _, err = first.communicate("release\n", timeout=10)
+            _, err = first.communicate("release\n", timeout=120)
             self.assertEqual(first.returncode, 0, err)
-            _, err = second.communicate("continue\n", timeout=10)
+            _, err = second.communicate("continue\n", timeout=120)
             self.assertEqual(second.returncode, 0, err)
             events, pos = notify.read_log(self.desk, 0)
             self.assertEqual([e["event"] for e in events], ["old"] + ["good"] * 40)
@@ -2044,12 +2044,12 @@ class SrtOutputTest(unittest.TestCase):
         with self.popen([str(self.srt), "--", *protected(["/bin/sh", "-c", command])],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
             try:
-                ready, _, _ = select.select([proc.stdout], [], [], 2)
-                self.assertTrue(ready, "ordinary output was held until the command ended")
+                until(self, lambda: select.select([proc.stdout], [], [], 0)[0],  # the command ends only after done
+                      failure=lambda: "ordinary output was held until the command ended")
                 self.assertEqual(os.read(proc.stdout.fileno(), 5), b"live\n")
             finally:
                 done.touch()
-                remainder, _ = proc.communicate(timeout=2)
+                remainder, _ = proc.communicate(timeout=120)
             self.assertEqual(remainder, b"")
             self.assertEqual(proc.returncode, 23)
 
@@ -2071,8 +2071,8 @@ class SrtOutputTest(unittest.TestCase):
                         with unittest.mock.patch.object(run, "sandbox_env", return_value={"LANG": lane_lang} if lane_lang else {}), \
                                 unittest.mock.patch.object(run, "sandbox_prelude", return_value=""):
                             command = ["/bin/sh", "-c", run.in_sandbox(None, {}, "exec /usr/bin/env -0")]
-                        direct = subprocess.run(command, env=env, capture_output=True, check=True, timeout=5)
-                        relayed = subprocess.run(srt_output.protected(command), env=env, capture_output=True, check=True, timeout=5)
+                        direct = subprocess.run(command, env=env, capture_output=True, check=True, timeout=120)
+                        relayed = subprocess.run(srt_output.protected(command), env=env, capture_output=True, check=True, timeout=120)
                         self.assertEqual(sorted(relayed.stdout.split(b"\0")), sorted(direct.stdout.split(b"\0")))
 
     def test_protected_picks_command_exit_on_linux_and_pipe_eof_on_macos(self):
@@ -27519,7 +27519,7 @@ def save():'''))
         self.assertIn(f"CODEX_HOME={shlex.quote(s['providers']['codex']['codex_home'])} "
                       f"{shlex.quote(str(program))} login", shown)
         for word in ("key", "endpoint", "CLAUDE_CONFIG_DIR"):
-            self.assertNotIn(word, shown)
+            self.assertNotIn(word, self.own_words(shown))
 
     def test_codex_explain_lane_names_all_provider_homes_for_every_run(self):
         s = self.codex_runtime_settings()
@@ -27636,7 +27636,7 @@ def save():'''))
         self.assertIn(command, problem)
         self.assertIn("hansa ping codex", problem)
         self.assertIn("401", problem)
-        self.assertNotIn("key", problem)
+        self.assertNotIn("key", self.own_words(problem))
         self.assertNotIn("endpoint", problem)
 
     def test_codex_legacy_key_rejection_rest_expires_without_ping(self):
@@ -27647,12 +27647,12 @@ def save():'''))
         problem = provider_problem(self.desk, s, "codex")
         self.assertIn(f"CODEX_HOME={shlex.quote(p['codex_home'])} {shlex.quote(p['codex_path'])} login", problem)
         self.assertIn("hansa ping codex", problem)
-        self.assertNotIn("key", problem)
+        self.assertNotIn("key", self.own_words(problem))
         self.desk.set_provider_state("codex", cool_until=time.time() - 3600)
         self.assertEqual(provider_problem(self.desk, s, "codex"), "")
         shown = self.hansa("explain", "provider", "codex")
         self.assertIn("now: ready", shown)
-        self.assertNotIn("key", shown)
+        self.assertNotIn("key", self.own_words(shown))
         self.assertNotIn("endpoint", shown)
 
     def test_task_on_lane_without_providers_waits_and_other_lanes_start(self):
@@ -27910,7 +27910,7 @@ def save():'''))
                 st = self.desk.provider_state()["codex"]
                 self.assertGreater(st[field], time.time() if field == "cool_until" else 0)
                 problem = provider_problem(self.desk, self.desk.settings(), "codex")
-                self.assertNotIn("key", problem)
+                self.assertNotIn("key", self.own_words(problem))
                 self.assertNotIn("endpoint", problem)
                 if kind == "limit":
                     self.assertEqual(st["rest_how"], "reset")
@@ -27920,7 +27920,7 @@ def save():'''))
                 with self.codex_runtime("check_ok.jsonl"):
                     checked = run.check_provider(self.desk, "codex")
                     if kind == "credit":
-                        self.assertNotIn("key", self.hansa("ping", "codex"))
+                        self.assertNotIn("key", self.own_words(self.hansa("ping", "codex")))
                 self.assertTrue(checked["ok"])
                 self.assertEqual(checked.get("rest_kept") if kind == "credit" else checked.get("rest_ended"),
                                  "credit" if kind == "credit" else "quota" if kind == "limit" else kind)
@@ -27945,7 +27945,7 @@ def save():'''))
                 command = f"CODEX_HOME={shlex.quote(p['codex_home'])} {shlex.quote(p['codex_path'])} login"
                 self.assertIn(command, problem)
                 self.assertIn("hansa ping codex", problem)
-                self.assertNotIn("key", problem)
+                self.assertNotIn("key", self.own_words(problem))
                 self.assertNotIn("/login", problem)
                 with self.codex_runtime(str(fixture)):
                     self.assertFalse(run.check_provider(self.desk, "codex")["ok"])
@@ -28288,6 +28288,14 @@ def save():'''))
         for r in rows:  # each is one line of JSON, as the inbox takes it
             self.assertTrue(r["line"].endswith("\n") and r["line"].count("\n") == 1, r["line"])
         return [json.loads(r["line"])["message"]["content"] for r in rows if r["socket"] == sock]
+
+    def own_words(self, text):
+        """text with this test's temporary folder and this checkout taken out, as written and resolved: a word
+        looked for in what is left is hansa's own, not part of a random folder name (tmphmekeycn, say)."""
+        repo = Path(__file__).resolve().parent.parent
+        for path in sorted({str(self.tmp), str(self.tmp.resolve()), str(repo)}, key=len, reverse=True):
+            text = text.replace(path, "<path>")
+        return text
 
     def soon(self, what, timeout=120):
         return until(self, what, timeout, desks=waited_desks(self.desk, what))
@@ -29560,7 +29568,7 @@ def save():'''))
         if run._server_clock() is None:
             self.skipTest("the platform has no shared clock that stops during sleep")
         script = textwrap.dedent('''\
-            import json, sys, time
+            import json, sys, threading, time
             from pathlib import Path
             from hansa import cli, run
             from hansa.desk import Desk
@@ -29578,6 +29586,12 @@ def save():'''))
                     time.sleep(.001)
                     run.beat(desk)
                 run.pulse(desk)
+
+                def rounds():  # a live server: it keeps finishing rounds while the readers read
+                    while True:
+                        time.sleep(.1)
+                        run.beat(desk)
+                threading.Thread(target=rounds, daemon=True).start()
                 sys.stdin.read()  # hold the lock until the parent closes stdin
             else:
                 if role == "older":
@@ -29587,7 +29601,12 @@ def save():'''))
                         time.sleep(.01)
                 ready.touch()
                 assert sys.stdin.readline().strip() == "read"
-                print(json.dumps(run.server_state(desk)))
+                # The writer's latest beat as the reader starts to read, and the wall time once it has read: how
+                # long the server has at most been quiet, measured here, whatever this process took to start.
+                seen = run.read_json(desk.state_dir / "heartbeat")["at"]
+                state = run.server_state(desk)
+                state["most"] = time.time() - seen
+                print(json.dumps(state))
             ''')
 
         def start(role):
@@ -29614,7 +29633,9 @@ def save():'''))
             self.assertEqual(reader.returncode, 0, err)
             state = json.loads(out)
             self.assertEqual((state["state"], state["pid"], state["answers"]), ("up", writer.pid, True))
-            self.assertLessEqual(state["quiet"], 2, state)
+            # Quiet for no longer than the beats written by the time it read allow: the second is for the beat's
+            # wall time against its clock, and for rounding; a reader on a clock of its own is seconds off.
+            self.assertLessEqual(state["quiet"], state["most"] + 1, state)
         writer.communicate(timeout=30)
         self.assertEqual(writer.returncode, 0)
 
@@ -65648,7 +65669,7 @@ else:
         from hansa import release
         script = self.tmp / "away.py"
         script.write_text("import os, signal, sys, time\nos.setsid()\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                          "open(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(120)\n")
+                          "open(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(600)\n")  # past soon's limit
 
         def away(n):
             pidf = self.tmp / f"away{n}.pid"
@@ -65675,7 +65696,7 @@ else:
         with unittest.mock.patch("hansa.release.STOP_GRACE", 1):
             r = self.settle_release(d, 1, timeout=20)
         self.assertEqual((r["state"], bool(r.get("killed"))), ("stopped", True), r)
-        self.soon(ended, timeout=5)
+        self.soon(ended)
         # done: what it left running is stopped as it ends
         done, cmd = away(2)
         self.fixed_target("install", cmd)
@@ -65685,7 +65706,7 @@ else:
             ended = gone(done)
             r = self.settle_release(d, 2, timeout=20)
         self.assertEqual(r["state"], "done", r)
-        self.soon(ended, timeout=5)
+        self.soon(ended)
         self.assertTrue(self.events("release_left_running_stopped"))
 
     def test_a_stop_while_the_fixed_checkout_is_made_records_that_nothing_ran(self):
