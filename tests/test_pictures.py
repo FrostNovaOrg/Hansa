@@ -25,6 +25,7 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class PictureTest(DeskCase):
+    # -- pictures a run leaves for the principal (hansa/pictures.py) ---------------------------------------------
     def test_pictures_folder_is_made_for_every_run_and_named_to_its_commands(self):
         from hansa import run
         tmp, folder = self.picture_run()
@@ -381,6 +382,7 @@ class PictureTest(DeskCase):
         self.assertEqual([p["name"] for p in m["pictures"]], ["before.jpg"], "its own list")
         self.assertEqual(len(self.desk.meta("t0001")["pictures"]), 2)
 
+    # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_web_picture_answers_the_kept_bytes_with_headers_that_let_it_do_nothing(self):
         auth = self.kept_picture_task()
         for n, data, ctype, name in ((0, self.PNG, "image/png", "a.png"), (1, self.JPEG, "image/jpeg", "b.jpg"),
@@ -681,6 +683,7 @@ class PictureTest(DeskCase):
                 self.assertEqual(len(own["missing"]), 3)
                 self.assertIn("a.png", own["missing"][0])
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_status_picture_review_excludes_running_verification(self):
         st = self.picture_status()
         st["running"] = [self.picture_worker()]

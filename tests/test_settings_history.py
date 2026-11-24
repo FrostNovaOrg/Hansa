@@ -498,6 +498,7 @@ class SettingsHistoryTest(DeskCase):
         self.assertEqual(len(fields), len(self.history_entries()))
         self.assertTrue(any(line.startswith("  lanes.a.repo:") for line in fields))
 
+    # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_explain_server_asks_once_whether_hansa_serve_runs(self):
         from hansa import run
         asked = []
@@ -549,6 +550,7 @@ class SettingsHistoryTest(DeskCase):
             out = views.explain_text(self.desk, "lane", "a")
         self.assertIn('mktemp -d "${TMPDIR:-/tmp}/name.XXXXXX" or mktemp -d -p "$TMPDIR"', out)
 
+    # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
     def test_explain_provider_says_whose_connection_an_entry_uses_and_who_uses_one(self):
         self.assertEqual(self.desk.save_settings(self.connection_settings()), [])
         two = self.hansa("explain", "provider", "kimi-two")
@@ -573,12 +575,14 @@ class SettingsHistoryTest(DeskCase):
                 for part in ("shell startup files", "home folder", "(built in)"):
                     self.assertIn(part, built_in)
 
+    # -- hansa posts to a coordinator's session (hansa/notify.py) ------------------------------------------
     def test_explain_notify_lists_only_what_is_posted(self):
         text = views.explain_text(self.desk, "notify")
         self.assertNotIn("answered or closed", text)
         self.assertIn("hansa notify on, run from it, moves posting there", text)
         self.assertIn("a provider's timed rest leaving queued tasks without a ready provider", text)
 
+    # -- a Linux server: the desk belongs to an account, the coordinator is root ---------------------
     def test_explain_provider_gives_the_last_ping_in_words_and_local_time(self):
         at = time.time() - 3600
         self.desk.set_provider_state("claude", check={"ok": True, "detail": "fake-model", "at": at, "seconds": 2.5})
@@ -658,6 +662,7 @@ class SettingsHistoryTest(DeskCase):
                 for part in ("missing built-in names", "refused too", "except shell startup paths", "left out"):
                     self.assertIn(part, denial)
 
+    # -- hansa hide: the coordinator adds to what workers may not read; only the principal removes ----------------
     def test_explain_lane_names_the_command_that_made_or_last_changed_it(self):
         first = views.explain_text(self.desk, "lane", "a").splitlines()[0]
         self.assertEqual(first, "lane a (made with hansa init; not by the principal on the web page)")
@@ -709,6 +714,7 @@ class SettingsHistoryTest(DeskCase):
                 unittest.mock.patch.object(run, "server_state", lambda desk: up):
             self.assertIn("LANG=en_US.UTF-8, from hansa serve's environment", line())  # not this shell's
 
+    # -- releases (hansa release; hansa/release.py) --------------------------------------------------------------
     def test_explain_release_target_separates_last_sent_and_request(self):
         from hansa import release
         self.with_targets(pub="true", empty="true")
@@ -726,6 +732,7 @@ class SettingsHistoryTest(DeskCase):
         target_line = next(x for x in text.splitlines() if "release target pub:" in x)
         self.assertEqual(target_line.strip(), "release target pub: true")
 
+    # -- free space: the floor, and what old tasks kept (hansa/disk.py) ----------------------------------------------
     def test_explain_lane_reports_check_times_repetition_and_release_file_matches(self):
         rows = [
             (1, [60] * 5 + [100] * 3, "check"),
@@ -938,9 +945,11 @@ class SettingsHistoryTest(DeskCase):
         self.assertIn(f"outside file {script.resolve()} changed since the list was saved", said)
         self.assertNotIn("repository, base branch or release command", said)
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_settings_history_shows_set_and_cleared_in_both_languages_and_keeps_old_records(self):
         self.run_settings_fix_scenario("history-key-actions")
 
+    # -- the principal's alert command (hansa/alert.py) ------------------------------------------------------------
     def test_explain_reports_saved_alert_status(self):
         cmd = "example-alert --destination example-route --key example-value"
         self.assertTrue(self.page_save(lambda s: s.update(alert={"command": cmd}))["ok"])
@@ -953,6 +962,7 @@ class SettingsHistoryTest(DeskCase):
             self.assertIn(time.strftime("%Y-%m-%d %H:%M", time.localtime(saved["alert"]["at"])), shown)
         self.assertEqual(public_settings(self.desk)["settings"]["alert"]["command"], cmd)
 
+    # -- what an alert asks of the principal, who reads it on a phone in the alert language ---------------------------
     def test_explain_the_page_and_the_card_list_the_turn_and_credit_alerts(self):
         self.alert_fake()
         said = self.hansa("explain")

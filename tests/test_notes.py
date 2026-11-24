@@ -30,6 +30,7 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class NotesTest(DeskCase):
+    # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_a_run_stopped_at_the_time_ceiling_with_no_call_has_its_notes_alone(self):
         from hansa import run
         rows = [{"type": "assistant", "timestamp": "2026-10-21T15:35:18.038Z", "message": {"content": [
@@ -280,6 +281,7 @@ class NotesTest(DeskCase):
             main(["--desk", str(self.desk.root), "retry", t3, "words", "--file", str(note)])  # one or the other
         self.assertEqual(self.desk.meta(t3)["state"], "done")
 
+    # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
     def test_codex_login_note_explains_the_default_home_in_both_languages(self):
         self.codex_login_check()
         for language, words in (("en", ("codex login", "Codex's default home", "does not log in this provider")),
@@ -289,6 +291,7 @@ class NotesTest(DeskCase):
                 for word in words:
                     self.assertIn(word, text)
 
+    # -- hansa posts to a coordinator's session (hansa/notify.py) ------------------------------------------
     def test_a_request_naming_a_provider_not_set_up_yet_gets_the_note_once_it_is_ready(self):
         self.desk.add_ask("Please set up provider kimi and its key")
         self.assertNotIn("kimi", self.desk.asks()[0]["ready_then"])
@@ -343,6 +346,7 @@ class NotesTest(DeskCase):
         self.assertIs(given["promptSuggestionEnabled"], False)
         self.assertNotIn("--strict-mcp-config", argv)  # the machine's MCP servers stay
 
+    # -- a Linux server: the desk belongs to an account, the coordinator is root ---------------------
     def test_workers_and_verifiers_cannot_read_the_desks_notes_or_card(self):
         from hansa import run
         seen = self.tmp / "argv.jsonl"
@@ -368,6 +372,7 @@ class NotesTest(DeskCase):
         self.assertIn(str(notes), srt)  # the setup and the check
         self.assertIn(str(card), srt)
 
+    # -- hansa hide: the coordinator adds to what workers may not read; only the principal removes ----------------
     def test_a_blocked_end_that_cannot_clear_the_worktree_notes_it_in_hansas_words_only(self):
         from hansa import run
         m, mark, _ = self.blocked_run(Dispatcher(self.desk), "work", "start", self.SAFETY_SHAPES[0][1],
@@ -1089,6 +1094,7 @@ class NotesTest(DeskCase):
                 opened.assert_not_called()
         self.assertEqual(self.web_request("/api/note?id=unknown", headers=headers)[0], 404)
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_known_gaps_tab_is_restored_on_reload(self):
         output = self.page_preferences(actions=[{"tab": "gaps"}, {"reload": True}])
         self.assertEqual([s["tab"] for s in output["snapshots"]], ["status", "gaps", "gaps"])
@@ -1202,6 +1208,7 @@ class NotesTest(DeskCase):
                     self.assertEqual(output["table"], [[day, str(row["tokens"]), f"US${row['usd']:.2f}", ""]
                                                        for day, row in rows.items()])
 
+    # -- what an alert asks of the principal, who reads it on a phone in the alert language ---------------------------
     def test_the_card_says_to_read_notes_warn_queued_tasks_and_find_out_before_designing(self):
         """Each in its own section: a note that something broke is sent back, not marked for later; a failure
         the queued tasks will meet goes to their workers first; what is not known is looked up by a task."""

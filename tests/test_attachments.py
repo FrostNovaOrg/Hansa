@@ -164,6 +164,7 @@ def save():'''))
             with self.subTest(source=source):
                 self.attachment_refused([source], "workers may not read")
 
+    # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_attachments_refuse_builtin_notes_logins_and_provider_folders(self):
         from hansa import run
         home = self.tmp / "home"

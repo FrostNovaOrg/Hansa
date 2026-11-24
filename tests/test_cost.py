@@ -31,6 +31,7 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class CostTest(DeskCase):
+    # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_page_token_and_release_key_are_replaced_in_output_and_events(self):
         from hansa import release
         token, code_key = self.desk.web_token(), release._code_key(self.desk).decode()
@@ -57,6 +58,7 @@ class CostTest(DeskCase):
             "message": {"id": "m9", "model": "claude-x", "usage": {"input_tokens": 7, "output_tokens": 1}}}) + "\n")
         self.assertIn(("old", 7), [(r["provider"], r["in"]) for r in cost.transcript_rows(self.desk, 0)])
 
+    # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
     def test_a_usage_limit_costs_no_try_and_the_task_starts_again_after_the_rest(self):
         from hansa import run
         seen = self.tmp / "limit-starts.jsonl"
@@ -318,6 +320,7 @@ class CostTest(DeskCase):
         ready = [n for n in s["lanes"]["a"]["providers"] if not provider_problem(self.desk, s, n)]
         self.assertEqual(ready, ["apart"])
 
+    # -- the status line's summary, which hansa serve writes at each round (plugin.summary) --------------------------
     def test_the_status_lines_summary_holds_no_code_key_token_address_or_title(self):
         self.summary_desk()
         plugin.write_summary(self.desk)
@@ -329,6 +332,7 @@ class CostTest(DeskCase):
             self.assertNotIn(secret, text)
         self.assertEqual(json.loads(text)["page"], "http://127.0.0.1:8790/")
 
+    # -- a Linux server: the desk belongs to an account, the coordinator is root ---------------------
     def test_cost_says_the_coordinators_usage_is_not_counted_when_it_runs_as_another_user(self):
         echo = self.tmp / "echo-claude"
         echo.write_text("#!/bin/sh\necho \"$@\"\n")
@@ -365,6 +369,7 @@ class CostTest(DeskCase):
         self.assertEqual(self.desk.provider_state()["claude"]["check"]["rest_ended"], "quota")
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), "")
 
+    # -- hansa hide: the coordinator adds to what workers may not read; only the principal removes ----------------
     def test_a_report_that_holds_the_token_is_quoted_with_another(self):
         from hansa import cli
         taken, fresh = "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"
@@ -1030,6 +1035,7 @@ class CostTest(DeskCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_cost_timeline_errors_stay_in_section_and_recover_in_both_languages(self):
         for language in ("en", "zh"):
             with self.subTest(language=language):
@@ -1468,6 +1474,7 @@ class CostTest(DeskCase):
             m["attempts"][0]["launch"] = sid
             self.assertEqual(run.keep_lost_run(self.desk, m), {})
 
+    # -- the coordinator's turns end with API errors (notify.Turns) --------------------------------------------------
     def test_turns_max_output_tokens_is_posted_again_once_saying_go_on(self):
         turns = self.turns_after_a_post()
         rec = self.turn(self.T0, error=notify.TURN_LONG, last_ok=self.T0 - 200)
@@ -1485,6 +1492,7 @@ class CostTest(DeskCase):
             other = self.turn(self.T0 + 200, since=self.T0, fails=2)
             self.assertEqual(self.at_minutes(turns, other, [4, 10, 29]), [(10, "wait", [])])
 
+    # -- what an alert asks of the principal, who reads it on a phone in the alert language ---------------------------
     def test_cost_turns_heads_each_session_once_marks_a_turn_cut_by_since_and_takes_no_by(self):
         conf = self.tmp / "conf"
         proj = conf / "projects" / cost.slug(self.desk.root)
