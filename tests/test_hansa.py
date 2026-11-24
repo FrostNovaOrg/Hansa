@@ -225,6 +225,21 @@ def until(test, what, timeout=120, *, every=0.1, tick=None, desks=(), failure=No
     test.fail(failure() if failure else f"not within {timeout} s: {what()!r}")
 
 
+def patch_for_this_thread(target, name, action):
+    """Patch target.name for the calling thread only, as DeskTest.patch_sleeps does for the time module's sleep: this
+    thread's calls go to action and are recorded (their arguments), while another thread of this process — a
+    follower or stand-in server an earlier test left running, say — reaches the real one, unrecorded. Returns the
+    patcher and the list of this thread's calls."""
+    real, mine, calls = getattr(target, name), threading.current_thread(), []
+
+    def patched(*args, **kwargs):
+        if threading.current_thread() is not mine:
+            return real(*args, **kwargs)
+        calls.append(args)
+        return action(*args, **kwargs)
+    return unittest.mock.patch.object(target, name, patched), calls
+
+
 # What Claude Code writes when a worker starts work in the background: the tool result's text and the row's
 # toolUseResult, used to pair background launches with completion notices.
 BG_SHAPES = r'''
@@ -71957,11 +71972,21 @@ class ProcessSkipTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def looking(self, refused):
-        """hansa's own look, as processes_refused makes it: refused with CannotLook, or finding nothing."""
+        """hansa's own look, as processes_refused makes it: refused with CannotLook, or finding nothing. For this
+        test's thread only (another thread of this process looks for real, uncounted); gives this thread's looks."""
         from hansa import run
-        return unittest.mock.patch.object(
-            run, "pids_with_arg", side_effect=run.CannotLook("the arguments of process 3202 could not be read")
-            if refused else None, return_value=[])
+
+        def look(*args, **kwargs):
+            if refused:
+                raise run.CannotLook("the arguments of process 3202 could not be read")
+            return []
+        patcher, looks = patch_for_this_thread(run, "pids_with_arg", look)
+
+        @contextlib.contextmanager
+        def patched():
+            with patcher:
+                yield looks
+        return patched()
 
     def test_the_probe_gives_the_reason_hansa_could_not_look_or_nothing(self):
         with self.looking(True) as look:
@@ -71969,15 +71994,17 @@ class ProcessSkipTest(unittest.TestCase):
         self.assertIn("cannot read the process list here", why)
         self.assertIn("the arguments of process 3202 could not be read", why)
         self.assertIn("a sandbox refuses to", why)
-        self.assertEqual(look.call_args.args[1:], ())  # every process of the account, as long ago as they started
+        self.assertEqual(look[-1][1:], ())  # every process of the account, as long ago as they started
         processes_refused.cache_clear()
         with self.looking(False):
             self.assertEqual(processes_refused(), "")
 
     def test_another_error_is_not_taken_for_a_sandbox(self):
         from hansa import run
-        with unittest.mock.patch.object(run, "pids_with_arg", side_effect=OSError(5, "Input/output error")), \
-                self.assertRaises(OSError):
+        def look(*args, **kwargs):
+            raise OSError(5, "Input/output error")
+        patcher, _ = patch_for_this_thread(run, "pids_with_arg", look)  # this thread's look only
+        with patcher, self.assertRaises(OSError):
             processes_refused()
 
     def desk(self, failing: bool):
@@ -72018,7 +72045,7 @@ class ProcessSkipTest(unittest.TestCase):
         with self.looking(refused) as look, \
                 unittest.mock.patch.dict(os.environ, {"HANSA_TESTS_NEED_PROCESSES": need}):
             Waiting().run(result)
-        return result, time.monotonic() - started, look.call_count
+        return result, time.monotonic() - started, len(look)
 
     def test_a_helper_skips_at_once_where_the_lookup_fails_and_the_probe_confirms_it(self):
         for helper in self.AT_ONCE:
@@ -72099,9 +72126,10 @@ class UntilTest(unittest.TestCase):
 
     def test_the_first_true_look_is_returned_at_once_without_a_pause(self):
         looks = []
-        with unittest.mock.patch.object(sys.modules[__name__], "_SLEEP") as pause:
+        patcher, pauses = patch_for_this_thread(sys.modules[__name__], "_SLEEP", lambda _: None)
+        with patcher:
             got = until(self, lambda: looks.append(1) or {"state": "done"}, 5)
-        self.assertEqual((got, len(looks), pause.call_count), ({"state": "done"}, 1, 0))
+        self.assertEqual((got, len(looks), pauses), ({"state": "done"}, 1, []))
 
     def test_it_ticks_before_every_look_and_returns_the_first_truthy_value(self):
         seen = []
@@ -72124,15 +72152,33 @@ class UntilTest(unittest.TestCase):
         self.assertEqual(str(failed.exception), "not within 0.2 s: []")
 
     def test_the_time_modules_functions_patched_for_hansa_reach_neither_its_clock_nor_its_pause(self):
-        looks = []
-        with unittest.mock.patch.object(cli.time, "sleep") as sleep, \
-                unittest.mock.patch.object(cli.time, "monotonic", return_value=0.0) as monotonic, \
-                unittest.mock.patch.object(cli.time, "time", return_value=0.0):
+        # Patched for this thread only: another thread of this process (one an earlier test left running, as the
+        # one started here stands for) sleeps and reads the clock for real, and its calls are not counted.
+        looks, other, stop, started = [], [], threading.Event(), threading.Event()
+
+        def another_thread():
+            first = time.monotonic()
+            started.set()
+            while not stop.is_set():
+                time.sleep(0.001)
+                other.append(time.monotonic() - first)
+        sleep_patch, sleeps = DeskTest.patch_sleeps(self, lambda _: None)
+        clock_patch, clocks = patch_for_this_thread(cli.time, "monotonic", lambda: 0.0)
+        time_patch, _ = patch_for_this_thread(cli.time, "time", lambda: 0.0)
+        with sleep_patch, clock_patch, time_patch:
+            th = threading.Thread(target=another_thread, daemon=True)
+            th.start()
+            started.wait(10)
             got = until(self, lambda: looks.append(1) or len(looks) >= 3, 30, every=0.001)
             r, said = self.run_waiting(lambda t: until(t, lambda: False, 0.05, every=0.001))
+            stop.set()
+            th.join(10)
+        self.assertFalse(th.is_alive())
         self.assertEqual((got, len(looks)), (True, 3))
         self.assertIn("not within 0.05 s", said)  # the real clock ran out, though the patched one stood still
-        self.assertEqual((sleep.call_count, monotonic.call_count), (0, 0))
+        self.assertEqual((sleeps, clocks), ([], []))  # this thread's until neither paused nor read hansa's clock
+        self.assertTrue(other and other[-1] > 0)  # the other thread's clock ran while the patch was in place
+        self.assertLess(len(other), 10000)  # and its pauses paused: it did not spin
 
 
 class LaneEnvTest(unittest.TestCase):
