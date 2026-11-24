@@ -3,6 +3,63 @@
 Up to 0.4 this project was called Bellhop, and its command was `bellhop`. The
 entries for those versions keep the names of their time. Commits up to 9 October 2026 carry the licence of their time, the AGPL-3.0-or-later with a commercial licence; from then until 3 November 2026, the Apache License 2.0; since then, the MIT License.
 
+## 0.5.0a1 update — 2026-11-24
+
+### Goals, the coordinator and releases
+
+- The Goals page has a Blocked column.
+- A coordinator's session started by `hansa up` is now compacted when idle at the principal's setting;
+  `hansa status` and the page say which sessions have that.
+- A waiting release request that can no longer go out (its base moved, or its command or push destination
+  changed) says why and that it must be asked again, in `hansa release`, `hansa status` and `hansa explain lane`.
+  The principal is no longer sent an alert or a new one-time code for it.
+- An automatic release held because its tick lapsed starts as soon as the outside file or push destination is put
+  back as it was, as status already said, instead of waiting for a new merge or a settings change.
+- Moving a lane to another base or removing it records and reports when that takes release files off the base and
+  stops the principal's ticks there; `hansa explain` gives the real reason each tick stopped counting.
+- `hansa show` and posts recommend verification for changes to release files, including text files listed by
+  a sibling lane.
+
+### Fixes
+
+- After a provider's key or connection changes, late worker results update only the tasks that produced them.
+- An interrupted notice that a verification was refused is delivered once, when the server restarts.
+- `hansa show` identifies runs that used no try, and provider rest messages use the saved rest kind to show
+  the right remedy.
+- Hansa starts without the optional Codex adapter, and the adapter and hansa agree on which model errors rest
+  a provider.
+- Hand-edited lanes without limits stop at 200 turns, like new lanes. Saving settings refuses a bad coordinator
+  model and an idle compaction threshold at or above the working one. `--watch none` also removes the watch's
+  time limit. Help and error messages give commands and states that work.
+- A desk whose settings.json holds `null` for the coordinator's model or the helpers' model can save settings
+  again: `null` counts as not set, like an empty value.
+- Previews and diagnostics show control characters visibly, and lane tries keep carriage-return progress readable.
+- The Goals view on the page names every release state in both languages; approved, starting, void and forbidden
+  were shown untranslated in Chinese.
+- Claude Code workers and verifiers keep private account and provider files closed to their file tools even under
+  a lane's broad Read grants. They can start with thousands of past sessions and still read their own saved tool
+  output.
+
+### Documentation
+
+- `hansa help release-flow` (how a release goes out) has a subheading for each subject; `hansa help alerts` and
+  the Alerts section of [the releases guide](docs/releases.md) are split into subsections, such as adding a push
+  address, setting up Bark, alert levels and when an alert fails. No wording changed.
+- The alert docs list the `page_held` alert kind, the docs on log trimming include blocked tasks, and the desk
+  guide's list of waiting codes matches what hansa produces.
+- Six statements now match what hansa does: when a release start rescans, when the alert command gets release
+  codes, how a subscription provider's unknown-model rest ends, which sessions need `hansa notify on`, what
+  `hansa close` closes and which commands the card lists.
+
+### Tests and CI
+
+- Tests that need to read the process list skip at once, with the reason, in a sandbox that hides it, and fail
+  on CI, where `HANSA_TESTS_NEED_PROCESSES=1` is set.
+- GitHub's test checks run the suite with `tests/run_parallel.py` over 3 worker processes, list the 15 slowest
+  tests and still run every suite the runner runs by default.
+- Running only some tests with `-k` no longer makes a later full load of the test suites, in the same process,
+  see only those tests.
+
 ## 0.5.0a1 — alpha, unreleased
 
 Hansa is a rewrite: one directory holds a desk, with a command line for the coordinator,
