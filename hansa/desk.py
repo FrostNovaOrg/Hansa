@@ -587,6 +587,15 @@ def _replace_in_strings(data, old: str, new: str):
     return data
 
 
+def _held_outside_strings(data, key: str) -> bool:
+    """Whether parsed JSON holds `key` in a value that is not a string (a number, true, false, null), at any depth."""
+    if isinstance(data, list):
+        return any(_held_outside_strings(v, key) for v in data)
+    if isinstance(data, dict):
+        return any(_held_outside_strings(v, key) for v in data.values())
+    return not isinstance(data, str) and key in json.dumps(data)
+
+
 def _write_target(path: Path) -> Path:
     if path.is_symlink():
         try:
@@ -4075,11 +4084,13 @@ class Desk:
                 if any(form in text for form in (key, json.dumps(key, ensure_ascii=False)[1:-1], json.dumps(key)[1:-1])):
                     failed.append(f)
                 continue
+            # whether it holds the key is told by the parsed data, not by the text, whose escapes can look like a key
             scrubbed = _replace_in_strings(data, key, marker)
-            if scrubbed == data and key not in text:
+            outside = _held_outside_strings(data, key)
+            if scrubbed == data and not outside:
                 continue
             self.writes += f.name == "meta.json"
-            if key in json_text(scrubbed):  # still held outside a string (a number, say): left as it is, and named
+            if outside:  # held outside a string (a number, say): it cannot be replaced there, so left as it is, and named
                 failed.append(f)
                 continue
             try:

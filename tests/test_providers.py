@@ -129,6 +129,59 @@ class ProviderTest(DeskCase):
                         if where == "providers.json":
                             self.assertIn(marker, self.hansa("explain", "provider", "claude"))
                         self.desk.write_key("fixture", "")
+        # a backslash then an escape letter: the file's text spells the key where a string holds a control character
+        # (here a real backspace), but no string holds the key: not named, not rewritten
+        key = "sk-x\\bab-0010"
+        for where, path in files.items():
+            with self.subTest(key=key, file=where, held_as="control character, no key"):
+                look_alike = {"said": "sk-x\bab-0010", "sk-x\bab-0010": 1}
+                if where == "providers.json":
+                    self.desk.set_provider_state("claude", check={"ok": False, "detail": "said nothing", "at": 2},
+                                                 held=look_alike)
+                elif where == "meta.json":
+                    self.desk.update(tid, error="failed", held=look_alike)
+                else:
+                    write_json(path, [{"id": 1, "text": "do it", "held": look_alike}])
+                before = path.read_bytes()
+                self.assertIn(key, before.decode())  # the text alone would say it holds the key
+                self.desk.write_key("fixture", key)  # no KeyScrubError
+                self.assertEqual(path.read_bytes(), before)
+                self.desk.write_key("fixture", "")
+
+    def test_a_reason_given_to_rest_provider_is_redacted_where_it_is_stored(self):
+        from hansa import run
+        from hansa.rests import end_rest
+        secret = "sk-saved-before-rest-0012"
+        self.desk.write_key("fixture", secret)  # after the caller made the reason, before the rest is stored
+        for kind in ("key", "login", "quota"):
+            with self.subTest(kind=kind):
+                run.rest_provider(self.desk, self.desk.settings(), "claude", kind, f"refused: {secret}")
+                stored = (self.desk.state_dir / "providers.json").read_text()
+                explain = self.hansa("explain", "provider", "claude")
+                for where, text in (("providers.json", stored), ("explain", explain)):
+                    self.assertNotIn(secret, text, where)
+                    self.assertIn("refused: [key of fixture]", text, where)
+                end_rest(self.desk, "claude")
+
+    def test_a_key_the_200_character_cut_would_divide_is_redacted_before_the_cut(self):
+        from hansa import run
+        key = "sk-divided-by-the-cut-0011-fixture-tail"
+        self.desk.write_key("fixture", key)
+        parts = {key[i:i + 8] for i in range(len(key) - 7)}
+        for how in ("answer", "exception"):
+            with self.subTest(how=how):
+                text = "x" * 185 + " " + key + " and more"  # begins before character 200, ends after it
+
+                def answer(argv, **kwargs):
+                    if how == "exception":
+                        raise OSError(text)
+                    return subprocess.CompletedProcess(argv, 1, "", text)
+                with unittest.mock.patch.object(run.subprocess, "run", answer):
+                    r = run.check_provider(self.desk, "claude")
+                stored = self.desk.provider_state()["claude"]["check"]["detail"]
+                for where, detail in (("returned", r["detail"]), ("stored", stored)):
+                    self.assertFalse([part for part in parts if part in detail], (where, detail))
+                    self.assertIn("[key of", detail, where)
 
     def test_a_key_saved_while_a_provider_check_runs_is_taken_out_of_what_it_stores(self):
         from hansa import run

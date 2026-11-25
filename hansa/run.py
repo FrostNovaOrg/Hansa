@@ -9687,15 +9687,16 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
             detail = "provider message " + credit_plan_text(desk.redact(plan))
         else:
             said =re.search(r'"message"\s*:\s*"([^"]{1,120})"', f"{run.get('result') or ''} {r.stderr}")
+            # the answer is redacted before the cut, which could split a key
             detail = model_text(p["model"], kind=p["kind"]) if kind == "model" else \
-                (why or (run.get("result") or r.stderr or r.stdout or "no answer").strip()[:200]) + \
+                (why or desk.redact((run.get("result") or r.stderr or r.stdout or "no answer").strip())[:200]) + \
                 (f": {said.group(1)}" if said and why else "")
     except subprocess.TimeoutExpired:
         ok, detail = False, f"no answer in {timeout}s"
     except RuntimeError as e:
         ok, detail = False, str(e)
     except Exception as e:  # noqa: BLE001
-        ok, detail = False, str(e)[:200]
+        ok, detail = False, desk.redact(str(e))[:200]  # redacted before the cut, which could split a key
     at, seconds = now(), round(time.time() - t0, 1)
     with desk.lock():  # keys and settings are saved under this lock too, so nothing lands in between
         # redacted here, not before: a key or push secret saved while the request ran is taken out too
