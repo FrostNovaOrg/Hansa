@@ -596,6 +596,7 @@ class LaneTest(DeskCase):
         run.write_try(self.desk, "a", {"id": "t0", "phase": "running", "asked": time.time(), "onto": old,
                                        "check": "echo checked here", "started": time.time()})
         waiting_for_old_try = threading.Event()
+        guard_ran_out = threading.Event()
         stop_serving = threading.Event()
         real_await_try = cli._await_try
 
@@ -606,6 +607,11 @@ class LaneTest(DeskCase):
 
         def serve():  # the try at the older commit passes; only then does the server run rounds again
             if not waiting_for_old_try.wait(60):
+                # The command never asked to wait for the older try: it took it for the one asked for. End
+                # the wait it holds, and say the guard rather than the command ended it, so the test fails
+                # at once instead of waiting for hansa to call the server stuck minutes later.
+                guard_ran_out.set()
+                run.write_try(self.desk, "a", {"id": "t0", "phase": "done", "ok": True, "onto": old, "steps": {}})
                 return
             run.write_try(self.desk, "a", {"id": "t0", "phase": "done", "ok": True, "onto": old, "steps": {}})
             while not stop_serving.is_set():
@@ -620,6 +626,8 @@ class LaneTest(DeskCase):
                 stop_serving.set()
                 server.join()
                 held.close()
+        self.assertFalse(guard_ran_out.is_set(),
+                         "the stand-in server's 60 s guard ran out: the command never waited for the older try")
         self.assertEqual(code, 0, said)
         self.assertIn(f"a try of lane a is running at {old[:10]}, not the one asked for at {tip[:10]}; waiting for "
                       f"it to end, then trying at {tip[:10]}", said)

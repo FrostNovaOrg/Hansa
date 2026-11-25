@@ -628,7 +628,7 @@ def goal_counts_given(source):
 
 
 def verdict_copies(source, verdicts):
-    """The lines where source writes out more than two of the verdicts by hand: in a tuple, list or set literal,
+    """The lines where source writes out two or more of the verdicts by hand: in a tuple, list or set literal,
     among a dict literal's keys, or in a string as verdict lines (VERDICT: x) or a pattern's alternatives (x|y).
     The assignment to VERDICTS itself is the one place they are written."""
     tree = ast.parse(source)
@@ -647,7 +647,7 @@ def verdict_copies(source, verdicts):
                      or re.search(rf"[(|]{re.escape(v)}[|)]", n.value)}
         else:
             continue
-        if len(named) > 2:
+        if len(named) >= 2:
             lines.append(n.lineno)
     return lines
 
@@ -828,14 +828,30 @@ class VocabularyTest(unittest.TestCase):
 
     def test_hansa_writes_the_verdicts_out_only_in_verdicts(self):
         from hansa import run
+        # Two-verdict literals allowed under hansa/: each says something about those two verdicts rather than
+        # writing out the list, and none may appear anywhere else. Keyed by the line the literal starts on.
+        allowed = {
+            "cost.py": {
+                'VERDICT_COUNTS = {**dict.fromkeys(HOLDING_VERDICTS, "held"), "does not hold": "did_not_hold", '
+                '"unsure": "unsure"}': "cost.VERDICT_COUNTS gives each unheld verdict its own count name",
+            },
+            "run.py": {
+                'return {"does not hold": "found it does not hold",':
+                    "the note about an unverified merge says what each unheld verdict found",
+            },
+        }
         for path in sorted((ROOT / "hansa").glob("*.py")):
             with self.subTest(path=path.name):
-                self.assertEqual(verdict_copies(path.read_text(encoding="utf-8"), run.VERDICTS), [])
+                source = path.read_text(encoding="utf-8")
+                lines = source.splitlines()
+                flagged = [lines[n - 1].strip() for n in verdict_copies(source, run.VERDICTS)]
+                self.assertEqual(sorted(flagged), sorted(allowed.get(path.name, {})), path.name)
         for copy in ('x = ("holds", "does not hold", "unsure")', 'x = {"holds": 1, "holds, with notes": 1, "unsure": 2}',
                      'x = "VERDICT: holds\\nVERDICT: does not hold\\nVERDICT: unsure\\n"',
-                     'x = r"(holds|does not hold|unsure)"'):
+                     'x = r"(holds|does not hold|unsure)"', 'x = ("does not hold", "unsure")'):
             with self.subTest(copy=copy):
                 self.assertEqual(verdict_copies(copy, run.VERDICTS), [1])
+        self.assertEqual(verdict_copies('x = ("unsure",)', run.VERDICTS), [])
         self.assertEqual(verdict_copies("VERDICTS = ('holds', 'does not hold', 'unsure')", run.VERDICTS), [])
 
     def test_task_states_in_chinese_alerts_are_the_task_states(self):

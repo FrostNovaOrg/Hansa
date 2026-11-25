@@ -752,6 +752,69 @@ class MergeTest(DeskCase):
         self.hansa("cancel", queued)
         d.tick()
 
+    def test_merge_check_on_a_free_lane_waits_for_a_concurrency_slot(self):
+        # Dispatcher.merge_checks' free: with every slot taken the check does not start, even though its
+        # merge lane is free; once a slot frees, it starts.
+        d, tid, _ = self.two_lanes(check="true")
+        merge_gate, work_gate = self.tmp / "merge-go", self.tmp / "work-go"
+        self.addCleanup(merge_gate.touch)
+        self.addCleanup(work_gate.touch)
+        self.merge_lane_for_checks(f"while ! test -f {shlex.quote(str(merge_gate))}; do sleep 0.05; done")
+        self.hansa("lane", "set", "a", "check",
+                   f"while ! test -f {shlex.quote(str(work_gate))}; do sleep 0.05; done")
+        self.hansa("lane", "set", "a", "env", "FAKE_HELLO=new.txt")
+        s = self.desk.settings()
+        s["concurrency"] = 1
+        self.assertEqual(self.desk.save_settings(s), [])
+        work = self.desk.new_task("New work on a", lane="a")
+        d.tick()
+        self.assertEqual(self.desk.meta(work)["state"], "running")  # the one slot is taken
+        self.hansa("merge", tid)
+        d.tick()
+        self.assertIsNone(views.merge_check_busy_with(self.desk, self.desk.meta(tid)))  # lane m is free
+        self.assertEqual(self.desk.meta(tid)["merge_check"]["phase"], "queued")
+        self.assertEqual(views.status(self.desk)["merging"][0]["waiting_for"], "slot")
+        work_gate.touch()
+        self.assertEqual(self.settle(d, work)["state"], "done")
+        self.assertEqual(self.desk.meta(tid)["merge_check"]["phase"], "running")
+        merge_gate.touch()
+        self.assertEqual(self.settle_merge(d, tid)["state"], "merged")
+
+    def test_merge_lane_wait_says_slot_while_no_slot_is_free_and_not_once_one_is(self):
+        # views.merge_lane_wait's slot count, as hansa status's merging row gives it: a queued merge check
+        # waits for a slot only while every concurrency slot is taken.
+        d, t1, t2 = self.two_lanes(check="true")
+        merge_gate, work_gate = self.tmp / "merge-go", self.tmp / "work-go"
+        self.addCleanup(merge_gate.touch)
+        self.addCleanup(work_gate.touch)
+        # one merge check per batch: the second waits its turn behind the first, queued rather than run with it
+        self.merge_lane_for_checks(f"while ! test -f {shlex.quote(str(merge_gate))}; do sleep 0.05; done",
+                                   merge_batch=1)
+        self.hansa("lane", "set", "a", "check",
+                   f"while ! test -f {shlex.quote(str(work_gate))}; do sleep 0.05; done")
+        self.hansa("lane", "set", "a", "env", "FAKE_HELLO=new.txt")
+        s = self.desk.settings()
+        s["concurrency"] = 2
+        self.assertEqual(self.desk.save_settings(s), [])
+        work = self.desk.new_task("New work on a", lane="a")
+        self.hansa("merge", t1)
+        self.hansa("merge", t2)
+        d.tick()
+        self.assertEqual((self.desk.meta(work)["state"], self.desk.meta(t1)["merge_check"]["phase"],
+                          self.desk.meta(t2)["merge_check"]["phase"]), ("running", "running", "queued"))
+
+        def waiting_for(tid):
+            return next(r for r in json.loads(self.hansa("status", "--json"))["merging"]
+                        if r["id"] == tid)["waiting_for"]
+
+        self.assertEqual(waiting_for(t2), "slot")  # the work and t1's check take both slots
+        work_gate.touch()
+        self.assertEqual(self.settle(d, work)["state"], "done")
+        self.assertEqual(waiting_for(t2), "")  # a slot is free: it waits behind t1's check, not a slot
+        merge_gate.touch()
+        self.assertEqual(self.settle_merge(d, t1)["state"], "merged")
+        self.assertEqual(self.settle_merge(d, t2)["state"], "merged")
+
     def test_merge_lane_changes_between_dispatch_and_start_do_not_use_the_old_choice(self):
         from hansa import run
         d, tid = self.merge_lane_task()
