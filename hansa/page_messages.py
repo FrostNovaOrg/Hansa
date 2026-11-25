@@ -35,7 +35,7 @@ PATTERNS = [
     ("task_ceiling", r"stopped at the ceiling of (?P<count>\d+) (?P<unit>minutes|turns): the task was probably too big or unclear, or the worker got stuck"),
     ("task_ceiling_reported", r"stopped at the ceiling of (?P<count>\d+) (?P<unit>minutes|turns); its report was written after the stop: the task was probably too big or unclear, or the worker got stuck"),
     ("task_ceiling_unreported", r"stopped at the ceiling of (?P<count>\d+) (?P<unit>minutes|turns), and its report was not written in the (?P<given>\d+) minutes given after the stop either: the task was probably too big or unclear, or the worker got stuck"),
-    ("no_output", r"no output \(exit (?P<exit>-?\d+)\)"),
+    ("no_output", r"no output \(exit (?P<exit>-?\d+|None)\)"),  # None: the exit was lost across a restart
     ("mod_old", r"Claude Code (?P<version>[\d.]+) is older than (?P<needs>[\d.]+)"),
     ("mod_folder", r"its copy would be in a folder another account could change: (?P<path>.+)"),
     ("serve_code", r"hansa serve runs (?P<runs>.+), but (?P<build>.+) was (?P<installed>.+): restart it"),
@@ -61,7 +61,7 @@ PATTERNS = [
     ("release_limit", r"stopped at (?P<whose>the lane's|target (?P<target>.+)'s) time limit \((?P<minutes>[\d.]+) min\)"),
 ]
 PREFIXES = {
-    "error: ": "program_error",
+    "error: ": "program_error", "error_during_execution: ": "program_error",  # run.finish: the run's subtype
     "could not start: ": "task_start", "the lane's setup could not run: ": "setup_start",
     "the sandbox could not start: ": "sandbox_start", "it could not start: ": "release_start",
 }

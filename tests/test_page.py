@@ -2029,6 +2029,30 @@ class PageTest(DeskCase):
                         if record["code"].startswith("release_"):  # as the alerts word them (release_problem_zh)
                             self.assertEqual(text, pm.release_problem_zh(record["text"]))
 
+    def test_page_words_a_run_that_ended_on_an_error(self):
+        """run.finish's sentences for a run that ended on an error (its subtype, then the program's last line or no
+        output), as the page words them: English as written, Chinese where the form is known."""
+        from hansa import page_messages as pm
+        line = "Traceback (most recent call last): ValueError: x <&>"
+        rows = [("error: no output (exit 3)", "program_error", "没有输出（退出码 3）"),
+                ("error: no output (exit None)", "program_error", "没有输出（没有退出码）"),
+                ("error_during_execution: no output (exit 1)", "program_error", "没有输出（退出码 1）"),
+                (f"error_during_execution: {line}", "program_error", line),
+                ("error_something_new: x <&>", "unknown", None)]
+        records = [pm.describe(text) for text, _, _ in rows]
+        self.assertEqual([r["code"] for r in records], [code for _, code, _ in rows])
+        en = self.message_page(samples=records, language="en")["samples"]
+        zh = self.message_page(samples=records, language="zh")["samples"]
+        for (text, code, words), english, chinese in zip(rows, en, zh):
+            with self.subTest(text=text):
+                self.assertEqual(english, text)
+                if words is None:  # an unknown subtype stays in English, as any unknown sentence does
+                    self.assertEqual(chinese, text)
+                    continue
+                self.assertIn(words, chinese)
+                for english_word in ("error", "no output", "exit", "None"):
+                    self.assertNotIn(english_word, chinese.replace(line, ""))
+
     def test_page_task_reason_does_not_translate_user_text(self):
         raw = "could not start: claude was not found; install Claude Code or set HANSA_CLAUDE"
         tid = self.desk.new_task("Keep this literal:\nerror: " + raw, lane="a")
