@@ -1603,9 +1603,16 @@ else:
             self.assertIsNone(alert.send_due(self.desk, gather=0))
             fcntl.flock(f, fcntl.LOCK_UN)
         self.assertEqual(len(alert.queued(self.desk)), 2)
-        # the newest came 0.3 s ago: older than gather
-        write_json(alert.queue_file(self.desk), [{**x, "at": x["at"] - 0.3} for x in alert.queued(self.desk)])
-        self.assertTrue(alert.send_due(self.desk, gather=0.2)["ok"])
+        # The oldest came well before gather, the newest within it: only the newest says when the batch may
+        # go, so it waits for another alert to gather with it. The margins are wide so a slow machine, which
+        # could take seconds between these lines, still measures what the test asks.
+        oldest, newest = sorted(alert.queued(self.desk), key=lambda x: x["at"])
+        now = time.time()
+        write_json(alert.queue_file(self.desk), [{**oldest, "at": now - 100.0}, {**newest, "at": now}])
+        self.assertIsNone(alert.send_due(self.desk, gather=30, most_wait=600))
+        # once the newest has waited past gather, both go out in one run
+        write_json(alert.queue_file(self.desk), [{**x, "at": x["at"] - 35.0} for x in alert.queued(self.desk)])
+        self.assertTrue(alert.send_due(self.desk, gather=30, most_wait=600)["ok"])
         [a] = self.alerted(out)
         self.assertEqual(a["kind"], "ask")
         self.assertIn("2 alerts", a["text"])
