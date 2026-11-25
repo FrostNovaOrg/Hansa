@@ -3475,45 +3475,52 @@ class NotifyTest(DeskCase):
             with self.subTest(cause=cause):
                 # Each task has a separate branch, while all explicit verify lanes initially reach it.
                 self.hansa("lane", "add", "b", "--like", "a")
-                _, tid = self.queue_time_gap("--verify-lane", "b")
-                self.desk.pause("hold starts")
-                s = self.desk.settings()
-                if cause == "gone":
-                    del s["lanes"]["b"]
-                elif cause == "moved":
-                    other = self.tmp / cause
-                    shutil.copytree(self.repo, other)
-                    s["lanes"]["b"]["repo"] = str(other)
-                elif cause == "no verification":
-                    s["lanes"]["b"]["merge_lane"] = True
-                elif cause == "branch moved":
-                    sh("git", "update-ref", f"refs/heads/task/{tid}", "main", cwd=self.repo)
-                self.assertEqual(self.desk.save_settings(s), [])
-                pos = notify.log_end(self.desk)
-                with (unittest.mock.patch.object(cli, "queue_verification", side_effect=ValueError("refused here"))
-                      if cause == "other refusal" else contextlib.nullcontext()):
+                try:
+                    _, tid = self.queue_time_gap("--verify-lane", "b")
+                    self.desk.pause("hold starts")
+                    s = self.desk.settings()
+                    if cause == "gone":
+                        del s["lanes"]["b"]
+                    elif cause == "moved":
+                        other = self.tmp / cause
+                        shutil.copytree(self.repo, other)
+                        s["lanes"]["b"]["repo"] = str(other)
+                    elif cause == "no verification":
+                        s["lanes"]["b"]["merge_lane"] = True
+                    elif cause == "branch moved":
+                        sh("git", "update-ref", f"refs/heads/task/{tid}", "main", cwd=self.repo)
+                    self.assertEqual(self.desk.save_settings(s), [])
+                    pos = notify.log_end(self.desk)
+                    with (unittest.mock.patch.object(cli, "queue_verification", side_effect=ValueError("refused here"))
+                          if cause == "other refusal" else contextlib.nullcontext()):
+                        Dispatcher(self.desk).tick()
+                    m = self.desk.meta(tid)
+                    self.assertEqual(m["state"], "done")
+                    self.assertNotIn("verify", m)
+                    self.assertTrue(m["verify_after_error"])
+                    events, _ = notify.read_log(self.desk, pos)
+                    [item] = notify.items_for(self.desk, events, {"key": "test", "session": None})
+                    reason = m["verify_after_error"]
+                    excerpt = reason if len(reason) <= 198 else reason[:197] + "…"
+                    self.assertEqual(item["line"].split(" · ")[1], f'verification could not be queued: "{excerpt}"')
+                    # A delayed original completion must not post the refusal again, on another feed.
+                    self.assertEqual(self.queue_time_items(tid), [])
+                    self.assertIn(f"hansa verify {tid}", self.hansa("show", tid))
+                    self.assertTrue(notify.waits_review(self.desk, tid))
+                    pos = notify.log_end(self.desk)
                     Dispatcher(self.desk).tick()
-                m = self.desk.meta(tid)
-                self.assertEqual(m["state"], "done")
-                self.assertNotIn("verify", m)
-                self.assertTrue(m["verify_after_error"])
-                events, _ = notify.read_log(self.desk, pos)
-                [item] = notify.items_for(self.desk, events, {"key": "test", "session": None})
-                reason = m["verify_after_error"]
-                excerpt = reason if len(reason) <= 198 else reason[:197] + "…"
-                self.assertEqual(item["line"].split(" · ")[1], f'verification could not be queued: "{excerpt}"')
-                # A delayed original completion must not post the refusal again, on another feed.
-                self.assertEqual(self.queue_time_items(tid), [])
-                self.assertIn(f"hansa verify {tid}", self.hansa("show", tid))
-                self.assertTrue(notify.waits_review(self.desk, tid))
-                pos = notify.log_end(self.desk)
-                Dispatcher(self.desk).tick()
-                self.assertEqual(notify.items_for(self.desk, notify.read_log(self.desk, pos)[0],
-                                                 {"key": "test", "session": None}), [])
-                # Repairing the refusal does not revive the automatic request.
-                s["lanes"].pop("b", None)
-                self.assertEqual(self.desk.save_settings(s), [])
-                self.desk.resume()
+                    self.assertEqual(notify.items_for(self.desk, notify.read_log(self.desk, pos)[0],
+                                                     {"key": "test", "session": None}), [])
+                    # Repairing the refusal does not revive the automatic request.
+                    s["lanes"].pop("b", None)
+                    self.assertEqual(self.desk.save_settings(s), [])
+                    self.desk.resume()
+                finally:  # a subtest that stops early (a skip, a failure) leaves the next one no lane b, no pause
+                    left = self.desk.settings()
+                    if left["lanes"].pop("b", None) is not None:
+                        self.desk.save_settings(left)
+                    if self.desk.paused_path.exists():
+                        self.desk.resume()
 
     def test_queue_time_verification_coordinator_actions_win_before_queueing(self):
         for command in ("merge", "close", "retry", "verify"):

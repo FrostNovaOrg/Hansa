@@ -31,7 +31,7 @@ from hansa.cli import init_desk, main  # noqa: E402
 from hansa.desk import Desk, EFFORTS, now, public_settings, push_record, read_json, validate, write_json, write_problems  # noqa: E402
 from hansa.run import Dispatcher, provider_problem, waiting_reason  # noqa: E402
 from hansa.web import start_web  # noqa: E402
-from tests.kit import setUpModule, HELPER_DENY_LINE, NEED_UNIX_SOCKETS, helper_as_shipped, partial_write, sh, skip_in_sandbox, stop_started_on, unix_sockets_refused, until  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
+from tests.kit import setUpModule, HELPER_DENY_LINE, NEED_PROCESSES, NEED_UNIX_SOCKETS, helper_as_shipped, partial_write, processes_refused, sh, skip_in_sandbox, stop_started_on, unix_sockets_refused, until  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
 
 
@@ -3893,6 +3893,9 @@ class ProviderTest(DeskCase):
         s["lanes"]["a"]["check"] = "sleep 0.5; exit 0"
         self.assertEqual(self.desk.save_settings(s), [])
         tid = self.desk.new_task("Add hello.txt")
+        why = processes_refused()
+        if why:  # a tick looks for a check an earlier server may have started (Dispatcher.check) before it starts one
+            skip_in_sandbox(self, why, *NEED_PROCESSES)
         d, end = Dispatcher(self.desk), time.time() + 20
         while not self.desk.meta(tid).get("check_started") and time.time() < end:
             d.tick()

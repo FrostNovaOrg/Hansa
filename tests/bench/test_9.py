@@ -241,6 +241,10 @@ class BenchIntegrationTest(unittest.TestCase):
         from hansa.bench import channel
         self.enable()
         self.c.hansa("lane", "set", "a", "check", "test -f hello.txt")
+        from tests.kit import NEED_PROCESSES, processes_refused, skip_in_sandbox
+        why = processes_refused()
+        if why:  # the tick looks for a check an earlier server may have started (Dispatcher.check) before it starts one
+            skip_in_sandbox(self, why, *NEED_PROCESSES)
         tid = self.desk.new_task("finish and check hello.txt", lane="a")
         proc = run.start(self.desk, tid, "a", "claude")
         self.assertEqual(proc.wait(timeout=30), 0)
