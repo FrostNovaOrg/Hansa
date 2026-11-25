@@ -775,6 +775,73 @@ class ReleaseTest(DeskCase):
         r = release.get(self.desk, 2)
         self.assertEqual((r["state"], r.get("code")), ("waiting", None))  # only the principal's answer voids it
 
+    def test_status_asks_for_a_code_only_for_a_waiting_release_that_can_still_go_out(self):
+        from hansa import alert, release
+        self.alert_fake()
+        pass_it = "pass it with hansa release yes|no ID CODE"
+        void_only = "no waiting release that can still go out has a live one-time code"
+        # one waiting request, its code live, still good: the code answers too
+        self.with_release("true")
+        self.hansa("release", "a")
+        alert.send_due(self.desk, gather=0)
+        self.assertTrue(release.code_live(release.get(self.desk, 1)))
+        status = self.hansa("status")
+        self.assertIn(pass_it, status)
+        self.assertNotIn(void_only, status)
+        # the base moved since: its code is still live, but a yes only voids it, so the page answers
+        self.commit_in_repo("b.txt", "b\n")
+        self.assertTrue(release.code_live(release.get(self.desk, 1)))
+        status = self.hansa("status")
+        self.assertIn("can no longer go out: main moved since it was asked", status)
+        self.assertNotIn(pass_it, status)
+        self.assertIn(f"the principal answers on the page: {void_only}", status)
+        self.assertNotIn("no waiting release has a live one-time code", status)
+
+    def test_status_asks_for_a_code_when_one_of_two_waiting_releases_can_still_go_out(self):
+        from hansa import alert, release
+        self.alert_fake()
+        self.with_targets(staging="true", prod="true")
+        self.hansa("release", "a", "staging")
+        self.hansa("release", "a", "prod")
+        alert.send_due(self.desk, gather=0)
+        self.hansa("lane", "target", "a", "staging", "echo changed")  # #1 void, its code still live; #2 good
+        self.assertEqual([release.code_live(release.get(self.desk, i)) for i in (1, 2)], [True, True])
+        rows = {r["id"]: r for r in views.status(self.desk)["releases"]}
+        self.assertNotEqual(rows[1]["moved"], "")
+        self.assertEqual(rows[2]["moved"], "")
+        status = self.hansa("status")
+        self.assertIn("pass it with hansa release yes|no ID CODE", status)
+        self.assertNotIn("no waiting release that can still go out", status)
+
+    def test_a_void_release_says_in_chinese_how_to_set_its_target_or_lane_up_again(self):
+        self.with_targets(prod="touch pushed.txt")
+        self.hansa("release", "a", "prod")
+        self.hansa("lane", "target", "a", "prod", "none")
+        [row] = views.status(self.desk)["releases"]
+        self.assertIn("hansa lane target a prod 'touch pushed.txt'", row["what_zh"])
+        self.assertIn("需要先重新设上发布目标：hansa lane target a prod 'touch pushed.txt'", row["what_zh"])
+        self.assertNotIn("需要重新请求", row["what_zh"])
+        self.assertIn("the target must be set again first: hansa lane target a prod 'touch pushed.txt'", row["what"])
+        self.hansa("lane", "remove", "a")
+        [row] = views.status(self.desk)["releases"]
+        self.assertIn("需要先重新加上工作线 a：hansa lane add a --repo ", row["what_zh"])
+        self.assertNotIn("需要重新请求", row["what_zh"])
+        self.assertIn("lane a must be added again first: hansa lane add a --repo ", row["what"])
+
+    def test_a_request_that_goes_void_after_the_queue_was_read_gets_no_code(self):
+        from hansa import alert, release
+        self.alert_fake()
+        self.with_release("true")
+        self.hansa("release", "a")
+        items = alert._pending(self.desk, alert.queued(self.desk))
+        self.assertEqual([x["release"] for x in items if x["kind"] == "release_waiting"], [1])
+        self.commit_in_repo("b.txt", "b\n")  # void between _pending and _with_codes
+        with unittest.mock.patch.object(release, "new_code", wraps=release.new_code) as make:
+            self.assertEqual(alert._with_codes(self.desk, items), [])
+        make.assert_not_called()
+        self.assertTrue(all("code" not in x for x in items))
+        self.assertIsNone(release.get(self.desk, 1).get("code"))
+
     def test_adding_an_unrelated_allowlist_entry_rescans_and_starts_an_approved_release(self):
         from hansa import release
         self.with_release("true")

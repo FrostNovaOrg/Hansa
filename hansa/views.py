@@ -1503,8 +1503,10 @@ def status_text(st: dict) -> str:
             # Follow these releases, not the set-up: a code that failed to be made or was voided answers nothing.
             out.append("  the principal answers on the page, or says the one-time code of their alert in the "
                        "conversation: pass it with hansa release yes|no ID CODE"
-                       if any(r.get("code_live") for r in waiting) else
-                       "  the principal answers on the page: no waiting release has a live one-time code"
+                       if any(r.get("code_live") and not r.get("moved") for r in waiting) else
+                       ("  the principal answers on the page: no waiting release "
+                        + ("that can still go out " if any(r.get("code_live") for r in waiting) else "")
+                        + "has a live one-time code")
                        if st.get("release_codes") else
                        "  the principal answers on the page only: no code went out through the alert command and no "
                        "enabled Bark entry encrypts" if st.get("alert_unbound") else
