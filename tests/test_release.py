@@ -28,7 +28,7 @@ from hansa.desk import now, public_settings, push_record, read_json, validate, w
 from hansa.run import Dispatcher  # noqa: E402
 from hansa.web import start_web  # noqa: E402
 from hansa.web import _save_settings as save_from_page  # noqa: E402
-from tests.kit import setUpModule, skip_unless_ports, sh  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
+from tests.kit import setUpModule, NEED_PROCESSES, processes_refused, skip_in_sandbox, skip_unless_ports, sh  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
 
 
@@ -4514,6 +4514,11 @@ class ReleaseTest(DeskCase):
                    f"test -f built.txt || exit 8; echo start >> {attempts}; while [ ! -f {go} ]; do sleep 0.1; done")
         self.tick_targets("push")
         self.hansa("release", "a", "push")
+        # restarted.tick() below (and settle_watch's ticks in the finally) look for the unrecorded watch through
+        # the process list (release._watch_tick), which raises CannotLook out of the tick: skip before anything starts.
+        why = processes_refused()
+        if why:
+            skip_in_sandbox(self, why, *NEED_PROCESSES)
         old, restarted = Dispatcher(self.desk), Dispatcher(self.desk)
         try:
             self.settle_release(old, 1)

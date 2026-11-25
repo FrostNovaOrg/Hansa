@@ -41,7 +41,7 @@ from hansa.web import _save_settings as save_from_page  # noqa: E402
 
 from tests.kit import (  # noqa: E402 - the suite's shared support (tests/kit.py), by name
     waited_desks, until, FAKE, macos_rx, FAKE_SRT, tmp_writable, stop_started_on, sh, may_write, sh_out, as_home,
-    root_above)
+    root_above, processes_refused, skip_in_sandbox, NEED_PROCESSES, skip_where_processes_refused)
 
 
 class DeskCase(unittest.TestCase):
@@ -733,7 +733,13 @@ class DeskCase(unittest.TestCase):
         return commit
 
     def orphan_starting(self, **fields):
-        """A worker an earlier server started, and a task it left in `starting`: (task, worker)."""
+        """A worker an earlier server started, and a task it left in `starting`: (task, worker). It reads the
+        process list (run.pids_with_arg) to see the worker start, as the tests that use it then have hansa do:
+        where processes_refused() says this process cannot, it skips the test with the reason first (or fails
+        it where HANSA_TESTS_NEED_PROCESSES=1)."""
+        why = processes_refused()
+        if why:
+            skip_in_sandbox(self, why, *NEED_PROCESSES)
         token = f"hansa-launch-test-{uuid.uuid4().hex[:8]}"  # another suite running meanwhile has its own
         claimed = time.time()  # as a server claims a task before it starts the worker
         orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", token], start_new_session=True)
@@ -906,6 +912,8 @@ class DeskCase(unittest.TestCase):
                     return event(*args, **kwargs)
                 faults.enter_context(unittest.mock.patch.object(self.desk, "event", side_effect=record_event))
                 tick()
+                if not full:  # the tick looked for what an earlier start left (lookup_failing) before it recorded one
+                    skip_where_processes_refused(self, self.desk)
                 self.assertTrue(full, ("did not reach the pid record", self.desk.meta(tid) if tid else
                                        release.get(self.desk, rid) if rid else run.read_try(self.desk, "a")))
                 self.assertEqual(len(procs), 1)
@@ -923,6 +931,7 @@ class DeskCase(unittest.TestCase):
             if restart and kind in ("worker", "verification"):
                 self.desk.pause("observe ordinary recovery before dispatch")
                 d.tick()
+                skip_where_processes_refused(self, self.desk)  # recovery looks for what the earlier server started
                 m = self.desk.meta(tid)
                 self.assertEqual((m["state"], m["phase"], m.get("pid")), ("queued", "", None), m)
                 self.assertEqual(len(launches), 0 if recovering else 1)
@@ -930,6 +939,8 @@ class DeskCase(unittest.TestCase):
                 self.desk.resume()
             for _ in range(3):
                 d.tick()  # space returned: retry the failure record, or ordinary recovery after restart
+            if restart:  # ordinary recovery looks for what the earlier server started
+                skip_where_processes_refused(self, self.desk)
             reruns = restart and kind in ("worker", "verification", "check", "merge check")
             self.assertEqual(len(launches), (0 if recovering else 1) + int(reruns), "unexpected second start")
         if restart:

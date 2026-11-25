@@ -7070,6 +7070,9 @@ class DeskTest(DeskCase):
                 self.assertEqual(other["state"], "cancelled" if kind == "recovery" else "done")
                 if kind != "recovery":
                     self.assertEqual(other["merge_check_result" if kind == "merge check" else "check"]["exit"], 8)
+                why = processes_refused() if kind == "check" else ""
+                if why:  # unpatched, this tick looks for a check an earlier server may have started (Dispatcher.check)
+                    skip_in_sandbox(self, why, *NEED_PROCESSES)
                 d.tick()
                 self.assertEqual(self.desk.meta(ids[0])["state"], "cancelled" if kind == "recovery" else "done")
 
@@ -10951,6 +10954,9 @@ class DeskTest(DeskCase):
         s["lanes"]["a"]["check"] = f"echo $$ > {pidfile}; sleep 30"
         self.assertEqual(self.desk.save_settings(s), [])
         tid = self.desk.new_task("Add hello.txt")
+        why = processes_refused()
+        if why:  # a tick looks for a check an earlier server may have started (Dispatcher.check) before it starts one
+            skip_in_sandbox(self, why, *NEED_PROCESSES)
         d, end = Dispatcher(self.desk), time.time() + 20
         while not (pidfile.exists() and pidfile.read_text()) and time.time() < end:
             d.tick()
@@ -14433,6 +14439,18 @@ class ProcessSkipTest(unittest.TestCase):
         processes_refused.cache_clear()
         with self.looking(False):
             self.assertEqual(processes_refused(), "")
+
+    def test_a_refusal_a_patch_gave_is_not_kept_once_the_patch_ends(self):
+        from hansa import run
+        text = f"no real look says this {uuid.uuid4().hex}"
+
+        def look(*args, **kwargs):
+            raise run.CannotLook(text)
+        processes_refused.cache_clear()
+        with unittest.mock.patch.object(run, "pids_with_arg", look):
+            self.assertIn(text, processes_refused())  # the first answer, under the patch
+        self.addCleanup(processes_refused.cache_clear)  # the real look's answer is not this test's to keep
+        self.assertNotIn(text, processes_refused())  # refused here too, or not on CI, but never for the patch's reason
 
     def test_another_error_is_not_taken_for_a_sandbox(self):
         from hansa import run

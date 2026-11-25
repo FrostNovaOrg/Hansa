@@ -123,18 +123,32 @@ def unix_sockets_refused() -> str:
 NEED_UNIX_SOCKETS = ("HANSA_TESTS_NEED_UNIX_SOCKETS", "Unix sockets must work")
 
 
-@functools.lru_cache(maxsize=None)
+from hansa import run as _run  # noqa: E402
+_kept_refusal = []  # [(the look that answered, its answer)], or empty: probe afresh
+
+
 def processes_refused() -> str:
-    """Why this process cannot read the process list the way hansa reads it here, or "" where it can; probed once.
+    """Why this process cannot read the process list the way hansa reads it here, or "" where it can.
     It looks, as hansa does (run.pids_with_arg), for a word no process has, through every process of this
     account: macOS's sandbox lets a command read the arguments of only the processes it started itself, and
-    a Linux sandbox may hide /proc. Only hansa's own CannotLook counts; any other error is raised."""
-    from hansa import run
+    a Linux sandbox may hide /proc. Only hansa's own CannotLook counts; any other error is raised.
+    hansa's own look is probed once and its answer kept for the rest of the process. A test that patches
+    run.pids_with_arg (to raise CannotLook, say) gets that patch's answer only while the same patch is in
+    place: once it ends, the next call looks again, so a patch's refusal never stands for the real list.
+    processes_refused.cache_clear() drops the kept answer."""
+    look = _run.pids_with_arg
+    if _kept_refusal and _kept_refusal[0][0] is look:
+        return _kept_refusal[0][1]
     try:
-        run.pids_with_arg(f"hansa-tests-no-process-has-this-{os.getpid()}-{time.time_ns()}")
-    except run.CannotLook as e:
-        return f"cannot read the process list here ({e}; a sandbox refuses to)"
-    return ""
+        look(f"hansa-tests-no-process-has-this-{os.getpid()}-{time.time_ns()}")
+        why = ""
+    except _run.CannotLook as e:
+        why = f"cannot read the process list here ({e}; a sandbox refuses to)"
+    _kept_refusal[:] = [(look, why)]
+    return why
+
+
+processes_refused.cache_clear = _kept_refusal.clear
 
 
 # A waiting helper whose desk shows hansa failing to look for a task's or a release's process (lookup_failing):
