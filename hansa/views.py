@@ -1550,8 +1550,8 @@ def limit_wait(desk: Desk, m: dict) -> str:
     st = desk.provider_state().get(last["provider"]) or {}
     used = "used a try" if attempt_used_try(last) else "used no try"
     if st.get("model_since") and not st.get("credit_since"):
-        codex = (provider_entry(desk.settings(), last["provider"]) or {}).get("kind") == "codex"
-        return f"{last['provider']}: {model_text(st['model_unknown'], codex=codex)}; that return {used}"
+        kind = (provider_entry(desk.settings(), last["provider"]) or {}).get("kind", "")
+        return f"{last['provider']}: {model_text(st['model_unknown'], kind=kind)}; that return {used}"
     if st.get("credit_since"):
         return (f"{last['provider']}: {credit_text(st)}; it starts when a provider of its lane is ready. "
                 f"That return {used}. More: hansa help provider-limits")

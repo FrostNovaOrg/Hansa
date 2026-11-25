@@ -743,6 +743,71 @@ class PageTest(DeskCase):
             self.assertIn("1 of 1 running" if language == "en" else "1/1", text)
             self.assertIn("hansa concurrency", text)
 
+    def test_waiting_line_of_a_resting_provider_says_its_reason_once_and_login_advice_only_for_login(self):
+        """The page's waiting reason `rest`, for each way a provider rests: the reason once, and the login or key
+        named only for a login or key rest (and, as before, for an old record that does not say why it rests)."""
+        from hansa import rests, run
+        s = self.desk.settings()
+        s["providers"]["compat"] = {"kind": "compatible", "model": "compat-model", "effort": "",
+                                    "base_url": "https://example.invalid"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.desk.write_key("compat", "sk-rest-line", by="page")
+        until = time.time() + 3600
+        # (provider, how it rests, its reason in each language, whether the line names the login or key)
+        rows = [("claude", dict(kind="login", reason="not logged in (HTTP 401)"),
+                 ("not logged in", "尚未登录"), True),
+                ("compat", dict(kind="key", reason="key rejected (HTTP 401)"), ("key rejected", "密钥被拒绝"), True),
+                ("claude", dict(kind="quota", reason="out of quota (HTTP 429)", how="reset"),
+                 ("out of quota", "out of quota"), False),
+                ("claude", dict(kind="quota", reason="out of quota (HTTP 429)", how="fixed", minutes=30),
+                 ("out of quota", "out of quota"), False),
+                ("claude", dict(kind="shared", reason="another desk found the usage limit", how="shared"),
+                 ("another desk found the usage limit", "另一个工作台发现了用量上限"), False)]
+        for name, rest, (en, zh), login in rows:
+            with self.subTest(rest=rest):
+                self.desk.set_provider_state(name, **rests.ended_fields())
+                rests.start_rest(self.desk, name, rest["kind"], rest["reason"], until=until,
+                                 minutes=rest.get("minutes"), how=rest.get("how"),
+                                 **({"shared_rest": True} if rest["kind"] == "shared" else {}))
+                lines = self.rest_waiting_lines(name)
+                for language, line in lines.items():
+                    reason = en if language == "en" else zh
+                    self.assertEqual(line.count(reason), 1, line)
+                    self.assertEqual(any(w in line for w in (("log in", "login", "key") if language == "en" else ("登录", "密钥"))),
+                                     login, line)
+                if rest["kind"] == "login":
+                    self.assertIn("log in with", lines["en"])
+                if rest["kind"] == "key":
+                    self.assertIn("saving a new key", lines["en"])
+                    self.assertIn("保存新密钥", lines["zh"])
+                if rest.get("how") == "shared":
+                    self.assertNotIn("another desk", lines["zh"])
+        # A record from before hansa kept why a provider rests (no rest_kind) keeps its advice, as accepted.
+        write_json(self.desk.state_dir / "providers.json", {"claude": {"cool_until": until,
+                                                                       "reason": "out of quota (HTTP 429)"}})
+        lines = self.rest_waiting_lines("claude")
+        self.assertIn("fix the login or key, then run hansa ping claude", lines["en"])
+        self.assertIn("修复登录或密钥后运行 hansa ping claude", lines["zh"])
+
+    def rest_waiting_lines(self, name) -> dict:
+        """The waiting line the page shows, in each language, for a task whose lane has only this provider."""
+        from hansa import run
+        s = self.desk.settings()
+        s["lanes"]["a"]["providers"] = [name]
+        self.assertEqual(self.desk.save_settings(s), [])
+        tid = self.desk.new_task("Rest row")
+        detail = run.waiting_detail(self.desk, self.desk.settings(), self.desk.meta(tid), set())
+        [reason] = detail["waiting_values"]["reasons"][0]["values"]["providers"]
+        self.assertEqual(reason["code"], "rest", detail)
+        self.desk.update(tid, state="cancelled")
+        st = self.picture_status()
+        st["queued"].append({"id": tid, "title": "Rest row", "lane": "a", **detail})
+        lines = {}
+        for language, [page] in self.picture_pages(st):
+            [table] = [t for t in page["tables"] if "Rest row" in t]
+            lines[language] = table.split("Rest row", 1)[1]
+        return lines
+
     def test_web_refuses_unavailable_settings_without_writing_them(self):
         saved = self.desk.settings()
         headers = {"Authorization": "Bearer " + self.desk.web_token(), "X-Hansa": "1"}

@@ -4440,8 +4440,8 @@ def public_settings(desk: Desk) -> dict:
                                          if n in s["providers"] and st.get("credit_since")},
             "provider_credit": {n: credit_text(st) for n, st in desk.provider_state().items()
                                 if n in s["providers"] and st.get("credit_since")},
-            "provider_model_messages": {n: provider(model_text(st["model_unknown"], codex=connected_providers(s)[n].get("kind") == "codex"),
-                                                    st, n, codex=connected_providers(s)[n].get("kind") == "codex")
+            "provider_model_messages": {n: provider(model_text(st["model_unknown"], kind=connected_providers(s)[n].get("kind", "")),
+                                                    st, n, kind=connected_providers(s)[n].get("kind", ""))
                                         for n, st in desk.provider_state().items()
                                         if n in s["providers"] and st.get("model_since") and not st.get("credit_since")},
             "deny_skipped": not_kept, "deny_stops": stops, "no_read_stop": stop_text(stops),

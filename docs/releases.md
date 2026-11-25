@@ -815,7 +815,8 @@ including for the same reason.
 ### Unknown-model and credit alerts
 
 An unknown-model rest sends an urgent `model` alert naming the provider and model, asking you to change
-its model in settings for a Codex provider, or its model or key on the page (**Settings, Providers**) for other kinds.
+its model in settings for a Codex provider, its model on the page (**Settings, Providers**) for a subscription
+provider (it has a login, not a key), or its model or key there for a compatible endpoint.
 Like a `credit` alert, it stays queued if the rest
 ends before delivery, and sends only from the desk that records the event; importing an account's shared
 credit rest sends no extra alert. Unknown-model rests themselves stay local to the desk. With no alert

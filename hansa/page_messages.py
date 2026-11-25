@@ -57,7 +57,7 @@ PATTERNS = [
     ("provider_overloaded", r"the provider was overloaded \((?P<said>.*)\)"),
     ("provider_server", r"the provider had a server error \((?P<said>.*)\)"),
     ("provider_network", r"the connection to the provider failed \((?P<said>.*)\)"),
-    ("provider_model", r"the provider does not know model (?P<model>.+); rests until a check answers or the principal changes its model or key on the page \(Settings, Providers\)"),
+    ("provider_model", r"the provider does not know model (?P<model>.+); rests until a check answers or the principal changes (?P<change>its model in settings|its model on the page \(Settings, Providers\)|its model or key on the page \(Settings, Providers\))"),
     ("release_limit", r"stopped at (?P<whose>the lane's|target (?P<target>.+)'s) time limit \((?P<minutes>[\d.]+) min\)"),
 ]
 PREFIXES = {
@@ -93,6 +93,10 @@ def describe(text: str, *, codex: bool = False) -> dict:
                 values["alerts_off"] = "alerts are off" in values["told"]
                 if code == "coordinator_principal":
                     values["principal_zh"] = principal_turn_text(values["error"], values["at"], zh=True)
+            if code == "provider_model":  # the remedy follows the provider's kind (run.model_change_text)
+                from .run import MODEL_CHANGES
+                change = values.pop("change")
+                values = model_values(values["model"], next(k for k, v in MODEL_CHANGES.items() if v == change))
             if code == "coordinator_review":
                 values["tasks"] = [dict(task=m[1], minutes=m[2]) for m in re.finditer(r"(t\d+) for (\d+) min", values["tasks"])]
             return message(code, text, **values)
@@ -103,20 +107,29 @@ def annotate(record: dict, fields=("error", "why"), *, codex: bool = False) -> d
     return {**record, **{key + "_message": describe(record[key], codex=codex) for key in fields if record.get(key)}}
 
 
-def provider(text: str, state: dict, name: str, *, codex: bool = False, entry: dict | None = None) -> dict:
+def model_values(model: str, kind: str) -> dict:
+    """What the page says of an unknown model: the provider's kind (codex, subscription, compatible) decides
+    where its model is changed, and whether a key may be the cause."""
+    kind = kind if kind in ("codex", "subscription") else "compatible"
+    return dict(model=model, kind=kind, codex=kind == "codex", key=kind == "compatible")
+
+
+def provider(text: str, state: dict, name: str, *, codex: bool = False, entry: dict | None = None,
+             kind: str = "") -> dict:
     """The rest's timestamps and policy are already recorded, so do not parse its sentence.
     The entry supplies the configured login command for records with a saved kind."""
     import time
     from .rests import rest_kind
 
-    codex = codex or (entry or {}).get("kind") == "codex"
+    pkind = kind or (entry or {}).get("kind", "") or ("codex" if codex else "")  # the provider's kind
+    codex = codex or pkind == "codex"
     reason = state.get("reason", "")
     values = {"provider": name, "reason": describe(reason, codex=codex)}
     if state.get("credit_since"):
         return message("provider_credit", text, since=state["credit_since"], shared=bool(state.get("shared_rest")),
                        plan=state.get("credit_plan") or "")
     if state.get("model_since"):
-        return message("provider_model", text, model=state["model_unknown"], codex=codex)
+        return message("provider_model", text, **model_values(state["model_unknown"], pkind))
     simple = describe(text)
     if not text or simple["code"] in ("missing_provider", "no_endpoint", "no_key"):
         return simple

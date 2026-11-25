@@ -457,11 +457,13 @@ def from_event(desk: Desk, kind: str, fields: dict) -> None:
         from .run import model_change_text
         at = time.strftime('%H:%M', time.localtime(fields.get("since") or time.time()))
         provider, model = fields.get("provider"), fields.get("model")
-        codex = (provider_entry(desk.settings(), provider) or {}).get("kind") == "codex"
+        pkind = (provider_entry(desk.settings(), provider) or {}).get("kind", "")
         add(desk, "model", f"provider {provider}: it does not know model {model}; resting since {at} "
-                          f"· next: change {model_change_text(codex=codex)}",
+                          f"· next: change {model_change_text(pkind)}",
             zh=f"服务商 {provider}：不认识模型 {model}，自 {at} 起休息 "
-               + ("· 下一步：在设置中更改它的模型" if codex else "· 下一步：在网页上更改它的模型或密钥（设置 → 服务商）"))
+               + {"codex": "· 下一步：在设置中更改它的模型",
+                  "subscription": "· 下一步：在网页上更改它的模型（设置 → 服务商）"}.get(
+                   pkind, "· 下一步：在网页上更改它的模型或密钥（设置 → 服务商）"))
     elif kind == "sandbox_held" and fields.get("alert"):  # once for each lane and reason until cleared (run.hold)
         from .run import sandbox_held_text
         held = {**fields, "kind": fields.get("run")}
