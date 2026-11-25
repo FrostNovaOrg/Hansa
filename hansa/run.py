@@ -5591,7 +5591,10 @@ def resume(desk: Desk, tid: str):
     remaining = max(0, int((meta["started"] + 60 * lane.get("timeout_min", LANE_TIMEOUT_MIN) - now()) // 60))
     note = RESUME_NOTE.format(left="; ".join(left), bash_ms=60000 * bash_minutes(lane), bash_min=bash_minutes(lane),
                               remaining=remaining)
-    env = worker_env(desk, tid, lane_name, lane, pname, p, tmp, wt)
+    with desk.lock():  # pair the resumed run's stamp with the key read for its environment, as start does
+        stamp = provider_stamp(desk, pname, p)
+        provider_variables = provider_env(desk, pname, p)
+    env = worker_env(desk, tid, lane_name, lane, pname, p, tmp, wt, provider_variables=provider_variables)
     with desk.lock():  # a cancel or another end lands before this (no resume, its logs as they are) or after it
         now_meta = desk.meta(tid)
         if now_meta.get("cancel") or now_meta.get("resumed") or now_meta.get("timed_out") or now_meta.get("wrap_up") \
@@ -5600,7 +5603,7 @@ def resume(desk: Desk, tid: str):
         desk.update(tid, resumed={"at": now(), "left": [desk.redact(x) for x in left],
                                   "rows": len(_rows(home, sid) or []),
                                   "usage": run_usage(desk, tid, meta, run, home, sid),
-                                  "turns": run.get("num_turns")})
+                                  "turns": run.get("num_turns")}, provider_stamp=stamp)
         with tempfile.TemporaryFile() as stdin, open(raw / "run.json", "wb") as out, open(raw / "run.err", "ab") as err:
             stdin.write(note.encode("utf-8"))
             stdin.seek(0)
@@ -5671,7 +5674,10 @@ def wrap_up(desk: Desk, tid: str):
         stopped = read_detail(desk, tid, "usage", {}, usage_from_record, home, sid, resumed.get("rows", 0))
         if resumed:
             stopped = add_usage(resumed.get("usage") or {}, stopped)
-    env = worker_env(desk, tid, lane_name, lane, pname, p, tmp, wt, bench_ok=False)
+    with desk.lock():  # pair the continuation's stamp with the key read for its environment, as start does
+        stamp = provider_stamp(desk, pname, p)
+        provider_variables = provider_env(desk, pname, p)
+    env = worker_env(desk, tid, lane_name, lane, pname, p, tmp, wt, bench_ok=False, provider_variables=provider_variables)
     with desk.lock():  # a cancel or another end lands before this (ended as at the ceiling) or after it (cancelled)
         now_meta = desk.meta(tid)
         if now_meta.get("cancel") or now_meta.get("wrap_up") or not (now_meta.get("timed_out") or at_turns) \
@@ -5680,7 +5686,7 @@ def wrap_up(desk: Desk, tid: str):
         desk.update(tid, wrap_up={"at": now(), "limit_min": None if at_turns else limit,
                                   **({"limit_turns": turns} if at_turns else {}),
                                   "rows": len(_rows(home, sid) or []),
-                                  "usage": stopped, "late": False, "wrote": False})
+                                  "usage": stopped, "late": False, "wrote": False}, provider_stamp=stamp)
         with tempfile.TemporaryFile() as stdin, open(raw / "run.json", "wb") as out, open(raw / "run.err", "ab") as err:
             stdin.write(note.encode("utf-8"))
             stdin.seek(0)

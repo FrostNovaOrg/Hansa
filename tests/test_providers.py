@@ -2348,6 +2348,102 @@ class ProviderTest(DeskCase):
         self.assertEqual(run.finish(self.desk, tid, 0)["state"], "done")
         self.assertEqual(self.desk.provider_state(), before)
 
+    def test_an_old_credit_result_does_not_rest_a_replacement_key(self):
+        tid = self.provider_result_run(env={"FAKE_NET": f"402:1:{self.tmp / 'starts'}", "FAKE_NET_NO_COMMIT": "1"})
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_stale_provider_result(tid, "kimi", "credit", attempt_kind="credit", tries=0)
+
+    def test_an_old_lost_login_does_not_rest_a_replacement_key(self):
+        tid = self.provider_result_run(env={"FAKE_NOLOGIN_ON_COMPAT": "1"})
+        self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_stale_provider_result(tid, "kimi", "not logged in", attempt_kind="login", tries=0)
+
+    def test_an_old_key_rejection_does_not_rest_an_entry_whose_base_endpoint_changed(self):
+        tid = self.provider_result_run(provider="kimi-two")
+        s = self.desk.settings()
+        s["providers"]["kimi"]["base_url"] = "https://replacement.example.test/anthropic"
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assert_stale_provider_result(tid, "kimi-two", "key rejected")
+
+    # A resumed run (run.resume) and a continuation after a ceiling (run.wrap_up) are judged against the key and
+    # settings they ran with: each records its own provider_stamp, taken with its environment.
+    # | a key saved after start, before resume; the resumed run's key rejected | ..._saved_before_the_resume_rests_... |
+    # | a key saved after the resume started; its key rejected                 | ..._saved_after_the_resume_started_... |
+    # | no key change; the resumed run's key rejected                          | test_a_resumed_runs_key_rejection_rests_an_unchanged_provider |
+    # | a record without a stamp                                                | ..._resumed_run_without_a_stamp_... |
+    # | a key saved after start, before wrap_up; it ends well                   | ..._counts_for_the_key_saved_before_it |
+    # | a key saved after wrap_up started; it ends well                         | ..._does_not_count_for_a_key_saved_after_it_started |
+
+    def resumed_result_run(self, *, between=None, after=None, env=None):
+        """A run on kimi that ends well with background work left, resumed (the stand-in's resumed call has its key
+        rejected); between(): after the first run, before the resume; after(): once the resumed run has ended."""
+        from hansa import run
+        tid = self.provider_result_run(env={"FAKE_TRANSCRIPT": "bg-cmd", "FAKE_BADKEY_ON_RESUME": "1", **(env or {})},
+                                       code=0)
+        if between:
+            between(tid)
+        proc = run.resume(self.desk, tid)
+        self.assertIsNotNone(proc, self.desk.meta(tid))
+        self.assertEqual(proc.wait(timeout=60), 1)
+        self.assertTrue(self.desk.meta(tid)["resumed"])
+        if after:
+            after(tid)
+        return tid
+
+    def test_a_resumed_runs_key_rejection_rests_a_provider_whose_key_was_saved_before_the_resume(self):
+        tid = self.resumed_result_run(between=lambda t: self.desk.write_key("kimi", "sk-kimi-replacement"))
+        self.assert_provider_rests_after_rejection(tid)
+
+    def test_a_resumed_runs_key_rejection_does_not_rest_a_key_saved_after_the_resume_started(self):
+        tid = self.resumed_result_run(after=lambda t: self.desk.write_key("kimi", "sk-kimi-replacement"))
+        self.assert_stale_provider_result(tid, "kimi", "key rejected")
+
+    def test_a_resumed_runs_key_rejection_rests_an_unchanged_provider(self):
+        self.assert_provider_rests_after_rejection(self.resumed_result_run())
+
+    def test_key_rejection_from_a_resumed_run_without_a_stamp_still_rests_the_provider(self):
+        def unstamped(tid):
+            meta = self.desk.meta(tid)
+            meta.pop("provider_stamp", None)
+            write_json(self.desk.tasks_dir / tid / "meta.json", meta)
+            self.desk.write_key("kimi", "sk-kimi-replacement")
+        self.assert_provider_rests_after_rejection(self.resumed_result_run(after=unstamped))
+
+    def wrapped_up_run(self, *, between=None, after=None):
+        """A run on kimi stopped at its ceiling of turns, continued once (run.wrap_up), the continuation ending well,
+        then finished; between(): before the continuation; after(): once it has ended. Its meta."""
+        from hansa import run
+        tid = self.provider_result_run(env={"FAKE_STOP_AT_TURNS": "1"})
+        if between:
+            between(tid)
+        proc = run.wrap_up(self.desk, tid)
+        self.assertIsNotNone(proc, self.desk.meta(tid))
+        self.assertEqual(proc.wait(timeout=60), 0)
+        if after:
+            after(tid)
+        m = run.finish(self.desk, tid, 0)
+        self.assertTrue(m["wrap_up"]["wrote"], m)
+        return m
+
+    def test_a_continuation_after_the_ceiling_counts_for_the_key_saved_before_it(self):
+        def replaced(tid):
+            self.desk.write_key("kimi", "sk-kimi-replacement")
+            self.desk.set_provider_state("kimi", quota_probe_ok=time.time(), rest_notice_reason="out of quota")
+        self.wrapped_up_run(between=replaced)
+        st = self.desk.provider_state()["kimi"]
+        self.assertGreaterEqual(st.get("quota_probe_used", 0), st["quota_probe_ok"])
+        self.assertEqual(st.get("rest_notice_reason"), "")
+
+    def test_a_continuation_after_the_ceiling_does_not_count_for_a_key_saved_after_it_started(self):
+        before = {}
+
+        def replaced(tid):
+            self.desk.write_key("kimi", "sk-kimi-replacement")
+            self.desk.set_provider_state("kimi", quota_probe_ok=time.time(), rest_notice_reason="out of quota")
+            before.update(self.desk.provider_state())
+        self.wrapped_up_run(after=replaced)
+        self.assertEqual(self.desk.provider_state(), before)
+
     def test_not_logged_in_rests_provider_until_a_check_answers(self):
         from hansa import run
         s = self.desk.settings()

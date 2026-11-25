@@ -479,6 +479,10 @@ if "--resume" in sys.argv:  # hansa resuming a run that left background work: it
         open(os.environ["FAKE_RESUMED"], "a").write(json.dumps({"prompt": prompt, "argv": sys.argv, "leftover_alive": left,
             "env": {k: os.environ.get(k) for k in ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "HANSA_TASK",
                                                    "HANSA_RUN", "CLAUDE_CODE_ENABLE_TASKS")}}) + "\n")
+    if os.environ.get("FAKE_BADKEY_ON_RESUME") and os.environ.get("ANTHROPIC_BASE_URL"):  # the resumed call's key
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 401,  # rejected
+                          "result": "API Error: 401 authentication_error", "session_id": sid, "num_turns": 1}))
+        sys.exit(1)
     if os.environ.get("FAKE_RESUME_FAIL"):  # the resumed call ends on an error: a limit, or a program that refuses
         if os.environ.get("FAKE_RESUME_FAIL_ROWS"):  # after it wrote a reply to the record, as a real call can
             with open(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-work", sid + ".jsonl"), "a") as f:
