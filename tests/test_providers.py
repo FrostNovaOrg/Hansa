@@ -2858,7 +2858,7 @@ class ProviderTest(DeskCase):
                 self.assertEqual((provider["code"], provider["text"]), (waiting_code, problem))
                 values = provider["values"]
                 self.assertEqual((values["provider"], values["until"], values["how"], values["minutes"]),
-                                 (name, until or 0, how, minutes))
+                                 (name, until or 0, how if waiting_code == "rest" else None, minutes))
                 if kind in ("login", "key"):
                     self.assertEqual(values["problem_message"], message)
 
@@ -2945,8 +2945,7 @@ class ProviderTest(DeskCase):
                                 else:
                                     self.assertEqual((state["cool_until"], state["reason"], state["rest_kind"]),
                                                      (0, "", ""))
-                                    if action != "check" or name == peer:
-                                        self.assertEqual((state["rest_how"], state["rest_minutes"]), ("", None))
+                                    self.assertEqual((state["rest_how"], state["rest_minutes"]), ("", None))
                                     if kind == "credit":
                                         self.assertEqual((state["credit_since"], state["credit_plan"]), (0, ""))
                                     if kind == "model":
@@ -2957,6 +2956,21 @@ class ProviderTest(DeskCase):
                                 self.assertEqual({k: state[k] for k in rest}, rest)
                     if action == "shared usage clear":
                         self.assertEqual(read_json(path), {owner: rest, peer: rest})
+
+        with self.subTest(action="new key", kind="credit and model on the peer"):
+            rests.rests_file().unlink(missing_ok=True)
+            if desk.read_key(owner) != key:
+                desk.write_key(owner, key)
+            both = {"cool_since": at, "cool_until": 0, "reason": run.CREDIT_LOW, "rest_kind": "credit",
+                    "rest_how": "credit", "rest_minutes": None, "credit_since": at, "credit_plan": "plan required",
+                    "model_since": at, "model_unknown": "k2"}
+            write_json(path, {owner: {}, peer: both})
+            desk.write_key(owner, "sk-kimi-replacement-key", by="page")
+            state = desk.provider_state()[peer]
+            self.assertEqual((state["credit_since"], state["credit_plan"]), (0, ""))
+            self.assertEqual((state["model_since"], state["model_unknown"]), (at, "k2"))
+            problem = run.provider_problem(desk, desk.settings(), peer)
+            self.assertIn("does not know model", problem)
 
     def test_auth_rest_readers_prefer_the_saved_kind_and_accept_old_records(self):
         from hansa import run
@@ -3111,6 +3125,43 @@ class ProviderTest(DeskCase):
                 self.assertIn(f"{tid} queued: {why}\n", out)
                 self.assertIn("no task finished in 0 min", out)
                 self.assertIn(why, views.status_text(status))
+
+    def test_waiting_values_give_rest_minutes_and_how_only_to_a_rest(self):
+        held = cli.hold_server_lock(self.desk)
+        self.addCleanup(held.close)
+        self.round_at(0)
+        s = self.desk.settings()
+        s["providers"]["mimo"] = {"kind": "compatible", "model": "mimo-x", "effort": "",
+                                  "base_url": "https://example.invalid"}
+        s["lanes"]["a"]["providers"] = ["mimo"]
+        self.assertEqual(self.desk.save_settings(s), [])
+        tid = self.desk.new_task("Waiting for mimo", lane="a")
+        old = {"rest_how": "fixed", "rest_minutes": 30}
+        for case, key, extra, code, wanted in (
+                ("no key with an old rest record", False, {}, "no_key", (None, None)),
+                ("a fixed rest", True, {"cool_until": time.time() + 1800, "reason": "usage limit",
+                                        "rest_kind": "fixed"}, "rest", ("fixed", 30))):
+            with self.subTest(case=case):
+                if key:
+                    self.desk.write_key("mimo", "sk-mimo-test-key")
+                write_json(self.desk.state_dir / "providers.json", {"mimo": {**old, **extra}})
+                [waiting] = [m for m in views.status(self.desk)["queued"] if m["id"] == tid]
+                found = []
+
+                def walk(node):
+                    if isinstance(node, dict):
+                        if node.get("values", {}).get("provider") == "mimo":
+                            found.append(node)
+                        for value in node.values():
+                            walk(value)
+                    elif isinstance(node, list):
+                        for value in node:
+                            walk(value)
+
+                walk(waiting["waiting_values"])
+                [detail] = found
+                self.assertEqual(detail["code"], code)
+                self.assertEqual((detail["values"]["how"], detail["values"]["minutes"]), wanted)
 
     def test_wait_provider_rest_does_not_end_wait(self):
         from hansa import run

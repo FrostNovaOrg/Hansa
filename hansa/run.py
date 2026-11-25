@@ -9603,8 +9603,8 @@ def waiting_detail(desk: Desk, s: dict, m: dict, busy: set, looks: dict | None =
                         else "rest" if st.get("cool_until", 0) > time.time()
                         else "unreachable" if st.get("unreachable_since") else "unknown"))
             detail = reason(code, problem, provider=p, since=st.get("credit_since") or st.get("unreachable_since"),
-                            until=st.get("cool_until"), minutes=st.get("rest_minutes"),
-                            how=st.get("rest_how"), **({"model": st["model_unknown"], "kind": (provider_entry(s, p) or {}).get("kind", "")}
+                            until=st.get("cool_until"), minutes=st.get("rest_minutes") if code == "rest" else None,
+                            how=st.get("rest_how") if code == "rest" else None, **({"model": st["model_unknown"], "kind": (provider_entry(s, p) or {}).get("kind", "")}
                                                         if code == "model" else {}),
                             **({"plan": st["credit_plan"]} if code == "credit" and st.get("credit_plan") else {}),
                             why=(st.get("unreachable_reason") if code == "unreachable" else st.get("reason")) or "")
@@ -9725,13 +9725,11 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
                                                 {"reason": detail, "rest_kind": "login"}, name, entry=p)
         desk.set_provider_state(name, check=result)
         if ok and not st.get("credit_since"):
-            from .rests import record
+            from .rests import end_rest, record
             probe_ok = time.time() if quota_probe else 0
             checked_rest = record(desk, name, checked=True, quota_probe_ok=probe_ok)
-            desk.set_provider_state(name, cool_until=0, quota_checked=checked_rest, reason="", rest_kind="",
-                                    model_since=0, model_unknown="",
-                                    unreachable_since=0, unreachable_reason="", quota_probe_ok=probe_ok,
-                                    quota_probe_blocked=False)
+            end_rest(desk, name, model=True, quota_checked=checked_rest, unreachable_since=0, unreachable_reason="",
+                     quota_probe_ok=probe_ok, quota_probe_blocked=False)
             clear_login_rests(desk, s, name)
         elif kind and not quota_probe:
             desk.set_provider_state(name, unreachable_since=0, unreachable_reason="")
