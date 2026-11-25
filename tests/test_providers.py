@@ -91,6 +91,123 @@ class ProviderTest(DeskCase):
         self.assertIn("net [key of fixture]", explain)
         self.assertIn("limit [key of fixture]", explain)
 
+    def test_a_saved_key_with_a_backslash_or_a_quote_is_taken_out_of_the_stored_json(self):
+        tid = self.desk.new_task("A task whose record holds a later key")
+        self.desk.write_key("fixture", "sk-earlier-0001")  # a save also records the saved provider's ended rests: once
+        self.desk.write_key("fixture", "")
+        files = {"providers.json": self.desk.state_dir / "providers.json", "meta.json": self.desk.tasks_dir / tid / "meta.json",
+                 "asks.json": self.desk.asks_path}
+        for n, key in enumerate(("sk-back\\slash-0002", 'sk-in"quote-0003', 'sk-both\\"-and-0004', "sk-plain-0005",
+                                 "sk-ünïcode-0006")):
+            escaped = json.dumps(key)[1:-1]
+            marker = "[key of fixture]"
+            for where, path in files.items():
+                for form in ("value", "name"):
+                    with self.subTest(key=key, file=where, held_as=form):
+                        if form == "value":  # in a value, at any depth; the file's other strings are kept as they are
+                            held = {"said": f"net {key} {n}", "deep": [{"in": [f"x{key}y"]}], "other": "kept \\ \""}
+                        else:  # an object's name
+                            held = {key: 1, "other": "kept"}
+                        if where == "providers.json":
+                            self.desk.set_provider_state("claude", check={"ok": False, "detail": f"said {key}", "at": 2},
+                                                         held=held)
+                        elif where == "meta.json":
+                            self.desk.update(tid, error=f"failed: {key}", held=held)
+                        else:
+                            write_json(path, [{"id": 1, "text": f"do {key}", "held": held}])
+                        before = read_json(path)
+                        self.desk.write_key("fixture", key)
+                        text = path.read_text(encoding="utf-8")
+                        for shown in (key, escaped):
+                            self.assertNotIn(shown, text)
+                        self.assertIn(marker, text)
+                        self.assertEqual(json.loads(text), json.loads(json.dumps(before).replace(json.dumps(key)[1:-1], marker)))
+                        for output in (self.hansa("status"), self.hansa("explain", "provider", "claude"),
+                                       self.hansa("show", tid)):
+                            for shown in (key, escaped):
+                                self.assertNotIn(shown, output)
+                        if where == "providers.json":
+                            self.assertIn(marker, self.hansa("explain", "provider", "claude"))
+                        self.desk.write_key("fixture", "")
+        # a backslash then an escape letter: the file's text spells the key where a string holds a control character
+        # (here a real backspace), but no string holds the key: not named, not rewritten
+        key = "sk-x\\bab-0010"
+        for where, path in files.items():
+            with self.subTest(key=key, file=where, held_as="control character, no key"):
+                look_alike = {"said": "sk-x\bab-0010", "sk-x\bab-0010": 1}
+                if where == "providers.json":
+                    self.desk.set_provider_state("claude", check={"ok": False, "detail": "said nothing", "at": 2},
+                                                 held=look_alike)
+                elif where == "meta.json":
+                    self.desk.update(tid, error="failed", held=look_alike)
+                else:
+                    write_json(path, [{"id": 1, "text": "do it", "held": look_alike}])
+                before = path.read_bytes()
+                self.assertIn(key, before.decode())  # the text alone would say it holds the key
+                self.desk.write_key("fixture", key)  # no KeyScrubError
+                self.assertEqual(path.read_bytes(), before)
+                self.desk.write_key("fixture", "")
+
+    def test_a_reason_given_to_rest_provider_is_redacted_where_it_is_stored(self):
+        from hansa import run
+        from hansa.rests import end_rest
+        secret = "sk-saved-before-rest-0012"
+        self.desk.write_key("fixture", secret)  # after the caller made the reason, before the rest is stored
+        for kind in ("key", "login", "quota"):
+            with self.subTest(kind=kind):
+                run.rest_provider(self.desk, self.desk.settings(), "claude", kind, f"refused: {secret}")
+                stored = (self.desk.state_dir / "providers.json").read_text()
+                explain = self.hansa("explain", "provider", "claude")
+                for where, text in (("providers.json", stored), ("explain", explain)):
+                    self.assertNotIn(secret, text, where)
+                    self.assertIn("refused: [key of fixture]", text, where)
+                end_rest(self.desk, "claude")
+
+    def test_a_key_the_200_character_cut_would_divide_is_redacted_before_the_cut(self):
+        from hansa import run
+        key = "sk-divided-by-the-cut-0011-fixture-tail"
+        self.desk.write_key("fixture", key)
+        parts = {key[i:i + 8] for i in range(len(key) - 7)}
+        for how in ("answer", "exception"):
+            with self.subTest(how=how):
+                text = "x" * 185 + " " + key + " and more"  # begins before character 200, ends after it
+
+                def answer(argv, **kwargs):
+                    if how == "exception":
+                        raise OSError(text)
+                    return subprocess.CompletedProcess(argv, 1, "", text)
+                with unittest.mock.patch.object(run.subprocess, "run", answer):
+                    r = run.check_provider(self.desk, "claude")
+                stored = self.desk.provider_state()["claude"]["check"]["detail"]
+                for where, detail in (("returned", r["detail"]), ("stored", stored)):
+                    self.assertFalse([part for part in parts if part in detail], (where, detail))
+                    self.assertIn("[key of", detail, where)
+
+    def test_a_key_saved_while_a_provider_check_runs_is_taken_out_of_what_it_stores(self):
+        from hansa import run
+        secret = "sk-saved-meanwhile-0008"
+        pending, lock = [], self.desk.lock
+
+        def answer(argv, **kwargs):  # the request answers with the string, which is no key yet
+            pending.append(secret)
+            return subprocess.CompletedProcess(argv, 1, "", f"the endpoint said {secret}")
+
+        def save_first():  # after the request ended, before the check takes the lock: the string is saved as a key
+            while pending:
+                self.desk.write_key("fixture", pending.pop())
+            return lock()
+        with unittest.mock.patch.object(run.subprocess, "run", answer), \
+                unittest.mock.patch.object(self.desk, "lock", save_first):
+            r = run.check_provider(self.desk, "claude")
+        self.assertEqual(pending, [])
+        self.assertEqual(self.desk.read_key("fixture"), secret)
+        stored = (self.desk.state_dir / "providers.json").read_text()
+        explain = self.hansa("explain", "provider", "claude")
+        for where, text in (("returned", r["detail"]), ("providers.json", stored), ("explain", explain)):
+            self.assertNotIn(secret, text, where)
+            self.assertIn("[key of fixture]", text, where)
+        self.assertEqual(r["detail"], "the endpoint said [key of fixture]")
+
     def test_a_push_secret_saved_after_a_provider_check_is_taken_out_of_its_stored_texts(self):
         from hansa.web import _save_settings as save_from_page
         topic = "fixture-later-topic-0004"
