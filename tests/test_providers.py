@@ -53,6 +53,96 @@ class ProviderTest(DeskCase):
             for output in (self.hansa("ping", "claude"), self.hansa("status"), self.hansa("explain", "provider", "claude")):
                 self.assertIn(detail, output)
 
+    def stored_provider_texts(self):
+        """Every place that shows claude's stored provider state: explain provider, status, status --json and the
+        page's status (problem_message and the check's detail_message included)."""
+        page = next(p for p in views.status(self.desk)["providers"] if p["name"] == "claude")
+        return {"explain": self.hansa("explain", "provider", "claude"), "status": self.hansa("status"),
+                "status --json": self.hansa("status", "--json"),
+                "page": json.dumps({k: page.get(k) for k in ("check", "problem", "problem_message")})}
+
+    def test_a_key_saved_after_a_provider_check_is_taken_out_of_its_stored_texts(self):
+        far = time.time() + 3600
+        for name, secret, state, shown_in in (
+                ("check", "sk-later-check-0001", lambda s: dict(check={"ok": False, "detail": f"said {s}", "at": 2}),
+                 ("explain", "status --json", "page")),
+                ("unreachable", "sk-later-unreachable-0002",
+                 lambda s: dict(check={"ok": False, "detail": f"net {s}", "at": 3},
+                                unreachable_since=time.time() - 60, unreachable_reason=f"down {s}"),
+                 ("explain", "status", "status --json", "page")),
+                ("rest", "sk-later-rest-0003",
+                 lambda s: dict(unreachable_since=0, unreachable_reason="", cool_until=far, reason=f"limit {s}",
+                                rest_how="fixed", rest_kind="fixed", rest_minutes=60),
+                 ("explain", "status", "status --json", "page"))):
+            with self.subTest(name):
+                self.desk.set_provider_state("claude", **state(secret))
+                self.desk.write_key("fixture", secret)
+                self.assertNotIn(secret, (self.desk.state_dir / "providers.json").read_text())
+                places = self.stored_provider_texts()
+                for where, text in places.items():
+                    self.assertNotIn(secret, text, where)
+                for where in shown_in:
+                    self.assertIn("[key of fixture]", places[where], where)
+        page = json.loads(self.stored_provider_texts()["page"])
+        self.assertIn("[key of fixture]", page["check"]["detail_message"]["text"])
+        self.assertIn("[key of fixture]", page["problem_message"]["text"])
+        explain = self.hansa("explain", "provider", "claude")
+        self.assertIn("did not answer", explain)
+        self.assertIn("net [key of fixture]", explain)
+        self.assertIn("limit [key of fixture]", explain)
+
+    def test_a_push_secret_saved_after_a_provider_check_is_taken_out_of_its_stored_texts(self):
+        from hansa.web import _save_settings as save_from_page
+        topic = "fixture-later-topic-0004"
+        self.desk.set_provider_state("claude", check={"ok": False, "detail": f"net {topic}", "at": 3},
+                                     unreachable_since=time.time() - 60, unreachable_reason=f"down {topic}")
+        reply = save_from_page(self.desk, {"settings": self.desk.settings(), "alert_push_changes": [
+            {"service": "ntfy", "address": "https://ntfy.sh/" + topic}]})
+        self.assertTrue(reply["ok"], reply)
+        self.assertIn(topic, " ".join(alert_push.keys(self.desk).values()))
+        stored = (self.desk.state_dir / "providers.json").read_text()
+        self.assertNotIn(topic, stored)
+        self.assertIn("[key of push]", stored)
+        for where, text in self.stored_provider_texts().items():
+            self.assertNotIn(topic, text, where)
+            self.assertIn("[key of push]", text, where)
+
+    def test_a_provider_state_without_the_key_is_not_rewritten_and_a_missing_one_is_fine(self):
+        from hansa.desk import write_json as real_write_json
+        path = self.desk.state_dir / "providers.json"
+        self.desk.set_provider_state("claude", check={"ok": False, "detail": "nothing secret", "at": 2})
+        before = path.read_bytes()
+        with unittest.mock.patch("hansa.desk.write_json", wraps=real_write_json) as writer:
+            self.assertEqual(self.desk.scrub("sk-not-in-state-0005", "fixture"), [])  # what a save scrubs with
+        self.assertNotIn(path, [call.args[0] for call in writer.call_args_list])
+        self.assertEqual(path.read_bytes(), before)
+        path.unlink()
+        self.assertEqual(self.desk.scrub("sk-not-in-state-0006", "fixture"), [])
+        self.assertFalse(path.exists())
+        self.desk.write_key("fixture", "sk-not-in-state-0006")
+        self.assertEqual(self.desk.read_key("fixture"), "sk-not-in-state-0006")
+
+    def test_a_provider_state_that_cannot_be_scrubbed_is_named_and_the_key_is_saved(self):
+        from hansa.desk import write_json as real_write_json
+        key = "sk-state-unwritable-0007"
+        path = self.desk.state_dir / "providers.json"
+        self.desk.set_provider_state("claude", check={"ok": False, "detail": f"said {key}", "at": 2})
+
+        def writer(f, *args, **kwargs):
+            if f == path and key not in json.dumps(args):
+                raise OSError(errno.EACCES, "injected write failure")
+            return real_write_json(f, *args, **kwargs)
+
+        with unittest.mock.patch("hansa.desk.write_json", side_effect=writer), \
+                self.assertRaises(ValueError) as raised:
+            self.desk.write_key("fixture", key)
+        said = str(raised.exception)
+        self.assertIn("The key was saved", said)
+        self.assertIn(str(path.relative_to(self.desk.root)), said)
+        self.assertNotIn(key, said)
+        self.assertEqual(self.desk.read_key("fixture"), key)
+        self.assertIn(key, path.read_text())  # still there, so the save says so
+
     # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_a_change_holding_a_stored_key_is_never_merged_and_the_key_is_never_shown(self):
         key = "sk-test-0123456789"
