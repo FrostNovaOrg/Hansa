@@ -576,6 +576,17 @@ def json_text(data) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8", "backslashreplace").decode("utf-8") + "\n"
 
 
+def _replace_in_strings(data, old: str, new: str):
+    """Parsed JSON with `old` replaced by `new` in every string, the names of objects too, at any depth."""
+    if isinstance(data, str):
+        return data.replace(old, new)
+    if isinstance(data, list):
+        return [_replace_in_strings(v, old, new) for v in data]
+    if isinstance(data, dict):
+        return {k.replace(old, new): _replace_in_strings(v, old, new) for k, v in data.items()}
+    return data
+
+
 def _write_target(path: Path) -> Path:
     if path.is_symlink():
         try:
@@ -4056,13 +4067,25 @@ class Desk:
                 text = f.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
-            if key in text:
-                text = text.replace(key, marker)
-                self.writes += f.name == "meta.json"
-                try:
-                    write_json(f, json.loads(text))
-                except (OSError, json.JSONDecodeError):
+            # JSON stores a key with a backslash or a double quote in it escaped, so the key is replaced in the
+            # parsed strings (values and names), whatever escapes wrote them
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:  # left as it is, and named when it holds the key as typed or escaped
+                if any(form in text for form in (key, json.dumps(key, ensure_ascii=False)[1:-1], json.dumps(key)[1:-1])):
                     failed.append(f)
+                continue
+            scrubbed = _replace_in_strings(data, key, marker)
+            if scrubbed == data and key not in text:
+                continue
+            self.writes += f.name == "meta.json"
+            if key in json_text(scrubbed):  # still held outside a string (a number, say): left as it is, and named
+                failed.append(f)
+                continue
+            try:
+                write_json(f, scrubbed)
+            except OSError:
+                failed.append(f)
         return failed
 
     def raw_dir(self, tid: str) -> Path:

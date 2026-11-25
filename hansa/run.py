@@ -1525,13 +1525,14 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
     those timed rests with provider_rest_news after saving the task's final state or the completed provider check."""
     from .rests import record, same_login, start_rest
     with desk.lock():
+        why = desk.redact(why)  # under the lock that stores it, so a key saved meanwhile is taken out too
         st = desk.provider_state().get(name) or {}
         if st.get("credit_since"):
             return None  # neither another failure nor a coordinator's check can end a credit rest
         t = time.time()
         if kind == "model":
             if not st.get("model_since"):
-                model = model or provider_entry(s, name)["model"]
+                model = desk.redact(model or provider_entry(s, name)["model"])
                 reason = model_text(model, kind=provider_entry(s, name)["kind"])
                 start_rest(desk, name, "model", reason, model_since=t, model_unknown=model,
                            unreachable_since=0, unreachable_reason="")
@@ -9695,9 +9696,11 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         ok, detail = False, str(e)
     except Exception as e:  # noqa: BLE001
         ok, detail = False, str(e)[:200]
-    detail = desk.redact(detail)
-    result = {"ok": ok, "detail": detail, "at": now(), "seconds": round(time.time() - t0, 1)}
+    at, seconds = now(), round(time.time() - t0, 1)
     with desk.lock():  # keys and settings are saved under this lock too, so nothing lands in between
+        # redacted here, not before: a key or push secret saved while the request ran is taken out too
+        detail = desk.redact(detail)
+        result = {"ok": ok, "detail": detail, "at": at, "seconds": seconds}
         s = desk.settings()
         if not provider_unchanged(desk, s, name, stamp):
             changed = "settings" if p["kind"] == "codex" else "key or settings"
