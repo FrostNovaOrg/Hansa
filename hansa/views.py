@@ -1160,7 +1160,7 @@ def status(desk: Desk) -> dict:
         "mod": (mod := plugin.status(desk)),  # what hansa did at the coordinator's start: the mod loaded or not, and why
         "mod_line": plugin.status_line(mod) if mod else "",
         "clear_line": plugin.clear_line(mod) if mod else "",  # its daily clear: the window, and the clears recorded
-        "compact_line": plugin.settings_line(s) if mod and mod.get("kind") != "notify" else "",
+        "compact_line": plugin.settings_line(s, mod),
         "project": project_file(desk),  # notes/PROJECT.md, which the card imports
         "verification_notes": sum(not n.get("mark") for n in gaps.all_notes(desk, tasks)),
         "goals": goals.summaries(desk, tasks),

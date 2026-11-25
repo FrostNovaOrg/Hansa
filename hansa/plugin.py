@@ -465,12 +465,19 @@ def clear_line(st: dict) -> str:
     return f"daily clear {w}: {said}."
 
 
-def settings_line(s: dict) -> str:
-    """hansa status's line on the desk's compaction settings, in their words."""
+def settings_line(s: dict, st: dict | None) -> str:
+    """hansa status's line on the desk's compaction settings for this session, in their words."""
+    if not st:
+        return ""
+    notify_session = st.get("kind") == "notify"
+    if notify_session and not st.get("mod"):
+        return ""
     v = compact_settings(s)
     idle, working = (f"{WORDS[k][0]} {v[k]:,} {WORDS[k][1]}" for k in WORDS)
-    return (f"coordinator's compaction, the desk's settings: {idle} (the mod reads it); {working} (hansa passes it "
-            "as --autocompact at a start)")
+    line = f"coordinator's compaction, the desk's settings: {idle} (the mod reads it)"
+    if notify_session:
+        return line
+    return f"{line}; {working} (hansa passes it as --autocompact at a start)"
 
 
 # -- the status line: the summary hansa serve keeps, and what a start hands the mod ------------------------------------
