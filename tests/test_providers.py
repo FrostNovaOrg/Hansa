@@ -399,6 +399,8 @@ class ProviderTest(DeskCase):
         self.assertIsNone(m["exit"])
         self.assertFalse(m.get("timed_out"))
         self.assertEqual(m["error"], "error: no output (exit None)")
+        self.assert_page_code(m["error"], "program_error", reason="no_output")
+        self.assert_page_code(m["error"].removeprefix("error: "), "no_output", exit="None")
 
     def test_a_key_saved_later_is_removed_from_what_was_already_published(self):
         later = "sk-saved-later-0654"

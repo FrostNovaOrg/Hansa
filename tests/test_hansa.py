@@ -11693,6 +11693,40 @@ class DeskTest(DeskCase):
         self.assertEqual((m["state"], m["error"], len(calls)), ("cancelled", "cancelled", 1), m)
         self.assert_page_code(m["error"], "cancelled")
 
+    def finished_with(self, answer, returncode, cancel=False):
+        """A run of the stand-in claude that ends through run.finish with the answer given (run.json, no stderr)."""
+        from hansa import run
+        tid = self.desk.new_task("Add hello.txt")
+        proc = run.start(self.desk, tid, "a", "claude")
+        self.assertIsNotNone(proc)
+        proc.wait(timeout=60)
+        if cancel:
+            self.desk.update(tid, cancel=True)
+        write_json(self.desk.raw_dir(tid) / "run.json", answer)
+        (self.desk.raw_dir(tid) / "run.err").write_text("")
+        return run.finish(self.desk, tid, returncode)
+
+    def test_a_cancel_seen_as_the_run_ends_cancels_it(self):
+        # run.finish's own cancel branch (meta's cancel), not after a ceiling (wrap_up); its sentence is the one
+        # decide writes for a cancelled task
+        m = self.finished_with({"type": "result", "subtype": "success", "is_error": False, "result": "done"}, 0,
+                               cancel=True)
+        self.assertEqual((m["state"], m["error"]), ("cancelled", "cancelled"), m)
+        self.assert_page_code(m["error"], "cancelled")
+
+    def test_a_run_that_ended_on_an_error_names_its_subtype_and_the_page_its_reason(self):
+        # Claude Code's answer, with the program's last line; and the Codex adapter's, with nothing printed
+        claude = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                  "result": "Traceback (most recent call last):\n  File \"x.py\"\nValueError: x <&>"}
+        m = self.finished_with(claude, 1)
+        self.assertEqual((m["state"], m["error"]), ("failed", "error_during_execution: ValueError: x <&>"), m)
+        self.assert_page_code(m["error"], "program_error", reason="unknown")
+        codex = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+        m = self.finished_with(codex, 1)
+        self.assertEqual((m["state"], m["error"]), ("failed", "error_during_execution: no output (exit 1)"), m)
+        self.assert_page_code(m["error"], "program_error", reason="no_output")
+        self.assert_page_code(m["error"].removeprefix("error_during_execution: "), "no_output", exit="1")
+
     @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
     def test_a_task_hansa_starts_again_goes_on_in_its_last_tries_conversation(self):
         from hansa import run
