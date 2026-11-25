@@ -12424,7 +12424,7 @@ class DeskTest(DeskCase):
                         })
 
     def test_close_says_a_blocked_task_can_be_closed(self):
-        self.assertIn("close a finished, failed or blocked task or verification without merging",
+        self.assertIn("a blocked one once its to-do is closed",
                       " ".join(self.hansa("help", "close").split()))
         queued = self.desk.new_task("Still queued")
         self.assertIn(f"{queued} is queued; only finished, failed or blocked tasks or verifications can be closed",

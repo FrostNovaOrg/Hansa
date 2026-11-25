@@ -3618,11 +3618,16 @@ def _lane_target(desk: Desk, a, new: dict) -> None:
         if not named:
             ln.pop("targets", None)
         _save(desk, new, "hansa lane target")
+        replacement = lane_targets(desk.settings()["lanes"][a.name]).get(a.target, {}).get("command", "")
         desk.event("lane_set", lane=a.name, field="targets", target=a.target)
         desk.event("lane_command_changed", lane=a.name, field="release", target=a.target, old=old.get("command", ""),
-                   new="")
-        print(f"lane {a.name} release target {a.target} is taken out ({old.get('command')}); a release asked for it "
-              "no longer runs. Tell the principal, in the conversation, what you changed and why.")
+                   new=replacement)
+        outcome = "a release asked for it no longer runs."
+        if replacement:
+            outcome = (f"the release command saved before targets had names ({replacement}) is now target {a.target}: "
+                       f"change it with hansa lane target {a.name} {a.target} \"<command>\", or take it out the same way.")
+        print(f"lane {a.name} release target {a.target} is taken out ({old.get('command')}); {outcome} "
+              "Tell the principal, in the conversation, what you changed and why.")
         return
     if ln.get("merge_lane"):
         raise SystemExit(f"hansa: lane {a.name} is a merge lane and releases nothing; to set a release target, "
@@ -4478,7 +4483,8 @@ def main(argv=None):
     p = add("cancel", cmd_cancel, "stop a queued or running task or verification; on a merging task, stop its merge "
             "check and return it to review; finished work needs close")
     p.add_argument("id")
-    p = add("close", cmd_close, "close a finished, failed or blocked task or verification without merging")
+    p = add("close", cmd_close, "close a finished or failed task or verification without merging, "
+            "a blocked one once its to-do is closed")
     p.description += ". Names queued tasks waiting for its merge; they stay held until a follow-up merges or are cancelled"
     p.add_argument("id")
     p = add("pause", cmd_pause, "stop new tasks from starting")
@@ -4525,7 +4531,8 @@ def main(argv=None):
                      "going out are read and checked for forbidden words without holding the desk (other commands, the "
                      "page and hansa serve go on meanwhile), each commit's own change once (a merge's: only what it "
                      "adds beyond its parents); hansa serve checks again at the start only when the commit, the "
-                     "starting point, the words or the command changed since. hansa release alone lists the open and "
+                     "starting point, the words or their exceptions, the mailbox rule or its allowlist, or the "
+                     "target's command or watch command changed since. hansa release alone lists the open and "
                      "recent releases, including direct base commits and hand merges; --show ID shows a request and "
                      "all kept release and watch output, keys removed, without printing the principal's whole log. "
                      "The principal's release_direct "
