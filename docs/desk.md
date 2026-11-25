@@ -633,8 +633,11 @@ Provider reasons in `providers` are:
 | `unknown` |
 
 Their values have `provider`, `since`, `until`, `minutes`, `how`
-(`reset`, `fixed`, `shared`, `credit`, `model` or blank) and `why`; `credit` can add `plan` and
-`model` adds `model`; unused values can be null or blank.
+(`reset`, `fixed`, `shared`, `credit`, `model` or blank) and `why`; `credit` can add `plan`,
+`model` adds `model` and the provider's `kind` (which says where its model is changed, and whether a key may be
+the cause: only for a compatible endpoint), and a `rest` for a lost login or a rejected key adds `problem_message`,
+whose sentence gives the reason and its remedy once. The page gives login advice only for that rest, and for an
+old record that does not say why it rests; a `shared` rest says that another desk found the usage limit. Unused values can be null or blank.
 Sizes include their units, and times are Unix seconds. Unknown codes, including
 nested ones, keep the server's English sentence. Error details and names remain
 as the server sent them.

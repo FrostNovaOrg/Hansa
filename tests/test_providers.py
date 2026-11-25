@@ -1727,7 +1727,7 @@ class ProviderTest(DeskCase):
             "result": "API Error: 400 model_not_found"}), "")
         with unittest.mock.patch.object(run.subprocess, "run", return_value=answer):
             checked = self.page_post("/api/check", {"provider": "claude"})
-        self.assertEqual((checked["ok"], checked["detail"]), (False, run.model_text("opus")))
+        self.assertEqual((checked["ok"], checked["detail"]), (False, run.model_text("opus", kind="subscription")))
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), checked["detail"])
         self.assertTrue(self.page_post("/api/key", {"provider": "claude", "key": "sk-page-model-key"})["ok"])
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), "")
@@ -1741,7 +1741,7 @@ class ProviderTest(DeskCase):
                 self.desk.write_key("claude", "sk-check-model", by="page")
                 with unittest.mock.patch.object(run.subprocess, "run", return_value=answer):
                     out = self.hansa_out("ping", "claude")
-                why = run.model_text("opus")
+                why = run.model_text("opus", kind="subscription")
                 self.assertIn(why, out)
                 self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), why)
                 for language, expected in (("en", why), ("zh", "服务商不认识模型 opus")):
@@ -1801,7 +1801,7 @@ class ProviderTest(DeskCase):
         [sent] = self.alerted(out)
         self.assertEqual((sent["kind"], sent["level"]), ("model", "urgent"))
         for words in ("服务商 claude", "不认识模型 opus", time.strftime("%H:%M", time.localtime(since)),
-                      "休息", "下一步", "网页", "模型或密钥", "设置 → 服务商"):
+                      "休息", "下一步", "网页", "更改它的模型（", "设置 → 服务商"):
             self.assertIn(words, sent["text"])
         self.assertNotIn("负责人", sent["text"])
 
@@ -1840,7 +1840,7 @@ class ProviderTest(DeskCase):
         sender.assert_called_once()
         payload = transport.call_args.args[0][0]["json"]
         self.assertEqual(payload["level"], "timeSensitive")
-        for words in ("provider claude", "model opus", "rest", "change its model or key", "Settings, Providers"):
+        for words in ("provider claude", "model opus", "rest", "change its model on the page", "Settings, Providers"):
             self.assertIn(words, payload["body"])
         self.assertTrue(self.page_save(lambda s: s["alert_push"][0].update(on=False))["ok"])
         self.desk.write_key("claude", "sk-model-disabled-push", by="page")
@@ -1848,6 +1848,57 @@ class ProviderTest(DeskCase):
         self.assertEqual(alert.queued(self.desk), [])
         self.assertIsNone(alert.send_due(self.desk, gather=0))
         sender.assert_called_once()
+
+    def test_unknown_model_remedy_follows_the_providers_kind_everywhere(self):
+        """A Codex provider's model is in settings; a subscription has a login and no key, so only a compatible
+        endpoint is told its key may be the cause: in status, explain, the alert, and the page's waiting reason."""
+        from hansa import run
+        self.alert_fake()
+        s = self.codex_runtime_settings()
+        s["providers"]["sub"] = {"kind": "subscription", "model": "sub-model", "effort": ""}
+        s["providers"]["compat"] = {"kind": "compatible", "model": "compat-model", "effort": "",
+                                    "base_url": "https://example.invalid"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.desk.write_key("compat", "sk-kind-remedy", by="page")
+        remedies = {"codex": ("gpt-example", "its model in settings", "在设置中更改"),
+                    "sub": ("sub-model", "its model on the page (Settings, Providers)", "“设置 → 服务商”中更改模型"),
+                    "compat": ("compat-model", "its model or key on the page (Settings, Providers)", "更改模型或密钥")}
+        for name, (model, en, zh) in remedies.items():
+            with self.subTest(provider=name):
+                key = name == "compat"
+                s = self.desk.settings()
+                s["lanes"]["a"]["providers"] = [name]
+                self.assertEqual(self.desk.save_settings(s), [])
+                run.rest_provider(self.desk, self.desk.settings(), name, "model", "missing")
+                kind = s["providers"][name]["kind"]
+                why = run.model_text(model, kind=kind)
+                self.assertTrue(why.endswith(en), why)
+                for shown in (self.hansa_out("status"), self.hansa_out("explain", "provider", name)):
+                    line = next(x for x in shown.splitlines() if "does not know model" in x)
+                    self.assertIn(why, line)
+                    self.assertEqual("key" in line, key, line)
+                [queued] = [x for x in alert.queued(self.desk) if x["kind"] == "model" and name in x["text"]]
+                self.assertIn(f"change {en}", queued["translations"]["en"])
+                self.assertEqual("key" in queued["translations"]["en"], key)
+                self.assertEqual("密钥" in queued["translations"]["zh"], key)
+                self.assertIn("设置中更改" if kind == "codex" else "网页", queued["translations"]["zh"])
+                tid = self.desk.new_task("Wait for a known model", lane="a")
+                detail = run.waiting_detail(self.desk, self.desk.settings(), self.desk.meta(tid), set())
+                [reason] = detail["waiting_values"]["reasons"][0]["values"]["providers"]
+                self.assertEqual((reason["code"], reason["values"]["kind"]), ("model", kind))
+                self.assertEqual(reason["text"], why)
+                st = self.picture_status()
+                st["queued"].append({"id": tid, "title": "Queue", "lane": "a", **detail})
+                for language, [page] in self.picture_pages(st):
+                    text = "".join(page["tables"])
+                    self.assertIn(why if language == "en" else zh, text)
+                    self.assertEqual(("key" if language == "en" else "密钥") in text, key, text)
+                for language in ("en", "zh"):
+                    page = self.message_page(language=language)
+                    row = page["providers"]
+                    self.assertIn(why if language == "en" else zh, row)
+                self.desk.update(tid, state="cancelled")
+                self.desk.set_provider_state(name, model_since=0, model_unknown="")
 
     def test_provider_rest_alerts_stay_on_the_recording_desk(self):
         from hansa import alert, run

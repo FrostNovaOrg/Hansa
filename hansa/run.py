@@ -1532,7 +1532,7 @@ def rest_provider(desk: Desk, s: dict, name: str, kind: str, why: str, text: str
         if kind == "model":
             if not st.get("model_since"):
                 model = model or provider_entry(s, name)["model"]
-                reason = model_text(model, codex=provider_entry(s, name)["kind"] == "codex")
+                reason = model_text(model, kind=provider_entry(s, name)["kind"])
                 start_rest(desk, name, "model", reason, model_since=t, model_unknown=model,
                            unreachable_since=0, unreachable_reason="")
                 desk.event("provider_model", provider=name, since=t, model=model,
@@ -1666,14 +1666,21 @@ def credit_text(st: dict) -> str:
             + ("; another desk found it" if st.get("shared_rest") else "")) if since else ""
 
 
-def model_change_text(*, codex: bool = False) -> str:
-    return "its model in settings" if codex else "its model or key on the page (Settings, Providers)"
+# What the principal changes when a provider does not know its model, by the provider's kind: a Codex provider's
+# model is in settings; a subscription has a login and no key; a compatible endpoint has a key that may be wrong.
+MODEL_CHANGES = {"codex": "its model in settings",
+                 "subscription": "its model on the page (Settings, Providers)",
+                 "compatible": "its model or key on the page (Settings, Providers)"}
 
 
-def model_text(model: str, *, codex: bool = False) -> str:
-    """A model rest has no deadline; use the same remedy in checks and provider views."""
+def model_change_text(kind: str = "compatible") -> str:
+    return MODEL_CHANGES.get(kind, MODEL_CHANGES["compatible"])
+
+
+def model_text(model: str, *, kind: str = "compatible") -> str:
+    """A model rest has no deadline; use the same remedy in checks and provider views. kind: the provider's."""
     return (f"the provider does not know model {model}; rests until a check answers or the principal changes "
-            + model_change_text(codex=codex))
+            + model_change_text(kind))
 
 
 def rest_text(st: dict) -> str:
@@ -1816,7 +1823,7 @@ def provider_problem(desk: Desk, s: dict, name: str) -> str:
     if st.get("credit_since"):
         return credit_text(st)
     if st.get("model_since"):
-        return model_text(st["model_unknown"], codex=p["kind"] == "codex")
+        return model_text(st["model_unknown"], kind=p["kind"])
     if p["kind"] == "compatible":
         if not p.get("base_url"):
             return "no endpoint address"
@@ -6683,7 +6690,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
         # Only subscription providers use the task's --model; other kinds keep their own model.
         requested = subscription and bool(meta.get("model"))
         why = (f"the provider does not know model {model}; this task requested it with --model; "
-               "choose another model for the task") if requested else model_text(model, codex=codex)
+               "choose another model for the task") if requested else model_text(model, kind=(p or {}).get("kind", ""))
         attempts.append({"provider": meta["provider"], "at": now(), "error": why, "kind": "model"})
         if requested:
             state, error = "failed", f"{meta['provider']}: {why}"
@@ -9597,7 +9604,8 @@ def waiting_detail(desk: Desk, s: dict, m: dict, busy: set, looks: dict | None =
                         else "unreachable" if st.get("unreachable_since") else "unknown"))
             detail = reason(code, problem, provider=p, since=st.get("credit_since") or st.get("unreachable_since"),
                             until=st.get("cool_until"), minutes=st.get("rest_minutes"),
-                            how=st.get("rest_how"), **({"model": st["model_unknown"]} if code == "model" else {}),
+                            how=st.get("rest_how"), **({"model": st["model_unknown"], "kind": (provider_entry(s, p) or {}).get("kind", "")}
+                                                        if code == "model" else {}),
                             **({"plan": st["credit_plan"]} if code == "credit" and st.get("credit_plan") else {}),
                             why=(st.get("unreachable_reason") if code == "unreachable" else st.get("reason")) or "")
             if code == "rest" and st.get("rest_kind") in ("login", "key"):
@@ -9678,7 +9686,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
             detail = "provider message " + credit_plan_text(desk.redact(plan))
         else:
             said =re.search(r'"message"\s*:\s*"([^"]{1,120})"', f"{run.get('result') or ''} {r.stderr}")
-            detail = model_text(p["model"], codex=p["kind"] == "codex") if kind == "model" else \
+            detail = model_text(p["model"], kind=p["kind"]) if kind == "model" else \
                 (why or (run.get("result") or r.stderr or r.stdout or "no answer").strip()[:200]) + \
                 (f": {said.group(1)}" if said and why else "")
     except subprocess.TimeoutExpired:

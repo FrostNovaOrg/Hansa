@@ -348,8 +348,9 @@ Failed checks and time do not end it; hansa does not
 check it automatically. Status, explain, waiting reasons and the provider's row name the model and remedy.
 Once per rest, hansa posts the reason to the coordinator through the same event inbox as a credit rest;
 it also sends the principal an urgent `model` alert through the alert command or enabled push addresses,
-naming the provider and model and asking them to change its model in settings for a Codex provider, or its model
-or key on the page (**Settings, Providers**) for other kinds.
+naming the provider and model and asking them to change its model in settings for a Codex provider, its model
+on the page (**Settings, Providers**) for a subscription provider (it has a login, not a key), or its model or key
+there for a compatible endpoint.
 Like a credit alert, the queued notice still sends if the rest ends before delivery. Only the desk recording
 the rest alerts; unknown-model rests stay local rather than sharing across desks on the account, or with other
 entries on the same connection: each entry has its own model.
