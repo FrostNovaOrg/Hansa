@@ -36,7 +36,7 @@ from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO
                   quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_text, write_try,
                   merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, landing_problem,
                   is_local, mac_loopback_listeners, worktree_git_settings)
-from .states import IN_PROGRESS, REPLACEABLE, UNFINISHED, awaiting_review, lane_occupied, occupied_lane
+from .states import IN_PROGRESS, REPLACEABLE, UNFINISHED, awaiting_review, task_uses_lane
 
 CARD = Path(__file__).with_name("card.md")
 DOCS = Path(__file__).resolve().parent.parent / "docs"  # where hansa help TOPIC reads; an install may leave it out
@@ -3765,7 +3765,7 @@ def _lane_remove(desk: Desk, a, s: dict, new: dict) -> None:
         raise SystemExit("hansa: --keep puts what the worktree holds on a new branch and --discard drops it; choose "
                          "one. Nothing was changed")
     what = f"lane {name}" if known else f"lane {name}, which is gone,"
-    tasks = [m for m in desk.tasks() if m.get("lane") == name or (lane_occupied(m) and occupied_lane(m) == name)]
+    tasks = [m for m in desk.tasks() if task_uses_lane(m, name)]
     busy = [m["id"] for m in tasks if m["state"] in IN_PROGRESS]
     if busy:
         raise SystemExit(f"hansa: {what} still has {', '.join(busy)} queued or running; nothing was "

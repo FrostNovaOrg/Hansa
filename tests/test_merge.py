@@ -705,11 +705,11 @@ class MergeTest(DeskCase):
         d.tick()
         self.assertEqual(self.desk.meta(t1)["merge_check"]["phase"], "running")
         self.hansa("merge", t2)
-        self.hansa("lane", "set", "m", "base", "other")
-        # An older desk could already have changed this base with t2 merging.
-        # The command now refuses that change; retain this old-desk fixture for the busy-lane check.
+        self.assertIn(f"lane m: cannot change base while {t1} is", self.refused("lane", "set", "m", "base", "other"))
+        # Keep the old-desk fixture where both bases changed while those merges were in progress.
         settings = self.desk.settings()
         settings["lanes"]["b"]["base"] = "other"
+        settings["lanes"]["m"]["base"] = "other"
         write_json(self.desk.settings_path, settings)
         d.tick()  # merge_checks must see that m is held, even though these bases may run together
         self.assertEqual(self.desk.meta(t2)["merge_check"]["phase"], "queued")

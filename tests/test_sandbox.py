@@ -1305,6 +1305,40 @@ class SandboxTest(DeskCase):
         self.desk.update(tid, state="cancelled")
         self.hansa("lane", "set", "a", "base", "dev")
 
+    def test_lane_base_change_and_lane_remove_follow_merge_check_occupancy(self):
+        sh("git", "branch", "dev", cwd=self.repo)
+        self.merge_lane_for_checks()
+        tid = self.desk.new_task("Work on main", lane="a")
+        settings = self.desk.settings()
+        for state, phase, lane_wait_since, held in (
+                ("merging", "running", None, ("a", "m")),
+                ("merging", "starting", None, ("a", "m")),
+                ("merging", "queued", None, ("a",)),
+                ("merged", None, None, ()),
+                ("done", None, None, ("a",)),
+                ("failed", None, now(), ()),
+                ("queued", None, None, ())):
+            self.desk.update(tid, state=state, merge_check={"phase": phase, "lane": "m"} if phase else None,
+                             lane_wait_since=lane_wait_since)
+            for lane in ("m", "a"):
+                with self.subTest(state=state, phase=phase, action="set base", lane=lane):
+                    write_json(self.desk.settings_path, settings)
+                    args = ("lane", "set", lane, "base", "dev")
+                    if lane in held:
+                        self.assertIn(f"lane {lane}: cannot change base while {tid} is", self.refused(*args))
+                        self.assertEqual(self.desk.settings()["lanes"][lane]["base"], "main")
+                    else:
+                        self.hansa(*args)
+                        self.assertEqual(self.desk.settings()["lanes"][lane]["base"], "dev")
+            with self.subTest(state=state, phase=phase, action="remove", lane="m"):
+                write_json(self.desk.settings_path, settings)
+                if "m" in held:
+                    self.assertIn(f"lane m still has {tid} queued or running", self.refused("lane", "remove", "m"))
+                    self.assertIn("m", self.desk.settings()["lanes"])
+                else:
+                    self.hansa("lane", "remove", "m")
+                    self.assertNotIn("m", self.desk.settings()["lanes"])
+
     def test_lane_add_like_refuses_an_empty_repo_and_sets_an_earlier_brief_aside(self):
         with self.assertRaises(SystemExit) as e:
             main(["--desk", str(self.desk.root), "lane", "add", "q", "--like", "a", "--repo", ""])
