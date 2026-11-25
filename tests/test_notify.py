@@ -4089,13 +4089,23 @@ class NotifyTest(DeskCase):
         self.assertNotIn("outside hansa coordinator", printed)
         sess = {"pid": 12345, "start": "other-session"}
         self.assertEqual(up.record_session(self.desk, sess, ["claude"], str(self.desk.root), [], mod=True), "")
-        printed = " ".join(self.hansa("status").split())
+        status_text = self.hansa("status")
+        printed = " ".join(status_text.split())
         self.assertIn("which hansa up started, works as it is", printed)
         self.assertIn("compaction when idle, at the desk's idle_at", printed)
         self.assertIn("it has no daily clear", printed)
         self.assertNotIn("does not reach it", printed)
         self.assertNotIn("hansa loaded the coordinator's mod", printed)
         self.assertNotIn("daily clear 04-09", printed)
+        compact = "coordinator's compaction, the desk's settings: compact when idle at"
+        self.assertIn(f"{compact} 400,000 tokens (the mod reads it)", status_text.splitlines())
+        self.assertNotIn("compact while working", printed)
+        self.assertNotIn("--autocompact", printed)
+        self.assertEqual(self.page_save(lambda s: s.update(coordinator_compact={"idle_at": 300000})),
+                         {"ok": True, "problems": []})
+        status_text = self.hansa("status")
+        self.assertIn(f"{compact} 300,000 tokens (the mod reads it)", status_text.splitlines())
+        self.assertNotIn("400,000 tokens", status_text)
         if shutil.which("node"):
             status = views.status(self.desk)
             for language, words in (("en", ("hansa up started", "idle_at", "no daily clear")),
