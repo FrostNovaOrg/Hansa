@@ -1864,6 +1864,9 @@ class PageTest(DeskCase):
         tie(run.network_reason({"is_error": True, "result": "API Error: ECONNRESET"}, ""), "provider_network",
             said="ECONNRESET")
         tie(run.model_text("gone-model <&>"), "provider_model", model="gone-model <&>")
+        tie(run.model_text("gone-model <&>", kind="codex"), "provider_model", model="gone-model <&>", kind="codex")
+        tie(run.model_text("gone-model <&>", kind="subscription"), "provider_model", model="gone-model <&>",
+            kind="subscription")
 
         # a provider check (check_provider) of each ending, with the program's answer given
         self.assertEqual(self.desk.save_settings(s), [])
