@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import outside, without_session
-from .states import STARTED, UNFINISHED, awaiting_review
+from .states import STARTED, UNFINISHED, awaiting_review, task_uses_lane
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 ANSWER_WORDS = ("yes", "no")  # hansa release yes|no ID CODE is an answer, so no lane takes these names
@@ -3825,8 +3825,8 @@ class Desk:
             for name, ln in (lanes.items() if isinstance(lanes, dict) else []):
                 before = old["lanes"].get(name)
                 if isinstance(ln, dict) and before and ln.get("base", "main") != before.get("base", "main"):
-                    # Started work must keep its destination; queued work has not taken a base yet.
-                    held = [m["id"] for m in self.tasks() if m.get("lane") == name
+                    # Started work must keep its destination and the lane its merge check holds.
+                    held = [m["id"] for m in self.tasks() if task_uses_lane(m, name)
                             and (m["state"] in STARTED or awaiting_review(m))]
                     if held:
                         problems.append(f"lane {name}: cannot change base while {', '.join(held)} is running, merging "

@@ -18299,27 +18299,31 @@ class TaskStatesTest(unittest.TestCase):
 
     def test_state_predicates_and_occupied_lane(self):
         from hansa import states
-        # Expected values in order: awaiting review, active merge check, holds a lane, which lane.
+        # Expected values: awaiting review, active merge check, holds a lane, which lane, lanes the task uses.
         for name, record, expected in (
                 ("queued with an old check", {"state": "queued", "merge_check": {"phase": "running", "lane": "b"}},
-                 (False, False, False, "a")),
-                ("running", {"state": "running"}, (False, False, True, "a")),
-                ("done work", {"state": "done"}, (True, False, False, "a")),
-                ("done verification", {"state": "done", "kind": "verify"}, (False, False, False, "a")),
-                ("merging without a check", {"state": "merging", "merge_check": None}, (False, False, False, "a")),
+                 (False, False, False, "a", ("a",))),
+                ("running", {"state": "running"}, (False, False, True, "a", ("a",))),
+                ("done work", {"state": "done"}, (True, False, False, "a", ("a",))),
+                ("done verification", {"state": "done", "kind": "verify"}, (False, False, False, "a", ("a",))),
+                ("merging without a check", {"state": "merging", "merge_check": None},
+                 (False, False, False, "a", ("a",))),
                 ("merge check queued", {"state": "merging", "merge_check": {"phase": "queued", "lane": "b"}},
-                 (False, False, False, "b")),
+                 (False, False, False, "b", ("a",))),
                 ("merge check starting", {"state": "merging", "merge_check": {"phase": "starting"}},
-                 (False, True, True, "a")),
+                 (False, True, True, "a", ("a",))),
+                ("merge check starting elsewhere", {"state": "merging", "merge_check": {"phase": "starting", "lane": "b"}},
+                 (False, True, True, "b", ("a", "b"))),
                 ("merge check running elsewhere", {"state": "merging", "merge_check": {"phase": "running", "lane": "b"}},
-                 (False, True, True, "b")),
-                ("failed", {"state": "failed"}, (False, False, False, "a")),
+                 (False, True, True, "b", ("a", "b"))),
+                ("failed", {"state": "failed"}, (False, False, False, "a", ("a",))),
                 ("failed and waiting for its process", {"state": "failed", "lane_wait_since": 1},
-                 (False, False, True, "a"))):
+                 (False, False, True, "a", ("a",)))):
             with self.subTest(record=name):
                 m = {"lane": "a", **record}
+                used = tuple(lane for lane in ("a", "b", "c") if states.task_uses_lane(m, lane))
                 self.assertEqual((states.awaiting_review(m), states.merge_check_running(m),
-                                  states.lane_occupied(m), states.occupied_lane(m)), expected)
+                                  states.lane_occupied(m), states.occupied_lane(m), used), expected)
 
     def test_state_counts_agree_across_outputs(self):
         from hansa import goals, states

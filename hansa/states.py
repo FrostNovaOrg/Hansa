@@ -59,3 +59,8 @@ def lane_occupied(m: dict) -> bool:
 def occupied_lane(m: dict):
     """The lane a task holds; a running merge check holds its recorded lane, even if unmarked meanwhile."""
     return ((m.get("merge_check") or {}).get("lane") or m.get("lane")) if m["state"] == "merging" else m.get("lane")
+
+
+def task_uses_lane(m: dict, lane: str) -> bool:
+    """Whether the task belongs to this lane or currently holds its worktree."""
+    return m.get("lane") == lane or (lane_occupied(m) and occupied_lane(m) == lane)
