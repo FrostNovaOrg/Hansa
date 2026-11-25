@@ -757,9 +757,9 @@ class VocabularyTest(unittest.TestCase):
         self.assertEqual(written["rest_kind"] | unusable, set(rests.REST_KINDS))
         mutated = self.mutated("run.py", ('start_rest(desk, name, "model",', 'start_rest(desk, name, "made_up",'))
         self.assertIn("made_up", rest_values_written(mutated, names)["rest_kind"])
-        mutated = self.mutated("run.py", ('quota_checked=checked_rest, reason="", rest_kind="",',
-                                         'quota_checked=checked_rest, reason="", rest_kind="made_up", '
-                                         'rest_how="made_up_how",'))
+        mutated = self.mutated("run.py", ('end_rest(desk, name, model=True, quota_checked=checked_rest,',
+                                         'end_rest(desk, name, model=True, rest_kind="made_up", '
+                                         'rest_how="made_up_how", quota_checked=checked_rest,'))
         values = rest_values_written(mutated, names)
         self.assertIn("made_up", values["rest_kind"])
         self.assertIn("made_up_how", values["rest_how"])
