@@ -518,19 +518,34 @@ class ReleaseTest(DeskCase):
 
     def test_a_release_command_beside_a_default_target_goes_with_the_command_its_problem_names(self):
         # saved before targets had names, beside a target named default: hansa cannot read it as that target
-        s = read_json(self.desk.settings_path, {})
-        s["lanes"]["a"].update(release="sh legacy.sh",
-                               targets={"default": {"command": "sh new.sh"}, "pub": {"command": "sh pub.sh"}})
-        write_json(self.desk.settings_path, s)
-        problem = next(x for x in validate(self.desk.settings(), self.desk.root) if "release command" in x)
-        fixes = [c for c in re.findall(r"\((hansa lane [^)]*)\)", problem) if "<" not in c]
-        self.assertTrue(fixes, problem)
-        for fix in fixes:
-            self.hansa(*shlex.split(fix)[1:])
-        saved = read_json(self.desk.settings_path, {})["lanes"]["a"]
-        self.assertNotIn("release", saved)
-        self.assertEqual(saved["targets"], {"default": {"command": "sh legacy.sh"}, "pub": {"command": "sh pub.sh"}})
-        self.assertEqual(validate(self.desk.settings(), self.desk.root), [])
+        for siblings in ({}, {"pub": {"command": "sh pub.sh"}}):
+            with self.subTest(siblings=siblings):
+                s = read_json(self.desk.settings_path, {})
+                s["lanes"]["a"].update(release="sh legacy.sh", targets={"default": {"command": "sh new.sh"}, **siblings})
+                write_json(self.desk.settings_path, s)
+                problem = next(x for x in validate(self.desk.settings(), self.desk.root) if "release command" in x)
+                [fix] = [c for c in re.findall(r"\((hansa lane [^)]*)\)", problem) if "<" not in c]
+                before = len(self.events("lane_command_changed"))
+                shown = self.hansa(*shlex.split(fix)[1:])
+                self.assertIn("target default is taken out (sh new.sh)", shown)
+                self.assertIn("the release command saved before targets had names (sh legacy.sh) is now target default",
+                              shown)
+                self.assertIn('change it with hansa lane target a default "<command>", or take it out the same way',
+                              shown)
+                [changed] = self.events("lane_command_changed")[before:]
+                self.assertEqual((changed["target"], changed["old"], changed["new"]),
+                                 ("default", "sh new.sh", "sh legacy.sh"))
+                saved = read_json(self.desk.settings_path, {})["lanes"]["a"]
+                self.assertNotIn("release", saved)
+                self.assertEqual(saved["targets"], {"default": {"command": "sh legacy.sh"}, **siblings})
+                self.assertEqual(validate(self.desk.settings(), self.desk.root), [])
+
+    def test_taking_out_a_target_without_a_saved_release_command(self):
+        self.with_targets(pub="sh pub.sh")
+        self.assertEqual(self.hansa("lane", "target", "a", "pub", "none"),
+                         "lane a release target pub is taken out (sh pub.sh); a release asked for it no longer runs. "
+                         "Tell the principal, in the conversation, what you changed and why.\n")
+        self.assertEqual(self.events("lane_command_changed")[-1]["new"], "")
 
     def test_watch_none_takes_the_watchs_limit_out_with_it(self):
         self.hansa("lane", "target", "a", "push", "true", "--watch", "true", "--watch-minutes", "17")
@@ -3840,6 +3855,15 @@ class ReleaseTest(DeskCase):
                          "after the target's last released commit", "changed command with an unknown destination",
                          "in the release or watch command line"):
                 self.assertIn(part, shown)
+
+    def test_release_help_lists_the_same_scan_inputs_as_the_docs(self):
+        def scan_inputs(text):
+            match = re.search(r"hansa serve checks again at the start only when (.*?) changed\b", " ".join(text.split()))
+            self.assertIsNotNone(match)
+            return re.split(r", (?:or )?", match[1])
+
+        docs = Path(__file__).resolve().parent.parent / "docs" / "releases.md"
+        self.assertEqual(scan_inputs(self.hansa("help", "release")), scan_inputs(docs.read_text(encoding="utf-8")))
 
     def test_release_reply_names_replaced_request_without_claiming_a_code_existed(self):
         from hansa import alert, release
