@@ -1366,21 +1366,23 @@ def code_live(r: dict) -> bool:
             and time.time() - (c.get("made") or 0) < CODE_LIFE and (c.get("wrong") or 0) < CODE_TRIES)
 
 
-def _after_void(s: dict, r: dict) -> str:
+def _after_void(s: dict, r: dict, zh: bool = False) -> str:
     """After a release went void as its code was answered: 'ask again' when a new request can be asked as it is;
-    otherwise the lane or target it needs must be set again first, and this says how."""
+    otherwise the lane or target it needs must be set again first, and this says how (zh: in Chinese, the commands
+    as written)."""
     ln = s["lanes"].get(r.get("lane"))
     if not ln:
         repo = r.get("repo")
-        return (f"lane {r.get('lane')} must be added again first: hansa lane add {r.get('lane')} --repo "
-                f"{shlex.quote(str(repo)) if repo else '<path>'}")
+        add = f"hansa lane add {r.get('lane')} --repo {shlex.quote(str(repo)) if repo else '<path>'}"
+        return (f"需要先重新加上工作线 {r.get('lane')}：{add}" if zh else
+                f"lane {r.get('lane')} must be added again first: {add}")
     target = r.get("target") or ""
     if target and lane_targets(ln).get(target) is None:
         command = r.get("command")
-        return (f"the target must be set again first: hansa lane target {r.get('lane')} {target} "
-                f"{shlex.quote(command) if command else '<command>'}"
-                + (" --fixed" if r.get("fixed") else ""))
-    return "ask again"
+        put = (f"hansa lane target {r.get('lane')} {target} {shlex.quote(command) if command else '<command>'}"
+               + (" --fixed" if r.get("fixed") else ""))
+        return f"需要先重新设上发布目标：{put}" if zh else f"the target must be set again first: {put}"
+    return "需要重新请求" if zh else "ask again"
 
 
 def answer_by_code(desk: Desk, rid, yes: bool, code: str, reason: str = "", by: str = "coordinator") -> dict:
@@ -2253,7 +2255,7 @@ def state_text(desk: Desk, r: dict, s: dict | None = None, zh: bool = False, mov
         s = s or desk.settings()
         why, why_zh = moved if moved is not None else stale_both(desk, s, r)
         if why:
-            return (f"已不能发出：{why_zh}；现在点头只会让它作废，需要重新请求" if zh else
+            return (f"已不能发出：{why_zh}；现在点头只会让它作废，{_after_void(s, r, zh=True)}" if zh else
                     f"can no longer go out: {why}; a yes now only voids it: {_after_void(s, r)}")
         code = code_text(r, zh)
         if zh:
