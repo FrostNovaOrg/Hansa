@@ -12388,7 +12388,10 @@ class DeskTest(DeskCase):
         }
         optional = {"alert_language": "en", "workers_may_not_read_added": {}}
         self.assertEqual(set(SETTING_SPECS), set(expected) | set(optional))
-        self.assertTrue(all(spec.saved_by in ("principal", "coordinator", "either") for spec in SETTING_SPECS.values()))
+        save_roles = ("principal", "coordinator", "either", "coordinator_adds", "hansa")
+        self.assertTrue(all(spec.saved_by in save_roles for spec in SETTING_SPECS.values()))
+        self.assertEqual(SETTING_SPECS["workers_may_not_read"].saved_by, "coordinator_adds")
+        self.assertEqual(SETTING_SPECS["workers_may_not_read_added"].saved_by, "hansa")
         defaults = default_settings()
         self.assertEqual(list(defaults.items()), list(expected.items()))
         defaults["providers"]["claude"]["model"] = "changed"
@@ -12400,6 +12403,18 @@ class DeskTest(DeskCase):
         self.assertEqual(validate(settings), ["unknown setting: sample_setting"])
         with unittest.mock.patch.dict(SETTING_SPECS, {"sample_setting": SETTING_SPECS["version"]}):
             self.assertEqual(validate(settings), [])
+
+    def test_top_level_settings_keep_the_exclusive_save_lists_in_order(self):
+        from hansa.desk import PRINCIPAL_ONLY
+        from hansa.web import NOT_FROM_PAGE
+
+        self.assertEqual(PRINCIPAL_ONLY, (
+            "releases_without_asking", "release_forbidden", "release_forbidden_except",
+            "release_mailboxes", "release_mailbox_allow", "release_direct", "alert",
+            "alert_language", "alert_push", "coordinator_compact", "coordinator_alert",
+            "desk_name", "settings_from_outside", "helpers_model", "helpers_effort",
+        ))
+        self.assertEqual(NOT_FROM_PAGE, ("lanes", "concurrency", "disk_floor", "memory_floor", "bench"))
 
     def test_top_level_number_limits_come_from_the_setting_specs(self):
         from dataclasses import replace

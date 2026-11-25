@@ -324,6 +324,8 @@ class SettingSpec:
 
 # Table order is the order written for a new desk. The restriction order preserves the order of the
 # principal-only refusals and the coordinator-only tuple. "either" means neither restriction applies.
+# "coordinator_adds" means the principal can add or remove entries on the page and the coordinator can add
+# entries with hansa hide. "hansa" means hansa maintains the authorship record. See Desk.save_settings.
 SETTING_SPECS = {
     "version": SettingSpec("either", 1),
     # A blank display name uses the last two folders.
@@ -350,10 +352,9 @@ SETTING_SPECS = {
         "claude": {"kind": "subscription", "model": "opus", "effort": "", "config_dir": ""},
     }),
     "lanes": SettingSpec("coordinator", {}, restriction_order=1),
-    # Additional paths no worker, verifier, setup, check or coordinator run may read. The coordinator can add
-    # entries with hansa hide. The page can add or remove entries and retains their recorded authorship.
-    "workers_may_not_read": SettingSpec("either", []),
-    HIDDEN_BY: SettingSpec("either"),
+    # Additional paths no worker, verifier, setup, check or coordinator run may read.
+    "workers_may_not_read": SettingSpec("coordinator_adds", []),
+    HIDDEN_BY: SettingSpec("hansa"),
     # Release targets that go out without the principal's yes, recorded as the page saved them. A target that
     # no longer matches that record waits for the yes. Empty means every release waits for the yes.
     "releases_without_asking": SettingSpec("principal", [], restriction_order=1),
