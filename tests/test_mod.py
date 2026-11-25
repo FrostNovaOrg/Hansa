@@ -147,7 +147,7 @@ class ModRunTest(unittest.TestCase):
         case = type("Case", (ModTest,), {"claude": claude})
         result = unittest.TestResult()
         with unittest.mock.patch.dict(os.environ, {NEED: need}):
-            unittest.defaultTestLoader.loadTestsFromTestCase(case).run(result)
+            unittest.TestLoader().loadTestsFromTestCase(case).run(result)
         return result
 
     def outcome(self, result):

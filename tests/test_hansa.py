@@ -5434,8 +5434,9 @@ class LauncherTest(unittest.TestCase):
         self.tmp = Path(folder.name).resolve()
         code = Path(__file__).resolve().parent.parent
         self.install = self.tmp / "installation with spaces"
+        # only hansa: an installed hansa runs without the optional components in contrib, and a copy here would
+        # hide an import of them from these tests (test_hansa_does_not_import_contrib checks the source)
         shutil.copytree(code / "hansa", self.install / "hansa", ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copytree(code / "contrib", self.install / "contrib", ignore=shutil.ignore_patterns("__pycache__"))
         (self.install / "hansa/BUILD").write_text("launcher-test\n")
         (self.install / "bin").mkdir()
         self.launcher = self.install / "bin/hansa"
@@ -14714,7 +14715,7 @@ class OnlyUnsandboxedTest(unittest.TestCase):
         only_unsandboxed(case)
         result = unittest.TestResult()
         with unittest.mock.patch.dict(os.environ, {"HANSA_TESTS_NEED_PORTS": ""}):
-            unittest.defaultTestLoader.loadTestsFromTestCase(case).run(result)
+            unittest.TestLoader().loadTestsFromTestCase(case).run(result)
         self.assertEqual((result.testsRun, result.failures, result.errors), (3, [], []))
         self.assertEqual([t._testMethodName for t, why in result.skipped if why == ONLY_UNSANDBOXED], ["test_other"])
 
@@ -14861,6 +14862,30 @@ class WorkflowTest(unittest.TestCase):
         expected = list(ids(unittest.TestLoader().loadTestsFromNames(list(run_parallel.SUITES))))
         self.assertEqual(whole, expected)
         self.assertGreater(len(whole), 1000)
+
+    def test_a_name_pattern_on_the_shared_loader_leaves_each_of_the_three_loads_whole(self):
+        # unittest's -k sets a pattern on the loader it uses. These three each load a class's tests: a shared
+        # loader would leave them only what the pattern matched, so each must start from one of its own.
+        default = unittest.defaultTestLoader
+        self.addCleanup(setattr, default, "testNamePatterns", default.testNamePatterns)
+        default.testNamePatterns = ["test_no_test_has_this_name"]
+        # only_unsandboxed: every test of the class is marked, so all three run and test_other alone skips
+        case = type("Case", (Samples, unittest.TestCase), {})
+        only_unsandboxed(case)
+        result = unittest.TestResult()
+        with unittest.mock.patch.dict(os.environ, {"HANSA_TESTS_NEED_PORTS": ""}):
+            unittest.TestLoader().loadTestsFromTestCase(case).run(result)
+        self.assertEqual((result.testsRun, result.failures, result.errors), (3, [], []))
+        self.assertEqual([t._testMethodName for t, why in result.skipped if why == ONLY_UNSANDBOXED], ["test_other"])
+        # the load inside OnlyUnsandboxedTest's own test: it loads those three samples and asserts as above
+        OnlyUnsandboxedTest("test_the_rest_skip_with_the_reason").test_the_rest_skip_with_the_reason()
+        # the load inside ModRunTest.run_case: it loads the mod's two tests
+        from tests.test_mod import ModRunTest
+        mod = ModRunTest("test_a_claude_that_can_run_them_passes_both")
+        mod.setUp()
+        self.addCleanup(mod.doCleanups)
+        result = mod.run_case(mod.stand_in())
+        self.assertEqual((result.testsRun, mod.outcome(result)), (2, ([], [])))
 
 
 class AlertBarkTest(unittest.TestCase):
@@ -18466,7 +18491,7 @@ def unsandboxed(test) -> bool:
 
 def only_unsandboxed(case):
     """Skip every test of a TestCase class but those a sandboxed run cannot make (unsandboxed)."""
-    for name in unittest.defaultTestLoader.getTestCaseNames(case):
+    for name in unittest.TestLoader().getTestCaseNames(case):
         if not unsandboxed(getattr(case, name)):
             setattr(case, name, unittest.skip(ONLY_UNSANDBOXED)(getattr(case, name)))
 

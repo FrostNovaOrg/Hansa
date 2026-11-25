@@ -2820,8 +2820,12 @@ class NotifyTest(DeskCase):
             populated = launch()
         self.assertEqual((len(self.denied_by(populated)), len(self.allowed_by(populated))),
                          (len(self.denied_by(empty)), len(self.allowed_by(empty))))
-        for argv in (empty, populated):
-            self.assertLess(sum(len(os.fsencode(arg)) + 1 for arg in argv), 128 * 1024)
+        # History must add nothing to the command line, not merely stay under a fixed figure: a home folder with
+        # two spellings (a /tmp home on macOS) already makes an empty history's launch over 128 KiB. The two
+        # launches differ only in generated names of the same length (session UUID, task id, temporary folder), so
+        # 256 bytes is room to spare; a rule per session folder would add hundreds of bytes for each of 3000.
+        size = lambda argv: sum(len(os.fsencode(arg)) + 1 for arg in argv)
+        self.assertLessEqual(size(populated) - size(empty), 256, (size(empty), size(populated)))
 
     def test_the_coordinator_keeps_access_to_shell_startup_files(self):
         from hansa.desk import HOME_STARTS
@@ -3264,6 +3268,20 @@ class NotifyTest(DeskCase):
             self.assertNotIn("Half a report", text)
             self.assertEqual([a.get("kind") for a in m.get("attempts") or []], [])  # not queued again, no rest
             self.assertFalse((self.desk.provider_state().get("mimo") or {}).get("cool_until"))
+
+    def test_a_run_stopped_at_its_turns_without_a_continuation_fails_at_the_lanes_ceiling(self):
+        # run.finish's fallback for the turn ceiling: a lane that names no max_turns and a task without
+        # --max-turns, in a run wrap_up does not continue (here it cannot): the built-in ceiling is the one told.
+        from hansa import run
+        s = self.desk.settings()
+        s["lanes"]["a"].pop("max_turns")
+        self.assertEqual(self.desk.save_settings(s), [])
+        with unittest.mock.patch.object(run, "wrap_up", return_value=None):
+            m, calls = self.turns_run()
+        self.assertEqual(calls, [])  # not continued: finish itself tells the ceiling
+        self.assertEqual(m["state"], "failed", m)
+        self.assertEqual(m["error"], f"stopped at the ceiling of {run.LANE_MAX_TURNS} turns: {run.CEILING}")
+        self.assert_page_code(m["error"], "task_ceiling", count=str(run.LANE_MAX_TURNS), unit="turns")
 
     def test_a_verifier_stopped_at_the_turn_ceiling_gives_the_verdict_it_writes_after_the_stop(self):
         parent = self.desk.new_task("Fix the badge")

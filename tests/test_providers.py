@@ -3152,8 +3152,8 @@ class ProviderTest(DeskCase):
     def test_a_follower_restarts_on_new_code_and_keeps_its_position(self):
         code = self.tmp / "code"  # hansa's code as installed: a copy, so the test can upgrade it
         source = Path(__file__).resolve().parent.parent
-        for folder in ("hansa", "contrib"):
-            shutil.copytree(source / folder, code / folder, ignore=shutil.ignore_patterns("__pycache__"))
+        # only hansa: it runs without contrib, and a copy here would hide an import of contrib from this test
+        shutil.copytree(source / "hansa", code / "hansa", ignore=shutil.ignore_patterns("__pycache__"))
         p, sock = self.session()
         r = subprocess.run([sys.executable, "-m", "hansa", "--desk", str(self.desk.root), "notify", "on"], cwd=self.tmp,
                            env={**os.environ, "PYTHONPATH": str(code), "CLAUDE_PID": str(p.pid),
