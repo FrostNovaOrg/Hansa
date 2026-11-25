@@ -73,6 +73,7 @@ Upgrading needs a few things done:
   the principal keeps from going out.
 - `hansa show` marks a requested cancel, lists a task's options and each try's start, and identifies runs
   that used no try.
+  Worker reports with invalid UTF-8 still display in `hansa show` and on the task page.
 - Pictures a worker or verifier saves for you stay with the task after the run ends.
   `hansa show` lists the pictures and where to find them.
 - A finished verification's next step fits its verdict; `hansa wait` gives the verdict.
@@ -251,8 +252,10 @@ Upgrading needs a few things done:
   recorded and shown on the page; taking an entry out makes the principal's ticks on that base stop counting
   until they tick again. Moving a lane to another base or removing it records and reports when that takes release
   files off the base and stops the principal's ticks there; `hansa explain` gives the real reason each tick
-  stopped counting. `hansa show` and posts recommend verification for changes to release files, including text
-  files listed by a sibling lane.
+  stopped counting.
+  For a change to one of these files, including text files listed by a sibling lane, the next step in
+  `hansa show` and posts names `hansa verify` while the change still needs verification. It offers a merge
+  only once a verification holds.
 - `hansa merge` refuses a follow-up of a task that did not hold until the follow-up's verification holds,
   unless you use `--despite-check`.
 - The last definite verification verdict stands until another definite verdict replaces it.
@@ -264,6 +267,7 @@ Upgrading needs a few things done:
 - hansa reads a task's logs outside the desk's lock when it publishes them, keeps about 2 MiB from each end of
   a large log, and marks what it left out.
 - Lane base changes refuse running or merging tasks and finished work waiting for review.
+  A merge lane's base also stays fixed while a merge check runs on it.
   `hansa merge` refuses a base that no longer holds the task's starting commit, counts the extra history
   and points to `hansa retry --fresh`; `--despite-check` cannot override this.
 - After a task check failed or could not run, `hansa merge --recheck` reruns it before the merge check and stops at the first failure.
@@ -280,12 +284,17 @@ Upgrading needs a few things done:
   on CI, where `HANSA_TESTS_NEED_PROCESSES=1` is set.
 - Running only some tests with `-k` no longer makes a later full load of the test suites, in the same process,
   see only those tests.
+- `DeskTest` in `tests/test_hansa.py` now holds only tests of running work. The other tests live in one file per
+  subject, such as `tests/test_release.py` and `tests/test_providers.py`, with shared support in `tests/kit.py`
+  and `tests/desk_case.py`.
 
 ### Releases and alerts
 
 - A waiting release request that can no longer go out (its base moved, or its command or push destination
   changed) says why and that it must be asked again, in `hansa release`, `hansa status` and `hansa explain lane`.
   The principal is no longer sent an alert or a new one-time code for it.
+  `hansa status` gives the step for passing a live one-time code only for a request that can still go out.
+  For a removed target or lane, the page's Chinese message names the command to set it up again.
 - When the forbidden words are only in the release or watch command, `hansa release` offers taking them out
   or asking the principal as alternatives, in one sentence.
 - Shortened alert batches keep each alert's next step when its start stays readable; short alerts use only the room they need, and alerts beyond what fits are counted with a pointer to `hansa status`.
@@ -471,6 +480,7 @@ Upgrading needs a few things done:
 - Server error details are available only to authenticated requests.
 - The Chinese page explains push-address refusals, including Bark's own reason, in Chinese.
 - Status warnings, task failure and hold reasons, provider problems and checks, credit rests and release refusals and failures use the page's language; terminal text is unchanged.
+  The Chinese page also translates the messages for runs that ended with an error or without an exit code.
 - Chinese text consistently uses 基础分支, 后台, Hansa and 禁词, including in alerts; alert tags remain `[hansa]`.
 - Each tab keeps its token in `sessionStorage` and sends `Authorization: Bearer` on API requests;
   changes also need `X-Hansa: 1`. The token is removed from the address; cookies do not authenticate requests.
@@ -478,8 +488,13 @@ Upgrading needs a few things done:
 
 ### Providers and usage limits
 
-- After a provider's key or connection changes, late worker results update only the tasks that produced them.
+- After a provider's key or connection changes, late worker results from the old key or connection update
+  only the tasks that produced them.
+  A key rejected during a resumed or continued run rests the provider even if the key was saved after the run
+  first started.
 - Provider rest messages use the saved rest kind to show the right remedy.
+  For a subscription provider that does not know its model, the advice is to change only its model on the page.
+  The page's waiting line gives the reason once and offers login or key advice only for login or key rests.
 - A provider entry can name another entry under `connection` to use its endpoint, login or Codex setup and its key,
   with its own model and effort, so one connection serves several models. `hansa explain provider` shows whose
   connection an entry uses. See [the desk guide](docs/desk.md).
@@ -508,6 +523,11 @@ Upgrading needs a few things done:
 - When a timed rest holds tasks, the coordinator hears once with the provider, reason, end time and waiting tasks; `hansa wait` shows the reason.
 - Use Claude's login or compatible providers, with per-provider models, effort and ordered lane
   selection. Known keys are redacted from published text and logs.
+  Saving a key removes it from earlier provider checks, keeping it out of their text in `hansa status` and
+  `hansa explain provider`.
+  Saving a key with a backslash or double quote also removes it from stored checks, task records and to-dos.
+  Checks and rests remove keys saved while the check or run was in progress before storing their text.
+  Checks remove known keys before cutting text to 200 characters.
 - On the page (**Settings, Coordinator**) the coordinator's helpers (scout, reviewer, operator) can have a model
   of their own, such as a cheaper one; left empty, they run on the coordinator's model as before.
   Beside it, the principal can set the helpers' effort; empty keeps each helper's own.
@@ -522,9 +542,12 @@ Upgrading needs a few things done:
 
 ### The terminal menu and `hansa doctor`
 
-- A coordinator's session started by `hansa up` is now compacted when idle at the principal's setting;
-  `hansa status` and the page say which sessions have that.
+- A coordinator's session started by `hansa up` is now compacted when idle at the principal's setting.
+  `hansa status` and the page identify those sessions, and `hansa status` gives the idle compaction threshold.
 - Help and error messages give commands and states that work.
+  `hansa close --help` explains when blocked work can be closed. `hansa release --help` names the changes
+  that make a release check its outgoing commits again. When removing target `default` brings back an older
+  saved release command, `hansa lane target` says so.
 - `hansa status` and the page show running releases, checks after a push and `hansa lane try` with minutes run and limits; `hansa status --json` lists them in `at_work`. The coordinator's status line names them instead of `idle`.
 - `hansa status` and the page's header show the coordinator's session at work, idle or waiting for an answer in its own window, and since when; `hansa status --json` gives `coordinator_session`.
 - The installer's SSH line forwards both page ports. `hansa doctor` on macOS without Homebrew says where to get it,
