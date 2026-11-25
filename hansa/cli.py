@@ -1385,13 +1385,12 @@ def _retry(desk: Desk, a) -> None:
         text = (_follow_up_start(desk, m) + f"\nFollow-up to {a.id} ({m['state']})."
                 + (f" What to change: {note}" if note else ""))
         report = desk.tasks_dir / a.id / "result.md"
-        if not report.exists() or not report.read_text(encoding="utf-8").strip():
+        if not report.exists() or not views.read_report(report).strip():
             report = desk.tasks_dir / earlier["id"] / "result.md"
         if earlier.get("blocked") or (report.parent.name == a.id and m.get("blocked")):
             report = None  # a blocked run's report is hansa's lines only, and never carried (run.block)
-        if report and report.exists() and report.read_text(encoding="utf-8").strip():
-            text += "\nThe earlier task's report:\n" + quoted_report(report.read_text(encoding="utf-8").strip()[-6000:],
-                                                                   "the earlier task's worker")
+        if report and report.exists() and (earlier_report := views.read_report(report).strip()):
+            text += "\nThe earlier task's report:\n" + quoted_report(earlier_report[-6000:], "the earlier task's worker")
         verification = standing_verification(desk, m)
         if verification is None and earlier is not m:
             verification = standing_verification(desk, earlier)
@@ -1399,11 +1398,11 @@ def _retry(desk: Desk, a) -> None:
         # a blocked verification's report is hansa's own lines only, and no text of a blocked run goes on (run.block)
         vreport = (desk.tasks_dir / vid / "result.md" if vid and verification.get("state") != "blocked"
                    and not verification.get("blocked") else None)
-        if vreport and vreport.exists() and vreport.read_text(encoding="utf-8").strip():
+        if vreport and vreport.exists() and (verification_report := views.read_report(vreport).strip()):
             verdict = desk.meta(vid).get("verdict") or "none"
             text += (f"\n\nThe report of {vid}, the verification of the earlier task (a worker who ran the change "
                      f"to see whether it holds; its verdict: {verdict}):\n"
-                     + quoted_report(vreport.read_text(encoding="utf-8").strip(), f"the worker who verified it ({vid})"))
+                     + quoted_report(verification_report, f"the worker who verified it ({vid})"))
     opts = {"lane": lane, "effort": a.effort or m.get("effort", ""), "model": a.model or m.get("model", ""),
             "max_turns": a.max_turns if a.max_turns is not None else m.get("max_turns", 0),
             "parent": a.id, "title": f"{own_title(m['title'])} (retry of {a.id})",
@@ -1658,7 +1657,7 @@ def queue_verification(desk: Desk, tid: str, *, lane="", effort="", note="", ses
         raise SystemExit(f"hansa: {held}; nothing was queued. hansa show {tid} says what it holds")
     d = desk.tasks_dir / tid
     task = (d / "task.md").read_text(encoding="utf-8").strip()
-    report = (d / "result.md").read_text(encoding="utf-8").strip() if (d / "result.md").exists() else ""
+    report = views.report_of(desk, tid)
     text = (VERIFY_TASK.format(id=tid, base=m["base"][:12], head=m["head"][:12]) + _check_ran(desk, m)
             + (f"\nLook in particular at: {note}\n" if note else "")
             + ("\nThis task is a follow-up: what it asked is the original task together with this round's note, "

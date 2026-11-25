@@ -47,6 +47,41 @@ class PageTest(DeskCase):
         self.assertIn("  report\x07\n  \t第二行🙂\u202e", shown)
         self.assertIn("Claude Code said: \n", shown)
 
+    def test_show_page_retry_and_verify_replace_invalid_utf8_in_reports(self):
+        base = self.git_out("rev-parse", "HEAD")
+        head = self.commit_in_repo("hello.txt", "hello\n")
+        tid = self.desk.new_task("Add hello.txt", state="done", lane="a", base=base, head=head, commits=1)
+        self.git_out("branch", f"task/{tid}", head)
+        folder = self.desk.tasks_dir / tid
+        self.assertNotIn("\nreport:\n", self.hansa("show", tid))
+        self.assertEqual(self.hansa("show", tid, "--report"), f"(no report: {tid} is done)\n")
+        self.assertNotIn("\nreport:\n", views.task_page(self.desk, tid)["text"])
+
+        (folder / "result.md").write_bytes(b"report \xff end\n")
+        with self.subTest(reader="show"):
+            self.assertIn("\nreport:\n  report � end\n", self.hansa("show", tid))
+        with self.subTest(reader="show --report"):
+            self.assertEqual(self.hansa("show", tid, "--report"), "report � end\n")
+        with self.subTest(reader="task page"):
+            self.assertIn("\nreport:\n  report � end\n", views.task_page(self.desk, tid)["text"] + "\n")
+
+        quote = r"(?m)^BEGIN REPORT ([0-9a-f]{16})\nreport � end\nEND REPORT \1$"
+        with self.subTest(reader="verify"):
+            self.hansa("verify", tid)
+            vid = self.desk.meta(tid)["verify"]
+            self.assertEqual(self.desk.meta(vid)["state"], "queued")
+            verification = self.desk.tasks_dir / vid
+            self.assertRegex((verification / "task.md").read_text(encoding="utf-8"), quote)
+            self.desk.update(vid, state="done", verdict="holds")
+            (verification / "result.md").write_bytes(b"verification \xff end\n")
+        with self.subTest(reader="retry"):
+            self.hansa("retry", tid, "x")
+            retry = self.desk.meta(tid)["replaced_by"]
+            self.assertEqual(self.desk.meta(retry)["state"], "queued")
+            task = (self.desk.tasks_dir / retry / "task.md").read_text(encoding="utf-8")
+            self.assertRegex(task, quote)
+            self.assertRegex(task, quote.replace("report � end", "verification � end"))
+
     # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_retired_settings_are_ignored_on_load_validate_run_and_page_save(self):
         old = self.desk.settings()
