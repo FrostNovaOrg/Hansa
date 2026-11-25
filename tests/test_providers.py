@@ -1637,7 +1637,7 @@ class ProviderTest(DeskCase):
             "result": "API Error: 400 model_not_found"}), "")
         with unittest.mock.patch.object(run.subprocess, "run", return_value=answer):
             checked = self.page_post("/api/check", {"provider": "claude"})
-        self.assertEqual((checked["ok"], checked["detail"]), (False, run.model_text("opus")))
+        self.assertEqual((checked["ok"], checked["detail"]), (False, run.model_text("opus", kind="subscription")))
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), checked["detail"])
         self.assertTrue(self.page_post("/api/key", {"provider": "claude", "key": "sk-page-model-key"})["ok"])
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), "")
@@ -1651,7 +1651,7 @@ class ProviderTest(DeskCase):
                 self.desk.write_key("claude", "sk-check-model", by="page")
                 with unittest.mock.patch.object(run.subprocess, "run", return_value=answer):
                     out = self.hansa_out("ping", "claude")
-                why = run.model_text("opus")
+                why = run.model_text("opus", kind="subscription")
                 self.assertIn(why, out)
                 self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), why)
                 for language, expected in (("en", why), ("zh", "服务商不认识模型 opus")):
@@ -1711,7 +1711,7 @@ class ProviderTest(DeskCase):
         [sent] = self.alerted(out)
         self.assertEqual((sent["kind"], sent["level"]), ("model", "urgent"))
         for words in ("服务商 claude", "不认识模型 opus", time.strftime("%H:%M", time.localtime(since)),
-                      "休息", "下一步", "网页", "模型或密钥", "设置 → 服务商"):
+                      "休息", "下一步", "网页", "更改它的模型（", "设置 → 服务商"):
             self.assertIn(words, sent["text"])
         self.assertNotIn("负责人", sent["text"])
 
@@ -1750,7 +1750,7 @@ class ProviderTest(DeskCase):
         sender.assert_called_once()
         payload = transport.call_args.args[0][0]["json"]
         self.assertEqual(payload["level"], "timeSensitive")
-        for words in ("provider claude", "model opus", "rest", "change its model or key", "Settings, Providers"):
+        for words in ("provider claude", "model opus", "rest", "change its model on the page", "Settings, Providers"):
             self.assertIn(words, payload["body"])
         self.assertTrue(self.page_save(lambda s: s["alert_push"][0].update(on=False))["ok"])
         self.desk.write_key("claude", "sk-model-disabled-push", by="page")
