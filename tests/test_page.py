@@ -1859,6 +1859,19 @@ class PageTest(DeskCase):
         records.append(self.assert_page_code(
             run.unusable_reason({"is_error": True, "api_error_status": 401}, "", codex=True)[1], "codex_not_logged_in",
             codex=True, status="401"))
+        # what keeps an Antigravity provider from running here (run.antigravity_problem)
+        ag = {"antigravity_path": str(self.tmp / "no agy <&>"), "antigravity_home": str(self.tmp)}
+        adapter = self.tmp / "ag" / "bin" / "claude-or-agy"
+        adapter.parent.mkdir(parents=True)
+        adapter.write_text("#!/bin/sh\n")
+        adapter.chmod(0o755)
+        with unittest.mock.patch.object(run.sys, "platform", "linux"):
+            tie(run.antigravity_problem(ag), "antigravity_not_mac")
+        with unittest.mock.patch.object(run.sys, "platform", "darwin"), \
+                unittest.mock.patch.object(run, "ANTIGRAVITY_ADAPTER", adapter):
+            tie(run.antigravity_problem(ag), "antigravity_cannot_run", what="program", path=ag["antigravity_path"])
+            tie(run.antigravity_problem({**ag, "antigravity_path": str(adapter)}), "antigravity_missing",
+                path=str(self.tmp / "ag" / "shim" / "hansa_antigravity_shim.py"))
         tie(run.network_reason({"is_error": True, "api_error_status": 529}, ""), "provider_overloaded", said="HTTP 529")
         tie(run.network_reason({"is_error": True, "api_error_status": 502}, ""), "provider_server", said="HTTP 502")
         tie(run.network_reason({"is_error": True, "result": "API Error: ECONNRESET"}, ""), "provider_network",
