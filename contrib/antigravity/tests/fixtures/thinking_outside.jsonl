@@ -1,0 +1,2 @@
+{"event": "init", "conversation_id": "8bfc5a1a-0000-4000-8000-000000000001", "init": {"model": "gemini-3.8-flash-low", "cwd": "/w", "tools": ["run_command"], "permission_mode": "always-proceed"}}
+{"event": "result", "result": {"conversation_id": "8bfc5a1a-0000-4000-8000-000000000001", "status": "SUCCESS", "response": "Done.", "num_turns": 1, "usage": {"input_tokens": 11250, "output_tokens": 217, "thinking_tokens": 50, "cache_read_tokens": 6865, "total_tokens": 11517}}}

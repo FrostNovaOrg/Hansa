@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""A fake `agy`: records how it was called (argv, stdin, working folder, environment), then replays a recorded
+`--output-format stream-json` stream.
+
+Its settings are in $TMPDIR/../fake.json (the adapter passes agy no variable of the tests'): "fixture", the JSONL to
+replay; the record goes to agy-record.json beside it. Fixture lines {"fake": "stderr", "text": ...} write to stderr,
+{"fake": "stdout", "text": ...} write a line that is not JSON, {"fake": "exit", "code": n} set the exit code, and
+{"fake": "pause", "name": N} make the file paused-N beside fake.json, then wait (30 s at most) for go-N there.
+"""
+import json
+import os
+import sys
+import time
+
+folder = os.path.dirname(os.environ["TMPDIR"].rstrip("/"))
+with open(os.path.join(folder, "fake.json")) as f:
+    fake = json.load(f)
+stdin = sys.stdin.read()
+with open(os.path.join(folder, "agy-record.json"), "w") as f:
+    json.dump({"argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd(), "env": dict(os.environ),
+               "stdin_tty": os.isatty(0), "stdout_tty": os.isatty(1)}, f)
+code = 0
+with open(fake["fixture"]) as f:
+    lines = [x for x in f if x.strip()]
+for line in lines:
+    ev = json.loads(line)
+    if "fake" in ev:
+        if ev["fake"] == "stderr":
+            sys.stderr.write(ev["text"] + "\n")
+            sys.stderr.flush()
+        elif ev["fake"] == "stdout":
+            sys.stdout.write(ev["text"] + "\n")
+            sys.stdout.flush()
+        elif ev["fake"] == "exit":
+            code = ev["code"]
+        elif ev["fake"] == "pause":
+            open(os.path.join(folder, f"paused-{ev['name']}"), "w").close()
+            end = time.time() + 30
+            while time.time() < end and not os.path.exists(os.path.join(folder, f"go-{ev['name']}")):
+                time.sleep(0.05)
+        continue
+    sys.stdout.write(line.rstrip("\n") + "\n")
+    sys.stdout.flush()
+sys.exit(code)

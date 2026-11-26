@@ -188,7 +188,7 @@ def check_links(root):
     tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode("utf-8")
     paths = [Path(name) for name in tracked.split("\0") if name and
              Path(name).suffix.lower() in (".md", ".markdown") and
-             not name.startswith(("tests/", "contrib/codex/tests/"))]
+             not name.startswith(("tests/", "contrib/codex/tests/", "contrib/antigravity/tests/"))]
     errors, checked, cache = [], 0, {}
     for path in paths:
         source = root / path
