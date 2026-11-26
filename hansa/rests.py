@@ -5,7 +5,7 @@ import json
 import time
 from pathlib import Path
 
-from .desk import claude_home, connected_providers, key_name, provider_entry, read_json, stored, write_json
+from .desk import adapter_kind, claude_home, connected_providers, key_name, provider_entry, read_json, stored, write_json
 
 # How a provider rests (a provider state's rest_how, the page's `how`; blank when it does not, or for the kinds
 # below): until the reset time its error gave, for cool_minutes, for another desk's limit, for credit, or for an
@@ -64,11 +64,11 @@ def login(desk, name, p):
     with `connection` has the named entry's)."""
     if p["kind"] == "subscription":
         return fingerprint(str(claude_home(desk.state_dir, name, p).resolve()))
-    if p["kind"] == "codex":
-        home = p.get("codex_home")
+    if adapter := adapter_kind(p):  # an adapter kind's sign-in folder (Codex's home)
+        home = p.get(adapter["home_field"])
         if not isinstance(home, str) or not home.startswith("/"):
             return ""
-        return fingerprint({"codex_home": stored(str(Path(home).resolve()))})
+        return fingerprint({adapter["home_field"]: stored(str(Path(home).resolve()))})
     owner = key_name(name, p)
     return fingerprint([p.get("base_url"), desk.read_key(owner)]) if desk.has_key(owner) else ""
 
