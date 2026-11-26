@@ -473,7 +473,10 @@ class Seen:
     """Everything that ran below srt (`top`, the leader of its own group and session), remembered while the run
     goes on, with its process group and session: agy's commands run in sessions of their own, and what they leave
     has parent 1 once they end (measured). A process is recorded when its parent is a recorded one, or when it
-    shares a recorded group or session and started after srt did. Never what `protect` names."""
+    shares a recorded group or session and started after srt did. Never what `protect` names. A command's shell
+    that lives less than one look (LOOK) and leaves processes in its new group is not recorded; those are taken by
+    hansa's own sweep at the run's end, which finds them by HANSA_RUN in their environment or the run's temporary
+    folder as their TMPDIR (agy's commands inherit both from agy)."""
 
     def __init__(self, top: int, protect: dict):
         self.top = top

@@ -3,6 +3,7 @@ and a way to call bin/claude-or-agy as hansa calls claude, with the fakes in pla
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,8 +25,23 @@ import hansa.run as hansa_run  # noqa: E402  hansa's own sandbox for a worker, f
 import hansa_antigravity_shim as shim  # noqa: E402
 from tests.kit import NEED_PROCESSES, skip_in_sandbox  # noqa: E402  the suite's skip where a sandbox refuses
 
-for f in FAKES.iterdir():
-    f.chmod(0o755)
+def make_runnable(folder):
+    """Set the mode of the fake programs in `folder`: its regular files whose names do not begin with a dot. A
+    folder, a link or a dot name there is left alone (Claude Code's sandbox leaves a .claude folder where one of
+    its commands ran, and refuses any change to it), and nothing found there makes this raise."""
+    try:
+        entries = list(Path(folder).iterdir())
+    except OSError:
+        return
+    for f in entries:
+        try:
+            if not f.name.startswith(".") and stat.S_ISREG(f.lstat().st_mode):
+                f.chmod(0o755)
+        except OSError:
+            pass
+
+
+make_runnable(FAKES)
 
 MODEL = "gemini-3.8-flash-low"
 SYSTEM = "You are a worker on task t1.\nSay \"done\" when done; C:\\path stays."
