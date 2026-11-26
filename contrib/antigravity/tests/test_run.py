@@ -99,6 +99,18 @@ class WhatAgyWasGiven(Scratch):
                 self.assertNotIn(k, env)
             self.assertEqual((env["HANSA_RUN"], env["GIT_COMMITTER_DATE"]), ("r1", "2026-01-01T00:00:00"))
 
+    def test_hansas_variables_for_commands_reach_agy_when_set(self):
+        given = {"HANSA_TASK": "t7", "HANSA_RUN": "r7", "HANSA_PICTURES_DIR": str(self.root / "pictures"),
+                 "HANSA_BENCH_DIR": str(self.root / "bench"), "HANSA_BENCH_EPOCH": "1764000000"}
+        self.assertEqual(set(given), set(shim.HANSA_VARS))
+        run, code = self.run_worker(**given)
+        self.assertEqual(code, 0, self.err)
+        env = self.agy_called()["env"]
+        self.assertEqual({k: env.get(k) for k in given}, given)
+        run, code = self.run_worker(**{k: None for k in given})  # unset: none is made up
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual([k for k in given if k in self.agy_called()["env"]], [])
+
     def test_no_effort_no_effort_flag(self):
         run, code = self.run_worker(argv=self.worker_argv(effort=""))
         self.assertEqual(code, 0, self.err)

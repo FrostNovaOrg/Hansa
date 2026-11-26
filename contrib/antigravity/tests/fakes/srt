@@ -12,7 +12,7 @@ argv = sys.argv[1:]
 assert argv[0] == "--settings" and argv[2] == "--", argv
 folder = os.path.dirname(os.environ["TMPDIR"].rstrip("/"))
 with open(os.path.join(folder, "srt-record.json"), "w") as f:
-    json.dump({"settings": json.load(open(argv[1])), "command": argv[3:], "env": dict(os.environ),
+    json.dump({"pid": os.getpid(), "settings": json.load(open(argv[1])), "command": argv[3:], "env": dict(os.environ),
                "cwd": os.getcwd()}, f)
 child = subprocess.Popen(argv[3:])
 code = child.wait()

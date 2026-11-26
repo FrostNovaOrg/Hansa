@@ -8,17 +8,24 @@ HANSA_ANTIGRAVITY_RUN=1 and the provider's settings in the environment. A worker
 shape hansa reads from `claude -p --output-format json`. Without the switch, a call is the real claude's: this
 process execs it, with the same arguments, stdin and environment.
 
-Not built yet (later tasks): stopping a run (signals, a watchdog, --max-turns, which is read and kept), telling
-agy's errors apart for hansa (usage limit, lost sign-in, unknown model), and the provider check.
+A run is stopped at hansa's --max-turns and on a stop signal; whatever ended it, what ran below srt is stopped
+(by process, by process group and by session: agy's commands leave both), and the run's stored conversation is
+deleted from the workers' home. A watchdog in its own session stops the run when the adapter is killed outright.
+
+Not built yet (later tasks): telling agy's errors apart for hansa (usage limit, lost sign-in, unknown model), and
+the provider check.
 
 Python 3.9, standard library only. It imports neither hansa nor the Codex adapter: the code it shares with the
 Codex shim is copied here.
 """
 import base64
+import errno
 import json
 import os
 import re
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,6 +51,17 @@ PRINT_TIMEOUT = "86400s"  # agy's own limit on a run; hansa's ceilings stop it s
 DEFAULT_MAX_TURNS = 300  # hansa always gives --max-turns; its own default
 MAX_REPORT_CHARS = 40_000 - 1  # hansa/views.py's REPORT_CHARS includes the final newline
 POLL = 0.2  # seconds between looks at agy's output, while it writes nothing new
+LOOK = 2  # seconds between looks at what runs below srt, as the Codex shim looks
+STOP_GRACE = 3  # seconds between SIGTERM and SIGKILL; hansa waits 10 after its SIGTERM (agy itself ends in 0.4)
+WATCHDOG = "--hansa-antigravity-watchdog"
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# For the tests only, as the Codex shim's: no watchdog (so the shim's own handling of a signal is what stops srt)
+NO_WATCHDOG = "HANSA_ANTIGRAVITY_TEST_NO_WATCHDOG"
+# Where agy keeps a run's conversation, in the workers' home (measured): conversations/<id>.db with SQLite's side
+# files, and brain/<id>/. A later run's commands can read every one stored there, so each run's is deleted.
+AGY_STATE = ".gemini/antigravity-cli"
+CONVERSATION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+DB_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal")
 ERROR_PREFIX = "Antigravity: "  # an error answer's result, before agy's own words
 SHIM = "hansa-antigravity-shim: "  # an error answer's result for the adapter's own refusals
 # The project folders at the top of the worktree a run may not write, whole, as in the Codex shim
@@ -372,6 +390,211 @@ def agy_env(env: dict, home: str, tmp: str, zsh_prefix: str) -> dict:
     return out
 
 
+# ---- processes (from the Codex shim: _sysctl, process_table, its descendants as Seen.look, stop_tree as
+# Seen.stop, watchdog; here each process's group and session too) ---------------------------------------------
+
+def _sysctl(*mib):
+    import ctypes
+    import ctypes.util
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    name = (ctypes.c_int * len(mib))(*mib)
+    for _ in range(5):
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(name, len(mib), None, ctypes.byref(size), None, 0) != 0:
+            return b""
+        size.value += 648 * 16
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(name, len(mib), buf, ctypes.byref(size), None, 0) == 0:
+            return buf.raw[:size.value]
+        if ctypes.get_errno() != errno.ENOMEM:
+            return b""
+    return b""
+
+
+def process_table() -> dict:
+    """{pid: (parent pid, start, process group, session)} of the running processes; {} when it cannot be read.
+    /proc on Linux; on macOS sysctl, as hansa does (its sandbox will not start ps): a kinfo_proc is 648 bytes, its
+    start at 0, state at 36, pid at 40, parent at 560, group at 564; the session from getsid (None when refused)."""
+    out = {}
+    if os.path.isdir("/proc"):
+        for p in os.listdir("/proc"):
+            try:
+                if p.isdigit():
+                    with open(f"/proc/{p}/stat") as fh:
+                        f = fh.read().rsplit(")", 1)[1].split()
+                    if f[0] != "Z":
+                        out[int(p)] = (int(f[1]), f[19], int(f[2]), int(f[3]))
+            except (OSError, IndexError, ValueError):
+                pass
+        return out
+    try:
+        data = _sysctl(1, 14, 0, 0)  # CTL_KERN, KERN_PROC, KERN_PROC_ALL
+    except (OSError, AttributeError, ImportError, TypeError, ValueError):
+        return {}
+    for i in range(0, len(data) - 647, 648):
+        k = data[i:i + 648]
+        pid = struct.unpack_from("@i", k, 40)[0]
+        if pid > 0 and k[36] != 5:  # not a zombie
+            try:
+                sid = os.getsid(pid)
+            except OSError:
+                sid = None
+            out[pid] = (struct.unpack_from("@i", k, 560)[0], "%d.%06d" % struct.unpack_from("@li", k, 0),
+                        struct.unpack_from("@i", k, 564)[0], sid)
+    return out
+
+
+def protected(shim: int = 0, given=None) -> dict:
+    """What a stop never signals: process 1 (and 0), this process, `shim` (the adapter, for its watchdog), the
+    parent of each (hansa, for the adapter), and their process groups and sessions; with `given`'s."""
+    out = {k: set((given or {}).get(k) or ()) | {0, 1} for k in ("pids", "groups", "sessions")}
+    me = os.getpid()
+    table = process_table()
+    for pid in {me, shim or me}:
+        parent = os.getppid() if pid == me else table.get(pid, (0,))[0]
+        for p in (pid, parent):
+            out["pids"].add(p)
+            for k, look in (("groups", os.getpgid), ("sessions", os.getsid)):
+                try:
+                    out[k].add(look(p))
+                except OSError:
+                    pass
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def started_since(start, since) -> bool:
+    try:
+        return float(start) >= float(since)
+    except (TypeError, ValueError):
+        return False
+
+
+class Seen:
+    """Everything that ran below srt (`top`, the leader of its own group and session), remembered while the run
+    goes on, with its process group and session: agy's commands run in sessions of their own, and what they leave
+    has parent 1 once they end (measured). A process is recorded when its parent is a recorded one, or when it
+    shares a recorded group or session and started after srt did. Never what `protect` names."""
+
+    def __init__(self, top: int, protect: dict):
+        self.top = top
+        self.protect = {k: set(v) for k, v in protect.items()}
+        self.procs = {}  # pid: start
+        self.groups, self.sessions = set(), set()
+        self.since = None  # srt's start
+
+    def add(self, pid, row):
+        self.procs[pid] = row[1]
+        if row[2] not in self.protect["groups"]:
+            self.groups.add(row[2])
+        if row[3] is not None and row[3] not in self.protect["sessions"]:
+            self.sessions.add(row[3])
+
+    def look(self) -> dict:
+        """Record what runs now; the process table it read."""
+        table = process_table()
+        if self.top in table and self.top not in self.procs and self.top not in self.protect["pids"]:
+            self.since = table[self.top][1]
+            self.add(self.top, table[self.top])
+        grew = True
+        while grew:
+            grew = False
+            for pid, row in table.items():
+                if pid in self.procs or pid in self.protect["pids"]:
+                    continue
+                ppid, start, group, session = row
+                if (ppid in self.procs and table.get(ppid, (0, None))[1] == self.procs[ppid]
+                        or self.since is not None and started_since(start, self.since)
+                        and (group in self.groups or session in self.sessions)):
+                    self.add(pid, row)
+                    grew = True
+        return table
+
+    def members(self, table: dict) -> list:
+        """The recorded processes still running (all recorded ones when the table cannot be read)."""
+        return [p for p, s in self.procs.items() if p not in self.protect["pids"]
+                and (not table or table.get(p, (0, None))[1] == s)]
+
+    def stop(self, proc=None, grace: float = STOP_GRACE) -> None:
+        """SIGTERM to srt's group, then to every recorded process and to each recorded group that still has
+        members (a session's members are recorded ones); up to `grace` seconds while any runs, then SIGKILL the
+        same way."""
+        def send(sig):
+            table = self.look()  # before the signal: what runs below agy is found by its parent while agy lives
+            if self.top not in self.protect["pids"] and self.top not in self.protect["groups"]:
+                try:
+                    os.killpg(self.top, sig)
+                except OSError:
+                    pass
+            alive = self.members(table)
+            for pid in alive:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            for g in {table[p][2] for p in alive if p in table} & self.groups:
+                try:
+                    os.killpg(g, sig)
+                except OSError:
+                    pass
+        send(signal.SIGTERM)
+        end = time.time() + grace
+        while time.time() < end:
+            if not self.members(self.look()):
+                break
+            time.sleep(0.1)
+        send(signal.SIGKILL)
+
+
+def watchdog(shim: int, top: int, given: dict) -> None:
+    """Watches the adapter from a session of its own: when it dies without stopping the run (SIGKILL), stop srt's
+    group and all it recorded. As the Codex shim's."""
+    seen = Seen(top, protected(shim, given))
+    while True:
+        time.sleep(0.5)
+        if os.getppid() != shim:
+            seen.stop()
+            return
+        table = seen.look()
+        if table and top not in table:  # srt ended: the adapter cleans up after it
+            return
+
+
+# ---- the run's stored conversation ---------------------------------------------------------------------------
+
+def forget_conversation(home: str, cid: str) -> str:
+    """Delete the run's conversation `cid` from the workers' home: conversations/<id>.db with SQLite's side files
+    and brain/<id>/, in AGY_STATE, by those names only. Only for an id of the shape agy gives; a link at one of the
+    names is removed as a link, a folder on the way that is a link is not gone through. Why something could not
+    be deleted; '' when all is gone or there was nothing."""
+    if not home or not isinstance(cid, str) or not CONVERSATION_ID.fullmatch(cid):
+        return ""
+    base = home
+    for part in AGY_STATE.split("/"):
+        base = os.path.join(base, part)
+        if os.path.islink(base):
+            return f"{base} is a symbolic link; it was not followed"
+        if not os.path.isdir(base):
+            return ""
+    problems = []
+    for folder, names in (("conversations", [cid + s for s in DB_SUFFIXES]), ("brain", [cid])):
+        d = os.path.join(base, folder)
+        if os.path.islink(d):
+            problems.append(f"{d} is a symbolic link; it was not followed")
+            continue
+        for name in names:
+            path = os.path.join(d, name)
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                problems.append(f"{path}: {e.strerror or e}")
+    return "; ".join(problems)
+
+
 # ---- what agy said -----------------------------------------------------------------------------------------
 
 def answer(subtype: str, result: str, sid: str, turns: int = 0, model: str = "", usage=None, **extra) -> dict:
@@ -476,6 +699,7 @@ class Events:
         self.model, self.conversation, self.result, self.init = "", "", None, False
         self.step_usage = []  # each DONE agent_response's usage, for a result without one
         self.other = []  # lines that were not JSON objects
+        self.quiet = False  # stopping: no more progress
 
     def line(self, raw: bytes):
         text = raw.decode("utf-8", "replace").strip()
@@ -519,7 +743,12 @@ class Events:
             return
         else:
             return
-        self.progress.event(len(self.tools), self.note)
+        if not self.quiet:
+            self.progress.event(len(self.tools), self.note)
+
+    def said(self) -> str:
+        """What agy wrote so far: its responses' texts, in the order they began."""
+        return "\n\n".join(t.strip() for t in self.texts.values() if t.strip())
 
     def usage(self):
         u = (self.result or {}).get("usage")
@@ -534,6 +763,11 @@ class Events:
 
 # ---- the run -----------------------------------------------------------------------------------------------
 
+class Run:
+    proc = None  # srt
+    seen = None  # a Seen: what ran below it
+
+
 def run_agy(argv: list, env: dict) -> int:
     with ExitStack() as files:
         return _run_agy(argv, env, files)
@@ -544,10 +778,10 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
     sid = a["--session-id"]
     model = a.get("--model") or ""
     effort = a.get("--effort") or ""
-    try:  # read and kept for the next task, which stops a run at hansa's --max-turns
-        max_turns = int(a.get("--max-turns") or DEFAULT_MAX_TURNS)  # noqa: F841
+    try:
+        max_turns = int(a.get("--max-turns") or DEFAULT_MAX_TURNS)
     except ValueError:
-        max_turns = DEFAULT_MAX_TURNS  # noqa: F841
+        max_turns = DEFAULT_MAX_TURNS
     agy = env.get(BIN_SETTING) or ""
     home = env.get(HOME_SETTING) or ""
     if home.startswith("/"):
@@ -627,15 +861,13 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
     command = [srt, "--settings", sfile, "--", "/bin/sh", "-c", INNER, "hansa-agy", lane_env, home,
                *agy_argv(agy, model, effort, os.path.join(tmp, "agy.log"))]
     events = Events(Progress(env.get("CLAUDE_CONFIG_DIR", ""), sid))
-    try:
-        proc = subprocess.Popen(command, cwd=wt, env=agy_env(env, home, tmp, zsh_prefix), stdin=task, stdout=jsonl,
-                                stderr=err, start_new_session=True)
-    except OSError as e:
-        return failed(f"srt could not start: {e}")
     # agy's stdout is a file the shim follows, as the Codex shim follows Codex's: complete lines as they arrive
-    offset, partial, ended = 0, b"", False
-    while not ended:
-        ended = proc.poll() is not None  # before the read: what agy wrote is then all in the file
+    offset, partial, over = 0, b"", False
+
+    def read_events(ended):
+        nonlocal offset, partial, over
+        if jsonl.closed:
+            return False
         chunk = os.pread(jsonl.fileno(), max(os.fstat(jsonl.fileno()).st_size - offset, 0), offset)
         offset += len(chunk)
         lines = (partial + chunk).split(b"\n")
@@ -645,9 +877,94 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
             partial = b""
         for line in lines:
             events.line(line)
-        if not chunk and not ended:
+            if len(events.tools) > max_turns and not events.quiet:  # past hansa's ceiling: the run stops
+                over = True
+                break
+        return bool(chunk)
+
+    def conversation_gone(ans):
+        """Delete the run's stored conversation; a failure is a line of an error answer's text, else of stderr."""
+        why = forget_conversation(home, events.conversation)
+        if not why:
+            return ans
+        line = f"{SHIM}the run's conversation {events.conversation} could not be deleted from {HOME_SETTING}: {why}"
+        if ans is not None and ans["subtype"] != "success":
+            return {**ans, "result": (ans["result"] + "\n\n" if ans["result"] else "") + line}
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+        return ans
+
+    def extra():
+        return {"antigravity_conversation_id": events.conversation} if events.conversation else {}
+
+    def on_signal(sig, _frame):  # hansa's ceiling, or a cancel: srt, agy and what they started go too
+        for s in STOP_SIGNALS:
+            signal.signal(s, signal.SIG_IGN)  # another stop must not restart the grace
+        if Run.seen is not None:
+            Run.seen.stop(Run.proc)
+        events.quiet = True
+        read_events(ended=True)  # include events written just before or during the stop
+        said, usage = events.said(), events.usage()
+        ans = None
+        if events.tools or said or usage:
+            ans = answer("error_during_execution", said, sid, len(events.tools), events.model or model, usage,
+                         **extra())
+        ans = conversation_gone(ans)
+        if ans is not None:
+            emit(ans)
+        files.close()
+        os._exit(128 + sig)
+    for s in STOP_SIGNALS:
+        signal.signal(s, on_signal)
+
+    # A signal held back until Run.seen is set and the watchdog runs, then handled once: srt is never left behind.
+    # The children start with the mask as it was.
+    was = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+
+    def unmasked():
+        signal.pthread_sigmask(signal.SIG_SETMASK, was)
+    dog = None
+    try:
+        try:
+            proc = subprocess.Popen(command, cwd=wt, env=agy_env(env, home, tmp, zsh_prefix), stdin=task,
+                                    stdout=jsonl, stderr=err, start_new_session=True, preexec_fn=unmasked)
+        except OSError as e:
+            return failed(f"srt could not start: {e}")
+        protect = protected()
+        Run.proc, Run.seen = proc, Seen(proc.pid, protect)
+        if not env.get(NO_WATCHDOG):
+            try:  # in a session of its own, so that hansa's kill of this one's group leaves it to clean up
+                dog = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), WATCHDOG, str(os.getpid()),
+                                        str(proc.pid), json.dumps(protect)], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                                       preexec_fn=unmasked)
+            except OSError:
+                pass
+    finally:
+        unmasked()
+    looked, ended = 0.0, False
+    while not (ended or over):
+        # The handler stops with what was recorded and drains this same reader: both are changed with it held back.
+        was_reading = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            if time.time() - looked > LOOK:
+                looked = time.time()
+                Run.seen.look()
+            ended = proc.poll() is not None  # before the read: what agy wrote is then all in the file
+            changed = read_events(ended)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, was_reading)
+        if over:
+            Run.seen.stop(proc)
+        elif not changed and not ended:
             time.sleep(POLL)
     code = proc.wait()
+    Run.seen.stop()  # what agy left running, after any end
+    if dog is not None:
+        dog.kill()
+        dog.wait()
+    for s in STOP_SIGNALS:  # the run is over: what is left is the answer
+        signal.signal(s, signal.SIG_IGN)
     try:
         err.seek(0)
         stderr = err.read().decode("utf-8", "replace")
@@ -655,12 +972,14 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
         stderr = ""
     model_name = events.model or model
     usage = events.usage()
-    extra = {"antigravity_conversation_id": events.conversation} if events.conversation else {}
     turns = len(events.tools)
+    if over:  # as the Codex shim answers a run past its ceiling
+        return emit(conversation_gone(answer("error_max_turns", events.said(), sid, turns, model_name, usage,
+                                             **extra())))
     res = events.result
     response = str((res or {}).get("response") or "")
     if code == 0 and res is not None and res.get("status") == "SUCCESS" and response.strip():
-        return emit(answer("success", response, sid, turns, model_name, usage, **extra))
+        return emit(conversation_gone(answer("success", response, sid, turns, model_name, usage, **extra())))
     words = error_words(res, stderr, events.other)
     if not words:
         if res is None:
@@ -669,7 +988,8 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
             words = f"agy's run ended with status {res.get('status')} (exit {code})"
         else:
             words = f"agy ended (exit {code}) with an empty response"
-    return emit(answer("error_during_execution", ERROR_PREFIX + words, sid, turns, model_name, usage, **extra))
+    return emit(conversation_gone(answer("error_during_execution", ERROR_PREFIX + words, sid, turns, model_name,
+                                         usage, **extra())))
 
 
 def given_env() -> dict:
@@ -686,6 +1006,9 @@ def given_env() -> dict:
 
 
 def main(argv: list) -> int:
+    if argv[:1] == [WATCHDOG]:
+        watchdog(int(argv[1]), int(argv[2]), json.loads(argv[3]))
+        return 0
     env = given_env()
     kind = call_kind(argv, env)
     if kind == "pass":

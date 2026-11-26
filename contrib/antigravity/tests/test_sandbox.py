@@ -170,3 +170,31 @@ class Refused(Scratch):
     def test_a_missing_setting_is_refused(self):
         run = self.refused(HANSA_ANTIGRAVITY_HOME="")
         self.assertIn("HANSA_ANTIGRAVITY_HOME is not set", run["result"])
+
+    def test_a_dangling_link_in_place_of_a_writable_folder_is_refused(self):
+        for n in shim.HOME_WRITE:
+            with self.subTest(folder=n):
+                link = self.home / n
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(self.root / "nowhere" / n.replace("/", "-"))
+                self.assertFalse(link.exists())  # dangling
+                run = self.refused()
+                self.assertIn(f"{link} is a symbolic link", run["result"])
+                self.assertIn("must be a real folder", run["result"])
+                link.unlink()
+                self.assertFalse((self.root / "nowhere").exists(), "nothing was made through the link")
+
+    def test_a_link_at_library_or_application_support_is_refused(self):
+        target = self.root / "outside-library"
+        (target / "Application Support").mkdir(parents=True)
+        for n in ("Library", "Library/Application Support"):
+            with self.subTest(folder=n):
+                for x in (self.home / "Library/Application Support", self.home / "Library"):
+                    if x.is_symlink():
+                        x.unlink()
+                link = self.home / n
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target if n == "Library" else target / "Application Support")
+                run = self.refused()
+                self.assertIn(f"{link} is a symbolic link", run["result"])
+                self.assertEqual(sorted(p.name for p in target.rglob("*")), ["Application Support"])
