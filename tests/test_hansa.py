@@ -18511,6 +18511,7 @@ from tests.test_providers import AdapterKindTableTest  # noqa: E402 - desk.py's 
 from tests.test_providers import AdapterRunTableTest  # noqa: E402 - run.py's table of adapter kinds (ADAPTERS)
 from tests.test_antigravity import AntigravitySettingsTest  # noqa: E402 - kind antigravity's settings and shared fences
 from tests.test_antigravity import AntigravityRunTest  # noqa: E402 - what a run of kind antigravity gets
+from tests.test_antigravity_adapter import AntigravityAdapterTest  # noqa: E402 - hansa with the real Antigravity adapter over its fake agy
 from tests.test_alerts import AlertTest  # noqa: E402 - alerts, split out of DeskTest
 from tests.test_forbidden_words import ForbiddenWordsTest  # noqa: E402 - forbidden words, split out of DeskTest
 from tests.test_release import ReleaseTest  # noqa: E402 - releases and targets, split out of DeskTest
