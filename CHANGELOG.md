@@ -502,6 +502,9 @@ Upgrading needs a few things done:
   its own name, effort, Ping and Remove, added with **Add a model**. To move a provider set up separately, remove it
   from its own card and add it as a model on the destination card.
 - On **Settings, Providers**, a taken name now gets a message at the field where it was typed, replacing the full name rule. It says that a provider named NAME is already here, NAME is already a model of this card or the name is already used on this page. If the provider has its own card and no other models, the message also says to remove it there and add it here as a model.
+- Saving settings refuses sign-in folders of providers of different kinds (a Codex home and an Antigravity home)
+  that are the same folder or one inside the other, on the page in its language, so a run of one kind cannot
+  read the other's sign-in. Two providers of one kind may still share a home.
 - Entries on one connection (the same login as for shared usage rests) rest together when it is out of credit,
   loses its login or has its key rejected; one alert, or one line to the coordinator, names them all. A top-up,
   a good ping or a new key for the connection brings them all back. An unknown model still rests only its own entry.
@@ -642,6 +645,11 @@ Upgrading needs a few things done:
   how a desk is run and push services. Tests keep each guide's headings and code blocks in step with English.
 - The maintainers' suggestions on models and effort for the coordinator, workers and verifiers are in the new guide,
   [Choosing models](docs/models.md) ([Chinese](docs/zh-CN/models.md)).
+  It also explains how to change the coordinator's effort inside a running Claude Code session with `/effort`,
+  which change lasts, and when the change keeps the prompt cache.
+- The card says that a follow-up does not go on in the earlier conversation on Antigravity either, that
+  Antigravity counts `agy`'s tool steps as replies, and that a run stopped at its ceiling is not continued
+  there to write its report, as for Codex.
 - The [backup instructions](docs/desk.md#backing-up-and-moving-a-desk) keep goals and decisions.
 
 ### Codex, a provider of its own kind
@@ -686,6 +694,28 @@ Upgrading needs a few things done:
 - The adapter now runs the model set for its provider on the page; `HANSA_CODEX_MODEL` is only a fallback.
   Existing providers with placeholder model names must now name the Codex model.
 - Codex runs disable memories and external agent memory import.
+
+### Antigravity, a provider of its own kind
+
+- Workers and verifiers can run on Google's Antigravity command line (`agy`), through a new optional adapter,
+  as they can on Codex; the coordinator stays Claude Code. For now it runs on macOS only: on Linux hansa refuses
+  to start it. [Antigravity](docs/antigravity.md) covers setup; the [adapter's guide](contrib/antigravity/README.md)
+  lists what it needs and how its failures read.
+- Settings offers the provider kind Antigravity, with the path of the `agy` program, a home folder kept for workers
+  and a model; it has no address and no key. Sign it in once in a terminal with `HOME=<home> <program>`; the page
+  and `hansa explain provider` give that command with your paths. Each Antigravity home is kept from every run
+  but its own provider's.
+- A lane that uses it needs `localhost` on its network list, because `agy` opens a local port. That lets the lane's
+  commands reach every service listening on the machine's loopback, not only `agy`'s: give it a lane of its own.
+- Its failures are handled as Codex's are: a lost sign-in rests the provider until you sign in again and
+  `hansa ping` answers, without using a try; an unknown model rests it until its model is changed or a check
+  passes; a used-up quota rests it until the reset time `agy` gives; a dropped connection or a server error queues
+  the run again; a run stopped by the provider's safety filter ends `blocked` for you to decide. Providers on one
+  Antigravity home share their rests.
+- `hansa ping` checks such a provider without calling a model: it asks `agy` whether it is signed in, whether the
+  model's quota has anything left and whether it knows the model.
+- A follow-up, a repeated verification or a run started again after a cut-off begins a new conversation, and a run
+  stopped at its lane's ceiling is not continued to write its report.
 
 ## 0.4.0 — 2026-09-17
 
