@@ -39,7 +39,7 @@ from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TI
                    DEFAULT_COOL_MINUTES, LANE_MERGE_BATCH,
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
                    WRITE_FILE, copy_file, read_json, release_files_by_lane, release_files_in, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
-from .desk import _one_look, lane_env as checked_env
+from .desk import _one_look, adapter_kind, lane_env as checked_env
 from .rests import REST_KINDS, rest_kind
 from .srt_output import protected
 from .states import UNFINISHED, lane_occupied, merge_check_running, occupied_lane
@@ -1774,9 +1774,9 @@ def codex_login(p: dict) -> str:
 
 
 def provider_login_remedy(p: dict) -> dict:
-    """The exact command and account used by provider views and the page."""
-    if p.get("kind") == "codex":
-        return {"login": f"`{codex_login(p)}`"}
+    """The exact command and account used by provider views and the page: an adapter kind's own sign-in (ADAPTERS)."""
+    if adapter := adapter_of(p):
+        return {"login": f"`{adapter['login'](p)}`"}
     # Start Claude Code as the worker does. On macOS, setting even the default config dir can use a different keychain entry.
     login = f"CLAUDE_CONFIG_DIR={shlex.quote(p['config_dir'])} claude" if p.get("config_dir") else "claude"
     remedy = {"login": f"`{login}`"}
@@ -1807,8 +1807,21 @@ def codex_problem(p: dict) -> str:
 
 
 def provider_program(p: dict, claude: str = "") -> str:
-    """Codex always uses this installation's adapter, regardless of how serve was started."""
-    return str(CODEX_ADAPTER) if p["kind"] == "codex" else claude or claude_bin()
+    """An adapter kind (ADAPTERS; Codex) always uses this installation's adapter, regardless of how serve was started."""
+    adapter = adapter_of(p)
+    return str(adapter["program"]()) if adapter else claude or claude_bin()
+
+
+def adapter_of(p) -> dict | None:
+    """The ADAPTERS entry of a provider entry's kind; None for a built-in or unknown kind, or not an entry."""
+    kind = p.get("kind") if isinstance(p, dict) else None
+    return ADAPTERS.get(kind) if isinstance(kind, str) else None
+
+
+def adapter_problem(p: dict) -> str:
+    """Why the adapter of the provider's kind (ADAPTERS) cannot run here; '' when it can, or for a built-in kind."""
+    adapter = adapter_of(p)
+    return adapter["problem"](p) if adapter else ""
 
 
 def provider_problem(desk: Desk, s: dict, name: str) -> str:
@@ -1818,7 +1831,7 @@ def provider_problem(desk: Desk, s: dict, name: str) -> str:
         return "not in settings"
     if "kind" not in p:  # a hand-edited file must still let ping and waiting reasons explain the problem
         return "no kind in settings"
-    if p["kind"] == "codex" and (problem := codex_problem(p)):
+    if problem := adapter_problem(p):
         return problem
     st = desk.provider_state().get(name, {})
     if st.get("credit_since"):
@@ -1833,7 +1846,7 @@ def provider_problem(desk: Desk, s: dict, name: str) -> str:
     kind = rest_kind(st)
     resting = st.get("cool_until", 0) > time.time()
     reason = st.get("reason", "")
-    if p["kind"] == "codex" and (kind == "login" or (kind == "key" and resting)):
+    if adapter_of(p) and (kind == "login" or (kind == "key" and resting)):
         # An earlier rest can carry old key wording; keep its deadline when the provider's kind changes.
         if kind == "key":
             reason = reason.replace("key rejected", "login rejected", 1)
@@ -2091,6 +2104,48 @@ def progress_of(desk: Desk, m: dict) -> dict:
                if wu and m.get("state") == "running" else {})}
 
 
+def codex_read_policy(desk: Desk, *, check: bool = False) -> str:
+    """HANSA_CODEX_READ_POLICY: what the Codex adapter keeps from a run, with its exception for ~/.codex/packages.
+    check: the adapter builds a provider check's sandbox from check_denied."""
+    # Preserve the saved entries for the package exception, even when a built-in denial names the same path.
+    own = account_home()
+    packages = os.path.join(own, ".codex", "packages")
+    denied = worker_read_denials(desk, account_codex=False)
+    # Keep another denial's identity when a link makes it equal the resolved .codex deny.
+    aliases = [x for x in [*denied, *full_paths([desk.root])]
+               if _above(x, packages) or _above(packages, x)]
+    policy = {"home": own, "denied": [*desk.settings().get("workers_may_not_read", []), *aliases]}
+    if check:
+        policy["check_denied"] = denied  # the adapter builds the check's sandbox
+    return json.dumps(policy)
+
+
+def codex_env(p: dict) -> dict:
+    """The Codex adapter's settings for one run on this provider, besides its read policy (codex_read_policy)."""
+    env = {"HANSA_CODEX_RUN": "1", "HANSA_CODEX_BIN": p["codex_path"],
+           "HANSA_CODEX_HOME": p["codex_home"], "HANSA_CODEX_SRT": srt_bin(),
+           "HANSA_CODEX_WEB_SEARCH": p["web_search"],
+           "HANSA_CODEX_DISABLE": " ".join(p["disabled_features"])}
+    if p.get("ca_file"):
+        env["HANSA_CODEX_CA_FILE"] = p["ca_file"]
+    return env
+
+
+# What hansa/run.py does for a provider of an adapter kind, whose program runs in place of `claude`, by kind. Its keys
+# are those of hansa/desk.py's ADAPTER_KINDS, which holds the kind's settings (its sign-in folder's field among them,
+# home_field). An entry: "program", the adapter hansa starts in place of claude (a function, read at each start);
+# "problem", its installation check ('' when it can run); "read_env", the variables of what the adapter keeps from a
+# run, given before the rest (desk, check: for a provider check); "env", the kind's other variables for one run
+# (the provider's entry); "login", the sign-in command a lost login's remedy names. Its runs get the Read rules of
+# adapter runs (start) and not NO_SHARED_CHECKLIST_ENV; a missing claude holds no lane whose providers are all of
+# adapter kinds.
+ADAPTERS = {
+    "codex": {"program": lambda: CODEX_ADAPTER, "problem": lambda p: codex_problem(p),
+              "read_env": lambda desk, check=False: {"HANSA_CODEX_READ_POLICY": codex_read_policy(desk, check=check)},
+              "env": lambda p: codex_env(p), "login": lambda p: codex_login(p)},
+}
+
+
 def provider_env(desk: Desk, name: str, p: dict, run: bool = True, *, check: bool = False) -> dict:
     """Environment for one run on this provider. Starts clean, so a
     worker never inherits keys that are not its own. A run (run=False only for the coordinator's own
@@ -2106,18 +2161,11 @@ def provider_env(desk: Desk, name: str, p: dict, run: bool = True, *, check: boo
     # the run's work was lost). The cost: a rejected key takes about a minute longer to fail.
     # check_provider, which must answer at once, sets 0.
     env["CLAUDE_CODE_MAX_RETRIES"] = "8"
-    if p["kind"] == "codex" or old_codex_provider(p):
-        # Preserve the saved entries for the package exception, even when a built-in denial names the same path.
-        own = account_home()
-        packages = os.path.join(own, ".codex", "packages")
-        denied = worker_read_denials(desk, account_codex=False)
-        # Keep another denial's identity when a link makes it equal the resolved .codex deny.
-        aliases = [x for x in [*denied, *full_paths([desk.root])]
-                   if _above(x, packages) or _above(packages, x)]
-        policy = {"home": own, "denied": [*desk.settings().get("workers_may_not_read", []), *aliases]}
-        if check:
-            policy["check_denied"] = denied  # the adapter builds the check's sandbox
-        env["HANSA_CODEX_READ_POLICY"] = json.dumps(policy)
+    adapter = adapter_of(p)
+    if adapter:
+        env.update(adapter["read_env"](desk, check=check))
+    elif old_codex_provider(p):
+        env["HANSA_CODEX_READ_POLICY"] = codex_read_policy(desk, check=check)
     if p["kind"] == "subscription":
         if p.get("config_dir"):
             env["CLAUDE_CONFIG_DIR"] = p["config_dir"]
@@ -2125,13 +2173,8 @@ def provider_env(desk: Desk, name: str, p: dict, run: bool = True, *, check: boo
         home = config_home(desk, name, p)
         home.mkdir(parents=True, exist_ok=True)
         env["CLAUDE_CONFIG_DIR"] = str(home)
-        if p["kind"] == "codex":
-            env.update({"HANSA_CODEX_RUN": "1", "HANSA_CODEX_BIN": p["codex_path"],
-                        "HANSA_CODEX_HOME": p["codex_home"], "HANSA_CODEX_SRT": srt_bin(),
-                        "HANSA_CODEX_WEB_SEARCH": p["web_search"],
-                        "HANSA_CODEX_DISABLE": " ".join(p["disabled_features"])})
-            if p.get("ca_file"):
-                env["HANSA_CODEX_CA_FILE"] = p["ca_file"]
+        if adapter:
+            env.update(adapter["env"](p))
             return env
         env.update({
             "ANTHROPIC_BASE_URL": p["base_url"],
@@ -3412,8 +3455,7 @@ def worker_read_denials(desk: Desk, *, account_codex: bool = True) -> list:
     providers = connected_providers(desk.settings())
     homes = [config_home(desk, n, p) for n, p in providers.items()
              if isinstance(p, dict) and isinstance(p.get("config_dir", ""), str)]
-    homes += [Path(p["codex_home"]) for p in providers.values()
-              if isinstance(p, dict) and p.get("kind") == "codex"]
+    homes += [Path(p[adapter_kind(p)["home_field"]]) for p in providers.values() if adapter_kind(p)]
     home_denials = [x for x in worker_home_denials()
                    if account_codex or str(x) != os.path.join(account_home(), ".codex")]
     return full_paths([*desk_private(desk), *(h for h in homes if h.is_absolute()),
@@ -5458,7 +5500,7 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
     for line in not_kept:
         desk.event("no_read_left_out", task=tid, lane=lane_name, why=line)
     d, raw = desk.tasks_dir / tid, desk.raw_dir(tid)  # the raw runs folder already exists when Read rules are made
-    if p["kind"] == "codex" or old_codex_provider(p):
+    if adapter_of(p) or old_codex_provider(p):
         # The adapter consumes the sandbox settings. Preserve its launch arguments independently of Claude's rules.
         reads = [*desk_read_rules(desk), *desk_fence_rules(desk, wt, tmp), *no_read_rules(kept),
                  *no_read_rules(session_private(desk)), *no_read_rules(other_desks_hidden(desk)),
@@ -5523,7 +5565,7 @@ def worker_env(desk: Desk, tid: str, lane_name: str, lane: dict, pname: str, p: 
     if provider_variables is None:
         provider_variables = provider_env(desk, pname, p)
     return {**provider_variables, **env_file(desk, tid, lane), **bash_limits(lane), **extra,
-            **(NO_SHARED_CHECKLIST_ENV if p["kind"] != "codex" else {}), "HANSA_TASK": tid,
+            **(NO_SHARED_CHECKLIST_ENV if not adapter_of(p) else {}), "HANSA_TASK": tid,
             "HANSA_RUN": tmp_mark(desk, tid, tmp), pictures.ENV: pictures.folder(tmp), "CLAUDE_CODE_TMPDIR": tmp, "TMPDIR": tmp,  # the server's TMPDIR is not the run's (make_worker_tmp)
             "GIT_AUTHOR_NAME": f"hansa worker {lane_name}", "GIT_AUTHOR_EMAIL": "hansa@localhost",
             "GIT_COMMITTER_NAME": f"hansa worker {lane_name}", "GIT_COMMITTER_EMAIL": "hansa@localhost"}
@@ -9148,9 +9190,9 @@ class Dispatcher:
                     except SandboxRefused as e:  # held, not failed: it starts once a try passes
                         self.hold(m["id"], ln, s, e)
                     except LaneCannotStart as e:  # held, not failed: it starts once the cause is gone
-                        # Missing Claude holds the lanes that depend on it; Codex starts its own adapter.
+                        # Missing Claude holds the lanes that depend on it; an adapter kind (ADAPTERS) starts its own.
                         shared = sorted(n for n, lane in s["lanes"].items() if not lane.get("merge_lane")
-                                        and all((provider_entry(s, p) or {}).get("kind") != "codex" for p in lane.get("providers", []))) \
+                                        and all(not adapter_of(provider_entry(s, p)) for p in lane.get("providers", []))) \
                             if e.cause == "claude" else ()
                         start_hold(desk, m["id"], ln, e, shared)
                         waits.clear()  # looked at again with what was just held
@@ -9655,7 +9697,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         return annotate({"ok": False, "detail": "not in settings"}, ("detail",))
     prob = provider_problem(desk, s, name)
     if prob in ("no key", "no endpoint address", "no kind in settings") or \
-            (p.get("kind") == "codex" and codex_problem(p)):
+            adapter_problem(p):
         return annotate({"ok": False, "detail": prob}, ("detail",))
     tmp = desk.state_dir / "check"
     tmp.mkdir(parents=True, exist_ok=True)

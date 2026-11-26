@@ -5639,3 +5639,230 @@ class AdapterKindTableTest(DeskCase):
         s = self.desk.settings()
         s["providers"]["odd"] = {"kind": "odd", "model": "m", "effort": ""}
         self.assertIn("provider odd: kind must be 'subscription', 'compatible', 'codex'", self.problems(s))
+
+
+class AdapterRunTableTest(DeskCase):
+    """hansa/run.py's ADAPTERS: what a run of an adapter kind's provider starts, with which environment, and what is
+    kept from workers, by kind. A made-up kind, added to both tables (desk.py's ADAPTER_KINDS too) for the length of a
+    test, gets each of codex's treatments; the old code, which tested the name, did not."""
+
+    def fake_problem(self, p):
+        path = str(self.stub)
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            return f"Fake adapter cannot be run: {path} (missing or not an executable file)"
+        return ""
+
+    def fake_kind(self):
+        """Adds kind fake to both tables until the test ends: in desk.py's, fake_home (its sign-in folder) and
+        fake_mode; in run.py's, the stub adapter self.stub, which records its environment in self.seen and then runs
+        the suite's worker program, and its variables HANSA_FAKE_."""
+        from hansa import desk as desk_module, run
+        self.stub, self.seen = self.tmp / "fake-adapter", self.tmp / "fake-adapter-env.json"
+        self.stub.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                             f"json.dump(dict(os.environ), open({str(self.seen)!r}, 'w'))\n"
+                             f"os.execv({str(self.tmp / 'claude')!r}, [{str(self.tmp / 'claude')!r}, *sys.argv[1:]])\n")
+        self.stub.chmod(0o755)
+        kind = {"fields": {"fake_home": None, "fake_mode": "quiet"}, "problems": lambda name, pv, s, root=None: [],
+                "env_prefix": "HANSA_FAKE_", "home_field": "fake_home", "home_label": "Fake home",
+                "program": "fakeprog", "program_env": "HANSA_FAKE_BIN",
+                "suggestion": lambda s, root=None: {"fake_home": "/suggested/fake-home"}}
+        adapter = {"program": lambda: self.stub, "problem": self.fake_problem,
+                   "read_env": lambda desk, check=False: {"HANSA_FAKE_POLICY": json.dumps({"check": check})},
+                   "env": lambda p: {"HANSA_FAKE_RUN": "1", "HANSA_FAKE_HOME": p["fake_home"],
+                                     "HANSA_FAKE_MODE": p["fake_mode"]},
+                   "login": lambda p: f"fakeprog login --home {shlex.quote(p['fake_home'])}"}
+        for table, entry in ((desk_module.ADAPTER_KINDS, kind), (run.ADAPTERS, adapter)):
+            patch = unittest.mock.patch.dict(table, {"fake": entry})
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def save_fake(self, *, lanes=("a",), **more):
+        """Saves provider fx of kind fake (and `more` providers) and lanes `lanes` on fx alone; lane a keeps claude
+        when it is not among them."""
+        self.home = (self.tmp / "fake-home").resolve()
+        s = self.desk.settings()
+        s["providers"]["fx"] = {"kind": "fake", "model": "fake-model", "effort": "", "fake_home": str(self.home)}
+        s["providers"].update(more)
+        for ln in lanes:
+            s["lanes"][ln] = {**copy.deepcopy(s["lanes"]["a"]), "providers": ["fx"]}
+        self.assertEqual(self.desk.save_settings(s), [])
+        return self.desk.settings()
+
+    def save_codex(self, s):
+        s["providers"]["codex"] = {"kind": "codex", "model": "gpt-example", "effort": "high",
+                                   "codex_path": str(self.tmp / "tools" / "codex"),
+                                   "codex_home": str((self.tmp / "codex-login").resolve())}
+        self.assertEqual(self.desk.save_settings(s), [])
+        return self.desk.settings()
+
+    def test_the_two_tables_have_the_same_kinds(self):
+        from hansa import desk as desk_module, run
+        self.assertEqual(sorted(run.ADAPTERS), sorted(desk_module.ADAPTER_KINDS))
+        self.assertIn("codex", run.ADAPTERS)
+
+    def test_a_task_on_the_kind_runs_its_adapter_with_its_variables(self):
+        from hansa import run
+        self.fake_kind()
+        self.save_fake()
+        popen, started = run.subprocess.Popen, []
+
+        def start(argv, *args, **kwargs):
+            started.append(list(argv))
+            return popen(argv, *args, **kwargs)
+        tid = self.desk.new_task("Report the result", lane="a")
+        with unittest.mock.patch.object(run.subprocess, "Popen", start):
+            proc = run.start(self.desk, tid, "a", "fx")
+        self.addCleanup(run.remove_sandbox_tmp, self.desk, tid, take_pictures=False)
+        proc.wait(timeout=60)
+        run.finish(self.desk, tid, proc.returncode)
+        self.assertTrue(any(str(self.stub) in argv for argv in started), started)
+        self.assertFalse(any(str(self.tmp / "claude") in argv for argv in started), started)
+        env = json.loads(self.seen.read_text())
+        self.assertEqual({k: v for k, v in env.items() if k.startswith("HANSA_FAKE_")},
+                         {"HANSA_FAKE_RUN": "1", "HANSA_FAKE_HOME": str(self.home), "HANSA_FAKE_MODE": "quiet",
+                          "HANSA_FAKE_POLICY": json.dumps({"check": False})})
+        self.assertEqual([k for k in env if k.startswith(("HANSA_CODEX_", "ANTHROPIC_"))], [])
+        self.assertNotIn("CLAUDE_CODE_ENABLE_TASKS", env)  # an adapter run is not given the checklist's switch
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(run.config_home(self.desk, "fx", provider_entry_of(self.desk, "fx"))))
+
+    def test_the_kinds_check_gets_its_variables_and_its_adapter(self):
+        from hansa import run
+        self.fake_kind()
+        self.save_fake()
+        seen = []
+
+        def answer(argv, **kwargs):
+            seen.append((argv, kwargs["env"]))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"type": "result", "result": "OK"}), "")
+        with unittest.mock.patch.object(run.subprocess, "run", answer):
+            self.assertTrue(run.check_provider(self.desk, "fx")["ok"])
+        [(argv, env)] = seen
+        self.assertEqual(argv[0], str(self.stub))
+        self.assertEqual(env["HANSA_FAKE_POLICY"], json.dumps({"check": True}))
+        self.assertEqual([k for k in env if k.startswith("HANSA_CODEX_")], [])
+
+    def test_a_missing_adapter_is_reported_where_codexs_is(self):
+        from hansa import run
+        self.fake_kind()
+        s = self.save_fake()
+        tid = self.desk.new_task("Wait for installation", lane="a")
+        for state in ("missing", "not-executable"):
+            with self.subTest(state=state):
+                if state == "missing":
+                    self.stub.unlink()
+                else:
+                    self.stub.write_text("#!/bin/sh\n")
+                    self.stub.chmod(0o644)
+                said = f"Fake adapter cannot be run: {self.stub} (missing or not an executable file)"
+                with unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")):
+                    self.assertEqual(provider_problem(self.desk, s, "fx"), said)
+                    self.assertEqual(run.check_provider(self.desk, "fx")["detail"], said)
+                    Dispatcher(self.desk).tick()
+                    self.assertEqual(self.desk.meta(tid)["state"], "queued")
+                    self.assertIn(said, waiting_reason(self.desk, self.desk.settings(), self.desk.meta(tid), set()))
+
+    def test_a_lost_sign_in_names_the_kinds_own_sign_in(self):
+        from hansa import run
+        self.fake_kind()
+        s = self.save_fake()
+        p = provider_entry_of(self.desk, "fx")
+        login = f"fakeprog login --home {shlex.quote(str(self.home))}"
+        self.assertEqual(run.provider_login_remedy(p), {"login": f"`{login}`"})
+        run.rest_provider(self.desk, s, "fx", "login", "not logged in")
+        problem = provider_problem(self.desk, self.desk.settings(), "fx")
+        self.assertIn(f"log in with `{login}`, then `hansa ping fx` brings it back", problem)
+        self.assertNotIn("`claude", problem)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", problem)
+
+    def test_the_kinds_sign_in_folder_is_kept_from_every_worker(self):
+        from hansa import run
+        self.fake_kind()
+        s = self.save_codex(self.save_fake(lanes=("b",)))
+        self.assertIn(str(self.home), [str(x) for x in run.worker_read_denials(self.desk)])
+        for name in ("claude", "fx", "codex"):
+            with self.subTest(provider=name):
+                self.assertIn(str(self.home),
+                              [str(x) for x in run.lane_read_denials(self.desk, name, provider_entry_of(self.desk, name))])
+        self.assertIn(s["providers"]["codex"]["codex_home"], [str(x) for x in run.worker_read_denials(self.desk)])
+
+    def test_missing_claude_holds_no_lane_of_adapter_kinds_alone(self):
+        from hansa import run
+        self.fake_kind()
+        s = self.save_codex(self.save_fake(lanes=("b",)))
+        s["lanes"]["c"] = {**copy.deepcopy(s["lanes"]["a"]), "providers": ["fx", "codex"]}
+        s["lanes"]["d"] = {**copy.deepcopy(s["lanes"]["a"]), "providers": ["fx", "claude"]}
+        self.assertEqual(self.desk.save_settings(s), [])
+        tid = self.desk.new_task("Wait for claude", lane="a")
+        with unittest.mock.patch.object(run, "claude_bin", side_effect=RuntimeError("claude was not found")):
+            Dispatcher(self.desk).tick()
+        self.assertEqual(self.desk.meta(tid)["state"], "queued")
+        # held: a, on claude alone; not b (fx) nor c (fx, codex); d, which can run on fx, is not held either, as a
+        # lane with codex and claude was not before
+        self.assertEqual(sorted(run.sandbox_held(self.desk)), ["a"])
+
+    def test_a_shared_rest_is_tied_to_the_kinds_sign_in_folder(self):
+        from hansa import rests
+        from hansa.desk import stored
+        self.fake_kind()
+        s = self.save_fake(fy={"kind": "fake", "model": "other-model", "effort": "",
+                               "fake_home": str((self.tmp / "fake-home").resolve())})
+        self.assertEqual(rests.login(self.desk, "fx", provider_entry_of(self.desk, "fx")),
+                         rests.fingerprint({"fake_home": stored(str(self.home))}))
+        self.assertEqual(rests.same_login(self.desk, s, "fx"), ["fy"])
+        s["providers"]["fy"]["fake_home"] = str(self.tmp / "other-home")
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assertEqual(rests.same_login(self.desk, self.desk.settings(), "fx"), [])
+
+    def test_kind_codex_keeps_each_treatment(self):
+        from hansa import rests, run
+        from hansa.desk import stored
+        self.fake_kind()  # another adapter kind in the table changes nothing for codex
+        s = self.save_codex(self.save_fake(lanes=("b",)))
+        p = provider_entry_of(self.desk, "codex")
+        self.assertEqual(run.provider_program(p, "/elsewhere/claude"), str(run.CODEX_ADAPTER))
+        self.assertTrue(str(run.CODEX_ADAPTER).endswith("contrib/codex/bin/claude-or-codex"))
+        for check in (False, True):
+            with self.subTest(check=check):
+                env = run.provider_env(self.desk, "codex", p, check=check)
+                policy = {"home": run.account_home(), "denied": s["workers_may_not_read"]}
+                if check:
+                    policy["check_denied"] = run.worker_read_denials(self.desk, account_codex=False)
+                self.assertEqual({k: env[k] for k in env if k.startswith(("HANSA_", "ANTHROPIC_"))},
+                                 {"HANSA_CODEX_RUN": "1", "HANSA_CODEX_BIN": p["codex_path"],
+                                  "HANSA_CODEX_READ_POLICY": json.dumps(policy),
+                                  "HANSA_CODEX_HOME": p["codex_home"], "HANSA_CODEX_SRT": run.srt_bin(),
+                                  "HANSA_CODEX_WEB_SEARCH": "disabled", "HANSA_CODEX_DISABLE": " ".join(p["disabled_features"])})
+                self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(run.config_home(self.desk, "codex", p)))
+        s["providers"]["codex"]["ca_file"] = str(self.repo / "README.md")
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assertEqual(run.provider_env(self.desk, "codex", provider_entry_of(self.desk, "codex"))["HANSA_CODEX_CA_FILE"],
+                         str(self.repo / "README.md"))
+        s["providers"]["codex"]["ca_file"] = ""
+        self.assertEqual(self.desk.save_settings(s), [])
+        login = f"CODEX_HOME={shlex.quote(p['codex_home'])} {shlex.quote(p['codex_path'])} login"
+        self.assertEqual(run.provider_login_remedy(p), {"login": f"`{login}`"})
+        self.assertEqual(run.codex_login(p), login)
+        self.assertEqual(provider_problem(self.desk, s, "codex"),
+                         f"Codex program cannot be run: {p['codex_path']} (missing or not an executable file)")
+        self.assertIn(p["codex_home"], [str(x) for x in run.worker_read_denials(self.desk)])
+        self.assertEqual(rests.login(self.desk, "codex", p), rests.fingerprint({"codex_home": stored(p["codex_home"])}))
+        program = self.tmp / "tools" / "codex"
+        program.parent.mkdir(parents=True)
+        program.write_text("#!/bin/sh\n")
+        program.chmod(0o755)
+        run.rest_provider(self.desk, s, "codex", "login", "not logged in")
+        self.assertIn(f"log in with `{login}`, then `hansa ping codex` brings it back",
+                      provider_problem(self.desk, self.desk.settings(), "codex"))
+        s["lanes"]["c"] = {**copy.deepcopy(s["lanes"]["a"]), "providers": ["codex"]}
+        self.assertEqual(self.desk.save_settings(s), [])
+        tid = self.desk.new_task("Wait for claude", lane="a")
+        with unittest.mock.patch.object(run, "claude_bin", side_effect=RuntimeError("claude was not found")):
+            Dispatcher(self.desk).tick()
+        self.assertEqual(self.desk.meta(tid)["state"], "queued")
+        held = run.sandbox_held(self.desk)  # lane b, on fx alone, is the other test's
+        self.assertEqual(("a" in held, "c" in held), (True, False))
+
+
+def provider_entry_of(desk, name):
+    from hansa.desk import provider_entry
+    return provider_entry(desk.settings(), name)

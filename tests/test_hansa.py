@@ -18508,6 +18508,7 @@ from tests.test_codex import CodexTest  # noqa: E402 - the Codex provider, split
 from tests.test_cost import CostTest  # noqa: E402 - cost, prices and the work calendar, split out of DeskTest
 from tests.test_providers import ProviderTest  # noqa: E402 - providers, rests and pings, split out of DeskTest
 from tests.test_providers import AdapterKindTableTest  # noqa: E402 - desk.py's table of adapter kinds (ADAPTER_KINDS)
+from tests.test_providers import AdapterRunTableTest  # noqa: E402 - run.py's table of adapter kinds (ADAPTERS)
 from tests.test_alerts import AlertTest  # noqa: E402 - alerts, split out of DeskTest
 from tests.test_forbidden_words import ForbiddenWordsTest  # noqa: E402 - forbidden words, split out of DeskTest
 from tests.test_release import ReleaseTest  # noqa: E402 - releases and targets, split out of DeskTest
