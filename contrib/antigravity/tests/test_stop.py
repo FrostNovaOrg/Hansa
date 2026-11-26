@@ -1,0 +1,157 @@
+"""Stopping a run: hansa's --max-turns, a stop signal to the adapter, the adapter killed outright, and what agy's
+commands leave running after any end (by process, process group and session, as measured with agy 1.5.14)."""
+import json
+import os
+import signal
+import subprocess
+import time
+
+from .agykit import FIXTURES, Scratch, shim, wait_for
+
+CID = "8bfc5a1a-0000-4000-8000-000000000001"
+
+
+def text(index, words):
+    return {"event": "step_update", "step_update": {"conversation_id": CID, "step_index": index, "state": "ACTIVE",
+                                                    "step_type": "agent_response", "text_delta": words}}
+
+
+def tool(index, state="ACTIVE", command="ls"):
+    return {"event": "step_update", "step_update": {
+        "conversation_id": CID, "step_index": index, "state": state, "step_type": "tool", "tool_name": "run_command",
+        "tool_info": {"name": "run_command", "parameters": {"CommandLine": command}}}}
+
+
+INIT = {"event": "init", "conversation_id": CID, "init": {"model": "gemini-3.8-flash-low"}}
+# a command whose shell starts a child, both in a session of their own, and waits: as agy's command on its pty
+RUNNING = {"fake": "command", "line": "sleep 300 & echo $! > @@DIR@@/cmd-child; echo $$ > @@DIR@@/cmd-shell; wait"}
+
+
+class TurnCeiling(Scratch):
+    def test_a_third_tool_step_past_max_turns_2_stops_the_run(self):
+        fixture = self.fixture(INIT, text(1, "Looking."), tool(2), tool(2, "DONE"), text(3, "Writing c.txt."),
+                               tool(4), tool(5), {"fake": "hang"}, base=None)
+        t0 = time.time()
+        run, code = self.run_worker(fixture, argv=self.worker_argv(max_turns=2))
+        self.assertLess(time.time() - t0, 30, "the fake agy hangs 300 s: it was stopped, not waited for")
+        self.assertEqual(code, 1)
+        self.assertEqual((run["subtype"], run["is_error"], run["num_turns"]), ("error_max_turns", True, 3))
+        self.assertEqual(run["result"], "Looking.\n\nWriting c.txt.")
+        self.assertEqual(run["session_id"], self.sid)
+        self.assertEqual(run["antigravity_conversation_id"], CID)
+        self.assertEqual(self.wait_gone([self.agy_called()["pid"], self.srt_called()["pid"]]), [])
+
+    def test_two_tool_steps_at_max_turns_2_are_not_stopped(self):
+        run, code = self.run_worker(argv=self.worker_argv(max_turns=2))
+        self.assertEqual((code, run["subtype"], run["num_turns"]), (0, "success", 2))
+
+
+class StopSignal(Scratch):
+    def started(self, **extra):
+        p = self.start(self.fixture(INIT, text(1, "Working."), tool(2, command="sleep 300"), RUNNING,
+                                    {"fake": "hang"}, base=None), **extra)
+        self.addCleanup(self.reap, p)
+        pids = [self.pid_file("cmd-child"), self.pid_file("cmd-shell")]
+        self.assertTrue(wait_for(lambda: (self.root / "agy-record.json").exists()))
+        p.pids = [self.srt_called()["pid"], self.agy_called()["pid"], *pids]
+        return p
+
+    def reap(self, p):
+        if p.poll() is None:
+            p.kill()
+        p.communicate()
+        self.wait_gone(getattr(p, "pids", []), 0)
+
+    def test_sigterm_stops_agy_and_its_command_and_answers(self):
+        self.need_processes()
+        for no_watchdog in ("1", ""):
+            with self.subTest(no_watchdog=no_watchdog):
+                for f in self.root.glob("cmd-*"):
+                    f.unlink()
+                p = self.started(HANSA_ANTIGRAVITY_TEST_NO_WATCHDOG=no_watchdog)
+                t0 = time.time()
+                p.send_signal(signal.SIGTERM)
+                out, err = p.communicate(timeout=20)
+                self.assertEqual(p.returncode, 128 + signal.SIGTERM, err.decode(errors="replace"))
+                self.assertEqual(self.wait_gone(p.pids, 5 - (time.time() - t0)), [], "srt, agy, the command, its child")
+                self.assertLess(time.time() - t0, 5)
+                self.assertNotIn(b"Traceback", err)
+                run = json.loads(out)
+                self.assertEqual((run["subtype"], run["is_error"]), ("error_during_execution", True))
+                self.assertEqual((run["result"], run["num_turns"]), ("Working.", 1))
+                self.assertEqual(run["antigravity_conversation_id"], CID)
+                self.assertEqual(list(self.tmp.glob("agy-*")), [], "the run's own folder is removed")
+
+    def test_a_stop_before_agy_said_anything_leaves_no_answer(self):
+        self.need_processes()
+        p = self.start(self.fixture(INIT, RUNNING, {"fake": "hang"}, base=None))
+        self.addCleanup(self.reap, p)
+        child = self.pid_file("cmd-child")
+        p.pids = [child]
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=20)
+        self.assertEqual((p.returncode, out), (143, b""))
+        self.assertEqual(self.wait_gone([child], 5), [])
+
+    def test_the_adapter_killed_outright_the_watchdog_stops_the_run(self):
+        self.need_processes()
+        p = self.started()
+        p.send_signal(signal.SIGKILL)
+        p.wait(10)
+        self.assertEqual(self.wait_gone(p.pids, 10), [], "srt's group and what was recorded below it")
+
+
+class LeftRunning(Scratch):
+    """What agy's commands leave after agy itself ended normally."""
+
+    def test_a_child_in_its_own_session_whose_parent_exited(self):
+        self.need_processes()
+        # the command's python starts a sleep in a new session and group, waits past the adapter's look (every
+        # 2 s), and exits: the sleep's parent is then 1, and agy ends with a success
+        line = ("@@PY@@ -c 'import subprocess, sys, time; "
+                "p = subprocess.Popen([\"sleep\", \"300\"], start_new_session=True); "
+                "open(sys.argv[1], \"w\").write(str(p.pid)); time.sleep(4.5)' @@DIR@@/orphan")
+        fixture = self.fixture(tool(6, command="spawn"), {"fake": "command", "line": line, "wait": True},
+                               *self.ending(), drop_last=1)
+        self.addCleanup(lambda: self.wait_gone([self.pid_file("orphan")], 0))
+        run, code = self.run_worker(fixture)
+        self.assertEqual((code, run["subtype"]), (0, "success"), self.err)
+        self.assertEqual(self.wait_gone([self.pid_file("orphan")], 5), [])
+
+    def test_two_background_processes_in_one_new_group_after_exit_0(self):
+        self.need_processes()
+        # as `nohup sleep 317 >/dev/null 2>&1 & sleep 318 >/dev/null 2>&1 &`: both in the command's group, with
+        # parent 1 once its shell ends. The second starts just before the shell ends: no look sees it by its parent.
+        line = ("nohup sleep 317 >/dev/null 2>&1 & echo $! > @@DIR@@/first; sleep 4.5; "
+                "sleep 318 >/dev/null 2>&1 & echo $! > @@DIR@@/second")
+        fixture = self.fixture(tool(6, command="nohup"), {"fake": "command", "line": line, "wait": True},
+                               *self.ending(), drop_last=1)
+        self.addCleanup(lambda: self.wait_gone([self.pid_file(n, 1) for n in ("first", "second")
+                                                if (self.root / n).exists()], 0))
+        run, code = self.run_worker(fixture)
+        self.assertEqual((code, run["subtype"], run["is_error"]), (0, "success", False), self.err)
+        self.assertEqual(run["result"], "Created [c.txt](c.txt).\n")
+        self.assertEqual(self.wait_gone([self.pid_file("first"), self.pid_file("second")], 5), [])
+
+    def ending(self):
+        """success.jsonl's result line: agy ends with exit 0."""
+        return [json.loads((FIXTURES / "success.jsonl").read_text().strip().splitlines()[-1])]
+
+
+class NeverSignalled(Scratch):
+    def test_a_stop_spares_the_adapters_own_group_session_and_process_1(self):
+        self.need_processes()
+        # a "srt" left in this process's own group and session: stopped by its pid, never by the group
+        child = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (child.poll() is None and child.kill(), child.wait()))
+        protect = shim.protected()
+        for k, v in (("pids", os.getpid()), ("pids", 1), ("groups", os.getpgid(0)), ("sessions", os.getsid(0)),
+                     ("pids", os.getppid()), ("groups", os.getpgid(os.getppid()))):
+            self.assertIn(v, protect[k])
+        seen = shim.Seen(child.pid, protect)
+        seen.look()
+        self.assertIn(child.pid, seen.procs)
+        self.assertEqual((seen.groups & set(protect["groups"]), seen.sessions & set(protect["sessions"])),
+                         (set(), set()))
+        seen.stop(grace=1)  # this test's process lives on to see it
+        self.assertEqual(child.wait(5), -signal.SIGTERM)

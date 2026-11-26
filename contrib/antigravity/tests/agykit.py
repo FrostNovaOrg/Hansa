@@ -3,6 +3,7 @@ and a way to call bin/claude-or-agy as hansa calls claude, with the fakes in pla
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,9 +23,25 @@ sys.path.insert(0, str(HANSA_SRC))
 sys.path.insert(0, str(REPO / "shim"))
 import hansa.run as hansa_run  # noqa: E402  hansa's own sandbox for a worker, from its checkout
 import hansa_antigravity_shim as shim  # noqa: E402
+from tests.kit import NEED_PROCESSES, skip_in_sandbox  # noqa: E402  the suite's skip where a sandbox refuses
 
-for f in FAKES.iterdir():
-    f.chmod(0o755)
+def make_runnable(folder):
+    """Set the mode of the fake programs in `folder`: its regular files whose names do not begin with a dot. A
+    folder, a link or a dot name there is left alone (Claude Code's sandbox leaves a .claude folder where one of
+    its commands ran, and refuses any change to it), and nothing found there makes this raise."""
+    try:
+        entries = list(Path(folder).iterdir())
+    except OSError:
+        return
+    for f in entries:
+        try:
+            if not f.name.startswith(".") and stat.S_ISREG(f.lstat().st_mode):
+                f.chmod(0o755)
+        except OSError:
+            pass
+
+
+make_runnable(FAKES)
 
 MODEL = "gemini-3.8-flash-low"
 SYSTEM = "You are a worker on task t1.\nSay \"done\" when done; C:\\path stays."
@@ -44,6 +61,33 @@ def wait_for(check, timeout=30.0):
             return got
         time.sleep(0.05)
     return None
+
+
+def alive(pid: int) -> bool:
+    table = shim.process_table()
+    if table:
+        return pid in table
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def processes_refused() -> str:
+    """Why the adapter's own look at the process list (shim.process_table) cannot see a process this one starts,
+    with its group and session, or "" where it can."""
+    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        row = shim.process_table().get(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+    if not row:
+        return "cannot read the process list here (the adapter's look does not see its own child; a sandbox refuses to)"
+    if row[2:] != (child.pid, child.pid):
+        return f"cannot read the process list here (a child's group and session read as {row[2:]}; a sandbox hides them)"
+    return ""
 
 
 class Scratch(unittest.TestCase):
@@ -95,7 +139,7 @@ class Scratch(unittest.TestCase):
             "HANSA_ANTIGRAVITY_HOME": str(self.home), "HANSA_ANTIGRAVITY_SRT": str(FAKES / "srt"),
             "HANSA_ANTIGRAVITY_READ_POLICY": json.dumps(self.policy)})
         env.update(extra)
-        return env
+        return {k: v for k, v in env.items() if v is not None}  # None: unset
 
     def worker_argv(self, max_turns=300, effort="high", box=None, model=MODEL, session=True):
         """A worker's command line as hansa's start builds it (run.py), after the program."""
@@ -123,6 +167,39 @@ class Scratch(unittest.TestCase):
         self.err = err.decode(errors="replace")
         self.assertTrue(out.strip(), f"no answer; stderr: {self.err}")
         return json.loads(out), p.returncode
+
+    def need_processes(self):
+        """Skip, saying why, where the process list cannot be read (fail with HANSA_TESTS_NEED_PROCESSES=1)."""
+        why = processes_refused()
+        if why:
+            skip_in_sandbox(self, why, *NEED_PROCESSES)
+
+    def fixture(self, *events, base="success.jsonl", drop_last=0) -> str:
+        """A fixture made here: `base`'s lines but its last `drop_last`, then `events` (dicts)."""
+        lines = [x for x in (FIXTURES / base).read_text().splitlines() if x.strip()] if base else []
+        lines = lines[:len(lines) - drop_last] + [json.dumps(e) for e in events]
+        path = self.root / f"made-{len(list(self.root.glob('made-*')))}.jsonl"
+        path.write_text("\n".join(lines) + "\n")
+        return str(path)
+
+    def pid_file(self, name, timeout=30.0):
+        """The pid a fake's command wrote to `name` beside fake.json."""
+        got = wait_for(lambda: (self.root / name).exists() and (self.root / name).read_text().strip(), timeout)
+        self.assertTrue(got, f"{name} was not written")
+        return int(got)
+
+    def wait_gone(self, pids, seconds=10.0):
+        """The pids still running after up to `seconds`; those are then killed."""
+        end = time.time() + seconds
+        while time.time() < end and any(alive(x) for x in pids):
+            time.sleep(0.05)
+        left = [x for x in pids if alive(x)]
+        for pid in left:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        return left
 
     def agy_called(self):
         return json.loads((self.root / "agy-record.json").read_text())

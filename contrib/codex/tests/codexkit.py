@@ -3,6 +3,7 @@ and a way to call bin/claude-or-codex as hansa calls claude, with the fakes in p
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,8 +26,23 @@ sys.path.insert(0, str(REPO / "shim"))
 import hansa.run as hansa_run  # noqa: E402  hansa's own readings of a run, from its checkout
 import hansa_codex_shim as shim  # noqa: E402
 
-for f in FAKES.iterdir():
-    f.chmod(0o755)
+def make_runnable(folder):
+    """Set the mode of the fake programs in `folder`: its regular files whose names do not begin with a dot. A
+    folder, a link or a dot name there is left alone (Claude Code's sandbox leaves a .claude folder where one of
+    its commands ran, and refuses any change to it), and nothing found there makes this raise."""
+    try:
+        entries = list(Path(folder).iterdir())
+    except OSError:
+        return
+    for f in entries:
+        try:
+            if not f.name.startswith(".") and stat.S_ISREG(f.lstat().st_mode):
+                f.chmod(0o755)
+        except OSError:
+            pass
+
+
+make_runnable(FAKES)
 
 def git(*args, cwd):
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=str(cwd), check=True,
