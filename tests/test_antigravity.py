@@ -257,6 +257,123 @@ class AntigravitySettingsTest(DeskCase):
             s = self.ag_settings(**suggestion)
             self.assertEqual(validate(s, self.desk.root), [])
 
+    # -- sign-in folders of two adapter kinds (desk._AdapterFences.other_kinds) --------------------------------
+    def both(self, codex_home, ag_home, **more):
+        s = self.codex_settings(codex_home=str(codex_home))
+        s["providers"]["ag"] = self.ag_settings(antigravity_home=str(ag_home))["providers"]["ag"]
+        s["providers"].update(more)
+        return s
+
+    def other_kind(self, s, name):
+        return [p for p in self.refused(s, name) if p.detail["values"]["rule"] == "other_kind_home"]
+
+    def test_row_the_sign_in_folders_of_two_kinds_may_not_be_the_same(self):
+        home = self.tmp / "one-login"
+        s = self.both(home, home)
+        [c] = self.other_kind(s, "codex")
+        [a] = self.other_kind(s, "ag")
+        for p, (name, field, other, other_field) in ((c, ("codex", "codex_home", "ag", "antigravity_home")),
+                                                     (a, ("ag", "antigravity_home", "codex", "codex_home"))):
+            self.assertTrue(str(p).startswith(f"provider {name}: {field} {home} overlaps {home}, the {other_field} "
+                                              f"of provider {other}"), str(p))
+            self.assertIn("another kind", str(p))
+            values = p.detail["values"]
+            self.assertEqual({k: values[k] for k in ("provider", "field", "rule", "other_provider", "other_field", "path")},
+                             {"provider": name, "field": field, "rule": "other_kind_home", "other_provider": other,
+                              "other_field": other_field, "path": str(home)})
+        self.assertEqual(self.desk.save_settings(s), [str(c), str(a)])
+
+    def test_row_one_sign_in_folder_may_not_be_inside_the_other_either_way(self):
+        outer, inner = self.tmp / "logins", self.tmp / "logins" / "inner"
+        for codex_home, ag_home in ((outer, inner), (inner, outer)):
+            with self.subTest(codex_home=codex_home):
+                s = self.both(codex_home, ag_home)
+                self.assertEqual(len(self.other_kind(s, "codex")), 1)
+                self.assertEqual(len(self.other_kind(s, "ag")), 1)
+                self.assertIn(f"overlaps {ag_home}, the antigravity_home of provider ag",
+                              str(self.other_kind(s, "codex")[0]))
+
+    def test_sign_in_folders_of_two_kinds_through_a_link_or_another_case(self):
+        real = self.tmp / "real-login"
+        real.mkdir()
+        link = self.tmp / "login-link"
+        link.symlink_to(real)
+        spellings = [str(link), str(link / "missing")]
+        if self.ignores_case():
+            spellings.append(str(self.tmp / "REAL-LOGIN"))
+        for path in spellings:
+            with self.subTest(path=path):
+                s = self.both(real, path)
+                [a] = self.other_kind(s, "ag")
+                for word in (path, str(real), "same folder as", "provider codex", "codex_home"):
+                    self.assertIn(word, str(a))
+                self.assertEqual(len(self.other_kind(s, "codex")), 1)
+
+    def test_one_kind_may_share_or_nest_its_sign_in_folders_as_before(self):
+        s = self.ag_settings()
+        s["providers"]["ag2"] = {**s["providers"]["ag"], "model": "gemini-other"}
+        self.assertEqual(validate(s, self.desk.root), [])
+        s = self.codex_settings()
+        s["providers"]["c2"] = {**s["providers"]["codex"]}
+        s["providers"]["c3"] = {**s["providers"]["codex"], "codex_home": str(self.tmp / "codex-login" / "inner")}
+        self.assertEqual(validate(s, self.desk.root), [])
+        # two kinds with folders apart, and an entry taking ag's connection: nothing to refuse
+        s = self.both(self.tmp / "codex-login", self.tmp / "agy-home",
+                      ag2={"connection": "ag", "model": "gemini-other", "effort": ""},
+                      c2={"connection": "codex", "model": "gpt-other", "effort": ""})
+        self.assertEqual(validate(s, self.desk.root), [])
+        self.assertEqual(self.desk.save_settings(s), [])
+        # a clash is said once, between the entries that hold the folders, not again for the entries that take them
+        s = self.both(self.tmp / "one", self.tmp / "one", ag2={"connection": "ag", "model": "gemini-other", "effort": ""})
+        self.assertEqual([p.detail["values"]["provider"] for p in validate(s, self.desk.root)
+                          if p.detail["values"].get("rule") == "other_kind_home"], ["codex", "ag"])
+
+    # -- hansa explain ----------------------------------------------------------------------------------------
+    def test_explain_provider_gives_the_kinds_program_sign_in_folder_and_command(self):
+        s = self.both(self.tmp / "codex-login", self.tmp / "agy home's")
+        self.assertEqual(self.desk.save_settings(s), [])
+        ag, codex = s["providers"]["ag"], s["providers"]["codex"]
+        shown = self.hansa("explain", "provider", "ag").splitlines()
+        self.assertIn(f"  Antigravity program: {ag['antigravity_path']}", shown)
+        self.assertIn(f"  Antigravity home: {ag['antigravity_home']}", shown)
+        self.assertIn(f"  Antigravity's own login: `HOME={shlex.quote(ag['antigravity_home'])} "
+                      f"{shlex.quote(ag['antigravity_path'])}`", shown)
+        self.assertFalse([ln for ln in shown if "endpoint" in ln or "key" in ln], shown)
+        shown = self.hansa("explain", "provider", "codex").splitlines()
+        i = shown.index(f"  Codex program: {codex['codex_path']}")
+        self.assertEqual(shown[i:i + 3], [f"  Codex program: {codex['codex_path']}", f"  Codex home: {codex['codex_home']}",
+                                          f"  Codex's own login: `CODEX_HOME={shlex.quote(codex['codex_home'])} "
+                                          f"{shlex.quote(codex['codex_path'])} login`"])
+
+    def test_explain_lane_names_the_sign_in_folders_of_every_adapter_kind(self):
+        s = self.codex_settings()
+        s["providers"]["c2"] = {**s["providers"]["codex"], "codex_home": str(self.tmp / "second-login")}
+        self.assertEqual(self.desk.save_settings(s), [])
+        homes = [s["providers"][n]["codex_home"] for n in ("codex", "c2")]
+        line = next(ln for ln in self.hansa("explain", "lane", "a").splitlines() if "kept from every run" in ln)
+        self.assertEqual(line, "    the desk's Codex homes, kept from every run, whichever provider it uses: "
+                               + ", ".join(homes))
+        s = self.both(self.tmp / "codex-login", self.tmp / "agy-home")
+        self.assertEqual(self.desk.save_settings(s), [])
+        line = next(ln for ln in self.hansa("explain", "lane", "a").splitlines() if "kept from every run" in ln)
+        self.assertEqual(line, "    the desk's Codex and Antigravity homes, kept from every run, whichever provider it "
+                               f"uses: {homes[0]} (Codex), {homes[1]} (Codex), {self.tmp / 'agy-home'} (Antigravity)")
+
+    # -- the sign-in command's quoting (run.antigravity_login, run.codex_login) --------------------------------
+    def test_sign_in_commands_quote_a_space_and_a_quote_as_one_word_each(self):
+        from hansa import run
+        home, program = str(self.tmp / "my home's"), str(self.tmp / "my tools's" / "the program")
+        for login, words in ((run.antigravity_login({"antigravity_home": home, "antigravity_path": program}),
+                              [f"HOME={home}", program]),
+                             (run.codex_login({"codex_home": home, "codex_path": program}),
+                              [f"CODEX_HOME={home}", program, "login"])):
+            with self.subTest(login=login):
+                # the words a shell reads: sh sets them as its arguments and prints each on its own line
+                said = subprocess.run(["/bin/sh", "-c", f"set -- {login}; printf '%s\\n' \"$@\""],
+                                      capture_output=True, text=True, check=True).stdout
+                self.assertEqual(said.splitlines(), words)
+                self.assertEqual(shlex.split(login), words)
+
 
 class AntigravityRunTest(DeskCase):
     """What a run of an antigravity provider gets (run.ADAPTERS["antigravity"]), with contrib/antigravity's
