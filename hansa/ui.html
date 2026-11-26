@@ -590,6 +590,17 @@ const T = ZH ? {
   codexMore:"更多 Codex 设置", caFile:"证书文件（可选，完整路径）", caFileNote:"Codex 校验 TLS 连接所用的证书。", webSearch:"网页搜索", webSearchNote:"Codex 自带的网页搜索。",
   webSearchModes:["关闭（disabled）", "缓存（cached）", "实时（live）"], codexFeatures:"关闭的功能", codexFeaturesNote:d => `每行一个，或用空格分隔。默认：${d}`,
   coordinatorNoCodex:"不可选：协调员的会话是 Claude Code，不能用 Codex",
+  antigravity:"Antigravity（Google 的命令行工具 agy）", antigravityPath:"agy 程序（完整路径）", antigravityHome:"Antigravity 主目录（完整路径）",
+  antigravityHomeNote:"专给工作智能体的 agy 用的目录：适配器把它作为 agy 的主目录，agy 把登录信息存在其中的 .gemini 里（建议 ~/antigravity-home）。",
+  antigravityFoundRefused:(path, why) => `找到 agy 程序 ${path}，但不能使用：${why}`,
+  antigravityHomeRefused:(path, why) => `建议的目录 ${path} 不能使用：${why}`,
+  antigravityLogin:"agy 没有指定登录位置的选项：它读取主目录里的 .gemini。直接运行 agy 会登录到本账号自己的 ~/.gemini，不算这家服务商的登录。在终端里以上面的目录为主目录运行一次 agy，它要求时登录：",
+  antigravityProgramHere:"<agy 程序>", antigravityHomeHere:"<Antigravity 主目录>",
+  antigravityMac:"目前只能在 macOS 上运行。",
+  antigravityLocalhost:"在 macOS 上，使用它的工作线须在网络列表里加上 localhost，因为 agy 启动时会打开一个本地端口；列出 localhost 后，该工作线的命令可以访问本机回环地址上的所有服务。",
+  antigravityEffort:"模型名用 agy 的 id，例如 gemini-4-neon-high：以级别（-low、-medium、-high、-xhigh）结尾的名称自带思考强度，此时不再传入任务的思考强度。",
+  antigravityHomeKept:"hansa 会自动让其他服务商上的工作智能体读不到这个目录，只有这家服务商的 agy 运行才会打开它。",
+  coordinatorNoAntigravity:"不可选：协调员的会话是 Claude Code，不能用 Antigravity",
   effortDefault:"默认", endpoint:"接口地址", loginDir:"登录目录（空＝默认）", key:"密钥", keySet:"已填", keyMissing:"未填",
   saveKey:"保存密钥", clearKey:"清除密钥", keyHint:"在这里输入密钥", check:"Ping", checking:"Ping 中…",
   keyUse:"保存在本机；网页不回显已保存的内容。运行 Hansa 的系统账号及工作智能体或适配器可读取密钥。请求会把密钥发给上方的服务商接口地址。",
@@ -786,7 +797,7 @@ const T = ZH ? {
     credit:v => v.plan ? `${v.plan} since ${when(v.since)}; rests until the principal confirms on the page that its plan is upgraded`
       : `credit balance too low since ${when(v.since)}; rests until the principal confirms a top-up on the page`,
     model:v => `the provider does not know model ${v.model}; rests until a check answers or the principal changes ${
-      {codex:"its model in settings", subscription:"its model on the page (Settings, Providers)"}[v.kind] || "its model or key on the page (Settings, Providers)"}`,
+      adapterKind(v.kind) ? "its model in settings" : {subscription:"its model on the page (Settings, Providers)"}[v.kind] || "its model or key on the page (Settings, Providers)"}`,
     rest:(v, render, text) => v.problem_message ? `resting until ${when(v.until)} (${v.problem_message.text})`
       : `resting until ${when(v.until)} (${v.why})` + (v.how === "reset" ? "; the reset time its error gave, and a minute"
       : v.how === "shared" ? ""
@@ -811,6 +822,17 @@ const T = ZH ? {
   codexMore:"More Codex settings", caFile:"Certificate file (optional, full path)", caFileNote:"The certificates Codex checks TLS connections against.", webSearch:"Web search", webSearchNote:"Codex's own web search.",
   webSearchModes:["disabled", "cached", "live"], codexFeatures:"Features turned off", codexFeaturesNote:d => `One per line or separated by spaces. Default: ${d}`,
   coordinatorNoCodex:"not offered: the coordinator's session is Claude Code, not Codex",
+  antigravity:"Antigravity (Google's agy command line)", antigravityPath:"agy program (full path)", antigravityHome:"Antigravity home (full path)",
+  antigravityHomeNote:"A folder kept for workers' agy: the adapter gives it to agy as its home folder, and agy keeps its sign-in in .gemini there (suggested: ~/antigravity-home).",
+  antigravityFoundRefused:(path, why) => `Found agy at ${path}, but it cannot be used: ${why}`,
+  antigravityHomeRefused:(path, why) => `The suggested folder ${path} cannot be used: ${why}`,
+  antigravityLogin:"agy has no option for where it keeps its sign-in: it reads .gemini in its home folder. Plain agy signs in to the account's own ~/.gemini, not this provider. Run agy once in a terminal with the folder above as its home, and sign in when it asks:",
+  antigravityProgramHere:"<agy program>", antigravityHomeHere:"<Antigravity home>",
+  antigravityMac:"Runs on macOS only for now.",
+  antigravityLocalhost:"On macOS a lane that uses it needs localhost on its network list, because agy opens a local port when it starts; with localhost listed, that lane's commands can reach every service on this machine's loopback.",
+  antigravityEffort:"Model names are agy's ids, such as gemini-4-neon-high: a name that ends in a level (-low, -medium, -high, -xhigh) carries its effort, and the task's effort is then not passed.",
+  antigravityHomeKept:"hansa keeps this folder from workers on other providers by itself: only this provider's agy runs open it.",
+  coordinatorNoAntigravity:"not offered: the coordinator's session is Claude Code, not Antigravity",
   effortDefault:"default", endpoint:"Endpoint", loginDir:"Login directory (blank = default)", key:"Key", keySet:"set", keyMissing:"missing",
   saveKey:"Save key", clearKey:"Clear key", keyHint:"Enter a key here", check:"Ping", checking:"pinging…",
   keyUse:"Saved on this machine; the page does not show the saved value. The OS account running hansa and its worker or adapter can read it. Requests send it to the provider endpoint above.",
@@ -1003,7 +1025,7 @@ Object.assign(T, ZH ? {
   builtInCount:(n, here, ex) => `本系统内置 ${n} 处主文件夹下的位置，这台机器上有 ${here} 处${ex ? `，比如 ${ex}` : ""}。这些不用你再列，下面的框空着也照样挡住。`,
   builtInOpen:n => `展开完整列表（${n} 处，这台机器上有的排在前面）`, builtInHere:"本机有",
   builtInPackages:"例外：程序安装在 ~/.codex/packages 内的 Codex 服务商，其自己的运行可只读该程序目录；~/.codex 内其余部分仍然关闭。",
-  builtInCodex:"本工作台 Codex 服务商的主目录也始终不让工作智能体读（只有该服务商自己的 Codex 运行会打开）：",
+  builtInCodex:"本工作台 Codex 和 Antigravity 服务商存放登录信息的目录也始终不让工作智能体读（只有该服务商自己的运行会打开）：",
   builtInElse:"不在这个列表里、也始终不让它们读的：工作台的密钥、状态、笔记和卡片（CLAUDE.md）；工作台里除它自己的工作树以外的部分，以及其他运行的临时文件夹；~/.claude 和每个服务商的 Claude Code 文件夹；为协调员会话记下的文件夹里的 Claude Code 文件；这个账号上的其他工作台。",
   releaseApproval:"发布前要不要问你", autoRelease:"不用问你就执行的发布目标", autoReleaseHint:"勾上：提出发布后可以不用问你就执行。不勾：每次等你点头。",
   directPolicy:"直接提交的点头规则", contentRules:"发布内容检查", forbiddenWords:"禁词",
@@ -1108,7 +1130,7 @@ Object.assign(T, ZH ? {
   builtInCount:(n, here, ex) => `${n} places under the home folder are built in for this system, ${here} of them on this machine${ex ? `, such as ${ex}` : ""}. You need not list them: they are closed even with the box below empty.`,
   builtInOpen:n => `Show the whole list (${n}, those on this machine first)`, builtInHere:"on this machine",
   builtInPackages:"Exception: a Codex provider's own runs may read its program folder ~/.codex/packages when installed there, read-only; everything else in ~/.codex stays closed.",
-  builtInCodex:"The homes of this desk's Codex providers are kept from workers too (only that provider's own Codex runs open one):",
+  builtInCodex:"The folders where this desk's Codex and Antigravity providers keep their sign-in are kept from workers too (only that provider's own runs open one):",
   builtInElse:"Also always closed to them, though not on this list: the desk's keys, state, notes and card (CLAUDE.md); the rest of the desk but their own worktree, and the other runs' temporary folders; ~/.claude and every provider's Claude Code folder; the Claude Code files of the folder recorded for the coordinator's session; and the other desks on this account.",
   releaseApproval:"Asking you before a release", autoRelease:"Targets that go out without asking you", autoReleaseHint:"Ticked: a release can run without asking you. Unticked: each one waits for your yes.",
   directPolicy:"Approval for direct commits", contentRules:"Release content checks", forbiddenWords:"Forbidden words",
@@ -1755,6 +1777,9 @@ const serverMessagesZh = {
   credit_low:() => "余额不足", no_answer:() => "没有收到答复",
   not_logged_in:v => v.detail ? `尚未登录；程序报告：“${v.detail}”` : "尚未登录；请运行 /login",
   codex_not_logged_in:v => "尚未登录" + (v.status ? `（HTTP ${v.status}）` : "") + (v.detail ? `；程序报告：“${v.detail}”` : ""),
+  antigravity_not_mac:() => "Antigravity 适配器只在 macOS 上试过，这台机器不是 Mac",
+  antigravity_cannot_run:v => `${v.what === "program" ? "Antigravity 程序" : "Antigravity 适配器"}无法运行：${v.path}（不存在或不是可执行文件）`,
+  antigravity_missing:v => `Antigravity 适配器缺少文件：${v.path}`,
   provider_quota:v => `用量已达上限（${v.said}）${v.detail ? `；程序报告：“${v.detail}”` : ""}`,
   provider_key:v => `密钥被拒绝${v.said ? `（${v.said}）` : ""}${v.detail ? `；程序报告：“${v.detail}”` : ""}`,
   provider_timeout:v => `${v.seconds} 秒内没有收到答复`,
@@ -1794,7 +1819,7 @@ const replyProblems = r => (r.problems || []).map((text, i) => messageText(r.pro
 
 // Where the principal changes a model the provider does not know (run.MODEL_CHANGES): only a compatible endpoint's
 // key may be the cause.
-const modelChangeZh = kind => ({codex:"在设置中更改模型", subscription:"在网页的“设置 → 服务商”中更改模型"})[kind]
+const modelChangeZh = kind => (adapterKind(kind) ? "在设置中更改模型" : {subscription:"在网页的“设置 → 服务商”中更改模型"}[kind])
   || "在网页的“设置 → 服务商”中更改模型或密钥";
 // Codes are supplied by the server; unrecognised reasons keep its English sentence.
 function waitingText(m) {
@@ -2453,8 +2478,11 @@ const pushProblem = problem => {
 };
 // The English strings stay available for old pages, unknown codes and field navigation.
 const settingsProblemSources = new Map();
-function codexRuleText(v) {
-  const why = Object.hasOwn(T.validationCodex, v.rule || "") && T.validationCodex[v.rule](v);
+/* A refused adapter field's words (desk.py, _AdapterFences): the rule of its kind (v.reason), or false for one this page
+   does not know. */
+function adapterRuleText(v) {
+  const rules = adapterKind(v.reason)?.rules() || {};
+  const why = Object.hasOwn(rules, v.rule || "") && rules[v.rule](v);
   const alias = Array.isArray(v.alias) ? T.validationCodexAlias(...v.alias) : "";
   return why && (alias ? why.replace(/[.。]$/, "") + alias + (ZH ? "。" : ".") : why);
 }
@@ -2468,6 +2496,7 @@ function settingsReplyProblems(reply) {
     helpers_model:T.helpersModel, helpers_effort:T.helpersEffort,
     kind:T.kind, model:T.model, effort:T.effort, base_url:T.endpoint, config_dir:T.loginDir, connection:T.connection,
     codex_path:T.codexPath, codex_home:T.codexHome, ca_file:T.caFile, web_search:T.webSearch, disabled_features:T.codexFeatures,
+    antigravity_path:T.antigravityPath, antigravity_home:T.antigravityHome,
     ...Object.fromEntries(Object.entries(MINUTES_LABELS).map(([k, v]) => [k, T[v]]))};
   const prices = {in:T.in, out:T.out, cache_read:T.cacheRead, cache_write:T.cacheWrite, cache_write_1h:T.cacheWrite1h};
   return (reply.problems || [T.problems]).map((problem, i) => {
@@ -2484,12 +2513,12 @@ function settingsReplyProblems(reply) {
         // A card's entry removed while rows use its connection: the words of the page's own refusal of that Remove.
         if (v.reason === "connection_removed" && Array.isArray(v.users)) return T.providerUsedByModels(v.connection, v.users.join(", "));
         const label = labels[v.field], rule = T.validationRules[v.reason];
-        // A Codex field's rule names paths and folders; a rule this page does not know keeps the server's words.
-        const codex = v.reason === "codex" && codexRuleText(v);
-        if (label && codex) {
-          return `${v.provider} · ${label}${ZH ? "：" : ": "}${codex}`;
+        // An adapter kind's field's rule names paths and folders; a rule this page does not know keeps the server's words.
+        const adapter = adapterKind(v.reason) && adapterRuleText(v);
+        if (label && adapter) {
+          return `${v.provider} · ${label}${ZH ? "：" : ": "}${adapter}`;
         }
-        if (label && v.reason === "codex" && problem.startsWith(`provider ${v.provider}: ${v.field} `))
+        if (label && adapterKind(v.reason) && problem.startsWith(`provider ${v.provider}: ${v.field} `))
           return `${v.provider} · ${label}${ZH ? "：" : ": "}${problem.slice(`provider ${v.provider}: ${v.field} `.length)}`;
         if (!label || !rule) return "";
         const values = {...v, choices:(v.choices || []).join(", "), fields:(v.fields || []).join(", "),
@@ -2531,15 +2560,28 @@ Object.assign(T, ZH ? {
     model_name:"留空（用默认模型）或填写模型名称：字母、数字与 ._:-/[]，不以 - 开头。",
     connection_missing:"没有名为“{connection}”的服务商。", connection_chain:"“{connection}”使用其他服务商的连接。请指定有自己连接的服务商。"},
   validationLaneProvider:(lane, provider) => `${T.lanes} ${lane} · ${T.providers}：未找到 ${provider}。`,
-  // A Codex field's refusal (desk.py, codex_problems): its rule, the paths it names, and a folder spelled two ways.
-  validationCodex:{path:() => "必须是以 / 开头的完整路径，不能含控制字符。",
-    web_search:() => "必须是 disabled（关闭）、cached（缓存）或 live（实时）之一。",
-    features:() => "必须是一组简单的功能名（字母、数字、'_' 和 '-'）。",
+  // An adapter kind's refused field (desk.py, _AdapterFences): the rules every adapter kind shares, the account's own
+  // folder of the kind's program given by name (account), and a folder spelled two ways (validationCodexAlias).
+  validationAdapter:{path:() => "必须是以 / 开头的完整路径，不能含控制字符。",
     account_home:v => `不能是 ${v.value}：它是本账号的主目录 ${v.path} 或其上层目录。`,
-    account_codex:v => `不能是 ${v.value}：它在本账号的 Codex 目录 ${v.path} 之内或就是它。`,
+    account:(v, folder, more = "") => `不能是 ${v.value}：它在本账号的${folder} ${v.path} 之内或就是它${more}。`,
     overlaps:v => `${v.value} 与${{lane:`工作线 ${v.lane} 的仓库`, worktrees:"工作树目录", desk:"工作台目录",
       denied:"工作智能体不能读的路径"}[v.place] || ""} ${v.path} 重叠。`,
     inside_denied:v => `${v.value} 在工作智能体不能读的路径 ${v.path} 之内或就是它。`},
+  // A Codex field's refusal (desk.py, codex_problems): its rule, the paths it names, and a folder spelled two ways.
+  validationCodex:{path:() => T.validationAdapter.path(),
+    web_search:() => "必须是 disabled（关闭）、cached（缓存）或 live（实时）之一。",
+    features:() => "必须是一组简单的功能名（字母、数字、'_' 和 '-'）。",
+    account_home:v => T.validationAdapter.account_home(v),
+    account_codex:v => T.validationAdapter.account(v, " Codex 目录"),
+    overlaps:v => T.validationAdapter.overlaps(v),
+    inside_denied:v => T.validationAdapter.inside_denied(v)},
+  // An Antigravity field's refusal (desk.py, antigravity_problems), as Codex's.
+  validationAntigravity:{path:() => T.validationAdapter.path(),
+    account_home:v => T.validationAdapter.account_home(v),
+    account_gemini:v => T.validationAdapter.account(v, " Gemini 目录", "；agy 在那里保存自己的登录"),
+    overlaps:v => T.validationAdapter.overlaps(v),
+    inside_denied:v => T.validationAdapter.inside_denied(v)},
   validationCodexAlias:(path, same) => `（${path} 与 ${same} 是同一个目录）`,
   validationPattern:(entry, why) => `${T.forbiddenWords}，第 ${entry} 项：${why}。`,
   validationPatternReasons:{length:"正则表达式连同 re: 前缀最多 {max} 个字符", repeat:"重复两次或以上的部分不能包含分组、分支或其他重复，否则可能回溯过多",
@@ -2570,14 +2612,24 @@ Object.assign(T, ZH ? {
     model_name:"Blank (the default model) or a model name: letters, digits and ._:-/[], not starting with -.",
     connection_missing:"No provider named “{connection}”.", connection_chain:"“{connection}” uses another provider's connection. Name a provider with its own connection."},
   validationLaneProvider:(lane, provider) => `${T.lanes} ${lane} · ${T.providers}: unknown provider ${provider}.`,
-  validationCodex:{path:() => "must be a full path starting with /, without control characters.",
-    web_search:() => "must be disabled, cached or live.",
-    features:() => "must be a list of plain feature names (letters, digits, '_' and '-').",
+  validationAdapter:{path:() => "must be a full path starting with /, without control characters.",
     account_home:v => `cannot be ${v.value}: it is ${v.path}, the account's home folder, or above it.`,
-    account_codex:v => `cannot be ${v.value}: it is inside or equals ${v.path}, the account's Codex folder.`,
+    account:(v, folder) => `cannot be ${v.value}: it is inside or equals ${v.path}, ${folder}.`,
     overlaps:v => `${v.value} overlaps ${v.path}, ${{lane:`lane ${v.lane}'s repository`, worktrees:"the worktrees folder",
       desk:"the desk's folder", denied:"which workers may not read"}[v.place] || ""}.`,
     inside_denied:v => `${v.value} is inside or equals ${v.path}, which workers may not read.`},
+  validationCodex:{path:() => T.validationAdapter.path(),
+    web_search:() => "must be disabled, cached or live.",
+    features:() => "must be a list of plain feature names (letters, digits, '_' and '-').",
+    account_home:v => T.validationAdapter.account_home(v),
+    account_codex:v => T.validationAdapter.account(v, "the account's Codex folder"),
+    overlaps:v => T.validationAdapter.overlaps(v),
+    inside_denied:v => T.validationAdapter.inside_denied(v)},
+  validationAntigravity:{path:() => T.validationAdapter.path(),
+    account_home:v => T.validationAdapter.account_home(v),
+    account_gemini:v => T.validationAdapter.account(v, "the account's Gemini folder, where agy keeps its own sign-in"),
+    overlaps:v => T.validationAdapter.overlaps(v),
+    inside_denied:v => T.validationAdapter.inside_denied(v)},
   validationCodexAlias:(path, same) => ` (${path} is the same folder as ${same})`,
   validationPattern:(entry, why) => `${T.forbiddenWords}, entry ${entry}: ${why}.`,
   validationPatternReasons:{length:"a pattern must be at most {max} characters, including re:", repeat:"a repeat of two or more must not contain a group, alternation or another repeat: it can backtrack badly",
@@ -2602,7 +2654,9 @@ Object.assign(T, ZH ? {
 let settingsBaseline = null, settingsLoading = null, settingsSaving = false, settingsGroup = "providers", settingsEpoch = 0;
 let settingsMessage = "", settingsProblems = [], KEY_DRAFTS = {}, newProviderName = "", newPriceName = "";
 let settingsDefaults = {};
-let CODEX_SUGGESTION = null, SAVED_CODEX = new Set(), CODEX_CHOSEN = new Set();
+// The payload's <kind>_suggestion of each adapter kind; the entries saved as one ("name\nkind"), which a suggestion
+// never fills; the entries switched to one on this page since the load, whose card shows a suggestion's refusal.
+let ADAPTER_SUGGESTIONS = {}, SAVED_ADAPTER = new Set(), ADAPTER_CHOSEN = new Set();
 let settingsRebase = "", keyProblemProvider = "";
 let settingsPending = "save", settingsFailure = "", fieldRecords = [];
 let settingsForm, settingsSaveButton, settingsDiscardButton, settingsBadge, settingsSaveState;
@@ -2763,9 +2817,10 @@ async function loadSettings(problems, keepKeys = false, background = false) {
   if (background && (epoch !== settingsEpoch || settingsSaving || settingsDirty() || JSON.stringify(S) !== before || newProviderName || newPriceName || modelDraftPending())) return;
   S = r.settings; DISK_FREE = r.disk_free; KEYS = r.keys; REV = r.rev; LANE_CMDS = ev; DENY_SKIPPED = r.deny_skipped || []; BUILT_IN_NO_READ = r.built_in_no_read || []; CODEX_HOMES_NO_READ = r.codex_homes_no_read || []; NO_READ_STOP = r.no_read_stop || "";
   settingsDefaults = r.settings_defaults || {};
-  CODEX_SUGGESTION = r.codex_suggestion || null;
-  SAVED_CODEX = new Set(Object.keys(S.providers).filter(name => S.providers[name].kind === "codex"));
-  CODEX_CHOSEN = new Set();
+  ADAPTER_SUGGESTIONS = Object.fromEntries(Object.keys(ADAPTER_KINDS).map(kind => [kind, r[kind + "_suggestion"] || null]));
+  SAVED_ADAPTER = new Set(Object.keys(S.providers).filter(name => adapterKind(S.providers[name].kind))
+    .map(name => name + "\n" + S.providers[name].kind));
+  ADAPTER_CHOSEN = new Set();
   CREDIT_RESTS = r.provider_credit || {}; CREDIT_MESSAGES = r.provider_credit_messages || {};
   MODEL_MESSAGES = r.provider_model_messages || {};
   OLD_CODEX_PROVIDERS = r.old_codex_providers || [];
@@ -3323,13 +3378,35 @@ function addModel(card) {
   return "";
 }
 /* The label of a provider's kind, wherever the page prints one; an unknown kind as it is. */
-const kindLabel = kind => ({subscription:T.subscription, compatible:T.compatible, codex:T.codex})[kind] || kind || "";
+const kindLabel = kind => ({subscription:T.subscription, compatible:T.compatible, codex:T.codex, antigravity:T.antigravity})[kind] || kind || "";
 const PROVIDER_KINDS = ["subscription", "compatible", "codex", "antigravity"];
 // The defaults of Codex's optional fields, as the settings copy them; the reply carries them, these stand in for an old one.
 const codexDefaults = () => settingsDefaults.codex || {ca_file:"", web_search:"disabled",
   disabled_features:["apps", "plugins", "browser_use", "computer_use", "image_generation", "multi_agent", "hooks"]};
+/* The adapter kinds (desk.py ADAPTER_KINDS): a provider of one runs a program in place of Claude Code, has no key and no
+   endpoint, and cannot be the coordinator's. An entry: program and home, its two required fields (the payload's
+   <kind>_suggestion fills them); defaults(), its optional fields and their defaults; rules, its refusals' words
+   (validationCodex, validationAntigravity); the card's labels and help (T); login(program, home), its sign-in command. */
+const ADAPTER_KINDS = {
+  codex:{program:"codex_path", home:"codex_home", defaults:codexDefaults, rules:() => T.validationCodex,
+    labels:() => ({program:T.codexPath, home:T.codexHome, homeNote:T.codexHomeNote, programHere:T.codexProgramHere,
+      homeHere:T.codexHomeHere, foundRefused:T.codexFoundRefused, notes:[T.codexInstall], login:T.codexLogin,
+      after:[T.codexHomeKept], coordinator:T.coordinatorNoCodex}),
+    login:(program, home) => `CODEX_HOME=${home} ${program} login`},
+  antigravity:{program:"antigravity_path", home:"antigravity_home", defaults:() => settingsDefaults.antigravity || {},
+    rules:() => T.validationAntigravity,
+    labels:() => ({program:T.antigravityPath, home:T.antigravityHome, homeNote:T.antigravityHomeNote,
+      programHere:T.antigravityProgramHere, homeHere:T.antigravityHomeHere, foundRefused:T.antigravityFoundRefused,
+      homeRefused:T.antigravityHomeRefused, notes:[T.antigravityMac], login:T.antigravityLogin,
+      after:[T.antigravityHomeKept, T.antigravityLocalhost, T.antigravityEffort], coordinator:T.coordinatorNoAntigravity}),
+    login:(program, home) => `HOME=${home} ${program}`}
+};
+const adapterKind = kind => typeof kind === "string" && Object.hasOwn(ADAPTER_KINDS, kind) ? ADAPTER_KINDS[kind] : null;
 /* The fields each kind has besides kind, model, effort and note; the settings refuse the others. */
-const kindFields = kind => kind === "codex" ? ["codex_path", "codex_home", ...Object.keys(codexDefaults())] : ["config_dir", "base_url"];
+const kindFields = kind => {
+  const adapter = adapterKind(kind);
+  return adapter ? [adapter.program, adapter.home, ...Object.keys(adapter.defaults())] : ["config_dir", "base_url"];
+};
 /* A provider's fields its draft's kind does not have, kept aside until the next load, so switching back brings them back. */
 let PROVIDER_ASIDE = {};
 let CODEX_MORE_OPEN = {};
@@ -3337,31 +3414,49 @@ function setProviderKind(name, p, from, kind) {
   const aside = PROVIDER_ASIDE[name] ||= {}, keep = kindFields(kind);
   for (const key of kindFields(from)) if (!keep.includes(key) && key in p) { aside[key] = p[key]; delete p[key]; }
   p.kind = kind;
-  if (kind === "codex") delete KEY_DRAFTS[name];  // a Codex provider has no key: its unsaved one goes, and stays gone
+  const adapter = adapterKind(kind);
+  if (adapter) delete KEY_DRAFTS[name];  // an adapter kind's provider has no key: its unsaved one goes, and stays gone
   for (const key of keep) if (!(key in p) && key in aside) { p[key] = aside[key]; delete aside[key]; }
-  if (kind === "codex") {
-    for (const key of ["codex_path", "codex_home"]) if (!(key in p)) p[key] = "";
-    if (!SETTINGS_LOCKED && !SAVED_CODEX.has(name) && CODEX_SUGGESTION) {
-      CODEX_CHOSEN.add(name);
-      for (const key of ["codex_path", "codex_home"]) if (!p[key] && CODEX_SUGGESTION[key]) p[key] = CODEX_SUGGESTION[key];
+  if (adapter) {
+    const own = [adapter.program, adapter.home], suggestion = ADAPTER_SUGGESTIONS[kind];
+    for (const key of own) if (!(key in p)) p[key] = "";
+    if (!SETTINGS_LOCKED && !SAVED_ADAPTER.has(name + "\n" + kind) && suggestion) {
+      ADAPTER_CHOSEN.add(name + "\n" + kind);
+      for (const key of own) if (!p[key] && suggestion[key]) p[key] = suggestion[key];
     }
-    for (const [key, value] of Object.entries(codexDefaults())) if (!(key in p)) p[key] = JSON.parse(JSON.stringify(value));
+    for (const [key, value] of Object.entries(adapter.defaults())) if (!(key in p)) p[key] = JSON.parse(JSON.stringify(value));
   }
 }
 const shellWord = x => /^[A-Za-z0-9_\/.,:@%+=-]+$/.test(x) ? x : "'" + x.replace(/'/g, "'\\''") + "'";
-/* The fields of a Codex provider's card: its program and home, how to set them up, and the rest folded. */
-function codexFields(name, p) {
+/* The fields of an adapter kind's card (ADAPTER_KINDS): its program and home, how to set them up and sign in, with the
+   entry's own values in the command; for Codex, the rest folded. A suggestion's refusal shows while its field is empty. */
+function adapterFields(name, p) {
+  const adapter = adapterKind(p.kind), L = adapter.labels(), suggestion = ADAPTER_SUGGESTIONS[p.kind];
+  const chosen = !SETTINGS_LOCKED && ADAPTER_CHOSEN.has(name + "\n" + p.kind);
   const refusal = h("p", {class:"field-note", "data-codex-found-refused":""});
+  const homeRefusal = h("p", {class:"field-note", "data-adapter-home-refused":""});
   const command = h("code", {class:"mono", "data-codex-login":""});
   const showCommand = () => {
-    const path = (p.codex_path || "").trim(), home = (p.codex_home || "").trim();
-    command.textContent = `CODEX_HOME=${home ? shellWord(home) : T.codexHomeHere} ${path ? shellWord(path) : T.codexProgramHere} login`;
-    refusal.hidden = !!path || SETTINGS_LOCKED || !CODEX_CHOSEN.has(name) || !CODEX_SUGGESTION?.problem;
-    refusal.textContent = refusal.hidden ? "" : T.codexFoundRefused(CODEX_SUGGESTION.found, codexRuleText(CODEX_SUGGESTION.problem.values));
+    const path = (p[adapter.program] || "").trim(), home = (p[adapter.home] || "").trim();
+    command.textContent = adapter.login(path ? shellWord(path) : L.programHere, home ? shellWord(home) : L.homeHere);
+    refusal.hidden = !!path || !chosen || !suggestion?.problem;
+    refusal.textContent = refusal.hidden ? "" : L.foundRefused(suggestion.found, adapterRuleText(suggestion.problem.values));
+    homeRefusal.hidden = !!home || !chosen || !suggestion?.home_problem || !L.homeRefused;
+    homeRefusal.textContent = homeRefusal.hidden ? "" : L.homeRefused(suggestion.home_problem.values.value,
+      adapterRuleText(suggestion.home_problem.values));
   };
   showCommand();
-  const program = bind(p, "codex_path"), home = bind(p, "codex_home");
+  const program = bind(p, adapter.program), home = bind(p, adapter.home);
   for (const input of [program, home]) input.addEventListener("input", showCommand);
+  const own = [field(L.program, program, "", "", true), field(L.home, home, L.homeNote, "", true),
+    h("div", {class:"field wide codex-help", "data-codex-help":""}, ...L.notes.map(note => h("p", {class:"field-note"}, note)),
+      refusal, L.homeRefused ? homeRefusal : null,
+      h("p", {class:"field-note"}, L.login), h("pre", {class:"mono"}, command),
+      ...L.after.map((note, i) => h("p", {class:"field-note", ...(i ? {} : {"data-codex-kept":""})}, note)))];
+  return p.kind === "codex" ? [...own, codexMore(name, p)] : own;
+}
+/* Codex's rarer fields, folded on its card. */
+function codexMore(name, p) {
   const features = h("textarea", {rows:3, disabled:SETTINGS_LOCKED, "data-codex-features":"", oninput:e => {
     p.disabled_features = e.target.value.split(/[\s,]+/).filter(Boolean); refreshSettingsState(); }},
     Array.isArray(p.disabled_features) ? p.disabled_features.join("\n") : String(p.disabled_features ?? ""));
@@ -3373,12 +3468,7 @@ function codexFields(name, p) {
     h("summary", {}, T.codexMore), fields(field(T.caFile, bind(p, "ca_file"), T.caFileNote, "", true),
       field(T.webSearch, pick(p, "web_search", ["disabled", "cached", "live"], T.webSearchModes), T.webSearchNote),
       field(T.codexFeatures, features, T.codexFeaturesNote(codexDefaults().disabled_features.join(" ")), "", true)));
-  return [field(T.codexPath, program, "", "", true), field(T.codexHome, home, T.codexHomeNote, "", true),
-    h("div", {class:"field wide codex-help", "data-codex-help":""}, h("p", {class:"field-note"}, T.codexInstall),
-      refusal,
-      h("p", {class:"field-note"}, T.codexLogin), h("pre", {class:"mono"}, command),
-      h("p", {class:"field-note", "data-codex-kept":""}, T.codexHomeKept)),
-    h("div", {class:"field wide"}, more)];
+  return h("div", {class:"field wide"}, more);
 }
 function addSettingsName(kind) {
   if (kind === "provider") nameProblemAt.clear();
@@ -3459,7 +3549,7 @@ function providerCard(name, p) {
                 KEYS[name] ? h("button", {disabled:SETTINGS_LOCKED, onclick:() => saveProviderKey(name, true)}, T.clearKey) : null)),
             h("div", {}, T.keySeparate, h("p", {}, T.keyUse), h("p", {class:"warn"}, T.keyTransport)), "", true,
             {control:keyBox, group:"providers", matches:() => settingsFailure === "key" && keyProblemProvider === name})]
-        : p.kind === "codex" ? codexFields(name, p)
+        : adapterKind(p.kind) ? adapterFields(name, p)
         : [field(T.loginDir, bind(p, "config_dir"), "", "", true)])),
     h("div", {class:"model-list", "data-models":name}, h("h3", {}, T.models),
       ...rows.map(modelRow), hasConnection ? null : addModelRow(name)));
@@ -3496,8 +3586,8 @@ function renderSettings(problems = settingsProblems) {
     coordinator: [
       section(T.compactTitle, fields(
         field(T.provider, pick(S.coordinator, "provider", Object.keys(S.providers),
-          Object.keys(S.providers).map(name => entryKind(name) === "codex" ? `${name} (${T.coordinatorNoCodex})` : name),
-          Object.keys(S.providers).map(name => entryKind(name) === "codex")), "", "", true),
+          Object.keys(S.providers).map(name => adapterKind(entryKind(name)) ? `${name} (${adapterKind(entryKind(name)).labels().coordinator})` : name),
+          Object.keys(S.providers).map(name => !!adapterKind(entryKind(name)))), "", "", true),
         field(T.baseModel, bind(S.coordinator, "model")), field(T.effort, pick(S.coordinator, "effort", EFFORTS)),
         field(T.helpersModel, bind(S, "helpers_model"), T.helpersModelHint),
         field(T.helpersEffort, pick(S, "helpers_effort", EFFORTS, [T.helpersEffortDefault, ...EFFORTS.slice(1)]), T.helpersEffortHint))),

@@ -454,16 +454,18 @@ def from_event(desk: Desk, kind: str, fields: dict) -> None:
             zh=head + (f"：套餐无法使用它，需要升级（服务商消息 {plan}），自 {at} 起休息，等你在网页上确认已升级"
                        if plan else f"：余额不足，自 {at} 起休息，等你在网页上确认充值"))
     elif kind == "provider_model":
+        from .desk import ADAPTER_KINDS
         from .run import model_change_text
         at = time.strftime('%H:%M', time.localtime(fields.get("since") or time.time()))
         provider, model = fields.get("provider"), fields.get("model")
         pkind = (provider_entry(desk.settings(), provider) or {}).get("kind", "")
         add(desk, "model", f"provider {provider}: it does not know model {model}; resting since {at} "
                           f"· next: change {model_change_text(pkind)}",
+            # an adapter kind's provider (Codex, Antigravity) has no key: its model is changed in settings
             zh=f"服务商 {provider}：不认识模型 {model}，自 {at} 起休息 "
-               + {"codex": "· 下一步：在设置中更改它的模型",
-                  "subscription": "· 下一步：在网页上更改它的模型（设置 → 服务商）"}.get(
-                   pkind, "· 下一步：在网页上更改它的模型或密钥（设置 → 服务商）"))
+               + ("· 下一步：在设置中更改它的模型" if pkind in ADAPTER_KINDS else
+                  {"subscription": "· 下一步：在网页上更改它的模型（设置 → 服务商）"}.get(
+                      pkind, "· 下一步：在网页上更改它的模型或密钥（设置 → 服务商）")))
     elif kind == "sandbox_held" and fields.get("alert"):  # once for each lane and reason until cleared (run.hold)
         from .run import sandbox_held_text
         held = {**fields, "kind": fields.get("run")}

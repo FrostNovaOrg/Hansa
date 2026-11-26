@@ -1,0 +1,376 @@
+"""The page and the worded messages for a provider of the kind antigravity (Google's agy through hansa's adapter): its
+card and form, its refusals in both languages, the rules every adapter kind shares on the page, the page's messages
+(hansa/page_messages.py) and the model alert (hansa/alert.py). Each is held beside Codex's, which stays as it was."""
+import copy
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import unittest
+import unittest.mock
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
+git_env.apply()
+
+from hansa import alert, views  # noqa: E402
+from hansa.desk import public_settings, validate  # noqa: E402
+from tests.kit import setUpModule, as_home  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
+from tests.desk_case import DeskCase  # noqa: E402
+
+PAGE = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
+
+# The scenarios below run inside the settings-fix part of DeskCase.PAGE_HARNESS (its find, run, check, change, has,
+# visibleText, given, posted and settingsPostReply), before its last "unknown scenario" branch.
+SCENARIOS = r'''
+    } else if (ask.startsWith("settings-fix-antigravity-")) {
+      const zh = process.argv[4] === "zh";
+      run('showSettingsGroup("providers")');
+      const card = name => find(el => el.className === "lane" && el.textContent.startsWith(name), run("settingsPanels.providers"));
+      const kindBox = name => find(el => el.tag === "select" && el.kids.some(o => o.value === "subscription"), card(name));
+      const choose = (select, value) => { select.value = value; select.on.change({target:select}); };
+      const label = name => find(el => el.tag === "label" && el.textContent === run(name), card("compatible"));
+      const box = name => { const l = label(name); check(l, "no field " + name); return ids["#" + l.attrs.for]; };
+      const said = control => control.attrs["aria-describedby"].split(/\s+/).map(id => ids["#" + id])
+        .filter(el => el && !el.hidden).map(el => el.textContent).join(" ");
+      const suggestion = given["/api/settings"].antigravity_suggestion;
+      check(kindBox("compatible").kids.some(o => o.value === "antigravity" && o.textContent === run("T.antigravity")
+        && o.textContent.includes("agy")), "the kind choice does not offer Antigravity by its label");
+      choose(kindBox("compatible"), "antigravity");
+      const c = card("compatible");
+      const command = () => find(el => el.attrs["data-codex-login"] === "", c).textContent;
+      if (ask === "settings-fix-antigravity-card") {
+        check(box("T.antigravityPath").value === suggestion.antigravity_path && box("T.antigravityHome").value === suggestion.antigravity_home,
+          "the two fields are not filled from the suggestion");
+        check(label("T.model"), "no model field");
+        for (const name of ["T.endpoint", "T.loginDir", "T.codexPath", "T.codexHome", "T.caFile", "T.keyUse", "T.keySeparate"])
+          check(!label(name) && !has(run(name), c), "an Antigravity card shows " + name);
+        check(!find(el => el.tag === "input" && el.type === "password", c), "an Antigravity card has a key box");
+        check(!find(el => el.attrs["data-codex-more"] === "", c), "an Antigravity card shows Codex's folded fields");
+        check(run('S.providers.compatible.kind === "antigravity" && !("base_url" in S.providers.compatible) && !("config_dir" in S.providers.compatible)'),
+          "the draft keeps another kind's fields");
+        check(has(run("T.antigravity"), find(el => el.className === "tag", c)), "the card's tag does not name the kind");
+        const help = find(el => el.attrs["data-codex-help"] === "", c);
+        for (const part of ["T.antigravityLogin", "T.antigravityMac", "T.antigravityLocalhost", "T.antigravityEffort", "T.antigravityHomeKept"])
+          check(visibleText(run(part), help), "the card's help misses " + part);
+        for (const part of zh ? ["macOS", "localhost", "回环", "-high", "思考强度", "登录"] : ["macOS only", "localhost", "loopback", "-high", "effort", "sign in"])
+          check(help.textContent.includes(part), "the card's help does not say " + part);
+        check(command() === `HOME=${suggestion.antigravity_home} ${suggestion.antigravity_path}`, "the sign-in command: " + command());
+        change(box("T.antigravityPath"), "/opt/agy tools/agy");
+        change(box("T.antigravityHome"), "/opt/ag-home");
+        check(command() === "HOME=/opt/ag-home '/opt/agy tools/agy'", "the command does not take the entry's own values: " + command());
+        change(label("T.model") && box("T.model"), "gemini-4-neon-high");
+        settingsPostReply = {ok:true}; await run("saveSettings()");
+        const sent = posted.settings.providers.compatible;
+        check(JSON.stringify(Object.keys(sent).sort()) === JSON.stringify(["antigravity_home", "antigravity_path", "effort", "kind", "model"]),
+          "Save sent fields Antigravity does not have: " + Object.keys(sent));
+        check(sent.antigravity_path === "/opt/agy tools/agy" && sent.antigravity_home === "/opt/ag-home" && sent.model === "gemini-4-neon-high",
+          "Save lost the card's values");
+        await run("loadSettings()"); run('showSettingsGroup("providers")');
+        check(!run("settingsDirty()") && card("compatible").textContent.includes(run("T.antigravity"))
+          && find(el => el.attrs["data-codex-login"] === "", card("compatible")).textContent === "HOME=/opt/ag-home '/opt/agy tools/agy'",
+          "the saved card does not show its values and command");
+        // a second model on the same connection, as for Codex
+        const name = find(el => el.attrs["data-new-model-name"] === "", card("compatible")),
+          model = find(el => el.attrs["data-new-model-model"] === "", card("compatible"));
+        change(name, "ag-fast"); change(model, "gemini-4-neon-low");
+        await run("saveSettings()");
+        check(JSON.stringify(posted.settings.providers["ag-fast"]) === JSON.stringify({connection:"compatible", model:"gemini-4-neon-low", effort:""}),
+          "a second model on the card: " + JSON.stringify(posted.settings.providers["ag-fast"]));
+        // the coordinator's choice: an Antigravity entry and a row on it are not offered, as a Codex one is not
+        run('showSettingsGroup("coordinator")');
+        const select = find(el => el.tag === "select" && el._settingMeta?.matches("coordinator: provider"), run("settingsPanels.coordinator"));
+        for (const value of ["compatible", "ag-fast"]) {
+          const option = select.kids.find(o => o.value === value);
+          check(option && option.disabled && option.textContent.includes(run("T.coordinatorNoAntigravity")), "the coordinator is offered " + value);
+        }
+        check(!select.kids.find(o => o.value === "other").disabled, "a compatible provider is not offered");
+      } else if (ask === "settings-fix-antigravity-switch") {
+        change(box("T.antigravityPath"), "/opt/agy"); change(box("T.antigravityHome"), "/opt/ag-home");
+        choose(kindBox("compatible"), "codex");
+        check(run('S.providers.compatible.kind === "codex" && !("antigravity_path" in S.providers.compatible) && !("antigravity_home" in S.providers.compatible)'),
+          "Codex keeps Antigravity's fields");
+        choose(kindBox("compatible"), "antigravity");
+        check(run('S.providers.compatible.antigravity_path === "/opt/agy" && !("codex_path" in S.providers.compatible) && !("web_search" in S.providers.compatible)'),
+          "switching back lost the typed program or kept Codex's fields");
+        choose(kindBox("compatible"), "compatible");
+        check(run('S.providers.compatible.base_url === "https://example.org" && !("antigravity_path" in S.providers.compatible)'),
+          "switching to compatible kept Antigravity's fields");
+        choose(kindBox("compatible"), "antigravity");
+        settingsPostReply = {ok:true}; await run("saveSettings()");
+        check(JSON.stringify(Object.keys(posted.settings.providers.compatible).sort()) === JSON.stringify(["antigravity_home", "antigravity_path", "effort", "kind", "model"]),
+          "Save after switching sent: " + Object.keys(posted.settings.providers.compatible));
+      } else if (ask === "settings-fix-antigravity-suggestion-refused") {
+        check(box("T.antigravityHome").value === "" && box("T.antigravityPath").value === "", "a refused suggestion was filled");
+        const home = find(el => el.attrs["data-adapter-home-refused"] === "", c), program = find(el => el.attrs["data-codex-found-refused"] === "", c);
+        check(!home.hidden && home.textContent.includes(suggestion.home_problem.values.value) && home.textContent.includes(zh ? "Gemini 目录" : "Gemini folder"),
+          "the suggested home's refusal: " + home.textContent);
+        check(!program.hidden && program.textContent.includes(suggestion.found), "the found program's refusal: " + program.textContent);
+        check(!zh || !/inside or equals|which workers|Gemini folder/.test(home.textContent + program.textContent), "Chinese refusal in English");
+        change(box("T.antigravityHome"), "/opt/ag-home");
+        check(home.hidden, "the refusal stayed after a folder was typed");
+      } else if (ask === "settings-fix-antigravity-problem") {
+        change(box("T.antigravityPath"), given.agRefused.antigravity_path);
+        change(box("T.antigravityHome"), given.agRefused.antigravity_home);
+        settingsPostReply = given.agRefusal; await run("saveSettings()");
+        const home = box("T.antigravityHome");
+        check(home.attrs["aria-invalid"] === "true", "the refused home is not marked");
+        const words = said(home);
+        for (const part of [run("T.antigravityHome"), given.agRefused.antigravity_home, given.agGemini, zh ? "Gemini 目录" : "the account's Gemini folder"])
+          check(words.includes(part), "the refusal at the home misses " + part + ": " + words);
+        check(!zh || !/inside or equals|Gemini folder|keeps its own/.test(words), "the Chinese page shows the server's English: " + words);
+        check(box("T.antigravityPath").attrs["aria-invalid"] !== "true", "the refusal marked the program too");
+      } else if (ask === "settings-fix-antigravity-rules") {
+        // every rule's words, from a detail as the server gives it (desk.py, _AdapterFences)
+        for (const detail of given.agDetails) {
+          const shown = run(`settingsReplyProblems(${JSON.stringify({problems:[detail.english], problem_details:[detail]})})[0]`);
+          check(shown.startsWith("compatible · " + run(detail.values.field === "antigravity_path" ? "T.antigravityPath" : "T.antigravityHome")),
+            "the rule is not at its field: " + shown);
+          check(shown !== detail.english && (!zh || !/must be|cannot be|overlaps|inside or equals|which workers/.test(shown)),
+            "the rule " + detail.values.rule + " is the server's English: " + shown);
+          check(shown.includes(detail.values.value ?? "") , "the rule does not name the value: " + shown);
+        }
+      } else throw new Error("unknown antigravity scenario: " + ask);
+    } else if (ask === "settings-fix-adapter-homes") {
+      given["/api/settings"].codex_homes_no_read = [{provider:"cx", path:"~/codex-home"}, {provider:"ag", path:"~/antigravity-home"}];
+      await run("loadSettings()"); run('showSettingsGroup("security")');
+      const part = find(el => el.attrs["data-codex-homes"] === "", run("settingsPanels.security"));
+      for (const word of [run("T.builtInCodex"), "Codex", "Antigravity", "~/codex-home", "cx", "~/antigravity-home", "ag"])
+        check(has(word, part), "the sign-in folders kept from workers miss " + word);
+'''
+MARKER = '    } else throw new Error("unknown regression scenario: " + ask);'
+
+
+class AntigravityPageTest(DeskCase):
+
+    def ag_entry(self, **fields):
+        return {"kind": "antigravity", "model": "gemini-4-neon-high", "effort": "",
+                "antigravity_path": str(self.tmp / "tools" / "agy"), "antigravity_home": str(self.tmp / "ag home"),
+                **fields}
+
+    # -- the page's settings ---------------------------------------------------------------------------------------
+    def page_scenario(self, scenario, **extra):
+        if not shutil.which("node"):
+            self.skipTest("needs node to run the page's script")
+        harness = self.PAGE_HARNESS
+        self.assertEqual(harness.count(MARKER), 1)
+        script = self.tmp / "antigravity-page.js"
+        script.write_text(harness.replace(MARKER, SCENARIOS + MARKER))
+        public = public_settings(self.desk)
+        public["antigravity_suggestion"] = {"antigravity_path": "/opt/google/bin/agy",
+                                            "antigravity_home": "/Users/someone/antigravity-home"}
+        for name in ("compatible", "other"):
+            public["settings"]["providers"][name] = {"kind": "compatible", "model": "example-model", "effort": "",
+                                                     "base_url": "https://example.org"}
+            public["keys"][name] = True
+        replies = {"/api/settings": public, "/api/status": views.status(self.desk), "/api/events": [], **extra}
+        for key in [k for k in extra if k.endswith("_suggestion")]:
+            public[key] = replies.pop(key)
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                result = subprocess.run(["node", str(script), str(PAGE), "settings-fix-" + scenario, language],
+                                        input=json.dumps(replies), capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"ok": True})
+
+    def test_the_form_fills_the_suggestion_and_saves_only_the_kinds_fields_with_its_help_and_command(self):
+        self.page_scenario("antigravity-card")
+
+    def test_switching_kinds_sends_none_of_the_other_kinds_fields(self):
+        self.page_scenario("antigravity-switch")
+
+    def test_a_refused_suggestion_shows_why_and_fills_nothing(self):
+        own = self.tmp / "account"
+        (own / ".gemini").mkdir(parents=True)
+        from hansa.desk import antigravity_problems
+        pv = {"antigravity_path": str(own / ".claude" / "agy"), "antigravity_home": str(own / ".gemini" / "x")}
+        with as_home(own):
+            problems = {p.detail["values"]["field"]: p.detail for p in antigravity_problems("", pv, self.desk.settings(), self.desk.root)}
+        suggestion = {"antigravity_path": "", "antigravity_home": "", "found": pv["antigravity_path"],
+                      "problem": problems["antigravity_path"], "home_problem": problems["antigravity_home"]}
+        self.page_scenario("antigravity-suggestion-refused", antigravity_suggestion=suggestion)
+
+    def test_a_home_in_the_accounts_gemini_folder_is_refused_at_its_field_in_the_pages_language(self):
+        own = self.tmp / "account"
+        (own / ".gemini").mkdir(parents=True)
+        s = self.desk.settings()
+        s["providers"]["compatible"] = self.ag_entry(antigravity_home=str(own / ".gemini" / "agy"))
+        with as_home(own):
+            problems = [p for p in validate(s, self.desk.root, page=True) if p.startswith("provider compatible:")]
+        self.assertEqual([p.detail["values"]["rule"] for p in problems], ["account_gemini"])
+        self.page_scenario("antigravity-problem", agRefusal={"ok": False, "problems": problems,
+                                                              "problem_details": [p.detail for p in problems]},
+                           agRefused=s["providers"]["compatible"], agGemini=str(own / ".gemini"))
+
+    def rule_details(self):
+        """A detail of each rule antigravity_problems gives, as a save's reply carries it."""
+        own = self.tmp / "account"
+        (own / ".gemini").mkdir(parents=True)
+        cases = {"path": {"antigravity_path": "relative/agy"}, "account_home": {"antigravity_home": str(own)},
+                 "account_gemini": {"antigravity_home": str(own / ".gemini" / "x")},
+                 "overlaps": {"antigravity_home": str(self.desk.root / "inner")},
+                 "inside_denied": {"antigravity_path": str(self.tmp / "listed" / "agy")}}
+        seen = {}
+        with as_home(own):
+            for rule, fields in cases.items():
+                s = self.desk.settings()
+                s["providers"]["compatible"] = self.ag_entry(**fields)
+                s["workers_may_not_read"] = [str(self.tmp / "listed")]
+                for p in validate(s, self.desk.root):
+                    if str(p).startswith("provider compatible:"):
+                        self.assertEqual((p.detail["code"], p.detail["values"]["reason"]), ("field_rule", "antigravity"))
+                        seen.setdefault(p.detail["values"]["rule"], {**p.detail, "english": str(p)})
+        self.assertEqual(set(seen), set(cases))
+        return seen
+
+    def test_every_rule_antigravity_problems_gives_is_worded_in_both_languages_from_the_shared_words(self):
+        seen = self.rule_details()
+        page = PAGE.read_text(encoding="utf-8")
+        for kind, rules in (("Antigravity", set(seen)),
+                            ("Codex", {"path", "web_search", "features", "account_home", "account_codex", "overlaps", "inside_denied"})):
+            tables = re.findall(rf"validation{kind}:\{{(.*?)\}},\n", page, re.DOTALL)
+            self.assertEqual(len(tables), 2)  # Chinese and English
+            for table in tables:
+                self.assertEqual(set(re.findall(r"(?:^|,)\s*(\w+):(?:\(\)|v) =>", table)), rules)
+                # the rules the kinds share, and the account's own folder, come from one place with the names given
+                for rule in ("path", "account_home", "overlaps", "inside_denied"):
+                    self.assertRegex(table, rf"{rule}:(?:\(\)|v) => T\.validationAdapter\.{rule}\(")
+                self.assertRegex(table, r"account_(?:codex|gemini):v => T\.validationAdapter\.account\(v, ")
+        self.page_scenario("antigravity-rules", agDetails=list(seen.values()))
+
+    def test_the_sign_in_folders_kept_from_workers_are_listed_under_one_heading_for_both_kinds(self):
+        self.page_scenario("adapter-homes")
+
+    # -- the page's messages (page_messages.py) ----------------------------------------------------------------------
+    def words(self, records, language):
+        return self.message_page(samples=records, language=language)["samples"]
+
+    def test_a_lost_sign_in_names_agys_command_and_ping_and_no_key(self):
+        from hansa import page_messages as pm, run
+        entry = self.ag_entry()
+        login = f"HOME={shlex.quote(entry['antigravity_home'])} {shlex.quote(entry['antigravity_path'])}"
+        reason = "not logged in (HTTP 401)"
+        text = run.provider_login_problem(entry, "ag", reason)
+        records = []
+        for resting in (True, False):  # an adapter kind's lost sign-in is told after its timed rest too
+            state = {"reason": reason, "rest_kind": "login", "cool_until": time.time() + (600 if resting else -600)}
+            record = pm.provider(text, state, "ag", entry=entry)
+            self.assertEqual((record["code"], record["values"]["reason"]["code"]), ("provider_login", "codex_not_logged_in"))
+            self.assertEqual(record["values"]["login"], f"`{login}`")
+            records.append(record)
+        for language in ("en", "zh"):
+            for shown in self.words(records, language):
+                with self.subTest(language=language):
+                    for part in (login, "hansa ping ag"):
+                        self.assertIn(part, shown)
+                    self.assertNotIn("密钥" if language == "zh" else "key", shown)
+        # Codex's, as it was
+        cx = {"kind": "codex", "model": "m", "codex_path": "/opt/codex", "codex_home": "/opt/cx-home"}
+        record = pm.provider(run.provider_login_problem(cx, "cx", reason), {"reason": reason, "rest_kind": "login"}, "cx", entry=cx)
+        self.assertEqual((record["code"], record["values"]["reason"]["code"], record["values"]["login"]),
+                         ("provider_login", "codex_not_logged_in", "`CODEX_HOME=/opt/cx-home /opt/codex login`"))
+
+    def test_what_keeps_it_from_running_here_is_worded_in_both_languages(self):
+        from hansa import page_messages as pm, run
+        entry = self.ag_entry(antigravity_path=str(self.tmp / "missing" / "agy"))
+        adapter = self.tmp / "contrib" / "antigravity" / "bin" / "claude-or-agy"
+        adapter.parent.mkdir(parents=True)
+        adapter.write_text("#!/bin/sh\n")
+        adapter.chmod(0o755)
+        texts = {}
+        with unittest.mock.patch.object(run.sys, "platform", "linux"):
+            texts["antigravity_not_mac"] = run.antigravity_problem(entry)
+        with unittest.mock.patch.object(run.sys, "platform", "darwin"):
+            with unittest.mock.patch.object(run, "ANTIGRAVITY_ADAPTER", self.tmp / "nowhere" / "claude-or-agy"):
+                texts["adapter"] = run.antigravity_problem(entry)
+            with unittest.mock.patch.object(run, "ANTIGRAVITY_ADAPTER", adapter):
+                texts["program"] = run.antigravity_problem(entry)
+                entry["antigravity_path"] = str(adapter)
+                texts["antigravity_missing"] = run.antigravity_problem(entry)
+        codes = {"antigravity_not_mac": "antigravity_not_mac", "adapter": "antigravity_cannot_run",
+                 "program": "antigravity_cannot_run", "antigravity_missing": "antigravity_missing"}
+        records = [pm.describe(texts[k]) for k in codes]
+        self.assertEqual([r["code"] for r in records], list(codes.values()))
+        self.assertEqual([r["values"].get("what") for r in records[1:3]], ["adapter", "program"])
+        # as the Status row and a check give it
+        self.assertEqual(pm.provider(texts["program"], {}, "ag", entry=self.ag_entry())["code"], "antigravity_cannot_run")
+        zh = self.words(records, "zh")
+        self.assertEqual(self.words(records, "en"), [texts[k] for k in codes])
+        for shown, words in zip(zh, (["macOS", "不是 Mac"], ["Antigravity 适配器", "无法运行", "不存在"],
+                                     ["Antigravity 程序", "无法运行"], ["Antigravity 适配器", "缺少"])):
+            for word in words:
+                self.assertIn(word, shown)
+            self.assertNotRegex(shown, r"cannot be run|missing or not|tried on|is missing")
+        # Codex's installation problems stay as they were: the server's sentence
+        self.assertEqual(pm.describe("Codex program cannot be run: /x (missing or not an executable file)")["code"], "unknown")
+
+    def test_an_unknown_model_is_changed_in_settings_with_no_key_on_page_and_status(self):
+        from hansa import page_messages as pm, run
+        text = run.model_text("gemini-x", kind="antigravity")
+        state = {"model_since": time.time(), "model_unknown": "gemini-x"}
+        rest = pm.provider(text, state, "ag", kind="antigravity")
+        self.assertEqual((rest["code"], rest["values"]), ("provider_model", {"model": "gemini-x", "kind": "antigravity",
+                                                                             "codex": False, "key": False}))
+        self.assertEqual(pm.model_values("gemini-x", "antigravity")["kind"], "antigravity")
+        self.assertEqual(pm.describe(text, kind="antigravity")["values"]["kind"], "antigravity")
+        # a Status row's check, annotated knowing the row's kind
+        check = pm.annotate({"ok": False, "detail": text}, ("detail",), codex=True, kind="antigravity")
+        self.assertEqual(check["detail_message"]["values"]["kind"], "antigravity")
+        for language in ("en", "zh"):
+            for shown in self.words([rest, check["detail_message"]], language):
+                with self.subTest(language=language):
+                    self.assertIn("its model in settings" if language == "en" else "在设置中更改模型", shown)
+                    self.assertNotIn("key" if language == "en" else "密钥", shown)
+        # Codex's, and the others', as they were
+        self.assertEqual(pm.describe(run.model_text("m", kind="codex"))["values"],
+                         {"model": "m", "kind": "codex", "codex": True, "key": False})
+        self.assertEqual(pm.provider(run.model_text("m", kind="codex"), state | {"model_unknown": "m"}, "cx", kind="codex")["values"],
+                         {"model": "m", "kind": "codex", "codex": True, "key": False})
+        for kind in ("subscription", "compatible"):
+            self.assertEqual(pm.describe(run.model_text("m", kind=kind), kind=kind)["values"]["kind"], kind)
+
+    def test_the_waiting_reason_for_an_unknown_model_names_no_key(self):
+        if not shutil.which("node"):
+            self.skipTest("needs node to run the page's script")
+        script = self.tmp / "waiting.js"
+        script.write_text(self.PAGE_HARNESS.replace(MARKER, r'''
+    } else if (ask === "settings-fix-model-words") {
+      console.log(JSON.stringify(["antigravity", "codex", "compatible"].map(kind => run(`modelChangeZh(${JSON.stringify(kind)})`))));
+      return;
+''' + MARKER))
+        replies = {"/api/settings": public_settings(self.desk), "/api/status": views.status(self.desk), "/api/events": []}
+        result = subprocess.run(["node", str(script), str(PAGE), "settings-fix-model-words", "zh"],
+                                input=json.dumps(replies), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["在设置中更改模型", "在设置中更改模型", "在网页的“设置 → 服务商”中更改模型或密钥"])
+
+    # -- the alert (alert.py) --------------------------------------------------------------------------------------
+    def test_the_model_alert_says_to_change_its_model_with_no_key_in_both_languages(self):
+        self.alert_fake()
+        s = self.desk.settings()
+        s["providers"]["ag"] = self.ag_entry()
+        s["providers"]["cx"] = {"kind": "codex", "model": "gpt-x", "effort": "", "codex_path": str(self.tmp / "tools" / "codex"),
+                                "codex_home": str(self.tmp / "cx home")}
+        self.assertEqual(self.desk.save_settings(s), [])
+        sent = {}
+        for name in ("ag", "cx"):
+            self.desk.event("provider_model", provider=name, since=time.time(), model="gemini-x")
+            [entry] = [x for x in json.loads(alert.queue_file(self.desk).read_text()) if x["kind"] == "model"
+                       and f" {name}" in x["translations"]["en"]]
+            sent[name] = entry["translations"]
+        for name, words in sent.items():
+            with self.subTest(provider=name):
+                self.assertIn("next: change its model in settings", words["en"])
+                self.assertIn("下一步：在设置中更改它的模型", words["zh"])
+                self.assertNotIn("key", words["en"])
+                self.assertNotIn("密钥", words["zh"])
+        self.assertEqual(sent["ag"]["zh"].replace(" ag：", " cx："), sent["cx"]["zh"])
+
+
+if __name__ == "__main__":
+    unittest.main()

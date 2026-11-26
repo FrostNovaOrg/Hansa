@@ -22,6 +22,7 @@ EXACT = {
     "cancelled": "cancelled", "cancelled before it started": "cancelled_before_start",
     "hansa serve stopped as it started the release, so whether its command ran is not known: read its output (hansa release), and ask again if it has to go out": "release_lost",
     "it was interrupted before it could end (no exit code)": "release_interrupted",
+    "Antigravity adapter has been tried on macOS only, and this machine is not a Mac": "antigravity_not_mac",
 }
 # Persisted reasons: full matches keep paths, identifiers and program output intact.
 PATTERNS = [
@@ -58,6 +59,9 @@ PATTERNS = [
     ("provider_server", r"the provider had a server error \((?P<said>.*)\)"),
     ("provider_network", r"the connection to the provider failed \((?P<said>.*)\)"),
     ("provider_model", r"the provider does not know model (?P<model>.+); rests until a check answers or the principal changes (?P<change>its model in settings|its model on the page \(Settings, Providers\)|its model or key on the page \(Settings, Providers\))"),
+    # run.antigravity_problem: the adapter or agy cannot be run, or the adapter's shim is missing
+    ("antigravity_cannot_run", r"Antigravity (?P<what>adapter|program) cannot be run: (?P<path>.+) \(missing or not an executable file\)"),
+    ("antigravity_missing", r"Antigravity adapter is missing: (?P<path>.+)"),
     ("release_limit", r"stopped at (?P<whose>the lane's|target (?P<target>.+)'s) time limit \((?P<minutes>[\d.]+) min\)"),
 ]
 PREFIXES = {
@@ -67,7 +71,9 @@ PREFIXES = {
 }
 
 
-def describe(text: str, *, codex: bool = False) -> dict:
+def describe(text: str, *, codex: bool = False, kind: str = "") -> dict:
+    """codex: the provider is of an adapter kind (desk.ADAPTER_KINDS), whose lost sign-in is codex_not_logged_in;
+    kind: the provider's kind when known, which says where an unknown model is changed (model_values)."""
     text = text or ""
     if codex and (match := re.fullmatch(r"not logged in(?: \(HTTP (?P<status>\d+)\))?(?:: (?P<detail>.*))?", text)):
         return message("codex_not_logged_in", text, **match.groupdict())
@@ -75,7 +81,7 @@ def describe(text: str, *, codex: bool = False) -> dict:
         return message(EXACT[text], text)
     for prefix, code in PREFIXES.items():
         if text.startswith(prefix):
-            return message(code, text, reason=describe(text[len(prefix):]))
+            return message(code, text, reason=describe(text[len(prefix):], kind=kind))
     for code, pattern in PATTERNS:
         if match := re.fullmatch(pattern, text, re.DOTALL):
             values = match.groupdict()
@@ -94,23 +100,40 @@ def describe(text: str, *, codex: bool = False) -> dict:
                 if code == "coordinator_principal":
                     values["principal_zh"] = principal_turn_text(values["error"], values["at"], zh=True)
             if code == "provider_model":  # the remedy follows the provider's kind (run.model_change_text)
-                from .run import MODEL_CHANGES
-                change = values.pop("change")
-                values = model_values(values["model"], next(k for k, v in MODEL_CHANGES.items() if v == change))
+                values = model_values(values["model"], model_kind(values.pop("change"), kind))
             if code == "coordinator_review":
                 values["tasks"] = [dict(task=m[1], minutes=m[2]) for m in re.finditer(r"(t\d+) for (\d+) min", values["tasks"])]
             return message(code, text, **values)
     return message("unknown", text)
 
 
-def annotate(record: dict, fields=("error", "why"), *, codex: bool = False) -> dict:
-    return {**record, **{key + "_message": describe(record[key], codex=codex) for key in fields if record.get(key)}}
+def annotate(record: dict, fields=("error", "why"), *, codex: bool = False, kind: str = "") -> dict:
+    return {**record, **{key + "_message": describe(record[key], codex=codex, kind=kind) for key in fields if record.get(key)}}
+
+
+def is_adapter(kind) -> bool:
+    """Whether a provider's kind is an adapter kind (desk.ADAPTER_KINDS: Codex, Antigravity): no key, a sign-in of
+    its own, its model changed in settings."""
+    from .desk import ADAPTER_KINDS
+    return isinstance(kind, str) and kind in ADAPTER_KINDS
+
+
+def model_kind(change: str, kind: str = "") -> str:
+    """The provider's kind behind run.model_change_text's words: the kind given when those are its words; else the
+    one kind with those words. Words several kinds share (Codex's and Antigravity's, "its model in settings")
+    name the first of them, as a sentence read without its provider always has (an older page knows codex only);
+    the page words each of them alike."""
+    from .run import MODEL_CHANGES
+    if kind and MODEL_CHANGES.get(kind) == change:
+        return kind
+    return next(k for k, v in MODEL_CHANGES.items() if v == change)
 
 
 def model_values(model: str, kind: str) -> dict:
-    """What the page says of an unknown model: the provider's kind (codex, subscription, compatible) decides
-    where its model is changed, and whether a key may be the cause."""
-    kind = kind if kind in ("codex", "subscription") else "compatible"
+    """What the page says of an unknown model: the provider's kind decides where its model is changed (an adapter
+    kind's in settings; a subscription's on the page), and whether a key may be the cause (a compatible endpoint's).
+    An unknown kind is taken for compatible."""
+    kind = kind if kind == "subscription" or is_adapter(kind) else "compatible"
     return dict(model=model, kind=kind, codex=kind == "codex", key=kind == "compatible")
 
 
@@ -122,25 +145,25 @@ def provider(text: str, state: dict, name: str, *, codex: bool = False, entry: d
     from .rests import rest_kind
 
     pkind = kind or (entry or {}).get("kind", "") or ("codex" if codex else "")  # the provider's kind
-    codex = codex or pkind == "codex"
+    codex = codex or is_adapter(pkind)  # an adapter kind's: Codex's or Antigravity's
     reason = state.get("reason", "")
-    values = {"provider": name, "reason": describe(reason, codex=codex)}
+    values = {"provider": name, "reason": describe(reason, codex=codex, kind=pkind)}
     if state.get("credit_since"):
         return message("provider_credit", text, since=state["credit_since"], shared=bool(state.get("shared_rest")),
                        plan=state.get("credit_plan") or "")
     if state.get("model_since"):
         return message("provider_model", text, **model_values(state["model_unknown"], pkind))
-    simple = describe(text)
+    simple = describe(text, kind=pkind)
     if not text or simple["code"] in ("missing_provider", "no_endpoint", "no_key"):
         return simple
     resting = state.get("cool_until", 0) > time.time()
     saved_kind = "rest_kind" in state
     kind = rest_kind(state) if saved_kind else ""
     if kind in ("login", "key") and codex and entry:
-        from .run import codex_problem
-        if text == codex_problem(entry):  # provider_problem gives installation problems precedence
+        from .run import adapter_problem
+        if text == adapter_problem(entry):  # provider_problem gives installation problems precedence
             kind = ""
-    # A Codex login still needs a remedy after its timed rest has ended (run.provider_problem).
+    # An adapter kind's login still needs a remedy after its timed rest has ended (run.provider_problem).
     if (kind == "login" and (resting or codex)) or (kind == "key" and resting):
         from .run import adapter_login_hint, provider_login_remedy
         compatible = (entry or {}).get("kind") == "compatible"
@@ -205,7 +228,7 @@ def status(desk, s: dict, st: dict) -> dict:
         row["problem_message"] = provider(row["problem"], states.get(row["name"], {}), row["name"],
                                           entry=provider_entry(s, row["name"]))
         if row["check"]:
-            row["check"] = annotate(row["check"], ("detail",), codex=row.get("kind") == "codex")
+            row["check"] = annotate(row["check"], ("detail",), codex=is_adapter(row.get("kind")), kind=row.get("kind") or "")
     low = st["disk"]["low"]
     if low:
         fl = disk.floor(s)
