@@ -12,8 +12,10 @@ A run is stopped at hansa's --max-turns and on a stop signal; whatever ended it,
 (by process, by process group and by session: agy's commands leave both), and the run's stored conversation is
 deleted from the workers' home. A watchdog in its own session stops the run when the adapter is killed outright.
 
-Not built yet (later tasks): telling agy's errors apart for hansa (usage limit, lost sign-in, unknown model), and
-the provider check.
+A failed run is answered with the fields and sentences the Codex shim gives for the same kind of failure (classify):
+a lost sign-in, an unknown model, a usage limit (its reset from agy's quota command), credit, a safety stop, a
+dropped connection; anything else in agy's own words. hansa's provider check (the same call without --session-id)
+makes no model call: in a sandbox of its own it runs agy's quota command and `agy models`.
 
 Python 3.9, standard library only. It imports neither hansa nor the Codex adapter: the code it shares with the
 Codex shim is copied here.
@@ -23,6 +25,7 @@ import errno
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import struct
@@ -32,6 +35,7 @@ import tempfile
 import time
 import uuid
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 
 RUN_SETTING = "HANSA_ANTIGRAVITY_RUN"  # exactly "1": hansa selected this adapter and supplied the provider's settings
@@ -84,6 +88,19 @@ COMMAND_VARS = ("HANSA_PICTURES_DIR", "HANSA_BENCH_DIR", "HANSA_BENCH_EPOCH")  #
 HANSA_VARS = ("HANSA_TASK", "HANSA_RUN", *COMMAND_VARS)
 GIT_ID_VARS = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
                "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE")
+# The levels a model id may end in (agy models: gemini-4-neon-high, gemini-3.8-flash-low), as hansa's --effort values
+LEVELS = ("low", "medium", "high", "xhigh", "max")
+# The quota command (no model call, measured): its JSON names groups of models and, in each, buckets with what
+# remains and when it resets. A reset_time in 1970 means none.
+USAGE_ARGS = ("-p", "/usage", "--output-format", "json", "--print-timeout", "60s")
+CALL_TIMEOUT = 75  # seconds the shim waits for the quota command or `agy models` (agy's own limit is 60 s)
+# The usage group of a model, by the start of its id (measured: the groups' names in agy 1.5.14)
+USAGE_GROUPS = (("gemini-", "Gemini Models"), ("claude-", "Claude and GPT models"), ("gpt-", "Claude and GPT models"))
+MODELS_SHOWN = 10  # ids named when the model hansa gave is not listed
+# Home logins and common credentials a provider check may not read (the Codex shim's CHECK_HOME_SECRETS)
+CHECK_HOME_SECRETS = (".ssh", ".aws", ".config/gh", ".claude", ".claude.json", ".netrc", ".gnupg", ".docker",
+                      ".kube", ".npmrc", ".pypirc", ".codex", ".gemini", ".config/openai", ".openai", ".anthropic",
+                      ".config/anthropic", ".git-credentials", ".config/git/credentials", ".config/gcloud", ".azure")
 
 # Run inside srt: the lane's env and sandbox prelude (hansa's CLAUDE_ENV_FILE, copied where the sandbox can read
 # it), then agy, with HOME set after whatever the lane's env said.
@@ -370,8 +387,18 @@ def sandbox_problem(fs: dict, wt: str, tmp: str, home: str, agy: str) -> str:
     return ""
 
 
+def model_level(model: str) -> str:
+    """The level a model id ends in (gemini-4-neon-high: high); '' when it ends in none."""
+    m = re.search(r"-(" + "|".join(LEVELS) + r")$", model or "")
+    return m.group(1) if m else ""
+
+
 def agy_argv(agy: str, model: str, effort: str, log_file: str) -> list:
-    """agy's command line: no -p (the task goes on stdin; with -p stdin is ignored, measured)."""
+    """agy's command line: no -p (the task goes on stdin; with -p stdin is ignored, measured). A model id that ends
+    in its level decides the level: no --effort then (agy refuses one that names another, measured); a name without
+    one takes it from --effort."""
+    if model_level(model):
+        effort = ""
     return [agy, "--output-format", "stream-json", "--dangerously-skip-permissions",
             *(("--model", model) if model else ()), *(("--effort", effort) if effort else ()),
             "--print-timeout", PRINT_TIMEOUT, "--log-file", log_file]
@@ -657,6 +684,286 @@ def error_words(result_ev, stderr: str, other_lines: list) -> str:
     return "\n".join(other_lines[-10:])[-4000:].strip()
 
 
+# ---- what kind of failure (as the Codex shim's classify: the fields and sentences hansa/run.py reads) -----------
+
+# Measured (agy 1.5.14) unless marked: each matched in all agy said (its result's error and all of stderr)
+# Not signed in: "Error: authentication required. Run 'agy' to log in, then retry.", "authentication failed or
+# timed out"; UNAUTHENTICATED is the canonical status an AGY_ERROR line would carry for it (assumed)
+LOGIN_TEXT = re.compile(r"authentication required|authentication failed or timed out|Run 'agy' to log in", re.I)
+LOGIN_STATUSES = ("UNAUTHENTICATED",)
+# A host agy needs refused by the sandbox's proxy: `Eligibility check failed: Get "https://…": Forbidden`
+ELIGIBILITY_TEXT = re.compile(r"Eligibility check failed:\s*(?:[A-Z]+\s+)?\"?(\w+://[^\s\"]+)\"?\s*:\s*Forbidden", re.I)
+# `invalid model selection (--model "…" --effort "…"): model … is not recognized as a known model …`, then a list
+UNKNOWN_MODEL_TEXT = re.compile(r"is not recognized as a known model", re.I)
+MODEL_LIST_HEAD = "Available models:"
+# The same, for a level the model has not or one the model name contradicts: a plain failure (the effort may be
+# one task's own)
+SELECTION_TEXT = re.compile(r"invalid model selection", re.I)
+# Documented, not measured: the provider's safety filters, a spend cap or prepaid balance, the quota, capacity
+SAFETY_TEXT = re.compile(r"blocked by content safety filters", re.I)
+SAFETY_SAID = ERROR_PREFIX + "the provider's safety check stopped the run ({})"
+CREDIT_TEXT = re.compile(r"spend(?:ing)?[ _-]?cap|prepaid[ _-]?(?:credit[ _-]?)?balance|"
+                         r"insufficient[ _-]?(?:credits?|balance|funds)", re.I)
+QUOTA_TEXT = re.compile(r"exhausted your quota|weekly[ _-]?(?:quota|limit)|quota (?:exceeded|exhausted)", re.I)
+QUOTA_STATUSES = ("RESOURCE_EXHAUSTED",)
+CAPACITY_TEXT = re.compile(r"MODEL_CAPACITY_EXHAUSTED|no capacity available", re.I)
+# The connection dropped mid-run (`API error (attempt 1): request failed: Post "…": EOF`, measured)
+DROPPED_TEXT = re.compile(r"\bEOF\b|connection (?:reset|closed|aborted)|broken pipe|stream (?:closed|ended|error)",
+                          re.I)
+# A timeout (agy's own print_timeout, measured; a model call's DEADLINE_EXCEEDED), or no connection at all
+CONNECT_TEXT = re.compile(r"DEADLINE_EXCEEDED|print[_ ]timeout|timed? ?out\b|\btimeout\b|connection refused|"
+                          r"no such host|network (?:is )?unreachable|\bUNAVAILABLE\b", re.I)
+SERVER_TEXT = re.compile(r"(?:\bHTTP|\bstatus(?: code)?|\bcode|API error)\D{0,12}?\b(5\d\d)\b|"
+                         r"\b(5\d\d) (?:Internal|Bad Gateway|Service Unavailable|Gateway Time)", re.I)
+SERVER_STATUSES = {"INTERNAL": 500, "UNAVAILABLE": 503}
+
+
+def agy_error(stderr: str) -> dict:
+    """The last AGY_ERROR: line of stderr, read as JSON; {} when there is none, or it is not a JSON object."""
+    for line in reversed(stderr.splitlines()):
+        if line.startswith("AGY_ERROR:"):
+            try:
+                said = json.loads(line[len("AGY_ERROR:"):].strip())
+            except ValueError:
+                return {}
+            return said if isinstance(said, dict) else {}
+    return {}
+
+
+def one_line(text: str, n: int = 400) -> str:
+    """Text on one line for display, with … where it was cut (the Codex shim's)."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def login_failure(said: str, home: str, agy: str) -> dict:
+    """A lost sign-in, with the command that opens agy, under the workers' home, for signing in (the Codex shim's
+    login_failure)."""
+    login = (f"HOME={shlex.quote(home)} " if home else "") + shlex.quote(agy or "agy")
+    hint = f"sign in again with `{login}`, which opens agy for signing in"
+    return {"result": f"Not logged in (Antigravity: {said}); {hint}", "login_hint": hint}
+
+
+# A line of stderr that states an error: agy's own `error: …` / `Error: …`, and its refusal of a model selection
+# (measured with and without `error: `)
+ERROR_LINE = re.compile(r"^\s*(?:error|Error|ERROR)\s*:|^\s*invalid model selection\b")
+ATTEMPT_LINE = re.compile(r"^\s*API error \(attempt \d+\)\s*:", re.I)  # a retried request's failure
+
+
+def final_error(result_ev, stderr: str) -> str:
+    """What the kind of a failure is told from: the run's final error alone. The result event's error when there is
+    one, with the AGY_ERROR: line (agy prints one, as a turn ends on a model or API error); else that line; else the
+    last line of stderr that states an error; else the last `API error (attempt N): …` line. '' when none. What agy
+    wrote before it (a retried attempt, a model's or a command's words) decides nothing."""
+    err = (result_ev or {}).get("error") if isinstance(result_ev, dict) else None
+    if isinstance(err, dict):
+        err = err.get("message") or err.get("short_error") or json.dumps(err)
+    line = agy_error(stderr)
+    parts = [str(err).strip()] if err and str(err).strip() else []
+    if line:
+        parts.append(json.dumps(line))
+    if parts:
+        return "\n".join(parts)
+    lines = stderr.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        if ERROR_LINE.match(lines[i]):
+            # an unknown model's sentence is followed by its list; nothing after the sentence counts
+            return lines[i]
+    for line in reversed(lines):
+        if ATTEMPT_LINE.match(line):
+            return line
+    return ""
+
+
+def classify(words: str, stderr: str = "", home: str = "", agy: str = "agy", reset=None, result=None) -> dict:
+    """agy's failure as hansa reads Claude Code's: the fields of an error answer ("result", maybe "api_error_status",
+    "stop_reason", "login_hint"), worded as the Codex shim words the same kind, so that hansa's unusable_reason,
+    network_reason, safety_stopped and reset_time class it as they would Claude's. `words`: agy's own (error_words),
+    shown; the kind is told from the final error alone (final_error, of `result`, agy's result event, and stderr),
+    a lost sign-in first, so that "authentication failed or timed out" is no timeout. `reset`: called for a usage
+    limit, the Unix time it resets or None."""
+    words = str(words or "")
+    said = one_line(words) or "no message"
+    whole = final_error(result, stderr)
+    err = agy_error(stderr)
+    status = str(err.get("status") or "") if whole else ""
+    if LOGIN_TEXT.search(whole) or status in LOGIN_STATUSES:
+        return login_failure(said, home, agy)
+    if m := SAFETY_TEXT.search(whole):
+        return {"result": SAFETY_SAID.format(m.group(0)), "stop_reason": "content_filter"}
+    if m := ELIGIBILITY_TEXT.search(whole):
+        url = m.group(1)
+        host = re.sub(r"^\w+://", "", url).split("/")[0].split(":")[0]
+        return {"result": f"{ERROR_PREFIX}the sandbox refused agy the host {host}, which it needs: the adapter's host "
+                          f"list ({', '.join(AGY_HOSTS)}) or the lane's network list lacks it (agy: {one_line(m.group(0))})"}
+    if UNKNOWN_MODEL_TEXT.search(whole):
+        line = next(x for x in whole.splitlines() if UNKNOWN_MODEL_TEXT.search(x))
+        line = re.sub(r"^\s*error:\s*", "", line.split(MODEL_LIST_HEAD)[0], flags=re.I)
+        return {"result": f"API Error: 404 the model is not available (Antigravity: {one_line(line)})",
+                "api_error_status": 404}
+    if SELECTION_TEXT.search(whole):
+        line = next(x for x in whole.splitlines() if SELECTION_TEXT.search(x))
+        return {"result": ERROR_PREFIX + one_line(re.sub(r"^\s*error:\s*", "", line.split(MODEL_LIST_HEAD)[0], flags=re.I))}
+    if CREDIT_TEXT.search(whole):
+        return {"result": f"API Error: 402 credit balance too low (Antigravity: {said})", "api_error_status": 402}
+    if CAPACITY_TEXT.search(whole):
+        return {"result": f"API Error: Repeated 529 Overloaded errors (Antigravity: {said})", "api_error_status": 529}
+    if QUOTA_TEXT.search(whole) or status in QUOTA_STATUSES:
+        when = reset() if reset else None
+        return {"result": f"API Error: 429 usage limit reached (Antigravity: {said})"
+                          + (f" · resets_at: {when}" if when else ""), "api_error_status": 429}
+    code = SERVER_STATUSES.get(status)
+    if m := SERVER_TEXT.search(whole):
+        code = int(m.group(1) or m.group(2))
+    if code:
+        return {"result": f"API Error: {code} (Antigravity: {said})", "api_error_status": code}
+    if DROPPED_TEXT.search(whole):
+        return {"result": f"API Error: Connection dropped (Antigravity: {said})"}
+    if CONNECT_TEXT.search(whole):
+        return {"result": f"API Error: Connection error (Antigravity: {said})"}
+    return {"result": ERROR_PREFIX + (words.strip() or "no message")}
+
+
+def denied_failure(denied) -> str:
+    """A run that agy ended at exit 0 having refused some of what it asked for: what was refused."""
+    items = denied if isinstance(denied, list) else [denied]
+    shown = [one_line(x if isinstance(x, str) else json.dumps(x, sort_keys=True), 300) for x in items[:20]]
+    more = f" and {len(items) - 20} more" if len(items) > 20 else ""
+    return f"{ERROR_PREFIX}agy refused {len(items)} action(s) the run asked for: " + "; ".join(shown) + more
+
+
+# ---- the quota command and the model list: agy alone, in srt, no model call --------------------------------------
+
+class Call:
+    proc = None  # the agy call now running (its srt), which a stop signal kills
+    stopped = 0  # the stop signal that came during one
+
+
+def agy_call(srt: str, sfile: str, home: str, agy: str, args, env: dict, cwd: str, timeout: float = CALL_TIMEOUT):
+    """(exit code or None when it did not end in `timeout` seconds or was stopped, stdout, stderr) of agy with
+    `args`, in srt with the settings file `sfile`, nothing on its stdin. What it leaves in its group is stopped."""
+    command = [srt, "--settings", sfile, "--", "/bin/sh", "-c", INNER, "hansa-agy", "", home, agy, *args]
+
+    def on_stop(sig, _frame):
+        Call.stopped = Call.stopped or sig
+        if Call.proc is not None:
+            try:
+                os.killpg(Call.proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+    old = {s: signal.signal(s, on_stop) for s in STOP_SIGNALS}
+    code = None
+    try:
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            try:
+                Call.proc = proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                                    stderr=err, start_new_session=True)
+            except OSError as e:
+                return None, "", f"srt could not start: {e}"
+            try:
+                if not Call.stopped:
+                    code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                Call.proc = None
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait()
+            if Call.stopped:
+                code = None
+            out.seek(0)
+            err.seek(0)
+            return (code, out.read(1 << 20).decode("utf-8", "replace"),
+                    err.read(1 << 20).decode("utf-8", "replace"))
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+
+
+def json_answer(out: str):
+    """The JSON object agy wrote on stdout (the whole, else its last line that is one); None when none."""
+    for text in (out, *reversed(out.splitlines())):
+        try:
+            got = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(got, dict):
+            return got
+    return None
+
+
+def usage_group(model: str) -> str:
+    return next((g for start, g in USAGE_GROUPS if (model or "").lower().startswith(start)), "")
+
+
+def unix_time(text) -> int:
+    """An RFC 3339 time as a Unix time; 0 for one in 1970 (agy's "none") or one that cannot be read or held (a
+    year 1 or 9999 with an offset is out of the range of Python's dates): whatever is given, it never raises."""
+    try:
+        t = datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+        return int(t) if datetime.fromtimestamp(t, timezone.utc).year > 1970 else 0
+    except (ValueError, OverflowError, OSError, TypeError):
+        return 0
+
+
+def usage_ok(code, usage) -> bool:
+    """Whether the quota command answered: exit 0 and a JSON object whose status is SUCCESS."""
+    return code == 0 and isinstance(usage, dict) and usage.get("status") == "SUCCESS"
+
+
+def quota_left(usage: dict, model: str):
+    """(whether the model's group has a bucket with nothing remaining, the latest reset of those that is not in
+    1970 or None), from the quota command's answer. (False, None) when the group is not there."""
+    group = usage_group(model)
+    command = usage.get("command") if isinstance(usage, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    empty, resets = False, []
+    for g in groups if isinstance(groups, list) else []:
+        if not isinstance(g, dict) or not group or g.get("name") != group:
+            continue
+        for b in g.get("buckets") if isinstance(g.get("buckets"), list) else []:
+            left = b.get("remaining_fraction") if isinstance(b, dict) else None
+            if isinstance(left, (int, float)) and not isinstance(left, bool) and left <= 0:
+                empty = True
+                resets.append(unix_time(b.get("reset_time")))
+    resets = [t for t in resets if t]
+    return empty, (max(resets) if resets else None)
+
+
+def models_listed(out: str) -> list:
+    """The ids `agy models` lists: the first word of each line (a display name follows it)."""
+    ids = []
+    for line in out.splitlines():
+        first = line.split()[0] if line.split() else ""
+        if re.fullmatch(r"[A-Za-z0-9][\w.:-]*", first) and not line.rstrip().endswith("..."):
+            ids.append(first)
+    return list(dict.fromkeys(ids))
+
+
+def model_missing(model: str, effort: str, ids: list) -> str:
+    """Why `agy models` (`ids`) does not have the model hansa gave, as a 404 sentence; '' when it does. An id that
+    ends in its level must be listed itself; a name without one with the effort given, or with any level."""
+    if not model or model in ids:
+        return ""
+    want, base = model, model
+    if model_level(model):
+        base = model[:len(model) - len(model_level(model)) - 1]
+    elif effort:
+        want = f"{model}-{effort}"
+        if want in ids:
+            return ""
+    elif any(f"{model}-{x}" in ids for x in LEVELS):
+        return ""
+    like = [x for x in ids if base and x.lower().startswith(base.lower())][:MODELS_SHOWN]
+    named = f"ids that begin like it: {', '.join(like)}" if like else "no id begins like it"
+    return (f"API Error: 404 the model is not available (Antigravity: `agy models` does not list {want}; {named}; "
+            "hansa's settings name a model by its id)")
+
+
 class Progress:
     """Best-effort progress for hansa, replaced whole while agy's events arrive (the Codex shim's)."""
 
@@ -844,11 +1151,10 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
                 out.write(Path(env["CLAUDE_ENV_FILE"]).read_bytes())
         except OSError as e:
             return failed(f"the lane's env could not be read: {e}")
-    sfile = os.path.join(mine, "srt.json")
     try:
-        fd = os.open(sfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(box_srt, out, indent=1)
+        # outside the run's writes: the quota command after the run reads it again (settings_file)
+        sfile = settings_file(box_srt, tmp)
+        files.callback(shutil.rmtree, os.path.dirname(sfile), ignore_errors=True)
         # the task: the standing instructions, a blank line, then hansa's stdin (agy has no documented way to
         # append to its system prompt in this mode)
         task = files.enter_context(tempfile.TemporaryFile(dir=mine))
@@ -981,6 +1287,10 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
                                              **extra())))
     res = events.result
     response = str((res or {}).get("response") or "")
+    if code == 0 and res is not None and res.get("denied_actions"):  # agy refused part of the run: not done
+        said = denied_failure(res["denied_actions"]) + (f"\n\n{response.strip()}" if response.strip() else "")
+        return emit(conversation_gone(answer("error_during_execution", said, sid, turns, model_name, usage,
+                                             **extra())))
     if code == 0 and res is not None and res.get("status") == "SUCCESS" and response.strip():
         return emit(conversation_gone(answer("success", response, sid, turns, model_name, usage, **extra())))
     words = error_words(res, stderr, events.other)
@@ -991,8 +1301,174 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
             words = f"agy's run ended with status {res.get('status')} (exit {code})"
         else:
             words = f"agy ended (exit {code}) with an empty response"
-    return emit(conversation_gone(answer("error_during_execution", ERROR_PREFIX + words, sid, turns, model_name,
-                                         usage, **extra())))
+
+    def reset():  # the quota command, in the run's own sandbox: when the model's group has quota again
+        got = agy_call(srt, sfile, home, agy, USAGE_ARGS, agy_env(env, home, tmp, zsh_prefix), wt)
+        usage = json_answer(got[1])
+        return quota_left(usage, model_name)[1] if usage_ok(got[0], usage) else None
+    kind = classify(words, stderr, home, agy, reset, res)
+    return emit(conversation_gone(answer("error_during_execution", kind.pop("result"), sid, turns, model_name,
+                                         usage, **kind, **extra())))
+
+
+def settings_file(settings: dict, near: str) -> str:
+    """srt's settings written to a new folder of their own (mode 700, the file 600), in the first of the folder
+    above `near`, /tmp and this process's temporary folder that no allowWrite entry of `settings` covers, as given
+    or with links resolved: what runs in srt cannot rewrite what a later call of srt reads. Raises OSError when
+    there is no such folder."""
+    grants = both(settings.get("filesystem", {}).get("allowWrite") or [])
+    for d in dict.fromkeys([os.path.dirname(os.path.abspath(near).rstrip("/")), "/tmp", tempfile.gettempdir()]):
+        if not d or not os.path.isdir(d) or any(under(x, g) for x in both([d]) for g in grants):
+            continue
+        try:
+            folder = tempfile.mkdtemp(prefix="agy-srt-", dir=d)
+        except OSError:
+            continue
+        path = os.path.join(folder, "srt.json")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(settings, out, indent=1)
+        return path
+    raise OSError(f"no folder outside the sandbox's writes for srt's settings (tried the one above {near}, /tmp "
+                  "and the temporary folder)")
+
+
+# ---- the provider check ---------------------------------------------------------------------------------------
+
+def check_deny_read(home: str, cwd: str, worker_denied=()) -> list:
+    """The account's logins and credentials (CHECK_HOME_SECRETS), the check's launch folder, the desk's state when
+    it is hansa's .hansa/check, and the read policy's check_denied (the Codex shim's)."""
+    paths = [os.path.join(home, n) for n in CHECK_HOME_SECRETS] if home else []
+    paths.append(cwd)
+    if os.path.basename(cwd) == "check" and os.path.basename(os.path.dirname(cwd)) == ".hansa":
+        paths.append(os.path.dirname(cwd))
+    return both([*paths, *worker_denied])
+
+
+def check_settings(folder: str, home: str, deny_read: list, platform: str = None) -> dict:
+    """srt's settings for a provider check: writes in its own new folder and HOME_WRITE in the workers' home alone;
+    no reads of deny_read but for the workers' home; the network AGY_HOSTS alone, and local binding on macOS (agy
+    opens a local port at start). Only agy runs in it, never a model's command."""
+    platform = sys.platform if platform is None else platform
+    network = {"allowedDomains": list(AGY_HOSTS), "deniedDomains": []}
+    if platform == "darwin":
+        network["allowLocalBinding"] = True
+    return {"network": network, "filesystem": {
+        "allowWrite": list(dict.fromkeys(both([folder]) + home_writes(home))),
+        "denyRead": home_read_open(deny_read, home)[0], "allowRead": [], "denyWrite": []}}
+
+
+def paths_problem(deny_read, home: str, agy: str) -> str:
+    """What a check shares of a run's sandbox_problem: the home a dedicated folder, it and agy readable."""
+    if any(c in home for c in "*?[]"):
+        return f"{HOME_SETTING} ({home}) holds a glob character"
+    if "/" in both([home]):
+        return f"{HOME_SETTING} ({home}) is the filesystem root; use a dedicated folder"
+    for what, p in ((HOME_SETTING, home), (BIN_SETTING, agy)):
+        for d in deny_read or []:
+            if any(under(x, y) for x in both([p]) for y in both([d])):
+                return f"{what} ({p}) is under {d}, which the sandbox may not read; put it elsewhere"
+    return ""
+
+
+def run_check(argv: list, env: dict) -> int:
+    """hansa's provider check (a call without --session-id): no model call. In a sandbox of its own, in a new empty
+    folder: the quota command (signed in, quota left for the model's group), then `agy models` (the model hansa
+    gave is there). Answered as a check that passed or failed in the Codex shim."""
+    a = parse(argv)
+    sid = str(uuid.uuid4())
+    model = a.get("--model") or ""
+    effort = a.get("--effort") or ""
+    agy = env.get(BIN_SETTING) or ""
+    home = env.get(HOME_SETTING) or ""
+    if home.startswith("/"):
+        home = os.path.normpath(home)
+    srt = env.get(SRT_SETTING) or shutil.which("srt", path=env.get("PATH")) or ""
+    mine = ""
+
+    def done(ans):
+        if mine:
+            shutil.rmtree(mine, ignore_errors=True)
+        if Call.stopped:
+            os._exit(128 + Call.stopped)
+        return emit(ans)
+
+    def failed(why):
+        return done(answer("error_during_execution", SHIM + why, sid, model=model))
+    try:
+        policy = json.loads(env.get(READ_POLICY) or "{}")
+        account_home = policy.get("home", env.get("HOME") or "")
+        check_denied = policy.get("check_denied", [])
+        if not isinstance(account_home, str) or not isinstance(check_denied, list) or not all(
+                isinstance(p, str) and p.startswith("/") for p in check_denied):
+            raise ValueError("invalid paths")
+    except (ValueError, AttributeError, TypeError):
+        return failed("invalid read policy from hansa")
+    for what, v in ((BIN_SETTING, agy), (HOME_SETTING, home), (f"srt ({SRT_SETTING})", srt)):
+        if not v:
+            return failed(f"{what} is not set; set it in the provider's settings on the page")
+    for what, v in ((BIN_SETTING, agy), (HOME_SETTING, home), (SRT_SETTING, srt)):
+        if not v.startswith("/"):
+            return failed(f"{what} ({v}) is not an absolute path")
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        return failed(f"Antigravity runs require macOS or Linux ({sys.platform})")
+    deny_read = check_deny_read(account_home, os.getcwd(), check_denied)
+    why = home_link_problem(home) or paths_problem(home_read_open(deny_read, home)[0], home, agy)
+    if why:
+        return failed(why)
+    tmp = env.get("TMPDIR") or tempfile.gettempdir()
+    try:
+        mine = os.path.realpath(tempfile.mkdtemp(prefix="agy-check-", dir=tmp))
+        # the working folder, empty, and the check's only writable place in it; srt's settings beside it, where
+        # the first agy call cannot rewrite what the second runs under
+        folder = os.path.join(mine, "work")
+        os.mkdir(folder)
+        for n in HOME_WRITE:
+            Path(home, n).mkdir(parents=True, exist_ok=True)
+        sfile = settings_file(check_settings(folder, home, deny_read), folder)
+    except OSError as e:
+        return failed(str(e))
+    opened = home_read_open(deny_read, home)[1]
+    if opened:
+        sys.stderr.write(f"{SHIM}left out of srt's denyRead for this check, as the workers' home or inside it: "
+                         f"{', '.join(opened)}\n")
+    cenv = agy_env(env, home, folder, os.path.join(folder, "zsh"))
+    for k in (*HANSA_VARS, *GIT_ID_VARS):  # nothing of a task's: no task runs
+        cenv.pop(k, None)
+
+    def failure(code, out, err, what=""):
+        said = json_answer(out)
+        if what:  # exit 0, an answer of another status: its own error, else the status; not stray stderr lines
+            words = error_words(said, "", []) or what
+        else:
+            words = error_words(said or {}, err, [] if said else out.splitlines()) or f"agy ended (exit {code})"
+        if code is None and not Call.stopped:
+            words = f"agy did not answer within {CALL_TIMEOUT} s: {words}"
+        kind = classify(words, err, home, agy, result=said)
+        return done(answer("error_during_execution", kind.pop("result"), sid, model=model, **kind))
+
+    code, out, err = agy_call(srt, sfile, home, agy, USAGE_ARGS, cenv, folder)
+    usage = json_answer(out)
+    if isinstance(usage, dict):
+        forget_conversation(home, str(usage.get("conversation_id") or ""))
+    if not usage_ok(code, usage) or Call.stopped:  # exit 0 with another status, or no answer: it failed
+        status = usage.get("status") if isinstance(usage, dict) else None
+        return failure(code, out, err, f"agy's quota command answered with status {status} (exit {code})"
+                       if code == 0 else "")
+    empty, when = quota_left(usage, model)
+    if empty:
+        until = f", until {datetime.fromtimestamp(when, timezone.utc):%Y-%m-%dT%H:%M:%SZ}" if when else ""
+        said = f"the quota of {usage_group(model)} is used up{until}"
+        return done(answer("error_during_execution", f"API Error: 429 usage limit reached (Antigravity: {said})"
+                           + (f" · resets_at: {when}" if when else ""), sid, model=model, api_error_status=429))
+    if model:
+        code, out, err = agy_call(srt, sfile, home, agy, ("models",), cenv, folder)
+        if code != 0 or Call.stopped:
+            return failure(code, out, err)
+        missing = model_missing(model, effort, models_listed(out))
+        if missing:
+            return done(answer("error_during_execution", missing, sid, model=model, api_error_status=404))
+    return done(answer("success", "OK", sid, 0, model, usage_of({})))
 
 
 def given_env() -> dict:
@@ -1022,8 +1498,7 @@ def main(argv: list) -> int:
         return emit(answer("error_during_execution", SHIM + "resume is not supported on the Antigravity provider",
                            a.get("--resume") or "", model=a.get("--model") or ""))
     if kind == "check":
-        return emit(answer("error_during_execution", SHIM + "the provider check on Antigravity is not built yet",
-                           str(uuid.uuid4()), model=a.get("--model") or ""))
+        return run_check(argv, env)
     if kind == "invalid":
         return emit(answer("error_during_execution", SHIM + "the adapter was started for a call that is neither a "
                            "run nor a provider check", a.get("--session-id") or "", model=a.get("--model") or ""))

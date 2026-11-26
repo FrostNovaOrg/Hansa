@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 
-from .agykit import FAKES, WRAPPER, Scratch
+from .agykit import FAKES, WRAPPER, Scratch, shim
 
 
 class Calls(Scratch):
@@ -19,10 +19,8 @@ class Calls(Scratch):
         self.assertIn("resume is not supported", run["result"])
         self.assertEqual(run["session_id"], self.sid)
 
-    def test_a_call_without_a_session_id_is_the_check_not_built_yet(self):
-        run = self.answered(self.worker_argv(session=False))
-        self.assertIn("check", run["result"])
-        self.assertIn("not built yet", run["result"])
+    def test_a_call_without_a_session_id_is_the_check(self):
+        self.assertEqual(shim.call_kind(self.worker_argv(session=False), {"HANSA_ANTIGRAVITY_RUN": "1"}), "check")
 
     def test_another_call_with_the_switch_is_refused(self):
         run = self.answered(["--version"])

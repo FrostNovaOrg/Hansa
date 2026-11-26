@@ -2,7 +2,8 @@
 """A fake `srt --settings FILE -- COMMAND...`: keeps the settings, the command and the environment it was given,
 then runs the command as a child, as srt does, and exits with its code. The adapter gives srt and agy only the
 environment it builds, so the fakes take their own settings from a file beside the run's temporary folder:
-$TMPDIR/../fake.json; the record goes beside it, in srt-record.json."""
+$TMPDIR/../fake.json (or a folder above); the record goes beside it, in srt-record.json, for a run (not for agy's
+quota command or model list); every call is added to srt-calls.jsonl there."""
 import json
 import os
 import subprocess
@@ -10,10 +11,23 @@ import sys
 
 argv = sys.argv[1:]
 assert argv[0] == "--settings" and argv[2] == "--", argv
-folder = os.path.dirname(os.environ["TMPDIR"].rstrip("/"))
-with open(os.path.join(folder, "srt-record.json"), "w") as f:
-    json.dump({"pid": os.getpid(), "settings": json.load(open(argv[1])), "command": argv[3:], "env": dict(os.environ),
-               "cwd": os.getcwd()}, f)
+def fake_folder():
+    """The nearest folder above $TMPDIR that holds fake.json (a run's TMPDIR is beside it, a check's one deeper)."""
+    folder = os.path.dirname(os.environ["TMPDIR"].rstrip("/"))
+    while not os.path.exists(os.path.join(folder, "fake.json")) and os.path.dirname(folder) != folder:
+        folder = os.path.dirname(folder)
+    return folder
+
+
+folder = fake_folder()
+record = {"pid": os.getpid(), "settings": json.load(open(argv[1])), "settings_file": argv[1], "command": argv[3:],
+          "env": dict(os.environ),
+          "cwd": os.getcwd()}
+with open(os.path.join(folder, "srt-calls.jsonl"), "a") as f:
+    f.write(json.dumps(record) + "\n")
+if "/usage" not in argv and "models" not in argv:
+    with open(os.path.join(folder, "srt-record.json"), "w") as f:
+        json.dump(record, f)
 child = subprocess.Popen(argv[3:])
 code = child.wait()
 sys.exit(128 - code if code < 0 else code)
