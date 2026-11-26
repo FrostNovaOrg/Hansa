@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -56,10 +57,12 @@ class ProgressWrites(Scratch):
                 self.assertEqual(json.loads(dst.read_text()), writes[-2])
             replace(src, dst)
 
-        with mock.patch.object(shim.time, "time", side_effect=[100, 101, 102, 103, 112, 113, 114, 115]), \
-                mock.patch.object(shim.os, "replace", side_effect=replaced):
-            for replies, note in ((0, ""), (0, ""), (1, ""), (1, "Reading\nDetails"),
-                                  (1, "Reading\nOther details"), (1, "Reading"), (2, "Reading"), (2, "")):
+        # Replace the shim's imports so other threads keep using the real clock and os.replace.
+        with mock.patch.multiple(shim, time=SimpleNamespace(time=lambda: now), os=SimpleNamespace(replace=replaced)):
+            for now, replies, note in (
+                (100, 0, ""), (101, 0, ""), (102, 1, ""), (103, 1, "Reading\nDetails"),
+                (112, 1, "Reading\nOther details"), (113, 1, "Reading"), (114, 2, "Reading"), (115, 2, ""),
+            ):
                 progress.event(replies, note)
         self.assertEqual(writes, [
             {"replies": 0, "last": 100, "note": ""},
