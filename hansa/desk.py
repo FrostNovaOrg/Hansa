@@ -1712,6 +1712,26 @@ class _AdapterFences:
                 self.problem(field, f"{self.pv[field]} overlaps {entry}, which workers may not read", entry, "overlaps",
                              value=self.pv[field], path=entry, place="denied")
 
+    def other_kinds(self, field: str):
+        """The sign-in folder does not equal, sit inside or sit above the sign-in folder (home_field) of a provider of
+        another adapter kind: each adapter opens its own home to its runs, so a run of one kind would read the
+        other kind's sign-in. Providers of one kind may share a home; an entry with `connection` is of the kind of
+        the entry it names, and holds no folder of its own."""
+        home, kind = self.paths.get(field), self.reason  # the kind checked, also for a draft entry with no kind yet
+        if not home:
+            return
+        for n, other in (self.s.get("providers") or {}).items():
+            theirs_kind = adapter_kind(other)
+            if n == self.name or not theirs_kind or other.get("kind") == kind or "connection" in other:
+                continue
+            their_field = theirs_kind["home_field"]
+            theirs = other.get(their_field)
+            if isinstance(theirs, str) and theirs.startswith("/") and not _has_control(theirs) and _overlaps(home, theirs):
+                self.problem(field, f"{self.pv[field]} overlaps {theirs}, the {their_field} of provider {n}: a sign-in "
+                                    "folder may not be, be inside or be above one of another kind, whose runs would "
+                                    "read this one's sign-in", theirs, "other_kind_home", value=self.pv[field],
+                             path=theirs, other_provider=n, other_field=their_field, other_kind=other.get("kind"))
+
     def program_denied(self) -> list:
         """What a program may not be run from besides the principal's list and its own sign-in folder: the desk, the
         desks' list, the other desks, and every provider's sign-in folder (an adapter kind's, or Claude Code's).
@@ -1800,6 +1820,7 @@ def codex_problems(name: str, pv: dict, s: dict, root=None) -> list:
                                       inside_packages(up) if up != entry else False)
         return package_parents[entry]
     f.home_denied("codex_home")
+    f.other_kinds("codex_home")
     # These run fences must also refuse an unusable program at save time. In particular, a packages
     # symlink must not grant access to a desk or another provider's login. Keep the home rules above:
     # providers may share a home, but may not run a program from inside one.
@@ -1837,6 +1858,7 @@ def antigravity_problems(name: str, pv: dict, s: dict, root=None) -> list:
     f.home("antigravity_home", ".gemini", "the account's Gemini folder, where agy keeps its own sign-in",
            "account_gemini")
     f.home_denied("antigravity_home")
+    f.other_kinds("antigravity_home")
     if "antigravity_path" in f.paths:
         home = f.paths.get("antigravity_home")
         f.inside("antigravity_path", [*f.denied, *([pv["antigravity_home"]] if home else []), *f.program_denied()])

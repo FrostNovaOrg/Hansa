@@ -14,10 +14,10 @@ from pathlib import Path
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
                    DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH,
-                   release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider)
+                   release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
 from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
-                  codex_login, credit_text, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
+                  credit_text, ADAPTERS, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
                   lane_env, read_task_log, server_text, slots_taken, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
 from .states import REVIEW, STATES, UNFINISHED, awaiting_review, lane_occupied, occupied_lane
 
@@ -1786,8 +1786,8 @@ EFFORT_FROM = {"task": "the task's --effort", "provider": "the provider's defaul
 
 def effort_text(effort: str, came_from, provider: dict | None) -> str:
     """The effort a run was started with and where it came from (run.start records both: effort_used and
-    effort_from), and, on a compatible provider, that it may ignore it. Codex passes effort on. '' for a run
-    started before hansa kept where it came from and with no effort."""
+    effort_from), and, on a compatible provider, that it may ignore it. An adapter kind's program (Codex, agy)
+    passes effort on. '' for a run started before hansa kept where it came from and with no effort."""
     if came_from is None and not effort:
         return ""
     said = (f"effort {effort}" + (f" from {EFFORT_FROM.get(came_from, came_from)}" if came_from else "") if effort
@@ -2702,9 +2702,11 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             return f"no provider {name}; providers: {', '.join(sorted(s['providers']))}"
         st = desk.provider_state().get(name, {})
         uses, users = p.get("connection"), connection_users(s, name)
-        if p["kind"] == "codex":
-            access = [f"  Codex program: {p['codex_path']}", f"  Codex home: {p['codex_home']}",
-                      f"  Codex's own login: `{codex_login(p)}`"]
+        if kind := adapter_kind(p):
+            said = adapter_name(p["kind"])
+            access = [f"  {said} program: {p[adapter_program_field(kind)]}",
+                      f"  {kind['home_label']}: {p[kind['home_field']]}",
+                      f"  {said}'s own login: `{ADAPTERS[p['kind']]['login'](p)}`"]
         elif p["kind"] == "subscription":
             access = [f"  login: {p.get('config_dir') or 'the default Claude Code login'}"]
         else:
@@ -2904,11 +2906,26 @@ def release_settings_line(s: dict) -> str:
             "The rule and allowlist are also the principal's, on the same page (hansa ask). Do not push or deploy yourself.")
 
 
+def adapter_name(kind: str) -> str:
+    """An adapter kind's name in a sentence, from its adapter's label (run.ADAPTERS): "Codex" for codex."""
+    return ADAPTERS[kind]["label"].removesuffix(" adapter")
+
+
+def adapter_program_field(kind: dict) -> str:
+    """The field of an adapter kind (an ADAPTER_KINDS entry) that names its program: its first required field
+    that is not its sign-in folder (codex_path, antigravity_path)."""
+    return next(f for f, default in kind["fields"].items() if default is None and f != kind["home_field"])
+
+
 def no_read_lines(desk: Desk, s: dict, name: str, whole: bool = False) -> list:
     """For hansa explain lane: what the lane's workers and verifiers, its setup and its check may not read. The
     built-in list as a count, the principal's own entries whole; whole: the built-in list name by name too."""
     homes = dict.fromkeys(str(claude_home(desk.state_dir, n, p)) for n, p in connected_providers(s).items() if isinstance(p, dict))
-    codex_homes = dict.fromkeys(p["codex_home"] for p in connected_providers(s).values() if p.get("kind") == "codex")
+    # Each adapter kind's sign-in folders (home_field), by kind, in ADAPTER_KINDS' order
+    sign_ins = {k: dict.fromkeys(p[e["home_field"]] for p in connected_providers(s).values()
+                                 if isinstance(p, dict) and p.get("kind") == k and isinstance(p.get(e["home_field"]), str))
+                for k, e in ADAPTER_KINDS.items()}
+    sign_ins = {k: v for k, v in sign_ins.items() if v}
     kept = no_read_parts(s, desk.root)[0]
     own = session_private(desk)
     names = home_secrets()
@@ -2921,8 +2938,10 @@ def no_read_lines(desk: Desk, s: dict, name: str, whole: bool = False) -> list:
             *([f"    the Claude Code files of the folder hansa notify on recorded for the coordinator's session (built "
                f"in): {', '.join(own)}"] if own else []),
             f"    every provider's Claude Code folder, whichever provider the run uses: {', '.join(homes)}; and ~/.claude",
-            *([f"    the desk's Codex homes, kept from every run, whichever provider it uses: {', '.join(codex_homes)}"]
-              if codex_homes else []),
+            *([f"    the desk's {' and '.join(map(adapter_name, sign_ins))} homes, kept from every run, whichever "
+               "provider it uses: " + ", ".join(h + (f" ({adapter_name(k)})" if len(sign_ins) > 1 else "")
+                                                for k, hs in sign_ins.items() for h in hs)]
+              if sign_ins else []),
             "    logins, keys, tokens, browsing data, messages, histories and shell startup files under the home folder (built in): "
             + built_in,
             "    folders and files the principal keeps from workers (the principal's, on the web page, Settings; you"
