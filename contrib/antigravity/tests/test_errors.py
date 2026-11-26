@@ -31,6 +31,14 @@ class Errors(Scratch):
         self.assertIn("run ended with no output", run["result"])
         self.assertIn(MODEL, run["modelUsage"])
 
+    def test_status_error_with_a_response_at_exit_0_is_an_error(self):
+        run = self.failed("status_error_with_response.jsonl")
+        self.assertEqual(run["result"], "Antigravity: print timeout")
+
+    def test_exit_1_after_a_success_with_a_response_is_an_error(self):
+        run = self.failed("exit_1_after_success.jsonl")
+        self.assertTrue(run["result"].endswith("crashed late"), run["result"])
+
     def test_words_when_agy_said_nothing(self):
         self.assertEqual(shim.error_words(None, "", ["not json", "nor this"]), "not json\nnor this")
         self.assertEqual(shim.error_words({"error": {"message": "boom"}}, "AGY_ERROR: x", []), "boom")

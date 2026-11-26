@@ -32,7 +32,6 @@ BIN_SETTING = "HANSA_ANTIGRAVITY_BIN"  # the path of agy
 HOME_SETTING = "HANSA_ANTIGRAVITY_HOME"  # the workers' home: agy's HOME, which keeps its sign-in
 SRT_SETTING = "HANSA_ANTIGRAVITY_SRT"  # the path of srt
 READ_POLICY = "HANSA_ANTIGRAVITY_READ_POLICY"  # JSON, as HANSA_CODEX_READ_POLICY: home, denied, check_denied
-SETTING_PREFIX = "HANSA_ANTIGRAVITY_"  # none of these reaches agy
 # What the sandbox lets through besides the lane's list (measured, agy 1.5.14): the first two on every run, the
 # third when the hourly token is refreshed
 AGY_HOSTS = ("daily-cloudcode-pa.googleapis.com", "www.googleapis.com", "oauth2.googleapis.com")
@@ -57,13 +56,16 @@ GIT_COMMON_DENY = ("objects", "refs", "packed-refs", "HEAD", "config", "hooks", 
 GIT_OPS = ("MERGE_HEAD", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")
 GIT_OWN_DENY = ("HEAD", "logs", "commondir", "gitdir", "config.worktree", *GIT_OPS)
 ZSH_PREFIX = "TMPPREFIX"  # zsh's here-documents go under it, not TMPDIR (see the Codex shim)
-# What reaches agy from hansa's environment (agy's commands inherit agy's whole environment, measured): the
-# system's basics, the run's temporary folder, git's (identity, configuration), and hansa's for commands (the
-# task, pictures, bench), but never a HANSA_ANTIGRAVITY_* setting. Nothing of ANTHROPIC_* or CLAUDE_*.
+# What reaches agy from hansa's environment, each by its name (agy's commands inherit agy's whole environment,
+# measured): the system's basics, the run's temporary folder, git's identity, and hansa's for commands (the task,
+# the run, the Codex shim's COMMAND_VARS). Nothing else: no ANTHROPIC_*, CLAUDE_*, HANSA_ANTIGRAVITY_* or other
+# HANSA_ setting, no GIT_ASKPASS or GIT_CONFIG_* (which may carry a credential or a command).
 PASSED_VARS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "USER", "LOGNAME", "SHELL", "TERM", "TZ",
                "TMPDIR", "SSL_CERT_FILE")
-PASSED_PREFIXES = ("GIT_", "HANSA_")
-NOT_PASSED = ("HANSA_SHIM_ENV0",)
+COMMAND_VARS = ("HANSA_PICTURES_DIR", "HANSA_BENCH_DIR", "HANSA_BENCH_EPOCH")  # as the Codex shim's
+HANSA_VARS = ("HANSA_TASK", "HANSA_RUN", *COMMAND_VARS)
+GIT_ID_VARS = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+               "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE")
 
 # Run inside srt: the lane's env and sandbox prelude (hansa's CLAUDE_ENV_FILE, copied where the sandbox can read
 # it), then agy, with HOME set after whatever the lane's env said.
@@ -232,6 +234,20 @@ def home_read_open(deny_read, home: str):
     return kept, left
 
 
+def home_link_problem(home: str) -> str:
+    """Why the folders of the workers' home a run may write are not plain folders: any of HOME_WRITE, or a folder
+    between it and the home, that is a symbolic link (looked at with lstat, never resolved). srt would grant the
+    link's target, and a run that put a link there would open more to the next. A missing folder is no link: the
+    shim makes it. '' when there is none. The home itself may be reached through links above it."""
+    for n in HOME_WRITE:
+        p = home
+        for part in n.split("/"):
+            p = os.path.join(p, part)
+            if os.path.islink(p):
+                return f"{p} is a symbolic link; it must be a real folder (remove the link)"
+    return ""
+
+
 def home_writes(home: str) -> list:
     """The folders of the workers' home a run may write (HOME_WRITE), as given and with links resolved."""
     return both([os.path.join(home, n) for n in HOME_WRITE])
@@ -344,12 +360,9 @@ def agy_argv(agy: str, model: str, effort: str, log_file: str) -> list:
 
 
 def agy_env(env: dict, home: str, tmp: str, zsh_prefix: str) -> dict:
-    """agy's environment, built from nothing: PASSED_VARS and the PASSED_PREFIXES families from hansa's (never a
-    HANSA_ANTIGRAVITY_* setting), HOME the workers' home, no auto-update, SSL_CERT_FILE when unset and
+    """agy's environment, built from nothing: PASSED_VARS, HANSA_VARS and GIT_ID_VARS from hansa's, by name; HOME the workers' home, no auto-update, SSL_CERT_FILE when unset and
     DEFAULT_CA_FILE exists, the run's temporary folder. agy's commands inherit all of it."""
-    out = {k: v for k, v in env.items()
-           if (k in PASSED_VARS or k.startswith(PASSED_PREFIXES))
-           and not k.startswith(SETTING_PREFIX) and k not in NOT_PASSED and k != "HANSA_REAL_CLAUDE"}
+    out = {k: env[k] for k in (*PASSED_VARS, *HANSA_VARS, *GIT_ID_VARS) if k in env}
     out["HOME"] = home
     out["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     out["TMPDIR"] = tmp
@@ -537,6 +550,8 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
         max_turns = DEFAULT_MAX_TURNS  # noqa: F841
     agy = env.get(BIN_SETTING) or ""
     home = env.get(HOME_SETTING) or ""
+    if home.startswith("/"):
+        home = os.path.normpath(home)  # no .. in srt's settings; links are not resolved
     srt = env.get(SRT_SETTING) or shutil.which("srt", path=env.get("PATH")) or ""
 
     def failed(why):
@@ -573,7 +588,7 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
         box_srt = srt_settings(box, wt, tmp, home, account_home, principal_denied)
     except ValueError as e:
         return failed(str(e))
-    why = sandbox_problem(box_srt["filesystem"], wt, tmp, home, agy)
+    why = home_link_problem(home) or sandbox_problem(box_srt["filesystem"], wt, tmp, home, agy)
     if why:
         return failed(why)
     try:

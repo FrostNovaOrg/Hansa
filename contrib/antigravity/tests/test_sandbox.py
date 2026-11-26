@@ -49,6 +49,23 @@ class WhatSrtWasGiven(Scratch):
         self.assertEqual(srt["command"][:2], ["/bin/sh", "-c"])
         self.assertEqual(srt["command"][5], str(self.home))
 
+    def test_a_first_run_makes_the_three_folders(self):
+        self.assertEqual(list(self.home.iterdir()), [])
+        run, code = self.run_worker()
+        self.assertEqual(code, 0, self.err)
+        for n in shim.HOME_WRITE:
+            self.assertTrue((self.home / n).is_dir() and not (self.home / n).is_symlink())
+
+    def test_a_workers_home_with_dot_dot_is_normalised(self):
+        given = f"{self.home}/../{self.home.name}/./"
+        run, code = self.run_worker(HANSA_ANTIGRAVITY_HOME=given)
+        self.assertEqual(code, 0, self.err)
+        srt = self.srt_called()
+        paths = walk_paths(srt["settings"])
+        self.assertEqual([p for p in paths if "/../" in p or "/./" in p or p.endswith(("/..", "/."))], [])
+        self.assertIn(str(self.home / "Library/Caches"), srt["settings"]["filesystem"]["allowWrite"])
+        self.assertEqual(self.agy_called()["env"]["HOME"], str(self.home))
+
     def test_a_tilde_is_spelled_out_from_the_accounts_home(self):
         box = copy.deepcopy(self.box)
         box["sandbox"]["filesystem"]["denyRead"].append("~/.ssh")
@@ -128,6 +145,27 @@ class Refused(Scratch):
         box = copy.deepcopy(self.box)
         box["sandbox"]["filesystem"]["denyWrite"] = []
         self.assertIn("do not deny writing", self.refused(box)["result"])
+
+    def test_caches_a_link_to_the_workers_home_is_refused(self):
+        (self.home / "Library").mkdir()
+        (self.home / "Library/Caches").symlink_to(self.home)
+        run = self.refused()
+        self.assertIn(str(self.home / "Library/Caches"), run["result"])
+        self.assertIn("must be a real folder", run["result"])
+
+    def test_antigravity_cli_a_link_outside_is_refused(self):
+        (self.home / ".gemini").mkdir()
+        (self.home / ".gemini/antigravity-cli").symlink_to(self.account)
+        run = self.refused()
+        self.assertIn(str(self.home / ".gemini/antigravity-cli"), run["result"])
+        self.assertIn("must be a real folder", run["result"])
+
+    def test_gemini_itself_a_link_is_refused(self):
+        outside = self.root / "outside-gemini"
+        (outside / "antigravity-cli").mkdir(parents=True)
+        (self.home / ".gemini").symlink_to(outside)
+        run = self.refused()
+        self.assertIn(f"{self.home / '.gemini'} is a symbolic link", run["result"])
 
     def test_a_missing_setting_is_refused(self):
         run = self.refused(HANSA_ANTIGRAVITY_HOME="")

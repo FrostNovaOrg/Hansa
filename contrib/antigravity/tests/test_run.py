@@ -89,6 +89,16 @@ class WhatAgyWasGiven(Scratch):
         self.assertNotIn("HANSA_SHIM_ENV0", env)
         self.assertNotIn("HANSA_SHIM_ENV0", self.srt_called()["env"])
 
+    def test_variables_not_named_do_not_reach_agy_or_srt(self):
+        extra = {"GIT_ASKPASS": "/bin/echo", "GIT_CONFIG_PARAMETERS": "'http.extraheader'='Authorization: x'",
+                 "HANSA_CODEX_HOME": "/somewhere", "HANSA_RUN": "r1", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00"}
+        run, code = self.run_worker(**extra)
+        self.assertEqual(code, 0, self.err)
+        for env in (self.agy_called()["env"], self.srt_called()["env"]):
+            for k in ("GIT_ASKPASS", "GIT_CONFIG_PARAMETERS", "HANSA_CODEX_HOME"):
+                self.assertNotIn(k, env)
+            self.assertEqual((env["HANSA_RUN"], env["GIT_COMMITTER_DATE"]), ("r1", "2026-01-01T00:00:00"))
+
     def test_no_effort_no_effort_flag(self):
         run, code = self.run_worker(argv=self.worker_argv(effort=""))
         self.assertEqual(code, 0, self.err)
