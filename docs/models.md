@@ -13,6 +13,8 @@ These are the models and effort levels the maintainers use on their own desks an
 
 The principal sets the model and effort under Settings → Coordinator on the web page, and saved changes take effect the next time the coordinator starts. [Settings on the web page](desk.md#settings-on-the-web-page)
 
+Between planning and managing, the level can be changed inside the running session, without a restart: Claude Code's `/effort` opens a slider, and the next message runs at the new level. In the slider, `s` applies the level to this session only (Claude Code 2.1.257 or later); Enter, or a level typed after `/effort`, also saves it as the account's default for later sessions. On the next start through `hansa coordinator`, the session goes back to the level set on the page. With a subscription or an API key, changing the effort keeps the prompt cache on the models that Claude Code's documentation on prompt caching names (as of November 2026: Fable 5.1 and later, Opus 5.5, Sonnet 5.5 and Haiku 5.5); on other models, or through Bedrock or a gateway, the next request rereads the whole conversation without the cache. Changing the model always loses it: each model has its own cache.
+
 The coordinator's helpers (scout, reviewer, operator) need not run on the coordinator's model: the principal can give them a cheaper one under the same settings (Helpers' model; empty means the coordinator's model).
 Beside it, **Helpers' effort** sets one effort for all three from the next coordinator start. **Each helper's own** keeps the shipped levels (`medium` for scout and operator, `high` for reviewer).
 
