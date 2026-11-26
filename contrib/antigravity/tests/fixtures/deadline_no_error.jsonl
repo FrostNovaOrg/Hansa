@@ -1,0 +1,5 @@
+{"fake": "stdout", "text": "starting up"}
+{"fake": "stderr", "text": "some log line"}
+{"fake": "stderr", "text": "AGY_ERROR: {\"short_error\":\"model call timed out\",\"status\":\"DEADLINE_EXCEEDED\",\"code\":4}"}
+{"event": "result", "result": {"conversation_id": "8bfc5a1a-0000-4000-8000-000000000001", "status": "ERROR", "finished_reason": "error", "duration_seconds": 60.1, "num_turns": 1}}
+{"fake": "exit", "code": 3}

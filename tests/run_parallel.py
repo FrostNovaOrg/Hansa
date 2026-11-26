@@ -23,8 +23,9 @@ FIELDS = ("failures", "errors", "skipped", "expectedFailures", "unexpectedSucces
 # What a run with no names runs, and GitHub's machines too (.github/workflows/tests.yml): hansa's tests (with the
 # modules tests.test_hansa imports: tests/test_menu.py, test_doctor.py, test_install.py, tests/bench/, and the
 # subject files split out of it, tests/test_<subject>.py), its push services', its documentation links, the coordinator's mod (claude plugin validate and test, tests/test_mod.py),
-# then the optional Codex adapter's.
-SUITES = ("tests.test_hansa", "tests.test_push_services", "tests.test_docs", "tests.test_mod", "contrib.codex.tests")
+# then the optional Codex and Antigravity adapters'.
+SUITES = ("tests.test_hansa", "tests.test_push_services", "tests.test_docs", "tests.test_mod", "contrib.codex.tests",
+          "contrib.antigravity.tests")
 
 
 def load_tests(names):

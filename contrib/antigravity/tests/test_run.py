@@ -1,0 +1,100 @@
+"""A worker run's ordinary path: the answer, the progress file while it runs, and what agy was given."""
+import os
+
+from .agykit import MODEL, SYSTEM, Scratch, shim, wait_for
+
+
+class WorkerRun(Scratch):
+    def test_two_tool_calls_and_an_answer(self):
+        run, code = self.run_worker()
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual((run["type"], run["subtype"], run["is_error"]), ("result", "success", False))
+        self.assertEqual(run["result"], "Created [c.txt](c.txt).\n")
+        self.assertEqual(run["session_id"], self.sid)
+        self.assertEqual(run["num_turns"], 2)  # steps 3 and 4, each seen twice; agy's own num_turns says 1
+        self.assertEqual((run["permission_denials"], run["total_cost_usd"]), ([], 0))
+        self.assertEqual(run["antigravity_conversation_id"], "8bfc5a1a-0000-4000-8000-000000000001")
+        usage = {"inputTokens": 11250 - 6865, "outputTokens": 217, "cacheReadInputTokens": 6865,
+                 "cacheCreationInputTokens": 0}
+        self.assertEqual(run["modelUsage"], {MODEL: usage})  # under the model init named
+        self.assertEqual(run["usage"], {MODEL: usage})
+
+    def test_the_model_is_the_one_init_names(self):
+        run, code = self.run_worker(argv=self.worker_argv(model="gemini-asked-for"))
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual(list(run["modelUsage"]), [MODEL])
+        self.assertEqual(self.agy_called()["argv"][3:5], ["--model", "gemini-asked-for"])
+
+    def test_a_long_response_is_capped_as_the_codex_shim_caps_it(self):
+        ans = shim.answer("success", "x" * 50_000, self.sid)
+        self.assertEqual(len(ans["result"]), shim.MAX_REPORT_CHARS)
+        self.assertTrue(ans["result"].endswith("\n\n[Report truncated.]"))
+
+
+class Progress(Scratch):
+    def test_the_progress_file_shows_replies_growing_and_a_note(self):
+        p = self.start("progress.jsonl")
+        try:
+            self.assertTrue(wait_for(lambda: (self.root / "paused-1").exists()), "agy did not reach its first pause")
+            first = wait_for(lambda: (self.progress() or {}).get("replies") == 1 and self.progress())
+            self.assertTrue(first, self.progress())
+            self.assertEqual(first["note"], "run_command: ls")
+            self.assertEqual(set(first), {"replies", "last", "note"})
+            (self.root / "go-1").touch()
+            self.assertTrue(wait_for(lambda: (self.root / "paused-2").exists()))
+            second = wait_for(lambda: (self.progress() or {}).get("replies") == 2 and self.progress())
+            self.assertTrue(second, self.progress())
+            self.assertEqual(second["note"], "write_to_file")
+            self.assertGreaterEqual(second["last"], first["last"])
+            (self.root / "go-2").touch()
+            out, _ = p.communicate(timeout=60)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+        self.assertEqual(p.returncode, 0)
+
+    def test_the_note_is_the_latest_text_when_no_tool_runs(self):
+        events = shim.Events(shim.Progress(str(self.root / "claude-home"), self.sid))
+        events.line(b'{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE",'
+                    b'"step_type":"agent_response","text_delta":"Reading "}}')
+        events.line(b'{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE",'
+                    b'"step_type":"agent_response","text_delta":"the task.\\nMore."}}')
+        self.assertEqual((self.progress()["replies"], self.progress()["note"]), (0, "Reading the task."))
+        events.line(b"not json")
+        self.assertEqual(events.other, ["not json"])
+
+
+class WhatAgyWasGiven(Scratch):
+    def test_command_line_stdin_and_environment(self):
+        run, code = self.run_worker(task="Add hello.txt.\n")
+        self.assertEqual(code, 0, self.err)
+        agy = self.agy_called()
+        self.assertEqual(agy["argv"], ["--output-format", "stream-json", "--dangerously-skip-permissions",
+                                       "--model", MODEL, "--effort", "high", "--print-timeout", "86400s",
+                                       "--log-file", os.path.join(str(self.tmp), "agy.log")])
+        self.assertNotIn("-p", agy["argv"])
+        self.assertEqual(agy["stdin"], SYSTEM + "\n\nAdd hello.txt.\n")
+        self.assertEqual(os.path.realpath(agy["cwd"]), os.path.realpath(self.wt))
+        self.assertFalse(agy["stdin_tty"] or agy["stdout_tty"])
+        env = agy["env"]
+        self.assertEqual(env["HOME"], str(self.home))
+        self.assertEqual(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+        self.assertEqual(env["TMPDIR"], str(self.tmp))
+        self.assertEqual(env.get("SSL_CERT_FILE"),
+                         shim.DEFAULT_CA_FILE if os.path.isfile(shim.DEFAULT_CA_FILE) else None)
+        self.assertEqual((env["FROM_LANE_ENV"], env["GIT_AUTHOR_NAME"], env["HANSA_TASK"]), ("lane value", "hansa", "t1"))
+        self.assertEqual(env["HANSA_PICTURES_DIR"], str(self.root / "pictures"))
+        self.assertEqual([k for k in env if k.startswith(("ANTHROPIC_", "HANSA_ANTIGRAVITY_", "CLAUDE_"))], [])
+        self.assertNotIn("HANSA_SHIM_ENV0", env)
+        self.assertNotIn("HANSA_SHIM_ENV0", self.srt_called()["env"])
+
+    def test_no_effort_no_effort_flag(self):
+        run, code = self.run_worker(argv=self.worker_argv(effort=""))
+        self.assertEqual(code, 0, self.err)
+        self.assertNotIn("--effort", self.agy_called()["argv"])
+
+    def test_an_ssl_cert_file_already_set_is_kept(self):
+        run, code = self.run_worker(SSL_CERT_FILE="/somewhere/certs.pem")
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual(self.agy_called()["env"]["SSL_CERT_FILE"], "/somewhere/certs.pem")

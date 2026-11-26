@@ -5,8 +5,8 @@ with `python3 tests/run_parallel.py tests.test_docs`.
 
 The check prevents guides from silently pointing to missing files or sections
 after a move or heading edit. It reads Markdown files listed by `git ls-files`,
-excluding `tests/` and `contrib/codex/tests/`, where examples may intentionally
-contain broken links. New Markdown files enter the check once Git tracks them.
+excluding `tests/`, `contrib/codex/tests/` and `contrib/antigravity/tests/`, where
+examples may intentionally contain broken links. New Markdown files enter the check once Git tracks them.
 
 Relative inline links must reach an existing file or folder. A fragment on a
 Markdown link, including a link within the same file, must match a heading or
@@ -45,7 +45,8 @@ visible in the last lines shown by lane checks and release reports.
 
 `python3 tests/run_parallel.py` with no names runs the modules in its `SUITES`:
 `tests.test_hansa`, `tests.test_push_services`, `tests.test_docs`,
-`tests.test_mod` and `contrib.codex.tests`. GitHub's checks run the same:
+`tests.test_mod`, `contrib.codex.tests` and `contrib.antigravity.tests`.
+GitHub's checks run the same:
 the workflow's "Run the tests" step is `python3 tests/run_parallel.py --jobs 3
 --slowest 15`, with no names, so each job spreads the tests over 3 worker
 processes and ends with the 15 slowest. `WorkflowTest` pins that command and
@@ -55,7 +56,8 @@ the files in `tests/bench/` and the subject files split out of
 `tests/test_hansa.py`, `tests/test_<subject>.py`, have no entry of their own:
 `tests.test_hansa` imports their test classes, so they run wherever it runs.
 `test_every_test_class_under_tests_is_in_those_suites` fails for a test class
-under `tests/` (or `contrib/codex/tests/`) that none of those modules reaches.
+under `tests/` (or `contrib/codex/tests/`, `contrib/antigravity/tests/`) that
+none of those modules reaches.
 A subject file's class inherits `DeskCase` (`tests/desk_case.py`) and its
 module imports `setUpModule` from `tests/kit.py`: unittest runs a module's
 `setUpModule` only for that module's tests.

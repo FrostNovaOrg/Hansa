@@ -1,0 +1,4 @@
+{"event": "init", "conversation_id": "8bfc5a1a-0000-4000-8000-000000000001", "init": {"model": "gemini-3.8-flash-low", "cwd": "/w", "tools": ["run_command"], "permission_mode": "always-proceed"}}
+{"event": "step_update", "step_update": {"conversation_id": "8bfc5a1a-0000-4000-8000-000000000001", "step_index": 0, "state": "DONE", "step_type": "user_input"}}
+{"fake": "stderr", "text": "warning: run ended with no output and no recorded error"}
+{"event": "result", "result": {"conversation_id": "8bfc5a1a-0000-4000-8000-000000000001", "status": "SUCCESS", "response": "", "duration_seconds": 1.0, "num_turns": 1, "usage": {"input_tokens": 11250, "output_tokens": 217, "thinking_tokens": 0, "cache_read_tokens": 6865, "total_tokens": 11467}}}
