@@ -1,0 +1,469 @@
+"""The tests of the Antigravity provider (kind antigravity: its settings, the fences it shares with Codex, and what a run
+of it gets), with the adapter (contrib/antigravity) replaced by a stub."""
+import copy
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+import unittest
+import unittest.mock
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
+git_env.apply()
+
+from hansa import alert, cli  # noqa: E402
+from hansa.desk import Desk, provider_entry, public_settings, validate, write_json  # noqa: E402
+from hansa.run import Dispatcher, provider_problem, waiting_reason  # noqa: E402
+from tests.kit import setUpModule, as_home  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
+from tests.desk_case import DeskCase  # noqa: E402
+
+
+class AntigravitySettingsTest(DeskCase):
+    """Settings of kind antigravity: antigravity_path and antigravity_home, and the fences they share with Codex's
+    codex_path and codex_home (desk._AdapterFences). For each shared fence, Codex's sentence is held as it was."""
+
+    def ag_settings(self, **fields):
+        s = self.desk.settings()
+        s["providers"]["ag"] = {"kind": "antigravity", "model": "gemini-4-neon-high", "effort": "",
+                                "antigravity_path": str(self.tmp / "tools" / "agy"),
+                                "antigravity_home": str(self.tmp / "agy-home"), **fields}
+        return s
+
+    def codex_settings(self, **fields):
+        s = self.desk.settings()
+        s["providers"]["codex"] = {"kind": "codex", "model": "gpt-example", "effort": "high",
+                                   "codex_path": str(self.tmp / "tools" / "codex"),
+                                   "codex_home": str(self.tmp / "codex-login"), **fields}
+        return s
+
+    def refused(self, s, name):
+        return [p for p in validate(s, self.desk.root) if str(p).startswith(f"provider {name}:")]
+
+    def said(self, s, name):
+        return [str(p) for p in self.refused(s, name)]
+
+    def test_good_fields_load_and_save_with_no_key_and_not_for_the_coordinator(self):
+        s = self.ag_settings()
+        self.assertEqual(validate(s, self.desk.root), [])
+        self.assertEqual(self.desk.save_settings(s), [])
+        loaded = Desk(self.desk.root).settings()["providers"]["ag"]
+        self.assertEqual(set(loaded) - {"kind", "model", "effort"}, {"antigravity_path", "antigravity_home"})
+        with self.assertRaises(ValueError) as e:
+            self.desk.write_key("ag", "sk-fixture-ag-key")
+        self.assertEqual(str(e.exception), "provider ag: antigravity has no key")
+        self.assertFalse(self.desk.has_key("ag"))
+        bad = self.ag_settings(base_url="https://example.test")
+        self.assertEqual(self.said(bad, "ag"), ["provider ag: unknown field(s): base_url"])
+        s["coordinator"]["provider"] = "ag"
+        self.assertEqual([str(p) for p in validate(s, self.desk.root)],
+                         ["coordinator: provider ag is antigravity; the coordinator's session is Claude Code"])
+
+    def test_a_missing_field_is_refused_by_its_name(self):
+        for field in ("antigravity_path", "antigravity_home"):
+            with self.subTest(field=field):
+                s = self.ag_settings()
+                del s["providers"]["ag"][field]
+                self.assertEqual(self.said(s, "ag"),
+                                 [f"provider ag: {field} must be a full path starting with /, without control characters"])
+
+    def test_row_either_field_must_be_a_full_path_without_control_characters(self):
+        for kind, fields in (("antigravity", ("antigravity_path", "antigravity_home")), ("codex", ("codex_path", "codex_home"))):
+            name = "ag" if kind == "antigravity" else "codex"
+            for field in fields:
+                for value in ("relative/x", str(self.tmp / "a\nb"), 7):
+                    with self.subTest(field=field, value=value):
+                        s = self.ag_settings(**{field: value}) if kind == "antigravity" else self.codex_settings(**{field: value})
+                        [p] = self.refused(s, name)
+                        self.assertEqual(str(p), f"provider {name}: {field} must be a full path starting with /, "
+                                                 "without control characters")
+                        self.assertEqual({k: p.detail["values"][k] for k in ("field", "reason", "rule")},
+                                         {"field": field, "reason": kind, "rule": "path"})
+
+    def test_row_home_cannot_be_the_accounts_home_or_above(self):
+        own = self.tmp / "account"
+        own.mkdir()
+        with as_home(own):
+            for at in (own, own.parent):
+                with self.subTest(at=at):
+                    [p] = [p for p in self.refused(self.ag_settings(antigravity_home=str(at)), "ag")
+                           if p.detail["values"]["rule"] == "account_home"]
+                    self.assertEqual(str(p), f"provider ag: antigravity_home cannot be {at}: it is {own}, the account's "
+                                             "home folder, or above it")
+                    self.assertEqual(p.detail["values"]["reason"], "antigravity")
+                    [p] = [p for p in self.refused(self.codex_settings(codex_home=str(at)), "codex")
+                           if p.detail["values"]["rule"] == "account_home"]
+                    self.assertEqual(str(p), f"provider codex: codex_home cannot be {at}: it is {own}, the account's "
+                                             "home folder, or above it")
+                    self.assertEqual(p.detail["values"]["reason"], "codex")
+
+    def test_row_home_cannot_be_in_the_accounts_gemini_folder(self):
+        own = self.tmp / "account"
+        (own / ".gemini").mkdir(parents=True)
+        with as_home(own):
+            for at in (own / ".gemini", own / ".gemini" / "x"):
+                with self.subTest(at=at):
+                    [p] = self.refused(self.ag_settings(antigravity_home=str(at)), "ag")
+                    self.assertEqual(str(p), f"provider ag: antigravity_home cannot be {at}: it is inside or equals "
+                                             f"{own}/.gemini, the account's Gemini folder, where agy keeps its own sign-in")
+                    self.assertEqual((p.detail["values"]["rule"], p.detail["values"]["path"]),
+                                     ("account_gemini", str(own / ".gemini")))
+            # Codex's own folder rule, as it was; ~/.gemini means nothing to codex_home, nor ~/.codex to antigravity_home
+            at = own / ".codex" / "x"
+            [p] = self.refused(self.codex_settings(codex_home=str(at)), "codex")
+            self.assertEqual(str(p), f"provider codex: codex_home cannot be {at}: it is inside or equals {own}/.codex, "
+                                     "the account's Codex folder")
+            self.assertEqual(p.detail["values"]["rule"], "account_codex")
+            self.assertEqual(self.refused(self.ag_settings(antigravity_home=str(at)), "ag"), [])
+            self.assertEqual(self.refused(self.codex_settings(codex_home=str(own / ".gemini" / "x")), "codex"), [])
+
+    def test_home_in_the_accounts_gemini_folder_through_a_link_or_another_case(self):
+        own = self.tmp / "account"
+        (own / ".gemini").mkdir(parents=True)
+        link = self.tmp / "account-gemini-link"
+        link.symlink_to(own / ".gemini")
+        spellings = [str(link), str(link / "missing")]
+        if self.ignores_case():
+            spellings.append(str(own / ".GEMINI"))
+        with as_home(own):
+            for path in spellings:
+                with self.subTest(path=path):
+                    said = self.said(self.ag_settings(antigravity_home=path), "ag")
+                    self.assertEqual(len(said), 1, said)
+                    for word in (path, str(own / ".gemini"), "same folder as", "the account's Gemini folder"):
+                        self.assertIn(word, said[0])
+
+    def test_row_home_cannot_overlap_a_lanes_repository_the_desk_or_the_worktrees_folder(self):
+        repo = Path(os.path.realpath(self.repo))
+        for at, what, place in ((repo / "inner", f"{repo}, lane a's repository", "lane"),
+                                (self.desk.root / "x", f"{self.desk.root}, the desk's folder", "desk"),
+                                (self.desk.root / "worktrees", f"{self.desk.root / 'worktrees'}, the worktrees folder", "worktrees")):
+            with self.subTest(place=place):
+                said = self.said(self.ag_settings(antigravity_home=str(at)), "ag")
+                self.assertIn(f"provider ag: antigravity_home {at} overlaps {what}", said)
+                self.assertIn(f"provider codex: codex_home {at} overlaps {what}",
+                              self.said(self.codex_settings(codex_home=str(at)), "codex"))
+
+    def test_row_home_cannot_be_strictly_inside_or_above_an_entry_workers_may_not_read(self):
+        entry = self.tmp / "secret"
+        for at in (entry / "inside", self.tmp / "holder"):
+            listed = entry if at != self.tmp / "holder" else at / "secret"
+            with self.subTest(at=at):
+                s = self.ag_settings(antigravity_home=str(at))
+                s["workers_may_not_read"] = [str(listed)]
+                [p] = self.refused(s, "ag")
+                self.assertEqual(str(p), f"provider ag: antigravity_home {at} overlaps {listed}, which workers may not read")
+                self.assertEqual((p.detail["values"]["rule"], p.detail["values"]["place"]), ("overlaps", "denied"))
+                s = self.codex_settings(codex_home=str(at))
+                s["workers_may_not_read"] = [str(listed)]
+                self.assertEqual(self.said(s, "codex"),
+                                 [f"provider codex: codex_home {at} overlaps {listed}, which workers may not read"])
+
+    def test_home_equal_to_an_entry_workers_may_not_read_is_accepted(self):
+        s = self.ag_settings()
+        s["workers_may_not_read"] = [s["providers"]["ag"]["antigravity_home"]]
+        self.assertEqual(validate(s, self.desk.root), [])
+
+    def test_row_path_cannot_be_in_what_workers_may_not_read(self):
+        own = self.tmp / "account"
+        own.mkdir()
+        other = self.tmp / "other-home"
+        with as_home(own):
+            places = {"listed": self.tmp / "listed", "claude": own / ".claude", "gemini": own / ".gemini",
+                      "ssh": own / ".ssh", "own home": self.tmp / "agy-home", "desk": self.desk.root,
+                      "codex home": self.tmp / "codex-login", "another antigravity home": other}
+            for what, entry in places.items():
+                with self.subTest(entry=what):
+                    at = entry / "bin" / "agy"
+                    s = self.codex_settings()
+                    s["providers"].update(self.ag_settings(antigravity_path=str(at))["providers"])
+                    s["providers"]["ag2"] = {**s["providers"]["ag"], "antigravity_path": str(self.tmp / "tools" / "agy"),
+                                             "antigravity_home": str(other)}
+                    s["workers_may_not_read"] = [str(places["listed"])]
+                    said = self.said(s, "ag")
+                    self.assertIn(f"provider ag: antigravity_path {at} is inside or equals {entry}, which workers may "
+                                  "not read", said)
+                    p = next(p for p in self.refused(s, "ag") if str(entry) == p.detail["values"].get("path"))
+                    self.assertEqual((p.detail["values"]["rule"], p.detail["values"]["reason"]), ("inside_denied", "antigravity"))
+                    if what != "gemini":  # Codex's own sentence for the same place, as it was
+                        s = self.codex_settings(codex_path=str(entry / "bin" / "codex"))
+                        s["providers"].update(self.ag_settings(antigravity_home=str(other))["providers"])
+                        s["workers_may_not_read"] = [str(places["listed"])]
+                        if what == "own home":
+                            s["providers"]["codex"]["codex_home"] = str(entry)
+                        self.assertIn(f"provider codex: codex_path {entry / 'bin' / 'codex'} is inside or equals {entry}, "
+                                      "which workers may not read", self.said(s, "codex"))
+
+    def test_two_providers_may_share_one_home(self):
+        s = self.ag_settings()
+        s["providers"]["ag2"] = {**s["providers"]["ag"], "model": "gemini-other"}
+        self.assertEqual(validate(s, self.desk.root), [])
+
+    def test_a_lanes_write_list_cannot_open_the_home(self):
+        home = self.tmp / "agy-home"
+        for at in (home, home / "cache"):
+            with self.subTest(at=at):
+                s = self.ag_settings()
+                s["lanes"]["a"]["write"] = [str(at)]
+                said = [str(p) for p in validate(s, self.desk.root)]
+                self.assertEqual(len(said), 1, said)
+                for word in (f"lane a: write cannot include {at}", str(home), "Antigravity home"):
+                    self.assertIn(word, said[0])
+
+    def test_a_lanes_env_cannot_set_the_kinds_variables(self):
+        s = self.ag_settings()
+        s["lanes"]["a"]["env"] = {"HANSA_ANTIGRAVITY_HOME": "/x"}
+        self.assertEqual([str(p) for p in validate(s, self.desk.root)],
+                         ["lane a: env HANSA_ANTIGRAVITY_HOME is set from the provider, not the lane"])
+
+    def test_an_entry_takes_its_connection_from_an_antigravity_provider(self):
+        s = self.ag_settings()
+        self.assertEqual(self.desk.save_settings(s), [])
+        s = self.desk.settings()
+        s["providers"]["ag2"] = {"connection": "ag", "model": "gemini-other", "effort": "low"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        p = provider_entry(self.desk.settings(), "ag2")
+        self.assertEqual((p["kind"], p["antigravity_home"], p["model"]),
+                         ("antigravity", str(self.tmp / "agy-home"), "gemini-other"))
+        for field in ("antigravity_path", "antigravity_home"):
+            with self.subTest(field=field):
+                bad = self.desk.settings()
+                bad["providers"]["ag2"][field] = str(self.tmp / "elsewhere")
+                self.assertEqual([str(x) for x in validate(bad, self.desk.root)],
+                                 [f"provider ag2: {field} belong to the connection, which it takes from ag; an entry "
+                                  "with connection holds only model, effort and note"])
+
+    def test_the_other_kinds_fields_are_unknown_fields(self):
+        s = self.ag_settings(codex_home=str(self.tmp / "codex-login"))
+        self.assertEqual(self.said(s, "ag"), ["provider ag: unknown field(s): codex_home"])
+        s = self.codex_settings(antigravity_home=str(self.tmp / "agy-home"))
+        self.assertEqual(self.said(s, "codex"), ["provider codex: unknown field(s): antigravity_home"])
+
+    def test_the_page_gets_a_suggestion_that_passes_the_checks(self):
+        own = self.tmp / "account"
+        own.mkdir()
+        agy = self.tmp / "found" / "agy"
+        agy.parent.mkdir()
+        agy.write_text("#!/bin/sh\n")
+        agy.chmod(0o755)
+        with as_home(own), unittest.mock.patch.dict(os.environ, {"HANSA_ANTIGRAVITY_BIN": str(agy)}):
+            suggestion = public_settings(self.desk)["antigravity_suggestion"]
+        self.assertEqual(suggestion, {"antigravity_path": str(agy), "antigravity_home": str(own / "antigravity-home")})
+        with as_home(own):
+            s = self.ag_settings(**suggestion)
+            self.assertEqual(validate(s, self.desk.root), [])
+
+
+class AntigravityRunTest(DeskCase):
+    """What a run of an antigravity provider gets (run.ADAPTERS["antigravity"]), with contrib/antigravity's
+    claude-or-agy replaced by a stub that records its command line and environment and then runs the suite's worker
+    program, as tests/test_providers.py's AdapterRunTableTest does for a made-up kind."""
+
+    def setUp(self):
+        super().setUp()
+        from hansa import run
+        root = self.tmp / "adapter"
+        self.stub, self.seen = root / "bin" / "claude-or-agy", self.tmp / "agy-adapter-env.json"
+        self.answer = self.tmp / "agy-adapter-answer.json"  # when there: the stub prints it and ends, failed
+        self.stub.parent.mkdir(parents=True)
+        (root / "shim").mkdir()
+        (root / "shim" / "hansa_antigravity_shim.py").write_text("# the stub's shim\n")
+        self.stub.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                             f"json.dump({{'argv': sys.argv, 'env': dict(os.environ)}}, open({str(self.seen)!r}, 'w'))\n"
+                             f"if os.path.exists({str(self.answer)!r}):\n"
+                             f"    print(open({str(self.answer)!r}).read())\n"
+                             f"    sys.exit(1)\n"
+                             f"os.execv({str(self.tmp / 'claude')!r}, [{str(self.tmp / 'claude')!r}, *sys.argv[1:]])\n")
+        self.stub.chmod(0o755)
+        self.agy = self.tmp / "tools" / "agy"
+        self.agy.parent.mkdir(parents=True, exist_ok=True)
+        self.agy.write_text("#!/bin/sh\n")
+        self.agy.chmod(0o755)
+        self.home = (self.tmp / "agy-home").resolve()
+        for patch in (unittest.mock.patch.object(run, "ANTIGRAVITY_ADAPTER", self.stub),
+                      unittest.mock.patch.object(run, "ANTIGRAVITY_SYSTEMS", (sys.platform,))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def save(self, *, lanes=("a",), **more):
+        s = self.desk.settings()
+        s["providers"]["ag"] = {"kind": "antigravity", "model": "gemini-4-neon-high", "effort": "",
+                                "antigravity_path": str(self.agy), "antigravity_home": str(self.home)}
+        s["providers"].update(more)
+        s["workers_may_not_read"] = [str(self.tmp / "listed")]
+        for ln in lanes:
+            s["lanes"][ln] = {**copy.deepcopy(s["lanes"]["a"]), "providers": ["ag"]}
+        self.assertEqual(self.desk.save_settings(s), [])
+        return self.desk.settings()
+
+    def run_task(self, tid, provider="ag", lane="a"):
+        from hansa import run
+        popen, started = run.subprocess.Popen, []
+
+        def start(argv, *args, **kwargs):
+            started.append(list(argv))
+            return popen(argv, *args, **kwargs)
+        with unittest.mock.patch.object(run.subprocess, "Popen", start):
+            proc = run.start(self.desk, tid, lane, provider)
+        self.addCleanup(run.remove_sandbox_tmp, self.desk, tid, take_pictures=False)
+        proc.wait(timeout=60)
+        run.finish(self.desk, tid, proc.returncode)
+        return started
+
+    def policy(self, check):
+        from hansa import run
+        out = {"home": run.account_home(), "denied": [str(self.tmp / "listed")]}
+        if check:
+            out["check_denied"] = [str(x) for x in run.worker_read_denials(self.desk)]
+        return out
+
+    def test_a_task_runs_the_adapter_with_the_kinds_variables_and_no_key(self):
+        from hansa import run
+        self.save()
+        tid = self.desk.new_task("Report the result", lane="a")
+        started = self.run_task(tid)
+        self.assertTrue(any(str(self.stub) in argv for argv in started), started)
+        self.assertFalse(any(str(self.tmp / "claude") in argv for argv in started), started)
+        env = json.loads(self.seen.read_text())["env"]
+        self.assertEqual({k: v for k, v in env.items() if k.startswith("HANSA_ANTIGRAVITY_")},
+                         {"HANSA_ANTIGRAVITY_RUN": "1", "HANSA_ANTIGRAVITY_BIN": str(self.agy),
+                          "HANSA_ANTIGRAVITY_HOME": str(self.home), "HANSA_ANTIGRAVITY_SRT": run.srt_bin(),
+                          "HANSA_ANTIGRAVITY_READ_POLICY": json.dumps(self.policy(False))})
+        self.assertEqual([k for k in env if k.startswith(("ANTHROPIC_", "HANSA_CODEX_"))], [])
+        self.assertFalse(self.desk.key_file("ag").exists())
+        self.assertEqual(self.desk.meta(tid)["state"], "done", self.desk.meta(tid))
+
+    def test_the_read_policy_of_a_run_and_of_a_check(self):
+        from hansa import run
+        self.save()
+        p = provider_entry(self.desk.settings(), "ag")
+        for check in (False, True):
+            with self.subTest(check=check):
+                env = run.provider_env(self.desk, "ag", p, check=check)
+                self.assertEqual(json.loads(env["HANSA_ANTIGRAVITY_READ_POLICY"]), self.policy(check))
+        seen = []
+
+        def answer(argv, **kwargs):
+            seen.append((argv, kwargs["env"]))
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"type": "result", "result": "OK"}), "")
+        with unittest.mock.patch.object(run.subprocess, "run", answer):
+            self.assertTrue(run.check_provider(self.desk, "ag")["ok"])
+        [(argv, env)] = seen
+        self.assertEqual(argv[0], str(self.stub))
+        self.assertEqual(json.loads(env["HANSA_ANTIGRAVITY_READ_POLICY"]), self.policy(True))
+        self.assertIn(str(Path(run.account_home()) / ".gemini"), self.policy(True)["check_denied"])
+
+    def test_every_other_worker_may_not_read_the_home(self):
+        from hansa import run
+        s = self.desk.settings()
+        s["providers"]["codex"] = {"kind": "codex", "model": "gpt-example", "effort": "",
+                                   "codex_path": str(self.tmp / "tools" / "codex"),
+                                   "codex_home": str((self.tmp / "codex-login").resolve())}
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.save(lanes=("b",))
+        self.assertIn(str(self.home), [str(x) for x in run.worker_read_denials(self.desk)])
+        for name in ("claude", "codex", "ag"):
+            with self.subTest(provider=name):
+                p = provider_entry(self.desk.settings(), name)
+                self.assertIn(str(self.home), [str(x) for x in run.lane_read_denials(self.desk, name, p)])
+
+    def test_a_program_or_adapter_that_cannot_be_run_holds_the_work(self):
+        from hansa import run
+        s = self.save()
+        tid = self.desk.new_task("Wait for installation", lane="a")
+        shim = self.stub.parent.parent / "shim" / "hansa_antigravity_shim.py"
+        for state in ("program not executable", "adapter missing", "shim missing"):
+            with self.subTest(state=state):
+                if state == "program not executable":
+                    self.agy.chmod(0o644)
+                    said = f"Antigravity program cannot be run: {self.agy} (missing or not an executable file)"
+                elif state == "adapter missing":
+                    self.agy.chmod(0o755)
+                    self.stub.rename(self.stub.with_name("elsewhere"))
+                    said = f"Antigravity adapter cannot be run: {self.stub} (missing or not an executable file)"
+                else:
+                    self.stub.with_name("elsewhere").rename(self.stub)
+                    shim.unlink()
+                    said = f"Antigravity adapter is missing: {shim}"
+                with unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")):
+                    self.assertEqual(provider_problem(self.desk, s, "ag"), said)
+                    self.assertEqual(run.check_provider(self.desk, "ag")["detail"], said)
+                    Dispatcher(self.desk).tick()
+                    self.assertEqual(self.desk.meta(tid)["state"], "queued")
+                    self.assertIn(said, waiting_reason(self.desk, self.desk.settings(), self.desk.meta(tid), set()))
+
+    def test_not_on_a_mac_the_provider_cannot_take_work(self):
+        from hansa import run
+        s = self.save()
+        said = "Antigravity adapter has been tried on macOS only, and this machine is not a Mac"
+        with unittest.mock.patch.object(run, "ANTIGRAVITY_SYSTEMS", ("darwin",)), \
+                unittest.mock.patch.object(run.sys, "platform", "linux"):
+            self.assertEqual(provider_problem(self.desk, s, "ag"), said)
+            self.stub.unlink()  # the platform comes first
+            self.assertEqual(provider_problem(self.desk, s, "ag"), said)
+        with unittest.mock.patch.object(run, "ANTIGRAVITY_SYSTEMS", ("darwin",)), \
+                unittest.mock.patch.object(run.sys, "platform", "darwin"):
+            self.assertIn("Antigravity adapter cannot be run", provider_problem(self.desk, s, "ag"))
+
+    def test_a_lost_sign_in_rests_the_providers_on_that_home_and_a_good_ping_ends_it(self):
+        from hansa import run
+        self.save(ag2={"kind": "antigravity", "model": "gemini-other", "effort": "",
+                       "antigravity_path": str(self.agy), "antigravity_home": str(self.home)},
+                  ag3={"kind": "antigravity", "model": "gemini-other", "effort": "",
+                       "antigravity_path": str(self.agy), "antigravity_home": str(self.tmp / "other home")})
+        login = f"HOME={shlex.quote(str(self.home))} {shlex.quote(str(self.agy))}"
+        self.assertEqual(run.provider_login_remedy(provider_entry(self.desk.settings(), "ag")), {"login": f"`{login}`"})
+        self.answer.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                                           "api_error_status": 401, "num_turns": 1,
+                                           "result": "API Error: 401 authentication_error"}))
+        tid = self.desk.new_task("Report the result", lane="a")
+        self.run_task(tid)
+        m = self.desk.meta(tid)
+        self.assertEqual((m["state"], m["attempts"][-1]["kind"]), ("queued", "login"), m)
+        st = self.desk.provider_state()
+        self.assertEqual(st["ag"]["rest_kind"], "login")
+        s = self.desk.settings()
+        self.assertIn(f"log in with `{login}`, then `hansa ping ag` brings it back", provider_problem(self.desk, s, "ag"))
+        self.assertIn("log in with", provider_problem(self.desk, s, "ag2"))  # the same home rests with it
+        self.assertEqual(provider_problem(self.desk, s, "ag3"), "")  # another home does not
+        self.answer.unlink()
+        self.desk.set_provider_state("ag", cool_until=time.time() - 1)
+        with unittest.mock.patch.object(cli.up, "recorded_program", side_effect=AssertionError("asked for claude")):
+            shown = self.hansa("ping", "ag")
+        self.assertIn("ag: ok", shown)
+        self.assertIn("ag: ended its rest after the lost login", shown)
+        self.assertEqual(provider_problem(self.desk, self.desk.settings(), "ag"), "")
+
+    def test_no_run_goes_on_in_an_earlier_conversation_and_says_antigravity(self):
+        from hansa import run
+        self.save()
+        p = provider_entry(self.desk.settings(), "ag")
+        again = {"id": "t999", "attempts": [{"kind": "network", "launch": "sid-cut", "lane": "a", "provider": "ag",
+                                             "model": p["model"]}]}
+        self.assertEqual(run.continuation(self.desk, again, "a", "ag", p, p["model"]),
+                         {"new": "its last try ran on the Antigravity adapter, which leaves no conversation to go on from"})
+
+    def test_an_unknown_model_names_codexs_remedy_in_the_alert_and_the_status_line(self):
+        from hansa import run
+        self.save()
+        self.assertEqual(run.model_change_text("antigravity"), run.MODEL_CHANGES["codex"])
+        out = self.alert_fake()
+        answer = subprocess.CompletedProcess([], 1, json.dumps({
+            "is_error": True, "api_error_status": 404, "result": "model_not_found"}), "")
+        with unittest.mock.patch.object(run.subprocess, "run", return_value=answer):
+            ping = self.hansa("ping", "ag")
+        for command, shown in (("ping", ping), ("status", self.hansa("status"))):
+            with self.subTest(command=command):
+                line = next(line for line in shown.splitlines() if "does not know model" in line)
+                self.assertIn("gemini-4-neon-high", line)
+                self.assertIn("its model in settings", line)
+                self.assertNotIn("key", line)
+        self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
+        sent = self.alerted(out)[-1]
+        self.assertEqual(sent["kind"], "model")
+        for word in ("ag", "gemini-4-neon-high", "next: change its model in settings"):
+            self.assertIn(word, json.dumps(sent))

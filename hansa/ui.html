@@ -3324,7 +3324,7 @@ function addModel(card) {
 }
 /* The label of a provider's kind, wherever the page prints one; an unknown kind as it is. */
 const kindLabel = kind => ({subscription:T.subscription, compatible:T.compatible, codex:T.codex})[kind] || kind || "";
-const PROVIDER_KINDS = ["subscription", "compatible", "codex"];
+const PROVIDER_KINDS = ["subscription", "compatible", "codex", "antigravity"];
 // The defaults of Codex's optional fields, as the settings copy them; the reply carries them, these stand in for an old one.
 const codexDefaults = () => settingsDefaults.codex || {ca_file:"", web_search:"disabled",
   disabled_features:["apps", "plugins", "browser_use", "computer_use", "image_generation", "multi_agent", "hooks"]};
