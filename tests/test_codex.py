@@ -225,7 +225,10 @@ class CodexTest(DeskCase):
                  "features": {"disabled_features": ["not a name"]}, "account_home": {"codex_home": str(own)},
                  "account_codex": {"codex_home": str(own / ".codex" / "x")},
                  "overlaps": {"codex_home": str(link / "inner")},
-                 "inside_denied": {"codex_path": str(self.tmp / "codex-login" / "codex")}}
+                 "inside_denied": {"codex_path": str(self.tmp / "codex-login" / "codex")},
+                 "other_kind_home": {"codex_home": str(self.tmp / "ag-login" / "inner")}}
+        s["providers"]["ag"] = {"kind": "antigravity", "model": "gemini-x", "effort": "",
+                                "antigravity_path": str(self.tmp / "tools" / "agy"), "antigravity_home": str(self.tmp / "ag-login")}
         seen = {}
         with as_home(own):
             for rule, fields in cases.items():
@@ -244,6 +247,8 @@ class CodexTest(DeskCase):
         self.assertEqual(len(alias), 2)
         self.assertIn(str(link), alias[0] + " " + alias[1])
         self.assertEqual(seen["inside_denied"]["path"], str(self.tmp / "codex-login"))
+        self.assertEqual({k: seen["other_kind_home"][k] for k in ("other_provider", "other_field", "path")},
+                         {"other_provider": "ag", "other_field": "antigravity_home", "path": str(self.tmp / "ag-login")})
 
     def test_the_settings_answer_names_the_codex_homes_kept_from_workers_in_the_tilde_form(self):
         own = self.tmp / "account"
@@ -274,6 +279,32 @@ class CodexTest(DeskCase):
                 self.assertEqual(message["text"], provider_problem(self.desk, self.desk.settings(), "codex"))
                 self.assertEqual(message["values"]["login"],
                                  f"`{run.codex_login(self.desk.settings()['providers']['codex'])}`")
+
+    def test_a_codex_ping_reply_reads_as_before_for_every_answer(self):
+        """check_provider annotates its reply knowing the provider's kind; a Codex provider's reads as it did without
+        it (its login reply: test_codex_login_check_carries_the_status_login_remedy)."""
+        from hansa import run
+        from hansa.page_messages import describe
+        self.codex_login_check()  # saves the Codex provider with a program that exists
+        answers = {"ok": (0, {"result": "OK", "modelUsage": {"gpt-x": {}}}),
+                   "stopped": (1, {"is_error": True, "subtype": "error_max_turns", "stop_reason": "tool_use",
+                                   "terminal_reason": "max_turns", "modelUsage": {"gpt-x": {}}}),
+                   "model": (1, {"is_error": True, "result": "API Error: 400 model_not_found"}),
+                   "credit": (1, {"is_error": True, "result": "Credit balance is too low"}),
+                   "limit": (1, {"is_error": True, "result": "You've hit your usage limit", "api_error_status": 429}),
+                   "server": (1, {"is_error": True, "result": "API Error: 500 upstream failed", "api_error_status": 500}),
+                   "nothing": (1, None)}
+        for name, (code, out) in answers.items():
+            with self.subTest(answer=name):
+                write_json(self.desk.state_dir / "providers.json", {})
+                answer = subprocess.CompletedProcess([], code, json.dumps(out) if out else "", "")
+                with unittest.mock.patch.object(run.subprocess, "run", return_value=answer):
+                    result = run.check_provider(self.desk, "codex")
+                self.assertEqual(result["ok"], name in ("ok", "stopped"))
+                self.assertEqual(result["detail_message"], describe(result["detail"]))
+                if name == "model":
+                    self.assertEqual(result["detail"], run.model_text(self.desk.settings()["providers"]["codex"]["model"], kind="codex"))
+                    self.assertEqual(result["detail_message"]["values"]["kind"], "codex")
 
     def test_codex_login_ping_and_status_read_in_the_page_language(self):
         from hansa import run

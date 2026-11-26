@@ -142,6 +142,52 @@ SCENARIOS = r'''
       const part = find(el => el.attrs["data-codex-homes"] === "", run("settingsPanels.security"));
       for (const word of [run("T.builtInCodex"), "Codex", "Antigravity", "~/codex-home", "cx", "~/antigravity-home", "ag"])
         check(has(word, part), "the sign-in folders kept from workers miss " + word);
+    } else if (ask === "settings-fix-adapter-key") {
+      // a key typed and not saved, then the kind becomes an adapter kind: nothing of it is kept or sent
+      const zh = process.argv[4] === "zh";
+      for (const kind of ["antigravity", "codex"]) {
+        run("KEY_DRAFTS = {}"); await run("loadSettings()"); run('showSettingsGroup("providers")');
+        const card = () => find(el => el.className === "lane" && el.textContent.startsWith("compatible"), run("settingsPanels.providers"));
+        const key = () => find(el => el.tag === "input" && el.type === "password" && el.attrs["aria-label"].startsWith("compatible ·"), card());
+        change(key(), "sk-typed-not-saved-" + kind);
+        check(run("KEY_DRAFTS.compatible") === "sk-typed-not-saved-" + kind, "the typed key is not a draft");
+        const select = find(el => el.tag === "select" && el.kids.some(o => o.value === "subscription"), card());
+        select.value = kind; select.on.change({target:select});
+        check(!run("Object.hasOwn(KEY_DRAFTS, 'compatible')"), kind + " keeps the unsaved key in the draft");
+        check(!find(el => el.tag === "input" && el.type === "password", card()), "a " + kind + " card has a key box");
+        const keys = keyPosts.length, posts = apiPosts.length;
+        settingsPostReply = {ok:true}; await run("saveSettings()");
+        const sent = apiPosts.slice(posts);
+        check(keyPosts.length === keys && !sent.some(p => p.path === "/api/key"), kind + ": a key was posted");
+        check(sent.some(p => p.path === "/api/settings") && sent.every(p => !JSON.stringify(p.body).includes("sk-typed-not-saved")),
+          kind + ": the save sent the unsaved key: " + JSON.stringify(sent));
+        check(posted.settings.providers.compatible.kind === kind, kind + ": the save did not send the kind");
+        given["/api/settings"].settings.providers.compatible = {kind:"compatible", model:"example-model", effort:"", base_url:"https://example.org"};
+      }
+    } else if (ask === "settings-fix-adapter-overlap") {
+      // a Codex and an Antigravity provider whose sign-in folders overlap: each refusal at its own folder field
+      const zh = process.argv[4] === "zh";
+      run('showSettingsGroup("providers")');
+      const card = name => find(el => el.className === "lane" && el.textContent.startsWith(name), run("settingsPanels.providers"));
+      const box = (name, label) => {
+        const l = find(el => el.tag === "label" && el.textContent === run(label), card(name));
+        check(l, name + " has no field " + label); return ids["#" + l.attrs.for];
+      };
+      const said = control => (control.attrs["aria-describedby"] || "").split(/\s+/).map(id => ids["#" + id])
+        .filter(el => el && !el.hidden).map(el => el.textContent).join(" ");
+      change(box("cx", "T.codexHome"), given.overlap.codex_home);
+      change(box("ag", "T.antigravityHome"), given.overlap.antigravity_home);
+      settingsPostReply = given.overlap.reply; await run("saveSettings()");
+      for (const [name, label, other, otherName] of [["cx", "T.codexHome", "ag", zh ? "Antigravity 主目录" : "Antigravity home"],
+                                                     ["ag", "T.antigravityHome", "cx", zh ? "Codex 主目录" : "Codex home"]]) {
+        const control = box(name, label), words = said(control);
+        check(control.attrs["aria-invalid"] === "true", name + "'s folder is not marked");
+        for (const part of [run(label), other, otherName, zh ? "服务商" : "provider", zh ? "登录目录" : "sign-in folders"])
+          check(words.includes(part), name + "'s refusal misses " + part + ": " + words);
+        check(!zh || !/overlaps|sign-in|another kind|provider /.test(words), "the Chinese page shows the server's English: " + words);
+        const named = zh ? `服务商 ${other} 的 ${otherName} ` : `the ${otherName} of provider ${other}:`;
+        check(words.includes(named), name + "'s refusal does not name the other provider's folder as " + named + ": " + words);
+      }
 '''
 MARKER = '    } else throw new Error("unknown regression scenario: " + ask);'
 
@@ -214,13 +260,16 @@ class AntigravityPageTest(DeskCase):
         cases = {"path": {"antigravity_path": "relative/agy"}, "account_home": {"antigravity_home": str(own)},
                  "account_gemini": {"antigravity_home": str(own / ".gemini" / "x")},
                  "overlaps": {"antigravity_home": str(self.desk.root / "inner")},
-                 "inside_denied": {"antigravity_path": str(self.tmp / "listed" / "agy")}}
+                 "inside_denied": {"antigravity_path": str(self.tmp / "listed" / "agy")},
+                 "other_kind_home": {"antigravity_home": str(self.tmp / "cx home")}}
         seen = {}
         with as_home(own):
             for rule, fields in cases.items():
                 s = self.desk.settings()
                 s["providers"]["compatible"] = self.ag_entry(**fields)
                 s["workers_may_not_read"] = [str(self.tmp / "listed")]
+                s["providers"]["cx"] = {"kind": "codex", "model": "gpt-x", "effort": "",
+                                        "codex_path": str(self.tmp / "tools" / "codex"), "codex_home": str(self.tmp / "cx home")}
                 for p in validate(s, self.desk.root):
                     if str(p).startswith("provider compatible:"):
                         self.assertEqual((p.detail["code"], p.detail["values"]["reason"]), ("field_rule", "antigravity"))
@@ -232,19 +281,42 @@ class AntigravityPageTest(DeskCase):
         seen = self.rule_details()
         page = PAGE.read_text(encoding="utf-8")
         for kind, rules in (("Antigravity", set(seen)),
-                            ("Codex", {"path", "web_search", "features", "account_home", "account_codex", "overlaps", "inside_denied"})):
+                            ("Codex", {"path", "web_search", "features", "account_home", "account_codex", "overlaps", "inside_denied",
+                                      "other_kind_home"})):
             tables = re.findall(rf"validation{kind}:\{{(.*?)\}},\n", page, re.DOTALL)
             self.assertEqual(len(tables), 2)  # Chinese and English
             for table in tables:
                 self.assertEqual(set(re.findall(r"(?:^|,)\s*(\w+):(?:\(\)|v) =>", table)), rules)
                 # the rules the kinds share, and the account's own folder, come from one place with the names given
-                for rule in ("path", "account_home", "overlaps", "inside_denied"):
+                for rule in ("path", "account_home", "overlaps", "inside_denied", "other_kind_home"):
                     self.assertRegex(table, rf"{rule}:(?:\(\)|v) => T\.validationAdapter\.{rule}\(")
                 self.assertRegex(table, r"account_(?:codex|gemini):v => T\.validationAdapter\.account\(v, ")
         self.page_scenario("antigravity-rules", agDetails=list(seen.values()))
 
     def test_the_sign_in_folders_kept_from_workers_are_listed_under_one_heading_for_both_kinds(self):
         self.page_scenario("adapter-homes")
+
+    def test_an_unsaved_key_is_dropped_and_not_sent_when_the_kind_becomes_an_adapter_kind(self):
+        self.page_scenario("adapter-key")
+
+    def test_overlapping_sign_in_folders_of_two_kinds_are_refused_at_each_field_in_the_pages_language(self):
+        s = self.desk.settings()
+        s["providers"]["cx"] = {"kind": "codex", "model": "gpt-x", "effort": "", "codex_path": str(self.tmp / "tools" / "codex"),
+                                "codex_home": str(self.tmp / "cx home")}
+        s["providers"]["ag"] = self.ag_entry()
+        self.assertEqual(self.desk.save_settings(s), [])
+        one, outer = self.tmp / "one login", self.tmp / "logins"
+        for codex_home, ag_home in ((one, one), (outer, outer / "inner")):
+            with self.subTest(codex_home=str(codex_home), antigravity_home=str(ag_home)):
+                s = copy.deepcopy(self.desk.settings())
+                s["providers"]["cx"]["codex_home"], s["providers"]["ag"]["antigravity_home"] = str(codex_home), str(ag_home)
+                problems = [p for p in validate(s, self.desk.root, page=True)
+                            if p.detail["values"].get("rule") == "other_kind_home"]
+                self.assertEqual([(p.detail["values"]["provider"], p.detail["values"]["other_provider"]) for p in problems],
+                                 [("cx", "ag"), ("ag", "cx")])
+                self.page_scenario("adapter-overlap", overlap={
+                    "codex_home": str(codex_home), "antigravity_home": str(ag_home),
+                    "reply": {"ok": False, "problems": problems, "problem_details": [p.detail for p in problems]}})
 
     # -- the page's messages (page_messages.py) ----------------------------------------------------------------------
     def words(self, records, language):
@@ -348,6 +420,22 @@ class AntigravityPageTest(DeskCase):
                                 input=json.dumps(replies), capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ["在设置中更改模型", "在设置中更改模型", "在网页的“设置 → 服务商”中更改模型或密钥"])
+        # the English line: an adapter kind's model is changed in settings, with no key; a compatible endpoint's as before
+        script.write_text(self.PAGE_HARNESS.replace(MARKER, r'''
+    } else if (ask === "settings-fix-model-words") {
+      console.log(JSON.stringify(["antigravity", "codex", "compatible"].map(kind => run(`T.waitReasons.model({model:"gemini-x", kind:${JSON.stringify(kind)}})`))));
+      return;
+''' + MARKER))
+        result = subprocess.run(["node", str(script), str(PAGE), "settings-fix-model-words", "en"],
+                                input=json.dumps(replies), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ag, codex, compatible = json.loads(result.stdout)
+        for shown in (ag, codex):
+            self.assertIn("does not know model gemini-x", shown)
+            self.assertIn("changes its model in settings", shown)
+            self.assertNotIn("key", shown)
+        self.assertEqual(ag, codex)
+        self.assertIn("its model or key on the page", compatible)
 
     # -- the alert (alert.py) --------------------------------------------------------------------------------------
     def test_the_model_alert_says_to_change_its_model_with_no_key_in_both_languages(self):

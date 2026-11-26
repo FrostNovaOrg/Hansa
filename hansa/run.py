@@ -9820,7 +9820,8 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
                     result["rest_ended"] = "quota"
                 elif rested_for == "login":
                     result["rest_ended"] = "login"
-        result = annotate(result, ("detail",))
+        # the provider's kind names where an unknown model is changed (an Antigravity reply says antigravity)
+        result = annotate(result, ("detail",), kind=p.get("kind") or "")
         if adapter_of(p) and kind == "login":
             # The page gets the Status row's remedy; terminal output and the stored reason keep detail.
             result["detail_message"] = provider(provider_login_problem(p, name, detail),
