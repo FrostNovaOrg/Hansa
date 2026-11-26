@@ -9635,7 +9635,7 @@ class DeskTest(DeskCase):
         card's size when it was last cut, so growing it is a decision made by changing this number; the details go
         under a hansa help topic (CONTRIBUTING.md)."""
         card = Path(__file__).resolve().parent.parent / "hansa" / "card.md"
-        self.assertLessEqual(len(card.read_bytes()), 32114)
+        self.assertLessEqual(len(card.read_bytes()), 32175)
 
     def test_a_topic_link_in_a_topics_help_names_the_topic_that_prints_it(self):
         """hansa help TOPIC follows a relative link to a section that is a help topic: the link's words, then

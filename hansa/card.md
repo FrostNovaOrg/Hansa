@@ -65,13 +65,13 @@ they show what is merged, missing evidence and released; `show` also gives the g
    More: `hansa help time-limits`.
 4. hansa tells your session when a task ends (Hearing from hansa).
 5. You review and merge, or send it back with `hansa retry` and what to change. On the same lane,
-   provider and model (not Codex), a follow-up goes on in the earlier task's conversation (once it
-   starts, `hansa show` says whether, and why not); `--lane L` or `--fresh` starts a new one. Its text carries only
-   your note and the last reports: repeat what still holds. If the base moved meanwhile, hansa checks
-   the merge before it lands (Merging). When a task fails its verification a second time for the
-   same kind of reason, first reread what the task asked (it may ask for too much or get a fact wrong),
-   then rethink it rather than sending it back again: make it smaller, ask for less, or start again
-   from the base. Rounds: `hansa help merge-check`.
+   provider and model (not Codex or Antigravity), a follow-up goes on in the earlier task's
+   conversation (once it starts, `hansa show` says whether, and why not); `--lane L` or `--fresh`
+   starts a new one. Its text carries only your note and the last reports: repeat what still holds.
+   If the base moved meanwhile, hansa checks the merge before it lands (Merging). When a task fails
+   its verification a second time for the same kind of reason, first reread what the task asked (it
+   may ask for too much or get a fact wrong), then rethink it rather than sending it back again:
+   make it smaller, ask for less, or start again from the base. Rounds: `hansa help merge-check`.
 6. Releasing is the last step: `hansa release L` (Releasing).
 
 ## Commands
@@ -346,15 +346,15 @@ or ask `scout` when reading is enough; say what you need back.
   `hansa ping NAME` answers; the task moves on without using a try. `hansa show` says when or why it
   waits. More: `hansa help provider-limits`.
 - While a task runs, `hansa status` and `hansa show <id>` say how far it got (replies, minutes idle,
-  its last note); Codex counts commands and file changes as replies. Some providers take minutes per reply;
-  a task is stuck only when nothing has happened for a long while. Where a run's effort came from:
-  `hansa help effort`.
+  its last note); Codex counts commands and file changes as replies, Antigravity `agy`'s tool steps.
+  Some providers take minutes per reply; a task is stuck only when nothing has happened for a long
+  while. Where a run's effort came from: `hansa help effort`.
 - Every run is told its total time and when it counts from. One that reaches its lane's ceiling of
   turns or minutes (set high: the task was too big or unclear, or the worker got stuck) is continued
-  once (not Codex), for at most ten minutes, only to write its report (`hansa status` and `hansa show`
-  say so). A task still fails, with that report (else the worker's notes and last call); a
-  verification's verdict then stands, marked as written after the stop. Split or clarify the task
-  rather than re-run it unchanged.
+  once (not Codex or Antigravity), for at most ten minutes, only to write its report (`hansa status`
+  and `hansa show` say so). A task still fails, with that report (else the worker's notes and last
+  call); a verification's verdict then stands, marked as written after the stop. Split or clarify
+  the task rather than re-run it unchanged.
 - hansa replaces the keys it knows wherever it shows or records text. It cannot see into compressed
   files, and the event log keeps what it recorded before a key was saved (More:
   `hansa help desk-files`). hansa refuses to merge a change that holds a key it knows: redo it with
