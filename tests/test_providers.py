@@ -5658,8 +5658,12 @@ class AdapterRunTableTest(DeskCase):
         the suite's worker program, and its variables HANSA_FAKE_."""
         from hansa import desk as desk_module, run
         self.stub, self.seen = self.tmp / "fake-adapter", self.tmp / "fake-adapter-env.json"
+        self.answer = self.tmp / "fake-adapter-answer.json"  # when there: the stub prints it and ends, failed
         self.stub.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
                              f"json.dump(dict(os.environ), open({str(self.seen)!r}, 'w'))\n"
+                             f"if os.path.exists({str(self.answer)!r}):\n"
+                             f"    print(open({str(self.answer)!r}).read())\n"
+                             f"    sys.exit(1)\n"
                              f"os.execv({str(self.tmp / 'claude')!r}, [{str(self.tmp / 'claude')!r}, *sys.argv[1:]])\n")
         self.stub.chmod(0o755)
         kind = {"fields": {"fake_home": None, "fake_mode": "quiet"}, "problems": lambda name, pv, s, root=None: [],
@@ -5861,6 +5865,191 @@ class AdapterRunTableTest(DeskCase):
         self.assertEqual(self.desk.meta(tid)["state"], "queued")
         held = run.sandbox_held(self.desk)  # lane b, on fx alone, is the other test's
         self.assertEqual(("a" in held, "c" in held), (True, False))
+
+    # -- what run.py reads of an adapter kind's runs and checks, asked of the table, not of the name ----------
+    def run_task(self, tid, provider="fx", lane="a"):
+        """Starts task tid on this provider, as the dispatcher does, waits for it and finishes it: its command line."""
+        from hansa import run
+        popen, started = run.subprocess.Popen, []
+
+        def start(argv, *args, **kwargs):
+            started.append(list(argv))
+            return popen(argv, *args, **kwargs)
+        with unittest.mock.patch.object(run.subprocess, "Popen", start):
+            proc = run.start(self.desk, tid, lane, provider)
+        self.addCleanup(run.remove_sandbox_tmp, self.desk, tid, take_pictures=False)
+        proc.wait(timeout=60)
+        run.finish(self.desk, tid, proc.returncode)
+        return started
+
+    def test_no_run_of_the_kind_goes_on_in_an_earlier_conversation(self):
+        from hansa import run
+        self.fake_kind()
+        self.save_codex(self.save_fake())
+        reason = "the earlier task ran on the Codex adapter, which leaves no conversation to go on from"
+        # a follow-up, from the start to hansa show
+        tid = self.desk.new_task("Report the result", lane="a")
+        self.run_task(tid)
+        self.assertEqual(self.desk.meta(tid)["state"], "done", self.desk.meta(tid))
+        new, _ = self.follow_up(tid, "carry on")
+        self.run_task(new)
+        self.assertEqual(self.desk.meta(new)["conversation"], {"new": reason})
+        self.assertIn(f"conversation: a new one, as {reason}", self.hansa("show", new))
+        for name in ("fx", "codex"):  # and for kind codex, as before
+            p, model = provider_entry_of(self.desk, name), provider_entry_of(self.desk, name)["model"]
+            with self.subTest(provider=name):
+                parent = self.desk.new_task("Earlier", lane="a")
+                self.desk.update(parent, state="done", provider=name, model_asked=model, session_id="sid-earlier")
+                follow = self.desk.new_task("Later", lane="a", parent=parent)
+                self.desk.update(follow, start_from="0" * 40)
+                self.assertEqual(run.continuation(self.desk, self.desk.meta(follow), "a", name, p, model),
+                                 {"new": reason})
+                # a try hansa starts again by itself after its last one was cut off
+                again = {"id": "t999", "attempts": [{"kind": "network", "launch": "sid-cut", "lane": "a",
+                                                     "provider": name, "model": model}]}
+                self.assertEqual(run.continuation(self.desk, again, "a", name, p, model),
+                                 {"new": "its last try ran on the Codex adapter, which leaves no conversation to go on from"})
+
+    def test_a_401_or_403_from_the_kind_is_a_lost_sign_in_and_from_a_compatible_one_a_rejected_key(self):
+        from hansa import run
+        self.fake_kind()
+        self.save_fake(lanes=("a",), comp={"kind": "compatible", "model": "comp-model", "effort": "",
+                                           "base_url": "https://api.example.test"})
+        s = self.desk.settings()
+        s["lanes"]["b"] = {**copy.deepcopy(s["lanes"]["a"]), "providers": ["comp"]}
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.desk.write_key("comp", "sk-fixture-comp-key")
+        answering = self.tmp / "answering-claude"  # the compatible provider's program gives the same answer
+        answering.write_text(f"#!{sys.executable}\nprint(open({str(self.answer)!r}).read())\nraise SystemExit(1)\n")
+        answering.chmod(0o755)
+        login = f"fakeprog login --home {shlex.quote(str(self.home))}"
+        for status in (401, 403):
+            with self.subTest(status=status):
+                write_json(self.desk.state_dir / "providers.json", {})
+                self.answer.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                                                   "api_error_status": status, "num_turns": 1,
+                                                   "result": f"API Error: {status} authentication_error"}))
+                tid = self.desk.new_task("Report the result", lane="a")
+                self.run_task(tid)
+                m = self.desk.meta(tid)
+                self.assertEqual((m["state"], m["attempts"][-1]["kind"], run.tries_used(m["attempts"])),
+                                 ("queued", "login", 0), m)
+                st = self.desk.provider_state()["fx"]
+                self.assertEqual((st["rest_kind"], st["reason"]), ("login", f"not logged in (HTTP {status})"))
+                problem = provider_problem(self.desk, self.desk.settings(), "fx")
+                self.assertIn(f"log in with `{login}`, then `hansa ping fx` brings it back", problem)
+                # the check reads it so too, with the sign-in remedy for the page
+                check = run.check_provider(self.desk, "fx")
+                self.assertEqual((check["ok"], check["detail"]), (False, f"not logged in (HTTP {status})"))
+                # the page's remedy (detail_message) is the status line's; its code and values are page_messages'
+                self.assertEqual(check["detail_message"]["text"], problem)
+                # the same answer from a compatible provider is a rejected key, as before
+                tid = self.desk.new_task("Report the result", lane="b")
+                with unittest.mock.patch.dict(os.environ, {"HANSA_CLAUDE": str(answering)}):
+                    self.run_task(tid, provider="comp", lane="b")
+                    check = run.check_provider(self.desk, "comp")
+                st = self.desk.provider_state()["comp"]
+                self.assertEqual((st["rest_kind"], st["reason"]), ("key", f"key rejected (HTTP {status})"))
+                self.assertEqual(run.tries_used(self.desk.meta(tid)["attempts"]), 1)  # a rejected key uses a try
+                self.assertEqual(check["detail"], f"key rejected (HTTP {status})")
+                self.assertNotIn("log in with", json.dumps(check))
+                self.answer.unlink()
+
+    def test_hansa_ping_of_the_kind_needs_no_claude_and_names_its_sign_in(self):
+        from hansa import run
+        self.fake_kind()
+        self.save_fake()
+        no_claude = unittest.mock.patch.object(cli.up, "recorded_program", side_effect=AssertionError("asked for claude"))
+        self.answer.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                                           "api_error_status": 401, "result": "API Error: 401 authentication_error"}))
+        with no_claude:
+            shown = self.hansa("ping", "fx")
+        self.assertEqual(shown, "fx: NOT ok - not logged in (HTTP 401)\n")
+        login = f"fakeprog login --home {shlex.quote(str(self.home))}"
+        problem = provider_problem(self.desk, self.desk.settings(), "fx")
+        self.assertIn(f"log in with `{login}`, then `hansa ping fx` brings it back", problem)
+        self.assertEqual(self.desk.provider_state()["fx"]["check"]["detail_message"]["text"], problem)
+        # a good answer ends the lost-sign-in rest, as for Codex, also once its time is up
+        self.answer.unlink()
+        self.desk.set_provider_state("fx", cool_until=time.time() - 1)
+        with no_claude:
+            shown = self.hansa("ping", "fx")
+        self.assertIn("fx: ok", shown)
+        self.assertIn("fx: ended its rest after the lost login", shown)
+        self.assertEqual(provider_problem(self.desk, self.desk.settings(), "fx"), "")
+        # a credit rest stays, and no key is offered for it
+        self.desk.set_provider_state("fx", credit_since=time.time())
+        with no_claude:
+            shown = self.hansa("ping", "fx")
+        self.assertIn("fx: its credit rest stays; it waits for the principal to confirm a top-up on the page\n", shown)
+        self.assertNotIn("key", shown)
+
+        def changed_meanwhile(argv, **kwargs):
+            s = self.desk.settings()
+            s["providers"]["fx"]["model"] = "new-model"
+            self.assertEqual(self.desk.save_settings(s), [])
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "OK"}), "")
+        with unittest.mock.patch.object(run.subprocess, "run", side_effect=changed_meanwhile):
+            self.assertIn("the provider's settings changed while this check ran", run.check_provider(self.desk, "fx")["detail"])
+
+    def test_the_status_line_of_a_resting_key_or_an_ended_sign_in_rest_names_the_kinds_sign_in(self):
+        self.fake_kind()
+        self.save_fake()
+        login = f"fakeprog login --home {shlex.quote(str(self.home))}"
+        for reason, until in (("key rejected (HTTP 401)", time.time() + 3600), ("not logged in (HTTP 401)", time.time() - 60)):
+            with self.subTest(reason=reason):
+                write_json(self.desk.state_dir / "providers.json", {})
+                self.desk.set_provider_state("fx", cool_until=until, reason=reason)
+                problem = provider_problem(self.desk, self.desk.settings(), "fx")
+                self.assertIn(f"log in with `{login}`, then `hansa ping fx` brings it back", problem)
+                self.assertIn("HTTP 401", problem)
+                self.assertNotIn("new key", problem)
+
+    def test_a_run_of_the_kind_gets_the_adapter_read_rules(self):
+        from hansa import run
+        self.fake_kind()
+        self.save_fake()
+        tid = self.desk.new_task("Report the result", lane="a")
+        [argv] = [a for a in self.run_task(tid) if str(self.stub) in a]
+        words = " ".join(argv)
+        home = run.config_home(self.desk, "fx", provider_entry_of(self.desk, "fx"))
+        for r in run.desk_read_rules(self.desk):
+            self.assertIn(r, words)
+        # Claude Code's rules for its own config home (worker_file_rules) are not given to an adapter
+        self.assertNotIn(f"{str(home).lstrip('/')}/projects/*/*.jsonl", words)
+        self.assertNotIn("projects/*/*.jsonl", words)
+
+    def test_an_entry_can_take_the_kinds_connection_from_another(self):
+        from hansa.desk import connection_fields
+        self.fake_kind()
+        s = self.save_fake()
+        self.assertIn("fake_home", connection_fields())
+        s["providers"]["fy"] = {"connection": "fx", "model": "other-model", "effort": "low"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        p = provider_entry_of(self.desk, "fy")
+        self.assertEqual({k: p[k] for k in ("kind", "fake_home", "fake_mode", "model", "effort")},
+                         {"kind": "fake", "fake_home": str(self.home), "fake_mode": "quiet", "model": "other-model",
+                          "effort": "low"})
+        s = self.desk.settings()
+        s["providers"]["fy"]["fake_home"] = str(self.tmp / "other-home")
+        self.assertEqual([str(x) for x in validate(s, self.desk.root)],
+                         ["provider fy: fake_home belong to the connection, which it takes from fx; an entry with "
+                          "connection holds only model, effort and note"])
+        # as for Codex
+        s = self.save_codex(self.desk.settings())
+        s["providers"]["cy"] = {"connection": "codex", "model": "gpt-other", "codex_home": str(self.tmp / "other-home")}
+        self.assertEqual([str(x) for x in validate(s, self.desk.root)],
+                         ["provider cy: codex_home belong to the connection, which it takes from codex; an entry with "
+                          "connection holds only model, effort and note"])
+
+    def test_every_adapter_kind_has_its_model_remedy(self):
+        from hansa import run
+
+        def missing():
+            return [kind for kind in run.ADAPTERS if kind not in run.MODEL_CHANGES]
+        self.assertEqual(missing(), [])
+        self.fake_kind()  # a kind added without one is found
+        self.assertEqual(missing(), ["fake"])
 
 
 def provider_entry_of(desk, name):

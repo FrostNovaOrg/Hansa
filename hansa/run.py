@@ -2138,7 +2138,9 @@ def codex_env(p: dict) -> dict:
 # run, given before the rest (desk, check: for a provider check); "env", the kind's other variables for one run
 # (the provider's entry); "login", the sign-in command a lost login's remedy names. Its runs get the Read rules of
 # adapter runs (start) and not NO_SHARED_CHECKLIST_ENV; a missing claude holds no lane whose providers are all of
-# adapter kinds.
+# adapter kinds. A run of such a kind never goes on in an earlier conversation (continuation, restarted); its 401 or
+# 403 is a lost sign-in, in a run and a provider check alike (unusable_reason's codex). MODEL_CHANGES needs an entry
+# for each kind here.
 ADAPTERS = {
     "codex": {"program": lambda: CODEX_ADAPTER, "problem": lambda p: codex_problem(p),
               "read_env": lambda desk, check=False: {"HANSA_CODEX_READ_POLICY": codex_read_policy(desk, check=check)},
@@ -5203,7 +5205,7 @@ def continuation(desk: Desk, meta: dict, lane_name: str, pname: str, p: dict, mo
         if (e.get("model_asked") or "") != model:
             return (f"it runs model {model}, not {e.get('model_asked') or '(unknown)'}, which the earlier "
                     f"{what}{last} used")
-        if p.get("kind") == "codex":
+        if adapter_of(p):
             return f"the earlier {what} ran on the Codex adapter, which leaves no conversation to go on from"
         if not (sid and any(config_home(desk, pname, p).glob(f"projects/*/{sid}.jsonl"))):
             return f"the earlier {what}'s conversation record is not on this machine (Claude Code removes old ones)"
@@ -5264,7 +5266,7 @@ def restarted(desk: Desk, meta: dict, lane_name: str, pname: str, p: dict, model
         return {"new": f"it runs on {pname}, not on {last.get('provider') or '(none)'}, which its last try used"}
     if (last.get("model") or "") != model:
         return {"new": f"it runs model {model}, not {last.get('model') or '(unknown)'}, which its last try used"}
-    if p.get("kind") == "codex":
+    if adapter_of(p):
         return {"new": "its last try ran on the Codex adapter, which leaves no conversation to go on from"}
     home = config_home(desk, pname, p)
     if not any(home.glob(f"projects/*/{sid}.jsonl")):
@@ -5900,7 +5902,8 @@ def model_error(text: str, status=None) -> tuple:
 
 def unusable_reason(run: dict, err: str, subscription: bool = False, *, codex: bool = False):
     """Why this provider cannot be used: ("credit" | "quota" | "key" | "login" | "model" | "", words).
-    Codex's 401/403 and a subscription's expired OAuth token need a login rather than a new key."""
+    codex: the provider is of an adapter kind (ADAPTERS; the name is Codex's, the first). An adapter kind's 401/403
+    and a subscription's expired OAuth token need a login rather than a new key."""
     status = run.get("api_error_status")
     text = f"{run.get('result') or ''} {err}" if (run.get("is_error") or not run) else ""
     if subscription and LOST_LOGIN.search(text):  # before the 401: no key brings a subscription back
@@ -6678,7 +6681,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
     if setup:
         fields["setup_exit"] = int(setup.group(1))
     subscription = (provider_entry(desk.settings(), meta.get("provider")) or {}).get("kind") == "subscription"
-    codex = (p or {}).get("kind") == "codex"
+    codex = bool(adapter_of(p))
     # what the continuation after the ceiling met (a limit, a dropped connection) rests no provider and
     # queues nothing again: the task ends as one stopped at the ceiling
     kind, why = ("", "") if meta.get("cancel") or setup or unready or changed or killed or wu else \
@@ -9714,7 +9717,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         run = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
         ok = bool(run) and not run.get("is_error") and "ok" in (run.get("result") or "").lower()
         kind, why = ("", "") if ok else \
-            unusable_reason(run, r.stderr, p["kind"] == "subscription", codex=p["kind"] == "codex")
+            unusable_reason(run, r.stderr, p["kind"] == "subscription", codex=bool(adapter_of(p)))
         if kind == "credit" and why != CREDIT_LOW:
             plan = why
         # the model answered with a tool call and the one turn ran out: it is reachable all the same, unless
@@ -9746,7 +9749,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         result = {"ok": ok, "detail": detail, "at": at, "seconds": seconds}
         s = desk.settings()
         if not provider_unchanged(desk, s, name, stamp):
-            changed = "settings" if p["kind"] == "codex" else "key or settings"
+            changed = "settings" if adapter_of(p) else "key or settings"
             return annotate({**result, "ok": False, "detail": f"the provider's {changed} changed while this check "
                                                             "ran, so it says nothing about them now; check again"},
                             ("detail",))
@@ -9757,7 +9760,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
                 result["rest_kept"] = "credit"
             elif st.get("model_since"):
                 result["rest_ended"] = "model"
-            elif p["kind"] == "codex" and rested_for == "login":
+            elif adapter_of(p) and rested_for == "login":
                 result["rest_ended"] = "login"
             elif st.get("cool_until", 0) > time.time():
                 if st.get("rest_kind", st.get("rest_how")) in ("fixed", "reset", "shared"):
@@ -9765,7 +9768,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
                 elif rested_for == "login":
                     result["rest_ended"] = "login"
         result = annotate(result, ("detail",))
-        if p["kind"] == "codex" and kind == "login":
+        if adapter_of(p) and kind == "login":
             # The page gets the Status row's remedy; terminal output and the stored reason keep detail.
             result["detail_message"] = provider(provider_login_problem(p, name, detail),
                                                 {"reason": detail, "rest_kind": "login"}, name, entry=p)
