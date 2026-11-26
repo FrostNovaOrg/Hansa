@@ -8,7 +8,8 @@ What the principal sets on the web page, and what the coordinator sets with `han
 ### The principal
 
 The principal, on the page: providers, models, endpoints, keys, a Codex
-provider's program, home, certificate file and web settings, effort
+provider's program, home, certificate file and web settings, an Antigravity
+provider's program and home, effort
 defaults, the coordinator's model and effort (a new desk starts it on `opus` at
 effort `max`), the model of the coordinator's helpers (`scout`, `reviewer` and
 `operator`; empty, as on a new desk, is the coordinator's model, and a change

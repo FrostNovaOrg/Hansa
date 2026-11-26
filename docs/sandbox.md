@@ -21,6 +21,7 @@ The CI baseline is explicit, so a fresh run selects the same direct tool release
 | srt (`@anthropic-ai/sandbox-runtime`) | 0.0.79 | Used for setups, checks and sandbox probes; real CI checks run on macOS on pushes to `main` and manually started workflows; pull requests use Ubuntu with stand-ins |
 | Claude Code | 2.1.307 in CI | The coordinator plugin and its test kit require 2.1.306 or newer |
 | Codex CLI (optional adapter) | 0.160.0 installation example | Worker runs on macOS and Linux; the adapter's automated suite uses fakes |
+| Antigravity's `agy` (optional adapter) | 1.5.14, where the adapter was measured | Worker runs on macOS only; the adapter's automated suite uses fakes ([Antigravity](antigravity.md)) |
 
 These are direct release selections, not a lock of the tools' transitive dependencies
 or proof that every tool combination has been exercised. Check the installed package
@@ -131,7 +132,7 @@ pattern when it wraps a command, so a folder made afterwards stays readable to i
 
 Claude Code's `Read`, `Grep` and `Glob` use Read permission rules made from the
 sandbox's denied paths. These include the account's desk-list folder, the
-built-in home paths and the providers' Claude Code and Codex folders. The deny
+built-in home paths and the providers' Claude Code, Codex and Antigravity folders. The deny
 rules win over a lane's Read grants. The desk fence uses the entries known at
 launch, so later entries and other temporary folders made during the run may be
 visible to the file tools.
@@ -592,6 +593,8 @@ Claude Code's web tools are given on the allow list instead (below).
   port) prints that warning with what listens on the
   loopback now, one line per server (and how many processes of other accounts
   it could not look at, which a worker can reach too).
+  A lane with an [Antigravity](antigravity.md) provider needs `localhost` here, because `agy` opens a local
+  port when it starts: give that provider a lane of its own.
 - **On Linux** each sandbox has a loopback of its own: workers' own local
   servers need nothing on the list, and `localhost` adds nothing for them. It
   only lets a program told to use the sandbox's proxy for localhost reach the

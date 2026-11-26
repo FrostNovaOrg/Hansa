@@ -16,8 +16,9 @@ The wrapper is perl for the same reason as the Codex adapter's: it hands on the 
 in `shim/hansa_antigravity_shim.py`: Python 3.9, standard library only. It imports neither hansa nor the Codex
 adapter; what it shares with the Codex shim is copied.
 
-hansa itself has no provider kind for Antigravity yet, so the page does not offer one. The adapter reads these
-settings from the run's environment:
+A provider of the kind `antigravity` is added on the page (Settings, Providers); setting it up is in
+[Antigravity](../../docs/antigravity.md). hansa passes that provider's settings to the adapter, which reads these
+from the run's environment:
 
 | setting | what it is |
 |---|---|
