@@ -13,9 +13,9 @@ existing task, the refusal suggests its id without selecting it for you.
 
 `hansa status`, `hansa show ID` and the page show replies, idle minutes and the last note while a worker runs.
 Claude Code's session record wins; otherwise hansa reads `progress/<session-id>.json` in the provider's Claude
-home (`.hansa/claude-<provider>` for compatible and Codex providers): `{"replies": 3, "last": 1790000000, "note": "Checking tests."}`.
+home (`.hansa/claude-<provider>` for compatible, Codex and Antigravity providers): `{"replies": 3, "last": 1790000000, "note": "Checking tests."}`.
 `last` is epoch seconds. Missing, unreadable or malformed progress means no reply yet. Notes are redacted and
-cut to 160 characters. Codex counts commands and file changes as replies.
+cut to 160 characters. Codex counts commands and file changes as replies; Antigravity counts `agy`'s tool steps.
 
 ## Goals and product decisions
 
@@ -143,7 +143,7 @@ checked or merged as if it had. A verification whose answer ends with a verdict 
 of N minutes or N turns; without a verdict it fails, with the answer as its report. While it writes, `hansa
 status`, `hansa show ID` and the page (the lane's row and the task's own page) say so where they say how far a
 run got. Its tokens count with the stopped run's, each once. When the continuation fails, gives no text, cannot
-start (no saved command line or temporary folder; the Codex adapter refuses a resume) or does not end in its 10
+start (no saved command line or temporary folder; the Codex and Antigravity adapters refuse a resume) or does not end in its 10
 minutes (the error then says so too), the run ends as below, with the report it had when it was stopped. A
 cancel cancels it; it is never continued a second time, whichever ceiling it reached (a run that meets both is
 continued once, for the time ceiling), queued again or a cause for a provider's rest. A run cancelled or stopped
@@ -158,7 +158,8 @@ The optional Codex adapter keeps only its last message as the report at a ceilin
 its counted turns and the latest usage Codex reported in `turn.completed`; tokens without a usage event
 cannot be counted. The shim writes these in its stdout answer (`run.json`), which hansa reads at the run's end;
 Codex has no Claude Code session record to fall back to. Before any message, counted item or usage, it leaves
-no answer. See [the adapter](../contrib/codex/README.md).
+no answer. See [the adapter](../contrib/codex/README.md). The [Antigravity adapter](antigravity.md) keeps
+what `agy` had written so far as the report, the same way.
 
 One Bash call of a task or verification worker may run as long as the lane's
 check may, plus 5 minutes, but never past the worker's own limit: hansa sets
@@ -281,8 +282,9 @@ lane, or waits for one.
   when each provider rests and why (the reset time it read, or its fixed length), and its rest length.
 - **Other desks on the same account learn the rest too.** Desks sharing a subscription's Claude Code
   folder, a Codex provider's Codex home (`codex_home`, with links and case-insensitive spellings resolved),
-  or a key provider's exact endpoint and key, hold new runs until the same time. Codex rests never share
-  with other provider kinds. `show` and `status` say when another desk found the limit. Different folders
+  an Antigravity provider's home (`antigravity_home`, the same way),
+  or a key provider's exact endpoint and key, hold new runs until the same time. Codex and Antigravity rests
+  never share with other provider kinds. `show` and `status` say when another desk found the limit. Different folders
   or keys do not share rests; expired rests are ignored. Providers on one desk sharing that login also
   share usage rests, and rest together when the connection itself is the problem (below).
   A good `hansa ping NAME` or page check ends a shared usage rest when the checked provider has the
@@ -308,7 +310,8 @@ lane, or waits for one.
 
 Credit errors (`credit balance is too low`, HTTP/API Error 402, `insufficient balance`,
 `insufficient_balance`, `insufficient_quota`, `余额不足`) rest indefinitely, surviving server restarts.
-A plan that cannot use the provider (a Codex provider's `upgrade to Plus`) rests the same way. Hansa quotes
+A plan that cannot use the provider (a Codex provider's `upgrade to Plus`), or an Antigravity provider's spend
+cap or prepaid balance reached, rests the same way. Hansa quotes
 a short excerpt of the provider's message on one line and asks the principal to confirm on the page once
 the plan is upgraded.
 Only the principal ends this rest: press **Topped up** on that provider's row in **Settings, Providers**,
@@ -318,7 +321,7 @@ Saving a different key lets this desk use that key; it leaves the old login's sh
 The task moves to the lane's next provider without using a try; if all rest, it waits.
 
 **One connection, one rest.** Provider entries of a desk on the same connection (the same login as for shared
-usage rests above: a subscription's Claude Code folder, a Codex home, or an endpoint and key, whether an entry
+usage rests above: a subscription's Claude Code folder, a Codex or Antigravity home, or an endpoint and key, whether an entry
 names another under `connection` or was written with the same values) rest together when the connection itself
 is the problem:
 
@@ -340,7 +343,7 @@ say why and since when.
 
 If a provider does not know its configured model (`model_not_found`, or equivalent model wording with
 HTTP 400 or 404), the task returns to the queue for the lane's next ready provider without using a try.
-Compatible, subscription and Codex providers, including the legacy Codex adapter, rest without a deadline. A passing
+Compatible, subscription, Codex and Antigravity providers, including the legacy Codex adapter, rest without a deadline. A passing
 `hansa ping NAME` or page **Check**, or the principal changing that provider's model in settings, ends this rest.
 For a compatible provider, saving its key on the page (**Settings, Providers**) also ends it; a subscription
 provider's card there has a login folder and no key, so change its model or press **Check**.
@@ -348,7 +351,7 @@ Failed checks and time do not end it; hansa does not
 check it automatically. Status, explain, waiting reasons and the provider's row name the model and remedy.
 Once per rest, hansa posts the reason to the coordinator through the same event inbox as a credit rest;
 it also sends the principal an urgent `model` alert through the alert command or enabled push addresses,
-naming the provider and model and asking them to change its model in settings for a Codex provider, its model
+naming the provider and model and asking them to change its model in settings for a Codex or Antigravity provider, its model
 on the page (**Settings, Providers**) for a subscription provider (it has a login, not a key), or its model or key
 there for a compatible endpoint.
 Like a credit alert, the queued notice still sends if the rest ends before delivery. Only the desk recording
@@ -365,7 +368,8 @@ provider rests for a day, until a `hansa ping` of it answers, and the task moves
 without using a try. A subscription provider's line says to log in with `claude` (with its `CLAUDE_CONFIG_DIR`
 when it has one) and then `hansa ping NAME`. A Codex provider's run that is not logged in, or ends with HTTP 401
 or 403, rests the provider until it is logged in again and `hansa ping NAME` answers; its line gives Codex's own
-login command with the provider's home. A key a compatible provider's endpoint rejects (HTTP 401 or 403)
+login command with the provider's home. An [Antigravity](antigravity.md) provider's run rests the same way, and
+its line gives `agy`'s sign-in command with the provider's home. A key a compatible provider's endpoint rejects (HTTP 401 or 403)
 still uses a try, and saving a new key brings that provider back.
 
 A successful `hansa ping NAME` keeps its `NAME: ok - MODEL` line and also says when it ended the rest
@@ -456,6 +460,9 @@ the page checks). Unknown-key errors name the file, key and supported keys;
 missing-setting errors name the file too (`trial.env` when the older filename was read). Assignments may start
 with `export`; comments, blank lines and unrelated keys are ignored. Environment settings still override the
 file. Keep these checks while this file format is supported; they can go when validated configuration replaces it.
+
+The [Antigravity adapter](antigravity.md) passes the effort on to `agy` (`--effort`), except for a model id that
+already ends in its level (`gemini-4-neon-high`): there the name decides.
 
 ## Queuing after another task
 
@@ -962,7 +969,7 @@ ended (done, failed, at a ceiling, cancelled):
 - it runs on the earlier task's lane, on the provider and with the model of the earlier task's last
   run (`--lane L`, a resting first provider or another model start a new conversation: other eyes on
   the same commits);
-- that run was not on the Codex adapter, and its conversation record is still on this machine (Claude
+- that run was not on the Codex or Antigravity adapter, and its conversation record is still on this machine (Claude
   Code removes old ones, by default after 30 days);
 - it is the follow-up's first run: a try hansa starts again by itself goes on in its own last try's
   conversation instead ([below](#a-try-hansa-starts-again-by-itself));
@@ -1014,7 +1021,7 @@ in it, it starts a new conversation without using a try for that, and `hansa sho
 `hansa verify ID` of a task verified before goes on in the earlier verification's conversation the
 same way, whatever way that one ended (with any verdict, at a ceiling, with or without the report it
 wrote after the stop, failed, cancelled), under the same conditions: the new verification's first
-run, on the earlier one's lane, provider and model, not on the Codex adapter, with its record still
+run, on the earlier one's lane, provider and model, not on the Codex or Antigravity adapter, with its record still
 there and the switches listed. Of several earlier verifications of the task it goes on in the latest
 one that meets them. `--lane L`, a verify lane that took it, another provider or model start a new
 conversation: other eyes on the same change. A verification goes on only in an earlier verification
