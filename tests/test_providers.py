@@ -5516,13 +5516,13 @@ class AdapterKindTableTest(DeskCase):
 
     def test_every_adapter_kind_is_a_provider_kind_after_the_built_in_ones(self):
         from hansa.desk import ADAPTER_KINDS, BUILT_IN_KINDS, PROVIDER_KINDS, provider_kinds
-        self.assertEqual(PROVIDER_KINDS, ("subscription", "compatible", "codex"))
+        self.assertEqual(PROVIDER_KINDS, ("subscription", "compatible", "codex", "antigravity"))
         for kind in ADAPTER_KINDS:
             self.assertIn(kind, PROVIDER_KINDS)
             self.assertNotIn(kind, BUILT_IN_KINDS)
         self.assertEqual(provider_kinds(), PROVIDER_KINDS)
         self.fake_kind()
-        self.assertEqual(provider_kinds(), ("subscription", "compatible", "codex", "fake"))
+        self.assertEqual(provider_kinds(), ("subscription", "compatible", "codex", "antigravity", "fake"))
 
     def test_loading_fills_the_kinds_optional_defaults(self):
         self.fake_kind()
@@ -5638,7 +5638,7 @@ class AdapterKindTableTest(DeskCase):
     def test_an_unknown_kind_is_refused_with_the_same_words(self):
         s = self.desk.settings()
         s["providers"]["odd"] = {"kind": "odd", "model": "m", "effort": ""}
-        self.assertIn("provider odd: kind must be 'subscription', 'compatible', 'codex'", self.problems(s))
+        self.assertIn("provider odd: kind must be 'subscription', 'compatible', 'codex', 'antigravity'", self.problems(s))
 
 
 class AdapterRunTableTest(DeskCase):

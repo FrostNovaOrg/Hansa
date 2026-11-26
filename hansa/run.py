@@ -1667,9 +1667,9 @@ def credit_text(st: dict) -> str:
             + ("; another desk found it" if st.get("shared_rest") else "")) if since else ""
 
 
-# What the principal changes when a provider does not know its model, by the provider's kind: a Codex provider's
-# model is in settings; a subscription has a login and no key; a compatible endpoint has a key that may be wrong.
-MODEL_CHANGES = {"codex": "its model in settings",
+# What the principal changes when a provider does not know its model, by the provider's kind: a Codex or Antigravity
+# provider's model is in settings; a subscription has a login and no key; a compatible endpoint has a key that may be wrong.
+MODEL_CHANGES = {"codex": "its model in settings", "antigravity": "its model in settings",
                  "subscription": "its model on the page (Settings, Providers)",
                  "compatible": "its model or key on the page (Settings, Providers)"}
 
@@ -1806,6 +1806,30 @@ def codex_problem(p: dict) -> str:
     return ""
 
 
+ANTIGRAVITY_ADAPTER = Path(__file__).resolve().parent.parent / "contrib" / "antigravity" / "bin" / "claude-or-agy"
+ANTIGRAVITY_SYSTEMS = ("darwin",)  # the systems (sys.platform) the Antigravity adapter has been tried on
+ANTIGRAVITY_MAC_ONLY = "Antigravity adapter has been tried on macOS only, and this machine is not a Mac"
+
+
+def antigravity_login(p: dict) -> str:
+    """agy's sign-in for this provider: agy opened with the workers' folder as its HOME, where it keeps its sign-in
+    (it has no option for another place), quoted as codex_login quotes."""
+    return f"HOME={shlex.quote(p['antigravity_home'])} {shlex.quote(p['antigravity_path'])}"
+
+
+def antigravity_problem(p: dict) -> str:
+    """As codex_problem, after the one thing that comes first: the adapter has been tried on macOS only."""
+    if sys.platform not in ANTIGRAVITY_SYSTEMS:
+        return ANTIGRAVITY_MAC_ONLY
+    for label, path in (("Antigravity adapter", ANTIGRAVITY_ADAPTER), ("Antigravity program", p["antigravity_path"])):
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            return f"{label} cannot be run: {path} (missing or not an executable file)"
+    shim = ANTIGRAVITY_ADAPTER.parent.parent / "shim" / "hansa_antigravity_shim.py"
+    if not shim.is_file():
+        return f"Antigravity adapter is missing: {shim}"
+    return ""
+
+
 def provider_program(p: dict, claude: str = "") -> str:
     """An adapter kind (ADAPTERS; Codex) always uses this installation's adapter, regardless of how serve was started."""
     adapter = adapter_of(p)
@@ -1816,6 +1840,12 @@ def adapter_of(p) -> dict | None:
     """The ADAPTERS entry of a provider entry's kind; None for a built-in or unknown kind, or not an entry."""
     kind = p.get("kind") if isinstance(p, dict) else None
     return ADAPTERS.get(kind) if isinstance(kind, str) else None
+
+
+def adapter_label(p: dict) -> str:
+    """The adapter of the provider's kind (ADAPTERS) by name, as a sentence says it: "Codex adapter" for an entry that
+    gives none, as every adapter run was once Codex's."""
+    return (adapter_of(p) or {}).get("label") or "Codex adapter"
 
 
 def adapter_problem(p: dict) -> str:
@@ -2131,6 +2161,24 @@ def codex_env(p: dict) -> dict:
     return env
 
 
+def antigravity_read_policy(desk: Desk, *, check: bool = False) -> str:
+    """HANSA_ANTIGRAVITY_READ_POLICY, in the shape the Antigravity shim reads: home, the account's home folder;
+    denied, the principal's saved list of what workers may not read, full paths only (the shim refuses others);
+    check_denied, for a provider check alone, the worker read denials (the adapter builds the check's sandbox)."""
+    saved = desk.settings().get("workers_may_not_read", [])
+    policy = {"home": account_home(),
+              "denied": [x for x in saved if isinstance(x, str) and x.startswith("/")] if isinstance(saved, list) else []}
+    if check:
+        policy["check_denied"] = [str(x) for x in worker_read_denials(desk)]
+    return json.dumps(policy)
+
+
+def antigravity_env(p: dict) -> dict:
+    """The Antigravity adapter's settings for one run on this provider, besides its read policy."""
+    return {"HANSA_ANTIGRAVITY_RUN": "1", "HANSA_ANTIGRAVITY_BIN": p["antigravity_path"],
+            "HANSA_ANTIGRAVITY_HOME": p["antigravity_home"], "HANSA_ANTIGRAVITY_SRT": srt_bin()}
+
+
 # What hansa/run.py does for a provider of an adapter kind, whose program runs in place of `claude`, by kind. Its keys
 # are those of hansa/desk.py's ADAPTER_KINDS, which holds the kind's settings (its sign-in folder's field among them,
 # home_field). An entry: "program", the adapter hansa starts in place of claude (a function, read at each start);
@@ -2140,11 +2188,16 @@ def codex_env(p: dict) -> dict:
 # adapter runs (start) and not NO_SHARED_CHECKLIST_ENV; a missing claude holds no lane whose providers are all of
 # adapter kinds. A run of such a kind never goes on in an earlier conversation (continuation, restarted); its 401 or
 # 403 is a lost sign-in, in a run and a provider check alike (unusable_reason's codex). MODEL_CHANGES needs an entry
-# for each kind here.
+# for each kind here. "label", the adapter's name in a sentence (adapter_label).
 ADAPTERS = {
     "codex": {"program": lambda: CODEX_ADAPTER, "problem": lambda p: codex_problem(p),
               "read_env": lambda desk, check=False: {"HANSA_CODEX_READ_POLICY": codex_read_policy(desk, check=check)},
-              "env": lambda p: codex_env(p), "login": lambda p: codex_login(p)},
+              "env": lambda p: codex_env(p), "login": lambda p: codex_login(p), "label": "Codex adapter"},
+    "antigravity": {"program": lambda: ANTIGRAVITY_ADAPTER, "problem": lambda p: antigravity_problem(p),
+                    "read_env": lambda desk, check=False: {
+                        "HANSA_ANTIGRAVITY_READ_POLICY": antigravity_read_policy(desk, check=check)},
+                    "env": lambda p: antigravity_env(p), "login": lambda p: antigravity_login(p),
+                    "label": "Antigravity adapter"},
 }
 
 
@@ -5206,7 +5259,7 @@ def continuation(desk: Desk, meta: dict, lane_name: str, pname: str, p: dict, mo
             return (f"it runs model {model}, not {e.get('model_asked') or '(unknown)'}, which the earlier "
                     f"{what}{last} used")
         if adapter_of(p):
-            return f"the earlier {what} ran on the Codex adapter, which leaves no conversation to go on from"
+            return f"the earlier {what} ran on the {adapter_label(p)}, which leaves no conversation to go on from"
         if not (sid and any(config_home(desk, pname, p).glob(f"projects/*/{sid}.jsonl"))):
             return f"the earlier {what}'s conversation record is not on this machine (Claude Code removes old ones)"
         return ""
@@ -5267,7 +5320,7 @@ def restarted(desk: Desk, meta: dict, lane_name: str, pname: str, p: dict, model
     if (last.get("model") or "") != model:
         return {"new": f"it runs model {model}, not {last.get('model') or '(unknown)'}, which its last try used"}
     if adapter_of(p):
-        return {"new": "its last try ran on the Codex adapter, which leaves no conversation to go on from"}
+        return {"new": f"its last try ran on the {adapter_label(p)}, which leaves no conversation to go on from"}
     home = config_home(desk, pname, p)
     if not any(home.glob(f"projects/*/{sid}.jsonl")):
         return {"new": "its last try left no conversation record on this machine"}

@@ -196,6 +196,9 @@ BUILT_IN_KINDS = ("subscription", "compatible")  # the kinds whose runs are Clau
 CODEX_FIELDS = {"codex_path": None, "codex_home": None, "ca_file": "", "web_search": "disabled",
                 "disabled_features": ["apps", "plugins", "browser_use", "computer_use", "image_generation",
                                       "multi_agent", "hooks"]}
+# The Antigravity adapter's fields (contrib/antigravity): the path of agy and the folder kept for workers, which the
+# adapter makes agy's HOME (agy keeps its sign-in in $HOME/.gemini and has no option for another place). Both required.
+ANTIGRAVITY_FIELDS = {"antigravity_path": None, "antigravity_home": None}
 # The adapter kinds: a provider of one runs a program in place of claude. Every adapter kind has no key (save_key
 # refuses one, a saved one is cleared when the entry becomes the kind) and cannot be the coordinator's provider.
 # An entry: fields, its fields and their defaults (None: required); problems(name, pv, s, root), the kind's own
@@ -209,6 +212,11 @@ ADAPTER_KINDS = {
               "env_prefix": "HANSA_CODEX_", "home_field": "codex_home", "home_label": "Codex home",
               "program": "codex", "program_env": "HANSA_CODEX_BIN",
               "suggestion": lambda s, root=None: codex_suggestion(s, root)},
+    "antigravity": {"fields": ANTIGRAVITY_FIELDS,
+                    "problems": lambda name, pv, s, root=None: antigravity_problems(name, pv, s, root),
+                    "env_prefix": "HANSA_ANTIGRAVITY_", "home_field": "antigravity_home",
+                    "home_label": "Antigravity home", "program": "agy", "program_env": "HANSA_ANTIGRAVITY_BIN",
+                    "suggestion": lambda s, root=None: antigravity_suggestion(s, root)},
 }
 
 
@@ -1610,13 +1618,34 @@ def _plain(path: str) -> str:
     return "/" + os.path.normpath(path).lstrip("/")
 
 
-@_one_look
-def codex_problems(name: str, pv: dict, s: dict, root=None) -> list:
-    """Settings fences for a future Codex run, as the write list sees paths (links and case included).
-    Missing paths are compared below their deepest existing ancestor, so a removed program, login folder
-    or CA does not prevent loading a desk. Runtime checks belong to the future Codex run path."""
-    problems, paths = [], {}
+def _builtin_above(entry: str, path: str) -> bool:
+    """Whether an existing built-in entry is the path or above it. An existing executable cannot be below a missing
+    entry. For existing entries, stat follows a link and its inode is enough to compare with the program's named and
+    resolved ancestors. This reuses the page's lstat results rather than resolving every missing built-in path."""
+    info = _name_stat(entry)
+    if info is not None and stat.S_ISLNK(info.st_mode):
+        try:
+            info = os.stat(entry)
+        except OSError:
+            info = None
+    return info is not None and (info.st_dev, info.st_ino, ()) in _chain(path)
 
+
+class _AdapterFences:
+    """The settings fences the adapter kinds (ADAPTER_KINDS) share on their program and their sign-in folder, as
+    the write list sees paths (links and case included); codex_problems and antigravity_problems call them in their
+    own order, with their own checks between. Missing paths are compared below their deepest existing ancestor,
+    so a removed program or login folder does not prevent loading a desk. Each problem carries reason, the kind."""
+
+    def __init__(self, name: str, pv: dict, s: dict, root, reason: str):
+        self.name, self.pv, self.s, self.root, self.reason = name, pv, s, root, reason
+        self.problems, self.paths = [], {}
+        self.own = _plain(account_home())
+        # Use the whole saved list, including hansa hide's additions and entries a run might leave out.
+        denied = s.get("workers_may_not_read", [])
+        self.denied = [x for x in denied if isinstance(x, str) and x.startswith("/")] if isinstance(denied, list) else []
+
+    @staticmethod
     def same_as(a, b):
         # Unlike _as_written, explain case-only matches too, and either direction of an overlap.
         # (path, the folder it is the same as), or None when the two are spelled alike.
@@ -1630,52 +1659,126 @@ def codex_problems(name: str, pv: dict, s: dict, root=None) -> list:
                     return path, u
         return None
 
-    def problem(field, why, other="", rule="", **values):
+    def problem(self, field, why, other="", rule="", **values):
         # rule and its values let the page word the refusal in its own languages (validationCodex).
-        alias = same_as(pv[field], other) if other else None
-        problems.append(SettingsProblem(f"provider {name}: {field} {why}"
-                                        + (f" ({alias[0]} is the same folder as {alias[1]})" if alias else ""),
-                                        "field_rule", field=field, reason="codex", provider=name, rule=rule,
-                                        **values, **({"alias": list(alias)} if alias else {})))
+        pv = self.pv
+        alias = self.same_as(pv[field], other) if other else None
+        self.problems.append(SettingsProblem(f"provider {self.name}: {field} {why}"
+                                             + (f" ({alias[0]} is the same folder as {alias[1]})" if alias else ""),
+                                             "field_rule", field=field, reason=self.reason, provider=self.name,
+                                             rule=rule, **values, **({"alias": list(alias)} if alias else {})))
 
-    for field in ("codex_path", "codex_home", "ca_file"):
-        value = pv.get(field, "")
-        if field == "ca_file" and value == "":
-            continue
-        if not isinstance(value, str) or not value.startswith("/") or _has_control(value):
-            problem(field, "must be a full path starting with /, without control characters", rule="path")
-        else:
-            paths[field] = value
+    def full_paths(self, fields, optional=()):
+        """Each field must be a full path without control characters; an optional one may be ''."""
+        for field in fields:
+            value = self.pv.get(field, "")
+            if field in optional and value == "":
+                continue
+            if not isinstance(value, str) or not value.startswith("/") or _has_control(value):
+                self.problem(field, "must be a full path starting with /, without control characters", rule="path")
+            else:
+                self.paths[field] = value
+
+    def home(self, field: str, folder: str, what: str, rule: str):
+        """The sign-in folder: not the account's home folder or above it, not in or at the account's own folder of
+        the program (folder, under the account's home: what, rule), no overlap with a lane's repository, the desk's
+        folder or the worktrees folder."""
+        home, pv, own = self.paths.get(field), self.pv, self.own
+        if not home:
+            return
+        if _above(home, own):
+            self.problem(field, f"cannot be {pv[field]}: it is {own}, the account's home folder, or above it", own,
+                         "account_home", value=pv[field], path=own)
+        if _above(os.path.join(own, folder), home):
+            self.problem(field, f"cannot be {pv[field]}: it is inside or equals {own}/{folder}, {what}",
+                         os.path.join(own, folder), rule, value=pv[field], path=os.path.join(own, folder))
+        fenced = [(repo, f"lane {lane}'s repository", {"place": "lane", "lane": lane})
+                  for lane, repo in lane_repos(self.s) if repo.startswith("/")]
+        if self.root:
+            # Give the worktrees fence its own name even though it is inside the desk.
+            fenced = [(str(Path(self.root) / "worktrees"), "the worktrees folder", {"place": "worktrees"}),
+                      (str(self.root), "the desk's folder", {"place": "desk"}), *fenced]
+        for path, what_place, place in fenced:
+            if _overlaps(home, path):
+                self.problem(field, f"{pv[field]} overlaps {path}, {what_place}", path, "overlaps",
+                             value=pv[field], path=path, **place)
+
+    def home_denied(self, field: str):
+        """The sign-in folder is not strictly inside, nor strictly above, an entry of what workers may not read."""
+        home = self.paths.get(field)
+        for entry in self.denied:
+            # Both directions mean equal; exactly one means strictly inside, in either direction.
+            if home and _above(home, entry) != _above(entry, home):
+                self.problem(field, f"{self.pv[field]} overlaps {entry}, which workers may not read", entry, "overlaps",
+                             value=self.pv[field], path=entry, place="denied")
+
+    def program_denied(self) -> list:
+        """What a program may not be run from besides the principal's list and its own sign-in folder: the desk, the
+        desks' list, the other desks, and every provider's sign-in folder (an adapter kind's, or Claude Code's).
+        Providers may share a home, but may not run a program from inside one."""
+        s, root, out = self.s, self.root, []
+        if root:
+            repos = [r for _, r in lane_repos(s) if r.startswith("/")]
+            out += [str(root), str(desks_file().parent),
+                    *(d for d in other_desks(root) if not any(_above(d, r) for r in repos)),
+                    *holding_desks_parts(root, repos)]
+        for n, provider in connected_providers(s).items():
+            if not isinstance(provider, dict):
+                continue
+            if kind := adapter_kind(provider):
+                at = provider.get(kind["home_field"])
+            elif isinstance(provider.get("config_dir", ""), str):
+                at = str(claude_home(Path(root or "/") / ".hansa", n, provider))
+            else:
+                at = None
+            if isinstance(at, str) and at.startswith("/"):
+                out.append(at)
+        return out
+
+    def inside(self, field: str, entries, also=None):
+        """The field's path is not inside or equal to any of the entries; also(entry), when given, is asked of
+        each entry it is not inside."""
+        for entry in dict.fromkeys(entries):
+            if _above(entry, self.paths[field]):
+                self.problem(field, f"{self.pv[field]} is inside or equals {entry}, which workers may not read", entry,
+                             "inside_denied", value=self.pv[field], path=entry)
+            elif also:
+                also(entry)
+
+    def builtins(self, field: str, skip=None, also=None):
+        """The program is not inside or equal to a built-in entry (~/.claude and home_secrets), as it resolves when
+        it is an executable file; skip(entry) leaves an entry out, also(entry, executable) is asked of the rest it
+        is not inside."""
+        program = self.paths[field]
+        executable = bool(program and os.path.isfile(program) and os.access(program, os.X_OK))
+        for entry in [os.path.join(self.own, ".claude"), *(os.path.join(self.own, n) for n in home_secrets())]:
+            if skip and skip(entry):
+                continue
+            if (_builtin_above(entry, program) if executable else _above(entry, program)):
+                self.problem(field, f"{self.pv[field]} is inside or equals {entry}, which workers may not read", entry,
+                             "inside_denied", value=self.pv[field], path=entry)
+            elif also:
+                also(entry, executable)
+
+
+@_one_look
+def codex_problems(name: str, pv: dict, s: dict, root=None) -> list:
+    """Settings fences for a future Codex run, as the write list sees paths (links and case included): the fences
+    the adapter kinds share (_AdapterFences), with Codex's own fields and its exception for ~/.codex/packages.
+    Missing paths are compared below their deepest existing ancestor, so a removed program, login folder
+    or CA does not prevent loading a desk. Runtime checks belong to the future Codex run path."""
+    f = _AdapterFences(name, pv, s, root, "codex")
+    problem, paths = f.problem, f.paths
+    f.full_paths(("codex_path", "codex_home", "ca_file"), optional=("ca_file",))
     if pv.get("web_search") not in ("disabled", "cached", "live"):
         problem("web_search", "must be disabled, cached or live", rule="web_search")
     features = pv.get("disabled_features")
     if not isinstance(features, list) or not all(isinstance(x, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", x)
                                                  for x in features):
         problem("disabled_features", "must be a list of plain feature names (letters, digits, '_' and '-')", rule="features")
-
+    f.home("codex_home", ".codex", "the account's Codex folder", "account_codex")
     home = paths.get("codex_home")
-    if home:
-        own = _plain(account_home())
-        if _above(home, own):
-            problem("codex_home", f"cannot be {pv['codex_home']}: it is {own}, the account's home folder, or above it", own,
-                    "account_home", value=pv["codex_home"], path=own)
-        if _above(os.path.join(own, ".codex"), home):
-            problem("codex_home", f"cannot be {pv['codex_home']}: it is inside or equals {own}/.codex, the account's Codex folder",
-                    os.path.join(own, ".codex"), "account_codex", value=pv["codex_home"], path=os.path.join(own, ".codex"))
-        fenced = [(repo, f"lane {lane}'s repository", {"place": "lane", "lane": lane})
-                  for lane, repo in lane_repos(s) if repo.startswith("/")]
-        if root:
-            # Give the worktrees fence its own name even though it is inside the desk.
-            fenced = [(str(Path(root) / "worktrees"), "the worktrees folder", {"place": "worktrees"}),
-                      (str(root), "the desk's folder", {"place": "desk"}), *fenced]
-        for path, what, place in fenced:
-            if _overlaps(home, path):
-                problem("codex_home", f"{pv['codex_home']} overlaps {path}, {what}", path, "overlaps",
-                        value=pv["codex_home"], path=path, **place)
-    # Use the whole saved list, including hansa hide's additions and entries a run might leave out.
-    denied = s.get("workers_may_not_read", [])
-    denied = [x for x in denied if isinstance(x, str) and x.startswith("/")] if isinstance(denied, list) else []
-    own = _plain(account_home())
+    own = f.own
     packages = os.path.join(own, ".codex", "packages")
     program = paths.get("codex_path", "")
     package_target, program_target = resolved(packages), resolved(program) if program else ""
@@ -1686,20 +1789,7 @@ def codex_problems(name: str, pv: dict, s: dict, root=None) -> list:
                          and (not package_target.startswith(codex_target.rstrip("/") + "/")
                               or package_target == os.path.join(codex_target, "packages")
                               or package_target.startswith(os.path.join(codex_target, "packages") + "/")))
-    executable = bool(program and os.path.isfile(program) and os.access(program, os.X_OK))
     package_parents = {}
-
-    def builtin_above(entry, path):
-        # An existing executable cannot be below a missing entry. For existing entries, stat follows a
-        # link and its inode is enough to compare with the program's named and resolved ancestors.
-        # This reuses the page's lstat results rather than resolving every missing built-in path.
-        info = _name_stat(entry)
-        if info is not None and stat.S_ISLNK(info.st_mode):
-            try:
-                info = os.stat(entry)
-            except OSError:
-                info = None
-        return info is not None and (info.st_dev, info.st_ino, ()) in _chain(path)
 
     def inside_packages(entry):
         # Missing descendants of packages are still protected. Follow their existing ancestor once,
@@ -1709,56 +1799,49 @@ def codex_problems(name: str, pv: dict, s: dict, root=None) -> list:
             package_parents[entry] = (_above(packages, entry) if _name_stat(entry) is not None else
                                       inside_packages(up) if up != entry else False)
         return package_parents[entry]
-    for entry in denied:
-        # Both directions mean equal; exactly one means strictly inside, in either direction.
-        if home and _above(home, entry) != _above(entry, home):
-            problem("codex_home", f"{pv['codex_home']} overlaps {entry}, which workers may not read", entry, "overlaps",
-                    value=pv["codex_home"], path=entry, place="denied")
+    f.home_denied("codex_home")
     # These run fences must also refuse an unusable program at save time. In particular, a packages
     # symlink must not grant access to a desk or another provider's login. Keep the home rules above:
     # providers may share a home, but may not run a program from inside one.
-    program_denied = []
-    if root:
-        repos = [r for _, r in lane_repos(s) if r.startswith("/")]
-        program_denied += [str(root), str(desks_file().parent),
-                           *(d for d in other_desks(root) if not any(_above(d, r) for r in repos)),
-                           *holding_desks_parts(root, repos)]
-    for n, provider in connected_providers(s).items():
-        if not isinstance(provider, dict):
-            continue
-        if kind := adapter_kind(provider):
-            at = provider.get(kind["home_field"])
-        elif isinstance(provider.get("config_dir", ""), str):
-            at = str(claude_home(Path(root or "/") / ".hansa", n, provider))
-        else:
-            at = None
-        if isinstance(at, str) and at.startswith("/"):
-            program_denied.append(at)
+    program_denied = f.program_denied()
     for field in ("codex_path", "ca_file"):
         if field not in paths:
             continue
-        for entry in dict.fromkeys([*denied, *([pv["codex_home"]] if home else []),
-                                    *(program_denied if field == "codex_path" else [])]):
-            if _above(entry, paths[field]):
-                problem(field, f"{pv[field]} is inside or equals {entry}, which workers may not read", entry, "inside_denied",
-                        value=pv[field], path=entry)
-            elif field == "codex_path" and packaged and _overlaps(entry, packages):
+
+        def packages_overlap(entry, field=field):
+            if field == "codex_path" and packaged and _overlaps(entry, packages):
                 problem(field, f"{pv[field]}'s packages folder overlaps {entry}, which workers may not read", entry, "overlaps",
                         value=pv[field], path=entry, place="denied")
+        f.inside(field, [*f.denied, *([pv["codex_home"]] if home else []),
+                         *(program_denied if field == "codex_path" else [])], also=packages_overlap)
         if field == "codex_path":
             # The adapter opens only packages for a program resolving there. Every other built-in stays
             # closed, including a different secret reached by a packages symlink.
-            for entry in [os.path.join(own, ".claude"), *(os.path.join(own, n) for n in home_secrets())]:
-                if packaged and package_scope and entry == os.path.join(own, ".codex"):
-                    continue
-                if (builtin_above(entry, program) if executable else _above(entry, program)):
-                    problem(field, f"{pv[field]} is inside or equals {entry}, which workers may not read", entry, "inside_denied",
-                            value=pv[field], path=entry)
-                elif packaged and ((builtin_above(entry, packages) or inside_packages(entry)) if executable
-                                   else _overlaps(entry, packages)):
-                    problem(field, f"{pv[field]}'s packages folder overlaps {entry}, which workers may not read", entry, "overlaps",
-                            value=pv[field], path=entry, place="denied")
-    return problems
+            def builtin_packages(entry, executable):
+                if packaged and ((_builtin_above(entry, packages) or inside_packages(entry)) if executable
+                                 else _overlaps(entry, packages)):
+                    problem("codex_path", f"{pv['codex_path']}'s packages folder overlaps {entry}, which workers may not read",
+                            entry, "overlaps", value=pv["codex_path"], path=entry, place="denied")
+            f.builtins("codex_path", skip=lambda entry: packaged and package_scope and entry == os.path.join(own, ".codex"),
+                       also=builtin_packages)
+    return f.problems
+
+
+@_one_look
+def antigravity_problems(name: str, pv: dict, s: dict, root=None) -> list:
+    """Settings fences for an Antigravity run (contrib/antigravity): the fences the adapter kinds share
+    (_AdapterFences) on antigravity_path and antigravity_home, with the account's ~/.gemini, where agy keeps its
+    own sign-in, in the place of Codex's ~/.codex, and no exception like Codex's packages."""
+    f = _AdapterFences(name, pv, s, root, "antigravity")
+    f.full_paths(("antigravity_path", "antigravity_home"))
+    f.home("antigravity_home", ".gemini", "the account's Gemini folder, where agy keeps its own sign-in",
+           "account_gemini")
+    f.home_denied("antigravity_home")
+    if "antigravity_path" in f.paths:
+        home = f.paths.get("antigravity_home")
+        f.inside("antigravity_path", [*f.denied, *([pv["antigravity_home"]] if home else []), *f.program_denied()])
+        f.builtins("antigravity_path")
+    return f.problems
 
 
 @_once
@@ -4545,4 +4628,20 @@ def codex_suggestion(s: dict, root=None, env=None) -> dict:
         problems = [p for p in codex_problems("", pv, s, root) if p.detail["values"]["field"] == "codex_path"]
         if problems:
             suggestion.update(codex_path="", found=found, problem=problems[0].detail)
+    return suggestion
+
+
+@_one_look
+def antigravity_suggestion(s: dict, root=None, env=None) -> dict:
+    """Draft paths on the server, as codex_suggestion: agy as hansa finds it (HANSA_ANTIGRAVITY_BIN first), and a
+    folder for workers under the account's home, without reading a sign-in, running agy or creating the folder. A
+    program or folder that saving would refuse is left out ('') with the refusal (problem, home_problem)."""
+    found = program("agy", env)
+    suggestion = {"antigravity_path": found, "antigravity_home": os.path.join(account_home(), "antigravity-home")}
+    pv = {**ANTIGRAVITY_FIELDS, "antigravity_path": found or "/", "antigravity_home": suggestion["antigravity_home"]}
+    problems = antigravity_problems("", pv, s, root)
+    if found and (refused := [p for p in problems if p.detail["values"]["field"] == "antigravity_path"]):
+        suggestion.update(antigravity_path="", found=found, problem=refused[0].detail)
+    if refused := [p for p in problems if p.detail["values"]["field"] == "antigravity_home"]:
+        suggestion.update(antigravity_home="", home_problem=refused[0].detail)
     return suggestion
