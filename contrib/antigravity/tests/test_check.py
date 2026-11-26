@@ -56,7 +56,7 @@ class Check(Scratch):
         [first, second] = self.calls("srt")
         self.assertEqual(first["settings"], second["settings"])
         box = first["settings"]
-        folder = os.path.dirname(self.calls("agy")[0]["cwd"])
+        folder = self.calls("agy")[0]["cwd"]  # the empty working folder: the check's only writable place
         want = {"allowedDomains": list(shim.AGY_HOSTS), "deniedDomains": []}
         if sys.platform == "darwin":
             want["allowLocalBinding"] = True

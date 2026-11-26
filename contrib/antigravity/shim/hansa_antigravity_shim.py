@@ -744,21 +744,53 @@ def login_failure(said: str, home: str, agy: str) -> dict:
     return {"result": f"Not logged in (Antigravity: {said}); {hint}", "login_hint": hint}
 
 
-def classify(words: str, stderr: str = "", home: str = "", agy: str = "agy", reset=None) -> dict:
+# A line of stderr that states an error: agy's own `error: …` / `Error: …`, and its refusal of a model selection
+# (measured with and without `error: `)
+ERROR_LINE = re.compile(r"^\s*(?:error|Error|ERROR)\s*:|^\s*invalid model selection\b")
+ATTEMPT_LINE = re.compile(r"^\s*API error \(attempt \d+\)\s*:", re.I)  # a retried request's failure
+
+
+def final_error(result_ev, stderr: str) -> str:
+    """What the kind of a failure is told from: the run's final error alone. The result event's error when there is
+    one, with the AGY_ERROR: line (agy prints one, as a turn ends on a model or API error); else that line; else the
+    last line of stderr that states an error; else the last `API error (attempt N): …` line. '' when none. What agy
+    wrote before it (a retried attempt, a model's or a command's words) decides nothing."""
+    err = (result_ev or {}).get("error") if isinstance(result_ev, dict) else None
+    if isinstance(err, dict):
+        err = err.get("message") or err.get("short_error") or json.dumps(err)
+    line = agy_error(stderr)
+    parts = [str(err).strip()] if err and str(err).strip() else []
+    if line:
+        parts.append(json.dumps(line))
+    if parts:
+        return "\n".join(parts)
+    lines = stderr.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        if ERROR_LINE.match(lines[i]):
+            # an unknown model's sentence is followed by its list; nothing after the sentence counts
+            return lines[i]
+    for line in reversed(lines):
+        if ATTEMPT_LINE.match(line):
+            return line
+    return ""
+
+
+def classify(words: str, stderr: str = "", home: str = "", agy: str = "agy", reset=None, result=None) -> dict:
     """agy's failure as hansa reads Claude Code's: the fields of an error answer ("result", maybe "api_error_status",
     "stop_reason", "login_hint"), worded as the Codex shim words the same kind, so that hansa's unusable_reason,
-    network_reason, safety_stopped and reset_time class it as they would Claude's. `words`: agy's own (error_words);
-    the kind is told from them and all of stderr. `reset`: called for a usage limit, the Unix time it resets or
-    None."""
+    network_reason, safety_stopped and reset_time class it as they would Claude's. `words`: agy's own (error_words),
+    shown; the kind is told from the final error alone (final_error, of `result`, agy's result event, and stderr),
+    a lost sign-in first, so that "authentication failed or timed out" is no timeout. `reset`: called for a usage
+    limit, the Unix time it resets or None."""
     words = str(words or "")
     said = one_line(words) or "no message"
+    whole = final_error(result, stderr)
     err = agy_error(stderr)
-    status = str(err.get("status") or "")
-    whole = "\n".join([words, stderr, json.dumps(err) if err else ""])
-    if m := SAFETY_TEXT.search(whole):
-        return {"result": SAFETY_SAID.format(m.group(0)), "stop_reason": "content_filter"}
+    status = str(err.get("status") or "") if whole else ""
     if LOGIN_TEXT.search(whole) or status in LOGIN_STATUSES:
         return login_failure(said, home, agy)
+    if m := SAFETY_TEXT.search(whole):
+        return {"result": SAFETY_SAID.format(m.group(0)), "stop_reason": "content_filter"}
     if m := ELIGIBILITY_TEXT.search(whole):
         url = m.group(1)
         host = re.sub(r"^\w+://", "", url).split("/")[0].split(":")[0]
@@ -868,19 +900,26 @@ def usage_group(model: str) -> str:
 
 
 def unix_time(text) -> int:
-    """An RFC 3339 time as a Unix time; 0 for one in 1970 (agy's "none") or one that cannot be read."""
+    """An RFC 3339 time as a Unix time; 0 for one in 1970 (agy's "none") or one that cannot be read or held (a
+    year 1 or 9999 with an offset is out of the range of Python's dates): whatever is given, it never raises."""
     try:
         t = datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
-    except ValueError:
+        return int(t) if datetime.fromtimestamp(t, timezone.utc).year > 1970 else 0
+    except (ValueError, OverflowError, OSError, TypeError):
         return 0
-    return int(t) if datetime.fromtimestamp(t, timezone.utc).year > 1970 else 0
+
+
+def usage_ok(code, usage) -> bool:
+    """Whether the quota command answered: exit 0 and a JSON object whose status is SUCCESS."""
+    return code == 0 and isinstance(usage, dict) and usage.get("status") == "SUCCESS"
 
 
 def quota_left(usage: dict, model: str):
     """(whether the model's group has a bucket with nothing remaining, the latest reset of those that is not in
     1970 or None), from the quota command's answer. (False, None) when the group is not there."""
     group = usage_group(model)
-    data = ((usage or {}).get("command") or {}).get("data") or {}
+    command = usage.get("command") if isinstance(usage, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
     groups = data.get("groups") if isinstance(data, dict) else None
     empty, resets = False, []
     for g in groups if isinstance(groups, list) else []:
@@ -1112,11 +1151,10 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
                 out.write(Path(env["CLAUDE_ENV_FILE"]).read_bytes())
         except OSError as e:
             return failed(f"the lane's env could not be read: {e}")
-    sfile = os.path.join(mine, "srt.json")
     try:
-        fd = os.open(sfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(box_srt, out, indent=1)
+        # outside the run's writes: the quota command after the run reads it again (settings_file)
+        sfile = settings_file(box_srt, tmp)
+        files.callback(shutil.rmtree, os.path.dirname(sfile), ignore_errors=True)
         # the task: the standing instructions, a blank line, then hansa's stdin (agy has no documented way to
         # append to its system prompt in this mode)
         task = files.enter_context(tempfile.TemporaryFile(dir=mine))
@@ -1266,10 +1304,33 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
 
     def reset():  # the quota command, in the run's own sandbox: when the model's group has quota again
         got = agy_call(srt, sfile, home, agy, USAGE_ARGS, agy_env(env, home, tmp, zsh_prefix), wt)
-        return quota_left(json_answer(got[1]) or {}, model_name)[1] if got[0] == 0 else None
-    kind = classify(words, stderr, home, agy, reset)
+        usage = json_answer(got[1])
+        return quota_left(usage, model_name)[1] if usage_ok(got[0], usage) else None
+    kind = classify(words, stderr, home, agy, reset, res)
     return emit(conversation_gone(answer("error_during_execution", kind.pop("result"), sid, turns, model_name,
                                          usage, **kind, **extra())))
+
+
+def settings_file(settings: dict, near: str) -> str:
+    """srt's settings written to a new folder of their own (mode 700, the file 600), in the first of the folder
+    above `near`, /tmp and this process's temporary folder that no allowWrite entry of `settings` covers, as given
+    or with links resolved: what runs in srt cannot rewrite what a later call of srt reads. Raises OSError when
+    there is no such folder."""
+    grants = both(settings.get("filesystem", {}).get("allowWrite") or [])
+    for d in dict.fromkeys([os.path.dirname(os.path.abspath(near).rstrip("/")), "/tmp", tempfile.gettempdir()]):
+        if not d or not os.path.isdir(d) or any(under(x, g) for x in both([d]) for g in grants):
+            continue
+        try:
+            folder = tempfile.mkdtemp(prefix="agy-srt-", dir=d)
+        except OSError:
+            continue
+        path = os.path.join(folder, "srt.json")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(settings, out, indent=1)
+        return path
+    raise OSError(f"no folder outside the sandbox's writes for srt's settings (tried the one above {near}, /tmp "
+                  "and the temporary folder)")
 
 
 # ---- the provider check ---------------------------------------------------------------------------------------
@@ -1358,46 +1419,48 @@ def run_check(argv: list, env: dict) -> int:
     tmp = env.get("TMPDIR") or tempfile.gettempdir()
     try:
         mine = os.path.realpath(tempfile.mkdtemp(prefix="agy-check-", dir=tmp))
-        folder = os.path.join(mine, "work")  # empty: the settings and the zsh prefix are beside it
+        # the working folder, empty, and the check's only writable place in it; srt's settings beside it, where
+        # the first agy call cannot rewrite what the second runs under
+        folder = os.path.join(mine, "work")
         os.mkdir(folder)
         for n in HOME_WRITE:
             Path(home, n).mkdir(parents=True, exist_ok=True)
-        sfile = os.path.join(mine, "srt.json")
-        fd = os.open(sfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(check_settings(mine, home, deny_read), out, indent=1)
+        sfile = settings_file(check_settings(folder, home, deny_read), folder)
     except OSError as e:
         return failed(str(e))
     opened = home_read_open(deny_read, home)[1]
     if opened:
         sys.stderr.write(f"{SHIM}left out of srt's denyRead for this check, as the workers' home or inside it: "
                          f"{', '.join(opened)}\n")
-    cenv = agy_env(env, home, mine, os.path.join(mine, "zsh"))
+    cenv = agy_env(env, home, folder, os.path.join(folder, "zsh"))
     for k in (*HANSA_VARS, *GIT_ID_VARS):  # nothing of a task's: no task runs
         cenv.pop(k, None)
 
-    def failure(code, out, err):
-        words = error_words(json_answer(out) or {}, err, out.splitlines()) or f"agy ended (exit {code})"
+    def failure(code, out, err, what=""):
+        said = json_answer(out)
+        if what:  # exit 0, an answer of another status: its own error, else the status; not stray stderr lines
+            words = error_words(said, "", []) or what
+        else:
+            words = error_words(said or {}, err, [] if said else out.splitlines()) or f"agy ended (exit {code})"
         if code is None and not Call.stopped:
             words = f"agy did not answer within {CALL_TIMEOUT} s: {words}"
-        kind = classify(words, err, home, agy)
+        kind = classify(words, err, home, agy, result=said)
         return done(answer("error_during_execution", kind.pop("result"), sid, model=model, **kind))
 
     code, out, err = agy_call(srt, sfile, home, agy, USAGE_ARGS, cenv, folder)
-    usage = json_answer(out) if code == 0 else None
-    if code != 0 or Call.stopped:
-        return failure(code, out, err)
-    forget_conversation(home, str((usage or {}).get("conversation_id") or ""))
-    if usage is None or str(usage.get("status") or "SUCCESS") != "SUCCESS":
-        sys.stderr.write(f"{SHIM}the quota command's answer could not be read; quota not looked at\n")
-    else:
-        empty, when = quota_left(usage, model)
-        if empty:
-            group = usage_group(model)
-            said = f"the quota of {group} is used up" + (f", until {datetime.fromtimestamp(when, timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
-                                                          if when else "")
-            return done(answer("error_during_execution", f"API Error: 429 usage limit reached (Antigravity: {said})"
-                               + (f" · resets_at: {when}" if when else ""), sid, model=model, api_error_status=429))
+    usage = json_answer(out)
+    if isinstance(usage, dict):
+        forget_conversation(home, str(usage.get("conversation_id") or ""))
+    if not usage_ok(code, usage) or Call.stopped:  # exit 0 with another status, or no answer: it failed
+        status = usage.get("status") if isinstance(usage, dict) else None
+        return failure(code, out, err, f"agy's quota command answered with status {status} (exit {code})"
+                       if code == 0 else "")
+    empty, when = quota_left(usage, model)
+    if empty:
+        until = f", until {datetime.fromtimestamp(when, timezone.utc):%Y-%m-%dT%H:%M:%SZ}" if when else ""
+        said = f"the quota of {usage_group(model)} is used up{until}"
+        return done(answer("error_during_execution", f"API Error: 429 usage limit reached (Antigravity: {said})"
+                           + (f" · resets_at: {when}" if when else ""), sid, model=model, api_error_status=429))
     if model:
         code, out, err = agy_call(srt, sfile, home, agy, ("models",), cenv, folder)
         if code != 0 or Call.stopped:

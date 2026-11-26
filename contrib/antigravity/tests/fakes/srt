@@ -20,7 +20,8 @@ def fake_folder():
 
 
 folder = fake_folder()
-record = {"pid": os.getpid(), "settings": json.load(open(argv[1])), "command": argv[3:], "env": dict(os.environ),
+record = {"pid": os.getpid(), "settings": json.load(open(argv[1])), "settings_file": argv[1], "command": argv[3:],
+          "env": dict(os.environ),
           "cwd": os.getcwd()}
 with open(os.path.join(folder, "srt-calls.jsonl"), "a") as f:
     f.write(json.dumps(record) + "\n")
