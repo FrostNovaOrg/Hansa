@@ -22,7 +22,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
-from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model_name_ok, Desk, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
+from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model_name_ok, Desk, adapter_kind, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
                    LANE_FIELD_SPECS, LANE_MERGE_BATCH, TARGET_FIELD_SPECS, WATCH_TIMEOUT_MIN,
                    lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
@@ -2324,7 +2324,7 @@ def cmd_ping(a):
     providers = connected_providers(desk.settings())
     names = [a.provider] if a.provider else sorted(providers)
     # the program the recorded hansa serve start runs its workers through, which need not be this shell's
-    uses_claude = any((providers.get(n) or {}).get("kind") != "codex" for n in names)
+    uses_claude = any(not adapter_kind(providers.get(n)) for n in names)
     served, mine = (up.recorded_program(desk), program("claude")) if uses_claude else ("", "")
     if served and served != mine:
         print(f"pinging with {served}, the program the recorded hansa serve start uses; "
@@ -2340,7 +2340,7 @@ def cmd_ping(a):
             plan = (desk.provider_state().get(n) or {}).get("credit_plan")
             print(f"{n}: its credit rest stays; it waits for the principal to confirm "
                   + ("an upgraded plan" if plan else "a top-up") + " on the page"
-                  + ("" if providers[n]["kind"] == "codex" else " or save a new key"))
+                  + ("" if adapter_kind(providers[n]) else " or save a new key"))
 
 
 LOCK_WAIT = 2.0  # seconds hansa serve waits for serve.lock before it says another server holds it
@@ -2806,8 +2806,8 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
     s = desk.settings()
     co = s["coordinator"]
     p = provider_entry(s, co["provider"])
-    if p["kind"] == "codex":  # also refuse a hand-edited file before preparing a Claude Code session
-        raise SystemExit(f"hansa: coordinator provider {co['provider']} is codex; the coordinator's session is Claude Code")
+    if adapter_kind(p):  # also refuse a hand-edited file before preparing a Claude Code session
+        raise SystemExit(f"hansa: coordinator provider {co['provider']} is {p['kind']}; the coordinator's session is Claude Code")
     helpers_model = s.get("helpers_model") or ""
     if helpers_model and not model_name_ok(helpers_model):
         raise SystemExit(f"hansa: the helpers' model {helpers_model!r} is not a model name (letters, digits and "

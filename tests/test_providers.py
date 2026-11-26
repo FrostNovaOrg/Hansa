@@ -1,5 +1,6 @@
 """The tests of providers, rests and pings (provider rests, quota probes, credit, keys, provider checks and restarts), moved out of tests/test_hansa.py's DeskTest."""
 import contextlib
+import copy
 import errno
 import io
 import json
@@ -5480,3 +5481,161 @@ class ProviderTest(DeskCase):
         self.assertEqual(len(delivered), 1)
         self.assertIn("srt could not run", delivered[0])
 
+
+
+class AdapterKindTableTest(DeskCase):
+    """hansa/desk.py's ADAPTER_KINDS: what desk.py knows of an adapter kind comes from its entry. A made-up kind,
+    added for the length of a test, gets each of codex's treatments; the old code, which tested the name, did not."""
+
+    def fake_problems(self, name, pv, s, root=None):
+        self.asked.append(name)
+        return [f"provider {name}: fake_mode cannot be marked"] if pv.get("fake_mode") == "marked" else []
+
+    def fake_kind(self):
+        """Adds kind fake to the table until the test ends: fake_home (required, its sign-in folder) and fake_mode
+        (optional, default quiet), lane env names HANSA_FAKE_ closed, program fakeprog found through HANSA_FAKE_BIN."""
+        from hansa import desk as desk_module
+        self.asked = []
+        entry = {"fields": {"fake_home": None, "fake_mode": "quiet"}, "problems": self.fake_problems,
+                 "env_prefix": "HANSA_FAKE_", "home_field": "fake_home", "home_label": "Fake home",
+                 "program": "fakeprog", "program_env": "HANSA_FAKE_BIN",
+                 "suggestion": lambda s, root=None: {"fake_home": "/suggested/fake-home"}}
+        patch = unittest.mock.patch.dict(desk_module.ADAPTER_KINDS, {"fake": entry})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return entry
+
+    def with_fake(self, **fields):
+        s = self.desk.settings()
+        s["providers"]["fx"] = {"kind": "fake", "model": "fake-model", "effort": "",
+                                "fake_home": str(self.tmp / "fake-home"), **fields}
+        return s
+
+    def problems(self, s):
+        return [str(p) for p in validate(s, self.desk.root)]
+
+    def test_every_adapter_kind_is_a_provider_kind_after_the_built_in_ones(self):
+        from hansa.desk import ADAPTER_KINDS, BUILT_IN_KINDS, PROVIDER_KINDS, provider_kinds
+        self.assertEqual(PROVIDER_KINDS, ("subscription", "compatible", "codex"))
+        for kind in ADAPTER_KINDS:
+            self.assertIn(kind, PROVIDER_KINDS)
+            self.assertNotIn(kind, BUILT_IN_KINDS)
+        self.assertEqual(provider_kinds(), PROVIDER_KINDS)
+        self.fake_kind()
+        self.assertEqual(provider_kinds(), ("subscription", "compatible", "codex", "fake"))
+
+    def test_loading_fills_the_kinds_optional_defaults(self):
+        self.fake_kind()
+        write_json(self.desk.settings_path, self.with_fake())
+        p = Desk(self.desk.root).settings()["providers"]["fx"]
+        self.assertEqual((p["fake_mode"], p["fake_home"]), ("quiet", str(self.tmp / "fake-home")))
+        self.assertEqual(self.problems(self.with_fake()), [])
+
+    def test_a_field_the_kind_does_not_know_is_refused(self):
+        self.fake_kind()
+        self.assertEqual(self.problems(self.with_fake(base_url="https://example.test")),
+                         ["provider fx: unknown field(s): base_url"])
+
+    def test_the_kinds_own_check_is_asked(self):
+        self.fake_kind()
+        self.assertEqual(self.problems(self.with_fake(fake_mode="marked")), ["provider fx: fake_mode cannot be marked"])
+        self.assertIn("fx", self.asked)
+
+    def test_the_kind_cannot_be_the_coordinators_provider(self):
+        self.fake_kind()
+        s = self.with_fake()
+        s["coordinator"]["provider"] = "fx"
+        self.assertEqual(self.problems(s), ["coordinator: provider fx is fake; the coordinator's session is Claude Code"])
+        write_json(self.desk.settings_path, s)
+        with self.assertRaises(SystemExit) as e:
+            cli.coordinator_desk(Desk(self.desk.root), 0, talk=False)
+        self.assertEqual(str(e.exception), "hansa: coordinator provider fx is fake; the coordinator's session is Claude Code")
+
+    def test_a_lane_cannot_set_the_kinds_environment_names(self):
+        from hansa.desk import env_problems
+        self.fake_kind()
+        self.assertEqual(env_problems({"HANSA_FAKE_HOME": "/x", "HANSA_FAKEX": "y"}),
+                         [("HANSA_FAKE_HOME", "is set from the provider, not the lane")])
+        s = self.with_fake()
+        s["lanes"]["a"]["env"] = {"HANSA_FAKE_MODE": "loud"}
+        self.assertEqual(self.problems(s), ["lane a: env HANSA_FAKE_MODE is set from the provider, not the lane"])
+
+    def test_the_kind_has_no_key(self):
+        self.fake_kind()
+        s = self.desk.settings()
+        s["providers"]["fx"] = {"kind": "compatible", "model": "fake-model", "effort": "",
+                                "base_url": "https://api.example.test"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.desk.write_key("fx", "sk-fixture-earlier-key")
+        self.assertTrue(self.desk.has_key("fx"))
+        self.assertEqual(self.desk.save_settings(self.with_fake()), [])
+        self.assertFalse(self.desk.has_key("fx"))  # the key saved while it was compatible is cleared
+        with self.assertRaises(ValueError) as e:
+            self.desk.write_key("fx", "sk-fixture-new-key")
+        self.assertEqual(str(e.exception), "provider fx: fake has no key")
+        self.assertFalse(self.desk.has_key("fx"))
+
+    def test_the_kinds_sign_in_folder_is_kept_from_workers_and_off_write_lists(self):
+        self.fake_kind()
+        home = self.tmp / "fake-home"
+        s = self.with_fake()
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assertIn({"provider": "fx", "path": str(home)}, public_settings(self.desk)["codex_homes_no_read"])
+        s["lanes"]["a"]["write"] = [str(home / "cache")]
+        self.assertEqual(self.problems(s), [f"lane a: write cannot include {home / 'cache'}: it would open {home}, "
+                                            "provider fx's Fake home, which workers may not read"])
+        # a Codex program may not be run from inside it, as from another provider's Codex home
+        s = self.with_fake()
+        s["providers"]["codex"] = {"kind": "codex", "model": "gpt-example", "effort": "",
+                                   "codex_path": str(home / "bin" / "codex"), "codex_home": str(self.tmp / "codex-login")}
+        refused = [p for p in self.problems(s) if p.startswith("provider codex: codex_path")]
+        self.assertTrue(refused and str(home) in refused[0], refused)
+
+    def test_the_page_gets_the_kinds_defaults_and_suggestion_and_its_program_is_found_by_its_setting(self):
+        from hansa.desk import program_candidates
+        self.fake_kind()
+        public = public_settings(self.desk)
+        self.assertEqual(public["settings_defaults"]["fake"], {"fake_mode": "quiet"})
+        self.assertIn("codex", public["settings_defaults"])
+        self.assertEqual(public["fake_suggestion"], {"fake_home": "/suggested/fake-home"})
+        self.assertIn("codex_suggestion", public)
+        self.assertEqual(program_candidates("fakeprog", {"PATH": "", "HANSA_FAKE_BIN": "/given/fakeprog"})[0],
+                         "/given/fakeprog")
+
+    def test_kind_codex_keeps_each_treatment(self):
+        from hansa.desk import env_problems, program_candidates
+        self.fake_kind()  # another adapter kind in the table changes nothing for codex
+        s = self.desk.settings()
+        home = self.tmp / "codex-login"
+        s["providers"]["codex"] = {"kind": "codex", "model": "gpt-example", "effort": "",
+                                   "codex_path": str(self.tmp / "tools" / "codex"), "codex_home": str(home)}
+        write_json(self.desk.settings_path, s)
+        loaded = Desk(self.desk.root).settings()["providers"]["codex"]
+        self.assertEqual((loaded["ca_file"], loaded["web_search"]), ("", "disabled"))
+        self.assertEqual(self.problems(s), [])
+        bad = copy.deepcopy(s)
+        bad["providers"]["codex"]["base_url"] = ""
+        self.assertEqual(self.problems(bad), ["provider codex: unknown field(s): base_url"])
+        bad = copy.deepcopy(s)
+        bad["providers"]["codex"]["web_search"] = "sometimes"
+        self.assertTrue(any(p.startswith("provider codex: web_search") for p in self.problems(bad)))
+        bad = copy.deepcopy(s)
+        bad["coordinator"]["provider"] = "codex"
+        self.assertEqual(self.problems(bad),
+                         ["coordinator: provider codex is codex; the coordinator's session is Claude Code"])
+        self.assertEqual(env_problems({"HANSA_CODEX_BIN": "/x"}), [("HANSA_CODEX_BIN", "is set from the provider, not the lane")])
+        self.assertEqual(self.desk.save_settings(s), [])
+        with self.assertRaises(ValueError) as e:
+            self.desk.write_key("codex", "sk-fixture-codex-key")
+        self.assertEqual(str(e.exception), "provider codex: codex has no key")
+        self.assertIn({"provider": "codex", "path": str(home)}, public_settings(self.desk)["codex_homes_no_read"])
+        bad = copy.deepcopy(s)
+        bad["lanes"]["a"]["write"] = [str(home / "cache")]
+        self.assertEqual(self.problems(bad), [f"lane a: write cannot include {home / 'cache'}: it would open {home}, "
+                                              "provider codex's Codex home, which workers may not read"])
+        self.assertEqual(program_candidates("codex", {"PATH": "", "HANSA_CODEX_BIN": "/given/codex"})[0], "/given/codex")
+
+    def test_an_unknown_kind_is_refused_with_the_same_words(self):
+        s = self.desk.settings()
+        s["providers"]["odd"] = {"kind": "odd", "model": "m", "effort": ""}
+        self.assertIn("provider odd: kind must be 'subscription', 'compatible', 'codex'", self.problems(s))

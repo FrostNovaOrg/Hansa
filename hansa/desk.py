@@ -191,11 +191,43 @@ MAC_SECRETS = (
     "Library/Application Support/com.vercel.cli", "Library/Application Support/pypoetry/auth.toml",
     "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev",
     "Library/Application Support/com.nssurge.surge-mac", "Library/Application Support/clash-verge")
-PROVIDER_KINDS = ("subscription", "compatible", "codex")
+BUILT_IN_KINDS = ("subscription", "compatible")  # the kinds whose runs are Claude Code itself
 # None marks a required Codex field. Optional defaults are copied when settings are loaded or saved.
 CODEX_FIELDS = {"codex_path": None, "codex_home": None, "ca_file": "", "web_search": "disabled",
                 "disabled_features": ["apps", "plugins", "browser_use", "computer_use", "image_generation",
                                       "multi_agent", "hooks"]}
+# The adapter kinds: a provider of one runs a program in place of claude. Every adapter kind has no key (save_key
+# refuses one, a saved one is cleared when the entry becomes the kind) and cannot be the coordinator's provider.
+# An entry: fields, its fields and their defaults (None: required); problems(name, pv, s, root), the kind's own
+# checks of its fields; env_prefix, the names a lane's env may not set; home_field, the field naming its sign-in
+# folder, which workers are kept from and no write list may open; home_label, that folder's name in a message;
+# program and program_env, its program (program_candidates: program_env first) and the payload's suggestion
+# (suggestion(s, root), sent as <kind>_suggestion).
+ADAPTER_KINDS = {
+    "codex": {"fields": CODEX_FIELDS,
+              "problems": lambda name, pv, s, root=None: codex_problems(name, pv, s, root),
+              "env_prefix": "HANSA_CODEX_", "home_field": "codex_home", "home_label": "Codex home",
+              "program": "codex", "program_env": "HANSA_CODEX_BIN",
+              "suggestion": lambda s, root=None: codex_suggestion(s, root)},
+}
+
+
+def provider_kinds() -> tuple:
+    """The kinds a provider may be: the built-in ones, then the adapter kinds (ADAPTER_KINDS), in that order."""
+    return (*BUILT_IN_KINDS, *ADAPTER_KINDS)
+
+
+def adapter_kind(p):
+    """The ADAPTER_KINDS entry of a provider entry's kind; None for a built-in or unknown kind, or not an entry."""
+    return ADAPTER_KINDS.get(p.get("kind")) if isinstance(p, dict) and isinstance(p.get("kind"), str) else None
+
+
+def adapter_program(name: str):
+    """The ADAPTER_KINDS entry whose program is this one; None when no adapter kind runs it."""
+    return next((e for e in ADAPTER_KINDS.values() if e.get("program") == name), None)
+
+
+PROVIDER_KINDS = provider_kinds()
 EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 HELPERS = Path(__file__).with_name("agents")  # the coordinator's shipped helper definitions
 HELPER_EFFORT_LINE = re.compile(r"^effort: (.*)$", re.MULTILINE)
@@ -273,12 +305,14 @@ def old_codex_provider(p: dict) -> bool:
 
 
 def codex_homes_no_read(s: dict) -> list:
-    """The homes of the settings' Codex providers, which every run is kept from (worker_read_denials) but the
-    Codex run of that provider: [{"provider": name, "path": the home as set, ~ for the account's home folder}]."""
+    """The sign-in folders (home_field) of the settings' adapter providers (ADAPTER_KINDS), Codex's homes, which
+    every run is kept from (worker_read_denials) but the run of that provider:
+    [{"provider": name, "path": the home as set, ~ for the account's home folder}]."""
     home = account_home().rstrip("/")
     out = []
     for name, pv in sorted((s.get("providers") or {}).items()):
-        at = pv.get("codex_home") if isinstance(pv, dict) and pv.get("kind") == "codex" else None
+        kind = adapter_kind(pv)
+        at = pv.get(kind["home_field"]) if kind else None
         if isinstance(at, str) and at.startswith("/"):
             if home and (at == home or at.startswith(home + "/")):
                 at = "~" + at[len(home):]
@@ -1002,8 +1036,8 @@ def current_settings(settings: dict) -> dict:
     for p in (s.get("providers", {}).values() if isinstance(s.get("providers"), dict) else ()):
         if isinstance(p, dict):
             p.pop("rest_minutes", None)
-            if p.get("kind") == "codex":
-                for field, default in CODEX_FIELDS.items():
+            if kind := adapter_kind(p):
+                for field, default in kind["fields"].items():
                     if default is not None:
                         p.setdefault(field, copy.deepcopy(default))
     for lane in (s.get("lanes", {}).values() if isinstance(s.get("lanes"), dict) else ()):
@@ -1197,21 +1231,22 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
         if "connection" in pv:
             p += connection_problems(name, pv, provs, before)
             continue
-        fields = set(CODEX_FIELDS) if pv.get("kind") == "codex" else {"config_dir", "base_url"}
+        kind = adapter_kind(pv)
+        fields = set(kind["fields"]) if kind else {"config_dir", "base_url"}
         extra = set(pv) - {"kind", "model", "effort", "note", "key", "api_key", "token"} - fields
         if extra:
             p.append(rule(f"{at}: unknown field(s): {', '.join(sorted(extra))}", "providers", "unknown_fields",
                           provider=name, fields=sorted(extra)))
-        if pv.get("kind") not in PROVIDER_KINDS:
-            p.append(rule(f"{at}: kind must be " + ", ".join(repr(k) for k in PROVIDER_KINDS),
+        if pv.get("kind") not in provider_kinds():
+            p.append(rule(f"{at}: kind must be " + ", ".join(repr(k) for k in provider_kinds()),
                           "kind", "kind", provider=name))
         if not isinstance(pv.get("model"), str) or not pv.get("model", "").strip():
             p.append(rule(f"{at}: model is required", "model", "required", provider=name))
         if pv.get("effort", "") not in EFFORTS:
             p.append(rule(f"{at}: effort must be one of {', '.join(e or '(blank)' for e in EFFORTS)}", "effort", "effort",
                           provider=name, choices=[e for e in EFFORTS if e]))
-        if pv.get("kind") == "codex":
-            p += codex_problems(name, pv, s, root)
+        if kind:
+            p += kind["problems"](name, pv, s, root)
             continue
         url = pv.get("base_url", "")
         if pv.get("kind") == "compatible" and url and not str(url).startswith(("https://", "http://")):
@@ -1320,8 +1355,9 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
     else:
         if co.get("provider") not in provs:
             p.append(rule("coordinator: unknown provider", "provider", "provider", scope="coordinator"))
-        elif isinstance(provider_entry(s, co["provider"]), dict) and provider_entry(s, co["provider"]).get("kind") == "codex":
-            p.append(rule(f"coordinator: provider {co['provider']} is codex; the coordinator's session is Claude Code",
+        elif adapter_kind(provider_entry(s, co["provider"])):
+            p.append(rule(f"coordinator: provider {co['provider']} is {provider_entry(s, co['provider'])['kind']}; "
+                          "the coordinator's session is Claude Code",
                           "provider", "kind", scope="coordinator", provider=co["provider"]))
         if co.get("effort", "") not in EFFORTS:
             p.append(rule("coordinator: effort is not a known level", "effort", "effort", scope="coordinator",
@@ -1385,12 +1421,12 @@ def connection_problems(name: str, pv: dict, provs: dict, before: dict | None = 
     elif "connection" in provs[c]:
         p.append(rule(f"{at}: connection names {c}, which uses {provs[c].get('connection')}'s connection itself; "
                       f"name an entry with a connection of its own (one level only)", "connection_chain", connection=c))
-    held = [f for f in CONNECTION_FIELDS if f in pv]
+    held = [f for f in connection_fields() if f in pv]
     if held:
         p.append(rule(f"{at}: {', '.join(held)} belong to the connection, which it takes from "
                       f"{c if isinstance(c, str) else 'the entry it names'}; an entry with connection holds only "
                       "model, effort and note", "connection_fields", fields=held))
-    extra = sorted(set(pv) - set(CONNECTION_OWN) - set(CONNECTION_FIELDS) - {"key", "api_key", "token"})
+    extra = sorted(set(pv) - set(CONNECTION_OWN) - set(connection_fields()) - {"key", "api_key", "token"})
     if extra:
         p.append(SettingsProblem(f"{at}: unknown field(s): {', '.join(extra)}", "field_rule", field="providers",
                                  reason="unknown_fields", provider=name, fields=extra))
@@ -1416,7 +1452,7 @@ def env_problems(env: dict, root=None) -> list:
     for k, v in env.items():
         if not isinstance(k, str) or not ENV_NAME.match(k) or not isinstance(v, str):
             p.append((k, "must be NAME=text"))
-        elif k in MANAGED_ENV or k.startswith(("ANTHROPIC_", "HANSA_CODEX_")):
+        elif k in MANAGED_ENV or k.startswith(("ANTHROPIC_", *(e["env_prefix"] for e in ADAPTER_KINDS.values()))):
             p.append((k, "is set from the provider, not the lane"))
         elif k.startswith(RUN_ENV_PREFIXES) or k in RUN_ENV_NAMES:
             p.append((k, RUN_ENV_WHY))
@@ -1690,8 +1726,8 @@ def codex_problems(name: str, pv: dict, s: dict, root=None) -> list:
     for n, provider in connected_providers(s).items():
         if not isinstance(provider, dict):
             continue
-        if provider.get("kind") == "codex":
-            at = provider.get("codex_home")
+        if kind := adapter_kind(provider):
+            at = provider.get(kind["home_field"])
         elif isinstance(provider.get("config_dir", ""), str):
             at = str(claude_home(Path(root or "/") / ".hansa", n, provider))
         else:
@@ -1912,7 +1948,12 @@ def _as_written(path: str, f: str, why: str) -> str:
 
 # What describes a provider's connection; an entry with `connection` takes these (and the key) from the entry it
 # names, and holds only CONNECTION_OWN itself.
-CONNECTION_FIELDS = ("kind", "base_url", "config_dir", *CODEX_FIELDS)
+def connection_fields() -> tuple:
+    """CONNECTION_FIELDS as the adapter kinds (ADAPTER_KINDS) now are."""
+    return tuple(dict.fromkeys(("kind", "base_url", "config_dir", *(f for e in ADAPTER_KINDS.values() for f in e["fields"]))))
+
+
+CONNECTION_FIELDS = connection_fields()
 CONNECTION_OWN = ("connection", "model", "effort", "note")
 
 
@@ -1927,7 +1968,7 @@ def provider_entry(s: dict, name: str):
     base = provs.get(p["connection"]) if isinstance(p["connection"], str) else None
     if not isinstance(base, dict) or "connection" in base or p["connection"] == name:
         return p
-    return {**{k: copy.deepcopy(v) for k, v in base.items() if k in CONNECTION_FIELDS},
+    return {**{k: copy.deepcopy(v) for k, v in base.items() if k in connection_fields()},
             **{k: p[k] for k in CONNECTION_OWN if k in p}}
 
 
@@ -2554,8 +2595,8 @@ def program_candidates(name: str, env=None) -> list:
     found = shutil.which(name, path=env.get("PATH", os.defpath))
     if name == "claude":
         return [env.get("HANSA_CLAUDE"), found, claude_standard()]
-    if name == "codex":
-        return [env.get("HANSA_CODEX_BIN"), found, os.path.join(account_home(), ".local", "bin", name)]
+    if adapter := adapter_program(name):
+        return [env.get(adapter["program_env"]), found, os.path.join(account_home(), ".local", "bin", name)]
     if name == "tmux":
         return [env.get("HANSA_TMUX"), found, "/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"]
     return [found]
@@ -2569,7 +2610,7 @@ def program(name: str, env=None) -> str:
         except RuntimeError:
             return ""
     return next((c for c in program_candidates(name, env) if c and os.access(c, os.X_OK)
-                 and (name != "codex" or os.path.isfile(c))), "")
+                 and (not adapter_program(name) or os.path.isfile(c))), "")
 
 
 def claude_bin(env=None) -> str:
@@ -2911,10 +2952,10 @@ def write_problems(paths, repo=None, root=None, providers=None, denied=(), env=N
         fenced += [(r, hit, f"{why} (desk {d})")
                    for r, hit, why in _repo_fences(settings.get("lanes"), contents=True)]
     for name, pv in (providers if isinstance(providers, dict) else {}).items():
-        if isinstance(pv, dict) and pv.get("kind") == "codex":
-            h = pv.get("codex_home")
+        if kind := adapter_kind(pv):
+            h = pv.get(kind["home_field"])
             if isinstance(h, str) and h.startswith("/"):
-                fenced.append((h, _overlaps, f"it would open {h}, provider {name}'s Codex home, "
+                fenced.append((h, _overlaps, f"it would open {h}, provider {name}'s {kind['home_label']}, "
                                              "which workers may not read"))
             continue
         if isinstance(pv, dict) and isinstance(pv.get("config_dir", ""), str) \
@@ -3885,7 +3926,7 @@ class Desk:
             from .history import record
             record(self, old, new, by, command)
             for name, provider in new["providers"].items():
-                if provider.get("kind") == "codex" and self.has_key(name):
+                if adapter_kind(provider) and self.has_key(name):
                     self._clear_key(name, by)
             if changed:
                 self.event("settings_saved", by=by, changed=changed)
@@ -4012,8 +4053,8 @@ class Desk:
         if isinstance(entry, dict) and "connection" in entry and value.strip():  # clearing an old own file stays possible
             raise ValueError(f"provider {provider}: uses the connection of {entry['connection']}, whose key it runs with; "
                              f"save the key for {entry['connection']}")
-        if (provider_entry(self.settings(), provider) or {}).get("kind") == "codex":
-            raise ValueError(f"provider {provider}: codex has no key")
+        if adapter_kind(used := provider_entry(self.settings(), provider)):
+            raise ValueError(f"provider {provider}: {used['kind']} has no key")
         f = self.key_file(provider)
         self.secrets_dir.mkdir(mode=0o700, exist_ok=True)
         os.chmod(self.secrets_dir, 0o700)
@@ -4468,8 +4509,8 @@ def public_settings(desk: Desk) -> dict:
     return {"settings": s, "settings_defaults": {"cool_minutes": DEFAULT_COOL_MINUTES,
                                                "coordinator_compact": dict(COMPACT_DEFAULTS),
                                                "coordinator_alert": dict(COORDINATOR_ALERT),
-                                               "codex": {k: copy.deepcopy(v) for k, v in CODEX_FIELDS.items()
-                                                         if v is not None}},
+                                               **{kind: {k: copy.deepcopy(v) for k, v in e["fields"].items()
+                                                         if v is not None} for kind, e in ADAPTER_KINDS.items()}},
             "alert_push": alert_push.public(desk), "alert_push_services": alert_services.public(), "alert_language_saved": "alert_language" in desk._saved_settings(),
             "keys": keys, "problems": problems, "rev": rev,
             "old_codex_providers": [n for n, p in s["providers"].items() if old_codex_provider(p)],
@@ -4483,7 +4524,7 @@ def public_settings(desk: Desk) -> dict:
                                         if n in s["providers"] and st.get("model_since") and not st.get("credit_since")},
             "deny_skipped": not_kept, "deny_stops": stops, "no_read_stop": stop_text(stops),
             "built_in_no_read": built_in_no_read(),
-            "codex_suggestion": codex_suggestion(s, desk.root),
+            **{f"{kind}_suggestion": e["suggestion"](s, desk.root) for kind, e in ADAPTER_KINDS.items()},
             "codex_homes_no_read": codex_homes_no_read(s),
             "release_unmatched": unmatched, "forbidden_except_lapsed": lapsed, "lane_warnings": lane_warnings(s), "release_last": release_last(desk),
             "alert_outside": alert_files((s.get("alert") if isinstance(s.get("alert"), dict) else {}).get("command") or "",
