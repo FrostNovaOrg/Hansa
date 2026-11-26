@@ -2,8 +2,10 @@
 """A fake `agy`: records how it was called (argv, stdin, working folder, environment), then replays a recorded
 `--output-format stream-json` stream.
 
-Its settings are in $TMPDIR/../fake.json (the adapter passes agy no variable of the tests'): "fixture", the JSONL to
-replay; the record goes to agy-record.json beside it. Fixture lines {"fake": "stderr", "text": ...} write to stderr,
+Its settings are in $TMPDIR/../fake.json, or a folder above (the adapter passes agy no variable of the tests'):
+"fixture", the JSONL to replay for a run; "usage" for the quota command (-p /usage), "models" for `agy models` (each
+called without one fails, exit 1). The record of a run goes to agy-record.json beside it; every call is added to
+agy-calls.jsonl there. Fixture lines {"fake": "stderr", "text": ...} write to stderr,
 {"fake": "stdout", "text": ...} write a line that is not JSON, {"fake": "exit", "code": n} set the exit code, and
 {"fake": "pause", "name": N} make the file paused-N beside fake.json, then wait (30 s at most) for go-N there.
 {"fake": "command", "line": L, "wait": bool} runs L with /bin/sh in a session and group of its own, as agy runs a
@@ -16,15 +18,32 @@ import subprocess
 import sys
 import time
 
-folder = os.path.dirname(os.environ["TMPDIR"].rstrip("/"))
+def fake_folder():
+    """The nearest folder above $TMPDIR that holds fake.json (a run's TMPDIR is beside it, a check's one deeper)."""
+    folder = os.path.dirname(os.environ["TMPDIR"].rstrip("/"))
+    while not os.path.exists(os.path.join(folder, "fake.json")) and os.path.dirname(folder) != folder:
+        folder = os.path.dirname(folder)
+    return folder
+
+
+folder = fake_folder()
 with open(os.path.join(folder, "fake.json")) as f:
     fake = json.load(f)
 stdin = sys.stdin.read()
-with open(os.path.join(folder, "agy-record.json"), "w") as f:
-    json.dump({"pid": os.getpid(), "argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd(), "env": dict(os.environ),
-               "stdin_tty": os.isatty(0), "stdout_tty": os.isatty(1)}, f)
+args = sys.argv[1:]
+which = "usage" if args[:2] == ["-p", "/usage"] else "models" if args[:1] == ["models"] else "fixture"
+record = {"pid": os.getpid(), "argv": args, "stdin": stdin, "cwd": os.getcwd(), "env": dict(os.environ),
+          "stdin_tty": os.isatty(0), "stdout_tty": os.isatty(1)}
+with open(os.path.join(folder, "agy-calls.jsonl"), "a") as f:
+    f.write(json.dumps(record) + "\n")
+if which == "fixture":
+    with open(os.path.join(folder, "agy-record.json"), "w") as f:
+        json.dump(record, f)
+if not fake.get(which):
+    sys.stderr.write(f"fake agy: no {which} in fake.json\n")
+    sys.exit(1)
 code = 0
-with open(fake["fixture"]) as f:
+with open(fake[which]) as f:
     lines = [x for x in f if x.strip()]
 for line in lines:
     ev = json.loads(line)

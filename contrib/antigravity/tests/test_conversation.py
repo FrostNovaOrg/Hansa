@@ -44,15 +44,18 @@ class Conversation(Scratch):
         self.assertEqual([p for p in mine if p.exists()], [])
 
     def test_an_id_not_of_the_shape_deletes_nothing(self):
-        (self.home / ".gemini").mkdir()
-        bait = self.home / "x.db"  # conversations/../../x.db, were the id taken as given
-        bait.write_text("keep")
         kept = self.store(OTHER)
+        # where conversations/../../x.db and brain/../../x lead, were the id taken as given: <home>/.gemini/
+        bait, bait_brain = self.home / ".gemini" / "x.db", self.home / ".gemini" / "x"
+        bait.write_text("keep")
+        bait_brain.mkdir()
+        (bait_brain / "keep.txt").write_text("keep")
         for cid in ("../../x", ""):
             with self.subTest(cid=cid):
                 run, code = self.run_worker(self.with_id(cid))
                 self.assertEqual((code, run["subtype"]), (0, "success"), self.err)
                 self.assertEqual(bait.read_text(), "keep")
+                self.assertEqual((bait_brain / "keep.txt").read_text(), "keep")
                 self.assertEqual([p for p in kept if not p.exists()], [])
                 self.assertEqual(shim.forget_conversation(str(self.home), cid), "")
         for cid in (f"{OTHER}/..", OTHER.upper() + "0", "*", OTHER[:-1] + "g"):
@@ -80,8 +83,7 @@ class Conversation(Scratch):
         kept = self.store(CID)
         run, code = self.run_worker("not_signed_in.jsonl")
         self.assertEqual((code, run["subtype"]), (1, "error_during_execution"))
-        self.assertTrue(run["result"].endswith("Error: authentication required. Run 'agy' to log in, then retry."),
-                        run["result"])
+        self.assertIn("Error: authentication required. Run 'agy' to log in, then retry.", run["result"])
         self.assertNotIn("could not be deleted", run["result"])
         self.assertEqual([p for p in kept if not p.exists()], [])
 
@@ -105,3 +107,26 @@ class Conversation(Scratch):
         self.assertTrue(last.startswith("hansa-antigravity-shim: the run's conversation"), last)
         self.assertIn("could not be deleted", last)
         self.assertEqual((elsewhere / f"{CID}.db").read_text(), "keep")
+
+    def link_on_the_way(self, at):
+        """A link at `at` (.gemini or .gemini/antigravity-cli) to a folder holding, behind it, a conversation where
+        the run's would be. A run refuses to start then (home_link_problem): the deletion is called as a run's end
+        calls it."""
+        elsewhere = self.root / "elsewhere"
+        behind = elsewhere / "antigravity-cli" if at == self.home / ".gemini" else elsewhere
+        (behind / "conversations").mkdir(parents=True)
+        (behind / "brain" / CID).mkdir(parents=True)
+        (behind / "conversations" / f"{CID}.db").write_text("keep")
+        (behind / "brain" / CID / "plan.md").write_text("keep")
+        at.parent.mkdir(parents=True, exist_ok=True)
+        at.symlink_to(elsewhere, target_is_directory=True)
+        why = shim.forget_conversation(str(self.home), CID)
+        self.assertEqual(why, f"{at} is a symbolic link; it was not followed")
+        self.assertEqual((behind / "conversations" / f"{CID}.db").read_text(), "keep")
+        self.assertEqual((behind / "brain" / CID / "plan.md").read_text(), "keep")
+
+    def test_a_link_at_gemini_is_not_gone_through(self):
+        self.link_on_the_way(self.home / ".gemini")
+
+    def test_a_link_at_antigravity_cli_is_not_gone_through(self):
+        self.link_on_the_way(self.home / ".gemini" / "antigravity-cli")

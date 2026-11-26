@@ -125,6 +125,7 @@ class Scratch(unittest.TestCase):
         self.policy = {"home": str(self.account),
                        "denied": [str(self.root / "principal-denied"), str(self.home / "inside-policy")]}
         self.sid = str(uuid.uuid4())
+        self.fake = {}  # more for fake.json: "usage" and "models", the fixtures of agy's quota command and model list
 
     def env(self, **extra):
         env = {k: os.environ[k] for k in ("PATH", "LANG", "USER", "LOGNAME", "SHELL") if k in os.environ}
@@ -153,7 +154,7 @@ class Scratch(unittest.TestCase):
         return argv
 
     def start(self, fixture="success.jsonl", argv=None, task="Add hello.txt.\n", **extra):
-        (self.root / "fake.json").write_text(json.dumps({"fixture": str(FIXTURES / fixture)}))
+        (self.root / "fake.json").write_text(json.dumps({"fixture": str(FIXTURES / fixture), **self.fake}))
         task_file = self.root / "task.md"
         task_file.write_text(task)
         with open(task_file, "rb") as stdin:
@@ -206,6 +207,40 @@ class Scratch(unittest.TestCase):
 
     def srt_called(self):
         return json.loads((self.root / "srt-record.json").read_text())
+
+    def calls(self, name):
+        """Every call of the fake `name` (agy or srt), in order: agy's argv and stdin, srt's settings and command."""
+        try:
+            text = (self.root / f"{name}-calls.jsonl").read_text()
+        except FileNotFoundError:
+            return []
+        return [json.loads(x) for x in text.splitlines() if x.strip()]
+
+    def check_argv(self, model=MODEL, effort=""):
+        """hansa's provider check's command line (check_provider), after the program; `effort` added for a case
+        hansa does not make today."""
+        return ["-p", "--output-format", "json", "--max-turns", "1", "--model", model, "--tools", "",
+                *(("--effort", effort) if effort else ()), *hansa_run.isolated(self.root / "check")]
+
+    def run_check(self, model=MODEL, effort="", fixture="success.jsonl", **extra):
+        """The check as hansa calls it: its own folder, the task "Reply with the single word OK." on stdin, no
+        CLAUDE_ENV_FILE. (answer, exit code)."""
+        check = self.root / "check"
+        check.mkdir(exist_ok=True)
+        (self.root / "fake.json").write_text(json.dumps({"fixture": str(FIXTURES / fixture), **self.fake}))
+        p = subprocess.run([str(WRAPPER), *self.check_argv(model, effort)], cwd=str(check),
+                           env=self.env(CLAUDE_ENV_FILE=None, **extra), input=b"Reply with the single word OK.",
+                           capture_output=True, timeout=60)
+        self.err = p.stderr.decode(errors="replace")
+        self.assertTrue(p.stdout.strip(), f"no answer; stderr: {self.err}")
+        return json.loads(p.stdout), p.returncode
+
+    def made(self, name, *events, lines=()):
+        """A fixture file of the fake's: `events` (dicts) and `lines` written to stdout as they are."""
+        path = self.root / name
+        path.write_text("".join(json.dumps(e) + "\n" for e in
+                                [*({"fake": "stdout", "text": x} for x in lines), *events]))
+        return str(path)
 
     def progress(self):
         try:

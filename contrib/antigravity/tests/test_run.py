@@ -71,7 +71,7 @@ class WhatAgyWasGiven(Scratch):
         self.assertEqual(code, 0, self.err)
         agy = self.agy_called()
         self.assertEqual(agy["argv"], ["--output-format", "stream-json", "--dangerously-skip-permissions",
-                                       "--model", MODEL, "--effort", "high", "--print-timeout", "86400s",
+                                       "--model", MODEL, "--print-timeout", "86400s",  # MODEL has its level
                                        "--log-file", os.path.join(str(self.tmp), "agy.log")])
         self.assertNotIn("-p", agy["argv"])
         self.assertEqual(agy["stdin"], SYSTEM + "\n\nAdd hello.txt.\n")
@@ -110,6 +110,26 @@ class WhatAgyWasGiven(Scratch):
         run, code = self.run_worker(**{k: None for k in given})  # unset: none is made up
         self.assertEqual(code, 0, self.err)
         self.assertEqual([k for k in given if k in self.agy_called()["env"]], [])
+
+    def test_a_model_id_with_its_level_gets_no_effort(self):
+        run, code = self.run_worker(argv=self.worker_argv(model="gemini-4-neon-high", effort="low"))
+        self.assertEqual(code, 0, self.err)
+        argv = self.agy_called()["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-high")
+        self.assertNotIn("--effort", argv)
+
+    def test_a_model_name_without_a_level_gets_the_effort(self):
+        run, code = self.run_worker(argv=self.worker_argv(model="gemini-4-neon", effort="high"))
+        self.assertEqual(code, 0, self.err)
+        argv = self.agy_called()["argv"]
+        self.assertEqual((argv[argv.index("--model") + 1], argv[argv.index("--effort") + 1]), ("gemini-4-neon", "high"))
+
+    def test_the_levels_a_model_id_ends_in(self):
+        for model, level in (("gemini-4-neon-xhigh", "xhigh"), ("claude-opus-5-5-high", "high"),
+                             ("gemini-pro-orchestrator", ""), ("gemini-4-neon", ""), ("gpt-oss-120b-medium", "medium"),
+                             ("", ""), ("my-lowest", "")):
+            with self.subTest(model=model):
+                self.assertEqual(shim.model_level(model), level)
 
     def test_no_effort_no_effort_flag(self):
         run, code = self.run_worker(argv=self.worker_argv(effort=""))
