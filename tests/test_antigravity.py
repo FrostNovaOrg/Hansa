@@ -474,6 +474,20 @@ class AntigravityRunTest(DeskCase):
         self.assertEqual(json.loads(env["HANSA_ANTIGRAVITY_READ_POLICY"]), self.policy(True))
         self.assertIn(str(Path(run.account_home()) / ".gemini"), self.policy(True)["check_denied"])
 
+    def test_a_ping_that_finds_the_model_unknown_names_the_kind_antigravity(self):
+        from hansa import run
+        from hansa.page_messages import describe
+        self.save()
+        answer = subprocess.CompletedProcess([], 1, json.dumps({"is_error": True, "result": "API Error: 400 model_not_found"}), "")
+        with unittest.mock.patch.object(run.subprocess, "run", return_value=answer):
+            checked = run.check_provider(self.desk, "ag")
+        self.assertEqual((checked["ok"], checked["detail"]), (False, run.model_text("gemini-4-neon-high", kind="antigravity")))
+        self.assertEqual(checked["detail_message"]["code"], "provider_model")
+        self.assertEqual(checked["detail_message"]["values"],
+                         {"model": "gemini-4-neon-high", "kind": "antigravity", "codex": False, "key": False})
+        # the words as before: the sentence read without its kind
+        self.assertEqual(checked["detail_message"]["text"], describe(checked["detail"])["text"])
+
     def test_every_other_worker_may_not_read_the_home(self):
         from hansa import run
         s = self.desk.settings()

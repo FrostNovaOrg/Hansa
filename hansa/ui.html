@@ -2567,7 +2567,8 @@ Object.assign(T, ZH ? {
     account:(v, folder, more = "") => `不能是 ${v.value}：它在本账号的${folder} ${v.path} 之内或就是它${more}。`,
     overlaps:v => `${v.value} 与${{lane:`工作线 ${v.lane} 的仓库`, worktrees:"工作树目录", desk:"工作台目录",
       denied:"工作智能体不能读的路径"}[v.place] || ""} ${v.path} 重叠。`,
-    inside_denied:v => `${v.value} 在工作智能体不能读的路径 ${v.path} 之内或就是它。`},
+    inside_denied:v => `${v.value} 在工作智能体不能读的路径 ${v.path} 之内或就是它。`,
+    other_kind_home:v => `${v.value} 与服务商 ${v.other_provider} 的 ${adapterHomeName(v.other_field)} ${v.path} 重叠：不同类型服务商的登录目录不能相同，也不能一个在另一个之内，否则那一类型的运行会读到这里的登录信息。`},
   // A Codex field's refusal (desk.py, codex_problems): its rule, the paths it names, and a folder spelled two ways.
   validationCodex:{path:() => T.validationAdapter.path(),
     web_search:() => "必须是 disabled（关闭）、cached（缓存）或 live（实时）之一。",
@@ -2575,13 +2576,15 @@ Object.assign(T, ZH ? {
     account_home:v => T.validationAdapter.account_home(v),
     account_codex:v => T.validationAdapter.account(v, " Codex 目录"),
     overlaps:v => T.validationAdapter.overlaps(v),
-    inside_denied:v => T.validationAdapter.inside_denied(v)},
+    inside_denied:v => T.validationAdapter.inside_denied(v),
+    other_kind_home:v => T.validationAdapter.other_kind_home(v)},
   // An Antigravity field's refusal (desk.py, antigravity_problems), as Codex's.
   validationAntigravity:{path:() => T.validationAdapter.path(),
     account_home:v => T.validationAdapter.account_home(v),
     account_gemini:v => T.validationAdapter.account(v, " Gemini 目录", "；agy 在那里保存自己的登录"),
     overlaps:v => T.validationAdapter.overlaps(v),
-    inside_denied:v => T.validationAdapter.inside_denied(v)},
+    inside_denied:v => T.validationAdapter.inside_denied(v),
+    other_kind_home:v => T.validationAdapter.other_kind_home(v)},
   validationCodexAlias:(path, same) => `（${path} 与 ${same} 是同一个目录）`,
   validationPattern:(entry, why) => `${T.forbiddenWords}，第 ${entry} 项：${why}。`,
   validationPatternReasons:{length:"正则表达式连同 re: 前缀最多 {max} 个字符", repeat:"重复两次或以上的部分不能包含分组、分支或其他重复，否则可能回溯过多",
@@ -2617,19 +2620,22 @@ Object.assign(T, ZH ? {
     account:(v, folder) => `cannot be ${v.value}: it is inside or equals ${v.path}, ${folder}.`,
     overlaps:v => `${v.value} overlaps ${v.path}, ${{lane:`lane ${v.lane}'s repository`, worktrees:"the worktrees folder",
       desk:"the desk's folder", denied:"which workers may not read"}[v.place] || ""}.`,
-    inside_denied:v => `${v.value} is inside or equals ${v.path}, which workers may not read.`},
+    inside_denied:v => `${v.value} is inside or equals ${v.path}, which workers may not read.`,
+    other_kind_home:v => `${v.value} overlaps ${v.path}, the ${adapterHomeName(v.other_field)} of provider ${v.other_provider}: sign-in folders of two kinds may not be the same or one inside the other, or that kind's runs would read this one's sign-in.`},
   validationCodex:{path:() => T.validationAdapter.path(),
     web_search:() => "must be disabled, cached or live.",
     features:() => "must be a list of plain feature names (letters, digits, '_' and '-').",
     account_home:v => T.validationAdapter.account_home(v),
     account_codex:v => T.validationAdapter.account(v, "the account's Codex folder"),
     overlaps:v => T.validationAdapter.overlaps(v),
-    inside_denied:v => T.validationAdapter.inside_denied(v)},
+    inside_denied:v => T.validationAdapter.inside_denied(v),
+    other_kind_home:v => T.validationAdapter.other_kind_home(v)},
   validationAntigravity:{path:() => T.validationAdapter.path(),
     account_home:v => T.validationAdapter.account_home(v),
     account_gemini:v => T.validationAdapter.account(v, "the account's Gemini folder, where agy keeps its own sign-in"),
     overlaps:v => T.validationAdapter.overlaps(v),
-    inside_denied:v => T.validationAdapter.inside_denied(v)},
+    inside_denied:v => T.validationAdapter.inside_denied(v),
+    other_kind_home:v => T.validationAdapter.other_kind_home(v)},
   validationCodexAlias:(path, same) => ` (${path} is the same folder as ${same})`,
   validationPattern:(entry, why) => `${T.forbiddenWords}, entry ${entry}: ${why}.`,
   validationPatternReasons:{length:"a pattern must be at most {max} characters, including re:", repeat:"a repeat of two or more must not contain a group, alternation or another repeat: it can backtrack badly",
@@ -3402,6 +3408,11 @@ const ADAPTER_KINDS = {
     login:(program, home) => `HOME=${home} ${program}`}
 };
 const adapterKind = kind => typeof kind === "string" && Object.hasOwn(ADAPTER_KINDS, kind) ? ADAPTER_KINDS[kind] : null;
+/* An adapter kind's sign-in folder field by its label, without the label's "(full path)"; a field no kind has, as named. */
+const adapterHomeName = field => {
+  const adapter = Object.values(ADAPTER_KINDS).find(a => a.home === field);
+  return adapter ? adapter.labels().home.replace(/\s*[(（][^()（）]*[)）]$/, "") : field;
+};
 /* The fields each kind has besides kind, model, effort and note; the settings refuse the others. */
 const kindFields = kind => {
   const adapter = adapterKind(kind);
