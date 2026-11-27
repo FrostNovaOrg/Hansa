@@ -18,13 +18,13 @@ None of their own. The copies live in the desk's `.claude` folder, under `agents
 
 ## Dependencies
 
-The hooks import nothing of hansa and run under `python3 -I` as files: a helper's hook must start fast and read nothing of the desk. Keep them so. The read-only definitions carry a placeholder for the Bash hook command that `helper_text` replaces; one that loses it loses its hook.
+The hooks import nothing of hansa and run under `python3 -I` as files, so they start fast; `helper_bash` also reads nothing of the desk. Keep them so. The scout's and the reviewer's definitions carry a placeholder for the Bash hook command that `helper_text` replaces; one that loses it loses its hook.
 
 ## Traps
 
-- What ships is hansa's Python files, the `.md` files in this folder and the files `hansa/__init__.py::SHIPPED` lists; a new helper is one more `.md` definition here.
+- `hansa/__init__.py::shipped` decides what ships; of this folder, the `.md` files directly in it. A new helper is one more definition here, and the spawn hook names the three it guards, so a new one joins that list.
 - Claude Code resolves role names loosely (case, spaces, dashes, underscores); the spawn hook normalises names the same way.
-- The coordinator's model and effort apply to a helper unless the principal set the helpers' own on the page.
+- A helper runs on the coordinator's model and its own definition's effort, unless the principal set the helpers' model or effort on the page; a model named in one Agent call wins over both.
 
 ## Documentation
 

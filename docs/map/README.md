@@ -32,38 +32,38 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 
 ## Main flows
 
-- **A task, from `hansa add` to a merge:** `cli` → `desk` (with `after`, `attach`) → `run` (round, start; `project_files`, `worker_agent`) → `run` (finish, check; `pictures`) → `desk` → `notify` → `views` (`hansa show`) → `cli` (`hansa merge`) → `run` (merge check, land) → `desk` → `notify`.
-- **A release:** `cli` (`hansa release`) → `release` (ask, scan) → `desk` → `alert` → `ui.html` and `web`, or `cli` (the one-time code) → `release` (answer) → `run` (round) → `release` (start, finish, watch) → `desk` → `notify` and `alert`.
-- **An alert:** `desk` (event) → `alert` (from event, queue) → `alert` (the server's thread, gathering) → the principal's command, and `alert_push` → `alert_services` → `alert_http`.
-- **The coordinator's session starting and hearing from hansa:** `bin` → `cli` (card, helpers, rules) → `plugin` → `up` (record) → `notify` (follower) → `notify` (read the log, message, post to the inbox); turn hooks → `up` → `notify` (repost or alert).
-- **A page request:** `ui.html` (`api`) → `web` (token, outside rule) → `views`, `desk`, `cost`, `goals` or `release` → `page_messages` → `ui.html` (render, Chinese text).
-- **A provider's rest:** `run` (finish reads a limit) → `rests` → `desk` (provider state) → `notify` and `views` (waiting reasons) → `run` (probe) → `rests` (rest ends).
+- **A task, from `hansa add` to a merge:** `cli` → `desk` (with `after`, `attach`) → `run` (round, start; `project_files`, `worker_agent`) → `run` (finish, check; `pictures`) → `desk` → `notify` → `views` (`hansa show`) → `cli` (`hansa merge`: merges at once, or queues a merge check or a wait) → `run` (merge check, land) → `desk` → `notify`.
+- **A release:** `cli` (`hansa release`) → `release` (ask, scan) → `desk` → `alert` → `ui.html` and `web`, or `cli` (the one-time code) → `release` (answer; skipped for a target that goes out without asking) → `run` (round) → `release` (start, finish, watch) → `desk` → `notify` and `alert`.
+- **An alert from an event** (others start in `alert`'s own thread or in `notify`): `desk` (event) → `alert` (from event, queue) → `alert` (the server's thread, gathering) → the principal's command, and `alert_push` → `alert_services` → `alert_http`.
+- **The coordinator's session starting and hearing from hansa:** `bin` → `cli` (card, helpers, rules) → `plugin` → `up` (record) → `notify` (follower; or `hansa notify on` from a session already running) → `notify` (read the log, message, post to the inbox); turn hooks → `up` → `notify` (repost or alert).
+- **A page request:** `ui.html` (`api`) → `web` (token, outside rule) → `views`, `desk`, `cost`, `goals` or `release` (with `page_messages` where hansa's own sentences are shown) → `ui.html` (render, Chinese text).
+- **A provider's rest:** `run` (finish reads a limit) → `rests` → `desk` (provider state) → `notify`, `views` (waiting reasons) and, for a credit or model rest, `alert` → `run` (probe) → `rests` (rest ends; or `desk` and `web`, on a new key or a confirmed top-up).
 
 ## To change this, go there
 
 | You want to change | Card |
 |---|---|
-| a lane's settings, its check, setup or merge check | [cli](cli.md) (`hansa lane`), [desk](desk.md) (fields and checks), [run](run.md) (how they run) |
-| the sandbox's lists: what a run may read, write or reach | [run](run.md), [desk](desk.md) (path rules) |
-| providers, their models, keys and connections | [desk](desk.md), [run](run.md) (`provider_env`), [page](page.md) |
-| a provider's rest after a limit, and its end | [run](run.md), [records](records.md) (`rests`) |
-| release targets, the yes, one-time codes, forbidden words | [release](release.md) |
-| alerts and push services | [alerts](alerts.md) |
-| what the coordinator hears, and when | [notify](notify.md) |
+| a lane's settings: a field, its check, setup or merge check | [cli](cli.md) (`hansa lane`), [desk](desk.md) (fields and checks), [run](run.md) (how they run), [views](views.md) (`hansa explain lane`), [page](page.md) (the lane's facts on the page), [tests](tests.md) (whole lists of fields) |
+| the sandbox's lists: what a run may read, write or reach | [run](run.md), [desk](desk.md) (path rules), [cli](cli.md) (`hansa lane`, `hansa hide`), [views](views.md) (`hansa explain lane`), [page](page.md) (what workers may not read) |
+| providers, their models, keys and connections | [desk](desk.md), [run](run.md) (`provider_env`), [page](page.md), [views](views.md) (`hansa explain provider`) |
+| a provider's rest after a limit, and its end | [run](run.md), [records](records.md) (`rests`), [views](views.md) (waiting reasons, `page_messages`), [page](page.md) (rests and their Chinese), [notify](notify.md) (what the coordinator is told) |
+| release targets, the yes, one-time codes, forbidden words | [release](release.md), [cli](cli.md) (`hansa lane target`, `hansa release`), [desk](desk.md) (target fields), [page](page.md) (the answer, approvals, forbidden words) |
+| alerts and push services | [alerts](alerts.md), [page](page.md) (the alert settings), [desk](desk.md) (who saves them) |
+| what the coordinator hears, and when | [notify](notify.md), [alerts](alerts.md) (when the principal is told instead) |
 | the page's wording, layout, and its Chinese | [page](page.md), [views](views.md) (`page_messages`) |
 | what `hansa status`, `show` or `explain` print | [views](views.md) |
 | the card and the help topics | [cli](cli.md) |
 | a command's options or who may run it | [cli](cli.md) |
-| cost and prices | [records](records.md) (`cost`), [desk](desk.md) (`prices`) |
-| goals and decisions, findings, notes | [records](records.md) |
-| task states | [desk](desk.md) (`states`) |
-| free space and memory floors, the daily trim | [resources](resources.md) |
+| cost and prices | [records](records.md) (`cost`), [desk](desk.md) (`prices`), [views](views.md) (`hansa cost`'s text), [page](page.md) (the cost tab and prices) |
+| goals and decisions, findings, notes | [records](records.md), [cli](cli.md) (the commands), [views](views.md), [page](page.md) (their tabs) |
+| task states | [desk](desk.md) (`states`), [views](views.md), [page](page.md) (their names in both languages), [tests](tests.md) (the vocabulary tests) |
+| free space and memory floors, the daily trim | [resources](resources.md), [cli](cli.md) (`hansa disk-floor`, `memory-floor`), [views](views.md) (status) |
 | `hansa up`, the menu, `hansa doctor`, the installer, the coordinator's mod | [bringing up](bringing-up.md) |
-| the scout, reviewer and operator | [helpers](helpers.md) |
-| a worker's pictures, attachments, subagents | [worker support](worker-support.md) |
-| the bench | [bench](bench.md) |
+| the scout, reviewer and operator | [helpers](helpers.md), [page](page.md) (the helpers' model and effort) |
+| a worker's pictures, attachments, subagents | [worker support](worker-support.md), [views](views.md) and [page](page.md) (where pictures show) |
+| the bench | [bench](bench.md), [run](run.md) (hand-ins in the round), [cli](cli.md) (`hansa bench`) |
 | the sample from `hansa example` | [example](example.md) |
-| the Codex adapter | [Codex adapter](codex.md) |
-| the Antigravity adapter | [Antigravity adapter](antigravity.md) |
+| the Codex adapter | [Codex adapter](codex.md), [run](run.md) and [desk](desk.md) (the provider's kind and settings), [page](page.md) (its fields) |
+| the Antigravity adapter | [Antigravity adapter](antigravity.md), [run](run.md) and [desk](desk.md) (the provider's kind and settings), [page](page.md) (its fields) |
 | this map's checker | [project map kit](projectmap.md) |
 | the tests and their runner | [tests](tests.md) |

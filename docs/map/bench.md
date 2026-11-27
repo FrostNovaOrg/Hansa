@@ -21,11 +21,11 @@ The bench's settings (`bench` in the settings), its private state under `.hansa/
 
 ## Dependencies
 
-`hansa/bench/archive.py`, `hansa/bench/probes.py` and `hansa/bench/vm.py` import nothing of hansa; `archive` is installed alone in the guest. `manage` and `snapshot` import `desk`; `snapshot` also imports `run` and `attach`. `run` and `cli` import the bench inside functions only; nothing imports it at load.
+`hansa/bench/archive.py`, `hansa/bench/probes.py` and `hansa/bench/vm.py` import nothing of hansa; `archive` is installed alone in the guest. `manage` and `snapshot` import `desk`; `snapshot` also imports `run` and `attach`. `run` and `cli` import the bench inside functions only; nothing outside the bench imports it at load.
 
 ## Traps
 
-- Any change to the recipe, the guest files or the host broker, channel, snapshot, VM, probes or self-test changes the recipe's hash and needs a rebuild and a new self-test before `on`; the docstrings at the top of each file name the controls to keep.
+- Any change to the recipe, the guest files or the host broker, channel, snapshot, VM, probes or self-test changes the recipe's hash (`hansa/bench/manage.py::recipe_hash`; `manage` and `image` are not in it) and needs a rebuild and a new self-test before `on`; most files' docstrings name the controls to keep.
 - Hand-ins are untrusted: keep the caps, the epochs and the stop on uncertainty.
 - Its tests are numbered classes under `tests/bench/`, run through `tests/test_hansa.py`, with clocks and connections of their own.
 

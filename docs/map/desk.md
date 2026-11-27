@@ -21,11 +21,11 @@ The desk as files: the settings, who may save each one and what makes them valid
 
 ## Dependencies
 
-At load it imports only `states`, `outside` and the package, so any module may import it. It reaches `alert`, `after`, `goals`, `attach`, `rests`, `history`, `release`, `run`, `up`, `views`, `page_messages` and the push modules inside methods: `Desk.event` hands each event to `hansa/alert.py::from_event`, and `Desk.new_task` checks dependencies and attachments. Keep those imports inside the methods.
+At load it imports only `states`, `outside` and the package, so any module may import it. It reaches `alert`, `after`, `goals`, `attach`, `rests`, `history`, `release`, `run`, `up`, `views`, `page_messages`, `account` and the push modules inside methods: `Desk.event` hands each event to `hansa/alert.py::from_event`, and `Desk.new_task` checks dependencies and attachments. Keep those imports inside the methods.
 
 ## Traps
 
-- Change a task only through `Desk.change` (or `transition`) under the desk lock; the event log is append-only: followers and the page read it from where they left off.
+- Change a task only through `Desk.change` (or `transition`) under the desk lock; the event log is append-only: followers read it from where they left off, and the page reads its latest lines.
 - A new setting needs its owner and default in `SETTING_SPECS` and its check in `validate`, and, when the principal saves it, a field on the page ([page](page.md)); tests compare whole lists of settings, so search them for a neighbour's name.
 - Path rules compare spellings after resolving case, links and filesystem aliases; a new rule must use the same helpers, or one spelling slips past.
 - Keys never reach a published file: `redact` and `scrub` remove them, and history withholds private values.

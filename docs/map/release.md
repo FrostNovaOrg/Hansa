@@ -21,7 +21,7 @@ How a lane's base branch goes out: the request (`hansa release`), what would go 
 
 ## Dependencies
 
-It imports `run`, `desk`, `outside` and `states` at load, so `run` imports `release` inside functions only. It reaches `alert`, `page_messages`, `disk` and `memory` inside functions. `views`, `cli`, `cost`, `goals`, `menu`, `notify`, `web`, `changelog` and `plugin` import it.
+It imports `run`, `desk`, `outside` and `states` at load, so `run` imports `release` inside functions only. It reaches `alert`, `page_messages`, `disk` and `memory` inside functions. `views`, `cli`, `cost`, `goals`, `menu`, `web` and `changelog` import it at load, so it cannot import any of them at load; `run`, `desk`, `alert`, `disk`, `notify` and `plugin` import it inside functions.
 
 ## Traps
 

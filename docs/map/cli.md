@@ -28,7 +28,7 @@ At load it imports most modules: `desk`, `run`, `views`, `release`, `notify`, `u
 - A test caps the card's size (`test_the_card_is_no_larger_than_its_limit`); details go to a page under `docs/` with a `More: hansa help TOPIC` pointer. If the card and a page state the same fact, change both.
 - No topic name may equal or prefix a command, a lane subcommand or an explain target; a test holds it.
 - A hidden command is refused when it is called from a Claude Code session's shell; a new one needs its caller in `HIDDEN_COMMANDS`.
-- On a Linux server whose desk belongs to an ordinary account, every command but `coordinator` runs itself again as that account (`hansa/account.py::switch`), so a command's work happens as the desk's owner.
+- On a Linux server whose desk belongs to an ordinary account, a command run as root runs itself again as that account (`hansa/cli.py::_as_desk_account`, through `hansa/account.py::switch`), except the commands `hansa/cli.py::main` lists before that call. A new command that must stay root, or reads its own account's files, joins that list.
 
 ## Parts of the file
 

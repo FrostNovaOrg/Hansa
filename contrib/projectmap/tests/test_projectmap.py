@@ -268,8 +268,8 @@ class ProjectMapTest(unittest.TestCase):
         self.write("src/deleted.txt", "removed from worktree\n")
         self.git("add", "--", ".gitignore", "src/.hidden.txt", "src/deleted.txt")
         (self.project / "src/deleted.txt").unlink()
-        expected = (0, ["## `src`", "- `src/data/last.txt`: 2", "- `src/run.py`: 3", "",
-                        "## `src/run.py`", "- `src/run.py`: 3", "", "## `tests`", "- `tests/empty.txt`: 0"])
+        expected = (0, ["## `src`", "- `src/data/last.txt`", "- `src/run.py`", "",
+                        "## `src/run.py`", "- `src/run.py`", "", "## `tests`", "- `tests/empty.txt`"])
         args = ("--config", "project/project-map.json")
         before = self.command("list_files.py", *args, cwd=self.root)
         self.assertEqual(before, expected)
@@ -278,6 +278,23 @@ class ProjectMapTest(unittest.TestCase):
         self.git("-c", "user.name=Map Test", "-c", "user.email=map@example.invalid", "commit", "-qm", "File list")
         self.assertEqual(self.command("list_files.py", *args, cwd=self.root), before)
 
+    def test_file_list_is_the_same_when_a_file_is_only_edited(self):
+        self.copy_lister()
+        before = self.command("list_files.py")
+        self.write("src/run.py", "class Run:\n    def start(self):\n        return 1\n\n# one more line\n")
+        self.assertEqual(self.command("list_files.py"), before)
+
+    def test_file_list_changes_when_a_file_is_added_removed_or_renamed(self):
+        self.copy_lister()
+        self.write_config(modules=["src"])
+        self.assertEqual(self.command("list_files.py"), (0, ["## `src`", "- `src/run.py`"]))
+        self.write("src/added.py", "")
+        self.assertEqual(self.command("list_files.py"), (0, ["## `src`", "- `src/added.py`", "- `src/run.py`"]))
+        (self.project / "src/added.py").rename(self.project / "src/renamed.py")
+        self.assertEqual(self.command("list_files.py"), (0, ["## `src`", "- `src/renamed.py`", "- `src/run.py`"]))
+        (self.project / "src/renamed.py").unlink()
+        self.assertEqual(self.command("list_files.py"), (0, ["## `src`", "- `src/run.py`"]))
+
     def test_file_list_walks_the_modules_outside_git(self):
         self.copy_lister()
         self.write_config(modules=["src", "src/nested/file.txt", "__pycache__"])
@@ -285,6 +302,6 @@ class ProjectMapTest(unittest.TestCase):
         self.write("src/.hidden.txt", "hidden\n")
         self.write("src/.hidden/visible.txt", "hidden\n")
         self.assertEqual(self.command("list_files.py"),
-                         (0, ["## `src`", "- `src/nested/file.txt`: 1", "- `src/run.py`: 3", "",
-                              "## `src/nested/file.txt`", "- `src/nested/file.txt`: 1"]))
+                         (0, ["## `src`", "- `src/nested/file.txt`", "- `src/run.py`", "",
+                              "## `src/nested/file.txt`", "- `src/nested/file.txt`"]))
         self.assertFalse((self.project / "__pycache__").exists())

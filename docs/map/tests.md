@@ -28,7 +28,7 @@ The tests import hansa from this checkout. A test file split out of `tests/test_
 - Tests pin behaviour exactly: whole lists of settings, counts of places that write a file, the order of steps, messages. Search them for any name or message you change, and run those classes.
 - Wait for the thing itself through `until`, never a fixed sleep; a test needing a port, a Unix socket or the real `srt` must skip in a sandbox and fails on GitHub's machines instead.
 - A commit in a test repository passes its own identity.
-- The map's test fails whenever a file in a module changes its line count: regenerate the file list with the command it prints.
+- The map's test (`tests/test_docs.py`) fails when a file is added to a module, removed or renamed, or when a card names a function that is gone: regenerate the file list with the command it prints, and correct the card.
 
 ## Documentation
 

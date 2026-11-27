@@ -24,7 +24,7 @@ The shim imports neither hansa nor the Codex adapter: what it shares with the Co
 
 ## Traps
 
-- It has been tried on macOS only; hansa refuses it on another system.
+- It has been tried on macOS only; on another system hansa reports the provider as unusable (`hansa/run.py::antigravity_problem`).
 - Resume is not supported: a `--resume` call gets an error answer.
 - A fix in code it shares with the Codex shim may be needed there too ([Codex adapter](codex.md)).
 

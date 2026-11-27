@@ -27,7 +27,7 @@ It imports `desk`, `run`, `disk`, `states`, `account` and the package at load; `
 
 - A follower runs itself again on new code when hansa's files change, from where it was; a change to what it keeps between rounds must survive that.
 - A task goes to the session that made it, if that session has a live follower, else to every follower; desk-wide events go to all. Keep that rule when adding a kind of message.
-- The tests cannot make a Unix socket: under the tests' switch, `post` writes to a capture file instead. Keep that path only under the switch.
+- A sandboxed test run cannot make a Unix socket: under the tests' switch, `post` writes to a capture file instead. Keep that path only under the switch.
 - Root's follower on an account's desk neither reads nor writes there; it asks the account's hansa for the log.
 
 ## Parts of the file

@@ -23,10 +23,10 @@ None on the desk of its own: settings and keys are saved through [desk](desk.md)
 
 ## Traps
 
-- Every string needs an English and a Chinese entry in `T`; `tests/test_page.py` renders views in both languages. Words for states, codes and verdicts are checked against what hansa gives (`tests/test_docs.py`, its vocabulary tests).
-- A new API change route is closed from outside unless it joins `OUTSIDE_OPEN_POSTS`, which is a decision about safety.
+- Every string needs an English and a Chinese entry in `T`; `tests/test_page.py` has tests that render a view in both languages. Words for states, codes and verdicts are checked against what hansa gives (`tests/test_docs.py`, its vocabulary tests).
+- A new API change route is closed to a request from outside unless it joins `OUTSIDE_OPEN_POSTS` (a decision about safety), or the principal has turned on `settings_from_outside`.
 - The page never shows a key or a push address whole; keep secrets out of API answers.
-- Changes to the page need the manual workflow run on macOS before a release ([CONTRIBUTING](../../CONTRIBUTING.md)).
+- Before a release whose changes touch the page, start the workflow by hand so it runs on macOS too ([CONTRIBUTING](../../CONTRIBUTING.md#what-githubs-checks-run)).
 
 ## Parts of the file
 

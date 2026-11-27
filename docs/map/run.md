@@ -20,7 +20,7 @@ What a run leaves under `tasks/<id>/` (through `Desk.change` and `publish`, keys
 
 ## Dependencies
 
-At load it imports only `desk`, `states`, `account`, `after`, `pictures`, `project_files`, `rests`, `srt_output` and the package. Nearly every other module imports `run` at load, so `run` imports `cli`, `release`, `up`, `plugin`, `goals`, `gaps`, `disk`, `memory`, `page_messages`, `worker_agent` and the bench inside the function that needs them: `cli` imports `run` at load, and the reverse must never happen. A new import at the top of `run.py` from any module that imports `run` makes a cycle.
+At load it imports only `desk`, `states`, `account`, `after`, `pictures`, `project_files`, `rests`, `srt_output` and the package. `cli`, `release`, `up`, `views`, `notify`, `cost`, `menu`, `web`, `changelog` and the bench's snapshot import `run` at load; others, `desk` among them, import it inside functions. So `run` imports `cli`, `release`, `up`, `plugin`, `goals`, `gaps`, `disk`, `memory`, `page_messages`, `worker_agent` and the bench inside the function that needs them: `cli` imports `run` at load, and the reverse must never happen. Before adding an import at the top of `run.py`, check that the module does not import `run` at load, directly or through another module.
 
 ## Traps
 

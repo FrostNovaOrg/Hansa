@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-The project map kit: a checker that keeps a project's map and module cards true (every module on exactly one card, links that lead somewhere, `path::name` references that exist, size limits, generated files that match their command), a lister of each module's files and line counts, and the forms for a map, a card, a config and sentences to give lanes and verifiers. It is generic and copyable: nothing in it knows hansa. This repository's own map ([the map](README.md)) uses it through `project-map.json`; the test that runs it on this repository is in `tests/test_docs.py`.
+The project map kit: a checker that keeps a project's map and module cards true (every module on exactly one card, links that lead somewhere, `path::name` references that exist, size limits, generated files that match their command), a lister of each module's files, by path only, so that editing a file leaves the list as it is, and the forms for a map, a card, a config and sentences to give lanes and verifiers. It is generic and copyable: nothing in it knows hansa. This repository's own map ([the map](README.md)) uses it through `project-map.json`; the test that runs it on this repository is in `tests/test_docs.py`.
 
 ## Where to enter
 

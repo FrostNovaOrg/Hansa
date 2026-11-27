@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-The desk's records beside the tasks themselves. `hansa/goals.py`: goals and product decisions, never edited, only ended, reopened or replaced, with the tasks, evidence, cost and releases linked to them. `hansa/gaps.py`: the findings of verifications, kept in the verification's record, and what became of each. `hansa/notes.py`: the coordinator's notes, and archiving a finished section. `hansa/cost.py`: tokens and their worth, from workers' usage and the coordinator's and helpers' transcripts, each run counted once. `hansa/after.py`: a task queued behind other tasks' merges, pinned to their repository and base, waiting without a lane. `hansa/rests.py`: provider rests shared between the account's desks, by hashed login. Deciding a rest, and the run that ends it, is [run](run.md)'s; showing these records is [views](views.md)' and [page](page.md)'s.
+The desk's records beside the tasks themselves. `hansa/goals.py`: goals and product decisions, kept as entries that are only ever added (a goal ended, reopened or tied to work, a decision made or replaced), with the tasks, evidence, cost and releases linked to them. `hansa/gaps.py`: the findings of verifications, kept in the verification's record, and what became of each. `hansa/notes.py`: the coordinator's notes, and archiving a finished section. `hansa/cost.py`: tokens and their worth, from workers' usage and the coordinator's and helpers' transcripts, each run counted once. `hansa/after.py`: a task queued behind other tasks' merges, pinned to their repository and base, waiting without a lane. `hansa/rests.py`: provider rests shared between the account's desks, by hashed login. Deciding a rest and probing for its end is [run](run.md)'s (a new key or a confirmed top-up on the page ends some too, through [desk](desk.md) and [page](page.md)); showing these records is [views](views.md)' and [page](page.md)'s.
 
 ## Where to enter
 
@@ -23,7 +23,7 @@ The desk's records beside the tasks themselves. `hansa/goals.py`: goals and prod
 
 ## Traps
 
-- Goals and decisions are immutable: a change is a new entry that replaces one.
+- The goals' record is append-only: ending, reopening, tying and replacing are each a new entry, and nothing already written is changed.
 - Cost must not count a run twice: a run's numbers move to its attempt record when the task is queued again. A new source of usage needs the same rule.
 - Prices are the principal's or the coordinator's (`prices` in the settings); cache prices default to multiples of the input price.
 - A rest is identified across desks by hashes only; a missing account file must leave the desk's own state working.

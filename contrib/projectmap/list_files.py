@@ -1,4 +1,4 @@
-"""List the current files and line counts of the modules in a project map."""
+"""List the current files of the modules in a project map, by path only: editing a file leaves the list as it is."""
 
 import argparse
 import os
@@ -49,11 +49,8 @@ def files_by_module(root, modules):
         if not visible_path(path) or not (root / path).is_file():
             continue
         owners = grouped.keys() & {path, *path.parents}
-        if owners:
-            with (root / path).open("rb") as source:
-                lines = sum(1 for _ in source)
-            for module in owners:
-                grouped[module].append((path, lines))
+        for module in owners:
+            grouped[module].append(path)
     return grouped
 
 
@@ -80,8 +77,8 @@ def main():
         if index:
             print()
         print(f"## {code_path(module)}")
-        for file, lines in files:
-            print(f"- {code_path(file)}: {lines}")
+        for file in files:
+            print(f"- {code_path(file)}")
     return 0
 
 

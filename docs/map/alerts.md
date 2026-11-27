@@ -27,8 +27,8 @@ Under `.hansa/`: the queue of alerts, the last results, the recovery record, the
 
 - No secret may reach a public result: the child prints indices, attempt counts and fixed fields only; masking is each service's.
 - An alert holding a release's one-time code keeps no output of the command.
-- Alert kinds are words the docs use; a test compares them. Chinese wording lives here, beside the English.
-- The command's runs are capped per hour, and alerts that come close together go out in one run; a new kind joins that batching.
+- Alert kinds are words the docs use; a test compares them. `hansa/alert.py` keeps its Chinese wording beside the English; each push service's Chinese names and hints are in its definition.
+- Queued alerts that come close together go out in one run, and the runs are capped per hour; the principal's test (`hansa/alert.py::test`) goes out at once and uncapped.
 
 ## Documentation
 
