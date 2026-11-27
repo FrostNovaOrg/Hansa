@@ -568,8 +568,11 @@ fit it. From a list of more than one, Previous and Next, the left and right arro
 move through that list, with a count and the name ("2 / 8 · shot.png"); Previous on the first and Next on the
 last are disabled (the focus then moves to the other button, so the arrow keys go on working wherever the
 focus is), a swipe at real size scrolls the picture instead, and the next picture is shown fitted. One
-that cannot be loaded says so, and the others are still a press away. Close, Escape or a click outside the
-picture closes the view only, and the focus goes back to the small picture of the one last shown. At phone
+that cannot be loaded says so, and the others are still a press away. The view keeps one size and its controls
+keep their places from picture to picture, whatever the picture's shape or the length of its name: the count
+has a box of its own, a long name is cut with "…" and shown whole when the pointer rests on it. Close, Escape
+or a click outside the picture closes the view only, and the focus goes back to the small picture of the one
+last shown; a click on the hint line or in the controls' row that hits no button does nothing. At phone
 width the view's buttons and the picture counts are at least 44 px tall to press.
 
 The folder was the worker's, so hansa treats every name and byte in it as hostile: it opens the folder and each

@@ -251,33 +251,43 @@ pre.task-report-wide { white-space:pre; overflow-wrap:normal; overflow-x:auto; m
 .task-pictures small { display:block; overflow-wrap:anywhere; }
 .task-step .task-pictures li, .task-step .task-pictures button { width:96px; }
 .task-step .task-pictures button { height:72px; }
-dialog.picture-view { max-width:100vw; max-height:100vh; width:auto; padding:8px; border:0; border-radius:8px; background:var(--bg); color:var(--fg); box-sizing:border-box; cursor:zoom-out; }
-dialog.picture-view::backdrop { background:rgba(0,0,0,.7); }
-dialog.picture-view img { display:block; max-width:calc(100vw - 16px); max-height:calc(100vh - 64px); object-fit:contain; margin:0 auto; }
-dialog.picture-view p { margin:6px 0 0; display:flex; justify-content:space-between; gap:8px; overflow-wrap:anywhere; }
-/* A picture larger than the view: a tap or click on it shows it at its real size in a frame that scrolls both ways, another fits it again */
-dialog.picture-view .picture-frame { max-width:calc(100vw - 16px); max-height:calc(100vh - 64px); overflow:auto; margin:0 auto; overscroll-behavior:contain; }
+/* The large picture view keeps one size, so its rows keep their places from picture to picture: the picture's area
+   takes what the hint line and the controls' row leave, and the row stays at the bottom whatever the picture's shape;
+   its one column is the view's width, which no name, however long, widens */
+dialog.picture-view { width:calc(100vw - 32px); height:calc(100vh - 32px); height:calc(100dvh - 32px); max-width:none; max-height:none; padding:0; border:0; border-radius:8px; background:var(--bg); color:var(--fg); box-sizing:border-box; overflow:hidden; }
+dialog.picture-view::backdrop { background:rgba(0,0,0,.7); cursor:zoom-out; }
+dialog.picture-view .picture-body { display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) auto auto; gap:6px; height:100%; padding:8px; box-sizing:border-box; }
+dialog.picture-view p { margin:0; display:flex; gap:8px; }
+/* Fitted, the picture fits its area both ways and nothing scrolls; a tap or click on one larger than the area shows it
+   at its real size, and the area then scrolls both ways; another fits it again */
+dialog.picture-view .picture-frame { position:relative; min-width:0; min-height:0; overflow:hidden; overscroll-behavior:contain; cursor:zoom-out; }
+dialog.picture-view .picture-frame img { position:absolute; inset:0; margin:auto; display:block; max-width:100%; max-height:100%; object-fit:contain; }
 /* fitted, a sideways swipe is the view's (paging), not the browser's (scrolling the page, going back a page) */
 dialog.picture-view:not([data-size=real]) .picture-frame { touch-action:pan-y pinch-zoom; }
-dialog.picture-view[data-size] .picture-frame, dialog.picture-view[data-size=fit] img { max-height:calc(100vh - 92px); }
 dialog.picture-view[data-size=fit] img { cursor:zoom-in; }
-dialog.picture-view[data-size=real] img { max-width:none; max-height:none; cursor:zoom-out; }
-dialog.picture-view p.picture-hint { display:block; font-size:12px; }
-/* A list of more than one pages through: Previous, the count with the name, Next (and the arrow keys, a swipe) */
-dialog.picture-view p.picture-bar { align-items:center; gap:12px; }
-dialog.picture-view .picture-nav { flex:1; min-width:0; display:flex; align-items:center; gap:8px; }
-dialog.picture-view[data-several] .picture-nav { justify-content:center; }
+dialog.picture-view[data-size=real] .picture-frame { overflow:auto; }
+dialog.picture-view[data-size=real] img { position:static; max-width:none; max-height:none; cursor:zoom-out; }
+/* the hint keeps its line, shown or not, so the picture's area keeps one height */
+dialog.picture-view p.picture-hint { display:block; font-size:12px; line-height:18px; height:18px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+dialog.picture-view p.picture-hint[hidden] { display:block !important; visibility:hidden; }
+/* Previous, the count with the name and Next in the middle, Close at the right: the count's box has a width of its
+   own, which no name changes, so the buttons keep their places; a long name is cut with an ellipsis (whole in title) */
+dialog.picture-view p.picture-bar { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); align-items:center; gap:12px; }
+dialog.picture-view .picture-nav { grid-column:2; display:flex; align-items:center; gap:8px; min-width:0; }
 dialog.picture-view .picture-nav > button, dialog.picture-view [data-picture-close] { flex:none; white-space:nowrap; }
-/* a long name is cut with an ellipsis; the count before it and the buttons stay */
-dialog.picture-view .picture-count { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-dialog.picture-view p.picture-missing { display:block; padding:32px 24px; text-align:center; }
+dialog.picture-view [data-picture-close] { grid-column:3; justify-self:end; }
+dialog.picture-view .picture-count { flex:none; width:min(26em, calc(100vw - 420px)); min-width:0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+dialog.picture-view p.picture-missing { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; padding:24px; text-align:center; cursor:default; }
 /* At phone width the viewer's Close and the picture counts get a press area of 44px, their look unchanged */
 @media (max-width:640px) {
   dialog.picture-view p button, button.link[data-goal-pictures], button.link[data-release-picture] { display:inline-flex; align-items:center; min-height:44px; vertical-align:middle; }
   dialog.picture-view p button { justify-content:center; min-width:44px; padding:6px 9px; }
-  dialog.picture-view p.picture-bar, dialog.picture-view .picture-nav { gap:6px; }
+  dialog.picture-view { width:calc(100vw - 16px); height:calc(100vh - 16px); height:calc(100dvh - 16px); }
+  /* the row takes the screen's width: Previous at the left, the count taking what the buttons leave, Next, Close */
+  dialog.picture-view p.picture-bar { display:flex; gap:6px; }
+  dialog.picture-view .picture-nav { flex:1 1 0; gap:6px; }
+  dialog.picture-view .picture-count { flex:1 1 0; width:auto; }
   .release-pictures { align-items:center; }
-  dialog.picture-view[data-size] .picture-frame, dialog.picture-view[data-size=fit] img { max-height:calc(100vh - 116px); }
 }
 @media (max-width:640px) {
   .task-steps { flex-wrap:wrap; overflow-x:visible; }
@@ -1865,7 +1875,8 @@ function pictureList(tid, list, heading) {
     return li;
   })));
 }
-// The picture large, inside the page: a click or tap outside it, Escape or Close closes it (the panel stays), and the
+// The picture large, inside the page, in a view of one size whose controls keep their places from picture to picture:
+// a click or tap outside the picture (not in the hint line or the controls' row), Escape or Close closes it (the panel stays), and the
 // focus goes back to the small picture of the one last shown. One larger than the view is shown fitted first; a click
 // or tap on the picture shows it at its real size inside the view, which then scrolls both ways, and another fits it
 // again (data-size, with a hint that says so). From a list of more than one, Previous and Next, the arrow keys and a
@@ -1874,8 +1885,8 @@ function pictureList(tid, list, heading) {
 let pictureShown = null;
 function pictureView(items, index, from) {
   const several = items.length > 1;
-  const img = h("img", {alt:""}), frame = h("div", {class:"picture-frame"}, img);
   const missing = h("p", {class:"bad picture-missing", role:"alert", hidden:true}, T.pictureMissing);
+  const img = h("img", {alt:""}), frame = h("div", {class:"picture-frame"}, img, missing);
   const hint = h("p", {class:"picture-hint muted", hidden:true});
   const count = h("span", {class:"picture-count", "aria-live":several ? "polite" : null});
   const previous = several ? h("button", {type:"button", "data-picture-step":"previous", onclick:() => go(at - 1)}, "‹ ", T.picturePrevious) : null;
@@ -1897,6 +1908,7 @@ function pictureView(items, index, from) {
     view.removeAttribute("data-size"); hint.hidden = true; frame.scrollLeft = 0; frame.scrollTop = 0;
     view.setAttribute("aria-label", item.name);
     count.replaceChildren(...shown([several ? `${i + 1} / ${items.length} · ` : null, item.name]));
+    count.setAttribute("title", item.name);
     if (several) {
       // A button that ends the list is disabled; if it held the focus, the focus goes to the other one, else Close,
       // and never falls to the page's body (where a browser puts it when a focused control becomes disabled).
@@ -1930,11 +1942,16 @@ function pictureView(items, index, from) {
     onclick:e => {
       if (e.target.closest?.("button")) return;  // its buttons do their own part
       if (dragged) return;  // the click a browser may send at the end of a swipe or a drag: neither closes nor zooms
-      if (e.target !== img || !view.getAttribute("data-size")) return close();
+      // The view's content fills the dialog, so a click on the dialog itself is one on the dimmed page around it; one on
+      // the picture's area beside the picture is outside the picture too. Both close. One in the hint line or the
+      // controls' row that hits no button (the count, a gap) does nothing.
+      if (e.target === view || e.target === frame) return close();
+      if (e.target !== img) return;
+      if (!view.getAttribute("data-size")) return close();
       size(view.getAttribute("data-size") === "real" ? "fit" : "real");
       if (view.getAttribute("data-size") === "fit") { frame.scrollLeft = 0; frame.scrollTop = 0; }
-    }}, frame, missing, hint,
-    h("p", {class:"picture-bar"}, h("span", {class:"picture-nav", role:several ? "group" : null}, previous, count, next), closer));
+    }}, h("div", {class:"picture-body"}, frame, hint,
+    h("p", {class:"picture-bar"}, h("span", {class:"picture-nav", role:several ? "group" : null}, previous, count, next), closer)));
   frame.addEventListener("touchstart", e => {
     touch = e.touches?.length === 1 ? {x:e.touches[0].clientX, y:e.touches[0].clientY} : null; }, {passive:true});
   frame.addEventListener("touchend", e => {

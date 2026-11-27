@@ -537,6 +537,45 @@ class PictureTest(DeskCase):
             with self.subTest(language=language):
                 self.assertEqual(out["closedKeys"], {"listeners": 0, "views": 0, "focus": True})
 
+    def test_page_a_click_in_the_picture_views_row_that_hits_no_button_does_nothing(self):
+        for language, _, out in self.pictures_page():
+            with self.subTest(language=language):
+                # the count, a gap in the paging group, a gap in the row and the hint line: the view stays, the
+                # picture and its size too (a click on the dimmed page still closes it: zoom["outsideCloses"])
+                self.assertEqual(out["rowClicks"], [{"where": where, "open": True, "count": "2 / 3 · b.jpg", "size": None}
+                                                    for where in ("count", "group", "row", "hint")])
+                self.assertTrue(out["zoom"]["outsideCloses"])
+
+    def test_page_the_picture_views_controls_keep_their_places(self):
+        for language, _, out in self.pictures_page():
+            with self.subTest(language=language):
+                # the controls are the page's buttons, as the panel's Close (not the underlined link style)
+                classes, close = out["controls"]["classes"], out["controls"]["panelClose"]
+                self.assertEqual(classes, [close, close, close])
+                self.assertNotIn("link", close.split())
+                # the count's box has a width of its own, set by the style sheet and never by the name; the name is
+                # whole in its title
+                self.assertEqual((out["controls"]["title"], out["controls"]["inlineWidth"]), ("b.jpg", None))
+                css = out["css"]
+                count = re.search(r"\ndialog\.picture-view \.picture-count \{([^}]*)\}", css)[1]
+                self.assertIn("flex:none; width:min(26em, calc(100vw - 420px))", count)
+                self.assertIn("white-space:nowrap; overflow:hidden; text-overflow:ellipsis", count)
+                self.assertRegex(css, r"dialog\.picture-view p\.picture-bar \{[^}]*display:grid; "
+                                      r"grid-template-columns:minmax\(0,1fr\) auto minmax\(0,1fr\)")
+                # the view keeps one size, the picture's area takes what the rows leave, the row stays at the bottom;
+                # fitted, nothing scrolls; the hint keeps its line, shown or not
+                view = re.search(r"\ndialog\.picture-view \{([^}]*)\}", css)[1]
+                self.assertIn("width:calc(100vw - 32px); height:calc(100vh - 32px)", view)
+                self.assertRegex(css, r"\.picture-body \{[^}]*grid-template-columns:minmax\(0,1fr\); "
+                                      r"grid-template-rows:minmax\(0,1fr\) auto auto")
+                self.assertRegex(css, r"\ndialog\.picture-view \.picture-frame \{[^}]*overflow:hidden")
+                self.assertRegex(css, r"\.picture-frame img \{[^}]*max-width:100%; max-height:100%; object-fit:contain")
+                self.assertRegex(css, r"dialog\.picture-view\[data-size=real\] \.picture-frame \{ overflow:auto; \}")
+                self.assertRegex(css, r"p\.picture-hint\[hidden\] \{ display:block !important; visibility:hidden; \}")
+                # at 390 the count takes what the buttons leave (fixed by the screen, not by the name)
+                phone = re.search(r"@media \(max-width:640px\) \{\n  dialog\.picture-view p button.*?\n\}", css, re.S)[0]
+                self.assertIn("dialog.picture-view .picture-count { flex:1 1 0; width:auto; }", phone)
+
     def test_page_shows_a_tasks_and_its_verifications_pictures_from_memory_in_the_task_panel_and_pages_through_them(self):
         for language, vid, out in self.pictures_page():
             with self.subTest(language=language):
@@ -627,14 +666,14 @@ class PictureTest(DeskCase):
                 css = out["css"]
                 self.assertRegex(css, r"\.task-pictures ul \{[^}]*flex-wrap:wrap")
                 self.assertRegex(css, r"\.task-pictures li \{[^}]*max-width:100%")
-                self.assertRegex(css, r"dialog\.picture-view img \{[^}]*max-width:calc\(100vw")
-                self.assertRegex(css, r"dialog\.picture-view img \{[^}]*max-height:calc\(100vh")
+                self.assertRegex(css, r"dialog\.picture-view \.picture-frame img \{[^}]*max-width:100%; max-height:100%")
                 self.assertRegex(css, r"dialog\.picture-view\[data-size=real\] img \{[^}]*max-width:none; max-height:none")
-                self.assertRegex(css, r"dialog\.picture-view \.picture-frame \{[^}]*overflow:auto")
-                # the view's controls are the page's buttons: Previous, the count and Next as one group, Close apart;
-                # a long name is cut with an ellipsis
-                self.assertRegex(css, r"dialog\.picture-view\[data-several\] \.picture-nav \{[^}]*justify-content:center")
-                self.assertRegex(css, r"dialog\.picture-view \.picture-count \{[^}]*min-width:0; white-space:nowrap; "
+                self.assertRegex(css, r"dialog\.picture-view\[data-size=real\] \.picture-frame \{[^}]*overflow:auto")
+                # the view's controls are the page's buttons: Previous, the count and Next as one group in the
+                # middle column, Close apart in the last; a long name is cut with an ellipsis
+                self.assertRegex(css, r"dialog\.picture-view \.picture-nav \{[^}]*grid-column:2")
+                self.assertRegex(css, r"dialog\.picture-view \[data-picture-close\] \{[^}]*grid-column:3")
+                self.assertRegex(css, r"dialog\.picture-view \.picture-count \{[^}]*min-width:0;[^}]*white-space:nowrap; "
                                       r"overflow:hidden; text-overflow:ellipsis")
                 self.assertRegex(css, r"dialog\.picture-view \.picture-nav > button, dialog\.picture-view "
                                       r"\[data-picture-close\] \{[^}]*flex:none")

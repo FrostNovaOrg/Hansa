@@ -5633,6 +5633,22 @@ else if (ask === "pictures") (async () => {
 
   out.view = {alt:descendants(dialog, "img")[0].attrs.alt, src:descendants(dialog, "img")[0].attrs.src,
     open:"open" in dialog.attrs, label:dialog.attrs["aria-label"], focused:document.activeElement?.tag, text:dialog.textContent};
+  // Clicks in the hint line and the controls' row that hit no button (the count, the group's gap, the row's gap) do
+  // nothing; the controls are the page's buttons (the panel's Close's class), and the count says the name whole in title
+  const counter = find(dialog, el => el.className === "picture-count");
+  const nav = find(dialog, el => el.className === "picture-nav"), row = find(dialog, el => el.className === "picture-bar");
+  const hintLine = find(dialog, el => el.className.split(" ").includes("picture-hint"));
+  out.rowClicks = [];
+  for (const [where, el] of [["count", counter], ["group", nav], ["row", row], ["hint", hintLine]]) {
+    if (!document.body.kids.includes(dialog)) { out.rowClicks.push({where, open:false, count:null, size:null}); continue; }
+    await el.click(); await flush();
+    const open = document.body.kids.includes(dialog);
+    out.rowClicks.push({where, open, count:open ? bar().count : null, size:dialog.attrs["data-size"] ?? null});
+  }
+  if (!document.body.kids.includes(dialog)) throw new Error("a click in the row closed the view: " + JSON.stringify(out.rowClicks));
+  const panelClose = descendants(panel, "button").find(b => b.attrs["data-panel-close"] != null);
+  out.controls = {classes:descendants(row, "button").map(b => b.className), panelClose:panelClose.className,
+    title:counter.attrs.title, inlineWidth:counter.attrs.style ?? null};
   // Paging: from the second of three, Next, Next at the last (disabled), the arrow keys, Previous to the first
   out.paging = [bar()];
   await step("next").click(); await flush(); out.paging.push(bar());
