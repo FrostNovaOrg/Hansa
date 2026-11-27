@@ -109,13 +109,9 @@ def headings(text):
         yield index + 1, level, title
 
 
-def anchors(text):
-    visible = INLINE_CODE.sub(lambda match: blank(match[0]), without_fences(text))
-    found = set()
-    for match in re.finditer(r'''<a\s+[^>]*\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>''',
-                             visible, re.IGNORECASE):
-        found.add(html.unescape(next(value for value in match.groups() if value is not None)))
-    used = set()
+def heading_slugs(text):
+    """Return GitHub-style heading slugs in document order."""
+    used, slugs = set(), []
     for _, _, title in headings(text):
         # Render text relevant to a heading's slug: keep code/link labels, drop HTML.
         title = INLINE_CODE.sub(lambda match: match[2], title)
@@ -129,8 +125,24 @@ def anchors(text):
             suffix += 1
             slug = f"{base}-{suffix}"
         used.add(slug)
-        found.add(slug)
+        slugs.append(slug)
+    return slugs
+
+
+def anchors(text):
+    visible = INLINE_CODE.sub(lambda match: blank(match[0]), without_fences(text))
+    found = set()
+    for match in re.finditer(r'''<a\s+[^>]*\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>''',
+                             visible, re.IGNORECASE):
+        found.add(html.unescape(next(value for value in match.groups() if value is not None)))
+    found.update(heading_slugs(text))
     return found
+
+
+def inline_code(text):
+    """Yield inline code spans outside fenced code blocks."""
+    for match in INLINE_CODE.finditer(without_fences(text)):
+        yield match[2]
 
 
 def translation_error(english, chinese):
@@ -165,6 +177,69 @@ def translation_error(english, chinese):
         return (f"mermaid block {min(expected_mermaid, actual_mermaid) + 1} differs: "
                 f"English has {expected_mermaid}; Chinese has {actual_mermaid}")
     return None
+
+
+def _normalize_link(destination):
+    url = urlsplit(destination)
+    if url.scheme or url.netloc:
+        return destination
+    fragment = unquote(url.fragment)
+    return f"{url.path}#{fragment}" if fragment else url.path
+
+
+def _readme_link_target(destination, self_slugs, doc_slugs):
+    """Map a README.zh-CN.md link target to the README.md link target it corresponds to."""
+    url = urlsplit(destination)
+    if url.scheme or url.netloc:
+        return destination
+    path, fragment = url.path, unquote(url.fragment)
+    if path == "README.md" and not fragment:
+        return "README.zh-CN.md"
+    if not path:
+        return f"#{self_slugs.get(fragment, fragment)}" if fragment else ""
+    if path.startswith("docs/zh-CN/"):
+        en_path = "docs/" + path[len("docs/zh-CN/"):]
+        if fragment:
+            fragment = doc_slugs(en_path, path).get(fragment, fragment)
+            return f"{en_path}#{fragment}"
+        return en_path
+    return f"{path}#{fragment}" if fragment else path
+
+
+def readme_errors(english, chinese, root=None):
+    """Return every drift of README.zh-CN.md from README.md: headings/fences, link targets and inline code."""
+    errors = []
+    structural = translation_error(english, chinese)
+    if structural:
+        errors.append(structural)
+
+    self_slugs = dict(zip(heading_slugs(chinese), heading_slugs(english)))
+    slug_cache = {}
+
+    def doc_slugs(en_path, zh_path):
+        if zh_path not in slug_cache:
+            if root is not None and (root / en_path).is_file() and (root / zh_path).is_file():
+                slug_cache[zh_path] = dict(zip(
+                    heading_slugs((root / zh_path).read_text(encoding="utf-8")),
+                    heading_slugs((root / en_path).read_text(encoding="utf-8")),
+                ))
+            else:
+                slug_cache[zh_path] = {}
+        return slug_cache[zh_path]
+
+    english_links = list(dict.fromkeys(_normalize_link(dest) for _, dest in links(english)))
+    chinese_links = {_readme_link_target(dest, self_slugs, doc_slugs) for _, dest in links(chinese)}
+    for target in english_links:
+        if target not in chinese_links:
+            errors.append(f"missing link target {target!r}")
+
+    english_code = list(dict.fromkeys(inline_code(english)))
+    chinese_code = set(inline_code(chinese))
+    for span in english_code:
+        if span not in chinese_code:
+            errors.append(f"missing inline code {span!r}")
+
+    return errors
 
 
 def check_translations(root):
@@ -268,6 +343,62 @@ class DocsTest(unittest.TestCase):
     def test_chinese_docs_match_english(self):
         errors = check_translations(ROOT)
         self.assertFalse(errors, "Chinese documentation drift:\n" + "\n".join(errors))
+
+    def test_chinese_readme_matches_english(self):
+        errors = readme_errors(
+            (ROOT / "README.md").read_text(encoding="utf-8"),
+            (ROOT / "README.zh-CN.md").read_text(encoding="utf-8"),
+            root=ROOT,
+        )
+        self.assertFalse(errors, "README.zh-CN.md drift:\n" + "\n".join(errors))
+
+    def test_readme_checker_detects_drift(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "docs/zh-CN").mkdir(parents=True)
+            (root / "docs/guide.md").write_text("# Guide\n## First step\n", encoding="utf-8")
+            (root / "docs/zh-CN/guide.md").write_text("# 指南\n## 第一步\n", encoding="utf-8")
+            english = (
+                "# Hansa\n"
+                "[简体中文](README.zh-CN.md)\n"
+                "## Quick start\n"
+                "See [`hansa doctor`](#quick-start), [Guide](docs/guide.md), "
+                "[Step](docs/guide.md#first-step) and [Antigravity](docs/antigravity.md).\n"
+                "Use `agy` and `hansa serve --host outside:ADDRESS`.\n"
+                "```sh\nhansa init ~/shop/desk\n```\n"
+                "```mermaid\nflowchart LR\nA[\"You\"] --> B[\"Done\"]\n```\n"
+            )
+            chinese = (
+                "# Hansa\n"
+                "[English](README.md)\n"
+                "## 快速开始\n"
+                "已有中文版：[指南](docs/zh-CN/guide.md)、[额外](docs/zh-CN/extra.md)，可用 `extra-cmd`。\n"
+                "见 [`hansa doctor`](#快速开始)、[步骤](docs/zh-CN/guide.md#第一步) 和 "
+                "[Antigravity（英文）](docs/antigravity.md)。\n"
+                "使用 `agy` 和 `hansa serve --host outside:ADDRESS`。\n"
+                "```sh\nhansa init ~/shop/desk\n```\n"
+                "```mermaid\nflowchart LR\nA[\"你\"] --> B[\"完成\"]\n```\n"
+            )
+            self.assertEqual(readme_errors(english, chinese, root=root), [])
+
+            cases = [
+                (chinese.replace("## 快速开始\n", ""), ("heading 2", "Quick start")),
+                (chinese.replace("hansa init ~/shop/desk", "hansa doctor"), ("fenced code block 1", "hansa doctor")),
+                (chinese.replace("[Antigravity（英文）](docs/antigravity.md)", "Antigravity"),
+                 ("missing link target", "docs/antigravity.md")),
+                (chinese.replace("docs/zh-CN/guide.md#第一步", "docs/zh-CN/guide.md"),
+                 ("missing link target", "docs/guide.md#first-step")),
+                (chinese.replace("`hansa serve --host outside:ADDRESS`", "`hansa serve --host`"),
+                 ("missing inline code", "hansa serve --host outside:ADDRESS")),
+                (chinese.replace("`agy`", "agy"), ("missing inline code", "agy")),
+            ]
+            for changed, words in cases:
+                with self.subTest(words=words):
+                    errors = readme_errors(english, changed, root=root)
+                    self.assertTrue(errors)
+                    joined = "\n".join(errors)
+                    for word in words:
+                        self.assertIn(word, joined)
 
     def test_translation_checker_detects_drift(self):
         english = ("# Guide\n## Install\n### Run\n"

@@ -42,7 +42,7 @@ hansa
 
 也可以在那台机器上打开 Claude Code，让它按 [SETUP.md（英文）](SETUP.md) 一步一步问你，和你一起装好 Hansa。这份说明是写给智能体看的，它会用你的语言和你交流。
 
-`~/shop/repo` 是你项目的 git 仓库，里面至少要有一次提交；`~/shop/desk` 是新建的工作台。后面的步骤见[上手指南](docs/zh-CN/getting-started.md)。
+`~/shop/repo` 是你项目的 git 仓库：对于新项目或空项目，`hansa init` 会新建仓库并做一次不含文件的初始提交；如果已有文件，请先提交。`~/shop/desk` 是新建的工作台。后面的步骤见[上手指南](docs/zh-CN/getting-started.md)。
 
 ## 工作原理
 
@@ -68,7 +68,7 @@ flowchart LR
 
 ## 有意用多家模型
 
-一条工作线可以用 Claude Code 的登录、任何兼容 Anthropic API 的接口（比如 DeepSeek 或 Kimi 的），还可以通过 [`contrib/codex`（英文）](contrib/codex/README.md) 用 Codex 的命令行。可以让一家模型写改动、另一家来核验；某家服务商的用量到了上限，任务会转给下一家。所有服务商的费用在网页上汇总在一处，`hansa cost --by provider` 还能按服务商分开看。
+一条工作线可以用 Claude Code 的登录、任何兼容 Anthropic API 的接口（比如 DeepSeek 或 Kimi 的），可以通过 [`contrib/codex`（英文）](contrib/codex/README.md) 用 Codex 的命令行，也可以在 macOS 上用 Google 的 Antigravity 命令行 `agy`（[Antigravity（英文）](docs/antigravity.md)）。可以让一家模型写改动、另一家来核验；某家服务商的用量到了上限，任务会转给下一家。所有服务商的费用在网页上汇总在一处，`hansa cost --by provider` 还能按服务商分开看。
 
 维护者的建议见[模型选择](docs/zh-CN/models.md)。
 
@@ -95,7 +95,7 @@ Hansa 运行的是你自己安装的 Claude Code，用你自己的账号或密�
 - **协调员不在沙箱里。** 尚未获准的命令，Claude Code 都会先问你；另有规则禁止它读取密钥、直接改代码。禁止推送的规则只拦得住写明的那些写法，其余写法靠 Claude Code 先问你。[谁改什么（英文）](docs/who-changes-what.md)
 - **发布要等你**，或者用你事先批准的发布目标。发布在沙箱外运行，用的是工作台所在账号的登录信息。[发布与提醒（英文）](docs/releases.md)
 - **密钥不外露。** 密钥放在 `secrets/` 里，Hansa 所用的账号读得到，只发给对应的服务商。Hansa 会把它认识的密钥在可能显示的地方隐去，含这类密钥的改动一律不合并，但看不到压缩文件里面的内容。密钥保存之前已经记入事件日志的文字会原样保留。[工作台（英文）](docs/desk.md#where-a-desks-files-are)
-- **网页默认不对外。** 它只监听本机，要用 `hansa web` 打印的地址里的令牌才能访问。`hansa serve --host` 可以开放给更大的范围，那时拿到这个地址的人就能批准发布。[令牌（英文）](docs/who-changes-what.md#a-claude-code-sessions-identity-and-the-pages-token)
+- **网页默认不对外。** 它只监听本机，要用 `hansa web` 打印的地址里的令牌才能访问。`hansa serve --host outside:ADDRESS` 可以特意开放给更大的范围，那时网页只能看。[令牌（英文）](docs/who-changes-what.md#a-claude-code-sessions-identity-and-the-pages-token)
 
 更多见[限制](docs/zh-CN/concepts.md#限制)。
 
