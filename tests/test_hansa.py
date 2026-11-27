@@ -1850,6 +1850,28 @@ class DesksTest(unittest.TestCase):
         self.assertEqual(sum(str(gone) in line for line in said.splitlines()), 1)
         self.assertIn(f"hansa desks --forget {shlex.quote(str(gone))}", said)
 
+    def test_desks_keeps_the_folder_problem_when_web_host_cannot_be_read(self):
+        bad, good = self.desk("bad"), self.desk("good")
+        write_json(self.listed, [{"desk": str(d.root)} for d in (bad, good)])
+        host = bad.state_dir / "web-host"
+        host.write_text("localhost", encoding="utf-8")
+        good_row = json.loads(self.say("--json"))["desks"][1]
+        read = Path.read_text
+
+        def unreadable(path, *args, **kwargs):
+            if path == host:
+                raise PermissionError(errno.EACCES, "private failure text")
+            return read(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "read_text", unreadable):
+            said, raw = self.say(), self.say("--json")
+        problem = "folder cannot be read as a desk"
+        self.assertEqual(json.loads(raw), {"desks": [{"desk": str(bad.root), "problem": problem}, good_row],
+                                           "problem": ""})
+        self.assertIn(f"desk {bad.root}: {problem}", said.splitlines())
+        self.assertIn(f"({good.root})", said)
+        self.assertNotIn("private failure text", said + raw)
+
     def test_desks_reports_incompatible_records_and_lists_the_other_desk_without_writes(self):
         odd, good = self.desk("other installation's desk"), self.desk("good")
         write_json(self.listed, [{"desk": str(d.root)} for d in (odd, good)])
@@ -1862,6 +1884,8 @@ class DesksTest(unittest.TestCase):
             ("asks object", odd.asks_path, '{"requests": []}'),
             ("asks number", odd.asks_path, '1'),
             ("asks entry", odd.asks_path, '[[]]'),
+            ("asks broken JSON", odd.asks_path, '[{'),
+            ("asks empty file", odd.asks_path, ''),
             ("task record", task / "meta.json", '[{"state": "queued"}]'),
             ("blocked task", task / "meta.json", '{"state": "blocked", "blocked": [1]}'),
             ("releases object", odd.state_dir / "releases.json", '{"requests": []}'),
@@ -1897,9 +1921,11 @@ class DesksTest(unittest.TestCase):
                                                 "running": 0, "waiting": 0, "review": 0, "releases": 0, "todos": 1})
                     odd_line, = [line for line in said.splitlines() if str(odd.root) in line]
                     self.assertEqual(odd_line, f"desk {odd.root}: {odd_row['problem']}")
-                    for part in ("this hansa cannot read the desk's records", "another version of hansa",
-                                 "from its own installation", status):
-                        self.assertIn(part, odd_line)
+                    problem = odd_row["problem"]
+                    for part in ("this hansa cannot read its records", "another hansa version may keep it",
+                                 "a file may be damaged", "from its own installation"):
+                        self.assertIn(part, problem)
+                    self.assertTrue(problem.endswith(status), problem)
                     self.assertIn(f"({good.root})", said)
                     self.assertIn("1 to-dos waiting", said)
                 finally:
@@ -1914,7 +1940,7 @@ class DesksTest(unittest.TestCase):
         write_json(odd.asks_path, {"requests": []})
         state = menu.rows()
         self.assertEqual([row["desk"] for row in state["desks"]], [str(odd.root), str(good.root)])
-        for lang, label, todos in (("en", "cannot read the desk's records", "0 to-dos"),
+        for lang, label, todos in (("en", "cannot read its records", "0 to-dos"),
                                   ("zh", "无法读取工作台的记录", "0 待办")):
             with self.subTest(lang=lang):
                 screen = menu.screen(state, 0, set(), lang, 240, 24)
@@ -16738,7 +16764,7 @@ class DeskNameSettingTest(unittest.TestCase):
                 self.assertIn(f"{name} ({self.desk.root})", menu.screen(state, 0, set(), lang, 240, 24))
         else:
             self.assertEqual(row, {"desk": str(self.desk.root), "problem": state["desks"][0]["problem"]})
-            self.assertIn("cannot read the desk's records", row["problem"])
+            self.assertIn("cannot read its records", row["problem"])
             self.assertEqual(text.strip(), f"desk {self.desk.root}: {row['problem']}")
         for lang in ("en", "zh"):
             self.assertIn(name, example.next_steps(self.tmp, self.desk, lang))

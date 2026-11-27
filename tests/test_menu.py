@@ -327,6 +327,40 @@ class MenuTest(unittest.TestCase):
             self.assertIn("二/工作台", text)  # a short screen drops rows, not keys
             self.assertNotIn("one/desk", text)
 
+    def test_record_problem_shows_the_full_status_command_at_both_widths_and_languages(self):
+        write_json(self.first.asks_path, {})
+        state = self.state()
+        odd, good = state["desks"]
+        for folder in ("desk's folder", "工作台"):
+            path = "/" + folder.ljust(79, folder[-1])
+            command = f"hansa --desk {shlex.quote(path)} status"
+            problem = odd["problem"].replace(shlex.quote(odd["desk"]), shlex.quote(path))
+            state["desks"][0] = {**odd, "desk": path, "problem": problem}
+            for lang, causes, installation in (
+                    ("en", ("another hansa version", "a file may be damaged"), "from its own installation"),
+                    ("zh", ("另一版本的 hansa", "文件损坏"), "从该工作台自己的安装")):
+                for width in (240, 80):
+                    with self.subTest(folder=folder, lang=lang, width=width):
+                        screen = menu.screen(state, 0, set(), lang, width, 24)
+                        problem_line = screen.splitlines()[2]
+                        for part in (*causes, installation):
+                            self.assertIn(part, problem_line)
+                        self.assertTrue(problem_line.endswith(command), problem_line)
+                        self.assertIn(good["desk_name"], screen.splitlines()[3])
+
+                        short = menu.screen(state, 1, set(), lang, width, 6)
+                        self.assertEqual(len(short.splitlines()), 6)
+                        self.assertIn(good["desk_name"], short.splitlines()[2])
+                        self.assertEqual(short.splitlines()[-2:], screen.splitlines()[-2:])
+
+        short = menu.screen(state, 0, set(), "en", 80, 6)
+        self.assertTrue(short.splitlines()[2].endswith("…"))
+        terminal = Mock(outside=contextlib.nullcontext)
+        row = state["desks"][0]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            menu.perform("\r", row, [row], terminal, "en")
+        self.assertTrue(out.getvalue().splitlines()[0].endswith(command))
+
     def test_chosen_desk_guide_covers_each_state_in_both_languages_at_eighty_columns(self):
         cases = [
             ("gone", False, {}, None, (("s", "start", "Space", "several"), ("s", "启动", "空格", "多个"))),

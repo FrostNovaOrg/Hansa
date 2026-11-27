@@ -1424,9 +1424,10 @@ page address; a desk whose server has never served its page shows
 `page: no address: not started` (`address` is `null` in `--json`), since the
 default port may be another desk's. Missing or unreadable desk
 folders get one line each, and the other desks are still shown. A desk whose
-records this hansa cannot read gets its own line explaining that another version
-of hansa may keep it and to run `hansa --desk DIR status` from that desk's own
-installation. A missing or empty list says `No desks listed. Make one with: hansa init DIR`.
+records this hansa cannot read gets its own line, `this hansa cannot read its
+records (another hansa version may keep it or a file may be damaged), so from
+its own installation run hansa --desk DIR status`. A missing or empty list says
+`No desks listed. Make one with: hansa init DIR`.
 An unreadable list gives the same reason as `hansa status`. `hansa desks --json`
 gives the same facts, including `desk_name` and the full folder in `desk`, in
 `desks` and a list-level `problem` string. A desk with a problem has only `desk`

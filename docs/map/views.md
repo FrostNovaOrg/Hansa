@@ -36,7 +36,7 @@ At load `hansa/views.py` imports `desk`, `run`, `release`, `notify`, `up`, `aler
 ## Traps
 
 - Page translations need a code in `hansa/page_messages.py::describe` or `hansa/page_messages.py::message`, Chinese in `hansa/ui.html::serverMessagesZh` and tests; decode whole forms only; release failures are already Chinese.
-- Keep polled views and `desks` write-free. `desks` reports incompatible records per desk.
+- Keep polled views write-free. `desks` uses `strict=True` in `alert.desk_name`, `Desk.tasks` and `views.web_address`.
 - Keep unsafe fields out of `hansa/views.py::BLOCKED_FIELDS`; `hansa/views.py::blocked_show_text` and `hansa/views.py::blocked_no_commit` guard task output.
 - `hansa/views.py::show_text` treats `page_messages is None` as terminal (`hansa/pictures.py::lines`, `\r`); `hansa/views.py::REPORT_CHARS` matches the adapters.
 
@@ -48,7 +48,7 @@ At load `hansa/views.py` imports `desk`, `run`, `release`, `notify`, `up`, `aler
 - `hansa/views.py::ready_now` to `hansa/views.py::ping_text`: readiness, to-do hints/`ask_ready`, `notes/PROJECT.md`, pings.
 - `hansa/views.py::web_address` to `hansa/views.py::killed_last`: page port/address, held-port, requeued kills.
 - `hansa/views.py::_TIMELINE_BOUNDARIES` to `hansa/views.py::timeline`: rolling-day timeline.
-- `hansa/views.py::desks` to `hansa/views.py::status_text`: desks, desk status, open/closed to-dos.
+- `hansa/views.py::desks` to `hansa/views.py::status_text`: desk record problems, status, to-dos.
 - `hansa/views.py::provider_status_problem` to `hansa/views.py::background_note`: provider limits, markers, moved branches, background work.
 - `hansa/views.py::TEXT_LINES` to `hansa/views.py::run_text`: readers, check/report flags, OOM retries, effort/run labels.
 - `hansa/views.py::BLOCKED_FIELDS` to `hansa/views.py::next_step`: blocked redaction, `/api/task`, project-files, `show`, `next:`.

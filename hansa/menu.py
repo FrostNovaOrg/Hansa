@@ -47,8 +47,8 @@ WORDS = {
               "没有工作台。hansa init 创建工作台并将其列入列表。q 退出。"),
     "gone": ("folder is gone; nothing to do", "文件夹已不存在；没有可做的操作"),
     "unreadable": ("folder cannot be read as a desk; nothing to do", "无法读取工作台；没有可做的操作"),
-    "records_unreadable": ("{problem}", "此版本的 hansa 无法读取工作台的记录。该工作台可能由另一版本的 hansa 管理。"
-                                        "请从它自己的安装运行 {status} 查看。"),
+    "records_unreadable": ("{problem}", "此版本的 hansa 无法读取工作台的记录（可能由另一版本的 hansa 管理，或有文件损坏），"
+                                        "请从该工作台自己的安装运行 {status}"),
     "up": ("running", "运行中"), "busy": ("busy", "在忙"), "stuck": ("stuck", "卡住了"),
     "stopped": ("stopped", "已停止"), "open": ("open", "已打开"), "closed": ("not open", "未打开"),
     "yes": ("yes", "已暂停"), "no": ("no", "否"),
@@ -212,6 +212,18 @@ def cut(text, width):
     return out
 
 
+def wrap_record_problem(text, width, room):
+    """Count terminal rows while keeping the shell command on one logical line for copying."""
+    parts = []
+    while text and len(parts) < room:
+        part = cut(text, width) or "?"
+        parts.append(part)
+        text = text[len(part):]
+    if text:
+        parts[-1] = cut(parts[-1], width - 1) + "…"
+    return "".join(parts), len(parts)
+
+
 def screen(state, chosen, ticks, lang, width, height):
     width, height = width or 80, height or 24
     lines = [words(lang, "title")]
@@ -233,17 +245,29 @@ def screen(state, chosen, ticks, lang, width, height):
     aligned = [table[0]] + [line for row, line in zip(state["desks"], table[1:]) if not row.get("problem")]
     sizes = [max(cells(cut(r[i], 200)) for r in aligned) for i in range(7)]
     rendered = ["  ".join(cut(v, 200) + " " * (sizes[i] - cells(cut(v, 200))) for i, v in enumerate(r)) for r in table]
-    for i, row in enumerate(state["desks"], 1):
-        if row.get("problem"):
-            rendered[i] = "  ".join(cut(v, 200) for v in table[i]).rstrip()
     tail = [state["problem"] or words(lang, "empty")] if state["problem"] or not state["desks"] else []
     tail += guide(state["desks"][chosen], lang) if state["desks"] else []
     tail += [words(lang, "keys1"), words(lang, "keys2")]
     room = max(0, height - 2 - len(tail))
-    offset = max(0, chosen - room + 1)
-    lines += rendered[:1] + rendered[1 + offset:1 + offset + room]
-    lines = lines[:max(0, height - len(tail))] + tail
-    return "\x1b[H\x1b[2J" + "\r\n".join(cut(line.rstrip(), width) for line in lines[:height])
+    visible, remaining = [], room
+    for i, values in enumerate(table[1:] if room else []):
+        problem = state["desks"][i].get("problem") or ""
+        if problem.startswith(views.DESK_RECORDS_UNREADABLE):
+            prefix = "  ".join(cut(v, 200) for v in values[:2])
+            text, span = wrap_record_problem(f"{prefix}  {values[2]}", width, room)
+        else:
+            text = "  ".join(cut(v, 200) for v in values) if problem else rendered[i + 1]
+            text, span = cut(text.rstrip(), width), 1
+        if i > chosen and span > remaining:
+            break
+        while span > remaining:
+            remaining += visible.pop(0)[1]
+        visible.append((text, span))
+        remaining -= span
+    lines = [cut(line.rstrip(), width) for line in [*lines, rendered[0]]]
+    lines += [text for text, _ in visible]
+    lines = lines[:max(0, height - len(tail))] + [cut(line.rstrip(), width) for line in tail]
+    return "\x1b[H\x1b[2J" + "\r\n".join(lines[:height])
 
 
 class Terminal:

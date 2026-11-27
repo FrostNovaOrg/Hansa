@@ -699,7 +699,7 @@ def web_address(desk: Desk, *, strict: bool = False) -> tuple:
         host = host_path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         host = ""
-    except (OSError, UnicodeError) as e:
+    except UnicodeError as e:
         raise DeskRecordError(host_path) from e
     if host and not re.fullmatch(r"[\w.:%-]+", host):
         raise DeskRecordError(host_path)
@@ -1078,7 +1078,7 @@ def timeline(desk: Desk, *, at: float | None = None) -> dict:
     return timeline_data(lanes, tasks, events, releases, trials, at)
 
 
-DESK_RECORDS_UNREADABLE = "this hansa cannot read the desk's records"
+DESK_RECORDS_UNREADABLE = "this hansa cannot read its records"
 
 
 def desks() -> dict:
@@ -1121,8 +1121,8 @@ def desks() -> dict:
         except (DeskRecordError, AttributeError, TypeError):
             status = f"hansa --desk {shlex.quote(str(root))} status"
             row = {"desk": str(root), "problem":
-                   f"{DESK_RECORDS_UNREADABLE}. It may be kept by another version of hansa. "
-                   f"Run {status} from its own installation to see this desk."}
+                   f"{DESK_RECORDS_UNREADABLE} (another hansa version may keep it or a file may be damaged), "
+                   f"so from its own installation run {status}"}
         except (OSError, UnicodeError, SettingsError):
             row = {"desk": str(root), "problem": "folder cannot be read as a desk"}
         rows.append(row)
