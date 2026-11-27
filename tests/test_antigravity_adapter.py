@@ -6,6 +6,7 @@ tests/test_codex.py's codex_runtime does for Codex."""
 import json
 import os
 import shlex
+import signal
 import sys
 import time
 import unittest
@@ -20,7 +21,7 @@ git_env.apply()
 
 from hansa.desk import write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem  # noqa: E402
-from tests.kit import setUpModule, sh_out  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
+from tests.kit import setUpModule, sh_out, until  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
@@ -302,9 +303,114 @@ class AntigravityAdapterTest(DeskCase):
         self.assertIn("conversation: a new one, as the earlier task ran on the Antigravity adapter, which leaves no "
                       "conversation to go on from", shown)
 
+    def test_a_run_past_the_lanes_ceiling_of_turns_stops_without_continuing_and_shows_the_ceiling(self):
+        from contrib.antigravity.tests.agykit import processes_refused as agy_processes_refused
+        from hansa import run
+        s = self.save()
+        s["lanes"]["a"]["max_turns"] = 2
+        self.assertEqual(self.desk.save_settings(s), [])
+        cid = "8bfc5a1a-0000-4000-8000-000000000002"
+        check_children = not agy_processes_refused()
+        # A child in its own session, as agy runs a command on its pty (test_stop.py's RUNNING), waited until its
+        # pid files exist before the third tool step stops the run; skipped only where the adapter cannot list procs.
+        left_running = [
+            {"fake": "command", "line": "sleep 300 & echo $! > @@DIR@@/cmd-child; echo $$ > @@DIR@@/cmd-shell; wait"},
+            {"fake": "command", "line": "while [ ! -s @@DIR@@/cmd-child ] || [ ! -s @@DIR@@/cmd-shell ]; do sleep 0.05; done",
+             "wait": True},
+        ] if check_children else []
+
+        def recorded_pids():
+            pids = []
+            for name in ("agy-record.json", "srt-record.json"):
+                path = self.agy / name
+                if path.exists():
+                    pids.append(json.loads(path.read_text())["pid"])
+            for name in ("cmd-shell", "cmd-child"):
+                path = self.agy / name
+                if path.exists() and path.read_text().strip().isdigit():
+                    pids.append(int(path.read_text().strip()))
+            return pids
+
+        def reap():
+            for pid in recorded_pids():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        self.addCleanup(reap)
+
+        self.fake_says(self.made(
+            "over-turns.jsonl",
+            {"event": "init", "conversation_id": cid, "init": {"model": MODEL, "cwd": "/w", "tools": ["run_command"],
+                                                               "permission_mode": "always-proceed"}},
+            agent_text(cid, 1, "Looking at the files.\n"),
+            agent_done(cid, 1, input_tokens=4000, output_tokens=100, cache_read_tokens=1000),
+            tool_step(cid, 2, "ACTIVE"),
+            tool_step(cid, 2, "DONE"),
+            *left_running,
+            agent_text(cid, 3, "Still working.\n"),
+            agent_done(cid, 3, input_tokens=7000, output_tokens=150, cache_read_tokens=2000),
+            tool_step(cid, 4, "ACTIVE"),
+            tool_step(cid, 4, "DONE"),
+            tool_step(cid, 5, "ACTIVE"),  # third tool step, past the lane's ceiling of 2 turns
+            {"fake": "hang"},
+        ))
+        tid = self.desk.new_task("Keep taking steps", lane="a")
+        t0 = time.time()
+        m = self.settle(Dispatcher(self.desk), tid)
+        self.assertLess(time.time() - t0, 60, "the fake agy hangs 300 s: it was stopped at the ceiling, not waited for")
+        self.ran_the_adapter()
+        # The task fails at the turn ceiling, keeping everything agy wrote so far, with no retry and no provider rest.
+        expected_error = f"stopped at the ceiling of 2 turns: {run.CEILING}"
+        self.assertEqual((m["state"], m["error"]), ("failed", expected_error), m)
+        self.assertNotIn("report was written after the stop", m["error"])
+        # Stopped at the ceiling; hansa tries wrap_up, the adapter refuses --resume without starting srt or agy again.
+        self.assertEqual(len(self.calls("agy")), 1, self.calls("agy"))
+        self.assertEqual(len(self.calls("srt")), 1, self.calls("srt"))
+        wu = m.get("wrap_up") or {}
+        self.assertEqual((wu.get("limit_turns"), wu.get("wrote")), (2, False), m)
+        refused = json.loads((self.desk.tasks_dir / tid / "run.json").read_text())
+        self.assertIn("resume is not supported on the Antigravity provider", refused["result"])
+        self.assertEqual(m["attempts"], [], m)
+        self.assertEqual(self.desk.provider_state(), {})
+        self.nothing_committed(m)
+        self.assertEqual((self.desk.tasks_dir / tid / "result.md").read_text(), "Looking at the files.\n\nStill working.\n")
+        shown = self.hansa("show", tid)
+        self.assertIn(f"{tid} · failed · lane a · ag ({MODEL}", shown)
+        self.assertIn(f"error: {expected_error}", shown)
+        self.assertNotIn("report was written after the stop", shown)
+        self.assertIn("report:\n  Looking at the files.\n  \n  Still working.\n", shown)
+        self.assertNotIn("resume is not supported", shown)
+        self.assertIn(f"usage {MODEL}: in 11,000 · out 250 · cache read 3,000 · cache write 0", shown)
+        self.assertIn("split the task or make it clearer", shown)
+        pids = recorded_pids()
+        self.assertEqual(len(pids), 4 if check_children else 2, pids)
+        until(self, lambda: not any(run.alive(pid) for pid in pids), 10,
+              failure=lambda: f"still running after turn ceiling: {[p for p in pids if run.alive(p)]}")
+
 
 def stderr(text) -> dict:
     return {"fake": "stderr", "text": text}
+
+
+def agent_text(cid: str, index: int, text: str) -> dict:
+    return {"event": "step_update", "step_update": {"conversation_id": cid, "step_index": index, "state": "ACTIVE",
+                                                    "step_type": "agent_response", "text_delta": text}}
+
+
+def agent_done(cid: str, index: int, *, input_tokens: int, output_tokens: int, cache_read_tokens: int) -> dict:
+    total = input_tokens + output_tokens + cache_read_tokens
+    return {"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": index, "state": "DONE", "step_type": "agent_response",
+        "duration_seconds": 1.0, "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens,
+                                           "thinking_tokens": 0, "cache_read_tokens": cache_read_tokens,
+                                           "total_tokens": total}}}
+
+
+def tool_step(cid: str, index: int, state: str = "ACTIVE", command: str = "ls") -> dict:
+    return {"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": index, "state": state, "step_type": "tool", "tool_name": "run_command",
+        "tool_info": {"name": "run_command", "parameters": {"CommandLine": command}}}}
 
 
 def agy_error(**fields) -> dict:
