@@ -43,6 +43,9 @@ when the run ends, however it ended.
   without one runs at the task's or the provider's effort. A task's `--model` is not used; the provider's is.
 - **Replies** in `hansa status` and `hansa show` count `agy`'s tool steps. The lane's ceiling of turns counts
   the same steps.
+- **The report** of a successful run is `agy`'s last message. What it said between tool steps is left out:
+  `agy`'s own `response` joins every message. A run that did not succeed keeps everything said so far.
+- **Usage** shows as input what missed `agy`'s cache and as cache read what hit it; `agy` counts them apart.
 
 Providers on one Antigravity home share their rests, as [Codex](codex.md) providers on one home do
 (see [Tasks](tasks.md)). The [adapter's README](../contrib/antigravity/README.md#how-failures-read) lists the
