@@ -566,7 +566,8 @@ at its verification step, if those runs left pictures. Open a picture for a larg
 screen opens fitted to it; tap or click the picture to see it at its real size, scrolling both ways, and again to
 fit it. From a list of more than one, Previous and Next, the left and right arrow keys and a sideways swipe
 move through that list, with a count and the name ("2 / 8 · shot.png"); Previous on the first and Next on the
-last do nothing, a swipe at real size scrolls the picture instead, and the next picture is shown fitted. One
+last are disabled (the focus then moves to the other button, so the arrow keys go on working wherever the
+focus is), a swipe at real size scrolls the picture instead, and the next picture is shown fitted. One
 that cannot be loaded says so, and the others are still a press away. Close, Escape or a click outside the
 picture closes the view only, and the focus goes back to the small picture of the one last shown. At phone
 width the view's buttons and the picture counts are at least 44 px tall to press.

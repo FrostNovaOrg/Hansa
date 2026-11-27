@@ -3613,6 +3613,9 @@ class MergeTest(DeskCase):
                 self.assertNotIn("abcdef0123456789", steps[4]["text"])
                 self.assertRegex(shown["css"], r"@media \(max-width:640px\)\s*\{\s*\.task-steps\s*\{[^}]*flex-wrap:wrap")
                 self.assertRegex(shown["css"], r"\.task-panel-body > \*\s*\{[^}]*max-width:100%")
+                # each card as tall as its own content, at the top, sideways at 1280 and in two columns at 390
+                self.assertRegex(shown["css"], r"\n\.task-steps \{[^}]*align-items:flex-start")
+                self.assertNotRegex(shown["css"], r"\.task-steps \{[^}]*align-items:stretch")
 
     def test_task_box_steps_current_queue_verification_and_merge(self):
         for language in ("en", "zh"):

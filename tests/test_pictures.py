@@ -493,9 +493,12 @@ class PictureTest(DeskCase):
         self.assertNotIn(str(self.desk.tasks_dir / "t0001" / "pictures"), page["text"])
         self.assertIn("pictures left out: not a picture", self.hansa("show", "t0001"))
 
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_page_shows_a_tasks_and_its_verifications_pictures_from_memory_in_the_task_panel_and_pages_through_them(self):
+    def pictures_page(self):
+        """The "pictures" page scenario on goal g1 (t0001's three pictures, its verification's one), t0003 with none
+        and t0004 whose picture is gone: (language, what it gives) for each language."""
         from hansa import goals, web
+        if not shutil.which("node"):
+            self.skipTest("needs node to run the page's script")
         vid = self.goal_with_pictures()
         self.hansa("add", "Plain task")  # t0003, no pictures
         self.hansa("add", "Gone picture")  # t0004: its record names one the route no longer answers
@@ -508,11 +511,35 @@ class PictureTest(DeskCase):
         harness = self.tmp / "pictures-page.js"
         harness.write_text(self.PAGE_HARNESS)
         for language in ("en", "zh"):
+            r = subprocess.run(["node", str(harness), str(web.UI), "pictures", language], input=json.dumps(given),
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            yield language, vid, json.loads(r.stdout)
+
+    def test_page_arrow_keys_page_with_the_focus_on_the_pages_body(self):
+        for language, _, out in self.pictures_page():
             with self.subTest(language=language):
-                r = subprocess.run(["node", str(harness), str(web.UI), "pictures", language], input=json.dumps(given),
-                                   capture_output=True, text=True, timeout=60)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                out = json.loads(r.stdout)
+                # the view's arrow keys are the document's while it is open: the focus need not be in the view
+                self.assertEqual(out["bodyKeys"], ["2 / 3 · b.jpg", "1 / 3 · a.png"])
+
+    def test_page_a_paging_button_disabled_with_the_focus_gives_it_to_a_control_in_the_view(self):
+        for language, _, out in self.pictures_page():
+            with self.subTest(language=language):
+                # Next pressed to the last, Previous to the first: the focus goes to the other one, never to the body
+                # (where a browser puts it when a focused control becomes disabled), and the arrow keys go on
+                self.assertEqual(out["nextToLast"], {"count": "3 / 3 · c.webp", "inView": True, "enabled": True,
+                                                     "which": "previous", "arrowAfter": "2 / 3 · b.jpg"})
+                self.assertEqual(out["previousToFirst"], {"count": "1 / 3 · a.png", "inView": True, "enabled": True,
+                                                          "which": "next", "arrowAfter": "2 / 3 · b.jpg"})
+
+    def test_page_a_closed_picture_view_leaves_the_keys_alone(self):
+        for language, _, out in self.pictures_page():
+            with self.subTest(language=language):
+                self.assertEqual(out["closedKeys"], {"listeners": 0, "views": 0, "focus": True})
+
+    def test_page_shows_a_tasks_and_its_verifications_pictures_from_memory_in_the_task_panel_and_pages_through_them(self):
+        for language, vid, out in self.pictures_page():
+            with self.subTest(language=language):
                 en = language == "en"
                 self.assertEqual(out["count"], "4 pictures" if en else "4 张图片")
                 self.assertEqual(out["beforeOpen"], 0, "pictures load when the panel opens, not with the page")
@@ -604,13 +631,21 @@ class PictureTest(DeskCase):
                 self.assertRegex(css, r"dialog\.picture-view img \{[^}]*max-height:calc\(100vh")
                 self.assertRegex(css, r"dialog\.picture-view\[data-size=real\] img \{[^}]*max-width:none; max-height:none")
                 self.assertRegex(css, r"dialog\.picture-view \.picture-frame \{[^}]*overflow:auto")
-                # at phone width a press area of 44px for Close and the picture counts; desktop keeps button.link as it was
-                phone = re.search(r"@media \(max-width:640px\) \{\n  dialog\.picture-view p button\.link.*?\n\}", css, re.S)
+                # the view's controls are the page's buttons: Previous, the count and Next as one group, Close apart;
+                # a long name is cut with an ellipsis
+                self.assertRegex(css, r"dialog\.picture-view\[data-several\] \.picture-nav \{[^}]*justify-content:center")
+                self.assertRegex(css, r"dialog\.picture-view \.picture-count \{[^}]*min-width:0; white-space:nowrap; "
+                                      r"overflow:hidden; text-overflow:ellipsis")
+                self.assertRegex(css, r"dialog\.picture-view \.picture-nav > button, dialog\.picture-view "
+                                      r"\[data-picture-close\] \{[^}]*flex:none")
+                # at phone width a press area of 44px for the view's buttons and the picture counts; desktop keeps
+                # button.link as it was
+                phone = re.search(r"@media \(max-width:640px\) \{\n  dialog\.picture-view p button.*?\n\}", css, re.S)
                 self.assertIsNotNone(phone)
-                for selector in ("dialog.picture-view p button.link", "button.link[data-goal-pictures]",
+                for selector in ("dialog.picture-view p button", "button.link[data-goal-pictures]",
                                  "button.link[data-release-picture]"):
                     self.assertRegex(phone[0], re.escape(selector) + r"[^{]*\{[^}]*min-height:44px")
-                self.assertRegex(phone[0], r"dialog\.picture-view p button\.link \{[^}]*min-width:44px")
+                self.assertRegex(phone[0], r"dialog\.picture-view p button \{[^}]*min-width:44px")
                 self.assertRegex(phone[0], r"\.release-pictures \{[^}]*align-items:center")
                 self.assertRegex(css, r"\nbutton\.link \{[^}]*min-height:0;")
 

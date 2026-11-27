@@ -235,7 +235,7 @@ section.push-addresses { overflow-wrap:anywhere; }
 /* The report: prose wraps; a table or a fenced code block keeps its lines and scrolls sideways in its own block */
 pre.task-report { font:12px/1.6 ui-monospace,Menlo,monospace; }
 pre.task-report-wide { white-space:pre; overflow-wrap:normal; overflow-x:auto; margin:4px 0; padding:8px 10px; background:var(--surface); border-radius:6px; }
-.task-steps { display:flex; flex-wrap:nowrap; overflow-x:auto; align-items:stretch; gap:8px; list-style:none; padding:0; margin:0 0 12px; max-width:100%; }
+.task-steps { display:flex; flex-wrap:nowrap; overflow-x:auto; align-items:flex-start; gap:8px; list-style:none; padding:0; margin:0 0 12px; max-width:100%; }
 .task-step { flex:1 0 150px; min-width:0; max-width:100%; padding:8px; border:1px solid var(--line); border-radius:7px; overflow-wrap:anywhere; }
 .task-step + .task-step::before { content:"→ "; }
 .task-step > strong { font:600 12px/1.6 system-ui,sans-serif; }
@@ -264,14 +264,18 @@ dialog.picture-view[data-size=fit] img { cursor:zoom-in; }
 dialog.picture-view[data-size=real] img { max-width:none; max-height:none; cursor:zoom-out; }
 dialog.picture-view p.picture-hint { display:block; font-size:12px; }
 /* A list of more than one pages through: Previous, the count with the name, Next (and the arrow keys, a swipe) */
-dialog.picture-view p.picture-bar { align-items:center; }
-dialog.picture-view[data-several] .picture-count { flex:1; min-width:0; text-align:center; }
-dialog.picture-view[data-several] [data-picture-close] { margin-left:12px; }
+dialog.picture-view p.picture-bar { align-items:center; gap:12px; }
+dialog.picture-view .picture-nav { flex:1; min-width:0; display:flex; align-items:center; gap:8px; }
+dialog.picture-view[data-several] .picture-nav { justify-content:center; }
+dialog.picture-view .picture-nav > button, dialog.picture-view [data-picture-close] { flex:none; white-space:nowrap; }
+/* a long name is cut with an ellipsis; the count before it and the buttons stay */
+dialog.picture-view .picture-count { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 dialog.picture-view p.picture-missing { display:block; padding:32px 24px; text-align:center; }
 /* At phone width the viewer's Close and the picture counts get a press area of 44px, their look unchanged */
 @media (max-width:640px) {
-  dialog.picture-view p button.link, button.link[data-goal-pictures], button.link[data-release-picture] { display:inline-flex; align-items:center; min-height:44px; vertical-align:middle; }
-  dialog.picture-view p button.link { justify-content:center; min-width:44px; }
+  dialog.picture-view p button, button.link[data-goal-pictures], button.link[data-release-picture] { display:inline-flex; align-items:center; min-height:44px; vertical-align:middle; }
+  dialog.picture-view p button { justify-content:center; min-width:44px; padding:6px 9px; }
+  dialog.picture-view p.picture-bar, dialog.picture-view .picture-nav { gap:6px; }
   .release-pictures { align-items:center; }
   dialog.picture-view[data-size] .picture-frame, dialog.picture-view[data-size=fit] img { max-height:calc(100vh - 116px); }
 }
@@ -1874,9 +1878,9 @@ function pictureView(items, index, from) {
   const missing = h("p", {class:"bad picture-missing", role:"alert", hidden:true}, T.pictureMissing);
   const hint = h("p", {class:"picture-hint muted", hidden:true});
   const count = h("span", {class:"picture-count", "aria-live":several ? "polite" : null});
-  const previous = several ? h("button", {type:"button", class:"link", "data-picture-step":"previous", onclick:() => go(at - 1)}, "‹ ", T.picturePrevious) : null;
-  const next = several ? h("button", {type:"button", class:"link", "data-picture-step":"next", onclick:() => go(at + 1)}, T.pictureNext, " ›") : null;
-  const closer = h("button", {type:"button", class:"link", "data-picture-close":"", onclick:() => close()}, T.pictureClose);
+  const previous = several ? h("button", {type:"button", "data-picture-step":"previous", onclick:() => go(at - 1)}, "‹ ", T.picturePrevious) : null;
+  const next = several ? h("button", {type:"button", "data-picture-step":"next", onclick:() => go(at + 1)}, T.pictureNext, " ›") : null;
+  const closer = h("button", {type:"button", "data-picture-close":"", onclick:() => close()}, T.pictureClose);
   let at = index, sequence = 0, touch = null, dragged = 0;
   const size = value => { view.setAttribute("data-size", value); hint.hidden = false;
     hint.textContent = value === "real" ? T.pictureFit : T.pictureRealSize; };
@@ -1893,7 +1897,13 @@ function pictureView(items, index, from) {
     view.removeAttribute("data-size"); hint.hidden = true; frame.scrollLeft = 0; frame.scrollTop = 0;
     view.setAttribute("aria-label", item.name);
     count.replaceChildren(...shown([several ? `${i + 1} / ${items.length} · ` : null, item.name]));
-    if (several) { previous.disabled = i === 0; next.disabled = i === items.length - 1; }
+    if (several) {
+      // A button that ends the list is disabled; if it held the focus, the focus goes to the other one, else Close,
+      // and never falls to the page's body (where a browser puts it when a focused control becomes disabled).
+      const held = [previous, next].find(b => b === document.activeElement);
+      previous.disabled = i === 0; next.disabled = i === items.length - 1;
+      if (held?.disabled) ([previous, next].find(b => b !== held && !b.disabled) || closer).focus({focusVisible:true});
+    }
     const put = url => { if (token !== sequence) return;
       missing.hidden = true; img.hidden = false; img.setAttribute("alt", item.name); img.setAttribute("src", url);
       if (img.complete && img.naturalWidth) check(); };
@@ -1902,18 +1912,21 @@ function pictureView(items, index, from) {
   };
   const go = i => { if (i >= 0 && i < items.length && i !== at) showAt(i); };
   const close = () => {
-    window.removeEventListener?.("resize", check); view.close?.(); view.remove(); pictureShown = null;
+    window.removeEventListener?.("resize", check); document.removeEventListener?.("keydown", arrows);
+    view.close?.(); view.remove(); pictureShown = null;
     // The small picture of the one last shown, in the panel as it is now (a refresh may have drawn it again)
     const thumbs = [...taskPanel.querySelectorAll("button")].filter(b => b.getAttribute("data-picture") && !b.disabled);
     const key = item => `${item.tid}/${item.n}`;
     (thumbs.find(b => b.getAttribute("data-picture") === key(items[at])) || (taskPanel.contains(from) ? from : null)
       || thumbs.find(b => b.getAttribute("data-picture") === key(items[index])) || from)?.focus();
   };
+  // The arrow keys page wherever the focus is while the view is open (on the page's body too), and nothing of the
+  // view listens once it is closed.
+  const arrows = e => {
+    if (!several || !["ArrowLeft", "ArrowRight"].includes(e.key) || e.altKey || e.ctrlKey || e.metaKey) return;
+    e.preventDefault(); go(at + (e.key === "ArrowLeft" ? -1 : 1));
+  };
   const view = h("dialog", {class:"picture-view", "data-several":several ? "" : null, oncancel:e => { e.preventDefault(); close(); },
-    onkeydown:e => {
-      if (!several || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
-      e.preventDefault(); go(at + (e.key === "ArrowLeft" ? -1 : 1));
-    },
     onclick:e => {
       if (e.target.closest?.("button")) return;  // its buttons do their own part
       if (dragged) return;  // the click a browser may send at the end of a swipe or a drag: neither closes nor zooms
@@ -1921,7 +1934,7 @@ function pictureView(items, index, from) {
       size(view.getAttribute("data-size") === "real" ? "fit" : "real");
       if (view.getAttribute("data-size") === "fit") { frame.scrollLeft = 0; frame.scrollTop = 0; }
     }}, frame, missing, hint,
-    h("p", {class:"picture-bar"}, previous, count, next, closer));
+    h("p", {class:"picture-bar"}, h("span", {class:"picture-nav", role:several ? "group" : null}, previous, count, next), closer));
   frame.addEventListener("touchstart", e => {
     touch = e.touches?.length === 1 ? {x:e.touches[0].clientX, y:e.touches[0].clientY} : null; }, {passive:true});
   frame.addEventListener("touchend", e => {
@@ -1935,6 +1948,7 @@ function pictureView(items, index, from) {
   img.addEventListener("load", check);
   img.addEventListener("error", () => { if (img.getAttribute("src")) fail(sequence); });
   window.addEventListener("resize", check);
+  document.addEventListener("keydown", arrows);
   showAt(index);
   document.body.append(view);
   if (view.showModal) view.showModal(); else view.setAttribute("open", "");

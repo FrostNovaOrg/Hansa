@@ -4456,6 +4456,7 @@ const descendants = (root, tag) => !root ? [] : root.kids.flatMap(child => child
   ? [...(child.tag === tag ? [child] : []), ...descendants(child, tag)] : []);
 const document = {createElement: t => new El(t), createElementNS: (namespace, t) => new El(t),
   addEventListener(k, f) { (windowEvents[k] ||= []).push(f); },
+  removeEventListener(k, f) { if (windowEvents[k]) windowEvents[k] = windowEvents[k].filter(g => g !== f); },
   createTextNode: s => new Text(s), title: "", body: new El("body"), documentElement: new El("html"),
   hidden: false, activeElement: null, querySelectorAll: s => {
     const match = /^(#[\w-]+) (\w+)$/.exec(s); return match ? descendants(ids[match[1]], match[2]) : []; },
@@ -4619,6 +4620,7 @@ function openPage(search = "", hash = "") {
   setTimeout:later, clearTimeout:id => timers.delete(id),
   setInterval(f, delay) { (windowEvents.interval ||= []).push(f); return later(f, delay, true); },
   window: {scrollTo() {}, matchMedia:q => /max-width/.test(q) ? phoneQuery : motionQuery, addEventListener(k, f) { (windowEvents[k] ||= []).push(f); },
+    removeEventListener(k, f) { if (windowEvents[k]) windowEvents[k] = windowEvents[k].filter(g => g !== f); },
     confirm(message) { confirmations.push(message); return confirmReply; }}, console,
   URL: class extends URL {
     static createObjectURL(blob) { blobs.push(blob); return "blob:page-test-" + blobs.length; }
@@ -5611,6 +5613,7 @@ else if (ask === "pictures") (async () => {
   out.requests = pictureGets().map(r => ({path:r.path, auth:r.headers.Authorization, cache:r.cache, mode:r.mode, redirect:r.redirect}));
   const thumbs = descendants(lists.find(l => l.attrs["data-pictures"] === "t0001"), "button"), thumb = thumbs[1];
   out.thumbEnabled = !thumb.disabled; thumb.focus();
+  const listeners = (windowEvents.keydown || []).length;  // before the view opens
   await thumb.click();
   const dialog = document.body.kids.find(k => k.tag === "dialog");
   const bar = () => {
@@ -5623,7 +5626,11 @@ else if (ask === "pictures") (async () => {
       missingText:find(view, el => el.className.includes("picture-missing")).textContent};
   };
   const step = name => descendants(document.body.kids.find(k => k.tag === "dialog"), "button").find(b => b.attrs["data-picture-step"] === name);
-  const key = k => dialog.on.keydown({key:k, preventDefault() {}});
+  // a key as the browser sends it: to the document's and the window's listeners, from where the focus is
+  const key = k => { for (const f of [...(windowEvents.keydown || [])]) f({key:k, target:document.activeElement, preventDefault() {}}); };
+  const inView = () => { const a = document.activeElement, v = document.body.kids.find(k => k.tag === "dialog");
+    return {inView:!!v && v.contains(a), enabled:!!a && !a.disabled, which:a?.attrs?.["data-picture-step"] || (a?.attrs?.["data-picture-close"] != null ? "close" : a?.tag)}; };
+
   out.view = {alt:descendants(dialog, "img")[0].attrs.alt, src:descendants(dialog, "img")[0].attrs.src,
     open:"open" in dialog.attrs, label:dialog.attrs["aria-label"], focused:document.activeElement?.tag, text:dialog.textContent};
   // Paging: from the second of three, Next, Next at the last (disabled), the arrow keys, Previous to the first
@@ -5633,6 +5640,19 @@ else if (ask === "pictures") (async () => {
   key("ArrowLeft"); await flush(); out.paging.push(bar());
   await step("previous").click(); await flush(); out.paging.push(bar());
   key("ArrowLeft"); await flush(); out.paging.push(bar());
+  // The arrow keys with the focus on the page's body page too
+  document.activeElement = document.body;
+  key("ArrowRight"); await flush(); out.bodyKeys = [bar().count];
+  key("ArrowLeft"); await flush(); out.bodyKeys.push(bar().count);
+  // A paging button that becomes disabled while it holds the focus hands the focus to a control in the view
+  step("next").focus(); await step("next").click(); await flush();
+  step("next").focus(); await step("next").click(); await flush();
+  out.nextToLast = {count:bar().count, ...inView()};
+  key("ArrowLeft"); await flush(); out.nextToLast.arrowAfter = bar().count;
+  step("previous").focus(); await step("previous").click(); await flush();
+  out.previousToFirst = {count:bar().count, ...inView()};
+  key("ArrowRight"); await flush(); out.previousToFirst.arrowAfter = bar().count;
+  key("ArrowLeft"); await flush();
   // A sideways swipe moves on; at real size it scrolls the picture and leaves it (data-size real)
   const frame = find(dialog, el => el.className === "picture-frame"), image = descendants(dialog, "img")[0];
   const swipe = dx => { frame.on.touchstart({touches:[{clientX:200, clientY:100}]});
@@ -5650,6 +5670,10 @@ else if (ask === "pictures") (async () => {
   out.panelAfterEscape = !panel.hidden && document.body.kids.includes(dialog);
   dialog.on.cancel({preventDefault() {}});  // Escape
   out.escape = {closed:!document.body.kids.includes(dialog), focusBack:document.activeElement === thumb, panelOpen:!panel.hidden};
+  // Closed: nothing of the view listens to the keys any more
+  out.closedKeys = {listeners:(windowEvents.keydown || []).length - listeners};
+  const views = () => document.body.kids.filter(k => k.tag === "dialog").length, focused = document.activeElement;
+  key("ArrowRight"); key("ArrowLeft"); await flush(); out.closedKeys.views = views(); out.closedKeys.focus = document.activeElement === focused;
   // Close after paging: the focus goes to the small picture of the one last shown
   await thumb.click(); await step("next").click(); await flush();
   await descendants(document.body.kids.find(k => k.tag === "dialog"), "button").find(b => b.attrs["data-picture-close"] != null).click();
