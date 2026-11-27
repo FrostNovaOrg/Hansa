@@ -130,6 +130,11 @@ class Check(Scratch):
         many = [f"gemini-x-{i}-high" for i in range(15)]
         self.assertEqual(shim.model_missing("gemini-x", "max", many).count("-high"), shim.MODELS_SHOWN)
 
+    def test_json_answer_handles_deeply_nested_json(self):
+        deep = "[" * 100000 + "]" * 100000
+        self.assertIsNone(shim.json_answer(deep))
+        self.assertEqual(shim.json_answer(f'{deep}\n{{"status": "SUCCESS"}}\n'), {"status": "SUCCESS"})
+
     def test_a_link_among_the_writable_folders_is_refused(self):
         self.given()
         elsewhere = self.root / "elsewhere"

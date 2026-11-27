@@ -237,6 +237,14 @@ class Errors(Scratch):
         self.assertEqual(shim.error_words(None, "AGY_ERROR: not json\n", []), "not json")
         self.assertEqual(shim.error_words(None, "", []), "")
 
+    def test_agy_error_handles_deeply_nested_json(self):
+        deep = "[" * 100000 + "]" * 100000
+        self.assertEqual(shim.agy_error(f"AGY_ERROR: {deep}\n"), {})
+
+    def test_error_words_handles_deeply_nested_json(self):
+        deep = "[" * 100000 + "]" * 100000
+        self.assertEqual(shim.error_words(None, f"AGY_ERROR: {deep}\n", []), deep)
+
     def test_the_login_hint_quotes_the_home_and_agy(self):
         hint = shim.login_failure("x", "/a home/with 'quotes'", "/bin dir/agy")["login_hint"]
         command = hint.split("`")[1]
