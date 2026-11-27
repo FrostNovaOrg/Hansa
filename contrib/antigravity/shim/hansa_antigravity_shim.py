@@ -657,8 +657,9 @@ def emit(ans: dict) -> int:
 
 
 def usage_of(u: dict) -> dict:
-    """agy's usage as Claude Code's modelUsage. input_tokens includes the cached part (measured); thinking_tokens
-    are added to output only when total_tokens shows they are not already inside input + output."""
+    """agy's usage as Claude Code's modelUsage. input_tokens is the part of the input that missed the cache and
+    cache_read_tokens the part that hit it (measured: a call's whole input is their sum); thinking_tokens are added
+    to output only when total_tokens shows they are not already inside input + output."""
     def n(k):
         try:
             return max(int(u.get(k) or 0), 0)
@@ -667,7 +668,7 @@ def usage_of(u: dict) -> dict:
     inp, out, cached, thinking = n("input_tokens"), n("output_tokens"), n("cache_read_tokens"), n("thinking_tokens")
     if thinking and n("total_tokens") - inp - out >= thinking:
         out += thinking
-    return {"inputTokens": max(inp - cached, 0), "outputTokens": out, "cacheReadInputTokens": cached,
+    return {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": cached,
             "cacheCreationInputTokens": 0}
 
 
@@ -1068,6 +1069,14 @@ class Events:
         """What agy wrote so far: its responses' texts, in the order they began."""
         return "\n\n".join(t.strip() for t in self.texts.values() if t.strip())
 
+    def last_said(self) -> str:
+        """The text of the last agent_response step that has any (by step_index): agy's last message, "" if none.
+        agy's result.response is every message joined."""
+        def order(i):  # a step without a numeric step_index counts as the earliest
+            return (1, i) if isinstance(i, (int, float)) and not isinstance(i, bool) else (0, 0)
+        said = [i for i, t in self.texts.items() if t.strip()]
+        return self.texts[max(said, key=order)] if said else ""
+
     def usage(self):
         u = (self.result or {}).get("usage")
         if isinstance(u, dict):
@@ -1300,7 +1309,8 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
         return emit(conversation_gone(answer("error_during_execution", said, sid, turns, model_name, usage,
                                              **extra())))
     if code == 0 and res is not None and res.get("status") == "SUCCESS" and response.strip():
-        return emit(conversation_gone(answer("success", response, sid, turns, model_name, usage, **extra())))
+        last = events.last_said() or response  # the last message, as Claude Code's result is
+        return emit(conversation_gone(answer("success", last, sid, turns, model_name, usage, **extra())))
     words = error_words(res, stderr, events.other)
     if not words:
         if res is None:

@@ -311,4 +311,4 @@ class Thinking(Scratch):
         run, code = self.run_worker("thinking_inside.jsonl")
         self.assertEqual(code, 0, self.err)
         self.assertEqual(run["modelUsage"][MODEL]["outputTokens"], 217)
-        self.assertEqual(run["modelUsage"][MODEL]["inputTokens"], 11250 - 6865)
+        self.assertEqual(run["modelUsage"][MODEL]["inputTokens"], 11250)

@@ -153,7 +153,7 @@ class AntigravityAdapterTest(DeskCase):
         self.assertIn(f"{tid} · done · lane a · ag ({MODEL}", shown)
         self.assertIn(" · 2 turns · ", shown.splitlines()[0])
         self.assertEqual(shown.partition("report:\n")[2].partition("\n")[0], "  Created [c.txt](c.txt).")
-        self.assertIn(f"usage {MODEL}: in 4,385 · out 217 · cache read 6,865 · cache write 0", shown)
+        self.assertIn(f"usage {MODEL}: in 11,250 · out 217 · cache read 6,865 · cache write 0", shown)
 
     def test_a_lane_without_localhost_fails_with_the_adapters_sentence_and_commits_nothing(self):
         if sys.platform != "darwin":

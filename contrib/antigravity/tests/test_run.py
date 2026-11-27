@@ -1,7 +1,8 @@
 """A worker run's ordinary path: the answer, the progress file while it runs, and what agy was given."""
+import json
 import os
 
-from .agykit import MODEL, SYSTEM, Scratch, shim, wait_for
+from .agykit import FIXTURES, MODEL, SYSTEM, Scratch, shim, wait_for
 
 
 class WorkerRun(Scratch):
@@ -14,7 +15,7 @@ class WorkerRun(Scratch):
         self.assertEqual(run["num_turns"], 2)  # steps 3 and 4, each seen twice; agy's own num_turns says 1
         self.assertEqual((run["permission_denials"], run["total_cost_usd"]), ([], 0))
         self.assertEqual(run["antigravity_conversation_id"], "8bfc5a1a-0000-4000-8000-000000000001")
-        usage = {"inputTokens": 11250 - 6865, "outputTokens": 217, "cacheReadInputTokens": 6865,
+        usage = {"inputTokens": 11250, "outputTokens": 217, "cacheReadInputTokens": 6865,
                  "cacheCreationInputTokens": 0}
         self.assertEqual(run["modelUsage"], {MODEL: usage})  # under the model init named
         self.assertEqual(run["usage"], {MODEL: usage})
@@ -29,6 +30,77 @@ class WorkerRun(Scratch):
         ans = shim.answer("success", "x" * 50_000, self.sid)
         self.assertEqual(len(ans["result"]), shim.MAX_REPORT_CHARS)
         self.assertTrue(ans["result"].endswith("\n\n[Report truncated.]"))
+
+
+class TheReport(Scratch):
+    """agy's result.response is every agent_response step's text joined (measured on agy 1.5.14); Claude Code's
+    result, which hansa takes as the worker's report, is the last message."""
+
+    THREE = "Running the tests.\nWaiting for the tests to finish.\nAll tests pass.\nChanged a.py and b.py.\n"
+
+    def test_a_success_answers_with_the_third_message_alone(self):
+        run, code = self.run_worker("three_messages.jsonl")
+        self.assertEqual((code, run["subtype"], run["is_error"]), (0, "success", False), self.err)
+        self.assertEqual(run["result"], "All tests pass.\nChanged a.py and b.py.\n")
+        self.assertEqual(run["num_turns"], 3)
+
+    def test_the_done_event_s_text_delta_ends_the_message(self):
+        events = shim.Events(shim.Progress("", self.sid))
+        for state, delta in (("ACTIVE", "Created "), ("DONE", "[c.txt](c.txt).\n")):
+            events.line(json.dumps({"event": "step_update", "step_update": {
+                "step_index": 6, "state": state, "step_type": "agent_response", "text_delta": delta}}).encode())
+        self.assertEqual(events.texts, {6: "Created [c.txt](c.txt).\n"})
+        self.assertEqual(events.last_said(), "Created [c.txt](c.txt).\n")
+
+    def test_the_last_message_is_the_highest_step_with_text(self):
+        events = shim.Events(shim.Progress("", self.sid))
+        for index, delta in ((8, " \n"), (3, "Third.\n"), (1, "First.\n")):  # 8 is blank; 3 began after 1
+            events.line(json.dumps({"event": "step_update", "step_update": {
+                "step_index": index, "state": "DONE", "step_type": "agent_response", "text_delta": delta}}).encode())
+        self.assertEqual(events.last_said(), "Third.\n")
+        self.assertEqual(shim.Events(shim.Progress("", self.sid)).last_said(), "")
+
+    def test_without_any_text_the_response_is_the_answer(self):
+        fixture = self.fixture(
+            {"event": "init", "conversation_id": "c-1", "init": {"model": MODEL}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": "Only here.\n", "num_turns": 1}}, base=None)
+        run, code = self.run_worker(fixture)
+        self.assertEqual((code, run["subtype"], run["result"]), (0, "success", "Only here.\n"), self.err)
+
+    def test_refused_actions_keep_every_message(self):
+        lines = (FIXTURES / "three_messages.jsonl").read_text().splitlines()
+        ending = json.loads(lines[-1])
+        ending["result"]["denied_actions"] = ["write_file: /etc/hosts"]
+        run, code = self.run_worker(self.fixture(ending, base="three_messages.jsonl", drop_last=1))
+        self.assertEqual((code, run["subtype"]), (1, "error_during_execution"), self.err)
+        self.assertTrue(run["result"].endswith("\n\n" + self.THREE.strip()), run["result"])
+
+
+class Usage(Scratch):
+    """agy's input_tokens is the part of a call's input that missed the cache, cache_read_tokens the part that hit
+    it (measured on agy 1.5.14: their sum grows with the conversation)."""
+
+    def test_the_measured_result_row(self):
+        u = {"input_tokens": 16182, "output_tokens": 772, "thinking_tokens": 369, "cache_read_tokens": 22044,
+             "total_tokens": 16954}
+        self.assertEqual(shim.usage_of(u), {"inputTokens": 16182, "outputTokens": 772, "cacheReadInputTokens": 22044,
+                                            "cacheCreationInputTokens": 0})
+
+    def test_a_run_s_usage_from_its_result(self):
+        run, code = self.run_worker("three_messages.jsonl")
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual(run["modelUsage"], {"gemini-4-neon": {
+            "inputTokens": 13942, "outputTokens": 560, "cacheReadInputTokens": 14257, "cacheCreationInputTokens": 0}})
+
+    def test_a_run_s_usage_from_its_steps_when_the_result_has_none(self):
+        lines = (FIXTURES / "three_messages.jsonl").read_text().splitlines()
+        ending = json.loads(lines[-1])
+        del ending["result"]["usage"]
+        run, code = self.run_worker(self.fixture(ending, base="three_messages.jsonl", drop_last=1))
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual(run["modelUsage"]["gemini-4-neon"],
+                         {"inputTokens": 8955 + 2510 + 2477, "outputTokens": 244 + 219 + 97,
+                          "cacheReadInputTokens": 6898 + 7359, "cacheCreationInputTokens": 0})
 
 
 class CommandsTemporaryFolder(Scratch):
