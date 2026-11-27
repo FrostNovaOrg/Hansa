@@ -327,39 +327,37 @@ class MenuTest(unittest.TestCase):
             self.assertIn("二/工作台", text)  # a short screen drops rows, not keys
             self.assertNotIn("one/desk", text)
 
-    def test_record_problem_shows_the_full_status_command_at_both_widths_and_languages(self):
-        write_json(self.first.asks_path, {})
+    def test_record_problem_row_is_short_and_enter_prints_the_full_command_in_both_languages(self):
+        odd = self.desk("one/desk's")
+        write_json(odd.asks_path, {})
+        self.list_desks(odd, self.second)
         state = self.state()
-        odd, good = state["desks"]
-        for folder in ("desk's folder", "工作台"):
-            path = "/" + folder.ljust(79, folder[-1])
-            command = f"hansa --desk {shlex.quote(path)} status"
-            problem = odd["problem"].replace(shlex.quote(odd["desk"]), shlex.quote(path))
-            state["desks"][0] = {**odd, "desk": path, "problem": problem}
-            for lang, causes, installation in (
-                    ("en", ("another hansa version", "a file may be damaged"), "from its own installation"),
-                    ("zh", ("另一版本的 hansa", "文件损坏"), "从该工作台自己的安装")):
-                for width in (240, 80):
-                    with self.subTest(folder=folder, lang=lang, width=width):
-                        screen = menu.screen(state, 0, set(), lang, width, 24)
-                        problem_line = screen.splitlines()[2]
-                        for part in (*causes, installation):
-                            self.assertIn(part, problem_line)
-                        self.assertTrue(problem_line.endswith(command), problem_line)
-                        self.assertIn(good["desk_name"], screen.splitlines()[3])
+        row, good = state["desks"]
+        command = f"hansa --desk {shlex.quote(str(odd.root))} status"
+        for lang, warning, hint, details in (
+                ("en", "this hansa cannot read its records", "Enter shows what to do",
+                 ("another hansa version may keep it", "a file may be damaged", "from its own installation")),
+                ("zh", "此版本的 hansa 无法读取工作台的记录", "按回车查看处理办法",
+                 ("可能由另一版本的 hansa 管理", "或有文件损坏", "从该工作台自己的安装"))):
+            for width in (240, 80):
+                with self.subTest(lang=lang, width=width):
+                    lines = menu.screen(state, 0, set(), lang, width, 24).splitlines()
+                    problem_line = lines[2]
+                    self.assertIn("one/desk's", problem_line)
+                    self.assertIn(warning, problem_line)
+                    self.assertTrue(problem_line.endswith(hint), problem_line)
+                    self.assertNotIn("hansa --desk", problem_line)
+                    self.assertLessEqual(menu.cells(problem_line), width)
+                    self.assertIn(good["desk_name"], lines[3])
 
-                        short = menu.screen(state, 1, set(), lang, width, 6)
-                        self.assertEqual(len(short.splitlines()), 6)
-                        self.assertIn(good["desk_name"], short.splitlines()[2])
-                        self.assertEqual(short.splitlines()[-2:], screen.splitlines()[-2:])
-
-        short = menu.screen(state, 0, set(), "en", 80, 6)
-        self.assertTrue(short.splitlines()[2].endswith("…"))
-        terminal = Mock(outside=contextlib.nullcontext)
-        row = state["desks"][0]
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            menu.perform("\r", row, [row], terminal, "en")
-        self.assertTrue(out.getvalue().splitlines()[0].endswith(command))
+            with self.subTest(lang=lang, key="Enter"):
+                terminal = Mock(outside=contextlib.nullcontext)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    menu.perform("\r", row, [row], terminal, lang)
+                message = out.getvalue().splitlines()[0]
+                for part in (warning, *details):
+                    self.assertIn(part, message)
+                self.assertTrue(message.endswith(command), message)
 
     def test_chosen_desk_guide_covers_each_state_in_both_languages_at_eighty_columns(self):
         cases = [
