@@ -48,22 +48,21 @@ flowchart TB
 
 一个工作台就是一个文件夹，里面都是普通文件：
 
-```text
-desk/
-├── settings.json          the principal's settings (set on the page) and the lanes (the coordinator's)
-├── secrets/               provider keys; written by the page, never shown
-├── CLAUDE.md              the card, a copy of hansa/card.md
-├── .claude/               the coordinator's permission rules and helpers (your own rules: settings.local.json)
-├── lanes/<lane>/brief.md  standing instructions sent to every worker in a lane
-├── tasks/<id>/            each task's text, record and report, and what its processes wrote, keys removed
-├── worktrees/<lane>/      one git worktree per lane
-├── notes/                 the coordinator's notes; notes/PROJECT.md holds the project's own rules
-├── events.jsonl           append-only record of everything that happened
-├── asks.json              requests from the agents to the principal
-├── PAUSED                 present: queued tasks and releases without asking wait
-├── statusline.json        what hansa serve last counted, for the status line of the coordinator's session
-└── .hansa/                runtime state: providers' rests, the heartbeat, the page's token and port, releases
-```
+| 路径 | 说明 |
+|---|---|
+| `settings.json` | 负责人的设置（在网页上设置）和工作线（由协调员设置） |
+| `secrets/` | 服务商密钥；由网页写入，从不显示 |
+| `CLAUDE.md` | 协调员的常设说明，`hansa/card.md` 的副本 |
+| `.claude/` | 协调员的权限规则和助手（你自己的规则放在 `settings.local.json`） |
+| `lanes/<lane>/brief.md` | 发给一条工作线上每个工作智能体的常设说明 |
+| `tasks/<id>/` | 每件任务的原文、记录和报告，以及它的进程写下的内容，已隐去密钥 |
+| `worktrees/<lane>/` | 每条工作线一份 git 工作副本 |
+| `notes/` | 协调员的笔记；`notes/PROJECT.md` 存放项目自己的规则 |
+| `events.jsonl` | 只能追加、不能改写的记录，记下发生过的一切 |
+| `asks.json` | 智能体发给负责人的请求 |
+| `PAUSED` | 此文件存在时：排队中的任务和免询问的发布都会等待 |
+| `statusline.json` | `hansa serve` 最近一次统计的结果，供协调员会话的状态栏显示 |
+| `.hansa/` | 运行状态：服务商的休息记录、心跳、网页的令牌和端口、发布记录 |
 
 暂停后，排队中的任务不会启动，包括后续任务和核验。已经运行的工作会继续完成，连同它的检查。工作线试运行（`hansa lane try`）、合并检查，以及负责人已明确同意的发布仍可启动。设为免询问的发布和新的 Linux 测试台运行要等到 `hansa resume` 后才能启动。
 

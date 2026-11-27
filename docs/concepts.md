@@ -48,22 +48,21 @@ flowchart TB
 
 A desk is one folder of plain files:
 
-```text
-desk/
-├── settings.json          the principal's settings (set on the page) and the lanes (the coordinator's)
-├── secrets/               provider keys; written by the page, never shown
-├── CLAUDE.md              the card, a copy of hansa/card.md
-├── .claude/               the coordinator's permission rules and helpers (your own rules: settings.local.json)
-├── lanes/<lane>/brief.md  standing instructions sent to every worker in a lane
-├── tasks/<id>/            each task's text, record and report, and what its processes wrote, keys removed
-├── worktrees/<lane>/      one git worktree per lane
-├── notes/                 the coordinator's notes; notes/PROJECT.md holds the project's own rules
-├── events.jsonl           append-only record of everything that happened
-├── asks.json              requests from the agents to the principal
-├── PAUSED                 present: queued tasks and releases without asking wait
-├── statusline.json        what hansa serve last counted, for the status line of the coordinator's session
-└── .hansa/                runtime state: providers' rests, the heartbeat, the page's token and port, releases
-```
+| Path | What it is |
+|---|---|
+| `settings.json` | The principal's settings (set on the page) and the lanes (the coordinator's) |
+| `secrets/` | Provider keys; written by the page, never shown |
+| `CLAUDE.md` | The card, a copy of `hansa/card.md` |
+| `.claude/` | The coordinator's permission rules and helpers (your own rules: `settings.local.json`) |
+| `lanes/<lane>/brief.md` | Standing instructions sent to every worker in a lane |
+| `tasks/<id>/` | Each task's text, record and report, and what its processes wrote, keys removed |
+| `worktrees/<lane>/` | One git worktree per lane |
+| `notes/` | The coordinator's notes; `notes/PROJECT.md` holds the project's own rules |
+| `events.jsonl` | Append-only record of everything that happened |
+| `asks.json` | Requests from the agents to the principal |
+| `PAUSED` | Present: queued tasks and releases without asking wait |
+| `statusline.json` | What `hansa serve` last counted, for the status line of the coordinator's session |
+| `.hansa/` | Runtime state: providers' rests, the heartbeat, the page's token and port, releases |
 
 Pausing stops queued tasks from starting, including follow-ups and verifications.
 Running work finishes, including its checks. Lane tries (`hansa lane try`), merge
