@@ -1,4 +1,6 @@
-"""The `hansa` command. Every subcommand is a thin wrapper over desk, run, views and cost."""
+"""The `hansa` command. Most subcommands are thin wrappers over desk, run, views and cost; merge, lane, git, serve
+and coordinator carry their own logic here (merging and its check, lane settings, hansa's guarded git, starting the
+server, starting and clearing the coordinator's session)."""
 from __future__ import annotations
 
 import argparse

@@ -4,7 +4,7 @@ Leave out line numbers and counts. They go stale first.
 
 ## Lane instructions
 
-In the same change, correct any card your work makes untrue and cover each new module on an existing or new card.
+In the same change, correct any card your work makes untrue and cover each new module on an existing or new card. When you add, remove or rename a file, or rename or remove a function, class or constant that a card names, run the checker before you finish and do what its lines say.
 
 ## Verifier instructions
 

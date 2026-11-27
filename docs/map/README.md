@@ -17,8 +17,8 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | [views](views.md) | `hansa/views.py`, `hansa/page_messages.py` | What status, show, explain and the page say about the work, and the codes for the page's Chinese. |
 | [page](page.md) | `hansa/ui.html`, `hansa/web.py` | The principal's page and its authenticated API. |
 | [release](release.md) | `hansa/release.py`, `hansa/changelog.py` | Releases: what goes out, its scan, the principal's answer, the target's run and watch, and the changelog. |
-| [bringing up](bringing-up.md) | `hansa/up.py`, `hansa/menu.py`, `hansa/doctor.py`, `hansa/plugin.py`, `hansa/mod`, `bin`, `hansa/__init__.py`, `hansa/account.py`, `install.sh` | Installing, the launcher, the menu, saved starts and `hansa up`, the coordinator's mod, and the desk's account on Linux. |
-| [notify](notify.md) | `hansa/notify.py` | Followers that tell a coordinator's session what it waits for, through its inbox. |
+| [bringing up](bringing-up.md) | `hansa/up.py`, `hansa/menu.py`, `hansa/doctor.py`, `hansa/plugin.py`, `hansa/mod`, `bin`, `hansa/__init__.py`, `hansa/account.py`, `install.sh` | Installing, the launcher, the menu, `hansa doctor`, saved starts and `hansa up`, the coordinator's mod, and the desk's account on Linux. |
+| [notify](notify.md) | `hansa/notify.py` | Followers that tell a coordinator's session, through its inbox, of its tasks and of events of the whole desk. |
 | [alerts](alerts.md) | `hansa/alert.py`, `hansa/alert_*.py`, `hansa/aes.py` | Alerts to the principal: the alert command and push services. |
 | [records](records.md) | `hansa/goals.py`, `hansa/gaps.py`, `hansa/notes.py`, `hansa/cost.py`, `hansa/after.py`, `hansa/rests.py` | Goals and decisions, verification findings, notes, cost, queuing after merges, and shared provider rests. |
 | [resources](resources.md) | `hansa/disk.py`, `hansa/memory.py` | Free space and memory floors that hold new starts, and the daily trim. |
@@ -33,11 +33,11 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 ## Main flows
 
 - **A task, from `hansa add` to a merge:** `cli` → `desk` (with `after`, `attach`) → `run` (round, start; `project_files`, `worker_agent`) → `run` (finish, check; `pictures`) → `desk` → `notify` → `views` (`hansa show`) → `cli` (`hansa merge`: merges at once, or queues a merge check or a wait) → `run` (merge check, land) → `desk` → `notify`.
-- **A release:** `cli` (`hansa release`) → `release` (ask, scan) → `desk` → `alert` → `ui.html` and `web`, or `cli` (the one-time code) → `release` (answer; skipped for a target that goes out without asking) → `run` (round) → `release` (start, finish, watch) → `desk` → `notify` and `alert`.
+- **A release:** `cli` (`hansa release`), or `run` (round) → `release` (tick, after merges) → `release` (ask, scan) → `desk` → `alert` → the answer, from `ui.html` and `web` (alert or not) or `cli` (the one-time code) → `release` (answer; a ticked target goes out without one) → `run` (round) → `release` (start, finish, watch) → `desk` → `notify` and `alert`.
 - **An alert from an event** (others start in `alert`'s own thread or in `notify`): `desk` (event) → `alert` (from event, queue) → `alert` (the server's thread, gathering) → the principal's command, and `alert_push` → `alert_services` → `alert_http`.
 - **The coordinator's session starting and hearing from hansa:** `bin` → `cli` (card, helpers, rules) → `plugin` → `up` (record) → `notify` (follower; or `hansa notify on` from a session already running) → `notify` (read the log, message, post to the inbox); turn hooks → `up` → `notify` (repost or alert).
-- **A page request:** `ui.html` (`api`) → `web` (token, outside rule) → `views`, `desk`, `cost`, `goals` or `release` (with `page_messages` where hansa's own sentences are shown) → `ui.html` (render, Chinese text).
-- **A provider's rest:** `run` (finish reads a limit) → `rests` → `desk` (provider state) → `notify`, `views` (waiting reasons) and, for a credit or model rest, `alert` → `run` (probe) → `rests` (rest ends; or `desk` and `web`, on a new key or a confirmed top-up).
+- **A page request:** `ui.html` (`api`) → `web` (token, outside rule) → `views`, `desk`, `cost`, `goals`, `notes`, `gaps` (verification notes), `history` (settings history), `pictures` or `release` (with `page_messages` where hansa's own sentences are shown) → `ui.html` (render, Chinese text).
+- **A provider's rest:** `run` (finish reads a limit) → `rests` → `desk` (provider state) → `notify`, `views` (waiting reasons) and, for a credit or model rest, `alert` → `run` (probe) → `rests` (rest ends; or `desk` and `web`, on a new key or a confirmed top-up); a timed rest also ends by itself when its time is up.
 
 ## To change this, go there
 

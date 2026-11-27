@@ -48,7 +48,7 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 - to change what the coordinator may run unasked, or which words it refuses: `hansa/up.py::allow_rules`, `hansa/up.py::SESSION_REFUSED_WORDS`
 - to change whether the mod loads or `--autocompact` is passed: `hansa/plugin.py::plan`, `hansa/plugin.py::version_problem`
 - to change the coordinator's status line: `hansa/plugin.py::summary`, `hansa/mod/hooks/register.js::lineText`
-- to change idle compaction or the daily clear: `hansa/mod/hooks/register.js::thresholds`, `hansa/plugin.py::parse_window`
+- to change idle compaction or the daily clear: `hansa/mod/hooks/register.js::decide`, `hansa/plugin.py::parse_window`
 - to change what `hansa status` and the page say of the mod and clear: `hansa/plugin.py::status_line`, `hansa/plugin.py::clear_line`
 - to change the card copy a session outside the desk reads: `hansa/up.py::place_card`, `hansa/up.py::card_check`
 - to change the menu's keys or wording: `hansa/menu.py::run`, `hansa/menu.py::WORDS`

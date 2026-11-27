@@ -6,26 +6,26 @@ Base-branch releases and watches. [Alerts](alerts.md) asks the principal. [Run](
 
 ## Where a change starts
 
-- to change target or note selection, request records or replacements: `hansa/release.py::ask`, `hansa/cli.py::cmd_release`
-- to change which commits, push destinations or files the request shows: `hansa/release.py::ask`, `hansa/release.py::page_rows`
-- to change `release_direct` holds or the `--direct` reason: `hansa/release.py::ask`, `hansa/release.py::direct_lines`
-- to change forbidden-word scans, pattern limits or the optional mailbox rule and allowlist: `hansa/release.py::ask`, `hansa/release.py::words_in`
-- to change scan findings or the advice after a hit: `hansa/release.py::hits_text`, `hansa/release.py::mailbox_refusal`
-- to change which lane exceptions apply or how lapses are shown: `hansa/release.py::lane_words`, `hansa/release.py::lapsed_exceptions`
-- to change task title refusals or task text and retry note warnings: `hansa/release.py::title_hits`, `hansa/release.py::text_hits`
-- to change `--about` or warnings on target save: `hansa/cli.py::_lane_target`, `hansa/release.py::command_hits`
-- to change `--after` or command input checks: `hansa/release.py::ask`, `hansa/release.py::tick`
-- to change page answers or what voids a request after changes: `hansa/release.py::answer`, `hansa/release.py::page_rows`
-- to change one-time code issuance, expiry or `hansa release yes|no`: `hansa/release.py::answer_by_code`, `hansa/release.py::new_code`
-- to change releases without asking or explain a lapsed tick: `hansa/release.py::ask`, `hansa/release.py::tick_text`
-- to change `--after-merge` timing and holds or the waiting batch display: `hansa/release.py::tick`, `hansa/release.py::after_merge_rows`
-- to change `--fixed`, `--minutes`, launch, environment or log files: `hansa/release.py::tick`, `hansa/cli.py::_lane_target`
-- to change `--watch`, `--watch-minutes` or how watches resume and end: `hansa/release.py::tick`, `hansa/cli.py::_lane_target`
-- to change Stop, `--stop` or a late stop's outcome: `hansa/release.py::stop_release`, `hansa/release.py::tick`
-- to change `hansa release`, `--show` or displayed log tails: `hansa/release.py::list_text`, `hansa/release.py::show_text`
-- to change release states, pictures or running times in status and on the page: `hansa/release.py::page_rows`, `hansa/release.py::at_work`
-- to change target, last release or release file details in `hansa explain lane`: `hansa/release.py::lane_lines`
-- to change the changelog's range, report markers or missing entries: `hansa/changelog.py::lines`
+- target or note selection, request records or replacements: `hansa/release.py::ask`, `hansa/cli.py::cmd_release`
+- which commits, push destinations or files the request shows: `hansa/release.py::ask`, `hansa/release.py::page_rows`
+- `release_direct` holds or the `--direct` reason: `hansa/release.py::ask`, `hansa/release.py::direct_lines`
+- forbidden-word scans, pattern limits or the optional mailbox rule and allowlist: `hansa/release.py::ask`, `hansa/release.py::words_in`
+- scan findings or the advice after a hit: `hansa/release.py::hits_text`, `hansa/release.py::mailbox_refusal`
+- which lane exceptions apply or how lapses are shown: `hansa/release.py::lane_words`, `hansa/release.py::lapsed_exceptions`
+- task title refusals or task text and retry note warnings: `hansa/release.py::title_hits`, `hansa/release.py::text_hits`
+- `--about` or warnings on target save: `hansa/cli.py::_lane_target`, `hansa/release.py::command_hits`
+- `--after` or command input checks: `hansa/release.py::ask`, `hansa/release.py::tick`
+- page answers or what voids a request after changes: `hansa/release.py::answer`, `hansa/release.py::stale_both`
+- one-time code issuance, expiry or `hansa release yes|no`: `hansa/release.py::answer_by_code`, `hansa/release.py::new_code`
+- releases without asking, or how a lapsed tick is explained: `hansa/release.py::ask`, `hansa/release.py::tick_text`
+- `--after-merge` timing and holds or the waiting batch display: `hansa/release.py::tick`, `hansa/release.py::after_merge_rows`
+- `--fixed`, `--minutes`, launch, environment or log files: `hansa/release.py::tick`, `hansa/cli.py::_lane_target`
+- `--watch`, `--watch-minutes` or how watches resume and end: `hansa/release.py::tick`, `hansa/cli.py::_lane_target`
+- Stop, `--stop` or a late stop's outcome: `hansa/release.py::stop_release`, `hansa/release.py::tick`
+- `hansa release`, `--show` or displayed log tails: `hansa/release.py::list_text`, `hansa/release.py::show_text`
+- release states, pictures or running times in status and on the page: `hansa/release.py::page_rows`, `hansa/release.py::at_work`
+- target, last release or release file details in `hansa explain lane`: `hansa/release.py::lane_lines`
+- the changelog's range, report markers or missing entries: `hansa/changelog.py::lines`
 
 ## Data
 
@@ -48,7 +48,7 @@ Release loads desk, outside, run and states. Run and desk import it inside funct
 - `hansa/release.py::Hold`: why an automatic request is held.
 - `hansa/release.py::mailbox_domains` to `hansa/release.py::PatternScan`: mailbox and word matching, lane exceptions, pattern limits.
 - `hansa/release.py::releases_file` to `hansa/release.py::repo_key`: record and log paths, record updates, repository identity.
-- `hansa/release.py::lane_listed` to `hansa/release.py::merging_on`: saved permission, labels, limits, target order and merge conflicts.
+- `hansa/release.py::lane_listed` to `hansa/release.py::merging_on`: saved permission, labels, the ask-again command, limits, target order, and whether a release and a merge check may run on one repository at once.
 - `hansa/release.py::_OutgoingBasis` to `hansa/release.py::direct_commits`: outgoing range and direct commits.
 - `hansa/release.py::_binary_blobs` to `hansa/release.py::text_hits`: scan inputs, entry points and findings.
 - `hansa/release.py::named_files` to `hansa/release.py::_has_commit`: named changed files, last successful release and commit lookup.
