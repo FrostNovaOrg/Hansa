@@ -14865,9 +14865,11 @@ class WorkflowTest(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         reached = {type(t) for t in run_parallel.load_tests(list(run_parallel.SUITES))}
         files = (sorted(root.glob("tests/**/test_*.py")) + sorted(root.glob("contrib/codex/tests/**/test_*.py"))
-                 + sorted(root.glob("contrib/antigravity/tests/**/test_*.py")))
+                 + sorted(root.glob("contrib/antigravity/tests/**/test_*.py"))
+                 + sorted(root.glob("contrib/projectmap/tests/**/test_*.py")))
         self.assertIn(root / "tests/test_menu.py", files)
         self.assertIn(root / "tests/bench/test_11.py", files)
+        self.assertIn(root / "contrib/projectmap/tests/test_projectmap.py", files)
         missing = []
         for path in files:
             module = importlib.import_module(".".join(path.relative_to(root).with_suffix("").parts))
@@ -14891,7 +14893,8 @@ class WorkflowTest(unittest.TestCase):
                     and getattr(m, "setUpModule", None) is not tests.kit.setUpModule]
 
         files = (sorted(root.glob("tests/**/test_*.py")) + sorted(root.glob("contrib/codex/tests/**/test_*.py"))
-                 + sorted(root.glob("contrib/antigravity/tests/**/test_*.py")))
+                 + sorted(root.glob("contrib/antigravity/tests/**/test_*.py"))
+                 + sorted(root.glob("contrib/projectmap/tests/**/test_*.py")))
         modules = [importlib.import_module(".".join(p.relative_to(root).with_suffix("").parts)) for p in files]
         self.assertIn("tests.test_changelog", [m.__name__ for m in modules])
         self.assertEqual(lacking(modules), [])
