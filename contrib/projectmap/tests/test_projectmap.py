@@ -176,6 +176,16 @@ class ProjectMapTest(unittest.TestCase):
                              "cards/run.md:21: src/removed.py: no such file or folder",
                              "cards/run.md:22: src/data::name: not a file")
 
+    def test_backtick_names_in_a_top_level_file_are_held_too(self):
+        self.write("install.sh", "install_dir() {\n  :\n}\n")
+        self.write("cards/run.md", "# `src/run.py`\n`install.sh::install_dir` `Vec::new` `std::io` `src::x`\n"
+                   "`install.sh`\n")
+        self.assert_problems("cards/run.md:2: src::x: not a file")
+        self.write("cards/run.md", "# `src/run.py`\n`install.sh::install_dir` `Vec::new` `std::io`\n")
+        self.assert_passes()
+        self.write("cards/run.md", "# `src/run.py`\n`install.sh::install_folder`\n")
+        self.assert_problems("cards/run.md:2: install.sh::install_folder: no such name in the file")
+
     def test_both_size_limits_count_bytes(self):
         self.write("cards/run.md", "# `src/run.py`\r\né\n")
         self.write_config(max_card_bytes=19)
