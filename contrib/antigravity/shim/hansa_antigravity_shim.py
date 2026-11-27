@@ -102,12 +102,16 @@ CHECK_HOME_SECRETS = (".ssh", ".aws", ".config/gh", ".claude", ".claude.json", "
                       ".kube", ".npmrc", ".pypirc", ".codex", ".gemini", ".config/openai", ".openai", ".anthropic",
                       ".config/anthropic", ".git-credentials", ".config/git/credentials", ".config/gcloud", ".azure")
 
+# srt sets its child's TMPDIR to this variable of its own environment, else to /tmp/claude, whatever TMPDIR it was
+# given (srt 0.0.77, generateProxyEnvVars; measured: agy's commands saw TMPDIR=/tmp/claude, a folder that did not
+# exist). hansa starts its own srt calls with it too (run.py).
+SRT_TMP_VAR = "CLAUDE_CODE_TMPDIR"
 # Run inside srt: the lane's env and sandbox prelude (hansa's CLAUDE_ENV_FILE, copied where the sandbox can read
-# it), then agy, with HOME set after whatever the lane's env said.
+# it), then agy, with HOME set after whatever the lane's env said, and without SRT_TMP_VAR (no CLAUDE_* for agy).
 INNER = ('hansa_agy_f=$1; hansa_agy_h=$2; shift 2; '
          'if [ -n "$hansa_agy_f" ]; then . "$hansa_agy_f"; rm -f "$hansa_agy_f"; fi; '
          'HOME=$hansa_agy_h; AGY_CLI_DISABLE_AUTO_UPDATE=true; export HOME AGY_CLI_DISABLE_AUTO_UPDATE; '
-         'unset hansa_agy_f hansa_agy_h; exec "$@"')
+         'unset hansa_agy_f hansa_agy_h ' + SRT_TMP_VAR + '; exec "$@"')
 
 
 # ---- the call (from the Codex shim: parse, call_kind, real_claude) ---------------------------------------
@@ -417,6 +421,13 @@ def agy_env(env: dict, home: str, tmp: str, zsh_prefix: str) -> dict:
     return out
 
 
+def run_srt_env(env: dict, home: str, tmp: str, zsh_prefix: str) -> dict:
+    """srt's environment for a worker's run: agy_env, and SRT_TMP_VAR the run's temporary folder, so that srt gives
+    agy, and agy its commands, that folder as TMPDIR, not its own /tmp/claude (INNER takes SRT_TMP_VAR away again).
+    The quota command and the model list, agy alone, keep agy_env: no command of a model's runs there."""
+    return {**agy_env(env, home, tmp, zsh_prefix), SRT_TMP_VAR: tmp}
+
+
 # ---- processes (from the Codex shim: _sysctl, process_table, its descendants as Seen.look, stop_tree as
 # Seen.stop, watchdog; here each process's group and session too) ---------------------------------------------
 
@@ -503,7 +514,8 @@ class Seen:
     shares a recorded group or session and started after srt did. Never what `protect` names. A command's shell
     that lives less than one look (LOOK) and leaves processes in its new group is not recorded; those are taken by
     hansa's own sweep at the run's end, which finds them by HANSA_RUN in their environment or the run's temporary
-    folder as their TMPDIR (agy's commands inherit both from agy)."""
+    folder as their TMPDIR (agy's commands inherit both from agy: HANSA_RUN from agy_env, TMPDIR from srt, which
+    sets it from SRT_TMP_VAR, run_srt_env)."""
 
     def __init__(self, top: int, protect: dict):
         self.top = top
@@ -1231,7 +1243,7 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
     dog = None
     try:
         try:
-            proc = subprocess.Popen(command, cwd=wt, env=agy_env(env, home, tmp, zsh_prefix), stdin=task,
+            proc = subprocess.Popen(command, cwd=wt, env=run_srt_env(env, home, tmp, zsh_prefix), stdin=task,
                                     stdout=jsonl, stderr=err, start_new_session=True, preexec_fn=unmasked)
         except OSError as e:
             return failed(f"srt could not start: {e}")

@@ -31,6 +31,25 @@ class WorkerRun(Scratch):
         self.assertTrue(ans["result"].endswith("\n\n[Report truncated.]"))
 
 
+class CommandsTemporaryFolder(Scratch):
+    """agy's commands get the run's temporary folder as TMPDIR, though srt sets its child's TMPDIR from its own
+    CLAUDE_CODE_TMPDIR, else to /tmp/claude (as the fake srt does)."""
+
+    def test_a_command_gets_the_runs_temporary_folder_and_makes_folders_in_it(self):
+        line = ('t=$(mktemp -d "$TMPDIR/x.XXXXXX") && p=$(@@PY@@ -c "import tempfile; print(tempfile.mkdtemp())") '
+                '&& printf "%s\\n%s\\n%s\\n" "$TMPDIR" "$t" "$p" > @@DIR@@/cmd-tmp')
+        fixture = self.fixture({"fake": "command", "line": line, "wait": True}, base="success.jsonl")
+        run, code = self.run_worker(fixture)
+        self.assertEqual((code, run["subtype"]), (0, "success"), self.err)
+        seen = (self.root / "cmd-tmp").read_text().splitlines() if (self.root / "cmd-tmp").exists() else []
+        self.assertEqual(len(seen), 3, "the command's mktemp -d or tempfile.mkdtemp() failed")
+        self.assertEqual(seen[0], str(self.tmp))
+        for made in seen[1:]:
+            self.assertEqual(os.path.dirname(made), str(self.tmp))
+        self.assertEqual(self.srt_called()["env"][shim.SRT_TMP_VAR], str(self.tmp))
+        self.assertNotIn(shim.SRT_TMP_VAR, self.agy_called()["env"])
+
+
 class Progress(Scratch):
     def test_the_progress_file_shows_replies_growing_and_a_note(self):
         p = self.start("progress.jsonl")

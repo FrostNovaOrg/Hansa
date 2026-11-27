@@ -3,7 +3,11 @@
 then runs the command as a child, as srt does, and exits with its code. The adapter gives srt and agy only the
 environment it builds, so the fakes take their own settings from a file beside the run's temporary folder:
 $TMPDIR/../fake.json (or a folder above); the record goes beside it, in srt-record.json, for a run (not for agy's
-quota command or model list); every call is added to srt-calls.jsonl there."""
+quota command or model list); every call is added to srt-calls.jsonl there.
+
+As the real srt (0.0.77, generateProxyEnvVars), the command gets SANDBOX_RUNTIME=1 and TMPDIR set to srt's own
+CLAUDE_CODE_TMPDIR, else CLAUDE_TMPDIR, else /tmp/claude, whatever TMPDIR srt was given. The fake agy finds the
+fakes' folder in FAKE_SRT_FOLDER, which this fake adds."""
 import json
 import os
 import subprocess
@@ -28,6 +32,8 @@ with open(os.path.join(folder, "srt-calls.jsonl"), "a") as f:
 if "/usage" not in argv and "models" not in argv:
     with open(os.path.join(folder, "srt-record.json"), "w") as f:
         json.dump(record, f)
-child = subprocess.Popen(argv[3:])
+child_env = {**os.environ, "SANDBOX_RUNTIME": "1", "FAKE_SRT_FOLDER": folder,
+             "TMPDIR": os.environ.get("CLAUDE_CODE_TMPDIR") or os.environ.get("CLAUDE_TMPDIR") or "/tmp/claude"}
+child = subprocess.Popen(argv[3:], env=child_env)
 code = child.wait()
 sys.exit(128 - code if code < 0 else code)
