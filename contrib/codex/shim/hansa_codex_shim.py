@@ -1120,7 +1120,8 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
         return failed(str(e))
     cenv = {k: v for k, v in env.items() if k not in DROP_VARS}
     if check:
-        cenv["TMPDIR"] = mine  # its only writable place
+        # srt sets the child's TMPDIR from its own CLAUDE_CODE_TMPDIR.
+        cenv["TMPDIR"] = cenv["CLAUDE_CODE_TMPDIR"] = mine
     zsh_prefix = cenv[ZSH_PREFIX] = os.path.join(mine, "zsh")  # in TMPDIR, which srt lets the run write
     command = [srt, "--settings", str(sfile), "--", "/bin/sh", "-c", INNER, "hansa-codex", lane_env, home, ca,
                *codex_argv(codex, wt, model, effort, a.get("--append-system-prompt") or "", *web,
