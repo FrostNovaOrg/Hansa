@@ -659,6 +659,15 @@ def usage_of(u: dict) -> dict:
             "cacheCreationInputTokens": 0}
 
 
+def json_object(text: str):
+    """`text` parsed as a JSON object; None when it is not JSON, not an object, or too deeply nested."""
+    try:
+        got = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return got if isinstance(got, dict) else None
+
+
 def error_words(result_ev, stderr: str, other_lines: list) -> str:
     """agy's own words for a failed run: the result event's error, else the AGY_ERROR: line of stderr (its
     short_error, when it is JSON with one), else the last lines of stderr, else the lines of stdout that were not
@@ -671,11 +680,8 @@ def error_words(result_ev, stderr: str, other_lines: list) -> str:
     for line in reversed(stderr.splitlines()):
         if line.startswith("AGY_ERROR:"):
             rest = line[len("AGY_ERROR:"):].strip()
-            try:
-                said = json.loads(rest)
-            except ValueError:
-                said = None
-            if isinstance(said, dict) and said.get("short_error"):
+            said = json_object(rest)
+            if said and said.get("short_error"):
                 return str(said["short_error"]).strip()
             return rest
     lines = [x for x in stderr.splitlines() if x.strip()]
@@ -722,11 +728,7 @@ def agy_error(stderr: str) -> dict:
     """The last AGY_ERROR: line of stderr, read as JSON; {} when there is none, or it is not a JSON object."""
     for line in reversed(stderr.splitlines()):
         if line.startswith("AGY_ERROR:"):
-            try:
-                said = json.loads(line[len("AGY_ERROR:"):].strip())
-            except ValueError:
-                return {}
-            return said if isinstance(said, dict) else {}
+            return json_object(line[len("AGY_ERROR:"):].strip()) or {}
     return {}
 
 
@@ -886,11 +888,8 @@ def agy_call(srt: str, sfile: str, home: str, agy: str, args, env: dict, cwd: st
 def json_answer(out: str):
     """The JSON object agy wrote on stdout (the whole, else its last line that is one); None when none."""
     for text in (out, *reversed(out.splitlines())):
-        try:
-            got = json.loads(text)
-        except ValueError:
-            continue
-        if isinstance(got, dict):
+        got = json_object(text)
+        if got is not None:
             return got
     return None
 
@@ -1015,11 +1014,8 @@ class Events:
         text = raw.decode("utf-8", "replace").strip()
         if not text:
             return
-        try:
-            ev = json.loads(text)
-        except ValueError:
-            ev = None
-        if not isinstance(ev, dict):
+        ev = json_object(text)
+        if ev is None:
             self.other.append(text)
             return
         kind = ev.get("event")

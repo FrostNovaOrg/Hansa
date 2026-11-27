@@ -64,6 +64,12 @@ class Progress(Scratch):
         events.line(b"not json")
         self.assertEqual(events.other, ["not json"])
 
+    def test_events_line_keeps_deeply_nested_json_in_other(self):
+        deep = "[" * 100000 + "]" * 100000
+        events = shim.Events(shim.Progress(str(self.root / "claude-home"), self.sid))
+        events.line(deep.encode("utf-8"))
+        self.assertEqual(events.other, [deep])
+
 
 class WhatAgyWasGiven(Scratch):
     def test_command_line_stdin_and_environment(self):
