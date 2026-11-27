@@ -269,35 +269,55 @@ The English release label is “Release” for one release and “Releases” fo
 Nonempty `missing:` lines are highlighted and keep the command's exact wording;
 an empty missing list says “nothing”. The labels are available in English and
 Chinese; recorded text stays as recorded and displays as plain text. Task numbers
-open the existing task details. Tables scroll within the page at phone widths.
+open the [task panel](#the-task-panel). Tables scroll within the page at phone widths.
 The Chinese labels use the same review, to-do and token price terms as the other tabs.
 See [Goals and product decisions](tasks.md#goals-and-product-decisions) for what
 the counts and evidence mean.
 
+### The task panel
+
+A task's id, wherever the page shows one (Status's tables, lane tracks and events, All tasks, Goals, Known
+gaps, the timeline, the to-dos, a release's or a goal's picture count), opens one panel for the whole page.
+It sits at the right under the page's header, 680 px wide, over the page, so the table or block the id stands
+in keeps its size, and the page beside it stays usable; at 640 px and narrower it takes the screen's width.
+Its head stays in view while the rest scrolls: the id, the title and the state, a way back, and Close. Below
+come the task's steps, what it replaces or verifies, its text and its pictures. The steps row, a table or a
+fenced code block in the report scroll sideways in their own block; the rest of the report wraps.
+
+A related task's id inside the panel (the task it replaces, its verification, the task a verification
+verifies) shows that task in the panel's place; the head then offers a way back to each task before it.
+An id already on that path goes back to it. An id elsewhere on the page shows that task and starts the path
+again. Close or Escape closes the panel and gives the focus back to the id that opened it, or to the same
+id when a refresh drew it again; choosing another tab closes it. The id says that it opens a dialog, and
+the focus moves into the panel when it opens. Status's five-second refresh reads the open task again: the
+same answer changes nothing, and a new one keeps the panel's scroll, the steps row's sideways scroll, the
+focus and an open large picture. A task that is not there, or that could not be read, says so in the
+panel.
+
 ### Pictures in task details and release cards
 
-Task details show the [pictures a run kept](tasks.md#pictures-a-run-keeps) under the report
+The task panel shows the [pictures a run kept](tasks.md#pictures-a-run-keeps) under the report
 ("Pictures"), and a verified task's verification's at its verification step ("What the verifier saw");
-a goal's chain gives their count, which opens the task's details. The "left out" lines stay in
+a goal's chain gives their count, which opens the task in the panel with its pictures in view. The "left out" lines stay in
 `hansa show`. `GET /api/picture?task=ID&n=N` answers picture N (from 0) of the task's recorded
 `pictures`, with the usual bearer token, from outside too: the kept bytes with the recorded kind as
 `Content-Type`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`,
 `Content-Disposition: inline` with the kept name and `Cache-Control: private, no-store`. Other parameters
 are ignored. An unknown task or number, or a file that is gone, is no longer a regular file of one link
 in the task's `pictures/` (opened without following a link), or no longer has the recorded size or
-kind in its first bytes answers 404 `no such picture`. The page fetches each picture when its details
-open, with the token in the `Authorization` header as for its other calls, and shows it from memory
+kind in its first bytes answers 404 `no such picture`. The page fetches each picture when its task
+opens, with the token in the `Authorization` header as for its other calls, and shows it from memory
 (an object URL); the token is never put in an address. The page has no content security policy of
 its own, so none was widened.
 
 A waiting release's card adds one line, "Pictures:", when the release sends tasks that kept pictures, their
 own or their standing verification's: each task's id, its title cut to 60 characters and the count (the
-verification's counted with it), the count opening the task's details as a goal's count does; past ten
+verification's counted with it), the count opening the task in the panel as a goal's count does; past ten
 tasks, "and N more". A task is sent when its record's `merge_commit` is among the commits the release
 recorded; a commit from no task matches none (the card lists those as direct commits already), and of a
 release over 200 commits only the recorded 200 are matched. The line is built from records alone (no
 picture file, no git), so a picture gone since keeps its recorded count and opening it shows what the
-task's details show. `/api/status` gives each release row `picture_tasks` (`{id, title, pictures}`, at
+task panel shows. `/api/status` gives each release row `picture_tasks` (`{id, title, pictures}`, at
 most ten) and `picture_tasks_count`, from outside too; `hansa release --show` is unchanged.
 
 ### How the Goals tab updates
@@ -326,8 +346,9 @@ with no definite verdict, the latest verdict given is shown. Ended is the saved
 worker finish time, not the merge time. Missing fields stay blank. Original tasks
 and their follow-ups both appear; an original's state remains Replaced.
 Verification tasks have no rows of their own. Click a line or its number to open
-the same task details used by Status: text, report, changes, check, verification
-links and steps. Titles and reports are displayed as plain text.
+the task in the [task panel](#the-task-panel), as on Status: text, report, changes, check,
+verification links and steps. The table's columns keep their widths. Titles and reports
+are displayed as plain text.
 
 State, lane, title words and queued-time filters combine. Title words are matched
 without case, and every word must occur in the title. Queue periods are the same
@@ -346,7 +367,7 @@ metadata once per request, without git history, reports or logs.
 
 Known gaps lists the verification notes kept by `hansa gaps`, oldest first,
 including notes from closed tasks. Each row shows the note ID, its task's title
-(click to open that task's details), the whole note, the latest mark (none yet,
+(click to open that task in the task panel), the whole note, the latest mark (none yet,
 later, wontfix or fixed), its reason, who marked it and when. The mark filter
 defaults to unmarked notes and those marked later; All includes every note,
 and each mark can also be selected alone. An empty selection says “No known gaps”.
@@ -362,7 +383,7 @@ Status refreshes every five seconds while Status is visible. While an input,
 textarea or select has focus, background refreshes update the header but leave
 the tab's fields in place. With focus on a button or link, the lists keep
 updating and focus returns to the same action on the same record, if it is
-still available. Expanded task details stay open. Submitting an action refreshes
+still available. An open task panel stays open. Submitting an action refreshes
 the tab immediately. Unsent release approval or stop reasons survive these
 redraws in this page's memory. Each draft stays with its release and action,
 and is dropped when that action is no longer available. Reloading or closing
@@ -435,7 +456,13 @@ can be closed with the same command. Old page answers remain visible as outcomes
 The page has no endpoint for recording, answering or closing to-dos;
 `GET /api/todos?page=1&state=open` reads them with the usual bearer key.
 Omit `state` for all items or use `closed`; page numbers are clamped to the
-available pages. Text, reasons and outcomes display as plain text.
+available pages. Text, reasons and outcomes display as plain text. A task id in a
+to-do's text or its outcome (`t` and four or more digits, as hansa makes ids) is a link
+that opens the [task panel](#the-task-panel), also next to punctuation or Chinese text
+(`任务t0123，`); a verification note's id (`t0123.1`) links its task's part, and the same
+letters inside a longer word (`at0123`, `t0123x`) stay text. The same holds for a to-do's
+text on Status. An id that names no task opens the panel, which says that there is no
+such task.
 
 ### The pipeline strip and lane tracks
 
@@ -514,7 +541,7 @@ and releases each have a palette colour; failures are red. Running work extends
 to now with a fading, dashed end. Work crossing the left edge is clipped there.
 Hover, focus or tap a segment for its kind, task IDs and titles (or release number
 and target), original start, minutes and result. Clicking a task segment opens
-the same task details as its ID elsewhere; a merge batch names all its tasks.
+its task in the task panel, as its ID elsewhere does; a merge batch names all its tasks.
 Concurrent pieces stack within their lane's row so each remains selectable.
 Checks that could not run say so. The legend and details use the page language.
 The axis fits the page on phones, with fewer hour labels but all hourly marks;
@@ -579,13 +606,13 @@ and command output do not include timeline data.
 Status also shows the last 24 hours in summary cards and puts pending release
 decisions and to-dos first. Its Auto updates mark carries the note about
 five-second updates and keeping controls in place while editing. Empty
-states explain where new activity will appear. Task details remain open across
+states explain where new activity will appear. The task panel remains open across
 refreshes. Release approvals, refusals and stops keep their existing controls.
 
 ### Dates, times and durations
 
 Dates and times follow the page's selected Chinese or English language, including
-the lane's estimated start time. In a task box's steps row, times show hours and
+the lane's estimated start time. In the task panel's steps row, times show hours and
 minutes, with the month and day added for a different local calendar day; seconds
 are omitted. Durations below 90 seconds use seconds; longer durations use minutes,
 with one decimal below 10 minutes and whole minutes from 10 minutes onward.

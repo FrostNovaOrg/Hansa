@@ -493,9 +493,12 @@ class PictureTest(DeskCase):
         self.assertNotIn(str(self.desk.tasks_dir / "t0001" / "pictures"), page["text"])
         self.assertIn("pictures left out: not a picture", self.hansa("show", "t0001"))
 
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_page_shows_a_tasks_and_its_verifications_pictures_from_memory_when_the_fold_opens(self):
+    def pictures_page(self):
+        """The "pictures" page scenario on goal g1 (t0001's three pictures, its verification's one), t0003 with none
+        and t0004 whose picture is gone: (language, what it gives) for each language."""
         from hansa import goals, web
+        if not shutil.which("node"):
+            self.skipTest("needs node to run the page's script")
         vid = self.goal_with_pictures()
         self.hansa("add", "Plain task")  # t0003, no pictures
         self.hansa("add", "Gone picture")  # t0004: its record names one the route no longer answers
@@ -508,16 +511,80 @@ class PictureTest(DeskCase):
         harness = self.tmp / "pictures-page.js"
         harness.write_text(self.PAGE_HARNESS)
         for language in ("en", "zh"):
+            r = subprocess.run(["node", str(harness), str(web.UI), "pictures", language], input=json.dumps(given),
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            yield language, vid, json.loads(r.stdout)
+
+    def test_page_arrow_keys_page_with_the_focus_on_the_pages_body(self):
+        for language, _, out in self.pictures_page():
             with self.subTest(language=language):
-                r = subprocess.run(["node", str(harness), str(web.UI), "pictures", language], input=json.dumps(given),
-                                   capture_output=True, text=True, timeout=60)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                out = json.loads(r.stdout)
+                # the view's arrow keys are the document's while it is open: the focus need not be in the view
+                self.assertEqual(out["bodyKeys"], ["2 / 3 · b.jpg", "1 / 3 · a.png"])
+
+    def test_page_a_paging_button_disabled_with_the_focus_gives_it_to_a_control_in_the_view(self):
+        for language, _, out in self.pictures_page():
+            with self.subTest(language=language):
+                # Next pressed to the last, Previous to the first: the focus goes to the other one, never to the body
+                # (where a browser puts it when a focused control becomes disabled), and the arrow keys go on
+                self.assertEqual(out["nextToLast"], {"count": "3 / 3 · c.webp", "inView": True, "enabled": True,
+                                                     "which": "previous", "arrowAfter": "2 / 3 · b.jpg"})
+                self.assertEqual(out["previousToFirst"], {"count": "1 / 3 · a.png", "inView": True, "enabled": True,
+                                                          "which": "next", "arrowAfter": "2 / 3 · b.jpg"})
+
+    def test_page_a_closed_picture_view_leaves_the_keys_alone(self):
+        for language, _, out in self.pictures_page():
+            with self.subTest(language=language):
+                self.assertEqual(out["closedKeys"], {"listeners": 0, "views": 0, "focus": True})
+
+    def test_page_a_click_in_the_picture_views_row_that_hits_no_button_does_nothing(self):
+        for language, _, out in self.pictures_page():
+            with self.subTest(language=language):
+                # the count, a gap in the paging group, a gap in the row and the hint line: the view stays, the
+                # picture and its size too (a click on the dimmed page still closes it: zoom["outsideCloses"])
+                self.assertEqual(out["rowClicks"], [{"where": where, "open": True, "count": "2 / 3 · b.jpg", "size": None}
+                                                    for where in ("count", "group", "row", "hint")])
+                self.assertTrue(out["zoom"]["outsideCloses"])
+
+    def test_page_the_picture_views_controls_keep_their_places(self):
+        for language, _, out in self.pictures_page():
+            with self.subTest(language=language):
+                # the controls are the page's buttons, as the panel's Close (not the underlined link style)
+                classes, close = out["controls"]["classes"], out["controls"]["panelClose"]
+                self.assertEqual(classes, [close, close, close])
+                self.assertNotIn("link", close.split())
+                # the count's box has a width of its own, set by the style sheet and never by the name; the name is
+                # whole in its title
+                self.assertEqual((out["controls"]["title"], out["controls"]["inlineWidth"]), ("b.jpg", None))
+                css = out["css"]
+                count = re.search(r"\ndialog\.picture-view \.picture-count \{([^}]*)\}", css)[1]
+                self.assertIn("flex:none; width:min(26em, calc(100vw - 420px))", count)
+                self.assertIn("white-space:nowrap; overflow:hidden; text-overflow:ellipsis", count)
+                self.assertRegex(css, r"dialog\.picture-view p\.picture-bar \{[^}]*display:grid; "
+                                      r"grid-template-columns:minmax\(0,1fr\) auto minmax\(0,1fr\)")
+                # the view keeps one size, the picture's area takes what the rows leave, the row stays at the bottom;
+                # fitted, nothing scrolls; the hint keeps its line, shown or not
+                view = re.search(r"\ndialog\.picture-view \{([^}]*)\}", css)[1]
+                self.assertIn("width:calc(100vw - 32px); height:calc(100vh - 32px)", view)
+                self.assertRegex(css, r"\.picture-body \{[^}]*grid-template-columns:minmax\(0,1fr\); "
+                                      r"grid-template-rows:minmax\(0,1fr\) auto auto")
+                self.assertRegex(css, r"\ndialog\.picture-view \.picture-frame \{[^}]*overflow:hidden")
+                self.assertRegex(css, r"\.picture-frame img \{[^}]*max-width:100%; max-height:100%; object-fit:contain")
+                self.assertRegex(css, r"dialog\.picture-view\[data-size=real\] \.picture-frame \{ overflow:auto; \}")
+                self.assertRegex(css, r"p\.picture-hint\[hidden\] \{ display:block !important; visibility:hidden; \}")
+                # at 390 the count takes what the buttons leave (fixed by the screen, not by the name)
+                phone = re.search(r"@media \(max-width:640px\) \{\n  dialog\.picture-view p button.*?\n\}", css, re.S)[0]
+                self.assertIn("dialog.picture-view .picture-count { flex:1 1 0; width:auto; }", phone)
+
+    def test_page_shows_a_tasks_and_its_verifications_pictures_from_memory_in_the_task_panel_and_pages_through_them(self):
+        for language, vid, out in self.pictures_page():
+            with self.subTest(language=language):
                 en = language == "en"
                 self.assertEqual(out["count"], "4 pictures" if en else "4 张图片")
-                self.assertEqual(out["beforeOpen"], 0, "pictures load when their fold opens, not with the page")
-                self.assertTrue(out["foldOpen"])
-                self.assertEqual(out["foldButton"], "true")
+                self.assertEqual(out["beforeOpen"], 0, "pictures load when the panel opens, not with the page")
+                self.assertTrue(out["foldOpen"], "the count opens the page's one task panel")
+                self.assertEqual(out["opens"], "dialog")
+                self.assertTrue(out["picturesInView"], "a count scrolls the panel to the task's pictures")
                 task, seen = sorted(out["lists"], key=lambda x: x["task"] != "t0001")
                 self.assertEqual(task["heading"], "Pictures" if en else "图片")
                 self.assertEqual(task["alts"], ["a.png", "b.jpg", "c.webp"])
@@ -539,7 +606,39 @@ class PictureTest(DeskCase):
                 self.assertTrue(out["view"]["src"].startswith("blob:"))
                 self.assertEqual(out["view"]["focused"], "button")
                 self.assertIn("Close" if en else "关闭", out["view"]["text"])
-                self.assertEqual(out["escape"], {"closed": True, "focusBack": True})
+                # paging: Previous and Next, the arrow keys and a swipe move through the list, with no going round
+                prev, nxt = ("Previous", "Next") if en else ("上一张", "下一张")
+                self.assertIn(prev, out["view"]["text"])
+                self.assertIn(nxt, out["view"]["text"])
+                self.assertEqual([(x["count"], x["alt"], x["label"], x["previous"], x["next"]) for x in out["paging"]], [
+                    ("2 / 3 · b.jpg", "b.jpg", "b.jpg", True, True),     # the second of three
+                    ("3 / 3 · c.webp", "c.webp", "c.webp", True, False),  # Next: the last, Next disabled
+                    ("3 / 3 · c.webp", "c.webp", "c.webp", True, False),  # the right arrow at the last: no going round
+                    ("2 / 3 · b.jpg", "b.jpg", "b.jpg", True, True),     # the left arrow
+                    ("1 / 3 · a.png", "a.png", "a.png", False, True),    # Previous: the first, Previous disabled
+                    ("1 / 3 · a.png", "a.png", "a.png", False, True),    # the left arrow at the first
+                    ("2 / 3 · b.jpg", "b.jpg", "b.jpg", True, True),     # a swipe to the left: the next
+                    ("2 / 3 · b.jpg", "b.jpg", "b.jpg", True, True),     # at real size a swipe scrolls, and stays
+                    ("1 / 3 · a.png", "a.png", "a.png", False, True),    # fitted again, a swipe to the right
+                    ("1 / 3 · a.png", "a.png", "a.png", False, True)])   # a short one: nothing
+                self.assertEqual(out["swipeClick"], {"open": True, "count": "2 / 3 · b.jpg"},
+                                 "the click a browser sends after a swipe neither closes nor zooms")
+                self.assertEqual(out["paging"][7]["size"], "real")
+                self.assertEqual(out["paging"][8]["size"], None, "another picture is shown fitted")
+                self.assertTrue(all(x["src"].startswith("blob:") and not x["missing"] for x in out["paging"]))
+                self.assertTrue(out["panelAfterEscape"], "Escape in the view leaves the panel to the view's own cancel")
+                self.assertEqual(out["escape"], {"closed": True, "focusBack": False, "panelOpen": True})
+                self.assertEqual(out["closeAfterPaging"], {"focus": "t0001/2", "closed": True, "panelOpen": True},
+                                 "Close gives the focus to the small picture of the one last shown")
+                # a list of one, as before: no buttons, no count
+                self.assertEqual((out["one"]["count"], out["one"]["previous"], out["one"]["next"]), ("seen.webp", None, None))
+                self.assertNotIn("1 / 1", out["one"]["text"])
+                # one that cannot be loaded: the view says so, and Previous and Next still work
+                missing = "picture could not be loaded" if en else "图片无法加载"
+                self.assertEqual([(x["count"], x["missing"], x["previous"], x["next"]) for x in out["missingPaging"]], [
+                    ("1 / 3 · a.png", False, False, True), ("2 / 3 · gone.png", True, True, True),
+                    ("3 / 3 · c.webp", False, True, False), ("2 / 3 · gone.png", True, True, True)])
+                self.assertEqual(out["missingPaging"][1]["missingText"], missing)
                 self.assertTrue(out["clickCloses"])
                 self.assertEqual(out["reread"], 0)
                 zoom, real, fit = out["zoom"], ("Tap or click the picture to see it at its real size" if en else
@@ -552,11 +651,14 @@ class PictureTest(DeskCase):
                 self.assertTrue(zoom["real"]["open"], "a tap on the picture does not close it")
                 self.assertEqual(zoom["fitAgain"]["size"], "fit")
                 self.assertTrue(zoom["fitAgain"]["src"].startswith("blob:"))
+                self.assertNotEqual(zoom["nextFitted"]["size"], "real", "Next from real size shows the next one fitted")
                 self.assertEqual(zoom["escape"], {"closed": True, "focusBack": True})
                 self.assertTrue(zoom["outsideCloses"])
                 self.assertEqual((zoom["fits"]["size"], zoom["fits"]["hint"]), (None, None), "one that fits: no switch, no hint")
                 self.assertTrue(zoom["fitsClickCloses"])
-                self.assertEqual(zoom["reads"], 0, "switching size fetches nothing")
+                self.assertEqual(zoom["reads"], 0, "switching size and paging fetch nothing again")
+                self.assertEqual(out["panelEscape"], {"closed": True, "focusBack": True},
+                                 "Escape with no picture open closes the panel and gives the focus back to the count")
                 self.assertEqual(out["none"], {"headings": 0, "text": True})
                 self.assertEqual(len(out["missing"]), 1)
                 self.assertIn("lost.png", out["missing"][0]["text"])
@@ -564,17 +666,25 @@ class PictureTest(DeskCase):
                 css = out["css"]
                 self.assertRegex(css, r"\.task-pictures ul \{[^}]*flex-wrap:wrap")
                 self.assertRegex(css, r"\.task-pictures li \{[^}]*max-width:100%")
-                self.assertRegex(css, r"dialog\.picture-view img \{[^}]*max-width:calc\(100vw")
-                self.assertRegex(css, r"dialog\.picture-view img \{[^}]*max-height:calc\(100vh")
+                self.assertRegex(css, r"dialog\.picture-view \.picture-frame img \{[^}]*max-width:100%; max-height:100%")
                 self.assertRegex(css, r"dialog\.picture-view\[data-size=real\] img \{[^}]*max-width:none; max-height:none")
-                self.assertRegex(css, r"dialog\.picture-view \.picture-frame \{[^}]*overflow:auto")
-                # at phone width a press area of 44px for Close and the picture counts; desktop keeps button.link as it was
-                phone = re.search(r"@media \(max-width:640px\) \{\n  dialog\.picture-view p button\.link.*?\n\}", css, re.S)
+                self.assertRegex(css, r"dialog\.picture-view\[data-size=real\] \.picture-frame \{[^}]*overflow:auto")
+                # the view's controls are the page's buttons: Previous, the count and Next as one group in the
+                # middle column, Close apart in the last; a long name is cut with an ellipsis
+                self.assertRegex(css, r"dialog\.picture-view \.picture-nav \{[^}]*grid-column:2")
+                self.assertRegex(css, r"dialog\.picture-view \[data-picture-close\] \{[^}]*grid-column:3")
+                self.assertRegex(css, r"dialog\.picture-view \.picture-count \{[^}]*min-width:0;[^}]*white-space:nowrap; "
+                                      r"overflow:hidden; text-overflow:ellipsis")
+                self.assertRegex(css, r"dialog\.picture-view \.picture-nav > button, dialog\.picture-view "
+                                      r"\[data-picture-close\] \{[^}]*flex:none")
+                # at phone width a press area of 44px for the view's buttons and the picture counts; desktop keeps
+                # button.link as it was
+                phone = re.search(r"@media \(max-width:640px\) \{\n  dialog\.picture-view p button.*?\n\}", css, re.S)
                 self.assertIsNotNone(phone)
-                for selector in ("dialog.picture-view p button.link", "button.link[data-goal-pictures]",
+                for selector in ("dialog.picture-view p button", "button.link[data-goal-pictures]",
                                  "button.link[data-release-picture]"):
                     self.assertRegex(phone[0], re.escape(selector) + r"[^{]*\{[^}]*min-height:44px")
-                self.assertRegex(phone[0], r"dialog\.picture-view p button\.link \{[^}]*min-width:44px")
+                self.assertRegex(phone[0], r"dialog\.picture-view p button \{[^}]*min-width:44px")
                 self.assertRegex(phone[0], r"\.release-pictures \{[^}]*align-items:center")
                 self.assertRegex(css, r"\nbutton\.link \{[^}]*min-height:0;")
 
@@ -652,8 +762,9 @@ class PictureTest(DeskCase):
                 self.assertNotIn("Change made on the base by hand", card["text"])
                 self.assertTrue(card["afterCommits"])
                 self.assertEqual(out["beforeOpen"], 0, "pictures load when a count opens them, not with the card")
-                self.assertTrue(out["foldOpen"])
-                self.assertEqual(out["foldButton"], "true")
+                self.assertTrue(out["foldOpen"], "the count opens the page's one panel and the card stays as it was")
+                self.assertEqual(out["opens"], "dialog")
+                self.assertEqual({c["controls"] for c in card["counts"]}, {"task-panel"})
                 self.assertEqual(sorted((l["task"], tuple(l["alts"])) for l in out["lists"]),
                                  sorted([("t0001", ("a.png", "b.jpg", "c.webp")), (vid, ("seen.webp",))]))
                 self.assertTrue(all(s.startswith("blob:") for l in out["lists"] for s in l["srcs"]))

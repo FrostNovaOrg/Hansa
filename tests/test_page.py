@@ -355,6 +355,125 @@ class PageTest(DeskCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"ok": True})
 
+    # -- the page's one task panel (hansa/ui.html: taskLink, openTask) ------------------------------------------------
+
+    def task_panel_page(self, language):
+        if not shutil.which("node"):
+            self.skipTest("needs node to run the page's script")
+        status = views.status(self.desk)
+        status["queued"] = [{"id": "t0042", "lane": "a", "title": "Long report task", "waiting": "paused"}]
+        status["review"] = [{"id": "t0043", "lane": "a", "title": "Review task", "check": True}]
+        said = "Look at t0042's pictures, 任务t0043，then t0050.1\nat0042 and t0042x stay text; t9999 is linked"
+        status["asks"] = [{"id": 3, "text": said, "holds": False, "created": 1700000000}]
+        at = {"created": 1700000000, "started": 1700000060, "finished": 1700000600}
+        report = "Summary line\n\n| a | b |\n|---|---|\n| 1 | 2 |\nAfter table\n```\ncode line\n```\nEnd"
+        replies = {
+            "/api/status": status, "/api/events": [],
+            "/api/task?id=t0042": {"meta": {"id": "t0042", "title": "Long report task", "state": "done", "lane": "a",
+                                            "provider": "example", "verify": "t0050", "parent": "t0041", **at,
+                                            "pictures": [{"name": "a.png"}, {"name": "b.png"}]}, "text": report},
+            "/api/task?id=t0050": {"meta": {"id": "t0050", "kind": "verify", "parent": "t0042", "state": "done",
+                                            "title": "Verify the long report task", "verdict": "holds", **at},
+                                   "text": "Verification report"},
+            "/api/task?id=t0041": {"meta": {"id": "t0041", "title": "Earlier try", "state": "replaced", "parent": "t0040"},
+                                   "text": "Earlier report"},
+            "/api/task?id=t0040": {"meta": {"id": "t0040", "title": "First try", "state": "failed"}, "text": "First report"},
+            "/api/task?id=t0043": {"meta": {"id": "t0043", "title": "Review task", "state": "done"}, "text": "Review report"},
+            "/api/todos": {"rows": [{"id": 3, "text": said, "why": "", "holds": False, "created": 1700000000,
+                                     "reason": "Done in t0041"}], "page": 1, "pages": 1, "total": 1},
+            "notFound": ["/api/task?id=t9999"],
+            "pictures": {"t0042/0": "image/png", "t0042/1": "image/png"},
+        }
+        harness = self.tmp / "task-panel-page.js"
+        harness.write_text(self.PAGE_HARNESS)
+        page = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
+        result = subprocess.run(["node", str(harness), str(page), "task-panel", language],
+                                input=json.dumps(replies), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout), said
+
+    def test_task_panel_opens_a_task_beside_the_page_and_keeps_the_table_as_it_is(self):
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                out, _ = self.task_panel_page(language)
+                en = language == "en"
+                self.assertTrue(out["inPage"], "one panel for the page, outside the tabs")
+                self.assertEqual(out["attrs"], {"role": "dialog", "modal": "false", "labelledby": "task-panel-title",
+                                                "hidden": True})
+                self.assertEqual(out["opener"], {"haspopup": "dialog", "controls": "task-panel", "expanded": None})
+                self.assertEqual(out["opened"], {"open": True, "title": "t0042 · Long report task",
+                                                 "state": "Awaiting review" if en else "做完待审", "path": ["t0042"],
+                                                 "back": [], "close": "Close" if en else "关闭", "focus": "title"})
+                self.assertTrue(out["unchanged"], "the table's cell and the tab stay as they were")
+                self.assertEqual(out["first"], "ol", "the steps first")
+                # prose wraps; a table and a fenced code block keep their lines in blocks that scroll sideways
+                self.assertEqual([(b["wide"], b["text"]) for b in out["blocks"]], [
+                    (False, "Summary line\n"), (True, "| a | b |\n|---|---|\n| 1 | 2 |"), (False, "After table"),
+                    (True, "```\ncode line\n```"), (False, "End")])
+                self.assertEqual(out["gone"], {"detailOpen": "undefined", "boxes": 0})
+                css = out["css"]
+                self.assertRegex(css, r"\.task-panel-head \{[^}]*flex:none")
+                self.assertRegex(css, r"\.task-panel-body \{[^}]*flex:1; min-height:0; overflow-x:hidden; overflow-y:auto")
+
+    def test_task_panel_shows_a_related_task_in_place_with_the_way_back(self):
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                out, _ = self.task_panel_page(language)
+                back = "← t0042 · Long report task"
+                self.assertEqual([(x["title"], x["path"], x["back"]) for x in out["related"]], [
+                    ("t0050 · Verify the long report task", ["t0042", "t0050"], [back]),
+                    ("t0042 · Long report task", ["t0042"], []),  # on the path: a way back, not opened again
+                    ("t0041 · Earlier try", ["t0042", "t0041"], [back]),
+                    ("t0040 · First try", ["t0042", "t0041", "t0040"], [back, "← t0041 · Earlier try"]),
+                    ("t0041 · Earlier try", ["t0042", "t0041"], [back]),
+                    ("t0042 · Long report task", ["t0042"], [])])
+                self.assertTrue(all(x["open"] and x["focus"] == "title" for x in out["related"]))
+                self.assertEqual(out["backTitle"], "Back to t0042" if language == "en" else "返回 t0042",
+                                 "a task already on the path is offered as the way back")
+                # another id on the page: that task, and the path starts again
+                self.assertEqual((out["other"]["title"], out["other"]["path"], out["other"]["back"]),
+                                 ("t0043 · Review task", ["t0043"], []))
+                self.assertEqual(out["escape"], {"open": False, "focus": True, "emptied": True})
+                self.assertEqual(out["otherTab"], {"open": False})
+
+    def test_task_panel_keeps_its_place_across_the_status_refresh_and_gives_the_focus_back(self):
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                out, _ = self.task_panel_page(language)
+                self.assertEqual(out["sameRefresh"], {"read": True, "kept": True, "open": True, "focus": "t0050"},
+                                 "the same answer changes nothing in the panel")
+                self.assertEqual(out["newRefresh"], {"redrawn": True, "text": True, "top": 120, "left": 80,
+                                                     "focus": "t0050", "focusInPanel": True, "path": ["t0042"]})
+                self.assertEqual(out["pictureRefresh"], {"viewOpen": True, "thumbRedrawn": True, "panelOpen": True,
+                                                         "focus": "t0042/1", "focusInPanel": True})
+                self.assertTrue(out["openerRedrawn"])
+                self.assertEqual(out["close"], {"open": False, "focus": True}, "Close gives the focus to the redrawn id")
+
+    def test_task_panel_says_when_a_task_is_not_there_or_could_not_be_read(self):
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                out, _ = self.task_panel_page(language)
+                en = language == "en"
+                self.assertEqual((out["missing"]["open"], out["missing"]["close"], out["missing"]["title"]), (True, True, "t9999"))
+                self.assertEqual(out["missing"]["alert"], "There is no task t9999" if en else "没有任务 t9999")
+                self.assertIn(("The task could not be loaded" if en else "无法加载任务") + ": example server failure",
+                              out["failed"]["text"])
+                self.assertEqual(out["failed"]["buttons"], ["Retry" if en else "重试"])
+
+    def test_task_ids_in_a_todo_are_links_to_the_task_panel(self):
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                out, said = self.task_panel_page(language)
+                first, rest = said.split("\n")
+                # t and four or more digits, as Desk.add makes ids; against Chinese or punctuation still a link; a
+                # verification note's t0050.1 links t0050; inside a longer word (at0042, t0042x) text
+                self.assertEqual(out["asks"], {"links": ["t0042", "t0043", "t0050", "t9999"], "text": first, "rest": rest})
+                self.assertEqual(out["todos"]["text"], said)
+                self.assertEqual(out["todos"]["textLinks"], ["t0042", "t0043", "t0050", "t9999"])
+                self.assertEqual((out["todos"]["outcome"], out["todos"]["outcomeLinks"]), ("Done in t0041", ["t0041"]))
+                self.assertTrue(out["todos"]["markup"])
+                self.assertEqual((out["todoOpens"]["open"], out["todoOpens"]["path"]), (True, ["t0042"]))
+
     # -- the coordinator's mod (hansa/plugin.py, hansa/mod/) ------------------------------------------------------
 
     def test_the_start_records_what_was_passed_even_when_the_page_saves_meanwhile(self):

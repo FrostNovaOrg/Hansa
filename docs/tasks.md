@@ -564,7 +564,16 @@ its check and its verdict never depend on its pictures.
 On the page, open the task to see **Pictures** under its report and **What the verifier saw**
 at its verification step, if those runs left pictures. Open a picture for a larger view. One larger than the
 screen opens fitted to it; tap or click the picture to see it at its real size, scrolling both ways, and again to
-fit it. At phone width the view's Close and the picture counts are at least 44 px tall to press.
+fit it. From a list of more than one, Previous and Next, the left and right arrow keys and a sideways swipe
+move through that list, with a count and the name ("2 / 8 · shot.png"); Previous on the first and Next on the
+last are disabled (the focus then moves to the other button, so the arrow keys go on working wherever the
+focus is), a swipe at real size scrolls the picture instead, and the next picture is shown fitted. One
+that cannot be loaded says so, and the others are still a press away. The view keeps one size and its controls
+keep their places from picture to picture, whatever the picture's shape or the length of its name: the count
+has a box of its own, a long name is cut with "…" and shown whole when the pointer rests on it. Close, Escape
+or a click outside the picture closes the view only, and the focus goes back to the small picture of the one
+last shown; a click on the hint line or in the controls' row that hits no button does nothing. At phone
+width the view's buttons and the picture counts are at least 44 px tall to press.
 
 The folder was the worker's, so hansa treats every name and byte in it as hostile: it opens the folder and each
 file without following a link, reads a file only once it has checked that what it opened is the regular file it
