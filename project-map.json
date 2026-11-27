@@ -1,0 +1,38 @@
+{
+  "map": "docs/map/README.md",
+  "cards": [
+    "docs/map/run.md",
+    "docs/map/cli.md",
+    "docs/map/helpers.md",
+    "docs/map/desk.md",
+    "docs/map/views.md",
+    "docs/map/page.md",
+    "docs/map/release.md",
+    "docs/map/bringing-up.md",
+    "docs/map/notify.md",
+    "docs/map/alerts.md",
+    "docs/map/records.md",
+    "docs/map/resources.md",
+    "docs/map/worker-support.md",
+    "docs/map/bench.md",
+    "docs/map/example.md",
+    "docs/map/codex.md",
+    "docs/map/antigravity.md",
+    "docs/map/projectmap.md",
+    "docs/map/tests.md"
+  ],
+  "modules": [
+    "hansa/*",
+    "bin",
+    "install.sh",
+    "contrib/antigravity",
+    "contrib/bench",
+    "contrib/codex",
+    "contrib/projectmap",
+    "tests"
+  ],
+  "ignore": ["hansa/__pycache__", "hansa/BUILD"],
+  "generated": [
+    {"file": "docs/map/files.md", "command": "python3 contrib/projectmap/list_files.py"}
+  ]
+}

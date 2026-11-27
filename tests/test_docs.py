@@ -6,6 +6,7 @@ from itertools import zip_longest
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unicodedata
@@ -862,6 +863,20 @@ class VocabularyTest(unittest.TestCase):
         self.assertLessEqual(lacking, set(views.STATES))
         self.assertFalse(extra & set(views.STATES))
         self.assertEqual(set(alert.TASK_STATE_ZH), (set(views.STATES) - lacking) | extra)
+
+
+class ProjectMapTest(unittest.TestCase):
+    """docs/map/ (the map, its cards and the file list) against the code, by the kit's own checker
+    (contrib/projectmap/check_map.py, with project-map.json at the root)."""
+
+    def test_the_project_map_holds(self):
+        # The checker runs the file list's command itself (at most a minute); this leaves it room.
+        result = subprocess.run([sys.executable, "-B", str(ROOT / "contrib" / "projectmap" / "check_map.py")],
+                                cwd=ROOT, capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, "The project map does not hold; the checker says:\n"
+                         + result.stdout + result.stderr)
+        self.assertTrue(result.stdout.startswith("project map: ok"), result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
