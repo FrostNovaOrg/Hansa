@@ -1,0 +1,7 @@
+{
+  "map": "MAP.md",
+  "cards": ["map/cards/*.md"],
+  "modules": ["src/*"],
+  "ignore": [],
+  "generated": []
+}
