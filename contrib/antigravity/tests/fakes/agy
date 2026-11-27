@@ -2,7 +2,7 @@
 """A fake `agy`: records how it was called (argv, stdin, working folder, environment), then replays a recorded
 `--output-format stream-json` stream.
 
-Its settings are in $TMPDIR/../fake.json, or a folder above (the adapter passes agy no variable of the tests'):
+Its settings are in fake.json in the fake srt's folder, FAKE_SRT_FOLDER (else in $TMPDIR/.. or a folder above):
 "fixture", the JSONL to replay for a run; "usage" for the quota command (-p /usage), "models" for `agy models` (each
 called without one fails, exit 1). The record of a run goes to agy-record.json beside it; every call is added to
 agy-calls.jsonl there. Fixture lines {"fake": "stderr", "text": ...} write to stderr,
@@ -19,7 +19,10 @@ import sys
 import time
 
 def fake_folder():
-    """The nearest folder above $TMPDIR that holds fake.json (a run's TMPDIR is beside it, a check's one deeper)."""
+    """FAKE_SRT_FOLDER, from the fake srt (which gives agy a TMPDIR of its own, as the real one); else the nearest
+    folder above $TMPDIR that holds fake.json (a run's TMPDIR is beside it, a check's one deeper)."""
+    if os.environ.get("FAKE_SRT_FOLDER"):
+        return os.environ["FAKE_SRT_FOLDER"]
     folder = os.path.dirname(os.environ["TMPDIR"].rstrip("/"))
     while not os.path.exists(os.path.join(folder, "fake.json")) and os.path.dirname(folder) != folder:
         folder = os.path.dirname(folder)

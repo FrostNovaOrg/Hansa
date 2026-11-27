@@ -52,6 +52,11 @@ instructions. A model id that already ends in its level (`gemini-4-neon-high`) g
 decides, and `agy` refuses an effort that names another level. A name without one (`gemini-4-neon`) gets hansa's
 effort, and `agy` runs the id with that level.
 
+`agy` and the commands it runs get the run's temporary folder as `TMPDIR`: it exists, the sandbox lets them write
+it, and it is removed with the run. srt sets its child's `TMPDIR` from its own `CLAUDE_CODE_TMPDIR`, or to
+`/tmp/claude` when that is unset, whatever `TMPDIR` it was given. So the adapter starts srt with
+`CLAUDE_CODE_TMPDIR` set to the run's folder and removes it again before `agy` starts.
+
 The run is stopped at hansa's turn ceiling and on a stop signal, with everything `agy` started; its stored
 conversation is deleted from the workers' home however it ended.
 
