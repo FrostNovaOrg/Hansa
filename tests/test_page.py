@@ -992,21 +992,21 @@ class PageTest(DeskCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+        self.assertEqual(status["review"], [])
         self.assertEqual((merging[t2]["phase"], merging[t2]["minutes"], merging[t2]["lane"]), ("running", 0, "b"))
         # t3 waits for t2's merge check on the same repository and base, which also keeps lane b busy
         self.assertEqual((merging[t3]["phase"], merging[t3]["busy_with"], merging[t3]["waits_for"]),
                          ("queued", t2, {"id": t2, "lane": "b"}))
         self.assertEqual(merging[t3]["where"], f"merge check queued: waits for {t2}'s merge check on lane b")  # as hansa status says
-        # Render the served page with that status reply: layout helpers can change, but the review section
-        # must still explain a running check, a check ahead of it, and a busy lane in both languages.
+        # The merge section explains the running check and the queued check's wait. The review list is empty.
         harness, served = self.tmp / "merge-status-page.js", self.tmp / "served-merge-page.html"
         harness.write_text(self.PAGE_HARNESS)
         served.write_text(page)
-        for language, heading, running, ahead, busy in (
-                ("en", "Waiting for review", "merge check running for 0 min",
+        for language, merge_heading, review_heading, running, ahead, busy in (
+                ("en", "Merging (checked together", "Waiting for review", "merge check running for 0 min",
                  f"merge check queued: waits for {t2}'s merge check on lane b",
                  f"merge check queued: waits for lane b, busy with {t2}"),
-                ("zh", "做完待审", "合并检查已跑了 0 分钟",
+                ("zh", "正在合并检查", "做完待审", "合并检查已跑了 0 分钟",
                  f"合并检查在排队：等工作线 b 上 {t2} 的合并检查",
                  f"合并检查在排队：等工作线 b 空出来（现在在做 {t2}）")):
             for waiting_for_check, expected in ((True, ahead), (False, busy)):
@@ -1019,8 +1019,9 @@ class PageTest(DeskCase):
                                               capture_output=True, text=True, timeout=60)
                     self.assertEqual(rendered.returncode, 0, rendered.stderr)
                     text = json.loads(rendered.stdout)
-                    for expected_text in (heading, running, expected):
+                    for expected_text in (merge_heading, running, expected):
                         self.assertIn(expected_text, text)
+                    self.assertNotIn(review_heading, text)
 
     def test_the_page_shows_how_long_the_check_itself_has_run(self):
         if not shutil.which("node"):
