@@ -3843,14 +3843,14 @@ class ReleaseTest(DeskCase):
             self.assertTrue("Work goes on" in second["text"] or "工作继续" in second["text"])
             markup = next(n for n in self.page_nodes(first) if n["tag"] == "pre" and n["text"] == "<i>Only you</i>")
             self.assertEqual(markup["kids"], [])
-            self.assertNotIn("#18", page["root"]["kids"][0]["text"])
+            self.assertNotIn("#18", page["root"]["kids"][1]["text"])
             self.assertIn("#18", page["root"]["text"])
             # The harness has no layout engine; check the rules applied to these rendered controls.
             self.assertRegex(page["css"], r"\.principal-actions\s*\{[^}]*flex-wrap:wrap")
             self.assertRegex(page["css"], r"\.principal-actions > input\s*\{[^}]*min-width:0")
             self.assertRegex(page["css"], r"\.principal-actions > button\s*\{[^}]*max-width:100%")
 
-    def test_principal_requests_without_a_release_still_come_first(self):
+    def test_principal_requests_without_a_release_precede_the_status_picture(self):
         for page in self.principal_layout_page(asks=[{"id": 7, "text": "Review account"}]):
             [card] = self.assert_principal_layout(page, 1)
             self.assertEqual(len(card["kids"]), 2)

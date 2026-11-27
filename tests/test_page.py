@@ -2629,12 +2629,70 @@ class PageTest(DeskCase):
                 [{"id": 7, "text": "Review account"}], [{"credit_since": 1700000000}])):
             pages = self.principal_layout_page(releases=releases, asks=asks, providers=providers, scenario="status-sections")
             for language, page in zip(("en", "zh"), pages):
-                self.assertEqual(page["first"], "status-principal" if asks else "status-picture")
+                self.assertEqual(page["first"], "page-head")
                 self.assertEqual(page["navs"], 0)
                 self.assertNotIn("section-links", page["css"])
                 self.assertNotIn("Lanes over the last 24 hours" if language == "en" else "工作线最近 24 小时", page["text"])
                 self.assertNotIn("Dispatch control" if language == "en" else "派发任务控制", page["text"])
                 self.assertTrue(page["noteBesideMark"])
+
+    def test_status_heading_precedes_principal_block_and_picture_in_both_languages(self):
+        pages = self.principal_layout_page(asks=[{"id": 7, "text": "Review account"}])
+        for title, page in zip(("Status", "状态"), pages):
+            with self.subTest(title=title):
+                heading, principal, picture, caption = page["root"]["kids"][:4]
+                self.assertEqual(heading["className"], "page-head")
+                [h1] = [n for n in self.page_nodes(heading) if n["tag"] == "h1"]
+                self.assertEqual(h1["text"], title)
+                self.assertEqual(principal["attrs"]["id"], "status-principal")
+                self.assertEqual(picture["attrs"]["id"], "status-picture")
+                self.assertEqual(caption["className"], "metric-caption")
+
+    def test_status_provider_model_cells_show_only_model_and_effort(self):
+        self.desk.set_provider_state("claude", cool_until=now() + 3600, rest_kind="quota",
+                                     rest_how="fixed", rest_minutes=30, reason="out of quota (HTTP 429)")
+        status = self.picture_status()
+        [resting] = status["providers"]
+        status["providers"] = [
+            {**resting, "name": "ready-example", "model": "small", "effort": "", "problem": "",
+             "check": {"ok": True, "detail": "OK", "at": 1700000000}},
+            {**resting, "name": "resting-example", "model": "large", "effort": "high"},
+        ]
+        pages = self.principal_layout_page(options={"/api/status": status})
+        for language, page in zip(("en", "zh"), pages):
+            with self.subTest(language=language):
+                rows = [n["kids"] for n in self.page_nodes(page["root"])
+                        if n["tag"] == "tr" and n["kids"][0]["tag"] == "td"]
+                self.assertEqual([(row[0]["text"], row[2]["text"]) for row in rows],
+                                 [("ready-example", "small"), ("resting-example", "large · high")])
+                self.assertEqual(rows[0][3]["text"], "ready" if language == "en" else "可用")
+                self.assertIn("resting until" if language == "en" else "休息到", rows[1][3]["text"])
+
+    def test_status_task_sections_appear_only_when_they_have_rows(self):
+        sections = (("queued", "queued"), ("merging", "merge"), ("review", "review"))
+        status = self.picture_status()
+        for active in (None, "queued", "merging", "review"):
+            for field, _ in sections:
+                status[field] = ([{"id": "t0042", "lane": "a", "title": f"Example {field}", "waiting": "busy"}]
+                                 if field == active else [])
+            pages = self.principal_layout_page(options={"/api/status": status})
+            for language, page in zip(("en", "zh"), pages):
+                with self.subTest(active=active, language=language):
+                    root = page["root"]
+                    panels = {n["attrs"].get("id"): n for n in root["kids"]}
+                    pipeline = {n["attrs"]["data-pipeline-step"]: n["attrs"]["data-count"]
+                                for n in self.page_nodes(panels["status-picture"])
+                                if "data-pipeline-step" in n["attrs"]}
+                    for field, step in sections:
+                        panel = f"status-{field}"
+                        self.assertEqual(pipeline[step], "1" if field == active else "0")
+                        if field == active:
+                            [_, row] = [n for n in self.page_nodes(panels[panel]) if n["tag"] == "tr"]
+                            self.assertEqual(row["kids"][2]["text"], f"Example {field}")
+                        else:
+                            self.assertNotIn(panel, panels)
+                    empty = "No tasks in progress" if language == "en" else "当前没有进行中的任务"
+                    self.assertEqual(root["text"].count(empty), int(active is None))
 
     def test_phone_header_scrolls_one_tab_row_and_settings_footer_fits_contents(self):
         for page in self.principal_layout_page():
@@ -2671,8 +2729,8 @@ class PageTest(DeskCase):
     def test_principal_nothing_waiting_preserves_existing_page_order(self):
         for page in self.principal_layout_page(releases=[{"state": "done", "what": "done"}]):
             children = page["root"]["kids"]
-            self.assertEqual(children[0]["attrs"].get("id"), "status-picture")
-            self.assertEqual(children[1]["className"], "page-head")
+            self.assertEqual(children[0]["className"], "page-head")
+            self.assertEqual(children[1]["attrs"].get("id"), "status-picture")
             self.assertEqual(children[2]["className"], "metric-caption")
             self.assertEqual(children[3]["className"], "metric-grid")
             self.assertEqual(children[4]["attrs"].get("id"), "status-principal")

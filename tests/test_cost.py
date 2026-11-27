@@ -1261,7 +1261,7 @@ class CostTest(DeskCase):
                                                   scenario="principal-credit"):
                 self.assertFalse(page["before"]["title"].startswith("("))
                 self.assertEqual(page["before"]["pipeline"], "0")
-                self.assertEqual(page["before"]["root"]["kids"][0]["attrs"]["id"], "status-picture")
+                self.assertEqual(page["before"]["root"]["kids"][1]["attrs"]["id"], "status-picture")
                 self.assertFalse(any("data-principal-provider" in n["attrs"]
                                      for n in self.page_nodes(page["before"]["root"])))
                 self.assertEqual(page["settingsCount"], 0)

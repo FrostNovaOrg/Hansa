@@ -406,8 +406,8 @@ and version items are labelled
 ### Releases, to-dos and top-ups waiting for the principal
 
 When releases await approval, to-dos are open or providers need a credit top-up,
-Status puts them first, before the pipeline and summary cards. Each to-do shows
-its number, what the principal must do, why only they can do it (if given),
+Status puts them just below its heading, before the pipeline and summary cards.
+Each to-do shows its number, what the principal must do, why only they can do it (if given),
 whether work waits, and when it was recorded. To-dos are
 read-only: the principal answers in the conversation and the coordinator records
 the outcome and closes them.
@@ -424,7 +424,7 @@ remaining lines, fold and open on a click. Notes and warnings stay visible.
 Open folds stay open across status refreshes until closed or their item stops
 waiting. Folded release lists keep their styling and scrolling. Reloading or
 closing the page discards the fold state. Controls wrap in narrow windows.
-Recent releases stay further down. With nothing waiting, Status keeps its usual order.
+Recent releases stay further down. With nothing waiting, the pipeline follows the heading.
 
 ### The To-dos tab
 
@@ -439,15 +439,17 @@ available pages. Text, reasons and outcomes display as plain text.
 
 ### The pipeline strip and lane tracks
 
-Status otherwise starts with a pipeline strip: queued tasks, running workers, running checks,
-awaiting review, running verifications and merge checks. Queued counts the queued
+The pipeline strip shows queued tasks, running workers, running checks, awaiting
+review, running verifications and merge checks. Queued counts the queued
 list; workers and checks split the running tasks by their current step, excluding
 verifications. Awaiting review counts review tasks with no verification running
 (including those whose verification is queued); running verifications counts their
 running verifier tasks, including a verifier's check. Each task appears in one box.
 Merge checks include those queued. A separate box counts waiting releases
-plus open to-dos. Clicking a box scrolls to its list (running stages use the lane
-tracks). Zero counts are dimmed.
+plus open to-dos. Clicking a box with a list scrolls to it. The running stages
+scroll to the lane tracks. Zero counts are dimmed. The queued, merging and waiting-for-review
+tables appear only when they have rows. When there is no active work, Status
+shows the task progress empty state.
 
 Below the strip, lane tracks replace the Lanes and Running tables, with running
 workers, checks, verifications, merge checks and lane tries first, then dimmed lanes,
@@ -470,6 +472,8 @@ name, providers and models, and free pill, without a step track; a free merge or
 verify lane also shows its role sentence in the same line. Free and queued lanes
 are dimmed, tries are named, and sandbox holds have a held pill and show their reasons.
 Warning pills, including sandbox holds and queued counts, use a warning triangle.
+The Providers table shows the model and its effort in the Model column, and
+any current rest in the Now column. Set the default rest in Settings, Providers.
 
 ### When the page cannot reach hansa serve
 
