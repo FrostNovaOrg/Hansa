@@ -449,36 +449,38 @@ def _sysctl(*mib):
     return b""
 
 
-def process_table() -> dict:
+def process_table(pid=None) -> dict:
     """{pid: (parent pid, start, process group, session)} of the running processes; {} when it cannot be read.
     /proc on Linux; on macOS sysctl, as hansa does (its sandbox will not start ps): a kinfo_proc is 648 bytes, its
-    start at 0, state at 36, pid at 40, parent at 560, group at 564; the session from getsid (None when refused)."""
+    start at 0, state at 36, pid at 40, parent at 560, group at 564; the session from getsid (None when refused).
+    A lookup of one pid includes an unreaped process."""
     out = {}
     if os.path.isdir("/proc"):
-        for p in os.listdir("/proc"):
+        for p in os.listdir("/proc") if pid is None else (str(pid),):
             try:
                 if p.isdigit():
                     with open(f"/proc/{p}/stat") as fh:
                         f = fh.read().rsplit(")", 1)[1].split()
-                    if f[0] != "Z":
+                    if pid is not None or f[0] != "Z":
                         out[int(p)] = (int(f[1]), f[19], int(f[2]), int(f[3]))
             except (OSError, IndexError, ValueError):
                 pass
         return out
     try:
-        data = _sysctl(1, 14, 0, 0)  # CTL_KERN, KERN_PROC, KERN_PROC_ALL
+        # CTL_KERN, KERN_PROC, KERN_PROC_ALL or KERN_PROC_PID
+        data = _sysctl(1, 14, 0, 0) if pid is None else _sysctl(1, 14, 1, pid)
     except (OSError, AttributeError, ImportError, TypeError, ValueError):
         return {}
     for i in range(0, len(data) - 647, 648):
         k = data[i:i + 648]
-        pid = struct.unpack_from("@i", k, 40)[0]
-        if pid > 0 and k[36] != 5:  # not a zombie
+        p = struct.unpack_from("@i", k, 40)[0]
+        if p > 0 and (pid is not None or k[36] != 5):
             try:
-                sid = os.getsid(pid)
+                sid = os.getsid(p)
             except OSError:
                 sid = None
-            out[pid] = (struct.unpack_from("@i", k, 560)[0], "%d.%06d" % struct.unpack_from("@li", k, 0),
-                        struct.unpack_from("@i", k, 564)[0], sid)
+            out[p] = (struct.unpack_from("@i", k, 560)[0], "%d.%06d" % struct.unpack_from("@li", k, 0),
+                      struct.unpack_from("@i", k, 564)[0], sid)
     return out
 
 
@@ -507,6 +509,17 @@ def started_since(start, since) -> bool:
         return False
 
 
+def signal_group(top: int, start: str, sig: int) -> None:
+    """Skip a reused srt pid. A missing leader can still have members in its original group."""
+    row = process_table(top).get(top)
+    if row is not None and row[1] != start:
+        return
+    try:
+        os.killpg(top, sig)
+    except OSError:
+        pass
+
+
 class Seen:
     """Everything that ran below srt (`top`, the leader of its own group and session), remembered while the run
     goes on, with its process group and session: agy's commands run in sessions of their own, and what they leave
@@ -517,8 +530,9 @@ class Seen:
     folder as their TMPDIR (agy's commands inherit both from agy: HANSA_RUN from agy_env, TMPDIR from srt, which
     sets it from SRT_TMP_VAR, run_srt_env)."""
 
-    def __init__(self, top: int, protect: dict):
+    def __init__(self, top: int, protect: dict, start=None):
         self.top = top
+        self.start = process_table(top).get(top, (0, ""))[1] if start is None else start
         self.protect = {k: set(v) for k, v in protect.items()}
         self.procs = {}  # pid: start
         self.groups, self.sessions = set(), set()
@@ -534,7 +548,8 @@ class Seen:
     def look(self) -> dict:
         """Record what runs now; the process table it read."""
         table = process_table()
-        if self.top in table and self.top not in self.procs and self.top not in self.protect["pids"]:
+        if (self.top in table and self.top not in self.procs and self.top not in self.protect["pids"]
+                and (not self.start or table[self.top][1] == self.start)):
             self.since = table[self.top][1]
             self.add(self.top, table[self.top])
         grew = True
@@ -563,10 +578,7 @@ class Seen:
         def send(sig):
             table = self.look()  # before the signal: what runs below agy is found by its parent while agy lives
             if self.top not in self.protect["pids"] and self.top not in self.protect["groups"]:
-                try:
-                    os.killpg(self.top, sig)
-                except OSError:
-                    pass
+                signal_group(self.top, self.start, sig)
             alive = self.members(table)
             for pid in alive:
                 try:
@@ -574,6 +586,9 @@ class Seen:
                 except OSError:
                     pass
             for g in {table[p][2] for p in alive if p in table} & self.groups:
+                if g == self.top:
+                    signal_group(g, self.start, sig)
+                    continue
                 try:
                     os.killpg(g, sig)
                 except OSError:
@@ -587,10 +602,10 @@ class Seen:
         send(signal.SIGKILL)
 
 
-def watchdog(shim: int, top: int, given: dict) -> None:
+def watchdog(shim: int, top: int, given: dict, start: str) -> None:
     """Watches the adapter from a session of its own: when it dies without stopping the run (SIGKILL), stop srt's
     group and all it recorded. As the Codex shim's."""
-    seen = Seen(top, protected(shim, given))
+    seen = Seen(top, protected(shim, given), start)
     while True:
         time.sleep(0.5)
         if os.getppid() != shim:
@@ -862,19 +877,18 @@ def agy_call(srt: str, sfile: str, home: str, agy: str, args, env: dict, cwd: st
     def on_stop(sig, _frame):
         Call.stopped = Call.stopped or sig
         if Call.proc is not None:
-            try:
-                os.killpg(Call.proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            signal_group(Call.proc.pid, start, signal.SIGKILL)
     old = {s: signal.signal(s, on_stop) for s in STOP_SIGNALS}
     code = None
     try:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             try:
-                Call.proc = proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                                    stderr=err, start_new_session=True)
+                proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                        stderr=err, start_new_session=True)
             except OSError as e:
                 return None, "", f"srt could not start: {e}"
+            start = process_table(proc.pid).get(proc.pid, (0, ""))[1]
+            Call.proc = proc
             try:
                 if not Call.stopped:
                     code = proc.wait(timeout=timeout)
@@ -882,10 +896,7 @@ def agy_call(srt: str, sfile: str, home: str, agy: str, args, env: dict, cwd: st
                 pass
             finally:
                 Call.proc = None
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                signal_group(proc.pid, start, signal.SIGKILL)
                 proc.wait()
             if Call.stopped:
                 code = None
@@ -1261,7 +1272,7 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
         if not env.get(NO_WATCHDOG):
             try:  # in a session of its own, so that hansa's kill of this one's group leaves it to clean up
                 dog = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), WATCHDOG, str(os.getpid()),
-                                        str(proc.pid), json.dumps(protect)], stdin=subprocess.DEVNULL,
+                                        str(proc.pid), json.dumps(protect), Run.seen.start], stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                                        preexec_fn=unmasked)
             except OSError:
@@ -1504,7 +1515,7 @@ def given_env() -> dict:
 
 def main(argv: list) -> int:
     if argv[:1] == [WATCHDOG]:
-        watchdog(int(argv[1]), int(argv[2]), json.loads(argv[3]))
+        watchdog(int(argv[1]), int(argv[2]), json.loads(argv[3]), argv[4])
         return 0
     env = given_env()
     kind = call_kind(argv, env)

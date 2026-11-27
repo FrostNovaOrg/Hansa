@@ -2,8 +2,36 @@
 import os
 import signal
 import time
+import unittest
+from unittest import mock
 
-from .codexkit import Scratch, alive, hansa_run
+from .codexkit import Scratch, alive, hansa_run, shim
+
+
+class StopTreeGroup(unittest.TestCase):
+    TOP, CHILD = 5000001, 5000002
+
+    def check_signals(self, table, group_signalled, leader_signalled):
+        seen = {self.TOP: "100", self.CHILD: "101"}
+        with mock.patch.object(shim, "process_table", return_value=table), \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill") as process:
+            shim.stop_tree(self.TOP, grace=0, seen=seen)
+        signals = (signal.SIGTERM, signal.SIGKILL)
+        self.assertEqual(group.call_args_list, [mock.call(self.TOP, sig) for sig in signals] if group_signalled else [])
+        pids = (self.TOP, self.CHILD) if leader_signalled else (self.CHILD,)
+        self.assertEqual(process.call_args_list, [mock.call(pid, sig) for sig in signals for pid in pids])
+
+    def test_stop_tree_signals_group_with_original_leader(self):
+        self.check_signals({self.TOP: (1, "100"), self.CHILD: (self.TOP, "101")}, True, True)
+
+    def test_stop_tree_signals_group_with_reaped_leader(self):
+        self.check_signals({self.CHILD: (1, "101")}, True, False)
+
+    def test_stop_tree_skips_group_with_reused_leader_pid(self):
+        self.check_signals({self.TOP: (1, "102"), self.CHILD: (1, "101")}, False, False)
+
+    def test_stop_tree_signals_group_when_table_is_unreadable(self):
+        self.check_signals({}, True, True)
 
 
 class TurnCeiling(Scratch):

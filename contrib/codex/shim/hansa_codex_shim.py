@@ -618,31 +618,32 @@ def _sysctl(*mib):
     return b""
 
 
-def process_table() -> dict:
+def process_table(pid=None) -> dict:
     """{pid: (parent pid, start)} of the running processes; {} when it cannot be read. /proc on Linux; on macOS
     sysctl, as hansa does (its sandbox will not start ps): a kinfo_proc is 648 bytes, its start at 0, state at
-    36, pid at 40, parent at 560."""
+    36, pid at 40, parent at 560. A lookup of one pid includes an unreaped process."""
     out = {}
     if os.path.isdir("/proc"):
-        for p in os.listdir("/proc"):
+        for p in os.listdir("/proc") if pid is None else (str(pid),):
             try:
                 if p.isdigit():
                     with open(f"/proc/{p}/stat") as fh:
                         f = fh.read().rsplit(")", 1)[1].split()
-                    if f[0] != "Z":
+                    if pid is not None or f[0] != "Z":
                         out[int(p)] = (int(f[1]), f[19])
             except (OSError, IndexError, ValueError):
                 pass
         return out
     try:
-        data = _sysctl(1, 14, 0, 0)  # CTL_KERN, KERN_PROC, KERN_PROC_ALL
+        # CTL_KERN, KERN_PROC, KERN_PROC_ALL or KERN_PROC_PID
+        data = _sysctl(1, 14, 0, 0) if pid is None else _sysctl(1, 14, 1, pid)
     except (OSError, AttributeError, ImportError, TypeError, ValueError):
         return {}
     for i in range(0, len(data) - 647, 648):
         k = data[i:i + 648]
-        pid = struct.unpack_from("@i", k, 40)[0]
-        if pid > 0 and k[36] != 5:  # not a zombie
-            out[pid] = (struct.unpack_from("@i", k, 560)[0], "%d.%06d" % struct.unpack_from("@li", k, 0))
+        p = struct.unpack_from("@i", k, 40)[0]
+        if p > 0 and (pid is not None or k[36] != 5):
+            out[p] = (struct.unpack_from("@i", k, 560)[0], "%d.%06d" % struct.unpack_from("@li", k, 0))
     return out
 
 
@@ -660,18 +661,29 @@ def descendants(top: int, seen: dict) -> dict:
     return seen
 
 
-def stop_tree(top: int, proc=None, grace: float = STOP_GRACE, seen=None) -> None:
+def signal_group(top: int, start, sig: int) -> None:
+    """Skip a reused srt pid. A missing leader can still have members in its original group."""
+    if start is not None:  # None is for the unsandboxed Codex login-status call.
+        row = process_table(top).get(top)
+        if row is not None and row[1] != start:
+            return
+    try:
+        os.killpg(top, sig)
+    except OSError:
+        pass
+
+
+def stop_tree(top: int, proc=None, grace: float = STOP_GRACE, seen=None, *, top_start=...) -> None:
     """Stop `top` (srt, the leader of its own process group), its group and every process below it: SIGTERM,
     up to `grace` seconds, then SIGKILL. A process that left the group (codex's commands may) is found by its
     parent, looked up now and while it ran (`seen`, {pid: start})."""
     mine = {os.getpid(), os.getppid()}
+    if top_start is ...:
+        top_start = (seen or {}).get(top, "")
     seen = descendants(top, dict(seen or {}))
 
     def send(sig):
-        try:
-            os.killpg(top, sig)
-        except OSError:
-            pass
+        signal_group(top, top_start, sig)
         table = process_table()
         for pid, start in list(seen.items()):
             if pid not in mine and (not table or table.get(pid, (0, None))[1] == start):
@@ -691,14 +703,14 @@ def stop_tree(top: int, proc=None, grace: float = STOP_GRACE, seen=None) -> None
     send(signal.SIGKILL)
 
 
-def watchdog(shim: int, top: int) -> None:
+def watchdog(shim: int, top: int, start: str) -> None:
     """Watches the shim from a session of its own: when the shim dies without stopping srt and what runs below
     it (SIGKILL), stop them."""
-    seen = {}
+    seen = {top: start} if start else {}
     while True:
         time.sleep(0.5)
         if os.getppid() != shim:
-            stop_tree(top, seen=seen)
+            stop_tree(top, seen=seen, top_start=start)
             return
         table = process_table()
         if table and top not in table:  # srt ended: the shim cleans up after it
@@ -926,7 +938,7 @@ def login_status(codex: str, home: str, env: dict, timeout: float = STATUS_TIMEO
         try:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            stop_tree(proc.pid, proc, grace=0)
+            stop_tree(proc.pid, proc, grace=0, top_start=None)
             proc.wait()
             return False, f"did not answer within {timeout:g} s"
         finally:
@@ -1182,7 +1194,8 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
         for s in STOP_SIGNALS:
             signal.signal(s, signal.SIG_IGN)  # another stop must not restart the three-second grace
         if Run.proc is not None:
-            stop_tree(Run.proc.pid, Run.proc, seen=Run.seen)
+            top_start = Run.seen.get(Run.proc.pid, "") if Run.proc is proc else None
+            stop_tree(Run.proc.pid, Run.proc, seen=Run.seen, top_start=top_start)
         read_events(ended=True, stopping=True)  # include events written just before or during the stop
         extra = {"codex_thread_id": thread} if thread else {}
         if rerouted:
@@ -1206,15 +1219,16 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
                                     start_new_session=True, preexec_fn=unmasked)
         except OSError as e:
             return failed(f"srt could not start: {e}")
+        start = process_table(proc.pid).get(proc.pid, (0, ""))[1]
         if env.get(PAUSE_AFTER_START):
             Path(env[PAUSE_AFTER_START]).write_text(str(proc.pid), encoding="utf-8")
             time.sleep(1)
-        Run.proc = proc
+        Run.proc, Run.seen = proc, {proc.pid: start} if start else {}
         dog = None
         if not env.get(NO_WATCHDOG):
             try:  # in a session of its own, so that hansa's kill of this one's group leaves it to clean up
                 dog = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), WATCHDOG, str(os.getpid()),
-                                        str(proc.pid)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        str(proc.pid), start], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=unmasked)
             except OSError:
                 pass
@@ -1312,7 +1326,7 @@ def given_env() -> dict:
 
 def main(argv: list) -> int:
     if argv[:1] == [WATCHDOG]:
-        watchdog(int(argv[1]), int(argv[2]))
+        watchdog(int(argv[1]), int(argv[2]), argv[3])
         return 0
     env = given_env()
     kind = call_kind(argv, env)
