@@ -76,7 +76,7 @@ CHECK_HOME_SECRETS = (".ssh", ".aws", ".config/gh", ".claude", ".claude.json", "
                       ".config/anthropic", ".git-credentials", ".config/git/credentials", ".config/gcloud", ".azure")
 EMPTY_MEANS_NONE = (CA_SETTING, DISABLE_SETTING)  # the settings where set but empty is not unset
 # For the tests only: no watchdog (so the shim's own handling of a signal is what stops srt), and a pause, with
-# srt's pid written to the file this names, between srt's start and Run.proc being set
+# srt's pid written to the file this names, between srt's start and Run.active being set
 NO_WATCHDOG = "HANSA_CODEX_TEST_NO_WATCHDOG"
 PAUSE_AFTER_START = "HANSA_CODEX_TEST_PAUSE"
 STATUS_TIMEOUT_SETTING = "HANSA_CODEX_TEST_STATUS_TIMEOUT"  # for the tests only: seconds for `codex login status`
@@ -662,8 +662,8 @@ def descendants(top: int, seen: dict) -> dict:
 
 
 def signal_group(top: int, start, sig: int) -> None:
-    """Skip a reused srt pid. A missing leader can still have members in its original group."""
-    if start is not None:  # None is for the unsandboxed Codex login-status call.
+    """Skip a reused leader pid when its original start is known. A missing leader can still have group members."""
+    if start:
         row = process_table(top).get(top)
         if row is not None and row[1] != start:
             return
@@ -934,15 +934,17 @@ def login_status(codex: str, home: str, env: dict, timeout: float = STATUS_TIMEO
                                     env=senv, start_new_session=True)
         except OSError as e:
             return False, f"could not start ({e.strerror or e})"
-        Run.proc, Run.seen = proc, {}  # a signal now stops it too
+        start = process_table(proc.pid).get(proc.pid, (0, ""))[1]
+        recorded = {proc.pid: start} if start else {}
+        Run.active = proc, recorded  # a signal now stops it too
         try:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            stop_tree(proc.pid, proc, grace=0, top_start=None)
+            stop_tree(proc.pid, proc, grace=0, seen=recorded)
             proc.wait()
             return False, f"did not answer within {timeout:g} s"
         finally:
-            Run.proc = None
+            Run.active = None
         out.seek(0)
         lines = out.read(4096).decode("utf-8", "replace").splitlines()
     first = lines[0].strip() if lines else ""
@@ -956,8 +958,7 @@ def login_status(codex: str, home: str, env: dict, timeout: float = STATUS_TIMEO
 # ---- the run -----------------------------------------------------------------------------------------------
 
 class Run:
-    proc = None
-    seen: dict = {}  # what ran below srt, as last looked up
+    active = None  # (child, recorded processes), replaced together for the stop handler
     mine = None  # the run's own folder, removed however it ends
 
 
@@ -1193,9 +1194,9 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
     def on_signal(sig, _frame):  # hansa's ceiling, or a cancel: srt, codex and their commands go too
         for s in STOP_SIGNALS:
             signal.signal(s, signal.SIG_IGN)  # another stop must not restart the three-second grace
-        if Run.proc is not None:
-            top_start = Run.seen.get(Run.proc.pid, "") if Run.proc is proc else None
-            stop_tree(Run.proc.pid, Run.proc, seen=Run.seen, top_start=top_start)
+        if Run.active is not None:
+            child, recorded = Run.active
+            stop_tree(child.pid, child, seen=recorded)
         read_events(ended=True, stopping=True)  # include events written just before or during the stop
         extra = {"codex_thread_id": thread} if thread else {}
         if rerouted:
@@ -1207,7 +1208,7 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
     for s in STOP_SIGNALS:
         signal.signal(s, on_signal)
 
-    # A signal held back until Run.proc is set and the watchdog runs, then handled once: srt is never left behind.
+    # A signal held back until Run.active is set and the watchdog runs, then handled once: srt is never left behind.
     # The children start with the mask as it was.
     was = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
 
@@ -1223,7 +1224,8 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
         if env.get(PAUSE_AFTER_START):
             Path(env[PAUSE_AFTER_START]).write_text(str(proc.pid), encoding="utf-8")
             time.sleep(1)
-        Run.proc, Run.seen = proc, {proc.pid: start} if start else {}
+        recorded = {proc.pid: start} if start else {}
+        Run.active = proc, recorded
         dog = None
         if not env.get(NO_WATCHDOG):
             try:  # in a session of its own, so that hansa's kill of this one's group leaves it to clean up
@@ -1239,7 +1241,8 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
     while not (ended or over or rerouted):
         if time.time() - looked > 2:
             looked = time.time()
-            Run.seen = descendants(proc.pid, dict(Run.seen))
+            recorded = descendants(proc.pid, dict(recorded))
+            Run.active = proc, recorded
         ended = proc.poll() is not None  # before the read: what srt's codex wrote is then all in the file
         # The handler drains this same reader. Defer it until the offset, partial line and counts agree.
         was_reading = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
@@ -1248,11 +1251,11 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, was_reading)
         if over or rerouted:
-            stop_tree(proc.pid, proc, seen=Run.seen)
+            stop_tree(proc.pid, proc, seen=recorded)
         if not changed and not ended:
             time.sleep(POLL)
     code = proc.wait()
-    stop_tree(proc.pid, None, grace=0, seen=Run.seen)  # what codex left running
+    stop_tree(proc.pid, None, grace=0, seen=recorded)  # what codex left running
     if dog is not None:
         dog.kill()
         dog.wait()

@@ -162,9 +162,10 @@ class NeverSignalled(Scratch):
 class StopGroup(unittest.TestCase):
     TOP, CHILD = 5000001, 5000002
 
-    def check_signals(self, table, group_signalled, leader_signalled):
+    def check_signals(self, table, group_signalled, leader_signalled, initial=None):
         top, child = self.TOP, self.CHILD
-        initial = {top: (1, "100", top, top), child: (top, "101", child, child)}
+        if initial is None:
+            initial = {top: (1, "100", top, top), child: (top, "101", child, child)}
         protect = {k: [] for k in ("pids", "groups", "sessions")}
         with mock.patch.object(shim, "process_table", return_value=initial) as listing, \
                 mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill") as process:
@@ -205,13 +206,30 @@ class StopGroup(unittest.TestCase):
     def test_stop_signals_group_when_table_is_unreadable(self):
         self.check_signals({}, True, True)
 
+    def test_stop_signals_group_without_recorded_start(self):
+        top, child = self.TOP, self.CHILD
+        self.check_signals({top: (1, "100", top, top), child: (top, "101", child, child)}, True, True, initial={})
+
+    def test_stop_signals_only_the_member_of_a_group_with_reused_leader_pid(self):
+        top, child = self.TOP, self.CHILD
+        initial = {top: (1, "100", top, top), child: (top, "101", top, top)}
+        protect = {k: [] for k in ("pids", "groups", "sessions")}
+        with mock.patch.object(shim, "process_table", return_value=initial) as listing, \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill") as process:
+            seen = shim.Seen(top, protect)
+            seen.look()
+            listing.return_value = {top: (1, "102", top, top), child: (1, "101", top, top)}
+            seen.stop(grace=0)
+        group.assert_not_called()
+        self.assertEqual(process.call_args_list, [mock.call(child, signal.SIGTERM), mock.call(child, signal.SIGKILL)])
+
 
 class AgyCallStopGroup(unittest.TestCase):
     TOP = 5000001
 
-    def check_signals(self, table, group_signalled):
+    def check_signals(self, table, group_signalled, start="100"):
         proc = mock.Mock(pid=self.TOP)
-        top = (1, "100", self.TOP, self.TOP)
+        initial = {self.TOP: (1, start, self.TOP, self.TOP)} if start else {}
         sent = []
         phase = "on_stop"
 
@@ -224,7 +242,7 @@ class AgyCallStopGroup(unittest.TestCase):
             return 0
 
         proc.wait.side_effect = wait
-        with mock.patch.object(shim, "process_table", return_value={self.TOP: top}) as listing, \
+        with mock.patch.object(shim, "process_table", return_value=initial) as listing, \
                 mock.patch.object(shim.subprocess, "Popen", return_value=proc), \
                 mock.patch.object(shim.Call, "stopped", 0), \
                 mock.patch.object(shim.os, "killpg", side_effect=lambda pid, sig: sent.append((phase, pid, sig))):
@@ -244,3 +262,6 @@ class AgyCallStopGroup(unittest.TestCase):
 
     def test_agy_call_signals_group_when_table_is_unreadable(self):
         self.check_signals({}, True)
+
+    def test_agy_call_signals_group_without_recorded_start(self):
+        self.check_signals({self.TOP: (1, "100", self.TOP, self.TOP)}, True, start="")

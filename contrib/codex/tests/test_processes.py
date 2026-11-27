@@ -1,6 +1,7 @@
 """The turn ceiling stops codex; hansa's kill at its time ceiling reaches srt, codex and what codex started."""
 import os
 import signal
+import subprocess
 import time
 import unittest
 from unittest import mock
@@ -32,6 +33,34 @@ class StopTreeGroup(unittest.TestCase):
 
     def test_stop_tree_signals_group_when_table_is_unreadable(self):
         self.check_signals({}, True, True)
+
+    def test_stop_tree_signals_group_without_recorded_start(self):
+        with mock.patch.object(shim, "process_table", return_value={self.TOP: (1, "100")}), \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill"):
+            shim.stop_tree(self.TOP, grace=0)
+        self.assertEqual(group.call_args_list, [mock.call(self.TOP, sig) for sig in (signal.SIGTERM, signal.SIGKILL)])
+
+
+class LoginStatusStopGroup(unittest.TestCase):
+    def test_login_status_skips_group_with_reused_leader_pid(self):
+        pid = 5000001
+        proc = mock.Mock(pid=pid)
+
+        def wait(timeout=None):
+            if timeout is not None:
+                listing.return_value = {pid: (1, "102")}
+                raise subprocess.TimeoutExpired(["codex", "login", "status"], timeout)
+            return 0
+
+        proc.wait.side_effect = wait
+        with mock.patch.object(shim, "process_table", return_value={pid: (1, "100")}) as listing, \
+                mock.patch.object(shim.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill") as process:
+            good, how = shim.login_status("codex", "home", {}, timeout=1)
+        self.assertFalse(good)
+        self.assertIn("did not answer", how)
+        group.assert_not_called()
+        process.assert_not_called()
 
 
 class TurnCeiling(Scratch):

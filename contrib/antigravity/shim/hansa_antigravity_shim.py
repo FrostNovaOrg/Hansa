@@ -510,10 +510,11 @@ def started_since(start, since) -> bool:
 
 
 def signal_group(top: int, start: str, sig: int) -> None:
-    """Skip a reused srt pid. A missing leader can still have members in its original group."""
-    row = process_table(top).get(top)
-    if row is not None and row[1] != start:
-        return
+    """Skip a reused srt pid when its original start is known. A missing leader can still have group members."""
+    if start:
+        row = process_table(top).get(top)
+        if row is not None and row[1] != start:
+            return
     try:
         os.killpg(top, sig)
     except OSError:
