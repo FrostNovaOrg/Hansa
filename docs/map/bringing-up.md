@@ -2,47 +2,61 @@
 
 ## Responsibility
 
-Installing hansa and bringing a desk up: the installer and the `hansa` launcher, the package's identity (its build, what ships, the session variables every command drops), the installation check, the account's list of desks, the saved starts of the server and the coordinator's session and their restart in tmux (`hansa up`), the principal's terminal menu, the coordinator's mod (a Claude Code plugin with its status line and idle compaction), and, on Linux, running commands as the desk's account. The coordinator's start itself is [cli](cli.md)'s (`cmd_coordinator`); hearing from hansa is [notify](notify.md)'s.
+Installing and bringing a desk up: the installer and the launcher, the package's identity (build, shipped files, dropped session variables), the installation check, the account's list of desks, the saved starts of server and coordinator and their restart (`hansa up`: the server in tmux or the background, the coordinator in tmux or by hand), the menu, the mod (status line, idle compaction, daily clear), and, on Linux, commands as the desk's account. The coordinator's start itself is [cli](cli.md)'s (`cmd_coordinator`); hearing is [notify](notify.md)'s.
 
 ## Where to enter
 
-- `hansa/up.py::desk_up` and `hansa/up.py::all_desks_up`: `hansa up` for one desk or all listed ones.
-- `hansa/up.py::record_start` and `hansa/up.py::server_up`: the server's saved start and its restart.
-- `hansa/up.py::record_coordinator` and `hansa/up.py::coordinator_up`: the coordinator's saved start and its restart.
-- `hansa/up.py::place_card`: the card's copy where the session reads it.
-- `hansa/up.py::list_desk`: the account's desk list.
-- `hansa/plugin.py::plan` and `hansa/plugin.py::summary`: whether the mod loads, and the status line's data; `hansa/mod/hooks/register.js` is the mod.
-- `hansa/menu.py::run` and `hansa/doctor.py::check`.
-- `hansa/account.py::switch`: running a command again as the desk's account.
-- `hansa/__init__.py::without_session` and `hansa/__init__.py::shipped`: the dropped session identity and the shipped files.
+- `hansa/up.py::desk_up`, `hansa/up.py::server_up`, `hansa/up.py::coordinator_up`: `hansa up`.
 
 ## Data
 
-`.hansa/serve-start.json`, `.hansa/coordinator.json`, the server's log, the turn records, the mod's copy in `.hansa/coordinator-mod/`, and the account's list of desks outside any desk.
+`.hansa/serve-start.json` and `.hansa/coordinator-start.json` (the saved starts; `.hansa/coordinator.json`, who ran it and when, is [cli](cli.md)'s), `.hansa/serve.log`, the turn records in `.hansa/coordinator-turns/`, the card's copies and lists, the mod's copy and its records under `.hansa/coordinator-mod/` (root's copy under root's home), `statusline.json` in the desk's folder, and the account's desk list.
 
 ## Dependencies
 
-`up` imports `desk`, `run`, `notify` and `account` at load, and `cli`, `plugin` and `views` inside functions; `cli`, `cost`, `menu`, `views` and `plugin` import `up` at load, `run`, `notify`, `alert`, `desk` and `rests` inside functions. `plugin` reaches most reporting modules inside `summary`. The package itself imports nothing of hansa, and `account` only the package, so both load first. `bin/hansa` runs this checkout's package, not one in the current folder.
+`up` imports `desk`, `run`, `notify` and `account` at load, and `cli`, `plugin` and `views` inside functions; `cli`, `cost`, `menu`, `views`, `plugin` and `example` import `up` at load, `run`, `notify`, `alert`, `desk` and `rests` inside functions. `plugin` reaches most reporting modules inside `summary`. The package itself imports nothing of hansa, and `account` only the package, so both load first. `bin/hansa` runs this checkout's package, not one in the current folder.
 
 ## Traps
 
-- A restart replays only what the start recorded, and refuses a recorded program that is not hansa's or claude; a new start option needs its record and its replay.
-- The mod is loaded only into the coordinator's session; workers must never get it. Its tests run in Claude Code's kit (`tests/test_mod.py`).
+- A restart replays its recorded hansa, options and launch variables, and refuses a recorded program that is not hansa's or claude; a new option needs its record and replay.
+- The mod is loaded only into the coordinator's session; workers never get it. Its tests run in Claude Code's kit (`tests/test_mod.py`).
 - A new file under `hansa/` ships only if `shipped` says so.
 - On macOS a desk belongs to whoever runs hansa; the account switch is Linux's alone.
 
 ## Parts of `hansa/up.py`
 
-- `DEFAULTS` to `forget_desk`: the installation, the tmux server and the account's list of desks.
-- `record_start` to `server_up`: the server's start record, its log and pane, and bringing it back.
-- `unpicked` to `notify_replay_words`: launch arguments rebuilt with the conversation, settings and permission options that apply.
-- `TURNS_DIR` to `resumed`: the coordinator's turn outcomes, tied to sessions and processes.
-- `UNKNOWN` to `desktop_step`: which conversation to resume, and interactive, root-handoff and desktop sessions.
-- `_keep` to `notify_on_line`: the coordinator's and follower's start records, and what a restart can replay.
-- `UNRULED` to `_card_note`: the coordinator's rules, the card's import, local copies, Git exclusions and stale copies.
-- `ALLOWED_WHOLE` to `coordinator_up`: the coordinator's permissions and launch arguments, attaching to a pane or starting it.
-- `_same_file` to `all_desks_up`: recorded programs and environments checked before restarting one desk or all.
+- `DEFAULTS` to `forget_desk`: the constants, launcher, launch environment, tmux and the account's desk list.
+- `record_start` to `server_up`: the server's start record and restart, and the pane command keeping a failed coordinator start's screen.
+- `unpicked` to `notify_replay_words`: claude's words edited: picks dropped, rules and settings added or removed, notify starts stable.
+- `TURNS_DIR` to `resumed`: turn records by session and pid, the status lines on them, and resume words.
+- `UNKNOWN` to `desktop_step`: the conversation a start picks and records, who may record it, interactive, running and desktop sessions.
+- `_keep` to `notify_on_line`: the coordinator's start records (hansa coordinator's, notify on's), what a restart replays, and new versus older desks.
+- `UNRULED` to `_card_note`: the recorded session's rules, the card's import, copies, Git exclusions, staleness and status note.
+- `ALLOWED_WHOLE` to `coordinator_up`: the allow rules, refused words and question switches, their status lines, attaching, starting.
+- `_same_file` to `all_desks_up`: recorded programs and environments checked before restarting one desk or all, and the text for none or a listed one.
+
+## Where a change starts
+
+- to change what `hansa up` starts, or `--all` visits: `hansa/up.py::desk_up`, `hansa/up.py::all_desks_up`
+- to change how the server comes back (record, options, log, pane): `hansa/up.py::record_start`, `hansa/up.py::server_up`
+- to change which conversation the coordinator resumes: `hansa/up.py::restart_plan`, `hansa/up.py::conversation_plan`
+- to change what `hansa up` refuses to start: `hansa/up.py::recorded_start_problem`
+- to change what `hansa up` says outside a desk, or its menu: `hansa/up.py::no_desk_text`, `hansa/cli.py::cmd_up`
+- to change what a start records: `hansa/up.py::record_coordinator`, `hansa/up.py::record_session`
+- to change what `hansa notify on` and `hansa explain notify` say: `hansa/up.py::notify_on_line`, `hansa/views.py::explain_text`
+- to change what `hansa status` says of the coordinator and its turns: `hansa/up.py::coordinator_line`, `hansa/up.py::turn_line`
+- to change what the coordinator may run unasked, or which words it refuses: `hansa/up.py::allow_rules`, `hansa/up.py::SESSION_REFUSED_WORDS`
+- to change whether the mod loads or `--autocompact` is passed: `hansa/plugin.py::plan`, `hansa/plugin.py::version_problem`
+- to change the coordinator's status line: `hansa/plugin.py::summary`, `hansa/mod/hooks/register.js::lineText`
+- to change idle compaction or the daily clear: `hansa/mod/hooks/register.js::thresholds`, `hansa/plugin.py::parse_window`
+- to change what `hansa status` and the page say of the mod and clear: `hansa/plugin.py::status_line`, `hansa/plugin.py::clear_line`
+- to change the card copy a session outside the desk reads: `hansa/up.py::place_card`, `hansa/up.py::card_check`
+- to change the menu's keys or wording: `hansa/menu.py::run`, `hansa/menu.py::WORDS`
+- to change what `hansa doctor` checks: `hansa/doctor.py::check`, `hansa/doctor.py::text`
+- to change the account's desk list (`hansa desks`, `--forget`): `hansa/up.py::list_desk`, `hansa/up.py::forget_desk`
+- to change the desk's account on Linux, or another user's repository: `hansa/account.py::switch`, `hansa/account.py::foreign_repo`
+- to change where the installer puts hansa, or what it prints: `install.sh::install_dir`, `install.sh::steps`
 
 ## Documentation
 
-[Getting started](../getting-started.md), [Starting the server and the coordinator again](../desk.md#starting-the-server-and-the-coordinator-again), [The coordinator as root](../linux-server.md#the-coordinator-as-root-the-desk-as-an-ordinary-account), [The coordinator's mod](../testing.md#the-coordinators-mod), [A Claude Code session's identity](../who-changes-what.md#a-claude-code-sessions-identity-and-the-pages-token).
+[start](../getting-started.md), [restart](../desk.md#starting-the-server-and-the-coordinator-again), [root](../linux-server.md#the-coordinator-as-root-the-desk-as-an-ordinary-account), [mod](../testing.md#the-coordinators-mod), [id](../who-changes-what.md#a-claude-code-sessions-identity-and-the-pages-token).
