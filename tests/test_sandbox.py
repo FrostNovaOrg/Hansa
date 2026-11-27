@@ -4453,7 +4453,12 @@ class SandboxTest(DeskCase):
                 unittest.mock.patch.object(cli, "mac_loopback_listeners", listeners):
             out = self.hansa("lane", "set", "a", "network", "registry.npmjs.org", "localhost")
             self.assertIn("Warning: on macOS, localhost on lane a's network list", out)
-            self.assertIn("a local proxy among them reaches the internet", out)
+            self.assertIn("bind ports on any of this machine's IP addresses", out)
+            self.assertIn("other machines on the network can reach services listening on a network-facing address "
+                          "unless a firewall stops them", out)
+            self.assertIn("The same srt switch lets them connect to every server listening on this machine's loopback",
+                          out)
+            self.assertIn("A local proxy among them reaches the internet", out)
             self.assertIn("What listens on this machine's loopback now; a worker can reach every one:\n"
                           "  NimbusProxy (pid 1846, me): 127.0.0.1:2086\n"
                           "  postgres (pid 552, me): 127.0.0.1:5432, [::1]:5432\n"

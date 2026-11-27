@@ -3062,8 +3062,10 @@ def _loopback_warning(name: str, hosts: list) -> str:
     if not ON_MAC or not any(is_local(h) for h in hosts):
         return ""
     head = (f"Warning: on macOS, localhost on lane {name}'s network list lets its workers, setup and check bind "
-            "ports and connect to every server listening on this machine's loopback, not only their own: a local "
-            "proxy among them reaches the internet whatever the network list says. Keep it only if this Mac's "
+            "ports on any of this machine's IP addresses, so other machines on the network can reach services "
+            "listening on a network-facing address unless a firewall stops them. The same srt switch lets them "
+            "connect to every server listening on this machine's loopback. A local proxy among them reaches the "
+            "internet whatever the network list says. Keep it only if this Mac's "
             "loopback holds nothing a worker must not reach; otherwise remove it (hansa lane set "
             f"{name} network ...).")
     got = mac_loopback_listeners()

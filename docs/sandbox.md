@@ -587,8 +587,12 @@ Claude Code's web tools are given on the allow list instead (below).
 - **On macOS** workers' own local servers (a test that starts an HTTP server,
   say) need `localhost`, and it opens the machine's whole loopback: every
   service listening there, local proxies among them, which reach the internet
-  whatever the list says. List it only on a Mac whose loopback holds nothing a
-  worker must not reach. A `hansa lane set` (or `hansa lane add`) that puts
+  whatever the list says. Workers' commands can also listen on any of the
+  machine's IP addresses. Other machines on the network can reach services
+  listening on a network-facing address unless a firewall stops them.
+  srt uses one switch for binding, accepting connections, and connecting to
+  loopback. List it only on a Mac whose loopback holds nothing a worker must
+  not reach. A `hansa lane set` (or `hansa lane add`) that puts
   a local entry on the list (`localhost` or `127.0.0.1`, with or without a
   port) prints that warning with what listens on the
   loopback now, one line per server (and how many processes of other accounts
