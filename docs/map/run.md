@@ -2,48 +2,67 @@
 
 ## Responsibility
 
-The work itself, as `hansa serve` drives it: the sandbox a run gets, a worker's start, its result, the lane's check, the merge, lane tries, provider rests and probes, and the server's round that moves the queues. It is not the command line that queues or merges a task ([cli](cli.md)), the release queue ([release](release.md)), nor the words a person reads about a task ([views](views.md)).
-
-## Where to enter
-
-- `hansa/run.py::Dispatcher`: the server's round (`tick`), starts and ends of tasks, checks, merge checks, tries and the bench.
-- `hansa/run.py::start` and `hansa/run.py::finish`: one worker run, from claiming a queued task to its recorded result.
-- `hansa/run.py::sandbox_settings` and `hansa/run.py::srt_settings`: what a worker, a setup or a check may read, write and reach.
-- `hansa/run.py::provider_env`: the environment one run gets from its provider.
-- `hansa/run.py::rest_provider` and `hansa/run.py::check_provider`: a provider's rest, and the probe that ends it.
-- `hansa/run.py::start_check`, `hansa/run.py::start_merge_check` and `hansa/run.py::land_merge`: the lane's check, the merge check and moving the base.
-- `hansa/run.py::block`: a run its provider's safety check stopped.
+Workers, verifiers, sandboxes, checks, tries, queued merges and provider rests and probes in `hansa serve`. [CLI](cli.md) handles immediate merges.
 
 ## Data
 
-What a run leaves under `tasks/<id>/` (through `Desk.change` and `publish`, keys removed), its raw folder under `.hansa/runs/`, the lanes' worktrees, the server's lock, heartbeat and pulse, merge batches, lane tries and the sandbox runtime's record. Provider state goes through [desk](desk.md) and [records](records.md) (`hansa/rests.py`).
+Task records, redacted logs, raw and blocked runs, worktrees, merge journals, tries, holds, heartbeat and pulse. [Provider records](records.md).
 
 ## Dependencies
 
-At load it imports only `desk`, `states`, `account`, `after`, `pictures`, `project_files`, `rests`, `srt_output` and the package. `cli`, `release`, `up`, `views`, `notify`, `cost`, `menu`, `web`, `changelog` and the bench's snapshot import `run` at load; others, `desk` among them, import it inside functions. So `run` imports `cli`, `release`, `up`, `plugin`, `goals`, `gaps`, `disk`, `memory`, `page_messages`, `worker_agent` and the bench inside the function that needs them: `cli` imports `run` at load, and the reverse must never happen. Before adding an import at the top of `run.py`, check that the module does not import `run` at load, directly or through another module.
+Local imports avoid cycles through `cli`, `release`, `up`, `plugin` via `up`, `goals` via `release` and `bench.broker` via `snapshot`. Local imports of `disk`, `memory`, `gaps`, `page_messages` and `worker_agent` have no load-time path back.
 
-## Traps
+## Where a change starts
 
-- Change a task's record only through `Desk.change` under the desk lock; the event log is append-only.
-- A restarted server must recover what an earlier one left: exit codes go to files, and the `recover` steps read them. A new kind of run needs its recovery too.
-- The sandbox's lists are security boundaries; a change to them needs a change to [the sandbox page](../sandbox.md) and its tests.
-- macOS and Linux differ in process lookup (the kernel's list on macOS, `/proc` on Linux) and in the sandbox runtime; test both through the stand-ins.
+- To change dispatch, restart recovery or queue reasons: `hansa/run.py::Dispatcher._tick`, `hansa/run.py::waiting_detail`
+- To change server health or locking: `hansa/run.py::server_state`, `hansa/cli.py::hold_server_lock`
+- To change sandbox read, write or network lists: `hansa/run.py::lane_sandbox`, `hansa/views.py::explain_text`
+- To change allowed tools, commands, subagents or monitors: `hansa/run.py::worker_tool_args`, `hansa/run.py::worker_hooks`
+- To change lane env, temp folders, pictures or attachments: `hansa/run.py::worker_env`, `hansa/run.py::make_worker_tmp`
+- To change sandbox probes or held-lane messages: `hansa/run.py::sandbox_guard`, `hansa/run.py::sandbox_held_text`
+- To change provider programs, connections or keys at launch: `hansa/run.py::provider_program`, `hansa/run.py::provider_env`
+- To change quota resets, credit, login or model rests, or Ping: `hansa/run.py::rest_provider`, `hansa/run.py::check_provider`
+- To change automatic provider checks or their advice: `hansa/run.py::Dispatcher.probe_providers`, `hansa/run.py::quota_probe_text`
+- To change worker prompts, model, effort, `--max-turns` or `retry --update`: `hansa/run.py::start`, `hansa/run.py::prepare`
+- To change results, usage, commits, retries or their conversations: `hansa/run.py::finish`, `hansa/run.py::continuation`
+- To change saved logs, key redaction or check hints: `hansa/run.py::publish`, `hansa/run.py::output_hints`
+- To change leftover work, resumes or reporting at a ceiling: `hansa/run.py::Dispatcher.ended`, `hansa/run.py::wrap_up`
+- To change blocked results or to-dos: `hansa/run.py::block`, `hansa/run.py::open_blocked_todo`
+- To change lane setup, task checks or their retries: `hansa/run.py::with_setup`, `hansa/run.py::finish_check`
+- To change automatic `--verify` or how verdicts are read: `hansa/run.py::Dispatcher.verify_after`, `hansa/run.py::verdict_of_answer`
+- To change `--recheck`, `--despite-check` or when to check: `hansa/run.py::merge_needs_check`, `hansa/cli.py::cmd_merge`
+- To change merge setup, batching or refusals: `hansa/run.py::start_merge_check`, `hansa/run.py::landing_problem`
+- To change `lane try` options `--at`, `--merge-check` or `--log`: `hansa/run.py::start_try`, `hansa/cli.py::_lane_try`
+- To change bench access and hand-in polling: `hansa/run.py::WorkerBench`, `hansa/bench/broker.py::Broker`
 
 ## Parts of the file
 
-- `SRT_OUTPUT` to `LATE_NOTE`: worker and verifier protocols, result recognition, command scripts, tool permissions and run limits.
-- `LaneCannotStart` to `no_read_rules`: the sandbox probe, start holds, temporary folders, Git configuration and identity.
-- `_zone` to `provider_env`: quota resets and provider rests, session progress, and each provider's run environment.
-- `isolated` to `commit_work`: the isolated checkout, Git and project configuration checks, staging the permitted changes and the commit.
-- `is_local` to `worker_hooks`: lane environments, sandbox rules, temporary folders and the worker's tool hooks.
-- `words_in_merge` to `publish`: forbidden words, keys and markers in a change, and bounded, redacted run output.
-- `_CTL_KERN` to `sweep`: processes and their descendants on macOS and Linux, and stopping what a run left.
-- `ready_worktree` to `wrap_up`: preparing a worktree, conflicts and continuation, starting, resuming or wrapping up a worker.
-- `holds_usage` to `keep_lost_run`: usage, failure kinds, a blocked run's output set aside, and finishing or recovering a result.
-- `start_check` to `land_merge`: checks, verification, and scheduling, checking, recovering and landing merges, alone or batched.
-- `TRY_STEPS` to `Dispatcher`: lane tries, process tracking, bench hand-ins, and the server's round.
-- `ROUND_QUIET` to `check_provider`: the server's health and identity records, waiting reasons and provider probes.
+- `hansa/run.py::SRT_OUTPUT` to `hansa/run.py::PROVIDER_VARS`: output relay, Linux memory kills, provider errors and env.
+- `hansa/run.py::NO_SUBMODULES` to `hansa/run.py::TRY_SCRIPT`: Git settings and lane command scripts.
+- `hansa/run.py::KEY_REST_MINUTES` to `hansa/run.py::LATE_NOTE`: retry limits, reset and refusal patterns, prompts, verdicts, tools.
+- `hansa/run.py::LaneCannotStart` to `hansa/run.py::srt_problem`: sandbox probes and start holds.
+- `hansa/run.py::_NO_HOOKS` to `hansa/run.py::no_read_rules`: temp cleanup, Git and Read rules.
+- `hansa/run.py::_zone` to `hansa/run.py::unreachable_text`: rests, notices, try counts and provider order.
+- `hansa/run.py::CODEX_ADAPTER` to `hansa/run.py::config_home`: programs, login and readiness.
+- `hansa/run.py::ForkedSession` to `hansa/run.py::progress_of`: session records, reports and progress.
+- `hansa/run.py::codex_read_policy` to `hansa/run.py::resumed_worker_argv`: launch env and isolation.
+- `hansa/run.py::full_paths` to `hansa/run.py::commit_work`: Git and project settings guards and commits.
+- `hansa/run.py::is_local` to `hansa/run.py::worker_hooks`: sandbox env, lists, temp folders and tools.
+- `hansa/run.py::words_in_merge` to `hansa/run.py::markers_text`: forbidden words, keys and conflict markers.
+- `hansa/run.py::OUTPUT_MARGIN` to `hansa/run.py::publish`: log bounds, redaction and check hints.
+- `hansa/run.py::_CTL_KERN` to `hansa/run.py::sweep`: process lookup and cleanup.
+- `hansa/run.py::ready_worktree` to `hansa/run.py::wrap_up`: checkout, conflicts, setup, launch and continuations.
+- `hansa/run.py::holds_usage` to `hansa/run.py::interrupted_restart`: usage, error types and work carried into retries.
+- `hansa/run.py::BLOCKED_DIR` to `hansa/run.py::blocked_line`: blocked output, event cleanup and review.
+- `hansa/run.py::finish` to `hansa/run.py::keep_lost_run`: worker outcomes and lost-run records.
+- `hansa/run.py::start_check` to `hansa/run.py::killed_twice`: task checks, retries and verification requests.
+- `hansa/run.py::MERGE_FILES` to `hansa/run.py::merge_check_ahead`: check and Bash timeouts, rechecks and merge routing.
+- `hansa/run.py::close_verification` to `hansa/run.py::rethink_text`: standing verdicts, release files and retry advice.
+- `hansa/run.py::merge_result_lane` to `hansa/run.py::land_merge`: merge checks, batching and landing.
+- `hansa/run.py::TRY_STEPS` to `hansa/run.py::keep_try_log`: lane tries, occupancy and logs.
+- `hansa/run.py::proc_start` to `hansa/run.py::bench_revoke`: process identity, stop records and bench access.
+- `hansa/run.py::Dispatcher` to `hansa/run.py::Dispatcher.verify_after`: dispatch, recovery and release calls.
+- `hansa/run.py::ROUND_QUIET` to `hansa/run.py::waiting_reason`: serve health, version, locale and queue reasons.
+- `hansa/run.py::key_stamp` to `hansa/run.py::check_provider`: provider checks and stale results.
 
-## Documentation
-
-[How a task runs](../tasks.md), [Workers and the sandbox](../sandbox.md), [Concepts](../concepts.md), [On a Linux server](../linux-server.md).
+Page queue text uses `hansa/ui.html::waitReasons`. [Sandbox](../sandbox.md), [task outcomes](../tasks.md).
