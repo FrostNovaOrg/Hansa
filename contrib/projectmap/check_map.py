@@ -240,10 +240,10 @@ def reference_problems(root, text, heading):
         path, operator, name = reference.partition("::")
         first, slash, _ = path.partition("/")
         line = text.count("\n", 0, span.start()) + 1
-        if (line == 1 and heading) or not slash or not first or first in (".", ".."):
+        if (line == 1 and heading) or not (slash or operator) or not first or first in (".", ".."):
             continue  # the card's module heading is already checked against the module set
         if any(char.isspace() or char in "*<>…" for char in reference) or not (root / first).exists():
-            continue
+            continue  # prose such as `Vec::new` is held only when its first part exists at the root
         target = root / path
         if not target.exists():
             yield line, f"{reference}: no such file or folder"

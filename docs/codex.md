@@ -86,3 +86,10 @@ diagnostic. Temporary srt settings are in the run's own folder and removed with 
 The answer still contains the report, thread id and token accounting. Live
 progress and hansa's task results remain available through the usual commands
 and page. `HANSA_CODEX_LOGS` is accepted for compatibility and has no effect.
+
+## Stopping runs
+
+The adapter keeps already recorded processes available for cleanup after their
+parent exits. It records a new descendant only when the current process table
+confirms the parent's recorded start time, so a reused parent PID cannot bring
+another run's processes into the stop.

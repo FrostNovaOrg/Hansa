@@ -9,6 +9,24 @@ from unittest import mock
 from .codexkit import Scratch, alive, hansa_run, shim
 
 
+class Descendants(unittest.TestCase):
+    def test_records_child_of_matching_parent(self):
+        table = {10: (1, "100"), 11: (10, "101")}
+        with mock.patch.object(shim, "process_table", return_value=table):
+            self.assertEqual(shim.descendants(10, {10: "100"}), {10: "100", 11: "101"})
+
+    def test_skips_child_of_reused_parent_pid(self):
+        table = {10: (1, "101"), 11: (10, "102")}
+        with mock.patch.object(shim, "process_table", return_value=table):
+            self.assertEqual(shim.descendants(10, {10: "100"}), {10: "100"})
+
+    def test_keeps_recorded_child_when_parent_is_missing(self):
+        table = {11: (10, "101"), 12: (10, "102"), 13: (11, "103")}
+        with mock.patch.object(shim, "process_table", return_value=table):
+            seen = shim.descendants(10, {10: "100", 11: "101"})
+        self.assertEqual(seen, {10: "100", 11: "101", 13: "103"})
+
+
 class StopTreeGroup(unittest.TestCase):
     TOP, CHILD = 5000001, 5000002
 
