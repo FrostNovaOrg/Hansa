@@ -21,7 +21,7 @@ None of its own: saves go through [desk](desk.md) (settings, keys, pause), `aler
 - to change hansa's own sentences in Chinese: `hansa/ui.html::serverMessagesZh`, `hansa/page_messages.py::describe`
 - to change a tab or which one opens: `hansa/ui.html::TABS`, `hansa/ui.html::show`
 - to change the Status tab or the header's summary: `hansa/ui.html::renderStatus`, `hansa/views.py::status`
-- to change a task's details or pictures: `hansa/ui.html::taskLink`, `hansa/views.py::task_page`
+- to change the task panel or pictures: `hansa/ui.html::openTask`, `hansa/views.py::task_page`
 - to change Status's events: `hansa/ui.html::eventList`, `hansa/web.py::_events`
 - to change a release's answer or Stop: `hansa/ui.html::releaseBlock` (Stop: `hansa/ui.html::releaseStop`), `hansa/release.py::answer`
 - to change pause and resume on the page: `hansa/ui.html::loadDispatch`, `hansa/desk.py::pause`
@@ -47,7 +47,7 @@ None of its own: saves go through [desk](desk.md) (settings, keys, pause), `aler
 - `head` to `main`: the document, styles, header controls and tab containers.
 - `keptChoice` to `T`: kept choices, the token, tab names and both languages' text.
 - `EFFORTS` to `headerMenuButton`: elements, the API call, tab switching, the header's summary line and menus.
-- `detailOpen` to `clearLine`: task details, pictures, hansa's sentences in Chinese, waiting reasons, events, the coordinator's mod and daily-clear lines.
+- `taskStepTime` to `clearLine`: the task panel, pictures, hansa's sentences in Chinese, waiting reasons, events, the coordinator's mod and daily-clear lines.
 - `FLOW_STEPS` to `checkButton`: the Status tab (strip, lanes, polling, render, waiting to-dos and top-ups, releases, Ping), and Work and cost's timeline.
 - `S` to `pick`: settings state, the outside rule, push drafts, refused-save words, pause and resume, load, save, keys, top-ups, form controls, forbidden words, lane fields.
 - `alertSection` to `settingsNameProblem`: the alert command, push addresses, coordinator alert minutes, release-target approvals, name checks.

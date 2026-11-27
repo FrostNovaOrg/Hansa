@@ -1113,7 +1113,7 @@ class CostTest(DeskCase):
                         self.assertIn("Two runs <&>", page["segments"][0]["label"])
                         self.assertIn("preview", page["segments"][-1]["label"])
                         self.assertIn("/api/task?id=t0001", page["gets"])
-                        self.assertIn("Task opened", page["text"])
+                        self.assertNotIn("Task opened", page["text"], "the task opens in the page's panel, not in the timeline")
                     for css in (".timeline-row { display:grid; grid-template-columns:72px minmax(0,1fr)",
                                 ".timeline-track { position:relative; min-width:0;", ".timeline-legend { display:flex; flex-wrap:wrap;",
                                 '.timeline-hour:not([data-mobile="true"]) { font-size:0; }'):

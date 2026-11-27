@@ -4502,6 +4502,7 @@ const serveAnswer = async (path, options) => {
   if (serverGone) throw new TypeError("Failed to fetch");
   if (foreignAnswer) return {...foreignReply(foreignAnswer), foreign:true};
   if (serverErrorPaths.some(p => path.startsWith(p))) return {status:500, json:async () => ({error:"example server failure"})};
+  if ((given.notFound || []).includes(path)) return {status:404, json:async () => ({error:"no such task"})};
   if (refuseToken) return {status:403, json:async () => { throw new Error("a 403 says Open the address, as text"); }};
   if (path.startsWith("/api/picture?")) {  // given.pictures: {"task/n": its Content-Type}
     const q = new URLSearchParams(path.split("?")[1]), kind = (given.pictures || {})[q.get("task") + "/" + q.get("n")];
@@ -4954,11 +4955,10 @@ else if (ask === "timeline") (async () => {
       window:run("timelineReport.end - timelineReport.start")});
   }
   const root = ids["#status-timeline"], segments = [];
-  // Refreshing the timeline starts separate reads for its expanded task details.
+  // A segment opens its task in the page's one task panel, which then reads the task.
   const waitForDetails = async () => {
     const deadline = Date.now() + 10000;
-    while (descendants(root, "div").some(el => el.className === "mono task-detail" &&
-      !el.hidden && !descendants(el, "pre").length)) {
+    while (!ids["#task-panel"].hidden && !descendants(ids["#task-panel-body"], "pre").length) {
       if (Date.now() >= deadline) throw new Error("Timeline task details did not finish loading");
       await new Promise(resolve => setImmediate(resolve));
     }
@@ -4973,7 +4973,7 @@ else if (ask === "timeline") (async () => {
     await waitForDetails();
     const detail = ids["#" + segment.attrs["aria-controls"]];
     interactions.push({hover, tap:inspector.textContent, opened:detail ? !detail.hidden : false,
-      detail:detail?.textContent});
+      detail:detail ? ids["#task-panel-body"].textContent : undefined});
   }
   const gets = [...apiGets];
   await run("timelineFetchedAt = Date.now() - 61000; loadTimeline()");
@@ -5321,13 +5321,14 @@ else if (["goals", "goals-cost", "goals-releases"].includes(ask)) (async () => {
   await descendants(rows()[1], "button")[0].click();
   check(ids["#goal-selected"].textContent.includes(run("T.goalNone")) &&
     ids["#goal-selected"].textContent.includes("US$0.00"), "empty goal detail broken");
-  // Opening and closing the work uses the same task-details part as the other tabs.
+  // The work's id opens the page's one task panel, as on the other tabs, and Close closes it.
   await descendants(rows()[0], "button")[0].click();
   const taskButton = descendants(ids["#goal-selected"], "button").find(el => el.textContent === g.chains[0].id);
-  await taskButton.click(); await new Promise(resolve => setImmediate(resolve));
+  await taskButton.click(); for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
   const box = ids["#" + taskButton.attrs["aria-controls"]];
-  check(!box.hidden && box.textContent.includes("Recorded task report"), "existing task details did not open");
-  await taskButton.click(); check(box.hidden, "task details did not close");
+  check(box === ids["#task-panel"] && !box.hidden && box.textContent.includes("Recorded task report"), "existing task details did not open");
+  await descendants(box, "button").find(b => b.attrs["data-panel-close"] != null).click();
+  check(box.hidden && document.activeElement === taskButton, "task panel did not close");
   given["/api/goals"] = [data[2]]; await run("loadGoals()"); await toggle(false);
   check(root.textContent.includes(zh ? "暂无进行中的目标" : "No open goals"), "ended-only empty state missing");
   await toggle(true); check(rows().length === 1, "ended-only toggle did not reveal goal");
@@ -5506,13 +5507,17 @@ else if (ask === "all-tasks") (async () => {
   check(JSON.stringify(headers) === JSON.stringify(run('[T.task,T.taskTitle,T.lane,T.taskState,T.queuedAt,T.endedAt,T.latestVerdict]')), "column labels untranslated");
   const stateOptions = descendants(ids["#tasks-state"], "option");
   for (const state of report.states) check(stateOptions.some(el => el.value === state && el.textContent === run(`T.taskStates[${JSON.stringify(state)}]`)), "state option untranslated");
-  // Click the line itself, then check that it fetched and opened the existing details and steps.
-  await rows()[1].kids[1].click(); await flush();
-  const box = descendants(rows()[1], "div").find(el => el.className === "mono task-detail");
-  check(box && !box.hidden && descendants(box, "ol").length === 1, "existing task steps not opened");
+  // Click the line itself, then check that it fetched and opened the existing details and steps in the panel,
+  // and that the line itself did not change.
+  const cellsBefore = rows()[1].kids.map(td => td.kids.length);
+  await rows()[1].kids[1].click(); await flush(); await flush();
+  const box = ids["#task-panel-body"];
+  check(!ids["#task-panel"].hidden && descendants(box, "ol").length === 1, "existing task steps not opened");
+  check(JSON.stringify(rows()[1].kids.map(td => td.kids.length)) === JSON.stringify(cellsBefore) &&
+    !descendants(rows()[1], "div").length && !descendants(rows()[1], "pre").length, "the task's line changed when it opened");
   const pre = descendants(box, "pre")[0];
   check(pre?.textContent === "Report: <b>plain</b>" && pre.kids[0] instanceof Text, "report is not plain text");
-  await pre.click(); check(!box.hidden, "click inside task details closed them");
+  await pre.click(); check(!ids["#task-panel"].hidden, "click inside task details closed them");
   const pageButton = key => descendants(root, "button").find(el => el.textContent === run("T." + key));
   check(pageButton("newerPage").disabled && !pageButton("olderPage").disabled, "first-page controls incorrect");
   report.rows = [{id:"t0001"}]; report.page = 2;
@@ -5557,19 +5562,20 @@ else if (ask === "all-tasks") (async () => {
   check(!root.textContent.includes("undefined") && !root.textContent.includes("null"), "missing field leaked");
   console.log(JSON.stringify({ok:true}));
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
-else if (ask === "task-table-boxes") (async () => {
+else if (ask === "task-table-panel") (async () => {
+  // Each task's id in a Status table opens the page's one panel; the cell keeps only its id.
   await vm.runInContext("loadStatus()", ctx);
   const boxes = [];
   for (const cell of descendants(ids["#tab-status"], "td")) {
-    const button = descendants(cell, "button").find(el => el.attrs["aria-controls"]?.startsWith("task-detail-"));
+    const button = descendants(cell, "button").find(el => el.attrs["aria-controls"] === "task-panel");
     if (!button) continue;
     await button.click();
-    await new Promise(resolve => setImmediate(resolve));
-    const box = ids["#" + button.attrs["aria-controls"]];
+    for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
+    const panel = ids["#" + button.attrs["aria-controls"]];
     let scroller = cell.parentElement;
     while (scroller && !scroller.className.split(" ").includes("scroll")) scroller = scroller.parentElement;
-    boxes.push({id:button.textContent, inCell:box.parentElement === cell, scroll:!!scroller,
-      open:!box.hidden, pre:descendants(box, "pre")[0]?.textContent});
+    boxes.push({id:button.textContent, cell:cell.kids.length, inPage:document.body.kids.includes(panel), scroll:!!scroller,
+      open:!panel.hidden, opens:button.attrs["aria-haspopup"], pre:descendants(ids["#task-panel-body"], "pre")[0]?.textContent});
   }
   console.log(JSON.stringify({boxes, css:page.slice(page.indexOf("<style>") + 7, page.indexOf("</style>"))}));
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
@@ -5581,8 +5587,9 @@ else if (ask === "page-time-language") (async () => {
     language:document.documentElement.attrs.lang}));
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
 else if (ask === "pictures") (async () => {
-  // A goal's chain with pictures (given.goalRows, real /api/task replies, given.pictures): what its count opens,
-  // the pictures of the task and of its verification, the large view, and a task with none.
+  // A goal's chain with pictures (given.goalRows, real /api/task replies, given.pictures): what its count opens (the
+  // page's one task panel), the pictures of the task and of its verification, the large view and its paging, and a
+  // task with none.
   const run = code => vm.runInContext(code, ctx), flush = async () => { for (let i = 0; i < 9; i++) await new Promise(r => setImmediate(r)); };
   const pictureGets = () => apiRequests.filter(r => r.path.startsWith("/api/picture"));
   const find = (root, f) => { let found; walk(root, el => { if (!found && f(el)) found = el; }); return found; };
@@ -5591,24 +5598,73 @@ else if (ask === "pictures") (async () => {
   run('goalsRows = givenGoalRows; goalSelected = "g1"; renderGoals();');
   const count = find(ids["#tab-goals"], el => el.attrs["data-goal-pictures"]);
   out.count = count?.textContent; out.beforeOpen = pictureGets().length;
-  await count.click(); await flush();
-  const fold = ids["#" + count.attrs["aria-controls"]];
-  out.foldOpen = !fold.hidden;
-  out.foldButton = find(ids["#tab-goals"], el => el.attrs["aria-controls"] === fold.id && el !== count)?.attrs["aria-expanded"];
-  const lists = []; walk(fold, el => { if (el.attrs["data-pictures"]) lists.push(el); });
+  count.focus(); await count.click(); await flush();
+  const panel = ids["#" + count.attrs["aria-controls"]], body = ids["#task-panel-body"];
+  out.foldOpen = panel === ids["#task-panel"] && !panel.hidden;
+  out.opens = count.attrs["aria-haspopup"];
+  const lists = []; walk(body, el => { if (el.attrs["data-pictures"]) lists.push(el); });
   out.lists = lists.map(l => ({task:l.attrs["data-pictures"], heading:descendants(l, "h4")[0].textContent,
     alts:descendants(l, "img").map(i => i.attrs.alt), srcs:descendants(l, "img").map(i => i.src),
     names:descendants(l, "small").map(x => x.textContent), step:l.parentElement?.attrs["data-task-step"] || "",
-    afterReport:l.parentElement === fold && fold.kids.indexOf(l) > fold.kids.findIndex(k => k.tag === "pre")}));
+    afterReport:l.parentElement === body && body.kids.indexOf(l) > body.kids.findIndex(k => k.tag === "pre")}));
+  out.picturesInView = !!lists.find(l => l.parentElement === body)?.scrolled;
   out.requests = pictureGets().map(r => ({path:r.path, auth:r.headers.Authorization, cache:r.cache, mode:r.mode, redirect:r.redirect}));
-  const thumb = descendants(lists.find(l => l.attrs["data-pictures"] === "t0001"), "button")[1];
+  const thumbs = descendants(lists.find(l => l.attrs["data-pictures"] === "t0001"), "button"), thumb = thumbs[1];
   out.thumbEnabled = !thumb.disabled; thumb.focus();
   await thumb.click();
   const dialog = document.body.kids.find(k => k.tag === "dialog");
+  const bar = () => {
+    const view = document.body.kids.find(k => k.tag === "dialog"), buttons = descendants(view, "button");
+    const step = name => buttons.find(b => b.attrs["data-picture-step"] === name);
+    return {count:find(view, el => el.className === "picture-count")?.textContent, label:view.attrs["aria-label"],
+      src:descendants(view, "img")[0].attrs.src, alt:descendants(view, "img")[0].attrs.alt,
+      previous:step("previous") ? !step("previous").disabled : null, next:step("next") ? !step("next").disabled : null,
+      size:view.attrs["data-size"] ?? null, missing:!find(view, el => el.className.includes("picture-missing")).hidden,
+      missingText:find(view, el => el.className.includes("picture-missing")).textContent};
+  };
+  const step = name => descendants(document.body.kids.find(k => k.tag === "dialog"), "button").find(b => b.attrs["data-picture-step"] === name);
+  const key = k => dialog.on.keydown({key:k, preventDefault() {}});
   out.view = {alt:descendants(dialog, "img")[0].attrs.alt, src:descendants(dialog, "img")[0].attrs.src,
     open:"open" in dialog.attrs, label:dialog.attrs["aria-label"], focused:document.activeElement?.tag, text:dialog.textContent};
+  // Paging: from the second of three, Next, Next at the last (disabled), the arrow keys, Previous to the first
+  out.paging = [bar()];
+  await step("next").click(); await flush(); out.paging.push(bar());
+  key("ArrowRight"); await flush(); out.paging.push(bar());
+  key("ArrowLeft"); await flush(); out.paging.push(bar());
+  await step("previous").click(); await flush(); out.paging.push(bar());
+  key("ArrowLeft"); await flush(); out.paging.push(bar());
+  // A sideways swipe moves on; at real size it scrolls the picture and leaves it (data-size real)
+  const frame = find(dialog, el => el.className === "picture-frame"), image = descendants(dialog, "img")[0];
+  const swipe = dx => { frame.on.touchstart({touches:[{clientX:200, clientY:100}]});
+    frame.on.touchend({changedTouches:[{clientX:200 + dx, clientY:110}]}); };
+  swipe(-120); await flush(); out.paging.push(bar());
+  await image.click(); out.swipeClick = {open:document.body.kids.includes(dialog), count:bar().count};  // the click after a swipe
+  await advance(1000);
+  [image.naturalWidth, image.naturalHeight] = [1280, 800]; [image.clientWidth, image.clientHeight] = [374, 234]; image.on.load?.({target:image});
+  await image.click(); swipe(-120); await flush(); out.paging.push(bar());
+  await advance(1000); await image.click(); swipe(120); await flush(); out.paging.push(bar());  // fitted again: the swipe goes back
+  await advance(1000); swipe(-10); await flush(); out.paging.push(bar());  // too short: nothing
+  await advance(1000);
+  // Escape: the page's keydown leaves the panel open, the dialog's cancel closes the view only
+  for (const f of windowEvents.keydown || []) f({key:"Escape", preventDefault() {}});
+  out.panelAfterEscape = !panel.hidden && document.body.kids.includes(dialog);
   dialog.on.cancel({preventDefault() {}});  // Escape
-  out.escape = {closed:!document.body.kids.includes(dialog), focusBack:document.activeElement === thumb};
+  out.escape = {closed:!document.body.kids.includes(dialog), focusBack:document.activeElement === thumb, panelOpen:!panel.hidden};
+  // Close after paging: the focus goes to the small picture of the one last shown
+  await thumb.click(); await step("next").click(); await flush();
+  await descendants(document.body.kids.find(k => k.tag === "dialog"), "button").find(b => b.attrs["data-picture-close"] != null).click();
+  out.closeAfterPaging = {focus:document.activeElement?.attrs["data-picture"], closed:!document.body.kids.some(k => k.tag === "dialog"), panelOpen:!panel.hidden};
+  // A list of one: no buttons, no count
+  const seen = descendants(lists.find(l => l.attrs["data-pictures"] !== "t0001"), "button")[0];
+  await seen.click(); out.one = bar(); out.one.text = document.body.kids.find(k => k.tag === "dialog").textContent;
+  document.body.kids.find(k => k.tag === "dialog").on.cancel({preventDefault() {}});
+  // A picture that cannot be loaded while paging: the view says so, and Previous and Next still work
+  run('pictureView([{tid:"t0001", n:0, name:"a.png", url:null}, {tid:"t0001", n:7, name:"gone.png", url:null}, {tid:"t0001", n:2, name:"c.webp", url:null}], 0, null)');
+  await flush(); out.missingPaging = [bar()];
+  await step("next").click(); await flush(); out.missingPaging.push(bar());
+  await step("next").click(); await flush(); out.missingPaging.push(bar());
+  await step("previous").click(); await flush(); out.missingPaging.push(bar());
+  document.body.kids.find(k => k.tag === "dialog").on.cancel({preventDefault() {}});
   await thumb.click();
   const again = document.body.kids.find(k => k.tag === "dialog");
   await descendants(again, "img")[0].click();
@@ -5629,31 +5685,131 @@ else if (ask === "pictures") (async () => {
   out.zoom = {first:big.state(), focused:document.activeElement?.tag};
   await big.img.click(); out.zoom.real = big.state();
   await big.img.click(); out.zoom.fitAgain = big.state();
-  await big.img.click(); big.view.on.cancel({preventDefault() {}});  // Escape at real size
-  out.zoom.escape = {closed:!document.body.kids.includes(big.view), focusBack:document.activeElement === thumb};
+  await big.img.click(); await step("next").click(); out.zoom.nextFitted = big.state();  // another picture: fitted
+  big.view.on.cancel({preventDefault() {}});  // Escape
+  out.zoom.escape = {closed:!document.body.kids.includes(big.view), focusBack:document.activeElement?.attrs["data-picture"] === "t0001/2"};
   const big2 = await opened([1280, 800], [374, 234]);
   await big2.view.click(); out.zoom.outsideCloses = !document.body.kids.includes(big2.view);
   const small = await opened([200, 150], [200, 150]);
   out.zoom.fits = small.state();
   await small.img.click(); out.zoom.fitsClickCloses = !small.state().open;
   out.zoom.reads = pictureGets().length - readsBefore;
-  // closing and opening the fold again reads nothing again
-  const reads = pictureGets().length; await count.click(); await flush();
-  const foldButton = find(ids["#tab-goals"], el => el.attrs["aria-controls"] === fold.id && el !== count);
-  await foldButton.click(); await foldButton.click(); await flush();
+  // closing the panel and opening it again reads nothing again; Escape closes the panel, the focus back on the count
+  const reads = pictureGets().length;
+  for (const f of windowEvents.keydown || []) f({key:"Escape", preventDefault() {}});
+  out.panelEscape = {closed:panel.hidden, focusBack:document.activeElement === count};
+  await count.click(); await flush();
   out.reread = pictureGets().length - reads;
-  const [none, noneBox] = run('taskLink("t0003")'); ids["#tab-status"].append(none, noneBox);
+  const none = run('taskLink("t0003")'); ids["#tab-status"].append(none);
   await none.click(); await flush();
-  out.none = {headings:descendants(noneBox, "h4").length, text:noneBox.textContent.includes("Plain task")};
-  const [gone, goneBox] = run('taskLink("t0004")'); ids["#tab-status"].append(gone, goneBox);
+  out.none = {headings:descendants(body, "h4").length, text:body.textContent.includes("Plain task")};
+  const gone = run('taskLink("t0004")'); ids["#tab-status"].append(gone);
   await gone.click(); await flush();
-  out.missing = descendants(find(goneBox, el => el.attrs["data-pictures"]), "small").map(x => ({text:x.textContent, tone:x.className}));
+  out.missing = descendants(find(body, el => el.attrs["data-pictures"]), "small").map(x => ({text:x.textContent, tone:x.className}));
+  out.css = page.slice(page.indexOf("<style>") + 7, page.indexOf("</style>"));
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
+else if (ask === "task-panel") (async () => {
+  // The page's one task panel (taskLink, openTask): what an id opens, the way back between related tasks, another id,
+  // Escape and Close, the Status tab's refresh, another tab, a task that is not there or not read, and the to-dos'
+  // task ids. given: a Status reply with t0042 queued and t0043 in review, /api/task replies, given.notFound.
+  const run = code => vm.runInContext(code, ctx), flush = async () => { for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r)); };
+  const find = (root, f) => { let found; walk(root, el => { if (!found && f(el)) found = el; }); return found; };
+  const all = (root, f) => { const found = []; walk(root, el => { if (f(el)) found.push(el); }); return found; };
+  const out = {};
+  await run("loadStatus()");
+  const root = ids["#tab-status"], panel = ids["#task-panel"], body = ids["#task-panel-body"], title = ids["#task-panel-title"];
+  const links = (el, id) => all(el, b => b.tag === "button" && b.attrs["data-task-link"] === id);
+  const queuedLink = () => links(ids["#status-queued"], "t0042")[0];
+  const head = () => ({open:!panel.hidden, title:title.textContent, state:find(panel, el => el.className === "task-panel-state")?.textContent,
+    path:run("panelPath.map(p => p.id)"), back:all(panel, b => b.attrs["data-panel-back"]).map(b => b.textContent),
+    close:find(panel, b => b.attrs["data-panel-close"] != null)?.textContent, focus:document.activeElement === title ? "title" : document.activeElement?.textContent});
+  out.inPage = document.body.kids.includes(panel) && !root.contains(panel);
+  out.attrs = {role:panel.attrs.role, modal:panel.attrs["aria-modal"], labelledby:panel.attrs["aria-labelledby"], hidden:panel.hidden};
+  const opener = queuedLink();
+  out.opener = {haspopup:opener.attrs["aria-haspopup"], controls:opener.attrs["aria-controls"], expanded:opener.attrs["aria-expanded"] ?? null};
+  const cell = opener.parentElement, cellKids = cell.kids.length, tabText = root.textContent;
+  opener.focus(); await opener.click(); await flush();
+  out.opened = head();
+  out.unchanged = cell.kids.length === cellKids && root.textContent === tabText;
+  out.blocks = body.kids.filter(k => k.tag === "pre").map(k => ({wide:k.className.includes("task-report-wide"), text:k.textContent}));
+  out.first = body.kids[0]?.tag;
+  // related tasks: the verification, back to the task through its own link, the task it replaces and the one before
+  const go = async (id, where = body) => { await links(where, id)[0].click(); await flush(); return head(); };
+  out.related = [await go("t0050")];
+  out.backTitle = links(body, "t0042")[0]?.attrs.title;
+  out.related.push(await go("t0042"));            // already on the path: a way back, not opened again
+  out.related.push(await go("t0041"));
+  out.related.push(await go("t0040"));
+  await all(panel, b => b.attrs["data-panel-back"] === "t0041")[0].click(); await flush(); out.related.push(head());
+  await all(panel, b => b.attrs["data-panel-back"] === "t0042")[0].click(); await flush(); out.related.push(head());
+  // another id on the page while it is open: that task, the path starts again; Escape closes, the focus goes back
+  await go("t0050");
+  const other = links(ids["#status-review"], "t0043")[0];
+  await other.click(); await flush(); out.other = head();
+  for (const f of windowEvents.keydown || []) f({key:"Escape", preventDefault() {}});
+  out.escape = {open:!panel.hidden, focus:document.activeElement === other, emptied:!body.kids.length};
+  // the Status tab's refresh: the same answer changes nothing; a new one keeps the scroll, the steps' sideways
+  // scroll, the focus and an open large picture, and the panel's id of the opener, redrawn, takes the focus at Close
+  await queuedLink().click(); await flush();
+  body.scrollTop = 120; body.kids[0].scrollLeft = 80;
+  const firstKids = body.kids.slice();
+  links(body, "t0050")[0].focus();
+  const reads = () => apiGets.filter(p => p === "/api/task?id=t0042").length, before = reads();
+  await advance(5000); await flush();
+  out.sameRefresh = {read:reads() > before, kept:body.kids.length === firstKids.length && body.kids.every((k, i) => k === firstKids[i]),
+    open:!panel.hidden, focus:document.activeElement?.attrs?.["data-task-link"]};
+  given["/api/task?id=t0042"].text += "\nA line the refresh brought";
+  await advance(5000); await flush();
+  out.newRefresh = {redrawn:body.kids[0] !== firstKids[0], text:body.textContent.includes("A line the refresh brought"),
+    top:body.scrollTop, left:body.kids[0].scrollLeft, focus:document.activeElement?.attrs?.["data-task-link"],
+    focusInPanel:body.contains(document.activeElement), path:run("panelPath.map(p => p.id)")};
+  const thumb = find(body, b => b.attrs["data-picture"] === "t0042/1");
+  await thumb.click();
+  const view = document.body.kids.find(k => k.tag === "dialog");
+  given["/api/task?id=t0042"].text += "\nAnother line";
+  await advance(5000); await flush();
+  out.pictureRefresh = {viewOpen:document.body.kids.includes(view), thumbRedrawn:!body.contains(thumb), panelOpen:!panel.hidden};
+  view.on.cancel({preventDefault() {}});
+  out.pictureRefresh.focus = document.activeElement?.attrs?.["data-picture"];
+  out.pictureRefresh.focusInPanel = body.contains(document.activeElement);
+  out.openerRedrawn = !root.contains(opener);
+  await find(panel, b => b.attrs["data-panel-close"] != null).click();
+  out.close = {open:!panel.hidden, focus:document.activeElement === queuedLink()};
+  // another tab closes it
+  await queuedLink().click(); await flush();
+  run('show("notes")');
+  out.otherTab = {open:!panel.hidden};
+  await run('show("status")'); await flush();
+  // a task that is not there, one that cannot be read
+  const asks = find(root, el => el.attrs["data-principal-request"] != null);
+  await links(asks, "t9999")[0].click(); await flush();
+  out.missing = {open:!panel.hidden, text:body.textContent, alert:find(body, el => el.attrs.role === "alert")?.textContent,
+    close:!!find(panel, b => b.attrs["data-panel-close"] != null), title:title.textContent};
+  serverErrorPaths = ["/api/task?id=t0043"];
+  await links(ids["#status-review"], "t0043")[0].click(); await flush();
+  out.failed = {text:body.textContent, buttons:all(body, b => b.tag === "button").map(b => b.textContent)};
+  serverErrorPaths = [];
+  // the principal's block: task ids in a to-do's text are links, the rest of the text as it was
+  out.asks = {links:all(asks, b => b.attrs["data-task-link"]).map(b => b.textContent),
+    text:descendants(asks, "span").find(el => el.parentElement?.className === "request-body")?.textContent,
+    rest:descendants(asks, "pre")[0]?.textContent};
+  // the To-dos tab: the text and the outcome
+  await run('show("todos")'); await flush();
+  const todos = ids["#tab-todos"], row = descendants(todos, "tr")[1];
+  out.todos = {text:row.kids[1].textContent, textLinks:all(row.kids[1], b => b.attrs["data-task-link"]).map(b => b.textContent),
+    outcome:row.kids[6].textContent, outcomeLinks:all(row.kids[6], b => b.attrs["data-task-link"]).map(b => b.textContent),
+    plain:row.kids[1].kids[0].kids.filter(k => !(k instanceof El)).every(k => k instanceof Text),
+    markup:!descendants(row.kids[1], "b").length};
+  await links(row.kids[1], "t0042")[0].click(); await flush();
+  out.todoOpens = head();
+  out.gone = {detailOpen:run("typeof detailOpen"), boxes:all(document.body, el => String(el.className).includes("task-detail")).length};
   out.css = page.slice(page.indexOf("<style>") + 7, page.indexOf("</style>"));
   console.log(JSON.stringify(out));
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
 else if (ask === "release-pictures") (async () => {
   // Release cards (given.releaseRows, as release.page_rows makes them) with real /api/task replies and given.pictures:
-  // each card's "Pictures:" line, what a count opens, and what loads then.
+  // each card's "Pictures:" line, what a count opens (the page's one task panel), and what loads then.
   const run = code => vm.runInContext(code, ctx), flush = async () => { for (let i = 0; i < 9; i++) await new Promise(r => setImmediate(r)); };
   const pictureGets = () => apiRequests.filter(r => r.path.startsWith("/api/picture"));
   const find = (root, f) => { let found; walk(root, el => { if (!found && f(el)) found = el; }); return found; };
@@ -5670,10 +5826,11 @@ else if (ask === "release-pictures") (async () => {
   out.beforeOpen = pictureGets().length;
   const open = given.open;
   const count = find(cards[0], el => el.attrs["data-release-picture"] === open);
+  const cardText = cards[0].textContent;
   await count.click(); await flush();
   const fold = ids["#" + count.attrs["aria-controls"]];
-  out.foldOpen = !fold.hidden && cards[0].kids.includes(fold);
-  out.foldButton = find(cards[0], el => el.attrs["aria-controls"] === fold.id && el !== count)?.attrs["aria-expanded"];
+  out.foldOpen = fold === ids["#task-panel"] && !fold.hidden && !cards[0].contains(fold) && cards[0].textContent === cardText;
+  out.opens = count.attrs["aria-haspopup"];
   const lists = []; walk(fold, el => { if (el.attrs["data-pictures"]) lists.push(el); });
   out.lists = lists.map(l => ({task:l.attrs["data-pictures"], alts:descendants(l, "img").map(i => i.attrs.alt),
     srcs:descendants(l, "img").map(i => i.src), missing:descendants(l, "small").filter(x => x.className === "bad").map(x => x.textContent)}));
@@ -5683,9 +5840,9 @@ else if (ask === "release-pictures") (async () => {
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
 else if (ask === "task-steps") (async () => {
   const flush = () => new Promise(resolve => setImmediate(resolve));
-  const [button, box] = vm.runInContext('taskLink("t0042")', ctx);
-  ids["#tab-status"].append(button, box);
-  await button.click(); await flush();
+  const button = vm.runInContext('taskLink("t0042")', ctx), box = ids["#task-panel-body"];
+  ids["#tab-status"].append(button);
+  await button.click(); await flush(); await flush();
   const row = box.kids[0];
   const steps = row instanceof El ? row.kids.filter(el => el instanceof El && el.attrs["data-task-step"]).map(el => ({
     step:el.attrs["data-task-step"], text:el.textContent, tone:el.className,
@@ -5700,7 +5857,7 @@ else if (ask === "task-steps") (async () => {
   if (given.openTask) {
     const link = descendants(box, "button").find(el => el.textContent === given.openTask);
     if (!link) throw new Error("related task link missing");
-    await link.click(); await flush();
+    await link.click(); await flush(); await flush();
     result.opened = ids["#" + link.attrs["aria-controls"]]?.textContent;
     result.gets = apiGets;
   }
@@ -5808,8 +5965,8 @@ else if (["status-drafts", "status-focus", "status-draft-cleanup", "status-provi
       taskButton.focus(); await advance(5000); await flush();
       const refreshedTask = find(el => el.tag === "button" && el.textContent === "t0042");
       check(document.activeElement === refreshedTask, "polling lost task button focus");
-      check(refreshedTask.attrs["aria-expanded"] === "true" &&
-        ids["#" + refreshedTask.attrs["aria-controls"]].textContent.includes("Task detail from API"), "polling lost expanded task details");
+      check(refreshedTask.attrs["aria-haspopup"] === "dialog" && !ids["#task-panel"].hidden &&
+        ids["#" + refreshedTask.attrs["aria-controls"]].textContent.includes("Task detail from API"), "polling lost the open task panel");
       check(input("releaseReason").value === draft("releaseReason"), "polling lost release reason after button focus");
     }
     document.activeElement = document.body;
@@ -6104,15 +6261,14 @@ else if (ask === "status-controls") vm.runInContext("loadStatus()", ctx).then(as
   const same = (actual, expected, why) => check(JSON.stringify(actual) === JSON.stringify(expected), why);
   let task = button("t0042");
   check(task, "queued task link missing"); await task.click(); await flush();
-  check(run('detailOpen.has("t0042")') && task.attrs["aria-expanded"] === "true" &&
-    ids["#" + task.attrs["aria-controls"]]?.textContent.includes("Task detail from API"),
-    "task expansion did not load and announce its detail");
+  const panel = ids["#task-panel"];
+  check(task.attrs["aria-haspopup"] === "dialog" && task.attrs["aria-controls"] === "task-panel" && !panel.hidden &&
+    panel.textContent.includes("Task detail from API"), "the task's id did not open the panel with its detail");
   check(apiGets.includes("/api/task?id=t0042"), "task detail API address changed");
   await run("loadStatus()"); await flush(); task = button("t0042");
-  check(task.attrs["aria-expanded"] === "true" && ids["#" + task.attrs["aria-controls"]]?.textContent.includes("Task detail from API"),
-    "status refresh lost the expanded task");
-  await task.click();
-  check(!run('detailOpen.has("t0042")') && task.attrs["aria-expanded"] === "false", "task detail did not collapse");
+  check(!panel.hidden && panel.textContent.includes("Task detail from API"), "status refresh closed the task panel");
+  await descendants(panel, "button").find(b => b.attrs["data-panel-close"] != null).click();
+  check(panel.hidden && document.activeElement === task, "Close did not close the panel and give the focus back to the redrawn id");
   const request = descendants(ids["#tab-status"], "div").find(el => el.className === "request-card");
   check(request && !descendants(request, "input").length && !descendants(request, "button").length, "to-do has answer controls");
   check(apiPosts.every(p => !p.path.includes("/ask")), "page wrote a to-do");
@@ -7871,9 +8027,10 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
     await button.click(); check = button.textContent;
   }
   if (given["/api/task"]) {
-    const [button, box] = run('taskLink("t0042")');
-    ids["#tab-status"].append(button, box);
-    await button.click(); await new Promise(resolve => setImmediate(resolve)); task = box.textContent;
+    const button = run('taskLink("t0042")');
+    ids["#tab-status"].append(button);
+    await button.click(); for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
+    task = ids["#task-panel-body"].textContent;
   }
   if (given["/api/release/answer"]) {
     await run("loadStatus(true)");

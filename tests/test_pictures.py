@@ -494,7 +494,7 @@ class PictureTest(DeskCase):
         self.assertIn("pictures left out: not a picture", self.hansa("show", "t0001"))
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_page_shows_a_tasks_and_its_verifications_pictures_from_memory_when_the_fold_opens(self):
+    def test_page_shows_a_tasks_and_its_verifications_pictures_from_memory_in_the_task_panel_and_pages_through_them(self):
         from hansa import goals, web
         vid = self.goal_with_pictures()
         self.hansa("add", "Plain task")  # t0003, no pictures
@@ -515,9 +515,10 @@ class PictureTest(DeskCase):
                 out = json.loads(r.stdout)
                 en = language == "en"
                 self.assertEqual(out["count"], "4 pictures" if en else "4 张图片")
-                self.assertEqual(out["beforeOpen"], 0, "pictures load when their fold opens, not with the page")
-                self.assertTrue(out["foldOpen"])
-                self.assertEqual(out["foldButton"], "true")
+                self.assertEqual(out["beforeOpen"], 0, "pictures load when the panel opens, not with the page")
+                self.assertTrue(out["foldOpen"], "the count opens the page's one task panel")
+                self.assertEqual(out["opens"], "dialog")
+                self.assertTrue(out["picturesInView"], "a count scrolls the panel to the task's pictures")
                 task, seen = sorted(out["lists"], key=lambda x: x["task"] != "t0001")
                 self.assertEqual(task["heading"], "Pictures" if en else "图片")
                 self.assertEqual(task["alts"], ["a.png", "b.jpg", "c.webp"])
@@ -539,7 +540,39 @@ class PictureTest(DeskCase):
                 self.assertTrue(out["view"]["src"].startswith("blob:"))
                 self.assertEqual(out["view"]["focused"], "button")
                 self.assertIn("Close" if en else "关闭", out["view"]["text"])
-                self.assertEqual(out["escape"], {"closed": True, "focusBack": True})
+                # paging: Previous and Next, the arrow keys and a swipe move through the list, with no going round
+                prev, nxt = ("Previous", "Next") if en else ("上一张", "下一张")
+                self.assertIn(prev, out["view"]["text"])
+                self.assertIn(nxt, out["view"]["text"])
+                self.assertEqual([(x["count"], x["alt"], x["label"], x["previous"], x["next"]) for x in out["paging"]], [
+                    ("2 / 3 · b.jpg", "b.jpg", "b.jpg", True, True),     # the second of three
+                    ("3 / 3 · c.webp", "c.webp", "c.webp", True, False),  # Next: the last, Next disabled
+                    ("3 / 3 · c.webp", "c.webp", "c.webp", True, False),  # the right arrow at the last: no going round
+                    ("2 / 3 · b.jpg", "b.jpg", "b.jpg", True, True),     # the left arrow
+                    ("1 / 3 · a.png", "a.png", "a.png", False, True),    # Previous: the first, Previous disabled
+                    ("1 / 3 · a.png", "a.png", "a.png", False, True),    # the left arrow at the first
+                    ("2 / 3 · b.jpg", "b.jpg", "b.jpg", True, True),     # a swipe to the left: the next
+                    ("2 / 3 · b.jpg", "b.jpg", "b.jpg", True, True),     # at real size a swipe scrolls, and stays
+                    ("1 / 3 · a.png", "a.png", "a.png", False, True),    # fitted again, a swipe to the right
+                    ("1 / 3 · a.png", "a.png", "a.png", False, True)])   # a short one: nothing
+                self.assertEqual(out["swipeClick"], {"open": True, "count": "2 / 3 · b.jpg"},
+                                 "the click a browser sends after a swipe neither closes nor zooms")
+                self.assertEqual(out["paging"][7]["size"], "real")
+                self.assertEqual(out["paging"][8]["size"], None, "another picture is shown fitted")
+                self.assertTrue(all(x["src"].startswith("blob:") and not x["missing"] for x in out["paging"]))
+                self.assertTrue(out["panelAfterEscape"], "Escape in the view leaves the panel to the view's own cancel")
+                self.assertEqual(out["escape"], {"closed": True, "focusBack": False, "panelOpen": True})
+                self.assertEqual(out["closeAfterPaging"], {"focus": "t0001/2", "closed": True, "panelOpen": True},
+                                 "Close gives the focus to the small picture of the one last shown")
+                # a list of one, as before: no buttons, no count
+                self.assertEqual((out["one"]["count"], out["one"]["previous"], out["one"]["next"]), ("seen.webp", None, None))
+                self.assertNotIn("1 / 1", out["one"]["text"])
+                # one that cannot be loaded: the view says so, and Previous and Next still work
+                missing = "picture could not be loaded" if en else "图片无法加载"
+                self.assertEqual([(x["count"], x["missing"], x["previous"], x["next"]) for x in out["missingPaging"]], [
+                    ("1 / 3 · a.png", False, False, True), ("2 / 3 · gone.png", True, True, True),
+                    ("3 / 3 · c.webp", False, True, False), ("2 / 3 · gone.png", True, True, True)])
+                self.assertEqual(out["missingPaging"][1]["missingText"], missing)
                 self.assertTrue(out["clickCloses"])
                 self.assertEqual(out["reread"], 0)
                 zoom, real, fit = out["zoom"], ("Tap or click the picture to see it at its real size" if en else
@@ -552,11 +585,14 @@ class PictureTest(DeskCase):
                 self.assertTrue(zoom["real"]["open"], "a tap on the picture does not close it")
                 self.assertEqual(zoom["fitAgain"]["size"], "fit")
                 self.assertTrue(zoom["fitAgain"]["src"].startswith("blob:"))
+                self.assertNotEqual(zoom["nextFitted"]["size"], "real", "Next from real size shows the next one fitted")
                 self.assertEqual(zoom["escape"], {"closed": True, "focusBack": True})
                 self.assertTrue(zoom["outsideCloses"])
                 self.assertEqual((zoom["fits"]["size"], zoom["fits"]["hint"]), (None, None), "one that fits: no switch, no hint")
                 self.assertTrue(zoom["fitsClickCloses"])
-                self.assertEqual(zoom["reads"], 0, "switching size fetches nothing")
+                self.assertEqual(zoom["reads"], 0, "switching size and paging fetch nothing again")
+                self.assertEqual(out["panelEscape"], {"closed": True, "focusBack": True},
+                                 "Escape with no picture open closes the panel and gives the focus back to the count")
                 self.assertEqual(out["none"], {"headings": 0, "text": True})
                 self.assertEqual(len(out["missing"]), 1)
                 self.assertIn("lost.png", out["missing"][0]["text"])
@@ -652,8 +688,9 @@ class PictureTest(DeskCase):
                 self.assertNotIn("Change made on the base by hand", card["text"])
                 self.assertTrue(card["afterCommits"])
                 self.assertEqual(out["beforeOpen"], 0, "pictures load when a count opens them, not with the card")
-                self.assertTrue(out["foldOpen"])
-                self.assertEqual(out["foldButton"], "true")
+                self.assertTrue(out["foldOpen"], "the count opens the page's one panel and the card stays as it was")
+                self.assertEqual(out["opens"], "dialog")
+                self.assertEqual({c["controls"] for c in card["counts"]}, {"task-panel"})
                 self.assertEqual(sorted((l["task"], tuple(l["alts"])) for l in out["lists"]),
                                  sorted([("t0001", ("a.png", "b.jpg", "c.webp")), (vid, ("seen.webp",))]))
                 self.assertTrue(all(s.startswith("blob:") for l in out["lists"] for s in l["srcs"]))

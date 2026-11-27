@@ -4806,7 +4806,7 @@ class SandboxTest(DeskCase):
             self.assertRegex(css, r"body, td, label, code, \.mono\s*\{[^}]*overflow-wrap:anywhere")
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
-    def test_task_box_in_table_keeps_readable_phone_width(self):
+    def test_task_in_a_table_opens_the_one_panel_and_its_cell_keeps_only_the_id(self):
         status = views.status(self.desk)
         task = {"lane": "a", "title": "Task with a long report", "waiting": "paused", "error": "failed"}
         for field, tid in (("queued", "t0042"), ("review", "t0043"), ("merging", "t0044"), ("failed", "t0045")):
@@ -4814,23 +4814,29 @@ class SandboxTest(DeskCase):
         text = "Unchanged report with a long path: " + "directory/" * 40
         replies = {"/api/status": status, "/api/events": [],
                    "/api/task": {"meta": self.task_steps_record(), "text": text}}
-        harness = self.tmp / "task-table-boxes.js"
+        harness = self.tmp / "task-table-panel.js"
         harness.write_text(self.PAGE_HARNESS)
         page = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
         for language in ("en", "zh"):
             with self.subTest(language=language):
-                result = subprocess.run(["node", str(harness), str(page), "task-table-boxes", language],
+                result = subprocess.run(["node", str(harness), str(page), "task-table-panel", language],
                                         input=json.dumps(replies), capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 shown = json.loads(result.stdout)
+                # the cell holds its id only: the details open in the panel, which is the page's, not the table's
                 self.assertEqual(shown["boxes"], [
-                    {"id": tid, "inCell": True, "scroll": True, "open": True, "pre": text}
+                    {"id": tid, "cell": 1, "inPage": True, "scroll": True, "open": True, "opens": "dialog", "pre": text}
                     for tid in ("t0042", "t0044", "t0043", "t0045")])
-                # PAGE_HARNESS has no layout engine. Guard the CSS that keeps these cells
-                # readable at 390 px and contains a wide table inside its scroll wrapper.
-                width = re.search(r"td\s+\.task-detail\s*\{[^}]*min-width:\s*(\d+)px", shown["css"])
-                self.assertIsNotNone(width, "table task boxes need a readable minimum width")
-                self.assertGreaterEqual(int(width.group(1)), 200)
+                # PAGE_HARNESS has no layout engine. Guard the CSS: the panel is fixed beside the page at a reading
+                # width, the whole width at 390 px, its body scrolls and no wide block widens it.
+                css = shown["css"]
+                self.assertNotIn("task-detail", css)
+                panel = re.search(r"#task-panel \{([^}]*)\}", css)[1]
+                self.assertIn("position:fixed", panel)
+                self.assertIn("width:min(680px,100vw)", panel)
+                self.assertRegex(css, r"@media \(max-width:640px\)\s*\{[^@]*#task-panel \{ width:100vw;")
+                self.assertRegex(css, r"\.task-panel-body \{[^}]*overflow-x:hidden; overflow-y:auto")
+                self.assertRegex(css, r"pre\.task-report-wide \{[^}]*white-space:pre;[^}]*overflow-x:auto")
                 self.assertRegex(shown["css"], r"\.scroll\s*\{[^}]*overflow-x:auto;[^}]*max-width:100%")
                 self.assertRegex(shown["css"], r"@media \(max-width:640px\)\s*\{\s*\.task-steps\s*\{[^}]*flex-wrap:wrap")
 

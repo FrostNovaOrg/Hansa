@@ -217,8 +217,24 @@ section.push-addresses { overflow-wrap:anywhere; }
 .dashboard-panel th { padding-top:0; }
 .dashboard-panel td { padding-top:12px; padding-bottom:12px; }
 .dashboard-panel .mono { font-size:11px; }
-.task-detail { border-left:2px solid var(--line); padding:10px 0 0 12px; margin-top:8px; min-width:0; max-width:100%; }
-td .task-detail { min-width:200px; }
+/* One panel for the whole page shows a task (taskLink, openTask): fixed at the right under the page's header, over
+   the page and beside it, so the table or block its id stands in keeps its size; the whole width on a phone. Its head
+   stays in view while its body scrolls; wide blocks inside scroll sideways by themselves. */
+#task-panel { position:fixed; top:var(--header-height); right:0; bottom:0; z-index:4; display:flex; flex-direction:column; width:min(680px,100vw); background:var(--card); border-left:1px solid var(--line); box-shadow:-6px 0 24px #18223b14; }
+.task-panel-head { flex:none; padding:14px 20px 12px; border-bottom:1px solid var(--line); background:var(--card); }
+.task-panel-row { display:flex; align-items:flex-start; gap:12px; }
+.task-panel-heading { flex:1; min-width:0; display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; }
+.task-panel-heading h2 { margin:0; font-size:15px; line-height:1.4; min-width:0; overflow-wrap:anywhere; }
+/* the heading takes the focus when the panel opens, as a place to start from, not as a control */
+#task-panel-title:focus { outline:none; }
+.task-panel-path { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 8px; margin:0 0 8px; font-size:12px; color:var(--muted); }
+.task-panel-path button.link { text-align:left; overflow-wrap:anywhere; }
+.task-panel-head > .task-panel-row > button { flex:none; }
+.task-panel-body { flex:1; min-height:0; overflow-x:hidden; overflow-y:auto; overscroll-behavior:contain; padding:16px 20px 28px; }
+.task-panel-body > * { min-width:0; max-width:100%; }
+/* The report: prose wraps; a table or a fenced code block keeps its lines and scrolls sideways in its own block */
+pre.task-report { font:12px/1.6 ui-monospace,Menlo,monospace; }
+pre.task-report-wide { white-space:pre; overflow-wrap:normal; overflow-x:auto; margin:4px 0; padding:8px 10px; background:var(--surface); border-radius:6px; }
 .task-steps { display:flex; flex-wrap:nowrap; overflow-x:auto; align-items:stretch; gap:8px; list-style:none; padding:0; margin:0 0 12px; max-width:100%; }
 .task-step { flex:1 0 150px; min-width:0; max-width:100%; padding:8px; border:1px solid var(--line); border-radius:7px; overflow-wrap:anywhere; }
 .task-step + .task-step::before { content:"→ "; }
@@ -240,11 +256,18 @@ dialog.picture-view::backdrop { background:rgba(0,0,0,.7); }
 dialog.picture-view img { display:block; max-width:calc(100vw - 16px); max-height:calc(100vh - 64px); object-fit:contain; margin:0 auto; }
 dialog.picture-view p { margin:6px 0 0; display:flex; justify-content:space-between; gap:8px; overflow-wrap:anywhere; }
 /* A picture larger than the view: a tap or click on it shows it at its real size in a frame that scrolls both ways, another fits it again */
-dialog.picture-view .picture-frame { max-width:calc(100vw - 16px); max-height:calc(100vh - 64px); overflow:auto; margin:0 auto; }
+dialog.picture-view .picture-frame { max-width:calc(100vw - 16px); max-height:calc(100vh - 64px); overflow:auto; margin:0 auto; overscroll-behavior:contain; }
+/* fitted, a sideways swipe is the view's (paging), not the browser's (scrolling the page, going back a page) */
+dialog.picture-view:not([data-size=real]) .picture-frame { touch-action:pan-y pinch-zoom; }
 dialog.picture-view[data-size] .picture-frame, dialog.picture-view[data-size=fit] img { max-height:calc(100vh - 92px); }
 dialog.picture-view[data-size=fit] img { cursor:zoom-in; }
 dialog.picture-view[data-size=real] img { max-width:none; max-height:none; cursor:zoom-out; }
 dialog.picture-view p.picture-hint { display:block; font-size:12px; }
+/* A list of more than one pages through: Previous, the count with the name, Next (and the arrow keys, a swipe) */
+dialog.picture-view p.picture-bar { align-items:center; }
+dialog.picture-view[data-several] .picture-count { flex:1; min-width:0; text-align:center; }
+dialog.picture-view[data-several] [data-picture-close] { margin-left:12px; }
+dialog.picture-view p.picture-missing { display:block; padding:32px 24px; text-align:center; }
 /* At phone width the viewer's Close and the picture counts get a press area of 44px, their look unchanged */
 @media (max-width:640px) {
   dialog.picture-view p button.link, button.link[data-goal-pictures], button.link[data-release-picture] { display:inline-flex; align-items:center; min-height:44px; vertical-align:middle; }
@@ -255,6 +278,9 @@ dialog.picture-view p.picture-hint { display:block; font-size:12px; }
 @media (max-width:640px) {
   .task-steps { flex-wrap:wrap; overflow-x:visible; }
   .task-step { flex:1 1 140px; }
+  #task-panel { width:100vw; border-left:0; }
+  .task-panel-head { padding:10px 12px; }
+  .task-panel-body { padding:12px 12px 24px; }
 }
 .empty-state { display:flex; flex-direction:column; align-items:center; text-align:center; padding:28px 16px; color:var(--muted); }
 .empty-state > .icon { width:24px; height:24px; margin-bottom:12px; }
@@ -426,7 +452,6 @@ dialog.picture-view p.picture-hint { display:block; font-size:12px; }
 .lane-meta { display:flex; flex-wrap:wrap; gap:4px 12px; font-size:11px; }
 .lane-note { flex:1; min-width:80px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .lane-task, .lane-track-head > * { min-width:0; }
-.lane-task .task-detail { min-width:0; }
 @media (max-width:640px) {
   .pipeline-strip { gap:18px; grid-template-columns:minmax(0,1fr); }
   .pipeline-stages { grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px 14px; }
@@ -459,7 +484,6 @@ dialog.picture-view p.picture-hint { display:block; font-size:12px; }
 .timeline-segment:hover, button.timeline-segment:hover { background:var(--segment); outline:2px solid var(--fg); outline-offset:1px; }
 .timeline-running::after { content:""; position:absolute; inset:0; background:linear-gradient(90deg,transparent 50%,var(--card)); opacity:.65; border-right:2px dashed var(--fg); }
 .timeline-inspector { margin-top:12px; font-size:12px; white-space:pre-line; }
-.timeline-details .task-detail { max-width:100%; }
 @media (max-width:640px) {
   .timeline-row { grid-template-columns:48px minmax(0,1fr); gap:5px; }
   .timeline-hour:not([data-mobile="true"]) { font-size:0; }
@@ -578,6 +602,8 @@ const T = ZH ? {
   taskRunning:"进行中", taskCompleted:"已完成", taskFailed:"失败", taskCancelled:"已取消", taskWait:"等待", taskFirstResult:"首次结果",
   taskMinutes:n => `${n} 分钟`, taskSeconds:n => `${n} 秒`, taskExit:n => `退出码 ${n}`, taskVerifies:"核验任务", taskReplaces:"接替任务", taskVerificationUnavailable:"核验记录不可用",
   pictures:"图片", verifierSaw:"核验者看到的", pictureCount:n => `${n} 张图片`, picturesMore:n => `另有 ${n} 个任务`, pictureMissing:"图片无法加载", pictureClose:"关闭", pictureRealSize:"点按图片查看原尺寸", pictureFit:"再点按图片恢复适应屏幕",
+  picturePrevious:"上一张", pictureNext:"下一张", panelClose:"关闭", taskPanelLoading:"正在加载任务…", taskPanelMissing:id => `没有任务 ${id}`,
+  taskPanelFailed:"无法加载任务", taskPanelBack:"返回：", taskPanelBackTo:id => `返回 ${id}`,
   asks:"待办", todos:"待办", todosIntro:"仅展示。请在对话中回复，由协调员记录结果并关闭；所有事项永久保留。",
   todoWhat:"待办内容", todoWork:"工作", todoLoading:"正在加载待办…", todoPage:(p, n, total) => `第 ${p} / ${n} 页 · 共 ${total} 件待办`, todoWhy:"为何只有你能做", todoHolds:"工作等待此事", todoContinues:"工作继续", todoSince:"提出时间", todoOutcome:"结果", todoClosed:"关闭时间", todoOpen:"未完成", todoDone:"已关闭", principalDetails:"详情",
   providers:"模型服务商", kind:"类型", subscription:"订阅", compatible:"兼容接口", model:"模型", effort:"思考强度",
@@ -810,6 +836,8 @@ const T = ZH ? {
   taskRunning:"running", taskCompleted:"completed", taskFailed:"failed", taskCancelled:"cancelled", taskWait:"Wait", taskFirstResult:"First result", notKnown:"not known",
   taskMinutes:n => `${n} min`, taskSeconds:n => `${n} s`, taskExit:n => `exit ${n}`, taskVerifies:"Verifies", taskReplaces:"Replaces", taskVerificationUnavailable:"Verification record unavailable",
   pictures:"Pictures", verifierSaw:"What the verifier saw", pictureCount:n => `${n} picture${n === 1 ? "" : "s"}`, picturesMore:n => `and ${n} more`, pictureMissing:"picture could not be loaded", pictureClose:"Close", pictureRealSize:"Tap or click the picture to see it at its real size", pictureFit:"Tap or click it again to fit it to the screen",
+  picturePrevious:"Previous", pictureNext:"Next", panelClose:"Close", taskPanelLoading:"Loading the task…", taskPanelMissing:id => `There is no task ${id}`,
+  taskPanelFailed:"The task could not be loaded", taskPanelBack:"Back to:", taskPanelBackTo:id => `Back to ${id}`,
   asks:"To-dos", todos:"To-dos", todosIntro:"Read-only. Answer in the conversation; the coordinator records the outcome and closes each item. Every item is kept.",
   todoWhat:"What", todoWork:"Work", todoLoading:"Loading to-dos…", todoPage:(p, n, total) => `Page ${p} of ${n} · ${total} to-dos`, todoWhy:"Why only you", todoHolds:"Work waits", todoContinues:"Work goes on", todoSince:"Since", todoOutcome:"Outcome", todoClosed:"Closed at", todoOpen:"Open", todoDone:"Closed", principalDetails:"Details",
   providers:"Providers", kind:"Kind", subscription:"subscription", compatible:"compatible endpoint", model:"Model", effort:"Effort",
@@ -1472,6 +1500,7 @@ async function api(path, body) {
 /* ---------- tabs ---------- */
 let current = "status";
 function show(tab) {
+  closeTaskPanel(false);
   current = tab;
   clearTimeout(statusPollTimer);
   clearTimeout(goalsPollTimer);
@@ -1544,12 +1573,12 @@ window.addEventListener("click", e => {
 });
 window.addEventListener("keydown", e => {
   if (e.key === "Escape" && headerMenu) { e.preventDefault(); closeHeaderMenu(true); }
+  // Escape in a large picture closes the picture only (its dialog's cancel); otherwise it closes the task panel.
+  else if (e.key === "Escape" && !pictureShown && !taskPanel.hidden) { e.preventDefault(); closeTaskPanel(true); }
 });
 
 /* ---------- status ---------- */
-const detailOpen = new Set();
-let taskDetailSequence = 0;
-// Task-box strings stay with task/provider above, separate from the Status picture's dictionary.
+// Task panel strings stay with task/provider above, separate from the Status picture's dictionary.
 function taskStepTime(ts) {
   const date = new Date(ts * 1000), options = {hour:"2-digit", minute:"2-digit"};
   if (date.toDateString() !== new Date().toDateString()) {
@@ -1584,7 +1613,7 @@ function taskCheckStep(kind, label, r, start, running) {
     cancelled ? T.taskCancelled + (r.note ? " · " + r.note : "") : taskCheckResult(r),
     running ? "" : r.ok === false || r.could_not_run ? "bad" : r.ok === true ? "ok" : "", running, prior);
 }
-function taskSteps(m, v, ancestry) {
+function taskSteps(m, v) {
   const elapsed = (start, end) => start && end ? taskDuration(end - start) : T.notKnown;
   // Attempts and lost runs keep ran_from/ended; the last run keeps started/finished on the task.
   const runs = [...(m.attempts || []), ...(m.earlier_runs || [])].map(r => ({...r}));
@@ -1626,7 +1655,7 @@ function taskSteps(m, v, ancestry) {
       elapsed(record?.started, record?.finished || (running ? Date.now() / 1000 : null)),
       record ? T["v_" + verdict] || T.v_none : T.taskVerificationUnavailable,
       holds ? "ok" : verdict === "does not hold" || record?.state === "failed" ? "bad" : "warn", running,
-      own ? null : [taskLink(m.verify, ancestry), record ? pictureList(record.id, record.pictures, T.verifierSaw) : null]));
+      own ? null : [taskLink(m.verify), record ? pictureList(record.id, record.pictures, T.verifierSaw) : null]));
   }
   const mc = m.merge_check, mr = m.merge_check_result;
   if ((mc && !mc.plain) || (mr && !mr.waited)) {
@@ -1639,33 +1668,168 @@ function taskSteps(m, v, ancestry) {
   if (m.merged) steps.push(taskStep("merged", T.taskMerged, m.merged, null, (m.merge_commit || "").slice(0, 12) || T.notKnown, "ok"));
   return h("ol", {class:"task-steps", "aria-label":T.taskSteps}, steps);
 }
-function taskLink(id, ancestry = []) {
-  // Related tasks can point back here. Keep those links collapsed until explicitly opened.
-  let open = detailOpen.has(id) && !ancestry.includes(id);
-  const path = [...ancestry, id];
-  const box = h("div", {class:"mono task-detail", id:"task-detail-" + (++taskDetailSequence), hidden:!open});
-  const load = async () => {
-    const r = await api("/api/task?id=" + encodeURIComponent(id));
-    const m = r.meta;
-    const text = h("pre", {}, r.text_parts ? r.text_parts.map(part => typeof part === "string" ? part : messageText(part)).join("\n") : r.text);
-    box.replaceChildren(text);
-    if (!m) return;
-    let v = null;
-    if (m.kind !== "verify" && m.verify) {
-      try { v = (await api("/api/task?id=" + encodeURIComponent(m.verify))).meta; } catch (_) { /* Keep the task's text available. */ }
-    }
-    box.replaceChildren(...shown([taskSteps(m, v, path),
-      m.parent ? h("div", {class:"task-relations"}, m.kind === "verify" ? T.taskVerifies : T.taskReplaces, " ", taskLink(m.parent, path)) : null, text,
-      pictureList(m.id || id, m.pictures, T.pictures)]));
+// One panel for the whole page shows a task: a task's id anywhere the page shows one (taskLink) opens it, beside the
+// page, so the table or block the id stands in keeps its size and the page beneath stays usable. A related task's id
+// inside it shows that task in its place, with the way back to the ones before (panelPath) in its head.
+const taskPanelName = h("span", {}), taskPanelTitle = h("h2", {id:"task-panel-title", tabindex:"-1"}, taskPanelName);
+const taskPanelState = h("span", {class:"task-panel-state"});
+const taskPanelPath = h("nav", {class:"task-panel-path", "aria-label":T.taskPanelBack, hidden:true});
+const taskPanelBody = h("div", {id:"task-panel-body", class:"task-panel-body"});
+const taskPanel = h("aside", {id:"task-panel", role:"dialog", "aria-modal":"false", "aria-labelledby":"task-panel-title", hidden:true},
+  h("div", {class:"task-panel-head"}, taskPanelPath, h("div", {class:"task-panel-row"},
+    h("div", {class:"task-panel-heading"}, taskPanelTitle, taskPanelState),
+    h("button", {type:"button", "data-panel-close":"", onclick:() => closeTaskPanel(true)}, T.panelClose))),
+  taskPanelBody);
+let panelPath = [];      // [{id, title}]: the tasks opened one from another, the last one shown
+let panelOpener = null;  // what opened the panel, to give the focus back to: {el, key, index, tab}
+let panelReply = "";     // the last answers shown, as JSON: a refresh that brings the same changes nothing
+let panelEpoch = 0;
+const panelFocusKey = el => el?.getAttribute?.("data-status-focus") || el?.getAttribute?.("data-picture") || null;
+function taskLink(id) {
+  const button = h("button", {type:"button", class:"link", "data-task-link":id, "data-status-focus":JSON.stringify(["task", id]),
+    "aria-haspopup":"dialog", "aria-controls":"task-panel", onclick:() => openTask(id, button)}, id);
+  return button;
+}
+// A to-do's text with each task id in it as a link to the task (taskLink), the rest kept as it is. An id is t and four
+// or more digits, as Desk.add makes them; a letter, digit or _ right against it keeps it text (at0012, t0012x), and a
+// verification note's id (t0012.1) links its task's part. Built from text nodes, never from markup.
+const TASK_ID_IN_TEXT = /(?<![A-Za-z0-9_])t[0-9]{4,}(?![A-Za-z0-9_])/g;
+function linkedTaskText(text) {
+  const s = String(text ?? ""), parts = [];
+  let at = 0;
+  for (const found of s.matchAll(TASK_ID_IN_TEXT)) {
+    if (found.index > at) parts.push(s.slice(at, found.index));
+    parts.push(taskLink(found[0])); at = found.index + found[0].length;
+  }
+  if (at < s.length || !parts.length) parts.push(s.slice(at));
+  return parts;
+}
+// A count of a task's pictures (a release's, a goal's): opens the task with its pictures in view.
+function picturesLink(id, attrs, text) {
+  const button = h("button", {type:"button", class:"link", ...attrs, "data-status-focus":JSON.stringify(["pictures", id]),
+    "aria-haspopup":"dialog", "aria-controls":"task-panel", onclick:() => openTask(id, button, {pictures:true})}, text);
+  return button;
+}
+function openTask(id, from, options = {}) {
+  if (!taskPanel.hidden && taskPanel.contains(from)) {
+    // From inside: a task already on the path is a way back to it, not opened a second time.
+    const at = panelPath.findIndex(p => p.id === id);
+    panelPath = at >= 0 ? panelPath.slice(0, at + 1) : [...panelPath, {id, title:""}];
+  } else {
+    const key = from?.getAttribute?.("data-status-focus") || null, tab = TABS.find(t => $("#tab-" + t).contains(from)) || current;
+    const same = key ? [...document.querySelectorAll(`#tab-${tab} button`)].filter(b => b.getAttribute("data-status-focus") === key) : [];
+    panelOpener = {el:from, key, index:same.indexOf(from), tab};
+    panelPath = [{id, title:""}];
+  }
+  taskPanel.hidden = false;
+  const shown = showPanelTask(options);
+  taskPanelTitle.focus({preventScroll:true});
+  return shown.catch(err);
+}
+function closeTaskPanel(restore) {
+  if (taskPanel.hidden) return;
+  taskPanel.hidden = true; panelEpoch++; panelPath = []; panelReply = "";
+  taskPanelBody.replaceChildren();
+  const o = panelOpener; panelOpener = null;
+  if (!restore || !o) return;
+  // The id that opened it, or what replaced it when a refresh redrew the tab (the same data-status-focus)
+  const root = $("#tab-" + o.tab);
+  let el = o.el;
+  if (!el || !root.contains(el)) {
+    const same = o.key ? [...document.querySelectorAll(`#tab-${o.tab} button`)].filter(b => b.getAttribute("data-status-focus") === o.key) : [];
+    el = same[o.index] || same[0];
+  }
+  el?.focus();
+}
+function panelHead(entry, meta, refresh) {
+  taskPanelName.replaceChildren(...shown([h("span", {class:"mono"}, entry.id), meta?.title ? " · " + meta.title : null]));
+  taskPanelState.replaceChildren(...shown([meta?.state ? statusPill(T.taskStates[meta.state] || meta.state,
+    ["failed", "blocked"].includes(meta.state) ? "bad" : meta.state === "merged" ? "ok" : "muted", "tasks") : null]));
+  if (refresh) return;
+  const earlier = panelPath.slice(0, -1);
+  taskPanelPath.hidden = !earlier.length;
+  taskPanelPath.replaceChildren(...shown(!earlier.length ? [] : [h("span", {}, T.taskPanelBack), earlier.map((p, i) => [i ? h("span", {"aria-hidden":"true"}, "›") : null,
+    h("button", {type:"button", class:"link", "data-panel-back":p.id, onclick:() => {
+      panelPath = panelPath.slice(0, i + 1); showPanelTask().catch(err); taskPanelTitle.focus({preventScroll:true});
+    }}, "← ", p.id, p.title ? " · " + p.title : "")])]));
+}
+// The report as blocks: prose wraps; a table (lines that start with |) or a fenced code block keeps its lines and
+// scrolls sideways inside its own block. Text nodes only.
+function reportBlocks(text) {
+  const blocks = [], prose = [];
+  const flush = () => { if (prose.length) blocks.push(h("pre", {class:"task-report"}, prose.join("\n"))); prose.length = 0; };
+  const lines = String(text ?? "").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const fence = /^\s*```/.test(lines[i]), row = /^\s*\|/.test(lines[i]);
+    if (!fence && !row) { prose.push(lines[i]); continue; }
+    flush();
+    const wide = [lines[i]];
+    if (fence) { while (++i < lines.length) { wide.push(lines[i]); if (/^\s*```/.test(lines[i])) break; } }
+    else while (i + 1 < lines.length && /^\s*\|/.test(lines[i + 1])) wide.push(lines[++i]);
+    blocks.push(h("pre", {class:"task-report task-report-wide", tabindex:"0"}, wide.join("\n")));
+  }
+  flush();
+  return blocks;
+}
+// Where the reader is in the panel, kept across a refresh that brings new data: its scroll, the steps' sideways
+// scroll and the focus.
+function keepPanelPlace() {
+  const steps = () => [...taskPanelBody.querySelectorAll("ol")].find(el => String(el.className).includes("task-steps"));
+  const top = taskPanelBody.scrollTop, left = steps()?.scrollLeft || 0;
+  const active = document.activeElement;
+  const key = active !== taskPanelBody && taskPanelBody.contains(active) ? panelFocusKey(active) : null;
+  return () => {
+    taskPanelBody.scrollTop = top;
+    const strip = steps(); if (strip) strip.scrollLeft = left;
+    if (key) [...taskPanelBody.querySelectorAll("button")].find(b => panelFocusKey(b) === key)?.focus({preventScroll:true});
   };
-  if (open) load().catch(err);
-  const btn = h("button", {class:"link", "data-status-focus":JSON.stringify(["task", ...path]), "aria-expanded":String(open), "aria-controls":box.id, onclick: () => {
-    open = !open; box.hidden = !open;
-    if (open) { detailOpen.add(id); load().catch(err); }
-    else detailOpen.delete(id);
-    btn.setAttribute("aria-expanded", String(open));
-  }}, id);
-  return [btn, box];
+}
+async function showPanelTask({pictures = false, refresh = false} = {}) {
+  const epoch = ++panelEpoch, entry = panelPath.at(-1);
+  if (!entry) return;
+  const id = entry.id;
+  if (!refresh) {
+    panelReply = ""; panelHead(entry, null, false);
+    taskPanelBody.replaceChildren(h("p", {class:"muted", role:"status"}, T.taskPanelLoading));
+    taskPanelBody.scrollTop = 0;
+  }
+  let r, v = null;
+  try {
+    r = await api("/api/task?id=" + encodeURIComponent(id));
+    if (r.meta && r.meta.kind !== "verify" && r.meta.verify) {
+      try { v = (await api("/api/task?id=" + encodeURIComponent(r.meta.verify))).meta; } catch (_) { /* Keep the task's text available. */ }
+    }
+  } catch (e) {
+    if (epoch !== panelEpoch || refresh) return;
+    const missing = /no such task/.test(String(e?.message || e));
+    taskPanelBody.replaceChildren(...(missing ? [h("p", {class:"bad", role:"alert"}, T.taskPanelMissing(id))]
+      : loadFailed(e, T.taskPanelFailed + ": " + String(e?.message || e), () => showPanelTask().catch(err))));
+    return;
+  }
+  if (epoch !== panelEpoch || taskPanel.hidden) return;
+  const answer = JSON.stringify([r, v]);
+  if (refresh && answer === panelReply) return;
+  const keep = refresh && panelReply ? keepPanelPlace() : null;
+  panelReply = answer; entry.title = r.meta?.title || "";
+  panelHead(entry, r.meta, refresh);
+  const m = r.meta;
+  const report = reportBlocks(r.text_parts ? r.text_parts.map(part => typeof part === "string" ? part : messageText(part)).join("\n") : r.text);
+  const own = m ? pictureList(m.id || id, m.pictures, T.pictures) : null;
+  taskPanelBody.replaceChildren(...shown(m ? [taskSteps(m, v),
+    m.parent ? h("div", {class:"task-relations"}, m.kind === "verify" ? T.taskVerifies : T.taskReplaces, " ", taskLink(m.parent)) : null,
+    report, own] : report));
+  // A related task already on the path is offered as the way back to it (openTask goes back, not on).
+  const earlier = panelPath.slice(0, -1).map(p => p.id);
+  for (const link of taskPanelBody.querySelectorAll("button")) {
+    const to = link.getAttribute("data-task-link");
+    if (to && earlier.includes(to)) link.setAttribute("title", T.taskPanelBackTo(to));
+  }
+  if (keep) keep();
+  else if (pictures) (own || [...taskPanelBody.querySelectorAll("div")].find(el => el.getAttribute("data-pictures")))?.scrollIntoView({block:"start"});
+}
+// The Status tab's refresh brings the open task's new data too; the same answer changes nothing.
+function refreshTaskPanel() {
+  if (!taskPanel.hidden && panelPath.length) showPanelTask({refresh:true}).catch(() => {});
 }
 /* Pictures a run kept (hansa/pictures.py): fetched as the page's other calls are, with the key in the header, when
    the fold that shows them opens, and shown from memory (an object URL), never from an address holding the key. */
@@ -1683,46 +1847,99 @@ function pictureUrl(tid, n) {
   })().catch(e => { pictureBlobs.delete(key); throw e; }));
   return pictureBlobs.get(key);
 }
-// A run's pictures under a heading, each a button that shows it large; nothing when there are none.
+// A run's pictures under a heading, each a button that shows it large; nothing when there are none. The large view
+// pages through the same list (items), and finds its small picture again by data-picture when it closes.
 function pictureList(tid, list, heading) {
   if (!Array.isArray(list) || !list.length) return null;
-  return h("div", {class:"task-pictures", "data-pictures":tid}, h("h4", {}, heading), h("ul", {}, list.map((p, n) => {
-    const name = String(p?.name || ""), img = h("img", {alt:name});
-    const button = h("button", {type:"button", disabled:true, onclick:() => pictureView(img.src, name, button)}, img);
-    const item = h("li", {}, button, h("small", {}, name));
-    pictureUrl(tid, n).then(url => { img.src = url; button.disabled = false; })
-      .catch(e => item.replaceChildren(h("small", {class:"bad"}, name, ": ", e.message || T.pictureMissing)));
-    return item;
+  const items = list.map((p, n) => ({tid, n, name:String(p?.name || ""), url:null}));
+  return h("div", {class:"task-pictures", "data-pictures":tid}, h("h4", {}, heading), h("ul", {}, items.map((item, i) => {
+    const img = h("img", {alt:item.name});
+    const button = h("button", {type:"button", disabled:true, "data-picture":`${tid}/${item.n}`, onclick:() => pictureView(items, i, button)}, img);
+    const li = h("li", {}, button, h("small", {}, item.name));
+    pictureUrl(tid, item.n).then(url => { item.url = url; img.src = url; button.disabled = false; })
+      .catch(e => li.replaceChildren(h("small", {class:"bad"}, item.name, ": ", e.message || T.pictureMissing)));
+    return li;
   })));
 }
-// The picture large, inside the page: a click or tap anywhere on it, Escape or Close closes it, and focus goes back.
-// One larger than the view is shown fitted first; a click or tap on the picture shows it at its real size inside the
-// view, which then scrolls both ways, and another fits it again (data-size, with a hint that says so).
-function pictureView(src, name, from) {
-  const img = h("img", {src, alt:name}), frame = h("div", {class:"picture-frame"}, img);
+// The picture large, inside the page: a click or tap outside it, Escape or Close closes it (the panel stays), and the
+// focus goes back to the small picture of the one last shown. One larger than the view is shown fitted first; a click
+// or tap on the picture shows it at its real size inside the view, which then scrolls both ways, and another fits it
+// again (data-size, with a hint that says so). From a list of more than one, Previous and Next, the arrow keys and a
+// sideways swipe (not at real size, where a swipe scrolls) move through it, with a count ("2 / 8") and the name;
+// another picture is shown fitted. No going round from the last to the first.
+let pictureShown = null;
+function pictureView(items, index, from) {
+  const several = items.length > 1;
+  const img = h("img", {alt:""}), frame = h("div", {class:"picture-frame"}, img);
+  const missing = h("p", {class:"bad picture-missing", role:"alert", hidden:true}, T.pictureMissing);
   const hint = h("p", {class:"picture-hint muted", hidden:true});
+  const count = h("span", {class:"picture-count", "aria-live":several ? "polite" : null});
+  const previous = several ? h("button", {type:"button", class:"link", "data-picture-step":"previous", onclick:() => go(at - 1)}, "‹ ", T.picturePrevious) : null;
+  const next = several ? h("button", {type:"button", class:"link", "data-picture-step":"next", onclick:() => go(at + 1)}, T.pictureNext, " ›") : null;
+  const closer = h("button", {type:"button", class:"link", "data-picture-close":"", onclick:() => close()}, T.pictureClose);
+  let at = index, sequence = 0, touch = null, dragged = 0;
   const size = value => { view.setAttribute("data-size", value); hint.hidden = false;
     hint.textContent = value === "real" ? T.pictureFit : T.pictureRealSize; };
   // A fitted picture shown smaller than it is can be switched; one at its real size stays switchable.
   const check = () => {
-    if (view.getAttribute("data-size") === "real") return;
+    if (img.hidden || view.getAttribute("data-size") === "real") return;
     if (img.naturalWidth > img.clientWidth + 1 || img.naturalHeight > img.clientHeight + 1) size("fit");
     else { view.removeAttribute("data-size"); hint.hidden = true; }
   };
-  const close = () => { window.removeEventListener?.("resize", check); view.close?.(); view.remove(); from?.focus(); };
-  const view = h("dialog", {class:"picture-view", "aria-label":name, oncancel:e => { e.preventDefault(); close(); },
+  const fail = token => { if (token !== sequence) return;
+    img.hidden = true; img.removeAttribute("src"); missing.hidden = false; view.removeAttribute("data-size"); hint.hidden = true; };
+  const showAt = i => {
+    at = i; const item = items[i], token = ++sequence;
+    view.removeAttribute("data-size"); hint.hidden = true; frame.scrollLeft = 0; frame.scrollTop = 0;
+    view.setAttribute("aria-label", item.name);
+    count.replaceChildren(...shown([several ? `${i + 1} / ${items.length} · ` : null, item.name]));
+    if (several) { previous.disabled = i === 0; next.disabled = i === items.length - 1; }
+    const put = url => { if (token !== sequence) return;
+      missing.hidden = true; img.hidden = false; img.setAttribute("alt", item.name); img.setAttribute("src", url);
+      if (img.complete && img.naturalWidth) check(); };
+    if (item.url) put(item.url);
+    else pictureUrl(item.tid, item.n).then(url => { item.url = url; put(url); }, () => fail(token));
+  };
+  const go = i => { if (i >= 0 && i < items.length && i !== at) showAt(i); };
+  const close = () => {
+    window.removeEventListener?.("resize", check); view.close?.(); view.remove(); pictureShown = null;
+    // The small picture of the one last shown, in the panel as it is now (a refresh may have drawn it again)
+    const thumbs = [...taskPanel.querySelectorAll("button")].filter(b => b.getAttribute("data-picture") && !b.disabled);
+    const key = item => `${item.tid}/${item.n}`;
+    (thumbs.find(b => b.getAttribute("data-picture") === key(items[at])) || (taskPanel.contains(from) ? from : null)
+      || thumbs.find(b => b.getAttribute("data-picture") === key(items[index])) || from)?.focus();
+  };
+  const view = h("dialog", {class:"picture-view", "data-several":several ? "" : null, oncancel:e => { e.preventDefault(); close(); },
+    onkeydown:e => {
+      if (!several || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+      e.preventDefault(); go(at + (e.key === "ArrowLeft" ? -1 : 1));
+    },
     onclick:e => {
+      if (e.target.closest?.("button")) return;  // its buttons do their own part
+      if (dragged) return;  // the click a browser may send at the end of a swipe or a drag: neither closes nor zooms
       if (e.target !== img || !view.getAttribute("data-size")) return close();
       size(view.getAttribute("data-size") === "real" ? "fit" : "real");
       if (view.getAttribute("data-size") === "fit") { frame.scrollLeft = 0; frame.scrollTop = 0; }
-    }}, frame, hint,
-    h("p", {}, h("span", {}, name), h("button", {type:"button", class:"link"}, T.pictureClose)));
+    }}, frame, missing, hint,
+    h("p", {class:"picture-bar"}, previous, count, next, closer));
+  frame.addEventListener("touchstart", e => {
+    touch = e.touches?.length === 1 ? {x:e.touches[0].clientX, y:e.touches[0].clientY} : null; }, {passive:true});
+  frame.addEventListener("touchend", e => {
+    const start = touch, end = e.changedTouches?.[0]; touch = null;
+    if (!start || !end) return;
+    const dx = end.clientX - start.x, dy = end.clientY - start.y;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) { const mark = ++dragged; setTimeout(() => { if (dragged === mark) dragged = 0; }, 400); }
+    if (!several || view.getAttribute("data-size") === "real") return;
+    if (Math.abs(dx) >= 40 && Math.abs(dx) > 1.5 * Math.abs(dy)) go(at + (dx < 0 ? 1 : -1));
+  }, {passive:true});
   img.addEventListener("load", check);
+  img.addEventListener("error", () => { if (img.getAttribute("src")) fail(sequence); });
   window.addEventListener("resize", check);
+  showAt(index);
   document.body.append(view);
   if (view.showModal) view.showModal(); else view.setAttribute("open", "");
-  if (img.complete && img.naturalWidth) check();
-  view.querySelector("button")?.focus();
+  pictureShown = view;
+  closer.focus();
   return view;
 }
 // English is the server's unchanged sentence. Unknown codes (including nested ones)
@@ -1989,7 +2206,6 @@ function renderTimeline(report) {
       h("span", {class:"timeline-hour-label"}, hour(t))));
   }
   const inspector = h("div", {class:"timeline-inspector", role:"status", "aria-live":"polite"});
-  const details = h("div", {class:"timeline-details"});
   const rows = report.lanes.map(row => {
     const track = h("div", {class:"timeline-track"}), levels = [];
     // Hour lines share the axis's positions; they do not add labels to each lane.
@@ -2004,7 +2220,7 @@ function renderTimeline(report) {
         (item.release ? `#${item.release.id} ${item.release.target}` : row.lane);
       const label = [kind, names, `${T.startedAt}: ${new Date(item.started * 1000).toLocaleString(ZH ? "zh-CN" : "en")}`,
         T.timelineMinutes(item.minutes), item.could_not_run ? T.timeline_could_not_run : result].join(" · ");
-      const [button, box] = item.tasks.length ? taskLink(item.tasks[0].id) : [h("button", {}), null];
+      const button = item.tasks.length ? taskLink(item.tasks[0].id) : h("button", {type:"button"});
       button.className = `timeline-segment timeline-${item.kind}${item.failed ? " timeline-failed" : ""}${item.running ? " timeline-running" : ""}`;
       button.textContent = "";
       button.setAttribute("title", label); button.setAttribute("aria-label", label);
@@ -2014,7 +2230,7 @@ function renderTimeline(report) {
       const inspect = () => inspector.replaceChildren(...shown([label,
         item.tasks.length > 1 ? h("div", {}, item.tasks.map(task => taskLink(task.id))) : null]));
       button.addEventListener("pointerenter", inspect); button.addEventListener("focus", inspect); button.addEventListener("click", inspect);
-      track.append(button); if (box) details.append(box);
+      track.append(button);
     }
     if (levels.length) track.setAttribute("style", `min-height:${levels.length * 28 + 4}px;`);
     return h("div", {class:"timeline-row", "data-timeline-lane":row.lane}, h("span", {class:"timeline-lane"}, row.lane), track);
@@ -2026,7 +2242,7 @@ function renderTimeline(report) {
     h("div", {class:"timeline-row"}, h("span", {}), h("div", {class:"timeline-ends"}, T.timelineAgo, h("span", {}, T.timelineNow))),
     h("div", {class:"timeline-row"}, h("span", {}), axis), rows,
     !report.lanes.some(row => row.segments.length) ? h("p", {class:"muted"}, T.timelineEmpty) : null,
-    inspector, details
+    inspector
   ]));
   restoreFocus();
 }
@@ -2116,7 +2332,7 @@ function loadStatus(force = false) {
   clearTimeout(statusPollTimer);
   statusFlight = renderStatus(force).then(ok => {
     statusFailures = ok ? 0 : statusFailures + 1;
-    if (ok) statusLastGood = Date.now() / 1000;
+    if (ok) { statusLastGood = Date.now() / 1000; refreshTaskPanel(); }
     pollNotice(!ok);
   }, e => {
     statusFailures++; pollNotice(true); throw e;
@@ -2253,9 +2469,9 @@ function asksSection(st) {
   if (!st.asks.length) return null;
   return dashboardPanel(T.asks, "alerts", st.asks.length, st.asks.map(a => {
     const [first, ...rest] = (a.text || "").split(/\r?\n/);
-    return h("div", {class:"request-card", "data-principal-request":true}, h("div", {class:"request-body"}, h("strong", {}, "#" + a.id), h("span", {}, first)),
+    return h("div", {class:"request-card", "data-principal-request":true}, h("div", {class:"request-body"}, h("strong", {}, "#" + a.id), h("span", {}, linkedTaskText(first))),
       h("div", {class:"field-note"}, `${a.holds ? T.todoHolds : T.todoContinues} · ${T.todoSince}: ${when(a.created)}`),
-      rest.length ? principalList(`ask:${a.id}:text`, T.principalDetails, rest, h("pre", {}, rest.join("\n"))) : null,
+      rest.length ? principalList(`ask:${a.id}:text`, T.principalDetails, rest, h("pre", {}, linkedTaskText(rest.join("\n")))) : null,
       a.why ? h("div", {}, T.todoWhy + ": ", h("pre", {}, a.why)) : null,
       a.note ? h("span", {class:"ok"}, a.note) : null);
   }));
@@ -2285,17 +2501,15 @@ function releaseBlock(r) {
       ? h("div", {class:"warn"}, h("strong", {}, f), T.releaseNamed) : h("div", {}, f))));
 }
 // The tasks this release sends that kept pictures (theirs or their verification's; release.picture_tasks, from
-// records): each count opens the task's details, where its pictures load, as a goal's count does.
+// records): each count opens the task in the panel with its pictures in view, as a goal's count does.
 function releasePictures(r) {
   const list = r.picture_tasks || [];
   if (!list.length) return null;
-  const links = list.map(t => [t, ...taskLink(t.id)]);
   const more = (r.picture_tasks_count || 0) - list.length;
-  return [h("div", {class:"release-pictures", "data-release-pictures":r.id}, h("strong", {}, T.pictures + ": "),
-    links.map(([t, button, box]) => h("span", {}, button, " ", t.title, " · ", h("button", {class:"link", "data-release-picture":t.id,
-      "aria-controls":box.id, onclick:() => { if (button.getAttribute("aria-expanded") !== "true") button.click(); }},
-      T.pictureCount(t.pictures)))),
-    more > 0 ? h("span", {class:"muted"}, T.picturesMore(more)) : null), links.map(([, , box]) => box)];
+  return h("div", {class:"release-pictures", "data-release-pictures":r.id}, h("strong", {}, T.pictures + ": "),
+    list.map(t => h("span", {}, taskLink(t.id), " ", t.title, " · ",
+      picturesLink(t.id, {"data-release-picture":t.id}, T.pictureCount(t.pictures)))),
+    more > 0 ? h("span", {class:"muted"}, T.picturesMore(more)) : null);
 }
 function principalList(key, label, lines, list = h("div", {class:"mono", style:"max-height:14em;overflow:auto"}, lines)) {
   return lines.length > 5 ? h("details", {class:"principal-details", "data-principal-fold":key, open:principalOpen.has(key)},
@@ -3779,8 +3993,7 @@ function goalDetail(g) {
     section(T.goalDecisions, g.decisions.filter(d => !d.replaced_by).map(goalDecision),
       g.decisions.some(d => !d.replaced_by) ? null : h("p", {class:"muted"}, T.goalNone), fold),
     section(T.goalChains, g.chains.length ? g.chains.map(c => {
-      const [button, box] = taskLink(c.id);
-      return h("div", {class:"lane"}, h("div", {class:"row"}, button, h("strong", {}, c.title),
+      return h("div", {class:"lane"}, h("div", {class:"row"}, taskLink(c.id), h("strong", {}, c.title),
         statusPill(T.taskStates[c.state] || c.state, "muted", "tasks")),
         h("p", {class:"muted"}, T.lane, ": ", c.lane || T.goalNone, " · ", T.goalRounds, ": ", fmt(c.rounds)),
         h("p", {}, T.goalCheck, ": ", T.goalChecks[c.check] || c.check),
@@ -3792,13 +4005,12 @@ function goalDetail(g) {
           T.goalReleaseStates[r.state] || r.state)) : h("p", {}, T.releases, ": ", T.goalNone),
         c.missing !== null ? h("p", {class:c.missing.length ? "goal-missing warn notice" : "muted"},
           T.goalMissing, ": ", c.missing.length ? c.missing.join("; ") : T.goalNothing) : null,
-        c.pictures || c.verification_pictures ? h("p", {}, h("button", {class:"link", "data-goal-pictures":c.id,
-          "aria-controls":box.id, onclick:() => { if (button.getAttribute("aria-expanded") !== "true") button.click(); }},
-          T.pictureCount((c.pictures || 0) + (c.verification_pictures || 0)))) : null, box);
+        c.pictures || c.verification_pictures ? h("p", {}, picturesLink(c.id, {"data-goal-pictures":c.id},
+          T.pictureCount((c.pictures || 0) + (c.verification_pictures || 0)))) : null);
     }) : h("p", {class:"muted"}, T.goalNone),
     g.verifications.map(v => h("p", {}, v.id, " · ", T.taskStates[v.state] || v.state, " · ", v.title,
       " · ", T.goalVerificationOf, " ", v.parent, " · ", T["v_" + (v.verdict || "none")] || v.verdict))),
-    section(T.goalTodos, g.todos.length ? g.todos.map(a => h("div", {class:"row"}, "#", a.id, " ", h("pre", {}, a.text)))
+    section(T.goalTodos, g.todos.length ? g.todos.map(a => h("div", {class:"row"}, "#", a.id, " ", h("pre", {}, linkedTaskText(a.text))))
       : h("p", {class:"muted"}, T.goalNone)),
     section(T.estimatedCost, h("p", {}, goalCost(g.cost)), h("p", {}, T.goalRounds, ": ", fmt(g.rounds))));
 }
@@ -3895,9 +4107,9 @@ async function loadGaps() {
     const rows = notes.filter(n => gapMark === "all" || (gapMark === "open"
       ? !n.mark?.kind || n.mark.kind === "later" : (n.mark?.kind || "none") === gapMark));
     results.replaceChildren(rows.length ? table([T.gapId, T.task, T.gapText, T.gapMark, T.gapWhy, T.gapBy, T.gapAt], rows.map(n => {
-      const mark = n.mark || {}, [button, box] = taskLink(n.task);
+      const mark = n.mark || {}, button = taskLink(n.task);
       button.textContent = n.task + " · " + n.title;
-      return [n.id, [button, box], h("pre", {}, n.text), T.gapMarks[mark.kind || "none"],
+      return [n.id, button, h("pre", {}, n.text), T.gapMarks[mark.kind || "none"],
         h("pre", {}, mark.why || "—"), mark.by || "—", when(mark.at)];
     })) : h("p", {}, T.noGaps));
   } catch (e) {
@@ -3922,9 +4134,9 @@ async function loadTodos() {
     const turn = page => { todosPage = page; return loadTodos(); };
     results.replaceChildren(h("p", {}, T.todoPage(r.page, r.pages, r.total)),
       table(["#", T.todoWhat, T.todoWhy, T.todoWork, T.todoSince, T.taskState, T.todoOutcome, T.todoClosed],
-        r.rows.map(a => [a.id, h("pre", {}, a.text), h("pre", {}, a.why || "—"),
+        r.rows.map(a => [a.id, h("pre", {}, linkedTaskText(a.text)), h("pre", {}, a.why || "—"),
           a.holds ? T.todoHolds : T.todoContinues, when(a.created), a.closed ? T.todoDone : T.todoOpen,
-          h("pre", {}, a.reason || a.answer || "—"), when(a.closed)])),
+          h("pre", {}, linkedTaskText(a.reason || a.answer || "—")), when(a.closed)])),
       h("div", {class:"cost-toolbar"},
         h("button", {disabled:r.page <= 1, onclick:() => turn(r.page - 1)}, T.newerPage),
         h("button", {disabled:r.page >= r.pages, onclick:() => turn(r.page + 1)}, T.olderPage)));
@@ -3971,9 +4183,9 @@ async function loadTasks() {
       control.value = value;
     }
     const rows = r.rows.map(m => {
-      const [button, box] = taskLink(m.id);
-      return h("tr", {onclick:e => { if (!e.target.closest("button, .task-detail")) button.click(); }},
-        [[button, box], m.title || "", m.lane || "", T.taskStates[m.state] || m.state || "",
+      const button = taskLink(m.id);
+      return h("tr", {onclick:e => { if (!e.target.closest("button")) button.click(); }},
+        [button, m.title || "", m.lane || "", T.taskStates[m.state] || m.state || "",
           when(m.created), when(m.finished), m.verdict ? T["v_" + m.verdict] || m.verdict : ""].map(c => h("td", {}, c)));
     });
     const turn = page => { tasksPage = page; return loadTasks(); };
@@ -4245,6 +4457,7 @@ async function exportCsv() {
 }
 
 /* ---------- start ---------- */
+document.body.append(taskPanel);
 const deskCaption = h("span", {class:"brand-caption"});
 $("#title").replaceChildren(h("span", {class:"brand-mark", "aria-hidden":"true"}, "H"),
   h("span", {class:"brand-label"}, h("span", {class:"brand-name"}, "Hansa"), deskCaption));
