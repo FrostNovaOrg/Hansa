@@ -5075,7 +5075,7 @@ class ProviderTest(DeskCase):
             before = page["before"]
             self.assertTrue(before["title"].startswith("(3) "))
             self.assertEqual(before["pipeline"], "3")
-            principal = before["root"]["kids"][0]
+            principal = before["root"]["kids"][1]
             self.assertEqual(principal["attrs"]["id"], "status-principal")
             [card] = [n for n in self.page_nodes(principal) if "data-principal-provider" in n["attrs"]]
             self.assertEqual(card["attrs"]["data-principal-provider"], "claude")

@@ -799,7 +799,7 @@ class PictureTest(DeskCase):
         st = self.picture_status()
         st["lanes"] += [{**st["lanes"][0], "name": "b", "providers": []}]
         for language, [page] in self.picture_pages(st):
-            self.assertEqual(page["first"], "status-picture")
+            self.assertEqual(page["first"], "page-head")
             self.assertEqual([r["lane"] for r in page["rows"]], ["a", "b"])
             row = page["rows"][0]
             self.assertIn("dimmed", row["tone"])

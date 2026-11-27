@@ -5049,7 +5049,7 @@ else if (ask.startsWith("status-picture")) (async () => {
         .map(el => ({text:el.textContent, paths:descendants(el, "path").map(n => n.attrs.d)})),
       css:ask === "status-picture-mobile" ? page.slice(page.indexOf("<style>") + 7, page.indexOf("</style>")) : undefined,
       boxes:boxes.map(el => ({step:el.attrs["data-pipeline-step"], count:Number(el.attrs["data-count"]),
-      text:el.textContent, tone:el.className})), clicks, tables, first:root.kids[0]?.id,
+      text:el.textContent, tone:el.className})), clicks, tables, first:root.kids[0]?.id || root.kids[0]?.className,
       connection:{hidden:ids["#status-connection"].hidden, text:ids["#status-connection"].textContent,
         lastGood:run("statusLastGood"), time:run("when(statusLastGood)")},
       alerts:descendants(ids["#status-picture"], "div").filter(el => el.attrs.role === "alert").map(el => el.textContent)};
@@ -5993,7 +5993,7 @@ else if (ask === "principal-credit" || ask === "status-sections") (async () => {
   await run("loadStatus()");
   if (ask === "status-sections") {
     const root = ids["#tab-status"];
-    console.log(JSON.stringify({first:root.kids[0].id, navs:descendants(root, "nav").length,
+    console.log(JSON.stringify({first:root.kids[0].className, navs:descendants(root, "nav").length,
       headings:descendants(root, "h2").map(el => el.textContent), text:root.textContent,
       noteBesideMark:descendants(root, "div").some(el => el.kids.some(k => k.textContent === run("T.autoUpdates")) &&
         el.kids.some(k => k.textContent === run("T.refreshNote"))),
@@ -6929,7 +6929,7 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
       check(has(zh ? "密钥已清除。" : "Key cleared.") && !has(zh ? "密钥已保存。" : "Key saved."), "clearing a key said saved");
       check(has(zh ? "其余各项（只读）" : "Other fields (read only)"), "lane fold sounds editable");
       await run("loadStatus()");
-      check(has(zh ? "(模型服务商)" : "(Providers)", ids["#tab-status"]), "status rest minutes name wrong group");
+      check(!has(zh ? "(模型服务商)" : "(Providers)", ids["#tab-status"]), "status still shows the default rest setting");
       await run("loadCost()");
       check(has(zh ? "按设置中的价目折算" : "using the Settings price table", ids["#tab-cost"]), "cost card does not name Settings price table");
       check(!/供应商|审批|定价|管理|workspace/i.test(run('Object.values(T).filter(v => typeof v === "string").join(" ")')), "inconsistent vocabulary remains");
@@ -8288,9 +8288,10 @@ else if (ask === "task-steps")'''))
 
     def assert_principal_layout(self, page, count):
         root = page["root"]
-        principal = root["kids"][0]
+        heading, principal, picture = root["kids"][:3]
+        self.assertEqual(heading["className"], "page-head")
         self.assertEqual(principal["attrs"].get("id"), "status-principal")
-        self.assertEqual(root["kids"][1]["attrs"].get("id"), "status-picture")
+        self.assertEqual(picture["attrs"].get("id"), "status-picture")
         cards = [n for n in self.page_nodes(principal) if "data-principal-request" in n["attrs"]]
         self.assertEqual(len(cards), count)
         for card in cards:

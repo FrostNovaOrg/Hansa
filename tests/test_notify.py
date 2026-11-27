@@ -4212,7 +4212,7 @@ class NotifyTest(DeskCase):
             self.assertTrue(page["before"]["title"].startswith("(1) "))
             self.assertFalse(page["after"]["title"].startswith("("))
             self.assertEqual(page["after"]["pipeline"], "0")
-            self.assertEqual(page["after"]["root"]["kids"][0]["attrs"]["id"], "status-picture")
+            self.assertEqual(page["after"]["root"]["kids"][1]["attrs"]["id"], "status-picture")
             self.assertEqual(page["settingsCount"], 0)
 
     def test_the_principal_sets_when_the_coordinators_session_compacts_and_the_coordinator_cannot(self):

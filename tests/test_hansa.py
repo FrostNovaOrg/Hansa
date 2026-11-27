@@ -12962,7 +12962,7 @@ class DeskTest(DeskCase):
                 self.assertEqual((request["credentials"], request["mode"]), ("same-origin", "same-origin"))
                 self.assertTrue(page["final"]["title"].startswith("(2) "))
                 self.assertEqual(page["final"]["pipeline"], "2")
-                before, after = (p["root"]["kids"][0] for p in (page["before"], page["final"]))
+                before, after = (p["root"]["kids"][1] for p in (page["before"], page["final"]))
                 self.assertEqual(after["attrs"]["id"], "status-principal")
                 self.assertEqual(before["kids"][:2], after["kids"])
                 self.assertFalse(any("data-principal-provider" in n["attrs"] for n in self.page_nodes(after)))
