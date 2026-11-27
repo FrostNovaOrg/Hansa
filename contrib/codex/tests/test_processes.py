@@ -1,9 +1,66 @@
 """The turn ceiling stops codex; hansa's kill at its time ceiling reaches srt, codex and what codex started."""
 import os
 import signal
+import subprocess
 import time
+import unittest
+from unittest import mock
 
-from .codexkit import Scratch, alive, hansa_run
+from .codexkit import Scratch, alive, hansa_run, shim
+
+
+class StopTreeGroup(unittest.TestCase):
+    TOP, CHILD = 5000001, 5000002
+
+    def check_signals(self, table, group_signalled, leader_signalled):
+        seen = {self.TOP: "100", self.CHILD: "101"}
+        with mock.patch.object(shim, "process_table", return_value=table), \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill") as process:
+            shim.stop_tree(self.TOP, grace=0, seen=seen)
+        signals = (signal.SIGTERM, signal.SIGKILL)
+        self.assertEqual(group.call_args_list, [mock.call(self.TOP, sig) for sig in signals] if group_signalled else [])
+        pids = (self.TOP, self.CHILD) if leader_signalled else (self.CHILD,)
+        self.assertEqual(process.call_args_list, [mock.call(pid, sig) for sig in signals for pid in pids])
+
+    def test_stop_tree_signals_group_with_original_leader(self):
+        self.check_signals({self.TOP: (1, "100"), self.CHILD: (self.TOP, "101")}, True, True)
+
+    def test_stop_tree_signals_group_with_reaped_leader(self):
+        self.check_signals({self.CHILD: (1, "101")}, True, False)
+
+    def test_stop_tree_skips_group_with_reused_leader_pid(self):
+        self.check_signals({self.TOP: (1, "102"), self.CHILD: (1, "101")}, False, False)
+
+    def test_stop_tree_signals_group_when_table_is_unreadable(self):
+        self.check_signals({}, True, True)
+
+    def test_stop_tree_signals_group_without_recorded_start(self):
+        with mock.patch.object(shim, "process_table", return_value={self.TOP: (1, "100")}), \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill"):
+            shim.stop_tree(self.TOP, grace=0)
+        self.assertEqual(group.call_args_list, [mock.call(self.TOP, sig) for sig in (signal.SIGTERM, signal.SIGKILL)])
+
+
+class LoginStatusStopGroup(unittest.TestCase):
+    def test_login_status_skips_group_with_reused_leader_pid(self):
+        pid = 5000001
+        proc = mock.Mock(pid=pid)
+
+        def wait(timeout=None):
+            if timeout is not None:
+                listing.return_value = {pid: (1, "102")}
+                raise subprocess.TimeoutExpired(["codex", "login", "status"], timeout)
+            return 0
+
+        proc.wait.side_effect = wait
+        with mock.patch.object(shim, "process_table", return_value={pid: (1, "100")}) as listing, \
+                mock.patch.object(shim.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill") as process:
+            good, how = shim.login_status("codex", "home", {}, timeout=1)
+        self.assertFalse(good)
+        self.assertIn("did not answer", how)
+        group.assert_not_called()
+        process.assert_not_called()
 
 
 class TurnCeiling(Scratch):

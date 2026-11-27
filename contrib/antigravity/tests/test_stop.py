@@ -5,6 +5,8 @@ import os
 import signal
 import subprocess
 import time
+import unittest
+from unittest import mock
 
 from .agykit import FIXTURES, Scratch, shim, wait_for
 
@@ -155,3 +157,111 @@ class NeverSignalled(Scratch):
                          (set(), set()))
         seen.stop(grace=1)  # this test's process lives on to see it
         self.assertEqual(child.wait(5), -signal.SIGTERM)
+
+
+class StopGroup(unittest.TestCase):
+    TOP, CHILD = 5000001, 5000002
+
+    def check_signals(self, table, group_signalled, leader_signalled, initial=None):
+        top, child = self.TOP, self.CHILD
+        if initial is None:
+            initial = {top: (1, "100", top, top), child: (top, "101", child, child)}
+        protect = {k: [] for k in ("pids", "groups", "sessions")}
+        with mock.patch.object(shim, "process_table", return_value=initial) as listing, \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill") as process:
+            seen = shim.Seen(top, protect)
+            seen.look()
+            listing.return_value = table
+            seen.stop(grace=0)
+        signals = (signal.SIGTERM, signal.SIGKILL)
+        # The original leader also puts its group in the list reached after the individual signals.
+        top_signals = [mock.call(top, sig) for sig in signals for _ in range(1 + (top in table))]
+        self.assertEqual([call for call in group.call_args_list if call.args[0] == top],
+                         top_signals if group_signalled else [])
+        self.assertEqual([call for call in group.call_args_list if call.args[0] != top],
+                         [mock.call(child, sig) for sig in signals] if table else [])
+        pids = (top, child) if leader_signalled else (child,)
+        self.assertEqual(process.call_args_list, [mock.call(pid, sig) for sig in signals for pid in pids])
+
+    def test_stop_signals_group_with_original_leader(self):
+        top, child = self.TOP, self.CHILD
+        self.check_signals({top: (1, "100", top, top), child: (top, "101", child, child)}, True, True)
+
+    def test_stop_signals_group_with_reaped_leader(self):
+        self.check_signals({self.CHILD: (1, "101", self.CHILD, self.CHILD)}, True, False)
+
+    def test_stop_skips_group_with_reused_leader_pid(self):
+        top, child = self.TOP, self.CHILD
+        self.check_signals({top: (1, "102", top, top), child: (1, "101", child, child)}, False, False)
+        # The watchdog can first look after the adapter has reaped srt.
+        protect = {k: [] for k in ("pids", "groups", "sessions")}
+        with mock.patch.object(shim, "process_table", return_value={top: (1, "100", top, top)}) as listing, \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill") as process:
+            seen = shim.Seen(top, protect)
+            listing.return_value = {top: (1, "102", top, top)}
+            seen.stop(grace=0)
+        group.assert_not_called()
+        process.assert_not_called()
+
+    def test_stop_signals_group_when_table_is_unreadable(self):
+        self.check_signals({}, True, True)
+
+    def test_stop_signals_group_without_recorded_start(self):
+        top, child = self.TOP, self.CHILD
+        self.check_signals({top: (1, "100", top, top), child: (top, "101", child, child)}, True, True, initial={})
+
+    def test_stop_signals_only_the_member_of_a_group_with_reused_leader_pid(self):
+        top, child = self.TOP, self.CHILD
+        initial = {top: (1, "100", top, top), child: (top, "101", top, top)}
+        protect = {k: [] for k in ("pids", "groups", "sessions")}
+        with mock.patch.object(shim, "process_table", return_value=initial) as listing, \
+                mock.patch.object(shim.os, "killpg") as group, mock.patch.object(shim.os, "kill") as process:
+            seen = shim.Seen(top, protect)
+            seen.look()
+            listing.return_value = {top: (1, "102", top, top), child: (1, "101", top, top)}
+            seen.stop(grace=0)
+        group.assert_not_called()
+        self.assertEqual(process.call_args_list, [mock.call(child, signal.SIGTERM), mock.call(child, signal.SIGKILL)])
+
+
+class AgyCallStopGroup(unittest.TestCase):
+    TOP = 5000001
+
+    def check_signals(self, table, group_signalled, start="100"):
+        proc = mock.Mock(pid=self.TOP)
+        initial = {self.TOP: (1, start, self.TOP, self.TOP)} if start else {}
+        sent = []
+        phase = "on_stop"
+
+        def wait(timeout=None):
+            nonlocal phase
+            if timeout is not None:
+                listing.return_value = table
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+                phase = "finally"
+            return 0
+
+        proc.wait.side_effect = wait
+        with mock.patch.object(shim, "process_table", return_value=initial) as listing, \
+                mock.patch.object(shim.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(shim.Call, "stopped", 0), \
+                mock.patch.object(shim.os, "killpg", side_effect=lambda pid, sig: sent.append((phase, pid, sig))):
+            code, _, _ = shim.agy_call("srt", "settings", "home", "agy", (), {}, os.getcwd())
+        self.assertIsNone(code)
+        self.assertEqual(sent, [(when, self.TOP, signal.SIGKILL) for when in ("on_stop", "finally")]
+                         if group_signalled else [])
+
+    def test_agy_call_signals_group_with_original_leader(self):
+        self.check_signals({self.TOP: (1, "100", self.TOP, self.TOP)}, True)
+
+    def test_agy_call_signals_group_with_reaped_leader(self):
+        self.check_signals({self.TOP + 1: (1, "101", self.TOP, self.TOP)}, True)
+
+    def test_agy_call_skips_group_with_reused_leader_pid(self):
+        self.check_signals({self.TOP: (1, "102", self.TOP, self.TOP)}, False)
+
+    def test_agy_call_signals_group_when_table_is_unreadable(self):
+        self.check_signals({}, True)
+
+    def test_agy_call_signals_group_without_recorded_start(self):
+        self.check_signals({self.TOP: (1, "100", self.TOP, self.TOP)}, True, start="")
