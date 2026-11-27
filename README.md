@@ -1,19 +1,52 @@
 # Hansa Agents
 
+[![Tests](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml) ![Status: alpha 0.5.0a1](https://img.shields.io/badge/status-alpha%200.5.0a1-orange) ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 [简体中文](README.zh-CN.md)
 
 **Hansa is a team of AI coding agents that builds and maintains your software product while you decide and approve.
 You say what you want in plain language; a coordinator plans the work and keeps the project on record, agents from
 several model makers build, test and check each other's work, and nothing ships until you approve it.**
 
-It runs on a machine you control that stays on, such as a Mac mini at home or a rented Linux server, and you reach it
+It runs on an always-on machine you control, such as a Mac mini at home or a rented Linux server, and you reach it
 over SSH from wherever you are. It is not a hosted service: the desk, its keys and its logins live on that machine.
 
-- **Status:** Alpha, `0.5.0a1`: settings, commands and files may still change. Up to 0.4 the project was called Bellhop.
-- **Runs on:** macOS or Linux, with Python 3.9 or newer, git, Claude Code, Node 22.12.0 or newer and srt 0.0.79;
-  [`hansa doctor`](#quick-start) checks them all
-- **Interfaces:** The `hansa` menu and command; a web page reached through an SSH tunnel (a private link from your computer)
-- **License:** MIT
+- **Status:** Alpha (`0.5.0a1`): settings, commands and files may still change. Up to 0.4 the project was called Bellhop.
+- **Runs on:** macOS or Linux, with Python 3.9+, git, Claude Code, Node 22.12.0+ and srt 0.0.79; [`hansa doctor`](#quick-start) checks them all.
+- **Interfaces:** The `hansa` menu and command, and a web page over an SSH tunnel (a private link from your computer).
+
+<!-- Demo video: a short walkthrough showing a request given to the coordinator, workers running, and a release approved. -->
+## What it has done
+
+Hansa is developed with Hansa. These figures come from one desk over the 60 days ending 2 November 2026; yours will differ.
+
+| Measure | Figure |
+|---|---|
+| Changes merged | 345 |
+| Merged without being sent back | 57% |
+| Verifications with a verdict that said "does not hold" | 37% |
+| Cost per merged change, at list prices | US$8.65, including coordinator, workers and verification |
+
+More than a third of those verifications found that a change did not hold, which is what a second check is for.
+With a subscription, your bill is the subscription fee; the cost per merged change above values tokens at list prices.
+
+<!-- Screenshots: the Status tab's pipeline, the 24-hour timeline, and a release waiting for approval with its pictures. -->
+## What else it does
+
+- **Pictures as evidence before you approve:** workers and verifiers keep pictures of visible changes, shown on the task and listed on a waiting release's card ([Pictures a run keeps](docs/tasks.md#pictures-a-run-keeps)).
+- **24-hour lane timeline and work calendar:** Work and cost shows a rolling 24-hour timeline of each lane's runs, checks and releases alongside a daily work calendar ([24-hour timeline](docs/desk.md#the-24-hour-timeline-in-work-and-cost), [work calendar](docs/desk.md#work-and-cost-periods-and-the-work-calendar)).
+- **Encrypted Bark alerts and one-time release codes:** Bark phone pushes can be AES-encrypted so the push server sees ciphertext instead of the alert text, and encrypted Bark alerts (or your alert command) carry a one-time code to answer a waiting release through the coordinator ([Bark](docs/push-services.md#bark), [one-time codes](docs/releases.md#answering-on-the-page-or-with-a-one-time-code)).
+- **Optional Linux test bench:** an isolated Linux VM for offline server, browser and terminal checks—optional, off by default, and needs macOS on Apple silicon ([Linux test bench](docs/bench.md)).
+
+## Where Hansa stands
+
+| | Editor assistant | Single terminal agent | Hosted agent service | Hansa |
+|---|---|---|---|---|
+| **Where it runs** | Your computer, inside your editor | Your computer, in one shell session | The provider's servers | An always-on machine you control |
+| **Who drives work hour to hour** | You, edit by edit | You, turn by turn | The service's runner, from queued tasks | The coordinator queues tasks; workers run in the background |
+| **Check before a change lands** | You review diffs in the editor | Commands you run or ask for | Repository CI and pull-request review | Hansa runs the lane's tests itself; a second worker checks code changes |
+| **How a release goes out** | You push or deploy | You push or deploy, or approve a command | Your repository's merge and deploy flow | Merges and stops; releases only on your yes or a pre-approved target |
+| **Initial setup** | Install an editor plug-in and sign in | Install one CLI and sign in | Sign in on the web and connect a repository | Always-on machine, command-line tools, SSH and a desk |
 
 ## Who it is for
 
@@ -21,18 +54,19 @@ over SSH from wherever you are. It is not a hosted service: the desk, its keys a
 agent, the **coordinator**, which asks when something is unclear, suggests improvements and turns your wishes into
 tasks. Day to day you get:
 
-- the project run for you ([Goals and product decisions](docs/tasks.md#goals-and-product-decisions)): each goal kept
-  in your words, each decision with its reason and who made it, tasks and your to-dos under their goal; per goal, the
-  page shows what is done, what evidence is missing, the cost and the rounds; a cleared session, or a new one weeks
-  later, picks up from these records;
-- a web page that shows the work under way, what waits for you, and what the work has cost;
-- alerts on your phone or in your team chat (Bark, ntfy, Telegram, Slack, Discord, WeCom, DingTalk, Feishu and more:
-  [Push services](docs/push-services.md));
-- approvals: releases wait for your yes, or for a target you approved in advance;
-- several products on one machine: one **desk** (a folder with a team's settings, tasks and history) per product, and
-  one machine can run several desks for weeks with nobody watching.
+- the project run for you ([Goals and product decisions](docs/tasks.md#goals-and-product-decisions)): goals in your
+  words, decisions with their reason and author, tasks and to-dos under each goal, and a page of progress, missing
+  evidence, cost and rounds that a fresh session picks up from;
+- a web page showing work under way, what the work has cost, and releases waiting for your yes (or a target you approved in advance);
+- alerts on your phone or in team chat (Bark, ntfy, Telegram, Slack, Discord, WeCom, DingTalk, Feishu and more: [Push services](docs/push-services.md));
+- several products on one machine: one **desk** (a folder holding a team's settings, tasks and history) per product, running for weeks with nobody watching.
 
 **Second, developers** with more work than one agent session can handle.
+
+**Two roles** (which may be one person):
+
+- **Whoever sets it up** needs an always-on machine (a Mac or a Linux server) and is at ease with a command line: installing, signing in and reaching the machine over SSH. Claude Code can follow [SETUP.md](SETUP.md) and do it with them, one question at a time.
+- **Whoever uses it day to day** says what they want in plain language, reads the page or their phone, and approves releases; they never need to read code.
 
 **Not for:**
 
@@ -91,19 +125,6 @@ another check it, and a provider at its usage limit hands its task to the next. 
 place, and `hansa cost --by provider` breaks it down by provider.
 
 See the maintainers' [model suggestions](docs/models.md).
-
-## What it has done
-
-Hansa is developed with Hansa. These figures come from one desk over the 60 days ending 2 November 2026; yours will differ.
-
-| Measure | Figure |
-|---|---|
-| Changes merged | 345 |
-| Merged without being sent back | 57% |
-| Verifications that said "does not hold" | 37% |
-| Cost per merged change, at list prices | US$8.65, including coordinator, workers and verification |
-
-With a subscription, your bill is the subscription fee; the figure values tokens at list prices.
 
 ## Your Claude Code, your login
 
