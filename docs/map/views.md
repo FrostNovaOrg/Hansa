@@ -8,7 +8,7 @@ What commands and the page show. `hansa/views.py` builds page and `desks` data, 
 
 - to change `hansa status` or `/api/status`: `hansa/views.py::status`, `hansa/views.py::status_text`
 - to change `hansa show` or `/api/task`: `hansa/views.py::show_text`, `hansa/views.py::task_page`
-- to change `show --check`, `--check-log`, `--merge-check-log`, `--report`: `hansa/views.py::check_output_text`, `hansa/views.py::report_text`
+- to change `show` `--check`/`--check-log`/`--merge-check-log`/`--report`: `hansa/views.py::check_output_text`, `hansa/views.py::report_text`
 - to change check failures lifted into `show`: `hansa/views.py::failure_spans`, `hansa/views.py::failed_check_lines`
 - to change `next:` steps in `show` and posts: `hansa/views.py::next_step`, `hansa/views.py::interruption_next`
 - to change merge waits, status or results: `hansa/views.py::merge_check_text`, `hansa/views.py::merge_result_lines`
@@ -16,16 +16,18 @@ What commands and the page show. `hansa/views.py` builds page and `desks` data, 
 - to change `explain` (`lane`, `provider`, `server`, `notify`, `--all`): `hansa/views.py::explain_text`, `hansa/views.py::no_read_lines`
 - to change `diff` (`--stat`, paths, `--new`): `hansa/views.py::diff_text`, `hansa/views.py::blocked_no_commit`
 - to change `desks` or menu summaries: `hansa/views.py::desks`, `hansa/views.py::desks_text`
-- to change to-dos (`ask`, `/api/todos`) or `ask_ready`: `hansa/views.py::asks_text`, `hansa/views.py::ready_news`
-- to change `/api/timeline` or `/api/tasks`: `hansa/views.py::timeline_data`, `hansa/views.py::task_list`
+- to change to-dos (`/api/todos`, `ask`): `hansa/views.py::todo_list`, `hansa/views.py::asks_text`
+- to change `ask_ready` news: `hansa/views.py::ready_news`
+- to change `/api/timeline`: `hansa/views.py::timeline`, `hansa/views.py::timeline_data`
+- to change `/api/tasks`: `hansa/views.py::task_list`
 - to change `lane try` or `cost` (`--turns`): `hansa/views.py::try_text`, `hansa/views.py::cost_text`
 - to change page address or held-port text: `hansa/views.py::page_text`, `hansa/views.py::page_held_text`
-- to change Chinese status/task/resource codes: `hansa/page_messages.py::describe`, `hansa/ui.html::serverMessagesZh`
+- to change Chinese status/task/resource codes: `hansa/page_messages.py::status`, `hansa/page_messages.py::describe`
 - to change Chinese provider or release errors: `hansa/page_messages.py::provider`, `hansa/page_messages.py::release_problem_zh`
 
 ## Data
 
-Only `hansa/views.py::ready_news` writes (via `hansa/desk.py::Desk.ready_news` on provider changes): under the desk lock it updates `told_ready` in `asks.json` (adding ready, dropping unready), then logs `ask_ready` via `hansa/desk.py::Desk.event`. Everything else reads desk/task/lane files, `notes/PROJECT.md`, `hansa/agents`, `events.jsonl`, `.hansa/web-*`/`serve-code`, desk list and Git; `hansa/views.py::timeline_events` caches starts in `hansa/views.py::_TIMELINE_BOUNDARIES`.
+Only `hansa/views.py::ready_news` writes (via `hansa/desk.py::Desk.ready_news` on provider changes): under the desk lock it updates `told_ready` in `asks.json` (adding ready, dropping unready), then logs `ask_ready` (`hansa/desk.py::Desk.event`). Everything else reads desk/task/lane files, `notes/PROJECT.md`, `hansa/agents`, `events.jsonl`, `.hansa/web-*`/`serve-code`, desk list and Git; `hansa/views.py::timeline_events` caches starts in `hansa/views.py::_TIMELINE_BOUNDARIES`.
 
 ## Dependencies
 
@@ -33,7 +35,7 @@ At load `hansa/views.py` imports `desk`, `run`, `release`, `notify`, `up`, `aler
 
 ## Traps
 
-- Page translations need a code in `hansa/page_messages.py::describe` or `hansa/page_messages.py::message`, Chinese in `hansa/ui.html::serverMessagesZh` and tests ([Chinese messages](../testing.md#the-pages-chinese-messages)); decode whole forms only (`hansa/page_messages.py::release_problem_zh` keeps Chinese).
+- Page translations need a code in `hansa/page_messages.py::describe` or `hansa/page_messages.py::message`, Chinese in `hansa/ui.html::serverMessagesZh` and tests; decode whole forms only; release failures are already Chinese.
 - Keep polled views and `hansa/views.py::desks` write-free; new writes belong in [desk](desk.md) or [run](run.md).
 - Keep unsafe fields out of `hansa/views.py::BLOCKED_FIELDS`; `hansa/views.py::blocked_show_text` and `hansa/views.py::blocked_no_commit` guard task output.
 - `hansa/views.py::show_text` treats `page_messages is None` as terminal (`hansa/pictures.py::lines`, `\r`); `hansa/views.py::REPORT_CHARS` matches the adapters.
