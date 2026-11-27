@@ -1,6 +1,7 @@
 """Check a project's Markdown map and module cards. This file can be copied on its own."""
 
 import argparse
+from collections import Counter
 import html
 import json
 import os
@@ -15,7 +16,7 @@ from urllib.parse import unquote
 DEFAULTS = {"ignore": [], "max_map_bytes": 12000, "max_card_bytes": 6000, "generated": []}
 REQUIRED = {"map", "cards", "modules"}
 GENERATED_TIMEOUT = 60
-CARD_HEADING = re.compile(r"# `([^`]+)`")
+CARD_HEADING = re.compile(r"# +`[^`]+`(?:[ ,]+`[^`]+`)*")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)")
 QUOTE = re.compile(r" {0,3}>[ \t]?")
 LIST_MARKER = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]{1,4}")
@@ -99,6 +100,23 @@ def matches(root, patterns):
 
 def module_paths(root, config):
     return sorted(matches(root, config["modules"]) - matches(root, config["ignore"]), key=Path.as_posix)
+
+
+def check_card_heading(line, card, modules, problems):
+    """Record module coverage and return whether the heading has valid syntax."""
+    heading = line.removeprefix("\ufeff").rstrip(" \t")
+    if not CARD_HEADING.fullmatch(heading):
+        problems.append((card, 1, "the first line must name the card's modules, as in: # `path/of/module`"))
+        return False
+    for module, count in Counter(re.findall(r"`([^`]+)`", heading)).items():
+        if count > 1:
+            problems.append((card, 1, f"{module}: named twice"))
+        if module in modules:
+            modules[module].append(card)
+        else:
+            problems.append((card, 1, f"names {module}, which is not a module: removed, renamed, "
+                                      'or not matched by "modules" in the config'))
+    return True
 
 
 def blank(text):
@@ -293,22 +311,17 @@ def check(root, config_name, config):
         except ValueError as exc:
             problems.append((name, 1, str(exc)))
             continue
-        limit = config["max_card_bytes" if is_card else "max_map_bytes"]
-        if len(data) > limit:
-            problems.append((name, 1, f"{len(data)} bytes, over the limit of {limit}"))
         try:
             text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         except UnicodeDecodeError:
-            problems.append((name, 1, "not UTF-8 Markdown"))
+            text = None
+        limit = config["max_card_bytes" if is_card else "max_map_bytes"]
+        if len(data) > limit and (text is not None or not is_card):
+            problems.append((name, 1, f"{len(data)} bytes, over the limit of {limit}"))
+        if text is None:
+            problems.append((name, 1, "cannot be read as UTF-8" if is_card else "not UTF-8 Markdown"))
             continue
-        heading = CARD_HEADING.fullmatch(text.partition("\n")[0]) if is_card else None
-        if is_card:
-            if heading and heading[1] in modules:
-                modules[heading[1]].append(name)
-            else:
-                example = min(modules, default="path/to/module")
-                problems.append((name, 1, "the first line must name the card's module, "
-                                          f"as in: # `{example}`"))
+        heading = is_card and check_card_heading(text.partition("\n")[0], name, modules, problems)
 
         visible = without_fences(text)
         for line, destination in markdown_links(visible):

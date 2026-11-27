@@ -63,23 +63,87 @@ class ProjectMapTest(unittest.TestCase):
     def copy_lister(self):
         shutil.copyfile(KIT / "list_files.py", self.project / "list_files.py")
 
-    def test_card_heading_must_name_an_existing_module(self):
+    def test_card_heading_reports_paths_that_are_not_modules(self):
+        self.write("src/alert.py", "alert = True\n")
+        self.write("cards/alert.md", "# `src/alert.py`\n")
+        self.write("MAP.md", "[Run](cards/run.md) [Alert](cards/alert.md)\n")
+        self.assert_passes(2, 2)
+        (self.project / "src/alert.py").unlink()
+        self.write("src/notes.txt", "This path exists but isn't a module.\n")
+        self.write("cards/run.md", "# `src/run.py` `src/notes.txt`\n")
+        reason = 'which is not a module: removed, renamed, or not matched by "modules" in the config'
+        self.assert_problems(f"cards/alert.md:1: names src/alert.py, {reason}",
+                             f"cards/run.md:1: names src/notes.txt, {reason}")
+
+    def test_card_heading_rejects_text_outside_backticks(self):
         self.assert_passes()
-        self.write("cards/old.md", "# `src/old.py`\n")
         self.write("MAP.md", "[Run](cards/run.md) [Old](cards/old.md)\n")
-        self.assert_problems("cards/old.md:1: the first line must name the card's module, as in: # `src/run.py`")
-        self.write("cards/old.md", "\n# `src/run.py`\n")
-        self.assert_problems("cards/old.md:1: the first line must name the card's module, as in: # `src/run.py`")
+        for heading in ("\n# `src/run.py`", "## `src/run.py`", "#`src/run.py`", "# ", "# src/run.py",
+                        "# `src/run.py` extra", "# extra `src/run.py`", "# `src/run.py` and `src/run.py`",
+                        "# `src/run.py`; `src/run.py`", "# `src/run.py`\t`src/run.py`",
+                        "# `run.py``run.py`"):
+            with self.subTest(heading=heading):
+                self.write("cards/old.md", heading + "\n")
+                self.assert_problems("cards/old.md:1: the first line must name the card's modules, "
+                                     "as in: # `path/of/module`")
+
+    def test_card_heading_accepts_bom_and_trailing_spaces_or_tabs(self):
+        for prefix, suffix in (("\ufeff", ""), ("", " "), ("", "\t"), ("\ufeff", " \t ")):
+            with self.subTest(prefix=prefix, suffix=suffix):
+                self.write("cards/run.md", f"{prefix}# `src/run.py`{suffix}\n")
+                self.assert_passes()
+
+    def test_card_can_cover_several_modules_with_spaces_or_commas(self):
+        self.write("src/alert.py", "alert = True\n")
+        self.write("src/push tests/test.py", "assert True\n")
+        self.write_config(modules=["src/*.py", "src/push tests/"])
+        for separator in (" ", ",", ", "):
+            with self.subTest(separator=separator):
+                spans = separator.join(("`src/run.py`", "`src/alert.py`", "`src/push tests`"))
+                self.write("cards/run.md", f"# {spans}\n")
+                self.assert_passes(3, 1)
+
+    def test_card_heading_reports_a_repeated_module(self):
+        self.write("src/alert.py", "alert = True\n")
+        self.write("cards/run.md", "# `src/run.py`, `src/alert.py` `src/run.py`\n")
+        self.assert_problems("cards/run.md:1: src/run.py: named twice")
 
     def test_each_module_needs_exactly_one_card(self):
         self.assert_passes()
         self.write("src/alert.py", "alert = True\n")
-        self.write("cards/second.md", "# `src/run.py`\n")
+        self.write("src/second.py", "second = True\n")
+        self.write("cards/second.md", "# `src/second.py` `src/run.py`\n")
         self.write("MAP.md", "[Run](cards/run.md) [Second](cards/second.md)\n")
         self.assert_problems("project-map.json:1: no card for module src/alert.py",
                              "project-map.json:1: two cards for module src/run.py: cards/run.md, cards/second.md")
-        self.write("cards/second.md", "# `src/alert.py`\n")
-        self.assert_passes(2, 2)
+        self.write("cards/second.md", "# `src/second.py` `src/alert.py`\n")
+        self.assert_passes(3, 2)
+
+    def test_three_cards_are_all_named_in_the_module_problem(self):
+        self.write("cards/zebra.md", "# `src/run.py`\n")
+        self.write("cards/alpha.md", "# `src/run.py`\n")
+        self.write("MAP.md", "[Run](cards/run.md) [Zebra](cards/zebra.md) [Alpha](cards/alpha.md)\n")
+        self.assert_problems("project-map.json:1: 3 cards for module src/run.py: "
+                             "cards/alpha.md, cards/run.md, cards/zebra.md")
+
+    def test_card_with_invalid_utf8_has_one_read_error(self):
+        self.write("cards/run.md", b"# `src/run.py`\n\xff\n")
+        for limit in (6000, 10):
+            with self.subTest(max_card_bytes=limit):
+                self.write_config(max_card_bytes=limit)
+                self.assert_problems("cards/run.md:1: cannot be read as UTF-8",
+                                     "project-map.json:1: no card for module src/run.py")
+
+    def test_unreadable_card_has_one_read_error(self):
+        card = self.project / "cards/run.md"
+        card.chmod(0)
+        if os.access(card, os.R_OK):
+            self.skipTest("the test user can read a file with no read permissions")
+        code, lines = self.check()
+        self.assertEqual(code, 1)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("cards/run.md:1: cannot read file"), lines[0])
+        self.assertEqual(lines[1], "project-map.json:1: no card for module src/run.py")
 
     def test_map_must_link_to_each_card_relative_to_its_own_folder(self):
         self.write_config(map="guide/MAP.md")
@@ -170,6 +234,12 @@ class ProjectMapTest(unittest.TestCase):
         self.write("cards/.secret.md", "This isn't a card.\n")
         self.write_config(modules=["src/*.py", "src/*/*.py", "src/.scratch/*.py", "src/.secret.py"],
                           ignore=["src/visible/ignored.*"], cards=["cards/*.md", "cards/.secret.md"])
+        self.assert_passes()
+
+    def test_ignore_alone_removes_a_matching_module(self):
+        self.write("src/skipped.py", "skip = True\n")
+        self.assert_problems("project-map.json:1: no card for module src/skipped.py")
+        self.write_config(ignore=["src/skipped.*"])
         self.assert_passes()
 
     def test_fences_hide_links_and_backtick_spans_but_keep_line_numbers(self):

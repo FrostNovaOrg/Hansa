@@ -4,7 +4,7 @@ Leave out line numbers and counts. They go stale first.
 
 ## Lane instructions
 
-When your change makes a module card untrue, correct it in the same change and add a card for each new module.
+In the same change, correct any card your work makes untrue and cover each new module on an existing or new card.
 
 ## Verifier instructions
 
