@@ -648,7 +648,7 @@ def process_table(pid=None) -> dict:
 
 
 def descendants(top: int, seen: dict) -> dict:
-    """seen ({pid: start}) with each process now running below `top` or below one seen, whatever its group."""
+    """Keep `seen` ({pid: start}) and add descendants whose parent's recorded start matches this snapshot."""
     table = process_table()
     if top in table:
         seen.setdefault(top, table[top][1])
@@ -656,7 +656,8 @@ def descendants(top: int, seen: dict) -> dict:
     while grew:
         grew = False
         for pid, (ppid, start) in table.items():
-            if pid not in seen and ppid in seen and table[ppid][1] == seen[ppid]:
+            if (pid not in seen and ppid in seen and ppid in table
+                    and table[ppid][1] == seen[ppid]):
                 seen[pid], grew = start, True
     return seen
 
