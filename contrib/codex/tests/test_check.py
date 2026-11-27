@@ -314,6 +314,16 @@ class CheckAnswer(Scratch):
             self.assertEqual(stream, {"regular": True, "mode": 0o600, "links": 0})
         self.assertFalse(self.logs.exists())
 
+    def test_check_overrides_inherited_srt_tmpdir(self):
+        # Scratch.env gives the adapter the caller's CLAUDE_CODE_TMPDIR, as a lane command can inherit.
+        run, _, code = self.ask(self.check_argv())
+        self.assertEqual((code, run["subtype"]), (0, "success"), run["result"])
+        called = self.codex_called()
+        folder = Path(called["cwd"])
+        self.assertEqual(folder.parent, self.tmp)
+        self.assertEqual(called["env"]["TMPDIR"], str(folder))
+        self.assertFalse(folder.exists())
+
     def test_compatibility_setting_does_not_change_the_answer(self):
         self.logs.write_text("keep")
         run, _, code = self.ask(self.check_argv())
