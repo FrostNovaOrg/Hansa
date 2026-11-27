@@ -170,7 +170,7 @@ import time
 from pathlib import Path
 
 from . import without_session
-from .desk import Desk, SettingsError, alert_unbound, provider_entry, desk_name_problem, now, read_json, write_json
+from .desk import Desk, DeskRecordError, SettingsError, alert_unbound, provider_entry, desk_name_problem, now, read_json, write_json
 
 KINDS = ("release_waiting", "release_ended", "release_stopped", "ask", "server_stuck", "sandbox", "disk", "coordinator", "credit",
          "model", "page_held", "test")
@@ -492,10 +492,12 @@ def from_event(desk: Desk, kind: str, fields: dict) -> None:
 
 
 # -- sending -----------------------------------------------------------------------------------------------------------
-def desk_name(desk: Desk) -> str:
+def desk_name(desk: Desk, *, strict: bool = False) -> str:
     """The saved display name, or the last two folders. Read without migrating settings: desk lists only read."""
     try:
         name = desk._saved_settings().get("desk_name", "")
+        if strict and not isinstance(name, str):
+            raise DeskRecordError(desk.settings_path)
         if not desk_name_problem(name) and not desk.keys_in_desk_name(name) and name.strip():
             return name.strip()
     except (SettingsError, OSError, UnicodeError):

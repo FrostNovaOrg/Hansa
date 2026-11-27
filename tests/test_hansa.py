@@ -1827,7 +1827,9 @@ class DesksTest(unittest.TestCase):
     def test_desks_keeps_missing_and_unreadable_folders_and_continues(self):
         from hansa.desk import listed_desks
         gone, bad, good = self.tmp / "gone", self.desk("bad"), self.desk("good")
-        write_json(self.listed, [{"desk": str(p)} for p in (gone, bad.root, good.root)] + [{}, "ignored"])
+        no_tasks = self.desk("no-tasks")
+        no_tasks.tasks_dir.rmdir()
+        write_json(self.listed, [{"desk": str(p)} for p in (gone, bad.root, no_tasks.root, good.root)] + [{}, "ignored"])
         self.assertEqual([p for p, _ in listed_desks()], [bad.root, good.root])
         read = Path.read_text
 
@@ -1840,12 +1842,85 @@ class DesksTest(unittest.TestCase):
             said, raw = self.say(), self.say("--json")
         rows = json.loads(raw)["desks"]
         self.assertEqual(rows[0], {"desk": str(gone), "problem": "folder is gone"})
-        self.assertIn("cannot be read", rows[1]["problem"])
-        self.assertEqual(rows[2]["server"], "gone")
+        self.assertEqual(rows[1:3], [{"desk": str(d.root), "problem": "folder cannot be read as a desk"}
+                                    for d in (bad, no_tasks)])
+        self.assertEqual(rows[3]["server"], "gone")
         self.assertIn(str(good.root), said)
         self.assertNotIn("private failure text", said + raw)
         self.assertEqual(sum(str(gone) in line for line in said.splitlines()), 1)
         self.assertIn(f"hansa desks --forget {shlex.quote(str(gone))}", said)
+
+    def test_desks_reports_incompatible_records_and_lists_the_other_desk_without_writes(self):
+        odd, good = self.desk("other installation's desk"), self.desk("good")
+        write_json(self.listed, [{"desk": str(d.root)} for d in (odd, good)])
+        write_json(good.asks_path, [{"text": "a request"}])
+        task = odd.tasks_dir / "t0001"
+        task.mkdir()
+        (odd.state_dir / "web-port").write_text("8765", encoding="utf-8")
+        status = f"hansa --desk {shlex.quote(str(odd.root))} status"
+        cases = (
+            ("asks object", odd.asks_path, '{"requests": []}'),
+            ("asks number", odd.asks_path, '1'),
+            ("asks entry", odd.asks_path, '[[]]'),
+            ("task record", task / "meta.json", '[{"state": "queued"}]'),
+            ("blocked task", task / "meta.json", '{"state": "blocked", "blocked": [1]}'),
+            ("releases object", odd.state_dir / "releases.json", '{"requests": []}'),
+            ("releases entry", odd.state_dir / "releases.json", '[[]]'),
+            ("serve-code", odd.state_dir / "serve-code", '[{"pid": 1, "build": "old"}]'),
+            ("serve-code build", odd.state_dir / "serve-code", '{"pid": 1, "build": ["old"]}'),
+            ("serve-code pid", odd.state_dir / "serve-code", '{"pid": "1", "build": "old"}'),
+            ("web-port", odd.state_dir / "web-port", '{"port": 8765}'),
+            ("web-port range", odd.state_dir / "web-port", '65536'),
+            ("web-host", odd.state_dir / "web-host", '["localhost"]'),
+            ("web-host with port", odd.state_dir / "web-host", 'localhost:8765'),
+            ("desk_name", odd.settings_path, '{"desk_name": ["old"]}'),
+        )
+
+        def snapshot():
+            return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.tmp.rglob("*") if p.is_file()}
+
+        for label, path, data in cases:
+            with self.subTest(record=label):
+                original = path.read_bytes() if path.exists() else None
+                path.write_text(data, encoding="utf-8")
+                try:
+                    before = snapshot()
+                    said, raw = self.say(), self.say("--json")
+                    self.assertEqual(snapshot(), before)
+                    result = json.loads(raw)
+                    self.assertEqual(result["problem"], "")
+                    odd_row, good_row = result["desks"]
+                    self.assertEqual(set(odd_row), {"desk", "problem"})
+                    self.assertEqual(odd_row["desk"], str(odd.root))
+                    self.assertEqual(good_row, {"desk": str(good.root), "desk_name": f"{good.root.parent.name}/good",
+                                                "server": "gone", "address": None, "version": None,
+                                                "running": 0, "waiting": 0, "review": 0, "releases": 0, "todos": 1})
+                    odd_line, = [line for line in said.splitlines() if str(odd.root) in line]
+                    self.assertEqual(odd_line, f"desk {odd.root}: {odd_row['problem']}")
+                    for part in ("this hansa cannot read the desk's records", "another version of hansa",
+                                 "from its own installation", status):
+                        self.assertIn(part, odd_line)
+                    self.assertIn(f"({good.root})", said)
+                    self.assertIn("1 to-dos waiting", said)
+                finally:
+                    if original is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(original)
+
+    def test_menu_lists_other_desks_when_a_desk_has_incompatible_records(self):
+        odd, good = self.desk("odd"), self.desk("good")
+        write_json(self.listed, [{"desk": str(d.root)} for d in (odd, good)])
+        write_json(odd.asks_path, {"requests": []})
+        state = menu.rows()
+        self.assertEqual([row["desk"] for row in state["desks"]], [str(odd.root), str(good.root)])
+        for lang, label, todos in (("en", "cannot read the desk's records", "0 to-dos"),
+                                  ("zh", "无法读取工作台的记录", "0 待办")):
+            with self.subTest(lang=lang):
+                screen = menu.screen(state, 0, set(), lang, 240, 24)
+                self.assertIn(label, screen)
+                good_line, = [line for line in screen.splitlines() if f"({good.root})" in line]
+                self.assertIn(todos, good_line)
 
     def test_desks_missing_list_and_unreadable_list_use_the_shared_reason(self):
         from hansa.desk import desks_list_problem
@@ -16640,7 +16715,7 @@ class DeskNameSettingTest(unittest.TestCase):
         loaded["settings"]["desk_name"] = name
         return save_from_page(self.desk, {"settings": loaded["settings"], "rev": loaded["rev"]})
 
-    def assert_displays(self, name):
+    def assert_displays(self, name, *, compatible=True):
         from hansa import alert, example
         self.assertEqual(alert.desk_name(self.desk), name)
         self.assertTrue(alert.text_of(self.desk, [{"text": "a request"}]).startswith(f"[hansa] 工作台 {name}:"))
@@ -16652,13 +16727,20 @@ class DeskNameSettingTest(unittest.TestCase):
         self.assertEqual(request["json"]["body"], "来自 Hansa 的测试提醒")
         self.assertTrue(self.hansa("status").splitlines()[0].startswith(f"desk {name} ("))
         self.assertEqual(views.status(self.desk)["desk_name"], name)
-        self.assertIn(f"desk {name} ({self.desk.root})", self.hansa("desks"))
+        text = self.hansa("desks")
         [row] = json.loads(self.hansa("desks", "--json"))["desks"]
-        self.assertEqual((row["desk_name"], row["desk"]), (name, str(self.desk.root)))
         state = menu.rows()
-        self.assertEqual(state["desks"][0]["desk_name"], name)
+        if compatible:
+            self.assertIn(f"desk {name} ({self.desk.root})", text)
+            self.assertEqual((row["desk_name"], row["desk"]), (name, str(self.desk.root)))
+            self.assertEqual(state["desks"][0]["desk_name"], name)
+            for lang in ("en", "zh"):
+                self.assertIn(f"{name} ({self.desk.root})", menu.screen(state, 0, set(), lang, 240, 24))
+        else:
+            self.assertEqual(row, {"desk": str(self.desk.root), "problem": state["desks"][0]["problem"]})
+            self.assertIn("cannot read the desk's records", row["problem"])
+            self.assertEqual(text.strip(), f"desk {self.desk.root}: {row['problem']}")
         for lang in ("en", "zh"):
-            self.assertIn(f"{name} ({self.desk.root})", menu.screen(state, 0, set(), lang, 240, 24))
             self.assertIn(name, example.next_steps(self.tmp, self.desk, lang))
 
     def test_unset_desk_name_uses_last_two_folders_everywhere(self):
@@ -16807,13 +16889,13 @@ class DeskNameSettingTest(unittest.TestCase):
     hand_edited_invalid_names = (5, ["x"], None, {}, "   ", "名" * 41, "a\x1b[31mb", "a\nb", "a\tb",
                                  "a\u2028b", "a\u202eb", "a\u200bb")
 
-    def test_hand_edited_invalid_desk_names_use_folders_everywhere(self):
+    def test_hand_edited_invalid_desk_names_use_folders_or_report_incompatible_records(self):
         AlertBarkTest.configure(self, language="zh")
         settings = self.desk.settings()
         for name in self.hand_edited_invalid_names:
             with self.subTest(name=name):
                 write_json(self.desk.settings_path, {**settings, "desk_name": name})
-                self.assert_displays("shop/desk")
+                self.assert_displays("shop/desk", compatible=isinstance(name, str))
                 screen = menu.screen(menu.rows(), 0, set(), "en", 240, 24).removeprefix("\x1b[H\x1b[2J")
                 self.assertNotIn("\x1b", self.hansa("status") + self.hansa("desks")
                                  + screen)

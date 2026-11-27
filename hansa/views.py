@@ -2,6 +2,7 @@
 Each view returns plain data; the *_text helpers turn it into short lines."""
 from __future__ import annotations
 
+import ipaddress
 import itertools
 import json
 import re
@@ -12,7 +13,7 @@ import time
 from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
-from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_json,
+from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
                    DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
 from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
@@ -678,14 +679,36 @@ def ping_text(check) -> str:
             + took)
 
 
-def web_address(desk: Desk) -> tuple:
+def web_address(desk: Desk, *, strict: bool = False) -> tuple:
     """The address and port this desk's hansa serve last served the page on (the defaults before it ever ran)."""
+    port_path, host_path = desk.state_dir / "web-port", desk.state_dir / "web-host"
     try:
-        port = int((desk.state_dir / "web-port").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        port = int(port_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         port = 8765
-    host = read_text(desk.state_dir / "web-host").strip() or "127.0.0.1"
-    return host, port
+    except (OSError, ValueError) as e:
+        if strict:
+            raise DeskRecordError(port_path) from e
+        port = 8765
+    if not strict:
+        return read_text(host_path).strip() or "127.0.0.1", port
+
+    if not 0 < port < 65536:
+        raise DeskRecordError(port_path)
+    try:
+        host = host_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        host = ""
+    except (OSError, UnicodeError) as e:
+        raise DeskRecordError(host_path) from e
+    if host and not re.fullmatch(r"[\w.:%-]+", host):
+        raise DeskRecordError(host_path)
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as e:
+            raise DeskRecordError(host_path) from e
+    return host or "127.0.0.1", port
 
 
 def recorded_port(desk: Desk) -> int | None:
@@ -1055,6 +1078,9 @@ def timeline(desk: Desk, *, at: float | None = None) -> dict:
     return timeline_data(lanes, tasks, events, releases, trials, at)
 
 
+DESK_RECORDS_UNREADABLE = "this hansa cannot read the desk's records"
+
+
 def desks() -> dict:
     """The account's desks, counts only; no status side effects or private text in the result."""
     from .run import blocked_held
@@ -1062,34 +1088,44 @@ def desks() -> dict:
     rows = []
     for root, _ in listed_desks(include_missing=True) if not problem else []:
         row = {"desk": str(root)}
-        rows.append(row)
         try:
             if not root.exists():
-                row["problem"] = "folder is gone"
+                rows.append({"desk": str(root), "problem": "folder is gone"})
                 continue
             desk = Desk(root)
             desk.settings_path.read_text(encoding="utf-8")
             if not desk.tasks_dir.is_dir():
                 raise OSError
-            tasks, server = desk.tasks(), server_state(desk)
-            host, port = web_address(desk)
+            tasks, server = desk.tasks(strict=True), server_state(desk)
+            host, port = web_address(desk, strict=True)
             host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
             # none before its server first served the page: the default port may be another desk's
             served = (desk.state_dir / "web-port").exists()
-            code = read_json(desk.state_dir / "serve-code", {}) or {}
-            row.update(desk_name=alert.desk_name(desk), server=server["state"],
+            code_path = desk.state_dir / "serve-code"
+            code = read_desk_record(code_path, dict, {})
+            if type(code.get("pid", 0)) is not int or not isinstance(code.get("build", ""), str):
+                raise DeskRecordError(code_path)
+            releases = read_desk_record(release.releases_file(desk), list, [])
+            asks = read_desk_record(desk.asks_path, list, [])
+            held = sum(m.get("state") == "blocked" and blocked_held(desk, m) for m in tasks)
+            row.update(desk_name=alert.desk_name(desk, strict=True), server=server["state"],
                        address=f"http://{'[' + host + ']' if ':' in host else host}:{port}/" if served else None,
                        version=code.get("build") if server["state"] != "gone" and code.get("pid") == server["pid"] else None,
                        running=sum(m.get("state") == "running" for m in tasks),
                        waiting=sum(m.get("state") == "queued" for m in tasks),
                        review=sum(map(awaiting_review, tasks)),
-                       releases=sum(r.get("state") == "waiting" for r in release.releases(desk)),
-                       todos=sum(not a.get("closed") for a in desk.asks()))
-            held = sum(m.get("state") == "blocked" and blocked_held(desk, m) for m in tasks)
-            row.update({"blocked": held} if held else {})
+                       releases=sum(r.get("state") == "waiting" for r in releases),
+                       todos=sum(not a.get("closed") for a in asks))
+            if held:
+                row["blocked"] = held
+        except (DeskRecordError, AttributeError, TypeError):
+            status = f"hansa --desk {shlex.quote(str(root))} status"
+            row = {"desk": str(root), "problem":
+                   f"{DESK_RECORDS_UNREADABLE}. It may be kept by another version of hansa. "
+                   f"Run {status} from its own installation to see this desk."}
         except (OSError, UnicodeError, SettingsError):
-            row.clear()
-            row.update(desk=str(root), problem="folder cannot be read as a desk")
+            row = {"desk": str(root), "problem": "folder cannot be read as a desk"}
+        rows.append(row)
     return {"desks": rows, "problem": problem}
 
 

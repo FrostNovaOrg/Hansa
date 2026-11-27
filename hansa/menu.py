@@ -47,6 +47,8 @@ WORDS = {
               "没有工作台。hansa init 创建工作台并将其列入列表。q 退出。"),
     "gone": ("folder is gone; nothing to do", "文件夹已不存在；没有可做的操作"),
     "unreadable": ("folder cannot be read as a desk; nothing to do", "无法读取工作台；没有可做的操作"),
+    "records_unreadable": ("{problem}", "此版本的 hansa 无法读取工作台的记录。该工作台可能由另一版本的 hansa 管理。"
+                                        "请从它自己的安装运行 {status} 查看。"),
     "up": ("running", "运行中"), "busy": ("busy", "在忙"), "stuck": ("stuck", "卡住了"),
     "stopped": ("stopped", "已停止"), "open": ("open", "已打开"), "closed": ("not open", "未打开"),
     "yes": ("yes", "已暂停"), "no": ("no", "否"),
@@ -77,6 +79,14 @@ WORDS = {
 
 def words(lang, key, **values):
     return WORDS[key][lang == "zh"].format(**values)
+
+
+def problem_text(row, lang):
+    problem = row["problem"]
+    if problem.startswith(views.DESK_RECORDS_UNREADABLE):
+        status = f"hansa --desk {shlex.quote(row['desk'])} status"
+        return words(lang, "records_unreadable", problem=problem, status=status)
+    return words(lang, "gone" if problem == "folder is gone" else "unreadable")
 
 
 def rows():
@@ -212,14 +222,16 @@ def screen(state, chosen, ticks, lang, width, height):
             name = f"{name} ({row['desk']})"
         values = [(">" if i == chosen else " ") + ("[x]" if row["desk"] in ticks else "[ ]"), name]
         if row.get("problem"):
-            values += [words(lang, "gone" if row["problem"] == "folder is gone" else "unreadable"), "", "", "", ""]
+            values += [problem_text(row, lang), "", "", "", ""]
         else:
             values += [words(lang, "stopped" if row["server"] == "gone" else row["server"]),
                        words(lang, "open" if row["coordinator"] else "closed"),
                        words(lang, "yes" if row["paused"] else "no"), words(lang, "work", **row),
                        words(lang, "principal", **row)]
         table.append(values)
-    sizes = [max(cells(cut(r[i], 200)) for r in table) for i in range(7)]
+    # Problem rows use only the tick, folder and message. Keep their widths out of the other rows.
+    aligned = [table[0]] + [line for row, line in zip(state["desks"], table[1:]) if not row.get("problem")]
+    sizes = [max(cells(cut(r[i], 200)) for r in aligned) for i in range(7)]
     rendered = ["  ".join(cut(v, 200) + " " * (sizes[i] - cells(cut(v, 200))) for i, v in enumerate(r)) for r in table]
     for i, row in enumerate(state["desks"], 1):
         if row.get("problem"):
@@ -330,7 +342,7 @@ def perform(key, row, targets, terminal, lang):
             if key == "s":
                 for target in targets:
                     if target.get("problem"):
-                        print(target["desk"] + ": " + words(lang, "gone" if target["problem"] == "folder is gone" else "unreadable"))
+                        print(target["desk"] + ": " + problem_text(target, lang))
                     else:
                         up.listed_desk_up(Path(target["desk"]), target["saved"], stream=True)
                 fresh = {r["desk"]: r for r in rows()["desks"]}
@@ -345,7 +357,7 @@ def perform(key, row, targets, terminal, lang):
                 if opened:
                     print(words(lang, "detach"))
             elif row.get("problem"):
-                print(words(lang, "gone" if row["problem"] == "folder is gone" else "unreadable"))
+                print(problem_text(row, lang))
             elif key == "x":
                 print(words(lang, "confirm"), flush=True)
                 terminal.raw()
