@@ -826,6 +826,23 @@ def read_json(path: Path, default=None):
         return default
 
 
+class DeskRecordError(ValueError):
+    """A saved record has a form the desk listing cannot read."""
+
+
+def read_desk_record(path: Path, shape: type, default=None):
+    """Read an optional JSON object or list of objects without silently dropping an unfamiliar record."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except (IsADirectoryError, ValueError) as e:
+        raise DeskRecordError(path) from e
+    if not isinstance(record, shape) or (shape is list and any(not isinstance(item, dict) for item in record)):
+        raise DeskRecordError(path)
+    return record
+
+
 def _is_int(v, lo: int, hi: int) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
 
@@ -4473,12 +4490,13 @@ class Desk:
         """Set these fields only while the task is in one of these states; None when it has moved on."""
         return self.change(tid, lambda m: fields if m["state"] in states else None)
 
-    def tasks(self) -> list:
+    def tasks(self, *, strict: bool = False) -> list:
         if not self.tasks_dir.is_dir():
             return []
         out = []
         for d in sorted(self.tasks_dir.iterdir()):
-            m = read_json(d / "meta.json")
+            path = d / "meta.json"
+            m = read_desk_record(path, dict) if strict else read_json(path)
             if isinstance(m, dict):
                 out.append(m)
         return out

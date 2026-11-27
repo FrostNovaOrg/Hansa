@@ -29,7 +29,7 @@ At load it imports only `states`, `outside` and the package, so any module may i
 ## Parts of the file
 
 - `NAME` to `TARGET_FIELDS`: names, limits, provider kinds, home secrets, env rules, settings, lane and target fields.
-- `now` to `read_json`: private files, safe writes and copies, the event log's lock and append.
+- `now` to `read_desk_record`: file I/O, event locks and appends, strict reads (`DeskRecordError`).
 - `_is_int` to `is_host`: `validate` and its checks.
 - `_folds` to `_builtin_above`: filesystem aliases and how the disk sees a path.
 - `_AdapterFences` to `antigravity_problems`: where an adapter's program and home may be.

@@ -327,6 +327,38 @@ class MenuTest(unittest.TestCase):
             self.assertIn("二/工作台", text)  # a short screen drops rows, not keys
             self.assertNotIn("one/desk", text)
 
+    def test_record_problem_row_is_short_and_enter_prints_the_full_command_in_both_languages(self):
+        odd = self.desk("one/desk's")
+        write_json(odd.asks_path, {})
+        self.list_desks(odd, self.second)
+        state = self.state()
+        row, good = state["desks"]
+        command = f"hansa --desk {shlex.quote(str(odd.root))} status"
+        for lang, warning, hint, details in (
+                ("en", "this hansa cannot read its records", "Enter shows what to do",
+                 ("another hansa version may keep it", "a file may be damaged", "from its own installation")),
+                ("zh", "此版本的 hansa 无法读取工作台的记录", "按回车查看处理办法",
+                 ("可能由另一版本的 hansa 管理", "或有文件损坏", "从该工作台自己的安装"))):
+            for width in (240, 80):
+                with self.subTest(lang=lang, width=width):
+                    lines = menu.screen(state, 0, set(), lang, width, 24).splitlines()
+                    problem_line = lines[2]
+                    self.assertIn("one/desk's", problem_line)
+                    self.assertIn(warning, problem_line)
+                    self.assertTrue(problem_line.endswith(hint), problem_line)
+                    self.assertNotIn("hansa --desk", problem_line)
+                    self.assertLessEqual(menu.cells(problem_line), width)
+                    self.assertIn(good["desk_name"], lines[3])
+
+            with self.subTest(lang=lang, key="Enter"):
+                terminal = Mock(outside=contextlib.nullcontext)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    menu.perform("\r", row, [row], terminal, lang)
+                message = out.getvalue().splitlines()[0]
+                for part in (warning, *details):
+                    self.assertIn(part, message)
+                self.assertTrue(message.endswith(command), message)
+
     def test_chosen_desk_guide_covers_each_state_in_both_languages_at_eighty_columns(self):
         cases = [
             ("gone", False, {}, None, (("s", "start", "Space", "several"), ("s", "启动", "空格", "多个"))),

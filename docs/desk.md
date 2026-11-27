@@ -1060,7 +1060,9 @@ command that omits the field keeps the saved name.
 
 An empty or unset name uses the last two folders of the desk's path, such as
 `shop/desk`. A name written by hand is used only if it is a string that passes
-the same character and saved-key checks as a save; otherwise the folders are used.
+the same character and saved-key checks as a save. The folders are used as a
+fallback. A saved name of a different type gets an incompatible records line
+in `hansa desks` and `hansa menu`.
 If settings cannot be parsed, the desk list still shows its server, page address
 and counts with the folder-based name. The name is used in alert headers, push titles and groups, the
 page's browser title and header, and the first line of `hansa status`.
@@ -1246,8 +1248,9 @@ entered from elsewhere.
 `x` refuses while tasks, verifications, merge checks, releases or lane tries
 run, and lists their kinds and counts. Use `p` to keep new work from starting,
 then stop once that work ends. After TERM it waits up to 30 seconds, reports
-whether the server stopped, and never sends KILL. A missing desk folder is
-shown and skipped. An empty list explains `hansa init`; a broken list shows
+whether the server stopped, and never sends KILL. The menu shows and skips
+desks with missing folders or incompatible records. An empty list explains
+`hansa init`. A broken list shows
 the same problem as `hansa desks`.
 
 Use `hansa menu --lang zh` or `--lang en` to choose Chinese or English.
@@ -1447,12 +1450,16 @@ to-dos count open requests. A stopped desk still shows its counts and its last
 page address; a desk whose server has never served its page shows
 `page: no address: not started` (`address` is `null` in `--json`), since the
 default port may be another desk's. Missing or unreadable desk
-folders get one line each, and the other desks are still shown. A missing or
-empty list says `No desks listed. Make one with: hansa init DIR`; an unreadable list gives the same reason as
-`hansa status`. `hansa desks --json` gives the same facts, including `desk_name`
-and the full folder in `desk`, in `desks` and a
-list-level `problem` string. Neither format includes task titles, notes,
-reports, to-do texts, provider keys, release codes or the page's key.
+folders get one line each, and the other desks are still shown. A desk whose
+records this hansa cannot read gets its own line, `this hansa cannot read its
+records (another hansa version may keep it or a file may be damaged), so from
+its own installation run hansa --desk DIR status`. A missing or empty list says
+`No desks listed. Make one with: hansa init DIR`.
+An unreadable list gives the same reason as `hansa status`. `hansa desks --json`
+gives the same facts, including `desk_name` and the full folder in `desk`, in
+`desks` and a list-level `problem` string. A desk with a problem has only `desk`
+and `problem`. Neither format includes task titles, notes, reports, to-do texts,
+provider keys, release codes or the page's key.
 
 `hansa desks --forget PATH` takes that one entry off the list, leaving the desk's
 folder and files and every other entry as they are. It refuses while that desk's
