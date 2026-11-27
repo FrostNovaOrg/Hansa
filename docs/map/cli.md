@@ -2,48 +2,62 @@
 
 ## Responsibility
 
-The `hansa` command: its parsers, who may run each subcommand, the checks on its arguments, and the call into the module that does the work. Also the coordinator's interface: the card it reads on every turn and the `hansa help` topics, and the start of the coordinator's session with its rules. The work itself is elsewhere: runs and merges in [run](run.md), releases in [release](release.md), the text it prints in [views](views.md), the saved starts in [bringing up](bringing-up.md).
-
-## Where to enter
-
-- `hansa/cli.py::main`: the parsers and the dispatch to `cmd_*`.
-- `hansa/cli.py::cmd_add`, `hansa/cli.py::cmd_merge`, `hansa/cli.py::cmd_retry`, `hansa/cli.py::cmd_release`: the commands a task's life passes through.
-- `hansa/cli.py::cmd_lane` and `hansa/cli.py::LANE_FIELDS`: a lane's settings and release targets.
-- `hansa/cli.py::cmd_coordinator` and `hansa/cli.py::coordinator_desk`: the coordinator's start, its card, helpers and permissions; `hansa/cli.py::launch_rules` for the deny rules.
-- `hansa/cli.py::TOPICS` and `hansa/cli.py::cmd_help`: the help topics, each a section of a page under `docs/`.
-- `hansa/cli.py::HIDDEN_COMMANDS`: the commands hansa and the session's hooks run, with no help text.
-- `hansa/card.md`: the coordinator's standing instructions.
-- `hansa/cli.py::GIT_READS` and `hansa/cli.py::NO_SIGNATURE`: the Git commands `hansa git` lets a review run, and the stand-in it gives Git for signature programs (`hansa/no-signature`, which checks nothing and fails).
+The `hansa` command: its parsers, argument checks, who may run each subcommand, and each `cmd_*`. Many call another module; `init`, `merge`, `retry`, `verify`, `lane`, `git`, `serve`'s loop and the coordinator's start do their work here. Also the card and the `hansa help` topics. Runs and queued merges are in [run](run.md), releases in [release](release.md), the text of status, show, diff and explain in [views](views.md), saved starts in [bringing up](bringing-up.md).
 
 ## Data
 
-The desk's `CLAUDE.md` and its `.claude` folder (the card's copy, the helpers' definitions, the session's permissions), the coordinator's start record and the server's lock and page address. Everything else it changes through [desk](desk.md).
+It writes a new desk's folders, first settings, `CLAUDE.md` and `PROJECT.md`; the card, helpers and permissions in the desk's `.claude` (old versions kept in `.hansa/`); a lane's `brief.md`; and in `.hansa/` the coordinator's start, the server's lock, the page's port and host. Later settings go through [desk](desk.md) (`hansa/cli.py::_save`).
 
 ## Dependencies
 
-At load it imports most modules: `desk`, `run`, `views`, `release`, `notify`, `up`, `alert`, `cost`, `goals` and others. It imports `web`, `menu`, `doctor`, `disk`, `memory`, `changelog`, `attach`, `example` and the bench inside the command that needs them. Nothing imports `cli` at load but `__main__`; `run`, `up` and the example import it inside a function only.
+At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `cost`, `goals`, `gaps`, `notes`, `after`, `history`, `plugin`, `account`. Inside a function: `web`, `menu`, `doctor`, `disk`, `memory`, `changelog`, `attach`, `example`, the bench. Only `__main__` imports `cli` at load; `run`, `up` and the example inside a function.
+
+## Where a change starts
+
+- to add a command or an option: `hansa/cli.py::main`, then the command's `cmd_*`
+- to change the hidden commands, and who is refused them: `hansa/cli.py::HIDDEN_COMMANDS`, `hansa/cli.py::hidden_refusal`
+- to change who a release, stop, pause, to-do or gap mark is recorded as: `hansa/cli.py::acting_role`
+- to change what `hansa init` makes or refuses: `hansa/cli.py::cmd_init`, `hansa/cli.py::init_desk`
+- to change what `hansa add` refuses or says when it queues: `hansa/cli.py::cmd_add`, `hansa/desk.py::Desk.new_task`
+- to change when `hansa merge` merges, refuses or queues a check: `hansa/cli.py::cmd_merge`, `hansa/run.py::merge_needs_check`
+- to change a follow-up, a cancel or a close: `hansa/cli.py::cmd_retry`, `hansa/cli.py::cmd_cancel`, `hansa/cli.py::cmd_close`
+- to change which lane verifies and what its worker is given: `hansa/cli.py::cmd_verify`, `hansa/cli.py::queue_verification`
+- to change a lane's fields, its brief, its removal or its try: `hansa/cli.py::cmd_lane`, `hansa/desk.py::LANE_FIELD_SPECS`
+- to change release targets' options: `hansa/cli.py::cmd_lane`, `hansa/desk.py::TARGET_FIELD_SPECS`
+- to change a release request, the answer by code or a stop: `hansa/cli.py::cmd_release`, `hansa/release.py::ask`
+- to change what `hansa git` lets the coordinator run: `hansa/cli.py::cmd_git`, `hansa/cli.py::GIT_READS`
+- to change concurrency, the floors or `hansa hide`: `hansa/cli.py::cmd_disk_floor`, `hansa/cli.py::cmd_hide` and the `cmd_*` beside them
+- to change goals, decisions, to-dos, gaps or notes commands: `hansa/cli.py::cmd_goal`, `hansa/cli.py::cmd_ask` and the `cmd_*` named for each
+- to change `hansa serve`'s start, address or lock, or `hansa web`: `hansa/cli.py::cmd_serve`, `hansa/cli.py::cmd_web`
+- to change the coordinator's start, model, helpers or `--clear-daily`: `hansa/cli.py::cmd_coordinator`, `hansa/cli.py::coordinator_desk`
+- to change the coordinator's permission and deny rules: `hansa/cli.py::permissions`, `hansa/cli.py::cmd_coordinator`; `hansa/cli.py::launch_rules` for one `hansa up` launches
+- to change `hansa notify` or `hansa wait`: `hansa/cli.py::cmd_notify`, `hansa/cli.py::cmd_wait`
+- to change the card or a help topic: `hansa/card.md`, `hansa/cli.py::TOPICS` (and its page under `docs/`)
+- to let a command stay root on a Linux desk: `hansa/cli.py::main`, `hansa/cli.py::_as_desk_account`
 
 ## Traps
 
-- A test caps the card's size (`test_the_card_is_no_larger_than_its_limit`); details go to a page under `docs/` with a `More: hansa help TOPIC` pointer. If the card and a page state the same fact, change both.
-- No topic name may equal or prefix a command, a lane subcommand or an explain target; a test holds it.
-- A hidden command is refused when it is called from a Claude Code session's shell; a new one needs its caller in `HIDDEN_COMMANDS`.
-- On a Linux server whose desk belongs to an ordinary account, a command run as root runs itself again as that account (`hansa/cli.py::_as_desk_account`, through `hansa/account.py::switch`), except the commands `hansa/cli.py::main` lists before that call. A new command that must stay root, or reads its own account's files, joins that list.
+- A test caps the card's size (`test_the_card_is_no_larger_than_its_limit`), and another wants every topic named in it; details go to `docs/` behind `More: hansa help TOPIC`.
+- No topic name may equal a command, a lane subcommand or an explain target, their plural, or a prefix of one.
+- A hidden command, but the session's own hooks (`hansa/cli.py::HOOK_COMMANDS`), is refused when called from a Claude Code session's shell; a new one is listed in `HIDDEN_COMMANDS` with who runs it.
+- As root on a Linux desk owned by an ordinary account, a command reruns as that account (`hansa/cli.py::_as_desk_account`), root reading a `--file` and handing its text over; except `hansa bench run` and those `main` lists before that call.
 
 ## Parts of the file
 
-- `CARD` to `no_publish_with_options`: help topics and command roles, desk and repository setup, the coordinator's permission rules.
-- `_file_problem` to `cmd_diff`: task input, init and example, queuing, and the status, desk, task and diff commands.
-- `GIT_READS` to `_mergeable`: the Git commands a review may run, and whether a task may merge.
-- `cmd_retry` to `_lane_reaches`: retry, follow-up, cancel, close and verify, and which lane reaches a change.
-- `_stop_release` to `cmd_release`: release answers and stops, pause and wait, to-dos, goals, decisions, changelog and release requests.
-- `cmd_notify` to `cmd_ping`: session and turn notifications, explain, cost and the provider ping.
-- `LOCK_WAIT` to `cmd_web`: the server's start and lock, its loop, and up, menu, doctor and web.
-- `cmd_coordinator` to `_bring`: the coordinator's start with its rules, helpers, mod and card, and its records.
-- `LANE_FIELDS` to `_lane_try_log`: lanes and targets, their worktrees, and lane tries.
-- `cmd_concurrency` to `cmd_notes`: concurrency, hidden paths, the free space and memory floors, gaps and notes.
-- `see_more` to `cmd_help`: the help index, sections taken from the pages and links rewritten for the terminal.
-- `_split_claude_args` to `main`: the parsers, the arguments handed on to Claude Code, the desk's account and the dispatch.
+- `CARD` to `acting_role`: help topics and command groups, hidden commands, and who ran a command.
+- `answer_lane_refused` to `make_lane_repo`: making a desk and a lane's first repository and base.
+- `desk_spellings` to `no_publish_with_options`: the coordinator's permission and deny rules.
+- `_file_problem` to `cmd_diff`: `--file` text, init, example, add, status, desks, show and diff.
+- `GIT_READS` to `_mergeable`: `hansa git` and its refusals, `hansa merge` and what must hold first.
+- `cmd_retry` to `_lane_reaches`: retry, cancel, close, verify, and which lane reaches a change.
+- `_stop_release` to `cmd_release`: release stops and answers, pause, wait, to-dos, goals, decisions, changelog, releases.
+- `cmd_notify` to `cmd_ping`: notify, turn hook, launcher, follower, explain, cost, ping.
+- `LOCK_WAIT` to `cmd_web`: the server's lock, host and loop, and up, menu, doctor and web.
+- `cmd_coordinator` to `_bring`: the coordinator's start, rules, helpers, mod, card and records.
+- `LANE_FIELDS` to `_lane_try_log`: saving settings, lanes, targets, worktrees, lane tries.
+- `cmd_concurrency` to `cmd_notes`: concurrency, hidden paths, the floors, gaps and notes.
+- `see_more` to `cmd_help`: the help index, topics taken from the pages, links made for the terminal.
+- `_split_claude_args` to `main`: parsers, claude's arguments, `--version`, the desk's account, dispatch.
 
 ## Documentation
 
