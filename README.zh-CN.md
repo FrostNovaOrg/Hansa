@@ -1,6 +1,6 @@
 # Hansa Agents
 
-[![测试](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml) ![状态：alpha 0.5.0a1](https://img.shields.io/badge/status-alpha%200.5.0a1-orange) ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue) [![许可证：MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![测试](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml) ![状态：alpha](https://img.shields.io/badge/status-alpha-orange) ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue) [![许可证：MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [English](README.md)
 
@@ -39,7 +39,7 @@ Hansa 本身就是用 Hansa 开发的。下面的数字来自一个工作台截�
 | | 编辑器里的助手 | 单个终端智能体 | 托管智能体服务 | Hansa |
 |---|---|---|---|---|
 | **运行位置** | 你的电脑，编辑器内 | 你的电脑，单个终端会话 | 服务商的服务器 | 一台由你掌控、常开着的机器 |
-| **平时谁推进工作** | 你，逐处修改 | 你，一轮轮发指令 | 服务商的调度器，按排队的任务推进 | 协调员排任务，工作智能体在后台跑 |
+| **平时谁推进工作** | 你，一次次提需求 | 你，一轮轮发指令 | 服务商的调度器，按排队的任务推进 | 协调员排任务，工作智能体在后台跑 |
 | **改动合入前的检查** | 你在编辑器里看每处改动 | 由你或让它跑命令检查 | 仓库的自动测试与合并请求审查 | Hansa 自己跑工作线的测试，改代码的另派智能体核验 |
 | **发布怎么出去** | 你自己推送或部署 | 你自己发布，或批准它执行命令 | 走你仓库的合并与部署流程 | 合并后停下，等你点头或走事先批准的目标才发布 |
 | **初次准备** | 装好编辑器插件并登录 | 装一个命令行工具并登录 | 在网页登录并连上代码库 | 常开机器、命令行工具、SSH，并建好工作台 |
@@ -49,8 +49,9 @@ Hansa 本身就是用 Hansa 开发的。下面的数字来自一个工作台截�
 **首先是管产品、但不写代码的人**：创业者、工作室老板、产品负责人。你只和一个智能体打交道，叫作**协调员**：不清楚的地方它会问你，也会提改进建议，再把你的想法拆成一件件任务。平时你能得到：
 
 - 协调员替你管项目：目标按你的原话记下，决定记着理由和拍板的人，任务和待办归在各自目标下，网页列出进展、缺失证据、花费和轮次，新开的会话也能从这些记录接着干（[目标与产品决定（英文）](docs/tasks.md#goals-and-product-decisions)）；
-- 一个网页，看得到正在做的事、花了多少钱，以及等你点头（或走事先批准的目标）的发布；
+- 一个网页，看得到正在做的事、等你处理的事，以及这些工作花了多少钱；
 - 发到手机或团队群里的提醒（Bark、ntfy、Telegram、Slack、Discord、企业微信、钉钉、飞书等，见[推送服务](docs/zh-CN/push-services.md)）；
+- 审批：发布要等你点头，或者用你事先批准的发布目标；
 - 一台机器管几个产品：每个产品一个**工作台**（放着团队设置、任务和记录的文件夹），可以无人值守地连续运转几周。
 
 **其次是开发者**：活多到一个智能体会话忙不过来的人。

@@ -1,6 +1,6 @@
 # Hansa Agents
 
-[![Tests](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml) ![Status: alpha 0.5.0a1](https://img.shields.io/badge/status-alpha%200.5.0a1-orange) ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Tests](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/FrostNovaOrg/Hansa/actions/workflows/tests.yml) ![Status: alpha](https://img.shields.io/badge/status-alpha-orange) ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [简体中文](README.zh-CN.md)
 
@@ -43,7 +43,7 @@ With a subscription, your bill is the subscription fee; the cost per merged chan
 | | Editor assistant | Single terminal agent | Hosted agent service | Hansa |
 |---|---|---|---|---|
 | **Where it runs** | Your computer, inside your editor | Your computer, in one shell session | The provider's servers | An always-on machine you control |
-| **Who drives work hour to hour** | You, edit by edit | You, turn by turn | The service's runner, from queued tasks | The coordinator queues tasks; workers run in the background |
+| **Who drives work hour to hour** | You, request by request | You, turn by turn | The service's runner, from queued tasks | The coordinator queues tasks; workers run in the background |
 | **Check before a change lands** | You review diffs in the editor | Commands you run or ask for | Repository CI and pull-request review | Hansa runs the lane's tests itself; a second worker checks code changes |
 | **How a release goes out** | You push or deploy | You push or deploy, or approve a command | Your repository's merge and deploy flow | Merges and stops; releases only on your yes or a pre-approved target |
 | **Initial setup** | Install an editor plug-in and sign in | Install one CLI and sign in | Sign in on the web and connect a repository | Always-on machine, command-line tools, SSH and a desk |
@@ -55,10 +55,11 @@ agent, the **coordinator**, which asks when something is unclear, suggests impro
 tasks. Day to day you get:
 
 - the project run for you ([Goals and product decisions](docs/tasks.md#goals-and-product-decisions)): goals in your
-  words, decisions with their reason and author, tasks and to-dos under each goal, and a page of progress, missing
-  evidence, cost and rounds that a fresh session picks up from;
-- a web page showing work under way, what the work has cost, and releases waiting for your yes (or a target you approved in advance);
+  words, decisions with their reason and author, tasks and to-dos under each goal; per goal, the page shows progress,
+  missing evidence, cost and rounds; a fresh session picks up from these records;
+- a web page that shows the work under way, what waits for you, and what the work has cost;
 - alerts on your phone or in team chat (Bark, ntfy, Telegram, Slack, Discord, WeCom, DingTalk, Feishu and more: [Push services](docs/push-services.md));
+- approvals: releases wait for your yes, or for a target you approved in advance;
 - several products on one machine: one **desk** (a folder holding a team's settings, tasks and history) per product, running for weeks with nobody watching.
 
 **Second, developers** with more work than one agent session can handle.
