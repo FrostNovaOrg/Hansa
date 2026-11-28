@@ -53,7 +53,6 @@ HOME_WRITE = (".gemini/antigravity-cli", "Library/Application Support/antigravit
 DEFAULT_CA_FILE = "/etc/ssl/cert.pem"
 PRINT_TIMEOUT = "86400s"  # agy's own limit on a run; hansa's ceilings stop it sooner
 DEFAULT_MAX_TURNS = 300  # hansa always gives --max-turns; its own default
-MAX_REPORT_CHARS = 40_000 - 1  # hansa/views.py's REPORT_CHARS includes the final newline
 POLL = 0.2  # seconds between looks at agy's output, while it writes nothing new
 LOOK = 2  # seconds between looks at what runs below srt, as the Codex shim looks
 STOP_GRACE = 3  # seconds between SIGTERM and SIGKILL; hansa waits 10 after its SIGTERM (agy itself ends in 0.4)
@@ -657,9 +656,6 @@ def forget_conversation(home: str, cid: str) -> str:
 
 def answer(subtype: str, result: str, sid: str, turns: int = 0, model: str = "", usage=None, **extra) -> dict:
     """Claude Code's answer, as the Codex shim builds it."""
-    if len(result) > MAX_REPORT_CHARS:
-        note = "\n\n[Report truncated.]"
-        result = result[:MAX_REPORT_CHARS - len(note)] + note
     u = {model: usage} if usage else {}
     return {"type": "result", "subtype": subtype, "is_error": subtype != "success", "result": result,
             "num_turns": turns, "session_id": sid, "usage": u, "modelUsage": u, "total_cost_usd": 0,

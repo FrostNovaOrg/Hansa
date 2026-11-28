@@ -156,6 +156,29 @@ class AntigravityAdapterTest(DeskCase):
         self.assertEqual(shown.partition("report:\n")[2].partition("\n")[0], "  Created [c.txt](c.txt).")
         self.assertIn(f"usage {MODEL}: in 11,250 · out 217 · cache read 6,865 · cache write 0", shown)
 
+    def test_a_long_worker_answer_is_saved_and_shown_whole(self):
+        start, end = "报告开始\n", "\n报告结束"
+        report = start + "x" * (100_000 - len(start) - len(end)) + end
+        self.save()
+        self.fake_says(self.made("long-response.jsonl", {"event": "result", "result": {
+            "status": "SUCCESS", "response": report}}))
+        tid = self.desk.new_task("Add hello.txt", lane="a")
+        m = self.settle(Dispatcher(self.desk), tid)
+        self.ran_the_adapter()
+        self.assertEqual((m["state"], m["provider"]), ("done", "ag"), m)
+        folder = self.desk.tasks_dir / tid
+        answer = json.loads((folder / "run.json").read_text(encoding="utf-8"))["result"]
+        self.assertEqual(len(answer), 100_000)
+        self.assertEqual(answer, report)
+        self.assertEqual((folder / "result.md").read_text(encoding="utf-8"), report + "\n")
+        shown = self.hansa("show", tid)
+        self.assertIn(start, shown)
+        self.assertNotIn(end[1:], shown)
+        self.assertIn(f"hansa show {tid} --report", shown)
+        indented = "".join(f"  {line}\n" for line in report.splitlines())
+        self.assertIn("\nreport:\n" + indented, self.hansa("show", tid, "--full"))
+        self.assertEqual(self.hansa("show", tid, "--report"), report + "\n")
+
     def test_a_lane_without_localhost_fails_with_the_adapters_sentence_and_commits_nothing(self):
         if sys.platform != "darwin":
             self.skipTest("the adapter asks for localhost on macOS alone (local_binding_problem reads its own "

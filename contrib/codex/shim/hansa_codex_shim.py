@@ -42,7 +42,6 @@ DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_EFFORT = "high"
 EFFORT_VALUES = ("low", "medium", "high", "xhigh", "max")  # the values hansa passes with --effort
 DEFAULT_MAX_TURNS = 300  # hansa always gives --max-turns; its own default
-MAX_REPORT_CHARS = 40_000 - 1  # hansa/views.py's REPORT_CHARS includes the final newline
 SETTINGS = ("HANSA_CODEX_BIN", "HANSA_CODEX_HOME", "HANSA_CODEX_MODEL", "HANSA_CODEX_EFFORT", "HANSA_CODEX_LOGS",
             "HANSA_CODEX_SRT", "HANSA_REAL_CLAUDE", "HANSA_CODEX_CA_FILE", "HANSA_CODEX_WEB_SEARCH",
             "HANSA_CODEX_DISABLE")
@@ -900,9 +899,6 @@ def error_info(ev, depth: int = 0):
 
 
 def answer(subtype: str, result: str, sid: str, turns: int = 0, model: str = "", usage=None, **extra) -> dict:
-    if len(result) > MAX_REPORT_CHARS:
-        note = "\n\n[Report truncated.]"
-        result = result[:MAX_REPORT_CHARS - len(note)] + note
     u = {model: usage} if usage else {}
     return {"type": "result", "subtype": subtype, "is_error": subtype != "success", "result": result,
             "num_turns": turns, "session_id": sid, "usage": u, "modelUsage": u, "total_cost_usd": 0,

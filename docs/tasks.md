@@ -418,7 +418,9 @@ Carriage returns split progress updates into lines. The preview strips terminal
 sequences and shows remaining control characters as visible escapes.
 The terminal report in `hansa show ID` keeps line breaks and tabs and shows
 other control characters as visible escapes so they cannot affect the display.
-Use `hansa show ID --report` to read the whole saved report.
+hansa saves the full report from the worker's answer, with keys removed. `hansa show ID` previews
+up to 400 lines and 40,000 characters of report text. Use `hansa show ID --report`
+for the whole saved report or `hansa show ID --full` for the full task view.
 `hansa show ID --check-log` and `hansa show ID --merge-check-log` print the saved output with keys removed.
 For large logs, hansa keeps about 2 MiB from each end and adds a line saying how many bytes it left out.
 For setups and checks, a command killed by a signal exits with 128 plus the signal number on both Linux
@@ -895,7 +897,7 @@ earlier task's last commit; the earlier task becomes replaced. Its title keeps t
 task's own title whole, followed by ` (retry of ID)`, naming only the immediately
 earlier task; another follow-up replaces that suffix. The follow-up's worker gets the
 original task, one line per earlier round (its id, how it ended, the start of
-its note), this round's note, the previous report and the standing
+its note), this round's note, the last 6,000 characters of the previous report and the standing
 verification's report, with its verdict. Earlier notes are not carried in its text, so
 what still holds of them is said again in the new note. Each round's note is
 kept on its own beside its task, as `note.md` in the task's folder (keys

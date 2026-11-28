@@ -124,9 +124,9 @@ or SIGHUP (hansa's ceiling, or a cancel) the adapter sends SIGTERM to srt's grou
 srt by parent (so commands codex put in groups of their own go too), and SIGKILL three seconds later, within
 hansa's ten-second stop grace and five-second sweep grace. The adapter then drains Codex's events and writes a
 JSON answer on stdout with the last message, turns and latest `turn.completed` usage, keeping exit 128 + signal.
-hansa reads that answer from
-`run.json` in `finish`: `show` keeps the message and turns, and `cost` counts the tokens. The task still fails at
-the time ceiling, or stays cancelled on request. Before any message, counted item or usage, there is no answer.
+hansa reads that answer from `run.json` in `finish`, saves the full message in the report, and records the turns
+and usage. Read the whole report with `hansa show ID --report`. The task still fails at the time ceiling, or
+stays cancelled on request. Before any message, counted item or usage, there is no answer.
 If the adapter is killed outright, a watchdog in a session of its own does the same cleanup.
 A run killed by a signal the adapter did not send (the out-of-memory killer, say) gets no answer and exits
 128 + n, as a killed claude does, so hansa runs it again.

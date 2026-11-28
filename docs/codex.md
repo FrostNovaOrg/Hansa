@@ -76,8 +76,9 @@ the adapter's former `logs/` folder, or the folder previously selected by
 The adapter uses temporary output for worker runs and provider checks. Standard
 output and error use unnamed, mode 600 regular files, closed when the adapter
 exits. The report comes from the latest nonempty completed agent message in
-Codex's JSON event stream. The report and its final newline fit in the
-40,000-character display limit, with a short note when the adapter cuts it.
+Codex's JSON event stream. The adapter passes the full report to hansa,
+including the message it keeps at a ceiling or on cancellation. Use
+`hansa show ID --report` to read the whole saved report.
 On a failed turn the adapter keeps the failure diagnostic, using standard
 error when needed. An error identifying an unknown model rests the provider
 until the model is corrected. A generic HTTP 404 fails the task with Codex's
