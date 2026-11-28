@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hansa</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3.5' fill='%23365fc9'/%3E%3Cpath d='M4 3h2v4h4V3h2v10h-2V9H6v4H4z' fill='%23fff'/%3E%3C/svg%3E">
 <style>
 :root { color-scheme:light; --bg:#f8f9fb; --fg:#20232c; --muted:#626878; --line:#e1e4eb; --control-line:#b5bdcb; --card:#fff; --surface:#f0f2f6; --input:#fcfcfd; --accent:#365fc9; --link:#365fc9; --tint:#edf2ff; --warn:#875800; --bad:#b3261e; --ok:#236d47; --warn-bg:#fff7e6; --bad-bg:#fff1f0; --ok-bg:#edf8f1; --shadow:0 2px 8px #18223b04; --header-height:64px; }
 @media (prefers-color-scheme: dark) { :root { color-scheme:dark; --bg:#101114; --fg:#f0f1f4; --muted:#a6aab7; --line:#2e313b; --control-line:#555d70; --card:#191b21; --surface:#22252d; --input:#121419; --accent:#4267cc; --link:#abc4ff; --tint:#222e49; --warn:#e6bd77; --bad:#ffa59e; --ok:#8cd6ad; --warn-bg:#2e2619; --bad-bg:#302024; --ok-bg:#1a2b23; --shadow:0 2px 8px #00000012; } }
@@ -11,14 +12,15 @@
 body { margin:0; font:14px/1.6 system-ui,-apple-system,"PingFang SC","Noto Sans CJK SC",sans-serif; background:var(--bg); color:var(--fg); }
 /* Long commands and paths stay inside the page. */
 body, td, label, code, .mono { overflow-wrap:anywhere; }
-header { display:grid; grid-template-columns:minmax(90px,160px) minmax(0,max-content) minmax(100px,1fr) auto auto; gap:20px; align-items:center; padding:12px 24px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:5; }
+header { display:grid; grid-template-columns:minmax(90px,160px) minmax(0,max-content) minmax(100px,1fr) auto auto; gap:12px; align-items:center; padding:12px 24px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:5; }
 #title { display:flex; align-items:center; gap:9px; min-width:0; font-size:15px; letter-spacing:-.3px; white-space:nowrap; }
 .brand-mark { display:grid; place-items:center; flex:none; width:27px; height:27px; border-radius:8px; background:var(--fg); color:var(--card); font-size:15px; font-weight:700; }
 .brand-label { display:flex; flex-direction:column; min-width:0; line-height:1.3; }
 .brand-caption { color:var(--muted); font-size:12px; font-weight:400; overflow:hidden; text-overflow:ellipsis; }
 nav { display:flex; gap:4px; }
 #tabs { min-width:0; max-width:100%; overflow-x:auto; padding:3px; background:var(--surface); border:1px solid var(--line); border-radius:9px; }
-#tabs button { flex:none; white-space:nowrap; }
+/* the eight tabs fit beside the title and the state at 1280 pixels, in English as in Chinese */
+#tabs button { flex:none; white-space:nowrap; padding:6px 8px; gap:6px; }
 nav button { display:flex; gap:7px; align-items:center; border:1px solid transparent; background:none; padding:6px 11px; border-radius:6px; color:var(--muted); }
 nav button.on { background:var(--card); border-color:var(--line); color:var(--fg); font-weight:600; box-shadow:var(--shadow); }
 #state { display:flex; align-items:center; gap:7px; min-width:0; height:30px; font-size:12px; }
@@ -495,13 +497,14 @@ dialog.picture-view p.picture-missing { position:absolute; inset:0; display:flex
 .timeline-axis { height:24px; background:none; }
 .timeline-ends { display:flex; justify-content:space-between; gap:8px; font-size:11px; color:var(--muted); }
 .timeline-segment, button.timeline-segment { position:absolute; top:5px; height:22px; min-height:0; min-width:3px; max-width:100%; margin:0; padding:0; border:0; border-radius:3px; background:var(--segment); color:var(--card); overflow:hidden; font-size:10px; white-space:nowrap; text-overflow:ellipsis; text-decoration:none; display:block; }
+.timeline-label { position:relative; z-index:1; display:inline-block; vertical-align:top; padding:0 4px; line-height:22px; font-weight:600; visibility:hidden; }
+.timeline-segment[data-label-fits] .timeline-label { visibility:visible; }
 .timeline-segment:hover, button.timeline-segment:hover { background:var(--segment); outline:2px solid var(--fg); outline-offset:1px; }
 .timeline-running::after { content:""; position:absolute; inset:0; background:linear-gradient(90deg,transparent 50%,var(--card)); opacity:.65; border-right:2px dashed var(--fg); }
 .timeline-inspector { margin-top:12px; font-size:12px; white-space:pre-line; }
 @media (max-width:640px) {
   .timeline-row { grid-template-columns:48px minmax(0,1fr); gap:5px; }
   .timeline-hour:not([data-mobile="true"]) { font-size:0; }
-  .timeline-segment, button.timeline-segment { font-size:0; }
 }
 @media (prefers-reduced-motion:reduce) {
   *, *::before, *::after { transition:none !important; animation:none !important; scroll-behavior:auto !important; }
@@ -790,11 +793,11 @@ const T = ZH ? {
   releaseStopNote:"发布完成后，叫停会停止仍在运行的监测，发布仍记为完成；监测记录由谁停止及原因，重启后台也不会再次启动。叫停：还没开始的直接关掉；在运行的，命令的整个进程组先收到 TERM，30 秒后还在运行的收到 KILL（它启动后离开进程组的也一样），到那时的输出留着；命令已经结束的，按它的退出码记为完成或失败。发布中途停止可能使服务处于部分更新状态：要紧的话，发布命令要处理 TERM（做完或撤回手上那一步）",
   releasesWithoutAsking:"每个发布目标单独勾。工作线的仓库或基础分支、发布目标的命令或它用到的仓库外文件、监测命令（--watch）、它要跟在哪个发布目标之后或它的运行方式（fixed），只要有一样变了，这个勾就失效：手动提的发布会等你点头，合并后自动跑的要等你重新勾上。",
   releaseForbidden:"禁词（每行一个词、短语或 re:Python 正则表达式，不分大小写；每项最多 200 字符，正则必须能编译且不能匹配空字符串；在发布命令和发布目标的监测命令（--watch）里，以及要发出去的提交的说明、作者和提交者的名字与邮箱、新增或改动的文件名和新增的行里查，查到就拒绝发布。只在一行之内匹配：被换行拆开的短语查不到；只查能按 UTF-8 读的文字：UTF-16 之类的文件查不到）",
-  releaseForbiddenExcept:"按 lane 豁免禁词（从上面的列表选择禁词；lane 用空格或逗号分隔；不影响邮箱规则）",
-  forbiddenEntry:"禁词", forbiddenLanes:"豁免的 lane", addForbiddenException:"添加豁免",
+  releaseForbiddenExcept:"按工作线豁免禁词（从上面的列表选择禁词；工作线用空格或逗号分隔；不影响邮箱规则）",
+  forbiddenEntry:"禁词", forbiddenLanes:"豁免的工作线", addForbiddenException:"添加豁免",
   forbiddenEntryUnmatched:"不匹配任何项：此禁词不在禁词列表上", forbiddenLaneUnmatched:"不匹配任何项：此工作线不在工作台上", exceptionLapsed:"这条豁免不再生效，此工作线又会查这个禁词",
   exceptionSaveAgain:"重新保存", exceptionSaveAgainPending:"保存设置时会记下此工作线现在的仓库和基础分支，豁免随之重新生效",
-  forbiddenRemove:(entry, n) => `移除 ${entry} 时，其 ${n} 项 lane 豁免也会移除`,
+  forbiddenRemove:(entry, n) => `移除 ${entry} 时，其 ${n} 项工作线豁免也会移除`,
   releaseMailboxes:"新增行中的邮箱必须使用保留示例域名或列入允许名单（合并和发布时检查；默认关闭）",
   releaseMailboxAllow:"邮箱允许名单（每行一项，忽略大小写）：完整邮箱地址允许该地址；@域名允许该域名及其子域名",
   f_release:"发布命令", f_release_files:"发布文件（release_files）",
@@ -1060,7 +1063,7 @@ Object.assign(T, ZH ? {
   historyKeySet:"已设置（密钥不显示）", historyKeyCleared:"已清除（密钥不显示）",
   providerName:"服务商名称", priceName:"模型名称", baseModel:"模型（空＝用服务商的）",
   helpersModel:"助手的模型（空＝协调员的模型）",
-  helpersModelHint:"侦察员、审阅员与操作员三个助手所用的模型，从协调员下次启动起生效。协调员可在某一次调用时另选模型；这项设置只有你能改。",
+  helpersModelHint:"调研助手、复核助手与操作助手所用的模型，从协调员下次启动起生效。协调员可在某一次调用时另选模型；这项设置只有你能改。",
   helpersEffort:"助手的思考强度", helpersEffortDefault:"各助手原有的思考强度",
   helpersEffortHint:"为三个助手统一设置思考强度，从协调员下次启动起生效。这项设置只有你能改。",
   cooldown:"额度用完后休息（分钟）", contextTitle:"上下文压缩", compactHint:"范围 100,000–1,000,000 token。详细生效方式见说明。",
@@ -2223,6 +2226,16 @@ function timelineSection() {
   }
   return timelinePanel;
 }
+// A block's id shows only when the whole id fits its width; it is measured again whenever a lane's track changes
+// size (the window, the tab shown), and the measuring changes only whether it is seen, never a size.
+const timelineLabels = new WeakMap();
+function fitTimelineLabels(track) {
+  const labels = timelineLabels.get(track) || [];
+  const fits = labels.map(([button, id]) => id.offsetWidth > 0 && id.offsetWidth <= button.clientWidth);
+  labels.forEach(([button], i) => fits[i] ? button.setAttribute("data-label-fits", "") : button.removeAttribute("data-label-fits"));
+}
+const timelineFit = typeof ResizeObserver !== "undefined"
+  ? new ResizeObserver(entries => entries.forEach(entry => fitTimelineLabels(entry.target))) : null;
 function renderTimeline(report) {
   const root = timelineSection(), span = report.end - report.start;
   const restoreFocus = keepStatusFocus(root);
@@ -2241,8 +2254,10 @@ function renderTimeline(report) {
       h("span", {class:"timeline-hour-label"}, hour(t))));
   }
   const inspector = h("div", {class:"timeline-inspector", role:"status", "aria-live":"polite"});
+  timelineFit?.disconnect();
   const rows = report.lanes.map(row => {
-    const track = h("div", {class:"timeline-track"}), levels = [];
+    const track = h("div", {class:"timeline-track"}), levels = [], labels = [];
+    timelineLabels.set(track, labels); timelineFit?.observe(track);
     // Hour lines share the axis's positions; they do not add labels to each lane.
     for (let t = firstHour; t < report.end; t += 3600)
       track.append(h("span", {class:"timeline-grid", style:`position:absolute;top:0;bottom:0;border-left:1px solid var(--line);left:${(t - report.start) / span * 100}%;`}));
@@ -2257,7 +2272,11 @@ function renderTimeline(report) {
         T.timelineMinutes(item.minutes), item.could_not_run ? T.timeline_could_not_run : result].join(" · ");
       const button = item.tasks.length ? taskLink(item.tasks[0].id) : h("button", {type:"button"});
       button.className = `timeline-segment timeline-${item.kind}${item.failed ? " timeline-failed" : ""}${item.running ? " timeline-running" : ""}`;
-      button.textContent = "";
+      // A task's block holds its id, shown only where the whole id fits (fitTimelineLabels); the name stays aria-label.
+      if (item.tasks.length) {
+        const id = h("span", {class:"timeline-label", "aria-hidden":"true"}, item.tasks[0].id);
+        button.replaceChildren(id); labels.push([button, id]);
+      } else button.textContent = "";
       button.setAttribute("title", label); button.setAttribute("aria-label", label);
       button.setAttribute("data-timeline-kind", item.kind);
       button.setAttribute("data-status-focus", JSON.stringify(["timeline", row.lane, item.kind, item.started, item.release?.id, item.tasks.map(task => task.id)]));
@@ -2373,6 +2392,12 @@ function loadStatus(force = false) {
     statusFailures++; pollNotice(true); throw e;
   }).finally(() => { statusFlight = null; scheduleStatusPoll(); });
   return statusFlight;
+}
+// The last Ping in Status's providers table: the state, then what the provider answered; an answer that is only the
+// state's own word (OK) is not said twice.
+function pingAnswer(check) {
+  const word = check.ok ? "OK" : "✗", detail = fieldText(check, "detail");
+  return check.ok && /^\s*ok[.!]?\s*$/i.test(detail || "") ? word : `${word} ${detail}`;
 }
 async function renderStatus(force) {
   // Status offers Ping and top-ups before Settings is opened. Read the existing settings reply for the rule,
@@ -2490,7 +2515,7 @@ async function renderStatus(force) {
       p.model + (p.effort ? " · " + p.effort : ""),
       p.problem ? statusPill(fieldText(p, "problem"), "warn", "error") : !p.check ? statusPill(T.notChecked, "muted", "pending")
         : p.check.ok ? statusPill(T.ready, "ok") : statusPill(T.checkFailed, "warn", "error"),
-      p.check ? h("span", {class: p.check.ok ? "ok" : "bad"}, `${p.check.ok ? "OK" : "✗"} ${fieldText(p.check, "detail")} (${when(p.check.at)})`) : "",
+      p.check ? h("span", {class: p.check.ok ? "ok" : "bad"}, `${pingAnswer(p.check)} (${when(p.check.at)})`) : "",
       checkButton(p.name, () => loadStatus(true))])) : emptyState(T.noProviders, T.noProvidersNote, "providers")),
     dashboardPanel(T.events, "status", Math.min(ev.length, 20), events.status === "rejected"
       ? h("div", {class:"bad", role:"alert"}, String(events.reason.message || events.reason))

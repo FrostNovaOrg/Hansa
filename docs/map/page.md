@@ -45,7 +45,7 @@ None of its own: saves go through [desk](desk.md) (settings, keys, pause), `aler
 ## Parts of the file
 
 - `head` to `main`: the document, styles, header controls and tab containers.
-- `pagePath` to `T`: directory, choices, token, tabs and translations.
+- `pathname` to `T`: directory, choices, token, tabs and translations.
 - `EFFORTS` to `headerMenuButton`: elements, the API call, tab switching, the header's summary and menus.
 - `taskStepTime` to `clearLine`: the task panel, pictures, hansa's sentences in Chinese, waiting reasons, events, the coordinator's mod and daily-clear lines.
 - `FLOW_STEPS` to `checkButton`: the Status tab (strip, lanes, polling, render, waiting to-dos and top-ups, releases, Ping), and Work and cost's timeline.

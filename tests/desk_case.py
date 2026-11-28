@@ -4967,6 +4967,16 @@ else if (ask === "timeline") (async () => {
     }
   };
   walk(root, el => { if (el.attrs["data-timeline-kind"]) segments.push(el); });
+  // No layout here: give each task block's id a width of 36 and the blocks of a lane 60 and 30 in turn, then measure
+  // as the page does when a lane's track changes size.
+  for (const track of descendants(root, "div").filter(el => el.className === "timeline-track")) {
+    descendants(track, "button").filter(el => el.attrs["data-timeline-kind"]).forEach((el, i) => {
+      if (el.kids[0] instanceof El) el.kids[0].offsetWidth = 36;
+      el.clientWidth = i % 2 ? 30 : 60;
+    });
+    ctx.timelineProbe = track; run("fitTimelineLabels(timelineProbe)");
+  }
+  const fits = segments.map(el => "data-label-fits" in el.attrs);
   const inspector = descendants(root, "div").find(el => el.className === "timeline-inspector");
   const interactions = [];
   for (const segment of segments) {
@@ -4996,7 +5006,8 @@ else if (ask === "timeline") (async () => {
     reopenGets, staleReopenGets:apiGets.filter(p => p === "/api/timeline").length,
     rows:descendants(root, "div").filter(el => el.attrs["data-timeline-lane"]).map(el => el.attrs["data-timeline-lane"]),
     segments:segments.map((el, i) => ({kind:el.attrs["data-timeline-kind"], tone:el.className, label:el.attrs.title,
-      text:el.textContent, aria:el.attrs["aria-label"], style:el.attrs.style, ...interactions[i]})),
+      text:el.textContent, aria:el.attrs["aria-label"], style:el.attrs.style, fits:fits[i],
+      idClass:el.kids[0] instanceof El ? el.kids[0].className : null, ...interactions[i]})),
     marks:descendants(root, "span").filter(el => el.className === "timeline-hour").map(el => el.textContent),
     hourMarks:descendants(root, "span").filter(el => el.className === "timeline-hour").map(el =>
       ({text:el.textContent, title:el.attrs.title, style:el.attrs.style, labelClass:el.kids[0].className})),

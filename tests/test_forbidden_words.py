@@ -147,9 +147,9 @@ class ForbiddenWordsTest(DeskCase):
         for language in ("en", "zh"):
             with self.subTest(language=language):
                 shown = self.forbidden_exception_page("exception-removal", settings, language)
-                self.assertIn("its 2 lane exceptions go with it" if language == "en" else "其 2 项 lane 豁免也会移除",
+                self.assertIn("its 2 lane exceptions go with it" if language == "en" else "其 2 项工作线豁免也会移除",
                               shown["notice"])
-                self.assertNotIn("its 1 lane exception goes with it" if language == "en" else "其 1 项 lane 豁免也会移除",
+                self.assertNotIn("its 1 lane exception goes with it" if language == "en" else "其 1 项工作线豁免也会移除",
                                  shown["notice"])
                 self.assertEqual(shown["posted"]["settings"]["release_forbidden"], ["kept"])
                 self.assertEqual(shown["posted"]["settings"]["release_forbidden_except"],
@@ -165,10 +165,10 @@ class ForbiddenWordsTest(DeskCase):
         for language in ("en", "zh"):
             with self.subTest(language=language):
                 shown = self.forbidden_exception_page("exception-edit-revert", settings, language)
-                self.assertIn("its 2 lane exceptions go with it" if language == "en" else "其 2 项 lane 豁免也会移除",
+                self.assertIn("its 2 lane exceptions go with it" if language == "en" else "其 2 项工作线豁免也会移除",
                               shown["duringNotice"])
                 self.assertEqual(shown["duringExceptions"], settings["release_forbidden_except"])
-                self.assertNotIn("its 2 lane exceptions" if language == "en" else "其 2 项 lane 豁免", shown["notice"])
+                self.assertNotIn("its 2 lane exceptions" if language == "en" else "其 2 项工作线豁免", shown["notice"])
                 self.assertEqual(shown["posted"]["settings"]["release_forbidden_except"],
                                  settings["release_forbidden_except"])
                 self.assertTrue(save_from_page(self.desk, shown["posted"])["ok"])
