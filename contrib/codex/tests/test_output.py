@@ -44,6 +44,33 @@ class Output(Scratch):
                 self.assertEqual((code, run["subtype"], run["api_error_status"]), (1, "error_during_execution", 503))
                 self.assertIn("503 Service Unavailable", run["result"])
 
+    def test_tools_only_error_ends_with_nine_recent_steps(self):
+        fixture = self.root / "tools-only.jsonl"
+        events = [{"type": "item.started", "item": {
+            "id": f"c{i}", "type": "command_execution", "command": f"echo {i}"}} for i in range(9)]
+        events += [{"type": "item.started", "item": {
+            "id": "last-command", "type": "command_execution", "command": "printf 'first\n" + "x" * 200 + "'"}},
+            {"type": "item.completed", "item": {"id": "last-command", "type": "command_execution", "exit_code": 0,
+                                               "aggregated_output": "unreported command output"}},
+            {"type": "item.completed", "item": {"id": "edit", "type": "file_change", "changes": [
+                {"path": "hello.txt", "kind": "add"}, {"path": "old.txt", "kind": "delete"}]}}]
+        failure = {"type": "turn.failed", "error": {"message": "The turn failed"}}
+        fixture.write_text("".join(json.dumps(event) + "\n" for event in [*events, failure]), encoding="utf-8")
+        run, code = self.run_worker(fixture)
+        self.assertEqual((code, run["subtype"], run["num_turns"]), (1, "error_during_execution", 11), self.err)
+        diagnostic, heading, steps = run["result"].partition("\n\nRecent tool steps\n")
+        self.assertIn("The turn failed", diagnostic)
+        self.assertTrue(heading)
+        lines = steps.splitlines()
+        self.assertEqual(lines[:-2], [f"- command: echo {i}" for i in range(2, 9)])
+        self.assertEqual(lines[-2], "- command: printf 'first " + "x" * 94 + "…")
+        self.assertEqual(lines[-1], "- file change: add hello.txt, delete old.txt")
+
+    def test_success_keeps_only_the_last_message_and_no_tail(self):
+        run, code = self.run_worker("many_items.jsonl")
+        self.assertEqual((code, run["subtype"], run["num_turns"]), (0, "success", 10), self.err)
+        self.assertEqual(run["result"], "Done step 9.")
+
     def test_long_agent_message_is_kept_whole_on_success_and_at_a_ceiling(self):
         fixture = self.root / "long-message.jsonl"
         end = "\nEnd of report."
@@ -57,8 +84,10 @@ class Output(Scratch):
             with self.subTest(max_turns=max_turns):
                 run, code = self.run_worker(fixture, argv=self.worker_argv(max_turns=max_turns))
                 self.assertEqual((code, run["subtype"]), expected, self.err)
-                self.assertEqual(len(run["result"]), 100_000)
-                self.assertEqual(run["result"], message)
+                expected_result = message
+                if max_turns == 1:
+                    expected_result += "\n\nRecent tool steps\n- command execution\n- command execution"
+                self.assertEqual(run["result"], expected_result)
 
     def test_old_report_entries_are_ignored(self):
         target = self.secret / "outside-worker-tmp.txt"

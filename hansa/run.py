@@ -503,8 +503,11 @@ def verdict_of_parts(parts: list[str], warnings: int = 0) -> str:
 
 def verdict_of_answer(run: dict, result: str, late=None) -> str:
     """A verification's verdict: from its answer (result, the text its run.json gives), or, when it went on after
-    a background notice (report_after_notices), from its report and what it wrote after. The Codex adapter's
-    warning lines (codex_warnings) after the answer are left out."""
+    a background notice (report_after_notices), from its report and what it wrote after. The adapters' tool
+    tail and Codex's warning lines are left out."""
+    tail = run.get("report_tail_lines")
+    if run.get("is_error") and isinstance(tail, int) and 1 < tail <= 10:
+        result = result.rsplit("\n", tail)[0]
     warned = run.get("codex_warnings")
     return verdict_of_parts([late[0], *late[1]] if late else [result], len(warned) if isinstance(warned, list) else 0)
 VERIFY_ALLOW = ["Bash(git checkout:*)", "Bash(git restore:*)"]
@@ -5931,6 +5934,14 @@ def refusal_reasons(home: Path, sid: str) -> dict:
     return out
 
 
+def run_diagnostic(run: dict) -> str:
+    """Read an adapter's failure diagnostic apart from its report, with the old result as a fallback."""
+    diagnostic = run.get("error_diagnostic")
+    if not isinstance(diagnostic, str):
+        diagnostic = run.get("result")
+    return diagnostic if isinstance(diagnostic, str) else ""
+
+
 def safety_stopped(run) -> bool:
     """Whether the provider's safety check stopped this run, from its result (the one place that decides it; see
     SAFETY_STOPS): asked before anything else reads a run's result, at every end (resume, wrap_up, finish)."""
@@ -5938,9 +5949,9 @@ def safety_stopped(run) -> bool:
         return False  # no result at all (killed, crashed): not this case
     if run.get("stop_reason") in SAFETY_STOPS:
         return True
-    said = run.get("result")
-    if run.get("is_error") is not True or not isinstance(said, str):
+    if run.get("is_error") is not True:
         return False
+    said = run_diagnostic(run)
     if SAFETY_NOTICE.match(said.strip()):
         return True
     return str(run.get("api_error_status")) == "400" and bool(SAFETY_400.match(said.strip()))
@@ -5958,7 +5969,7 @@ def unusable_reason(run: dict, err: str, subscription: bool = False, *, codex: b
     codex: the provider is of an adapter kind (ADAPTERS; the name is Codex's, the first). An adapter kind's 401/403
     and a subscription's expired OAuth token need a login rather than a new key."""
     status = run.get("api_error_status")
-    text = f"{run.get('result') or ''} {err}" if (run.get("is_error") or not run) else ""
+    text = f"{run_diagnostic(run)} {err}" if (run.get("is_error") or not run) else ""
     if subscription and LOST_LOGIN.search(text):  # before the 401: no key brings a subscription back
         return "login", "not logged in (Please run /login)"
     if status == 402 or CREDIT.search(text):
@@ -5997,7 +6008,7 @@ def network_reason(run: dict, err: str) -> str:
         return f"the provider was overloaded (HTTP {status})"
     if isinstance(status, int) and 500 <= status <= 599:
         return f"the provider had a server error (HTTP {status})"
-    m = NETWORK.search(str(run.get("result") or "") or err)
+    m = NETWORK.search(run_diagnostic(run) or err)
     if not m:
         return ""
     found = next(x for x in m.groups() if x)
@@ -6801,7 +6812,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
                 if state == "queued" else f"gave up after {TRIES} tries")
     elif kind in ("credit", "quota"):
         plan = kind == "credit" and why != CREDIT_LOW
-        until = rest(text=f"{run.get('result') or ''}\n{err}", plan=plan)
+        until = rest(text=f"{run_diagnostic(run)}\n{err}", plan=plan)
         if plan:
             why = "provider message " + credit_plan_text(desk.redact(why))
         counted = kind != "credit" and sum(a.get("kind") == "limit" for a in attempts) >= LIMIT_RETURNS
@@ -6875,7 +6886,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
         state, error = "queued", f"{lost}; queued again once, in a new conversation, without using a try"
     elif run.get("is_error") or run.get("subtype") not in ("success", None) or not run:
         state = "failed"
-        lines = (result or err).strip().splitlines()
+        lines = (run_diagnostic(run) or result or err).strip().splitlines()
         subtype = run.get("subtype") or "error"  # Claude Code says "success" of a run that ended on an error
         error = (f"{'error' if subtype == 'success' else subtype}: "
                  f"{lines[-1][:200] if lines else f'no output (exit {returncode})'}")
@@ -9784,7 +9795,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
         elif plan:
             detail = "provider message " + credit_plan_text(desk.redact(plan))
         else:
-            said =re.search(r'"message"\s*:\s*"([^"]{1,120})"', f"{run.get('result') or ''} {r.stderr}")
+            said = re.search(r'"message"\s*:\s*"([^"]{1,120})"', f"{run_diagnostic(run)} {r.stderr}")
             # the answer is redacted before the cut, which could split a key
             detail = model_text(p["model"], kind=p["kind"]) if kind == "model" else \
                 (why or desk.redact((run.get("result") or r.stderr or r.stdout or "no answer").strip())[:200]) + \
@@ -9836,7 +9847,7 @@ def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *
             clear_login_rests(desk, s, name)
         elif kind and not quota_probe:
             desk.set_provider_state(name, unreachable_since=0, unreachable_reason="")
-            rest_provider(desk, s, name, kind, plan or detail, f"{run.get('result') or ''}\n{r.stderr}", model=p["model"],
+            rest_provider(desk, s, name, kind, plan or detail, f"{run_diagnostic(run)}\n{r.stderr}", model=p["model"],
                           plan=bool(plan))
         desk.event("provider_checked", provider=name, ok=ok, detail=detail)
         if kind and not quota_probe:  # a failed automatic check changes nothing, so it tells nothing either

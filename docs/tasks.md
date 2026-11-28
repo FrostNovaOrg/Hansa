@@ -15,7 +15,8 @@ existing task, the refusal suggests its id without selecting it for you.
 Claude Code's session record wins; otherwise hansa reads `progress/<session-id>.json` in the provider's Claude
 home (`.hansa/claude-<provider>` for compatible, Codex and Antigravity providers): `{"replies": 3, "last": 1790000000, "note": "Checking tests."}`.
 `last` is epoch seconds. Missing, unreadable or malformed progress means no reply yet. Notes are redacted and
-cut to 160 characters. Codex counts commands and file changes as replies; Antigravity counts `agy`'s tool steps.
+cut to 160 characters. Codex counts commands and file changes as replies. Antigravity counts `agy`'s tool steps
+apart from `command_status` polls.
 
 ## Goals and product decisions
 
@@ -154,12 +155,10 @@ time ceiling, a line follows them: the last tool call the session record shows t
 or not it ended, and how many minutes before the stop it started (a Bash call's command on one line, cut
 to 300 characters; another tool's name and its file path or pattern). Many minutes there points to one
 long command, not a task too big. No line when the record holds no call or the provider keeps none.
-The optional Codex adapter keeps only its last message as the report at a ceiling or on cancellation, with
-its counted turns and the latest usage Codex reported in `turn.completed`; tokens without a usage event
-cannot be counted. The shim writes these in its stdout answer (`run.json`), which hansa reads at the run's end;
-Codex has no Claude Code session record to fall back to. Before any message, counted item or usage, it leaves
-no answer. See [the adapter](../contrib/codex/README.md). The [Antigravity adapter](antigravity.md) keeps
-what `agy` had written so far as the report, the same way.
+At a ceiling or on cancellation, the Codex and Antigravity adapters keep the messages written so far and add
+a short list of recent tool steps when available. The stdout answer (`run.json`) also holds the reply count
+and the usage the provider reported. hansa reads it at the run's end. Before any message, tool step or usage,
+a stop signal leaves no answer. See [Codex](codex.md#adapter-output) and [Antigravity](antigravity.md#how-it-runs).
 
 One Bash call of a task or verification worker may run as long as the lane's
 check may, plus 5 minutes, but never past the worker's own limit: hansa sets

@@ -52,7 +52,7 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 - `hansa/run.py::OUTPUT_MARGIN` to `hansa/run.py::publish`: log bounds, redaction and check hints.
 - `hansa/run.py::_CTL_KERN` to `hansa/run.py::sweep`: process lookup and cleanup.
 - `hansa/run.py::ready_worktree` to `hansa/run.py::wrap_up`: checkout, conflicts, setup, launch, continuations.
-- `hansa/run.py::holds_usage` to `hansa/run.py::interrupted_restart`: usage, error types, work carried into retries.
+- `hansa/run.py::holds_usage` to `hansa/run.py::interrupted_restart`: usage, failure diagnostics, retry work.
 - `hansa/run.py::BLOCKED_DIR` to `hansa/run.py::blocked_line`: blocked output, event cleanup and review.
 - `hansa/run.py::finish` to `hansa/run.py::keep_lost_run`: worker outcomes and lost-run records.
 - `hansa/run.py::start_check` to `hansa/run.py::killed_twice`: task checks, retries and verification requests.

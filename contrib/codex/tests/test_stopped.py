@@ -46,7 +46,8 @@ class Stopped(Scratch):
         self.assertNotIn(b"Traceback", err)
         self.assertTrue(out.strip(), "the requested stop must emit an answer")
         run = json.loads(out)
-        self.assertEqual(run["result"], "Checking the greeting.\nDetails on another line.")
+        self.assertEqual(run["result"], "Checking the greeting.\nDetails on another line.\n\n"
+                                       "Recent tool steps\n- command: cat README.md")
         self.assertEqual((run["num_turns"], run["subtype"]), (1, "error_during_execution"))
         self.assertEqual(run["codex_thread_id"], "progress-thread")
         self.assertEqual(hansa_run.usage_of(run), {shim.DEFAULT_MODEL: {
@@ -135,7 +136,9 @@ class Stopped(Scratch):
         self.assertEqual(p.returncode, 143)
         self.assertNotIn(b"Traceback", err)
         run = json.loads(out)
-        self.assertEqual((run["result"], run["num_turns"]), ("Real progress note.", 2))
+        self.assertEqual(run["num_turns"], 2)
+        self.assertEqual(run["result"], "Real progress note.\n\nRecent tool steps\n"
+                                       "- command: cat README.md\n- command: git diff")
         self.assertEqual(hansa_run.usage_of(run), {})
 
     def test_stop_before_codex_says_anything_leaves_no_answer(self):

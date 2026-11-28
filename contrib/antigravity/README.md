@@ -59,8 +59,16 @@ start srt without `CLAUDE_CODE_TMPDIR`, so `agy` gets srt's default there.) srt 
 `CLAUDE_CODE_TMPDIR` set to the run's folder and removes it again before `agy` starts.
 
 The run is stopped at hansa's turn ceiling and on a stop signal, with everything `agy` started; its stored
-conversation is deleted from the workers' home however it ended. hansa saves the full report text the adapter
-returns. Read it with `hansa show ID --report`.
+conversation is deleted from the workers' home however it ended. Each tool step counts once toward `--max-turns`
+and as a reply in `hansa status`, except `command_status` steps that poll a running command. Unrecognized tool
+kinds count too.
+
+A successful run keeps `agy`'s last message. The adapter uses `agy`'s combined response if it has no streamed
+message with text. A run stopped at a ceiling or cancelled keeps all messages it received. A run with refused
+actions keeps the refusal line and `agy`'s response, and an ordinary error keeps its diagnostic. An unsuccessful
+run with tool steps adds up to nine recent steps from events the adapter has already read, one shortened line
+each, newest last. A provider safety stop keeps its diagnostic alone. hansa saves the full report text the
+adapter returns. Read it with `hansa show ID --report`.
 
 ## How failures read
 

@@ -25,6 +25,21 @@ class ErrorMappings(Scratch):
                          ("result", "error_during_execution", True, self.sid))
         return run
 
+    def test_a_failed_turn_keeps_messages_and_tools_without_classifying_them(self):
+        fixture = self.root / "failed-turn.jsonl"
+        messages = ["Checking the page.", "The page says not logged in.", "The test failed."]
+        events = [{"type": "item.completed", "item": {"type": "agent_message", "text": m}} for m in messages]
+        events += [{"type": "item.started", "item": {
+            "id": "c", "type": "command_execution", "command": "rg 'Connection dropped' tests/"}},
+            {"type": "turn.failed", "error": {"message": "The fixture broke"}}]
+        fixture.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        run = self.failed_run(fixture)
+        diagnostic, *report = run["result"].split("\n\n")
+        self.assertIn("The fixture broke", diagnostic)
+        self.assertEqual(report, [*messages, "Recent tool steps\n- command: rg 'Connection dropped' tests/"])
+        self.assertEqual(hansa_run.unusable_reason(run, self.err, codex=True), ("", ""))
+        self.assertEqual(hansa_run.network_reason(run, self.err), "")
+
     def test_usage_limit_rests_until_the_reset(self):
         run = self.failed_run("usage_limit.jsonl")
         kind, why = hansa_run.unusable_reason(run, self.err)
@@ -196,6 +211,14 @@ class ProviderFailures(Scratch):
         if stderr:
             (logs / "run.err").write_text(stderr)
         return hansa_run.finish(self.desk, tid, code)
+
+    def test_failure_summary_uses_the_diagnostic_and_the_report_keeps_the_tail(self):
+        diagnostic = "Codex failed: the fixture broke"
+        report = diagnostic + "\n\nRecent tool steps\n- command: git status"
+        meta = self.finish_failure({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                                    "result": report, "error_diagnostic": diagnostic})
+        self.assertEqual((meta["state"], meta["error"]), ("failed", "error_during_execution: " + diagnostic))
+        self.assertEqual((self.desk.tasks_dir / meta["id"] / "result.md").read_text(), report + "\n")
 
     def test_codex_and_hansa_agree_on_failure_kinds(self):
         error = {"type": "result", "subtype": "error_during_execution", "is_error": True}

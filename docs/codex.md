@@ -75,12 +75,16 @@ the adapter's former `logs/` folder, or the folder previously selected by
 
 The adapter uses temporary output for worker runs and provider checks. Standard
 output and error use unnamed, mode 600 regular files, closed when the adapter
-exits. The report comes from the latest nonempty completed agent message in
-Codex's JSON event stream. The adapter passes the full report to hansa,
-including the message it keeps at a ceiling or on cancellation. Use
-`hansa show ID --report` to read the whole saved report.
-On a failed turn the adapter keeps the failure diagnostic, using standard
-error when needed. An error identifying an unknown model rests the provider
+exits. A successful run's report uses the latest nonempty completed agent
+message in Codex's JSON event stream. A run stopped at a ceiling or cancelled
+keeps all completed messages in order. A failed turn keeps the failure diagnostic,
+using standard error when needed, followed by the messages so far. With tool activity,
+these unsuccessful reports end with up to nine recent commands and file changes,
+one shortened line each, newest last. A provider safety stop keeps its diagnostic alone.
+Use `hansa show ID --report` to read the whole saved report.
+
+Each command execution and file change counts once toward the turn ceiling and as a
+reply in `hansa status`. An error identifying an unknown model rests the provider
 until the model is corrected. A generic HTTP 404 fails the task with Codex's
 diagnostic. Temporary srt settings are in the run's own folder and removed with it.
 

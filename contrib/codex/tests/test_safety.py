@@ -4,7 +4,7 @@ import json
 import time
 from pathlib import Path
 
-from .codexkit import Scratch, alive, hansa_run, shim
+from .codexkit import FIXTURES, Scratch, alive, hansa_run, shim
 from hansa.cli import init_desk
 
 RUNTEXT = "RUNTEXT-7f3a"  # in every message of the fixtures' runs: never in the shim's answer
@@ -53,6 +53,17 @@ class Runs(Scratch):
                 self.assertEqual(self.stopped(fixture)["result"],
                                  f"Codex: the provider's safety check stopped the run ({phrase})")
 
+    def test_a_safety_stop_keeps_its_diagnostic_without_recent_steps(self):
+        fixture = self.root / "safety-after-command.jsonl"
+        command = {"type": "item.started", "item": {
+            "id": "cmd-before-stop", "type": "command_execution", "command": "git status"}}
+        fixture.write_text(json.dumps(command) + "\n" + (FIXTURES / "safety_cyber.jsonl").read_text(),
+                           encoding="utf-8")
+        run = self.stopped(fixture)
+        self.assertEqual(run["num_turns"], 1)
+        self.assertNotIn("Recent tool steps", run["result"])
+        self.assertNotIn("git status", run["result"])
+
     def test_a_code_in_codex_error_info(self):
         for fixture, code in CODES.items():  # a task_complete event's error, an error event, turn.failed's error
             with self.subTest(fixture):
@@ -71,7 +82,7 @@ class Runs(Scratch):
         run, code = self.run_worker("error_code_other.jsonl")
         self.assertEqual(code, 1)
         self.assertIn("400 Bad Request", run["result"])
-        self.assertNotIn("Reading the scanner", run["result"])
+        self.assertEqual(run["result"].split("\n\n")[1:], [f"Reading the scanner. {RUNTEXT}"])
         self.assertNotIn("stop_reason", run)
         self.assertFalse(hansa_run.safety_stopped(run))
 

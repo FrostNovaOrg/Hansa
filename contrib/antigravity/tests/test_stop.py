@@ -18,10 +18,10 @@ def text(index, words):
                                                     "step_type": "agent_response", "text_delta": words}}
 
 
-def tool(index, state="ACTIVE", command="ls"):
+def tool(index, state="ACTIVE", command="ls", *, name="run_command"):
     return {"event": "step_update", "step_update": {
-        "conversation_id": CID, "step_index": index, "state": state, "step_type": "tool", "tool_name": "run_command",
-        "tool_info": {"name": "run_command", "parameters": {"CommandLine": command}}}}
+        "conversation_id": CID, "step_index": index, "state": state, "step_type": "tool", "tool_name": name,
+        "tool_info": {"name": name, "parameters": {"CommandLine": command}}}}
 
 
 INIT = {"event": "init", "conversation_id": CID, "init": {"model": "gemini-3.8-flash-low"}}
@@ -30,6 +30,37 @@ RUNNING = {"fake": "command", "line": "sleep 300 & echo $! > @@DIR@@/cmd-child; 
 
 
 class TurnCeiling(Scratch):
+    def test_tools_only_ceiling_ends_with_nine_recent_steps(self):
+        calls = [tool(i, command=f"echo {i}") for i in range(1, 11)]
+        calls += [tool(10, "DONE", command=None), tool(11, command="printf 'first\n" + "x" * 200 + "'")]
+        success = {"event": "result", "result": {"status": "SUCCESS", "response": "Done."}}
+        fixture = self.fixture(INIT, *calls, success, base=None)
+        run, code = self.run_worker(fixture, argv=self.worker_argv(max_turns=10))
+        self.assertEqual((code, run["subtype"], run["num_turns"]), (1, "error_max_turns", 11), self.err)
+        self.assertEqual(run["report_tail_lines"], 10)
+        self.assertEqual(run["result"].splitlines(), ["Recent tool steps",
+                         *[f"- run_command: echo {i}" for i in range(3, 11)],
+                         "- run_command: printf 'first " + "x" * 90 + "…"])
+        run, code = self.run_worker(fixture, argv=self.worker_argv(max_turns=11))
+        self.assertEqual((code, run["subtype"], run["result"]), (0, "success", "Done."), self.err)
+
+    def test_command_status_looks_do_not_count_towards_the_ceiling_or_replies(self):
+        polls = [event for i in range(2, 7) for event in (
+            tool(i, command="status", name="command_status"), tool(i, "DONE", command=None, name=""))]
+        fixture = self.fixture(INIT, tool(1), *polls, tool(7), tool(8), text(9, "Done."),
+                               {"event": "result", "result": {"status": "SUCCESS", "response": "Done."}}, base=None)
+        run, code = self.run_worker(fixture, argv=self.worker_argv(max_turns=4))
+        self.assertEqual((code, run["subtype"], run["num_turns"], run["result"]), (0, "success", 3, "Done."), self.err)
+        self.assertEqual(self.progress()["replies"], 3)
+
+    def test_five_non_poll_tools_stop_at_a_ceiling_of_four(self):
+        fixture = self.fixture(INIT, tool(1), tool(2), tool(3), tool(4, name="unfamiliar_tool", command=None),
+                               tool(5, name="", command=None), base=None)
+        run, code = self.run_worker(fixture, argv=self.worker_argv(max_turns=4))
+        self.assertEqual((code, run["subtype"], run["num_turns"]), (1, "error_max_turns", 5), self.err)
+        self.assertEqual(self.progress()["replies"], 5)
+        self.assertEqual(run["result"].splitlines()[-2:], ["- unfamiliar_tool", "- tool"])
+
     def test_a_third_tool_step_past_max_turns_2_stops_the_run(self):
         fixture = self.fixture(INIT, text(1, "Looking."), tool(2), tool(2, "DONE"), text(3, "Writing c.txt."),
                                tool(4), tool(5), {"fake": "hang"}, base=None)
@@ -38,7 +69,8 @@ class TurnCeiling(Scratch):
         self.assertLess(time.time() - t0, 30, "the fake agy hangs 300 s: it was stopped, not waited for")
         self.assertEqual(code, 1)
         self.assertEqual((run["subtype"], run["is_error"], run["num_turns"]), ("error_max_turns", True, 3))
-        self.assertEqual(run["result"], "Looking.\n\nWriting c.txt.")
+        self.assertEqual(run["result"], "Looking.\n\nWriting c.txt.\n\nRecent tool steps\n"
+                                       "- run_command: ls\n- run_command: ls\n- run_command: ls")
         self.assertEqual(run["session_id"], self.sid)
         self.assertEqual(run["antigravity_conversation_id"], CID)
         self.assertEqual(self.wait_gone([self.agy_called()["pid"], self.srt_called()["pid"]]), [])
@@ -80,7 +112,8 @@ class StopSignal(Scratch):
                 self.assertNotIn(b"Traceback", err)
                 run = json.loads(out)
                 self.assertEqual((run["subtype"], run["is_error"]), ("error_during_execution", True))
-                self.assertEqual((run["result"], run["num_turns"]), ("Working.", 1))
+                self.assertEqual((run["result"], run["num_turns"]),
+                                 ("Working.\n\nRecent tool steps\n- run_command: sleep 300", 1))
                 self.assertEqual(run["antigravity_conversation_id"], CID)
                 self.assertEqual(list(self.tmp.glob("agy-*")), [], "the run's own folder is removed")
 
@@ -94,6 +127,19 @@ class StopSignal(Scratch):
         out, err = p.communicate(timeout=20)
         self.assertEqual((p.returncode, out), (143, b""))
         self.assertEqual(self.wait_gone([child], 5), [])
+
+    def test_a_stop_after_only_a_command_status_keeps_the_step(self):
+        self.need_processes()
+        fixture = self.fixture(INIT, tool(1, command="status", name="command_status"), {"fake": "hang"}, base=None)
+        p = self.start(fixture)
+        self.addCleanup(self.reap, p)
+        self.assertTrue(wait_for(lambda: (self.progress() or {}).get("note") == "command_status: status"))
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 128 + signal.SIGTERM, err.decode(errors="replace"))
+        run = json.loads(out)
+        self.assertEqual((run["num_turns"], run["subtype"]), (0, "error_during_execution"))
+        self.assertEqual(run["result"].splitlines(), ["Recent tool steps", "- command_status: status"])
 
     def test_the_adapter_killed_outright_the_watchdog_stops_the_run(self):
         self.need_processes()

@@ -54,7 +54,7 @@ class TheReport(Scratch):
         run, code = self.run_worker("three_messages.jsonl")
         self.assertEqual((code, run["subtype"], run["is_error"]), (0, "success", False), self.err)
         self.assertEqual(run["result"], "All tests pass.\nChanged a.py and b.py.\n")
-        self.assertEqual(run["num_turns"], 3)
+        self.assertEqual(run["num_turns"], 2)
 
     def test_the_done_event_s_text_delta_ends_the_message(self):
         events = shim.Events(shim.Progress("", self.sid))
@@ -85,7 +85,11 @@ class TheReport(Scratch):
         ending["result"]["denied_actions"] = ["write_file: /etc/hosts"]
         run, code = self.run_worker(self.fixture(ending, base="three_messages.jsonl", drop_last=1))
         self.assertEqual((code, run["subtype"]), (1, "error_during_execution"), self.err)
-        self.assertTrue(run["result"].endswith("\n\n" + self.THREE.strip()), run["result"])
+        refusal, response, steps = run["result"].split("\n\n")
+        self.assertTrue(refusal.startswith("Antigravity: agy refused 1 action(s)"), refusal)
+        self.assertEqual(response, self.THREE.strip())
+        self.assertEqual(steps.splitlines(), ["Recent tool steps", "- run_command: python3 -m unittest",
+                                              "- command_status: status", "- run_command: git status"])
 
 
 class Usage(Scratch):

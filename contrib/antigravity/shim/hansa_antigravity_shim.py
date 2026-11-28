@@ -53,6 +53,8 @@ HOME_WRITE = (".gemini/antigravity-cli", "Library/Application Support/antigravit
 DEFAULT_CA_FILE = "/etc/ssl/cert.pem"
 PRINT_TIMEOUT = "86400s"  # agy's own limit on a run; hansa's ceilings stop it sooner
 DEFAULT_MAX_TURNS = 300  # hansa always gives --max-turns; its own default
+# agy 1.5.14, measured in tests/fixtures/three_messages.jsonl: command_status polls a running command.
+COMMAND_POLLS = ("command_status",)
 POLL = 0.2  # seconds between looks at agy's output, while it writes nothing new
 LOOK = 2  # seconds between looks at what runs below srt, as the Codex shim looks
 STOP_GRACE = 3  # seconds between SIGTERM and SIGKILL; hansa waits 10 after its SIGTERM (agy itself ends in 0.4)
@@ -1023,7 +1025,8 @@ class Events:
 
     def __init__(self, progress: Progress):
         self.progress = progress
-        self.tools = set()  # the step_index of each tool step seen: the run's replies
+        self.tools = {}  # step_index: one-line summary, in the order steps were first seen
+        self.polls = set()  # step indices that only look at a running command
         self.texts = {}  # step_index: the text so far of an agent_response step
         self.note = ""
         self.model, self.conversation, self.result, self.init = "", "", None, False
@@ -1049,12 +1052,17 @@ class Events:
             step = ev["step_update"]
             index = step.get("step_index")
             if step.get("step_type") == "tool":
-                if index not in self.tools:
-                    self.tools.add(index)
                 info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
                 params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
                 name = str(step.get("tool_name") or info.get("name") or "")
                 command = params.get("CommandLine")
+                if name in COMMAND_POLLS:
+                    self.polls.add(index)
+                label = name or "tool"
+                detail = command or params.get("TargetFile")
+                if detail or index not in self.tools or self.tools[index] == "- tool":
+                    summary = f"- {label}: {detail}" if detail else f"- {label}"
+                    self.tools[index] = one_line(summary, 120)
                 if name and step.get("state") == "ACTIVE":
                     self.note = f"{name}: {command}" if command else name
             elif step.get("step_type") == "agent_response":
@@ -1071,7 +1079,11 @@ class Events:
         else:
             return
         if not self.quiet:
-            self.progress.event(len(self.tools), self.note)
+            self.progress.event(self.replies, self.note)
+
+    @property
+    def replies(self) -> int:
+        return len(self.tools) - len(self.polls)
 
     def said(self) -> str:
         """What agy wrote so far: its responses' texts, in the order they began."""
@@ -1211,21 +1223,30 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
             partial = b""
         for line in lines:
             events.line(line)
-            if len(events.tools) > max_turns and not events.quiet:  # past hansa's ceiling: the run stops
+            if events.replies > max_turns and not events.quiet:  # past hansa's ceiling: the run stops
                 over = True
                 break
         return bool(chunk)
 
-    def conversation_gone(ans):
-        """Delete the run's stored conversation; a failure is a line of an error answer's text, else of stderr."""
+    def finish_answer(ans):
+        """Delete the stored conversation and add the recent steps to an unfinished run's answer."""
         why = forget_conversation(home, events.conversation)
-        if not why:
-            return ans
-        line = f"{SHIM}the run's conversation {events.conversation} could not be deleted from {HOME_SETTING}: {why}"
-        if ans is not None and ans["subtype"] != "success":
-            return {**ans, "result": (ans["result"] + "\n\n" if ans["result"] else "") + line}
-        sys.stderr.write(line + "\n")
-        sys.stderr.flush()
+        is_error = ans is not None and ans["is_error"]
+        parts = [ans["result"]] if is_error else []
+        if why:
+            line = f"{SHIM}the run's conversation {events.conversation} could not be deleted from {HOME_SETTING}: {why}"
+            if is_error:
+                parts.append(line)
+            else:
+                sys.stderr.write(line + "\n")
+                sys.stderr.flush()
+        if is_error and events.tools and ans.get("stop_reason") != "content_filter":
+            ans.setdefault("error_diagnostic", ans["result"])
+            tail = ["Recent tool steps", *list(events.tools.values())[-9:]]
+            ans["report_tail_lines"] = len(tail)
+            parts.append("\n".join(tail))
+        if is_error:
+            ans["result"] = "\n\n".join(filter(None, parts))
         return ans
 
     def extra():
@@ -1241,9 +1262,9 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
         said, usage = events.said(), events.usage()
         ans = None
         if events.tools or said or usage:
-            ans = answer("error_during_execution", said, sid, len(events.tools), events.model or model, usage,
-                         **extra())
-        ans = conversation_gone(ans)
+            ans = answer("error_during_execution", said, sid, events.replies, events.model or model, usage,
+                         error_diagnostic="", **extra())
+        ans = finish_answer(ans)
         if ans is not None:
             emit(ans)
         files.close()
@@ -1306,19 +1327,20 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
         stderr = ""
     model_name = events.model or model
     usage = events.usage()
-    turns = len(events.tools)
+    turns = events.replies
     if over:  # as the Codex shim answers a run past its ceiling
-        return emit(conversation_gone(answer("error_max_turns", events.said(), sid, turns, model_name, usage,
-                                             **extra())))
+        return emit(finish_answer(answer("error_max_turns", events.said(), sid, turns, model_name, usage,
+                                         error_diagnostic="", **extra())))
     res = events.result
     response = str((res or {}).get("response") or "")
     if code == 0 and res is not None and res.get("denied_actions"):  # agy refused part of the run: not done
-        said = denied_failure(res["denied_actions"]) + (f"\n\n{response.strip()}" if response.strip() else "")
-        return emit(conversation_gone(answer("error_during_execution", said, sid, turns, model_name, usage,
-                                             **extra())))
+        diagnostic = denied_failure(res["denied_actions"])
+        said = diagnostic + (f"\n\n{response.strip()}" if response.strip() else "")
+        return emit(finish_answer(answer("error_during_execution", said, sid, turns, model_name, usage,
+                                         error_diagnostic=diagnostic, **extra())))
     if code == 0 and res is not None and res.get("status") == "SUCCESS" and response.strip():
         last = events.last_said() or response  # the last message, as Claude Code's result is
-        return emit(conversation_gone(answer("success", last, sid, turns, model_name, usage, **extra())))
+        return emit(finish_answer(answer("success", last, sid, turns, model_name, usage, **extra())))
     words = error_words(res, stderr, events.other)
     if not words:
         if res is None:
@@ -1333,8 +1355,8 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
         usage = json_answer(got[1])
         return quota_left(usage, model_name)[1] if usage_ok(got[0], usage) else None
     kind = classify(words, stderr, home, agy, reset, res)
-    return emit(conversation_gone(answer("error_during_execution", kind.pop("result"), sid, turns, model_name,
-                                         usage, **kind, **extra())))
+    return emit(finish_answer(answer("error_during_execution", kind.pop("result"), sid, turns, model_name,
+                                     usage, **kind, **extra())))
 
 
 def settings_file(settings: dict, near: str) -> str:

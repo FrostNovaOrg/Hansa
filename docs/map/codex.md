@@ -8,6 +8,7 @@ The optional Codex adapter, for macOS and Linux: a provider of the kind Codex ru
 
 - `contrib/codex/shim/hansa_codex_shim.py::main` and `contrib/codex/shim/hansa_codex_shim.py::call_kind`: how a call is told apart (worker run, provider check, other).
 - `contrib/codex/shim/hansa_codex_shim.py::run_codex` and `contrib/codex/shim/hansa_codex_shim.py::codex_argv`: one Codex run.
+- `contrib/codex/shim/hansa_codex_shim.py::_run_codex`: stream events, count commands and file changes, and build the report. An unfinished run's report keeps the messages and a short list of recent steps.
 - `contrib/codex/shim/hansa_codex_shim.py::srt_settings` and `contrib/codex/shim/hansa_codex_shim.py::sandbox_problem`: the sandbox Codex runs in.
 - `contrib/codex/shim/hansa_codex_shim.py::classify` and `contrib/codex/shim/hansa_codex_shim.py::answer`: failures read, and the answer hansa gets.
 - `contrib/codex/bin/claude-or-codex`: the Perl wrapper.

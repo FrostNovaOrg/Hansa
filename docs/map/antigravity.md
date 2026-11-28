@@ -8,6 +8,7 @@ The optional Antigravity adapter, for macOS: a provider of the kind `antigravity
 
 - `contrib/antigravity/shim/hansa_antigravity_shim.py::main` and `contrib/antigravity/shim/hansa_antigravity_shim.py::call_kind`: telling calls apart.
 - `contrib/antigravity/shim/hansa_antigravity_shim.py::run_agy` and `contrib/antigravity/shim/hansa_antigravity_shim.py::agy_argv`: one run.
+- `contrib/antigravity/shim/hansa_antigravity_shim.py::Events`: stream messages and tool steps for progress and the report. Both reply and ceiling counts omit the measured `command_status` polls.
 - `contrib/antigravity/shim/hansa_antigravity_shim.py::run_check`: the provider check.
 - `contrib/antigravity/shim/hansa_antigravity_shim.py::srt_settings`: the sandbox `agy` runs in.
 - `contrib/antigravity/shim/hansa_antigravity_shim.py::classify` and `contrib/antigravity/shim/hansa_antigravity_shim.py::final_error`: failures read.
