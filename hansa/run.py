@@ -5962,8 +5962,9 @@ def run_diagnostic(run: dict) -> str:
 
 
 def safety_stopped(run) -> bool:
-    """Whether the provider's safety check stopped this run. Check the stop reason and read any notice from the
-    adapter's diagnostic when supplied, otherwise from the result. Asked first at every end (resume, wrap_up, finish)."""
+    """The one place that decides whether the provider's safety check stopped this run (see SAFETY_STOPS).
+    Check the stop reason and read any notice from the adapter's diagnostic when supplied, otherwise from the
+    result. Called at every end (resume, wrap_up, finish) before anything else reads the run's result."""
     if not isinstance(run, dict) or not run:
         return False  # no result at all (killed, crashed): not this case
     if run.get("stop_reason") in SAFETY_STOPS:
