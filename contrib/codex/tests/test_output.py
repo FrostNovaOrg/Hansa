@@ -4,7 +4,6 @@ import json
 from subprocess import TimeoutExpired
 
 from .codexkit import Scratch, shim
-from hansa.views import REPORT_CHARS
 
 BIG = 1024 * 1024
 
@@ -45,19 +44,21 @@ class Output(Scratch):
                 self.assertEqual((code, run["subtype"], run["api_error_status"]), (1, "error_during_execution", 503))
                 self.assertIn("503 Service Unavailable", run["result"])
 
-    def test_long_agent_message_is_truncated(self):
+    def test_long_agent_message_is_kept_whole_on_success_and_at_a_ceiling(self):
         fixture = self.root / "long-message.jsonl"
-        message = "Report begins.\n" + "长" * REPORT_CHARS + "\nEnd of oversized report."
+        end = "\nEnd of report."
+        message = "长" * (100_000 - len(end)) + end
         events = [{"type": "item.completed", "item": {"type": "agent_message", "text": message}},
+                  {"type": "item.started", "item": {"type": "command_execution", "id": "first"}},
+                  {"type": "item.started", "item": {"type": "command_execution", "id": "second"}},
                   {"type": "turn.completed"}]
         fixture.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
-        run, code = self.run_worker(fixture)
-        self.assertEqual((code, run["subtype"]), (0, "success"))
-        kept, _, note = run["result"].rpartition("\n\n")
-        self.assertIn("truncated", note.lower()[:80])
-        self.assertLessEqual(len(run["result"]) + 1, REPORT_CHARS)
-        self.assertNotIn("End of oversized report", run["result"])
-        self.assertTrue(message.startswith(kept) and kept.startswith("Report begins.\n长"))
+        for max_turns, expected in ((3, (0, "success")), (1, (1, "error_max_turns"))):
+            with self.subTest(max_turns=max_turns):
+                run, code = self.run_worker(fixture, argv=self.worker_argv(max_turns=max_turns))
+                self.assertEqual((code, run["subtype"]), expected, self.err)
+                self.assertEqual(len(run["result"]), 100_000)
+                self.assertEqual(run["result"], message)
 
     def test_old_report_entries_are_ignored(self):
         target = self.secret / "outside-worker-tmp.txt"

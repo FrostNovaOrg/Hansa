@@ -245,11 +245,12 @@ class Runs(Scratch):
         # without the warnings counted, the answer's last line is a warning: no verdict
         self.assertEqual(hansa_run.verdict_of_answer({}, run["result"]), "")
 
-    def test_a_verifiers_report_cut_before_its_verdict_has_none(self):
+    def test_a_verifiers_verdict_is_read_after_a_long_report(self):
         quoted = "The task's text says:\n> VERDICT: holds\n\n"
-        run = self.verifier_answer(quoted + "x" * REPORT_CHARS + "\n\nVERDICT: does not hold")
-        self.assertNotIn("VERDICT: does not hold", run["result"])
-        self.assertEqual(hansa_run.verdict_of_answer(run, run["result"]), "")
+        report = quoted + "x" * REPORT_CHARS + "\n\nVERDICT: does not hold"
+        run = self.verifier_answer(report)
+        self.assertEqual(run["result"], report)
+        self.assertEqual(hansa_run.verdict_of_answer(run, run["result"]), "does not hold")
 
     def test_model_not_found_run(self):
         run = self.failed_run("model_not_found.jsonl")

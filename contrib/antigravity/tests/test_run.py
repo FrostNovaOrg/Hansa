@@ -26,10 +26,22 @@ class WorkerRun(Scratch):
         self.assertEqual(list(run["modelUsage"]), [MODEL])
         self.assertEqual(self.agy_called()["argv"][3:5], ["--model", "gemini-asked-for"])
 
-    def test_a_long_response_is_capped_as_the_codex_shim_caps_it(self):
-        ans = shim.answer("success", "x" * 50_000, self.sid)
-        self.assertEqual(len(ans["result"]), shim.MAX_REPORT_CHARS)
-        self.assertTrue(ans["result"].endswith("\n\n[Report truncated.]"))
+    def test_a_long_response_is_kept_whole_on_success_and_refusal(self):
+        end = "\nEnd of report."
+        message = "长" * (100_000 - len(end)) + end
+        for denied in ([], ["write_file: /etc/hosts"]):
+            with self.subTest(denied=denied):
+                fixture = self.fixture({"event": "result", "result": {
+                    "status": "SUCCESS", "response": message, "denied_actions": denied}}, base=None)
+                run, code = self.run_worker(fixture)
+                if denied:
+                    self.assertEqual((code, run["subtype"]), (1, "error_during_execution"), self.err)
+                    report = run["result"].partition("\n\n")[2]
+                else:
+                    self.assertEqual((code, run["subtype"]), (0, "success"), self.err)
+                    report = run["result"]
+                self.assertEqual(len(report), 100_000)
+                self.assertEqual(report, message)
 
 
 class TheReport(Scratch):

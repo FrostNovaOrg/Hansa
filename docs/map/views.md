@@ -38,7 +38,7 @@ At load `hansa/views.py` imports `desk`, `run`, `release`, `notify`, `up`, `aler
 - Page translations need a code in `hansa/page_messages.py::describe` or `hansa/page_messages.py::message`, Chinese in `hansa/ui.html::serverMessagesZh` and tests; decode whole forms only; release failures are already Chinese.
 - Keep polled views write-free. `desks` uses `strict=True` in `alert.desk_name`, `Desk.tasks` and `views.web_address`.
 - Keep unsafe fields out of `hansa/views.py::BLOCKED_FIELDS`; `hansa/views.py::blocked_show_text` and `hansa/views.py::blocked_no_commit` guard task output.
-- `hansa/views.py::show_text` treats `page_messages is None` as terminal (`hansa/pictures.py::lines`, `\r`); `hansa/views.py::REPORT_CHARS` matches the adapters.
+- `hansa/views.py::show_text` treats `page_messages is None` as terminal (`hansa/pictures.py::lines`, `\r`). `hansa/views.py::REPORT_CHARS` caps the default preview.
 
 ## Parts of `hansa/views.py`
 

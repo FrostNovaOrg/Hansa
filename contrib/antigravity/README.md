@@ -59,7 +59,8 @@ start srt without `CLAUDE_CODE_TMPDIR`, so `agy` gets srt's default there.) srt 
 `CLAUDE_CODE_TMPDIR` set to the run's folder and removes it again before `agy` starts.
 
 The run is stopped at hansa's turn ceiling and on a stop signal, with everything `agy` started; its stored
-conversation is deleted from the workers' home however it ended.
+conversation is deleted from the workers' home however it ended. hansa saves the full report text the adapter
+returns. Read it with `hansa show ID --report`.
 
 ## How failures read
 
