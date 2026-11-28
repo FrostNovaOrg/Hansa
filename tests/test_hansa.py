@@ -7,6 +7,7 @@ import email.message
 import errno
 import fcntl
 import functools
+import hashlib
 import importlib
 import inspect
 import io
@@ -1734,6 +1735,149 @@ class DesksTest(unittest.TestCase):
         write_json(desk.settings_path, {})
         return desk
 
+    def snapshot(self):
+        entries = {}
+        for path in (self.tmp, *self.tmp.rglob("*")):
+            info = os.lstat(path)
+            contents = path.read_bytes() if stat.S_ISREG(info.st_mode) else None
+            entries[path] = (info.st_mtime_ns, info.st_uid, info.st_mode, contents)
+        return entries
+
+    def desk_with_page(self, name="desk"):
+        desk = self.desk(name)
+        (desk.state_dir / "web-port").write_text("8765")
+        (desk.state_dir / "web-host").write_text("127.0.0.1")
+        token = desk.state_dir / "web-token"
+        token.write_text("private-page-key")
+        token.chmod(0o600)
+        write_json(desk.state_dir / "serve-code", {"pid": 123, "build": "server-version", "page_prefix_version": 1})
+        return desk
+
+    def list_desks(self, *desks):
+        write_json(self.listed, [{"desk": str(d.root)} for d in desks])
+
+    def page_rows(self, *, running=True):
+        before = self.snapshot()
+        server = {"state": "up", "pid": 123} if running else {"state": "gone", "pid": None}
+        opener = Path.open
+
+        def open_without_token(path, *args, **kwargs):
+            self.assertNotEqual(path.name, "web-token", "the listing must use only the token's metadata")
+            return opener(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(views, "server_state", return_value=server), \
+                unittest.mock.patch.object(Path, "open", open_without_token), \
+                unittest.mock.patch.object(Desk, "web_token", side_effect=AssertionError("private token")):
+            raw = self.say("--json")
+        self.assertEqual(self.snapshot(), before)
+        self.assertNotIn("private-page-key", raw)
+        result = json.loads(raw)
+        self.assertEqual(result["problem"], "")
+        return result["desks"]
+
+    def test_desks_pass_not_running(self):
+        self.list_desks(self.desk_with_page())
+        row, = self.page_rows(running=False)
+        self.assertEqual(row["pass"], {"ok": False, "why": "not_running"})
+
+    def test_desks_pass_port_held(self):
+        desk = self.desk_with_page()
+        self.list_desks(desk)
+        write_json(desk.state_dir / "web-held", {"pid": 123, "port": 8765})
+        row, = self.page_rows()
+        self.assertEqual(row["pass"], {"ok": False, "why": "port_held"})
+
+    def test_desks_pass_no_page(self):
+        desk = self.desk_with_page()
+        self.list_desks(desk)
+        (desk.state_dir / "web-port").unlink()
+        row, = self.page_rows()
+        self.assertEqual(row["pass"], {"ok": False, "why": "no_page"})
+
+    def test_desks_pass_not_local(self):
+        desk = self.desk_with_page()
+        self.list_desks(desk)
+        for host in ("0.0.0.0", "::", "192.0.2.1"):
+            with self.subTest(host=host):
+                (desk.state_dir / "web-host").write_text(host)
+                row, = self.page_rows()
+                self.assertEqual(row["pass"], {"ok": False, "why": "not_local"})
+
+    def test_desks_pass_old(self):
+        desk = self.desk_with_page()
+        self.list_desks(desk)
+        code = desk.state_dir / "serve-code"
+        for record in ({"pid": 123}, {"pid": 122, "page_prefix_version": 1},
+                       {"pid": 123, "page_prefix_version": True}, {"pid": 123, "page_prefix_version": 0}):
+            with self.subTest(record=record):
+                write_json(code, {"build": "server-version", **record})
+                row, = self.page_rows()
+                self.assertEqual(row["pass"], {"ok": False, "why": "old"})
+
+    def test_desks_pass_not_ours(self):
+        desk = self.desk_with_page()
+        self.list_desks(desk)
+        token = desk.state_dir / "web-token"
+        real_stat = Path.stat
+
+        for foreign in (desk.root, token):
+            def foreign_owner(path, *args, **kwargs):
+                info = real_stat(path, *args, **kwargs)
+                if path == foreign:
+                    return types.SimpleNamespace(st_uid=info.st_uid + 1, st_mode=info.st_mode)
+                return info
+
+            with self.subTest(foreign=foreign), unittest.mock.patch.object(Path, "stat", foreign_owner):
+                row, = self.page_rows()
+                self.assertEqual(row["pass"], {"ok": False, "why": "not_ours"})
+        for mode in (0o640, 0o604):
+            with self.subTest(mode=mode):
+                token.chmod(mode)
+                row, = self.page_rows()
+                self.assertEqual(row["pass"], {"ok": False, "why": "not_ours"})
+        token.unlink()
+        row, = self.page_rows()
+        self.assertEqual(row["pass"], {"ok": False, "why": "not_ours"})
+        token.mkdir(mode=0o700)
+        row, = self.page_rows()
+        self.assertEqual(row["pass"], {"ok": False, "why": "not_ours"})
+
+    def test_desks_pass_same_id(self):
+        first, second = self.desk_with_page("first"), self.desk_with_page("second")
+        self.list_desks(first, second)
+        with unittest.mock.patch.object(views, "_desk_id", return_value="0123456789ab"):
+            rows = self.page_rows()
+            self.assertEqual([row["pass"] for row in rows], [{"ok": False, "why": "same_id"}] * 2)
+            (second.state_dir / "web-host").write_text("0.0.0.0")
+            rows = self.page_rows()
+            self.assertEqual([row["pass"] for row in rows],
+                             [{"ok": False, "why": "same_id"}, {"ok": False, "why": "not_local"}])
+
+    def test_desks_pass_ok(self):
+        desk = self.desk_with_page()
+        self.list_desks(desk)
+        for host in ("127.0.0.1", "localhost", "::1"):
+            with self.subTest(host=host):
+                (desk.state_dir / "web-host").write_text(host)
+                row, = self.page_rows()
+                self.assertEqual(row["pass"], {"ok": True})
+
+    def test_desks_id_is_stable_across_calls_and_current_folders(self):
+        first, second = self.desk_with_page("first"), self.desk_with_page("second")
+        self.list_desks(first, second)
+        cwd = os.getcwd()
+        try:
+            os.chdir(first.root)
+            initial = self.page_rows()
+            os.chdir(second.root)
+            repeated = self.page_rows()
+        finally:
+            os.chdir(cwd)
+        ids = [row["id"] for row in initial]
+        self.assertEqual(ids, [row["id"] for row in repeated])
+        self.assertEqual(ids, [hashlib.sha256(os.fsencode(d.root)).hexdigest()[:12] for d in (first, second)])
+        self.assertNotEqual(ids[0], ids[1])
+
     def test_init_with_a_repository_lists_the_stopped_desk_in_desks_and_the_menu(self):
         repo = self.tmp / "repo"
         sh("git", "init", "-q", "-b", "main", str(repo), cwd=self.tmp)
@@ -1779,7 +1923,7 @@ class DesksTest(unittest.TestCase):
                 else:
                     self.assertEqual(listed.read_text(), "not JSON" if failure == "json" else "[]")
 
-    def test_desks_shows_only_counts_addresses_and_the_running_servers_version_without_writes(self):
+    def test_desks_shows_public_summary_fields_without_writes(self):
         first, second = self.desk("first"), self.desk("second")
         write_json(self.listed, [{"desk": str(d.root)} for d in (first, second)])
         secrets = ["private-task-title", "private-task-text", "private-report", "private-note",
@@ -1799,7 +1943,7 @@ class DesksTest(unittest.TestCase):
             write_json(d.state_dir / "serve-code", {"pid": 123, "build": "server-version"})
         (first.state_dir / "web-port").write_text("9876")
         (first.state_dir / "web-host").write_text("0.0.0.0")
-        before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.tmp.rglob("*") if p.is_file()}
+        before = self.snapshot()
         with unittest.mock.patch.object(views, "server_state", side_effect=lambda d: {
                 "state": "up" if d.root == first.root else "gone", "pid": 123}), \
                 unittest.mock.patch.object(cli.notify, "session_here", return_value=True), \
@@ -1808,14 +1952,15 @@ class DesksTest(unittest.TestCase):
                 unittest.mock.patch.object(Desk, "web_token", side_effect=AssertionError("private token")):
             said, raw = self.say(), self.say("--json")
         note.assert_not_called()
-        self.assertEqual(before, {p: (p.stat().st_mtime_ns, p.read_bytes())
-                                  for p in self.tmp.rglob("*") if p.is_file()})
+        self.assertEqual(before, self.snapshot())
         rows = json.loads(raw)["desks"]
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0], {"desk": str(first.root), "desk_name": f"{first.root.parent.name}/first",
                                    "server": "up", "version": "server-version",
                                    "address": "http://127.0.0.1:9876/", "running": 1, "waiting": 1,
-                                   "review": 1, "releases": 1, "todos": 1})
+                                   "review": 1, "releases": 1, "todos": 1,
+                                   "id": hashlib.sha256(os.fsencode(first.root)).hexdigest()[:12],
+                                   "pass": {"ok": False, "why": "not_local"}})
         self.assertIsNone(rows[1]["version"])
         self.assertEqual(rows[1]["server"], "gone")
         for word in (str(first.root), str(second.root), "not running", "server-version", "http://127.0.0.1:9876/",
@@ -1900,17 +2045,14 @@ class DesksTest(unittest.TestCase):
             ("desk_name", odd.settings_path, '{"desk_name": ["old"]}'),
         )
 
-        def snapshot():
-            return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.tmp.rglob("*") if p.is_file()}
-
         for label, path, data in cases:
             with self.subTest(record=label):
                 original = path.read_bytes() if path.exists() else None
                 path.write_text(data, encoding="utf-8")
                 try:
-                    before = snapshot()
+                    before = self.snapshot()
                     said, raw = self.say(), self.say("--json")
-                    self.assertEqual(snapshot(), before)
+                    self.assertEqual(self.snapshot(), before)
                     result = json.loads(raw)
                     self.assertEqual(result["problem"], "")
                     odd_row, good_row = result["desks"]
@@ -1918,7 +2060,9 @@ class DesksTest(unittest.TestCase):
                     self.assertEqual(odd_row["desk"], str(odd.root))
                     self.assertEqual(good_row, {"desk": str(good.root), "desk_name": f"{good.root.parent.name}/good",
                                                 "server": "gone", "address": None, "version": None,
-                                                "running": 0, "waiting": 0, "review": 0, "releases": 0, "todos": 1})
+                                                "running": 0, "waiting": 0, "review": 0, "releases": 0, "todos": 1,
+                                                "id": hashlib.sha256(os.fsencode(good.root)).hexdigest()[:12],
+                                                "pass": {"ok": False, "why": "not_running"}})
                     odd_line, = [line for line in said.splitlines() if str(odd.root) in line]
                     self.assertEqual(odd_line, f"desk {odd.root}: {odd_row['problem']}")
                     problem = odd_row["problem"]

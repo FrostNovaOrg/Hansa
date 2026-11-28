@@ -2,14 +2,18 @@
 Each view returns plain data; the *_text helpers turn it into short lines."""
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import itertools
 import json
+import os
 import re
 import shlex
+import stat
 import statistics
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
@@ -1081,8 +1085,38 @@ def timeline(desk: Desk, *, at: float | None = None) -> dict:
 DESK_RECORDS_UNREADABLE = "this hansa cannot read its records"
 
 
+def _desk_id(root: Path) -> str:
+    return hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
+
+
+def _desk_pass_problem(desk: Desk, server: dict, host: str, served: bool, code: dict) -> str:
+    """The first reason this desk's page is ineligible for request passing."""
+    from .web import loopback
+    if server["state"] == "gone":
+        return "not_running"
+    if held_port(desk, server) is not None:
+        return "port_held"
+    if not served:
+        return "no_page"
+    if not loopback(host):
+        return "not_local"
+    prefix_version = code.get("page_prefix_version")
+    if code.get("pid", 0) != server["pid"] or type(prefix_version) is not int or prefix_version < 1:
+        return "old"
+    uid = account.uid()
+    try:
+        if desk.root.stat().st_uid != uid:
+            return "not_ours"
+        token = (desk.state_dir / "web-token").stat()
+    except OSError:
+        return "not_ours"
+    if token.st_uid != uid or not stat.S_ISREG(token.st_mode) or token.st_mode & 0o077:
+        return "not_ours"
+    return ""
+
+
 def desks() -> dict:
-    """The account's desks, counts only; no status side effects or private text in the result."""
+    """The account's desk summaries and page eligibility, with no writes or private text."""
     from .run import blocked_held
     problem = desks_list_problem()
     rows = []
@@ -1098,7 +1132,7 @@ def desks() -> dict:
                 raise OSError
             tasks, server = desk.tasks(strict=True), server_state(desk)
             host, port = web_address(desk, strict=True)
-            host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+            shown_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
             # none before its server first served the page: the default port may be another desk's
             served = (desk.state_dir / "web-port").exists()
             code_path = desk.state_dir / "serve-code"
@@ -1109,7 +1143,7 @@ def desks() -> dict:
             asks = read_desk_record(desk.asks_path, list, [])
             held = sum(m.get("state") == "blocked" and blocked_held(desk, m) for m in tasks)
             row.update(desk_name=alert.desk_name(desk, strict=True), server=server["state"],
-                       address=f"http://{'[' + host + ']' if ':' in host else host}:{port}/" if served else None,
+                       address=f"http://{'[' + shown_host + ']' if ':' in shown_host else shown_host}:{port}/" if served else None,
                        version=code.get("build") if server["state"] != "gone" and code.get("pid") == server["pid"] else None,
                        running=sum(m.get("state") == "running" for m in tasks),
                        waiting=sum(m.get("state") == "queued" for m in tasks),
@@ -1118,6 +1152,9 @@ def desks() -> dict:
                        todos=sum(not a.get("closed") for a in asks))
             if held:
                 row["blocked"] = held
+            why = _desk_pass_problem(desk, server, host, served, code)
+            row["id"] = _desk_id(desk.root)
+            row["pass"] = {"ok": False, "why": why} if why else {"ok": True}
         except (DeskRecordError, AttributeError, TypeError):
             status = f"hansa --desk {shlex.quote(str(root))} status"
             row = {"desk": str(root), "problem":
@@ -1126,6 +1163,10 @@ def desks() -> dict:
         except (OSError, UnicodeError, SettingsError):
             row = {"desk": str(root), "problem": "folder cannot be read as a desk"}
         rows.append(row)
+    ids = Counter(row["id"] for row in rows if "id" in row)
+    for row in rows:
+        if "id" in row and ids[row["id"]] > 1 and row["pass"]["ok"]:
+            row["pass"] = {"ok": False, "why": "same_id"}
     return {"desks": rows, "problem": problem}
 
 
