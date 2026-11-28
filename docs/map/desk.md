@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-The desk as files: settings, their owners and checks, keys, task records, to-dos, the event log, the desk lock, and path rules (what a lane may write, what no run may read, where desks are). `hansa/states.py` names the task states and their groups; `hansa/outside.py` finds files a release or alert command names outside its repository, without running it; `hansa/history.py` records who changed each setting (`hansa explain history`). It does not start or judge work ([run](run.md)) or say how work stands ([views](views.md)).
+Settings, keys, tasks, to-dos, the event log, the desk lock and path rules. `hansa/states.py` groups task states, `hansa/outside.py` finds outside paths in release and alert commands without running them, and `hansa/history.py` records settings changes. See [run](run.md) for running work and [views](views.md) for its status.
 
 ## Where to enter
 
@@ -13,7 +13,7 @@ The desk as files: settings, their owners and checks, keys, task records, to-dos
 
 ## Data
 
-`settings.json`, `secrets/`, `tasks/<id>/`, `events.jsonl`, `asks.json`, `PAUSED`, `.hansa/` and the account's list of desks (`hansa/desk.py::desks_file`): [where they are](../desk.md#where-a-desks-files-are).
+`settings.json`, `secrets/`, `tasks/<id>/`, `events.jsonl`, `asks.json`, `PAUSED`, `.hansa/`, and the account's list of desks and page key (`hansa/desk.py::desks_file`, `hansa/desk.py::account_web_token_file`): [where they are](../desk.md#where-a-desks-files-are).
 
 ## Dependencies
 
@@ -21,10 +21,10 @@ At load it imports only `states`, `outside` and the package, so any module may i
 
 ## Traps
 
-- Change a task only through `Desk.change` (or `update`, `transition`), which hold the desk lock. Followers read the event log from where they left off: hansa appends, and only a blocked run's cleanup rewrites lines, in place at their length (`hansa/run.py::_quiet_left_running_events`).
+- `Desk.change`, `update` and `transition` hold the desk lock. Followers resume reading the append-only event log. Blocked-run cleanup rewrites lines at their original length (`hansa/run.py::_quiet_left_running_events`).
 - A new setting needs an entry in `SETTING_SPECS`, a check in `validate` and, if the principal saves it, a page field ([page](page.md)); tests compare whole lists of settings.
-- Path rules compare paths as the disk sees them (`hansa/desk.py::_seen`, `hansa/desk.py::stored`, `hansa/desk.py::resolved`); a rule comparing strings lets a spelling slip past.
-- `Desk.redact` takes known keys out of what hansa writes; `Desk.scrub` a new key out of files already written, not the event log.
+- Compare paths through `hansa/desk.py::_seen`, `hansa/desk.py::stored` or `hansa/desk.py::resolved` to cover alternate spellings.
+- `Desk.keys` supplies page keys for redaction, merge refusal, desk names and settings history. `Desk.redact` takes known keys out of new output. `Desk.scrub` takes a new key out of existing files except the event log.
 
 ## Parts of the file
 
@@ -40,7 +40,7 @@ At load it imports only `states`, `outside` and the package, so any module may i
 - `_has_control` to `write_problems`: finding programs; what a lane's write list may not open.
 - `DENY_LIST_WHY` to `stop_text`: what workers may not read.
 - `MCP_TOOLS` to `pattern_path_problem`: local and shared web names, splitting tool and path rules.
-- `desk_paths_problem` to `run_homes`: bounds between desks, the list of desks, shared writes.
+- `desk_paths_problem` to `run_homes`: bounds between desks, the list of desks, the account's page key, shared writes.
 - `rules_problem` to `is_git_rule`: allow-list and web rules.
 - `KeyScrubError` to `Desk`: settings, keys, events, lock, pause, tasks, to-dos, page token.
 - `release_last` to `antigravity_suggestion`: what the page receives, adapter suggestions.
@@ -63,6 +63,7 @@ At load it imports only `states`, `outside` and the package, so any module may i
 - which events alert the principal: `hansa/desk.py::ALERTED`
 - which desk a command finds: `hansa/desk.py::Desk.find`, `hansa/desk.py::refuse_inner_desk`
 - the account's list of desks: `hansa/desk.py::listed_desks`, `hansa/cli.py::cmd_desks`
+- the account's page key and state paths denied to the coordinator: `hansa/desk.py::account_web_token`, `hansa/cli.py::account_state_paths`
 - pausing, the to-dos or the page's token: `hansa/desk.py::Desk.pause`, `hansa/desk.py::Desk.add_ask`, `hansa/desk.py::Desk.web_token`
 - the settings history: `hansa/history.py::record`, `hansa/history.py::text`
 - what the page gets with the settings: `hansa/desk.py::public_settings`

@@ -2,11 +2,11 @@
 
 ## Responsibility
 
-The principal's page. `hansa/web.py` serves it where `hansa serve` binds: the page to all, the API only with its token, a change (POST) also with `X-Hansa`. From outside the machine a change is refused, except to answer or stop a release and to pause or resume, while `settings_from_outside` is off; a page bound beyond the machine's own address (`--host outside:ADDRESS`) refuses every change. `hansa/ui.html` is the whole page. API answers are built in [views](views.md), [desk](desk.md), [records](records.md) and [release](release.md).
+`hansa/web.py` serves the public page shell (`hansa/ui.html`) and authenticates API requests with the desk or account bearer token. POST also needs `X-Hansa`. With `settings_from_outside` off, outside requests can read, answer or stop releases, and pause or resume. `--host outside:ADDRESS` is read-only. API answers draw on [views](views.md), [desk](desk.md), [records](records.md) and [release](release.md).
 
 ## Data
 
-None of its own: saves go through [desk](desk.md) (settings, keys, pause), `alert_push` (push addresses), `rests` (a confirmed top-up) and [release](release.md) (answers, Stop); the alert and push tests and Ping run `hansa/alert.py::test`, `hansa/alert_push.py::test` and `check_provider`; a settings save creates a lane's missing `brief.md`. The token is `hansa/desk.py::web_token`'s. Language uses shared local storage. A non-root page directory prefixes session keys for token, tab, settings section and cost period.
+Saves go through [desk](desk.md), `alert_push`, `rests` and [release](release.md). Alert tests, push tests and Ping use `hansa/alert.py::test`, `hansa/alert_push.py::test` and `check_provider`. A settings save creates a lane's missing `brief.md`. `hansa/web.py::start_web` loads `hansa/desk.py::Desk.web_token` and `hansa/desk.py::account_web_token` once. Language uses shared local storage. Non-root page paths prefix session keys for token, tab, settings section and cost period.
 
 ## Dependencies
 
@@ -17,6 +17,7 @@ None of its own: saves go through [desk](desk.md) (settings, keys, pause), `aler
 - an API route or a new one: `hansa/web.py::_get` or `hansa/web.py::do_POST`, and `hansa/ui.html::api`
 - what a request from outside may do: `hansa/web.py::OUTSIDE_OPEN_POSTS`, `hansa/web.py::from_outside`
 - `hansa serve --host` and the page that only shows: `hansa/cli.py::serve_host`, `hansa/web.py::WIDE_READ_ONLY`
+- when the server records page prefix support: `hansa/cli.py::cmd_serve`, after binding and writing the page's host and port
 - the page's words in either language: `hansa/ui.html::T`
 - hansa's own sentences in Chinese: `hansa/ui.html::serverMessagesZh`, `hansa/page_messages.py::describe` (or another maker: `message`, `annotate`, `status`)
 - a tab or which one opens: `hansa/ui.html::TABS`, `hansa/ui.html::show`

@@ -1634,9 +1634,12 @@ class ServerTest(DeskCase):
         import hansa
         import hansa.run as run
         run.record_serve_code(self.desk)
+        path = self.desk.state_dir / "serve-code"
+        base = {"pid": os.getpid(), "build": hansa.build(), "installed": hansa.installed()}
+        self.assertEqual(json.loads(path.read_text()), base)
+        run.record_serve_code(self.desk, page_bound=True)
         self.assertEqual(json.loads((self.desk.state_dir / "serve-code").read_text()),
-                         {"pid": os.getpid(), "build": hansa.build(), "installed": hansa.installed(),
-                          "page_prefix_version": 1})
+                         {**base, "page_prefix_version": 1})
 
     # -- free space: the floor, and what old tasks kept (hansa/disk.py) ----------------------------------------------
     def test_under_the_memory_floor_nothing_starts_and_running_work_goes_on(self):
@@ -2003,13 +2006,17 @@ class ServerTest(DeskCase):
                 self.assertNotIn("unhandled", en)
                 self.assertTrue(zh.endswith(" · 请在那个会话里再输入一次"), zh)
 
-    def test_hansa_serve_writes_the_code_it_runs_as_it_starts(self):
-        import errno
+    def test_hansa_serve_writes_the_code_it_runs_before_the_page_binds(self):
         import hansa
         from hansa import web
+        path = self.desk.state_dir / "serve-code"
+        base = {"pid": os.getpid(), "build": hansa.build(), "installed": hansa.installed()}
+        write_json(path, {**base, "page_prefix_version": 1})  # stale record, even if the pid is reused
 
         def taken(*args):
+            self.assertEqual(json.loads(path.read_text()), base)
             raise OSError(errno.EADDRINUSE, "in use")
+
         held, real = [], cli.hold_server_lock
 
         def hold(desk):
@@ -2019,9 +2026,7 @@ class ServerTest(DeskCase):
                 cli, "hold_server_lock", hold), self.assertRaises(SystemExit):
             main(["--desk", str(self.desk.root), "serve", "--port", "8765"])
         held[0].close()
-        self.assertEqual(json.loads((self.desk.state_dir / "serve-code").read_text()),
-                         {"pid": os.getpid(), "build": hansa.build(), "installed": hansa.installed(),
-                          "page_prefix_version": 1})
+        self.assertEqual(json.loads(path.read_text()), base)
 
     def test_on_linux_what_a_check_leaves_is_swept_by_its_marker_or_its_folder_on_disk(self):
         from hansa import run

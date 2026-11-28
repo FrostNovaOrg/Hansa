@@ -3054,6 +3054,7 @@ def write_problems(paths, repo=None, root=None, providers=None, denied=(), env=N
         fenced += [(d, _overlaps, f"it is in or above {d}, another desk on this account's list (hansa up), which "
                                   "holds that desk's keys and state") for d in other_desks(root)]
         fenced.append((str(desks_file()), _above, "it would open the account's list of desks, which hansa up runs"))
+        fenced.append((str(account_web_token_file()), _above, "it would open the account's page key"))
     if isinstance(repo, str) and repo.startswith("/"):
         fenced.append((os.path.join(repo, ".git"), lambda a, b: _above(b, a),  # around it: the repository's
                        "it is the repository's .git folder, whose history hansa keeps"))
@@ -3468,9 +3469,69 @@ def lane_repos(s: dict) -> list:
     return [(n, ln["repo"]) for n, ln in lanes.items() if isinstance(ln, dict) and isinstance(ln.get("repo"), str)]
 
 
-def desks_file() -> Path:
+def desks_file(*, env=None) -> Path:
     """The account's list of desks: init and each server start list the desk, and hansa up starts them."""
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "hansa" / "desks.json"
+    env = os.environ if env is None else env
+    return Path(env.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "hansa" / "desks.json"
+
+
+WEB_TOKEN = re.compile(r"v2_[A-Za-z0-9_-]{43}")
+
+
+def account_web_token_file() -> Path:
+    return desks_file().with_name("account-web-token")
+
+
+def _check_account_token_file(st) -> None:
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "not a regular file")
+    if st.st_uid != _uid():
+        raise OSError(errno.EACCES, "belongs to another account")
+
+
+def _read_account_web_token(path: Path, *, close_to_others: bool = False) -> str:
+    """Read only this account's regular file, even if the path changes between checking and opening it."""
+    seen = path.lstat()
+    _check_account_token_file(seen)
+    if close_to_others and not seen.st_mode & stat.S_IRUSR:
+        os.chmod(path, 0o600)  # an owner can make the file readable before opening it
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        st = os.fstat(f.fileno())
+        _check_account_token_file(st)
+        if not os.path.samestat(seen, st):
+            raise OSError(errno.EAGAIN, "the file changed while it was being opened")
+        if close_to_others and stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(f.fileno(), 0o600)
+        raw = f.read(128)  # a key and incidental whitespace, without reading an arbitrarily large malformed file
+    token = raw.decode("ascii", errors="replace").strip()
+    return token if len(raw) < 128 and WEB_TOKEN.fullmatch(token) else ""
+
+
+def account_web_token() -> str | None:
+    """Return or create the account's page key at server start, or report why it could not be used."""
+    from .up import _private_lock
+    listed = desks_file()
+    path = account_web_token_file()
+    try:
+        mkdir_private(listed.parent)
+        with _private_lock(listed) as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            try:
+                token = _read_account_web_token(path, close_to_others=True)
+            except FileNotFoundError:
+                token = ""
+            if not token:
+                try:
+                    _check_account_token_file(path.lstat())
+                except FileNotFoundError:
+                    pass
+                token = "v2_" + _secrets.token_urlsafe(32)
+                write_text(path, token, mode=0o600, follow_symlinks=False)
+            return token
+    except OSError as e:
+        print(f"hansa serve: the account's page key at {str(path)!r} is unavailable ({e.strerror or e}). "
+              "Using this desk's page key.", file=sys.stderr, flush=True)
+        return None
 
 
 def _desks_entries() -> tuple:
@@ -4270,7 +4331,7 @@ class Desk:
         return d
 
     def keys(self) -> dict:
-        """Stored provider, channel and desk secrets, for checking text against."""
+        """Stored provider, channel, desk and account secrets, for checking text against."""
         out = {}
         from .alert_push import keys as push_keys
         from .release import code_key_file
@@ -4284,6 +4345,10 @@ class Desk:
                 continue
             if len(k) >= 8:  # shorter strings would match ordinary text
                 out[name] = k
+        with contextlib.suppress(OSError):  # readers neither make the account key nor report a startup problem
+            token = _read_account_web_token(account_web_token_file())
+            if token:
+                out["the account's page"] = token
         out.update(push_keys(self))
         return out
 
@@ -4381,17 +4446,18 @@ class Desk:
         self.event("resumed", by=by)
 
     def kept_folder(self, real, st) -> str:
-        """The secrets/ or .hansa/ holding an open file, by resolved path or private hard link."""
+        """Where hansa keeps an open file private, by resolved path or private hard link."""
         for d in (self.state_dir, self.secrets_dir):
             top = os.path.realpath(d)
             if real and (real == top or real.startswith(top.rstrip(os.sep) + os.sep)):
-                return d.name
-        held = [self.state_dir / "web-token", self.state_dir / "alerts.json"]
-        held += [Path(r, n) for r, _, ns in os.walk(self.secrets_dir) for n in ns]
-        for s in held:
+                return f"the desk's {d.name}/"
+        held = [(self.state_dir / n, "the desk's .hansa/") for n in ("web-token", "alerts.json")]
+        held += [(Path(r, n), "the desk's secrets/") for r, _, ns in os.walk(self.secrets_dir) for n in ns]
+        held.append((account_web_token_file(), "the account's hansa state folder"))
+        for s, folder in held:
             try:
                 if os.path.samestat(st, os.stat(s)):
-                    return s.parent.name if s.parent == self.state_dir else self.secrets_dir.name
+                    return folder
             except OSError:
                 pass
         return ""
@@ -4580,7 +4646,7 @@ class Desk:
                     os.chmod(f, 0o600)
             token = f.read_text().strip() if f.is_file() else ""
             # The version belongs to the page's explicit bearer authentication protocol.
-            if not re.fullmatch(r"v2_[A-Za-z0-9_-]{43}", token):
+            if not WEB_TOKEN.fullmatch(token):
                 token = "v2_" + _secrets.token_urlsafe(32)
                 write_text(f, token, mode=0o600)
             return token

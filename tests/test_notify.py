@@ -1688,6 +1688,33 @@ class NotifyTest(DeskCase):
         self.assertEqual(s["env"], {"KEEP": "1"})  # other settings there stay
         self.assertEqual(len(list(self.desk.state_dir.glob("coordinator-settings.json.*"))), 1)  # the old one, kept once
 
+    def test_coordinator_and_notify_launch_deny_read_and_edit_of_the_account_page_key(self):
+        from hansa.desk import account_web_token_file
+        state = Path(os.environ["XDG_STATE_HOME"])
+        state.mkdir(exist_ok=True)
+        alias = self.tmp / "state-alias"
+        alias.symlink_to(state)
+        (self.desk.state_dir / "serve-start.json").write_bytes(b"\xff")
+        with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(alias)}):
+            key = account_web_token_file()
+            self.assertFalse(key.exists())
+            r = self.echo_coordinator()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            project = json.loads((self.desk.root / ".claude" / "settings.json").read_text())["permissions"]["deny"]
+            launch = cli.launch_rules(self.desk, str(self.tmp))
+            for rules in (project, launch):
+                for path in (key, key.resolve()):
+                    for tool in ("Read", "Edit"):
+                        self.assertTrue(self.covered(rules, tool, str(path)), (tool, path))
+
+    def test_coordinator_refuses_account_state_paths_that_would_leave_the_key_open(self):
+        for name, why in (("state[1]", "read as a pattern"), ("state), next", "more than one")):
+            with self.subTest(name=name), unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / name)}):
+                r = self.echo_coordinator()
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(why, r.stderr)
+                self.assertIn(name, r.stderr)
+
     def test_the_coordinator_session_gets_a_follower_at_an_inbox_path_hansa_chose(self):
         echo = self.tmp / "echo-claude"  # the session: its pid (hansa's own, which it became) and its options
         echo.write_text("#!/bin/sh\necho \"$$ $@\"\nsleep 2\n")
@@ -2586,6 +2613,22 @@ class NotifyTest(DeskCase):
         self.assertIn("notify-feed", json.loads(log.read_text().splitlines()[-1]))  # the account's hansa did it
         self.assertEqual([x["key"] for x in notify.live_records(self.desk)], [me["key"]])
         self.assertEqual(ask({"op": "feed", "me": me, "pos": 0, "done": 0})["items"], [])
+
+    def test_root_coordinator_denies_the_account_page_key_in_both_homes(self):
+        self.as_root()
+        self.stand_in_runuser()
+        owner_home = self.tmp / "owner-home"
+        root_home = self.tmp / "root-home"
+        runuser = self.tmp / "sbin" / "runuser"
+        runuser.write_text(runuser.read_text().replace("os.execvp", f"os.environ['HOME'] = {str(owner_home)!r}\nos.execvp"))
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(root_home)}):
+            os.environ.pop("XDG_STATE_HOME", None)
+            started = self.coordinator_as_root({})
+        rules = json.loads(started["argv"][started["argv"].index("--settings") + 1])["permissions"]["deny"]
+        for home in (owner_home, root_home):
+            for tool in ("Read", "Edit"):
+                key = home / ".local" / "state" / "hansa" / "account-web-token"
+                self.assertTrue(self.covered(rules, tool, str(key)), (tool, key))
 
     def test_the_coordinator_stays_root_leaves_the_desk_to_the_account_and_uses_roots_claude_folder(self):
         self.as_root()

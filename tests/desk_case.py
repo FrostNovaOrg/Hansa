@@ -3995,11 +3995,20 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
 
     def web_request(self, path, *, method="GET", headers=None, data=b"", raw=False):
         """Run the real request handler and response writer without opening a socket."""
+        return DeskCase.web_handler_request(DeskCase.web_handler(self.desk), path, method=method, headers=headers,
+                                            data=data, raw=raw)
+
+    @staticmethod
+    def web_handler(desk, host="127.0.0.1"):
         from hansa import web
         with unittest.mock.patch.object(web.http.server, "ThreadingHTTPServer") as server, \
                 unittest.mock.patch.object(web.threading, "Thread"):
-            start_web(self.desk, "127.0.0.1", 0)
-        page = object.__new__(server.call_args.args[1])
+            start_web(desk, host, 0)
+        return server.call_args.args[1]
+
+    @staticmethod
+    def web_handler_request(handler, path, *, method="GET", headers=None, data=b"", raw=False):
+        page = object.__new__(handler)
         page.command = method
         page.path = path
         # as a browser on this machine sends it, through the SSH tunnel; "Host": None leaves it out

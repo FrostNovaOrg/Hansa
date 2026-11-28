@@ -28,7 +28,7 @@ from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model
                    LANE_FIELD_SPECS, LANE_MERGE_BATCH, TARGET_FIELD_SPECS, WATCH_TIMEOUT_MIN,
                    lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
-                   PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, work_lane_problem, write_text, mkdir_private)
+                   PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, desks_file, work_lane_problem, write_text, mkdir_private)
 from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO_SUBMODULES,
                   HOLDING_VERDICTS, repo_gone_text, VERIFY_END, VERIFY_TASK, Dispatcher, blocked_held, blocked_line, blocked_next, branch_holds, busy_lanes, check_provider, close_verification, conflict_advice,
                   conflict_places, conflicted_files, finish_merge_check, rounds_of, git, identity_env, keys_in_change, lane_holder,
@@ -431,6 +431,7 @@ def permissions(desk: Desk) -> dict:
     # lane briefs change through `hansa lane brief`: on a server the coordinator's own tools run as root
     guarded = [f"//{r}/settings.json", f"//{r}/secrets/**", f"//{r}/tasks/**", f"//{r}/.hansa/**", f"//{r}/events.jsonl",
                f"//{r}/lanes/**", f"//{r}/statusline.json"]
+    state_paths = account_state_paths(desk)
     # an Edit rule covers every file-editing tool (Write too); //path is absolute. Claude Code allows a write only
     # when every path it resolves to matches, so a link at notes/ leads nowhere without asking; the denials still win.
     # A desk reached through a link (/tmp on macOS is /private/tmp) gets the rule for each spelling: a path written
@@ -438,15 +439,46 @@ def permissions(desk: Desk) -> dict:
     # hansa's own commands the session runs without a question (up.allow_rules): matched from the start of the
     # command line, so a hidden command, an unknown word or options before the command are asked about
     return {"allow": [*up.allow_rules(), *(f"Edit(//{x.lstrip('/')}/notes/**)" for x in desk_spellings(desk))],
-            "deny": desk_read_denials(desk) + [f"Edit({g})" for g in guarded] + other_desk_rules(desk, "Edit")
+            "deny": desk_read_denials(desk, state_paths) + [f"Edit({g})" for g in guarded]
+            + account_state_rules("Edit", state_paths)
+            + other_desk_rules(desk, "Edit")
             + no_publish_rules()}
 
 
-def desk_read_denials(desk: Desk) -> list:
-    """Read denied on the desk's secrets/ and .hansa/: in its .claude/settings.json, and to a session hansa
-    notify-launch starts (launch_rules); and on those of each other desk on the account's list (other_desk_rules)."""
+def desk_read_denials(desk: Desk, state_paths=None) -> list:
+    """Read denied on desks' secrets/ and .hansa/ and on the account's state folder, including in notify-launch."""
     r = str(desk.root).lstrip("/")
-    return [f"Read(//{r}/secrets/**)", f"Read(//{r}/.hansa/**)", *other_desk_rules(desk, "Read")]
+    state_paths = account_state_paths(desk) if state_paths is None else state_paths
+    return [f"Read(//{r}/secrets/**)", f"Read(//{r}/.hansa/**)", *account_state_rules("Read", state_paths),
+            *other_desk_rules(desk, "Read")]
+
+
+def account_state_paths(desk: Desk) -> list:
+    """The state folder now and the server's, when the coordinator starts in a different environment."""
+    paths = [os.path.abspath(desks_file().parent)]
+    if not account.desk_account(desk.root):  # for root on another account's desk, its own hansa reads its record
+        record = desk.state_dir / "serve-start.json"
+        try:
+            start = read_json(record) if record.is_file() else None
+        except (OSError, UnicodeError):
+            start = None
+        env = start.get("env") if isinstance(start, dict) else None
+        if isinstance(env, dict) and isinstance(env.get("XDG_STATE_HOME", ""), str):
+            paths.append(os.path.abspath(desks_file(env=env).parent))
+    return list(dict.fromkeys(paths))
+
+
+def account_state_rules(tool: str, paths: list) -> list:
+    """Close the account's page key and its temporary writes under the state folders' path spellings."""
+    return list(dict.fromkeys(f"{tool}(//{x.lstrip('/')}/**)" for path in paths for x in path_spellings(path)))
+
+
+def account_state_problem(paths: list) -> str:
+    for path in paths:
+        why = pattern_path_problem(path, "the account's state folder", "its page key")
+        if why:
+            return why
+    return rules_problem(account_state_rules("Read", paths))
 
 
 def other_desk_rules(desk: Desk, tool: str) -> list:
@@ -488,8 +520,10 @@ def launch_rules(desk: Desk, home: str) -> list:
         there = set()
     names = sorted({*DESK_FILES, *there} - {desk.notes_dir.name, desk.worktrees_dir.name})
     r = str(desk.root).lstrip("/")
-    return [*no_publish_rules(), *desk_read_denials(desk),
-            *(f"Edit(//{r}/{n}{end})" for n in names for end in ("", "/**")), *other_desk_rules(desk, "Edit"),
+    state_paths = account_state_paths(desk)
+    return [*no_publish_rules(), *desk_read_denials(desk, state_paths),
+            *(f"Edit(//{r}/{n}{end})" for n in names for end in ("", "/**")), *account_state_rules("Edit", state_paths),
+            *other_desk_rules(desk, "Edit"),
             *no_read_rules([os.path.join(home, f) for f in home_secrets(shell_startup=False)])]
 
 
@@ -2199,7 +2233,8 @@ def cmd_notify_launch(a):
     # in the command's own --disallowedTools list when it has one. Checked as hansa coordinator checks its own
     home = os.environ.get("HOME") or os.path.expanduser("~")
     rules = launch_rules(desk, home)
-    unsplit = rules_problem(rules) or desk_paths_problem(desk, [home, *run_homes()])
+    unsplit = (rules_problem(rules) or desk_paths_problem(desk, [home, *run_homes()])
+               or account_state_problem(account_state_paths(desk)))
     if unsplit:  # a deny rule Claude Code would split, or one under a path it reads as a pattern, closes nothing
         raise SystemExit(f"hansa: the coordinator's session was not started: {unsplit}")
     # only the claude this desk uses (HANSA_CLAUDE's, else the first found: the one hansa doctor reports), never the
@@ -2443,6 +2478,7 @@ def cmd_serve(a):
         views.page_held_file(desk).unlink(missing_ok=True)
         write_text(desk.state_dir / "web-port", str(port))  # what hansa web opens
         write_text(desk.state_dir / "web-host", host)  # with it, where hansa status says the page is
+        record_serve_code(desk, page_bound=True)
     else:  # what hansa status, hansa up and hansa web say while this server runs without its page
         write_json(views.page_held_file(desk), {"port": held_at, "pid": os.getpid()})
     beat(desk)  # its rounds count from now, not from the last server's
@@ -2633,6 +2669,9 @@ def cmd_coordinator(a):
         raise SystemExit(f"hansa: the coordinator's session was not started: {unsplit}")
     moved = desk_paths_problem(desk, [home, *run_homes(env)]) or next(
         (w for w in (pattern_path_problem(r, "a lane's repository", "git's data in it") for r in repos) if w), "")
+    owner_state = plan.get("account_state") if theirs else None
+    owner_state = [x for x in owner_state if isinstance(x, str) and os.path.isabs(x)] if isinstance(owner_state, list) else []
+    moved = moved or account_state_problem([*account_state_paths(desk), *owner_state])
     if moved:  # a deny rule under it would close another folder and leave its own open
         raise SystemExit(f"hansa: the coordinator's session was not started: {moved}")
     argv += ["--model", model]
@@ -2670,6 +2709,8 @@ def cmd_coordinator(a):
     own = own_folder_rules(env)  # the folder Claude Code runs from for this session: root's, when root runs it
     if theirs:  # the desk's .claude/settings.json is the account's, and its hooks would run as root: root's own
         rules = permissions(desk)
+        rules["deny"] = list(dict.fromkeys([*rules["deny"], *account_state_rules("Read", owner_state),
+                                          *account_state_rules("Edit", owner_state)]))
         rules["deny"] += own
         argv += ["--setting-sources", "user", "--settings", json.dumps({"permissions": rules, "hooks": hooks, **QUIET})]
     else:
@@ -2841,6 +2882,7 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
         desk.event("no_read_skipped", why=line)
     return {"repos": sorted({ln["repo"] for ln in s["lanes"].values()}), "model": co.get("model") or p["model"],
             "effort": co.get("effort") or "", "env": provider_env(desk, co["provider"], p, run=False),
+            "account_state": account_state_paths(desk),
             "no_read": kept, "no_read_refused": unkept,
             "compact": {"working_at": compact_settings(s)["working_at"]}, "started": started,
             "language": s.get("alert_language"),  # the status line's, until hansa serve's summary gives it

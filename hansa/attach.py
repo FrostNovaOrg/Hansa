@@ -73,7 +73,7 @@ def read_problem(desk, path, st, denied=None) -> str:
     real = str(path) if path else ""
     kept = desk.kept_folder(real, st)
     if kept:
-        return f"is a file in the desk's {kept}/, which no agent reads"
+        return f"is a file in {kept}, which no agent reads"
     if not real:
         return "cannot determine the source file's path to check worker read permissions"
     if denied is None:

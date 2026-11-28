@@ -9458,10 +9458,12 @@ def server_state(desk: Desk) -> dict:
             "pid": pid, "quiet": quiet, "answers": answers}
 
 
-def record_serve_code(desk: Desk) -> None:
-    """Record the running build, its install time and its page's URL prefix support."""
-    write_json(desk.state_dir / "serve-code", {"pid": os.getpid(), "build": build(), "installed": installed(),
-                                             "page_prefix_version": 1})
+def record_serve_code(desk: Desk, *, page_bound: bool = False) -> None:
+    """Record the running build, with URL prefix support once the bound page's address is recorded."""
+    record = {"pid": os.getpid(), "build": build(), "installed": installed()}
+    if page_bound:
+        record["page_prefix_version"] = 1
+    write_json(desk.state_dir / "serve-code", record)
 
 
 LOCALE_ENV = ("LANG", "LC_ALL")  # the locale variables of BASE_ENV: what of hansa's own locale its runs get
