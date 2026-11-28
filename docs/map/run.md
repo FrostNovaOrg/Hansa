@@ -23,10 +23,10 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 - To change provider programs, connections or keys at launch: `hansa/run.py::provider_program`, `hansa/run.py::provider_env`
 - To change quota resets, credit, login or model rests, or Ping: `hansa/run.py::rest_provider`, `hansa/run.py::check_provider`
 - To change automatic provider checks or their advice: `hansa/run.py::Dispatcher.probe_providers`, `hansa/run.py::quota_probe_text`
-- To change worker prompts, model, effort, `--max-turns` or `retry --update`: `hansa/run.py::start`, `hansa/run.py::prepare`
+- Launch prompts, limits, model, effort, `retry --update`: `hansa/run.py::start`, `hansa/run.py::prepare`, `hansa/run.py::total_time_note`
 - To change results, usage, commits, retries or their conversations: `hansa/run.py::finish`, `hansa/run.py::continuation`
 - To change saved logs, key redaction or check hints: `hansa/run.py::publish`, `hansa/run.py::output_hints`
-- To change leftover work, what a run left running, resumes or reporting at a ceiling: `hansa/run.py::Dispatcher.ended`, `hansa/run.py::sweep`, `hansa/run.py::wrap_up`
+- Leftover work and Claude Code reports after a ceiling: `hansa/run.py::Dispatcher.ended`, `hansa/run.py::sweep`, `hansa/run.py::wrap_up`
 - To change blocked results or to-dos: `hansa/run.py::block`, `hansa/run.py::open_blocked_todo`
 - To change lane setup, task checks or their retries: `hansa/run.py::with_setup`, `hansa/run.py::finish_check`
 - To change automatic `--verify` or how verdicts are read: `hansa/run.py::Dispatcher.verify_after`, `hansa/run.py::verdict_of_answer`
