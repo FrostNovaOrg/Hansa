@@ -1634,6 +1634,38 @@ class PageTest(DeskCase):
                 self.assertEqual(output["requests"][-1]["headers"]["X-Hansa"], "1")
                 self.assertNotIn("hansa.token", output["snapshots"][-1]["local"])
 
+    def test_web_page_sends_requests_and_cleans_key_address_under_its_path(self):
+        for pathname in ("/d/k3/", "/d/k3/index.html"):
+            with self.subTest(pathname=pathname):
+                output = self.page_preferences(pathname=pathname, hash="#t=desk-token",
+                                               pictures={"t0042/0": "image/png"},
+                                               actions=[{"api": "/api/pause", "body": {}}, {"picture": ["t0042", 0]}])
+                paths = [request["path"] for request in output["requests"]]
+                self.assertIn("/d/k3/api/status", paths)
+                self.assertIn("/d/k3/api/picture?task=t0042&n=0", paths)
+                self.assertEqual(output["posts"], [{"path": "/d/k3/api/pause", "body": {}}])
+                for request in output["requests"]:
+                    self.assertTrue(request["path"].startswith("/d/k3/api/"), request["path"])
+                    self.assertEqual(request["headers"]["Authorization"], "Bearer desk-token")
+                self.assertEqual(output["historyReplacements"], [[None, "", "/d/k3/"]])
+
+    def test_web_page_keeps_session_choices_by_path_and_shares_language(self):
+        output = self.page_preferences(pathname="/d/k3/", hash="#t=desk-token", actions=[
+            {"tab": "settings", "group": "security"}, {"tab": "cost", "period": 30}, {"language": "zh-CN"},
+            {"pathname": "/"}, {"tab": "cost"}, {"pathname": "/d/k4/"}, {"pathname": "/d/k3/"}])
+        initial, _, _, desk, root, root_cost, other_desk, reopened = output["snapshots"]
+        self.assertEqual(initial["session"], {"/d/k3/hansa.token": "desk-token", "/d/k3/hansa.tab": "status"})
+        self.assertEqual(desk["session"], {"/d/k3/hansa.token": "desk-token", "/d/k3/hansa.tab": "cost",
+                                           "/d/k3/hansa.settingsSection": "security", "/d/k3/hansa.costPeriod": "30"})
+        for snapshot in (root, other_desk):
+            self.assertEqual((snapshot["pageToken"], snapshot["tab"], snapshot["group"]), ("", "status", "providers"))
+        self.assertEqual(root_cost["period"], "7")
+        self.assertEqual((reopened["pageToken"], reopened["tab"], reopened["group"], reopened["period"]),
+                         ("desk-token", "cost", "security", "30"))
+        self.assertEqual(output["localWrites"], [["hansa.language", "zh-CN"]])
+        for snapshot in (desk, root, other_desk, reopened):
+            self.assertEqual(snapshot["language"], "zh-CN")
+
     def test_web_page_keeps_bootstrap_in_memory_when_storage_is_unavailable(self):
         for mode in ("missing", "access", "read", "write"):
             with self.subTest(mode=mode):

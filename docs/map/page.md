@@ -6,7 +6,7 @@ The principal's page. `hansa/web.py` serves it where `hansa serve` binds: the pa
 
 ## Data
 
-None of its own: saves go through [desk](desk.md) (settings, keys, pause), `alert_push` (push addresses), `rests` (a confirmed top-up) and [release](release.md) (answers, Stop); the alert and push tests and Ping run `hansa/alert.py::test`, `hansa/alert_push.py::test` and `check_provider`; a settings save creates a lane's missing `brief.md`. The token is `hansa/desk.py::web_token`'s. The browser keeps the language in local storage and the token, tab, settings section and cost period in session storage.
+None of its own: saves go through [desk](desk.md) (settings, keys, pause), `alert_push` (push addresses), `rests` (a confirmed top-up) and [release](release.md) (answers, Stop); the alert and push tests and Ping run `hansa/alert.py::test`, `hansa/alert_push.py::test` and `check_provider`; a settings save creates a lane's missing `brief.md`. The token is `hansa/desk.py::web_token`'s. Language uses shared local storage. A non-root page directory prefixes session keys for token, tab, settings section and cost period.
 
 ## Dependencies
 
@@ -45,7 +45,7 @@ None of its own: saves go through [desk](desk.md) (settings, keys, pause), `aler
 ## Parts of the file
 
 - `head` to `main`: the document, styles, header controls and tab containers.
-- `keptChoice` to `T`: kept choices, the token, tab names and both languages' text.
+- `pagePath` to `T`: directory, choices, token, tabs and translations.
 - `EFFORTS` to `headerMenuButton`: elements, the API call, tab switching, the header's summary and menus.
 - `taskStepTime` to `clearLine`: the task panel, pictures, hansa's sentences in Chinese, waiting reasons, events, the coordinator's mod and daily-clear lines.
 - `FLOW_STEPS` to `checkButton`: the Status tab (strip, lanes, polling, render, waiting to-dos and top-ups, releases, Ping), and Work and cost's timeline.

@@ -4490,16 +4490,16 @@ const foreignReply = kind => {
   return {type:"basic", status:kind === "html" ? 200 : Number(kind), headers:{get:name => name.toLowerCase() === "content-type" ? "text/html" : null}, json:unparsed};
 };
 // Every answer of hansa serve carries its own header; the stand-ins below answer as hansa serve.
-const fetch = async (path, options) => {
-  const r = await serveAnswer(path, options);
+const fetch = async (path, options, folder) => {
+  apiRequests.push({path, headers:{...options?.headers}, credentials:options?.credentials, mode:options?.mode, cache:options?.cache, redirect:options?.redirect});
+  if (options && options.method === "POST") apiPosts.push({path, body:JSON.parse(options.body)});
+  else apiGets.push(path);
+  const r = await serveAnswer(path.startsWith(folder) ? "/" + path.slice(folder.length) : path, options);
   if (r.foreign) return r;
   const own = r.headers;
   return {...r, headers:{get:name => name.toLowerCase() === "x-hansa-serve" ? "1" : own?.get(name) ?? null}};
 };
 const serveAnswer = async (path, options) => {
-  apiRequests.push({path, headers:{...options?.headers}, credentials:options?.credentials, mode:options?.mode, cache:options?.cache, redirect:options?.redirect});
-  if (options && options.method === "POST") apiPosts.push({path, body:JSON.parse(options.body)});
-  else apiGets.push(path);
   if (serverGone) throw new TypeError("Failed to fetch");
   if (foreignAnswer) return {...foreignReply(foreignAnswer), foreign:true};
   if (serverErrorPaths.some(p => path.startsWith(p))) return {status:500, json:async () => ({error:"example server failure"})};
@@ -4599,7 +4599,7 @@ async function advance(milliseconds) {
   }
   timerNow = end;
 }
-function openPage(search = "", hash = "") {
+function openPage(search = "", hash = "", pathname = "/") {
   for (const key of Object.keys(ids)) delete ids[key];
   timers.clear(); timerNow = 0;
   document.documentElement = new El("html"); document.activeElement = null; document.title = "Hansa";
@@ -4614,8 +4614,9 @@ function openPage(search = "", hash = "") {
   }
   for (const key of Object.keys(windowEvents)) delete windowEvents[key];
   for (const tab of ["status", "goals", "tasks", "todos", "gaps", "notes", "settings", "cost"]) document.querySelector("#tab-" + tab).hidden = tab !== "status";
-  const context = vm.createContext({document, fetch, navigator: {language: process.argv[4] || "en"},
-  location: {search, hash, reload() { reloads++; }}, history: {replaceState(...args) { historyReplacements.push(args); }},
+  const folder = pathname.slice(0, pathname.lastIndexOf("/") + 1);
+  const context = vm.createContext({document, fetch:(path, options) => fetch(path, options, folder), navigator: {language: process.argv[4] || "en"},
+  location: {search, hash, pathname, reload() { reloads++; }}, history: {replaceState(...args) { historyReplacements.push(args); }},
   URLSearchParams, performance:{now:() => timerNow},
   setTimeout:later, clearTimeout:id => timers.delete(id),
   setInterval(f, delay) { (windowEvents.interval ||= []).push(f); return later(f, delay, true); },
@@ -4654,7 +4655,7 @@ function openPage(search = "", hash = "") {
 }
 let finishOutsideRule;
 if (ask === "outside-rule-pending") settingsGetGate = new Promise(resolve => { finishOutsideRule = resolve; });
-let ctx = openPage(preferences.search, preferences.hash);
+let ctx = openPage(preferences.search, preferences.hash, preferences.pathname);
 const walk = (el, f) => { if (el instanceof El) { f(el); el.kids.forEach(k => walk(k, f)); } };
 const headerLinks = () => descendants(ids.header, "a").map(el => ({tag:el.tag, ...el.attrs,
   parent:el.parentElement.tag, previous:el.parentElement.kids[el.parentElement.kids.indexOf(el) - 1]?.id,
@@ -5103,6 +5104,7 @@ else if (ask === "preferences") (async () => {
   const snapshots = [snapshot()];
   for (const action of preferences.actions || []) {
     if (action.api) await run(`api(${JSON.stringify(action.api)}, ${JSON.stringify(action.body)})`);
+    if (action.picture) await run(`pictureUrl(...${JSON.stringify(action.picture)})`);
     if (action.tab) await document.querySelectorAll("#tabs button").find(el => el.dataset.tab === action.tab).click();
     if (action.group) await run(`settingsNavButtons[${JSON.stringify(action.group)}].click()`);
     if (action.period) {
@@ -5125,10 +5127,10 @@ else if (ask === "preferences") (async () => {
       const event = {prevented:false, returnValue:null, preventDefault() { this.prevented = true; }};
       for (const handler of windowEvents.beforeunload || []) handler(event);
       unloadWarnings.push({prevented:event.prevented, returnValue:event.returnValue});
-      if (!(event.prevented && action.cancelReload)) ctx = openPage();
+      if (!(event.prevented && action.cancelReload)) ctx = openPage("", "", ctx.location.pathname);
     }
-    if (action.newTab) { session = storage(); ctx = openPage(); }
-    else if (action.reload) ctx = openPage(action.search || "", action.hash || "");
+    if (action.newTab) { session = storage(); ctx = openPage("", "", ctx.location.pathname); }
+    else if (action.reload || action.pathname) ctx = openPage(action.search, action.hash, action.pathname ?? ctx.location.pathname);
     await flush(); snapshots.push(snapshot());
   }
   console.log(JSON.stringify({snapshots, reloads, historyReplacements, unloadWarnings, sessionWrites:session.writes, localWrites:local.writes,
@@ -8212,13 +8214,13 @@ else if (ask === "task-steps")'''))
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
-    def page_preferences(self, *, language="en", **preferences):
+    def page_preferences(self, *, language="en", pictures=None, **preferences):
         if not shutil.which("node"):
             self.skipTest("needs node to run the page's script")
         harness = self.tmp / "preferences-page.js"
         harness.write_text(self.PAGE_HARNESS)
         page = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
-        replies = {"pagePreferences": preferences, "/api/status": views.status(self.desk),
+        replies = {"pagePreferences": preferences, "pictures": pictures, "/api/status": views.status(self.desk),
                    "/api/settings": public_settings(self.desk), "/api/events": [], "/api/tasks": views.task_list(self.desk), "/api/notes": [], "/api/gaps": [], "/api/goals": [],
                    "/api/cost": {"total": {"tokens": 0, "usd": 0}, "by": {}, "unpriced_models": []}}
         result = subprocess.run(["node", str(harness), str(page), "preferences", language],
