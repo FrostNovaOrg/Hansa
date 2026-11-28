@@ -52,7 +52,12 @@ class CodexTest(DeskCase):
                               "or when time is up", "cannot continue the run",
                               "what you have written in your messages", "a few lines at a time", "before either limit"):
                     self.assertIn(words, system)
-                self.assertIn("verdict and report" if kind == "verify" else "write your report", system)
+                if kind == "verify":
+                    self.assertIn("write your verdict and report well before either limit, and a verdict on what you "
+                                  "reached is worth more than none", system)
+                else:
+                    self.assertIn("write your report well before either limit.", system)
+                    self.assertNotIn("a verdict on what you reached", system)
 
     def test_codex_shared_rests_same_home_on_one_and_two_desks(self):
         from hansa import rests, run

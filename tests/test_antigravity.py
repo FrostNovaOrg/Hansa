@@ -471,7 +471,12 @@ class AntigravityRunTest(DeskCase):
                               "cannot continue the run", "what you have written in your messages",
                               "a few lines at a time", "before either limit"):
                     self.assertIn(words, said)
-                self.assertIn("verdict and report" if kind == "verify" else "write your report", said)
+                if kind == "verify":
+                    self.assertIn("write your verdict and report well before either limit, and a verdict on what you "
+                                  "reached is worth more than none", said)
+                else:
+                    self.assertIn("write your report well before either limit.", said)
+                    self.assertNotIn("a verdict on what you reached", said)
 
     def test_the_read_policy_of_a_run_and_of_a_check(self):
         from hansa import run

@@ -5753,6 +5753,35 @@ class AdapterRunTableTest(DeskCase):
                     self.assertIn("cannot be continued to write one", next_step)
                     self.assertNotIn("--report", next_step)
 
+    def test_verification_stopped_at_the_adapter_turn_ceiling_offers_to_verify_again(self):
+        from hansa import notify, run
+        self.fake_kind()
+        self.save_fake()
+        parent = self.desk.new_task("Build the fixture", lane="a")
+        self.desk.update(parent, state="done")
+        dispatcher = run.Dispatcher(self.desk)
+        for report in ("Read the fixture.", ""):
+            with self.subTest(has_report=bool(report)):
+                write_json(self.answer, {"type": "result", "subtype": "error_max_turns", "is_error": True,
+                                         "num_turns": 8, "result": report})
+                vid = self.desk.new_task("Verify the fixture", lane="a", kind="verify", parent=parent)
+                proc = run.start(self.desk, vid, "a", "fx")
+                dispatcher.ended(vid, proc.wait(timeout=60))
+                m = self.desk.meta(vid)
+                shown = self.hansa("show", vid).split("\nnext: ", 1)[1].strip()
+                post = notify.task_line(self.desk, m).split(" · next: ", 1)[1]
+                for step in (shown, post):
+                    if report:
+                        self.assertIn(f"the report (hansa show {vid} --report) holds what the worker had written", step)
+                    else:
+                        self.assertIn("nothing was kept for the report because this provider's runs cannot be continued",
+                                      step)
+                        self.assertNotIn("--report", step)
+                    self.assertIn(f"hansa verify {parent} to try again", step)
+                    self.assertIn("raising the ceiling first if it was simply long (hansa lane set a max_turns N)", step)
+                    self.assertNotIn("split the task", step)
+                    self.assertNotIn("--max-turns on the task", step)
+
     def test_adapter_time_ceiling_keeps_its_answer_and_advice_after_the_provider_is_removed(self):
         from hansa import run
         self.fake_kind()
@@ -5761,7 +5790,9 @@ class AdapterRunTableTest(DeskCase):
         answer = {"type": "result", "subtype": "error_during_execution", "is_error": True,
                   "num_turns": 3, "result": report}
         write_json(self.answer, answer)
-        vid = self.desk.new_task("Verify the fixture", lane="a", kind="verify")
+        parent = self.desk.new_task("Build the fixture", lane="a")
+        self.desk.update(parent, state="done")
+        vid = self.desk.new_task("Verify the fixture", lane="a", kind="verify", parent=parent)
         proc = run.start(self.desk, vid, "a", "fx")
         code = proc.wait(timeout=60)
         self.desk.update(vid, timed_out=True)
@@ -5775,7 +5806,8 @@ class AdapterRunTableTest(DeskCase):
         self.assertEqual(self.desk.save_settings(s), [])
         shown = self.hansa("show", vid)
         self.assertIn(f"the report (hansa show {vid} --report)", shown)
-        self.assertIn("raise the ceiling (hansa lane set a timeout_min N)", shown)
+        self.assertIn(f"hansa verify {parent} to try again", shown)
+        self.assertIn("raising the ceiling first if it was simply long (hansa lane set a timeout_min N)", shown)
 
     def test_a_task_on_the_kind_runs_its_adapter_with_its_variables(self):
         from hansa import run

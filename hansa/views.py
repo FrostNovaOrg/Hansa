@@ -2317,8 +2317,12 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) ->
                     if report_of(desk, tid) else
                     "nothing was kept for the report because this provider's runs cannot be continued to write one")
             lane = m["lane"]
+            task_override = "" if verifying else " or --max-turns on the task"
             limit = (f"hansa lane set {lane} timeout_min N" if m.get("timed_out")
-                     else f"hansa lane set {lane} max_turns N or --max-turns on the task")
+                     else f"hansa lane set {lane} max_turns N{task_override}")
+            if verifying:
+                return (f"{kept}, and you can run hansa verify {m.get('parent')} to try again, "
+                        f"raising the ceiling first if it was simply long ({limit})")
             return f"{kept}, and you can split the task or, if it was simply long, raise the ceiling ({limit})"
     if verifying:
         if state == "done":

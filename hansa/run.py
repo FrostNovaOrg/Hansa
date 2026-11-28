@@ -5079,6 +5079,7 @@ def total_time_note(lane: dict, meta: dict, turns: int, adapter: dict | None) ->
     began = time.strftime("%H:%M", time.localtime(meta["started"]))
     included = "lane setup" if verifying else "lane setup and the check after you end"
     report = "your verdict and report" if verifying else "your report"
+    verdict = ", and a verdict on what you reached is worth more than none" if verifying else ""
     clock = (f"- This run may take {lane.get('timeout_min', LANE_TIMEOUT_MIN)} minutes in all, counted from {began} "
              f"(this machine's local time, shown by `date`), including {included}.\n")
     if adapter:
@@ -5086,9 +5087,9 @@ def total_time_note(lane: dict, meta: dict, turns: int, adapter: dict | None) ->
                 "or when time is up, and keeps only what you have written in your messages as the report "
                 "because it cannot continue the run.\n"
                 f"  Write down what you find as you go, a few lines at a time, and write {report} "
-                "well before either limit.\n")
+                f"well before either limit{verdict}.\n")
     return (clock + f"  Your ceiling is {turns} (counted in Claude Code turns).\n"
-            f"  hansa stops the run at either limit and gives you one short chance to write {report}.\n")
+            f"  hansa stops the run at either limit and gives you one short chance to write {report}{verdict}.\n")
 
 
 def around_note(desk: Desk, lane: dict, meta: dict, lane_name: str = "", tmp: str = "") -> str:

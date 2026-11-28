@@ -555,10 +555,12 @@ class VerifyTest(DeskCase):
                               "hansa stops the run at either limit", "one short chance to write"):
                     self.assertIn(words, said)
                 if kind == "verify":
-                    self.assertIn("verdict and report", said)
+                    self.assertIn("write your verdict and report, and a verdict on what you reached is worth more than none",
+                                  said)
                 else:
                     self.assertIn("check after you end", said)
                     self.assertIn("write your report", said)
+                    self.assertNotIn("a verdict on what you reached", said)
 
     def test_workers_and_verifiers_get_bash_limits_from_the_lanes_check_limit(self):
         from hansa import run
