@@ -208,6 +208,9 @@ codex's stderr, and classed on the whole text, so that hansa's own readings take
 
 Codex's reset time (`try again at 3:05 PM`, or with a date) is read by the adapter and passed on as `resets_at`,
 which hansa reads. A model warning is said in the result and `codex_warnings`; it never fails a run alone.
+On an unsuccessful run, `error_diagnostic` holds the failure diagnostic when messages or recent tool steps are
+added to `result`, with an empty string when a ceiling or stop supplies no diagnostic. When the report ends with
+a `Recent tool steps` section, `report_tail_lines` counts its lines, including the heading.
 hansa gives the login command from the provider's program and home, both shell quoted, and adds
 `hansa ping NAME`.
 

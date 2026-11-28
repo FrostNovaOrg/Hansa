@@ -70,6 +70,10 @@ run with tool steps adds up to nine recent steps from events the adapter has alr
 each, newest last. A provider safety stop keeps its diagnostic alone. hansa saves the full report text the
 adapter returns. Read it with `hansa show ID --report`.
 
+The answer includes `error_diagnostic` with the failure diagnostic when it reports refused actions or appends
+recent tool steps, and with an empty string when it answers at a ceiling or stop. When the report ends with a
+`Recent tool steps` section, `report_tail_lines` counts its lines, including the heading.
+
 ## How failures read
 
 A failed run is answered with the fields and sentences the Codex adapter gives for the same kind of failure, so

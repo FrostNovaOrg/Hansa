@@ -15,6 +15,7 @@ from hansa.cli import init_desk
 from hansa.desk import Desk
 from hansa import views
 from hansa.web import _top_up_provider
+from tests.kit import until
 
 
 class ErrorMappings(Scratch):
@@ -39,6 +40,61 @@ class ErrorMappings(Scratch):
         self.assertEqual(report, [*messages, "Recent tool steps\n- command: rg 'Connection dropped' tests/"])
         self.assertEqual(hansa_run.unusable_reason(run, self.err, codex=True), ("", ""))
         self.assertEqual(hansa_run.network_reason(run, self.err), "")
+
+    def answer_with_notice(self, message, notice, ending):
+        def command(step):
+            return {"type": "item.started", "item": {
+                "id": f"cmd-{step}", "type": "command_execution", "command": "git status"}}
+
+        first = "Checking the fixture." if ending == "provider error" else message
+        messages = [first, "I checked the fixture."]
+        events = [{"type": "item.completed", "item": {"type": "agent_message", "text": m}} for m in messages]
+        events.append(command(1))
+        if ending == "turn ceiling":
+            events.append(command(2))
+        if ending == "provider error":
+            events.append({"type": "turn.failed", "error": {"message": notice}})
+        fixture = self.root / "notice.jsonl"
+        fixture.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+        if ending == "time limit":
+            self.codex_record.unlink(missing_ok=True)
+            p = self.start(self.worker_argv(), self.env(fixture, FAKE_CODEX_HANG_AFTER="1"))
+            try:
+                until(self, lambda: hansa_run.read_json(self.codex_record, {}).get("children"), timeout=20,
+                      failure=lambda: "Codex did not finish replaying its fixture")
+            finally:
+                p.terminate()  # the signal hansa sends at the time limit
+                out, err = p.communicate(timeout=20)
+            self.err = err.decode(errors="replace")
+            self.assertEqual(p.returncode, 128 + signal.SIGTERM, self.err)
+            run = json.loads(out)
+        else:
+            argv = self.worker_argv(max_turns=1) if ending == "turn ceiling" else None
+            run, code = self.run_worker(fixture, argv=argv)
+            self.assertEqual(code, 1, self.err)
+        subtype = "error_max_turns" if ending == "turn ceiling" else "error_during_execution"
+        self.assertEqual((run["subtype"], run["is_error"]), (subtype, True), run)
+        if ending != "provider error":
+            self.assertTrue(run["result"].startswith(message), run["result"])
+        return run
+
+    def test_safety_notice_in_the_report_or_from_the_provider(self):
+        notice = "The provider's safeguards flagged this message. It was flagged for possible cybersecurity risk."
+        for ending in ("turn ceiling", "time limit", "provider error"):
+            with self.subTest(ending=ending):
+                run = self.answer_with_notice(notice, notice, ending)
+                if ending != "provider error":
+                    self.assertIsNotNone(hansa_run.SAFETY_NOTICE.match(run["result"]))
+                self.assertEqual(hansa_run.safety_stopped(run), ending == "provider error", run["result"])
+
+    def test_usage_limit_in_the_report_or_from_the_provider(self):
+        notice = "You've hit your usage limit. Try again later."
+        for ending in ("turn ceiling", "time limit", "provider error"):
+            with self.subTest(ending=ending):
+                run = self.answer_with_notice(f'The fixture says "{notice}"', notice, ending)
+                reason = ("quota", "out of quota (HTTP 429)") if ending == "provider error" else ("", "")
+                self.assertEqual(hansa_run.unusable_reason(run, self.err), reason, run["result"])
 
     def test_usage_limit_rests_until_the_reset(self):
         run = self.failed_run("usage_limit.jsonl")

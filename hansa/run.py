@@ -318,8 +318,8 @@ RESET_CLOCK = re.compile(r"\bresets?\s+(?:at\s+)?(\d{1,2})(?!\d)(?::(\d{2}))?\s*
 # a failure to route around (safety_stopped, block). Its stop_reason, from Claude Code on any provider or from the
 # Codex converter (contrib/codex/shim),
 SAFETY_STOPS = {"content_filter", "refusal"}
-# or, on an error, Claude Code's notice for such a stop at the start of its result (after an optional "API Error: "),
-# matched by its fixed words, not by the model's name
+# or, on an error, a safety notice at the start of the adapter's diagnostic when supplied, otherwise at the start
+# of the result. An optional "API Error: " may precede the fixed words, and the model name may vary.
 SAFETY_NOTICE = re.compile(r"(?:API Error: )?(?:[^\n]{1,200}?'s safeguards flagged this (?:message|session)"
                            r"|[^\n]{1,200}? can't help with this\. Start a new session to continue\."
                            r"|Claude Code is unable to respond to this request, which appears to violate our Usage Policy"
@@ -5953,7 +5953,8 @@ def refusal_reasons(home: Path, sid: str) -> dict:
 
 
 def run_diagnostic(run: dict) -> str:
-    """Read an adapter's failure diagnostic apart from its report, with the old result as a fallback."""
+    """Read the adapter's failure diagnostic when supplied, otherwise the result.
+    An empty diagnostic is used as given, as when a ceiling or stop leaves a report without a provider error."""
     diagnostic = run.get("error_diagnostic")
     if not isinstance(diagnostic, str):
         diagnostic = run.get("result")
@@ -5961,8 +5962,9 @@ def run_diagnostic(run: dict) -> str:
 
 
 def safety_stopped(run) -> bool:
-    """Whether the provider's safety check stopped this run, from its result (the one place that decides it; see
-    SAFETY_STOPS): asked before anything else reads a run's result, at every end (resume, wrap_up, finish)."""
+    """The one place that decides whether the provider's safety check stopped this run (see SAFETY_STOPS).
+    Check the stop reason and read any notice from the adapter's diagnostic when supplied, otherwise from the
+    result. Called at every end (resume, wrap_up, finish) before anything else reads the run's result."""
     if not isinstance(run, dict) or not run:
         return False  # no result at all (killed, crashed): not this case
     if run.get("stop_reason") in SAFETY_STOPS:
