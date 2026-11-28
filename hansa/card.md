@@ -349,7 +349,7 @@ or ask `scout` when reading is enough; say what you need back.
   its last note); Codex counts commands and file changes as replies, Antigravity `agy`'s tool steps.
   Some providers take minutes per reply; a task is stuck only when nothing has happened for a long
   while. Where a run's effort came from: `hansa help effort`.
-- Every run is told its total time and when it counts from. One that reaches its lane's ceiling of
+- Runs are told their turn and time limits and start time. One that reaches its lane's ceiling of
   turns or minutes (set high: the task was too big or unclear, or the worker got stuck) is continued
   once (not Codex or Antigravity), for at most ten minutes, only to write its report (`hansa status`
   and `hansa show` say so). A task still fails, with that report (else the worker's notes and last

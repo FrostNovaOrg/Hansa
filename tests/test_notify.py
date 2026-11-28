@@ -3257,7 +3257,11 @@ class NotifyTest(DeskCase):
         # tokens, each once: the stopped part's from its record (no totals in its answer), the continuation's own
         self.assertEqual((m["usage"]["mimo-x"]["in"], m["usage"]["mimo-x"]["out"], m["usage"]["mimo-x"]["cache_read"]),
                          (1410, 5, 6000))
-        self.assertIn("report was written after the stop", notify.task_line(self.desk, m))
+        post = notify.task_line(self.desk, m)
+        self.assertIn("report was written after the stop", post)
+        step = "read its notes, then split the task or make it clearer (hansa add ...); do not re-run it unchanged"
+        self.assertIn(f"next: {step}", self.hansa("show", m["id"]))
+        self.assertEqual(post.split(" · next: ", 1)[1], f"hansa show {m['id']} · {step}")
         with self.subTest("the continuation fails after it wrote to the record: it ends as before"):
             m, calls = self.turns_run(env={"FAKE_RESUME_FAIL": "1", "FAKE_RESUME_FAIL_ROWS": "1"})
             self.assertEqual(len(calls), 1)

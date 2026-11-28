@@ -1845,6 +1845,11 @@ def adapter_of(p) -> dict | None:
     return ADAPTERS.get(kind) if isinstance(kind, str) else None
 
 
+def worker_adapter(p: dict | None) -> dict | None:
+    """The adapter a worker uses, including Codex's earlier compatible-provider setup."""
+    return adapter_of(p) or (ADAPTERS["codex"] if p and old_codex_provider(p) else None)
+
+
 def adapter_label(p: dict) -> str:
     """The adapter of the provider's kind (ADAPTERS) by name, as a sentence says it: "Codex adapter" for an entry that
     gives none, as every adapter run was once Codex's."""
@@ -2191,16 +2196,18 @@ def antigravity_env(p: dict) -> dict:
 # adapter runs (start) and not NO_SHARED_CHECKLIST_ENV; a missing claude holds no lane whose providers are all of
 # adapter kinds. A run of such a kind never goes on in an earlier conversation (continuation, restarted); its 401 or
 # 403 is a lost sign-in, in a run and a provider check alike (unusable_reason's codex). MODEL_CHANGES needs an entry
-# for each kind here. "label", the adapter's name in a sentence (adapter_label).
+# for each kind here. "label", the adapter's name in a sentence (adapter_label); "turn_unit", what its ceiling
+# counts (total_time_note).
 ADAPTERS = {
     "codex": {"program": lambda: CODEX_ADAPTER, "problem": lambda p: codex_problem(p),
               "read_env": lambda desk, check=False: {"HANSA_CODEX_READ_POLICY": codex_read_policy(desk, check=check)},
-              "env": lambda p: codex_env(p), "login": lambda p: codex_login(p), "label": "Codex adapter"},
+              "env": lambda p: codex_env(p), "login": lambda p: codex_login(p), "label": "Codex adapter",
+              "turn_unit": "commands and file changes"},
     "antigravity": {"program": lambda: ANTIGRAVITY_ADAPTER, "problem": lambda p: antigravity_problem(p),
                     "read_env": lambda desk, check=False: {
                         "HANSA_ANTIGRAVITY_READ_POLICY": antigravity_read_policy(desk, check=check)},
                     "env": lambda p: antigravity_env(p), "login": lambda p: antigravity_login(p),
-                    "label": "Antigravity adapter"},
+                    "label": "Antigravity adapter", "turn_unit": "tool steps"},
 }
 
 
@@ -5069,16 +5076,23 @@ def not_started(desk: Desk, tid: str, e: Exception) -> None:
     desk.failed_starts.pop(("task", tid, desk.meta(tid).get("launch")), None)
 
 
-def total_time_note(lane: dict, meta: dict) -> str:
-    """The ceiling's lane limit and claim time, so the run can report before hansa stops it."""
+def total_time_note(lane: dict, meta: dict, turns: int, adapter: dict | None) -> str:
+    """The run's limits, claim time and what happens at a stop, for its launch instructions."""
     verifying = meta.get("kind") == "verify"
     began = time.strftime("%H:%M", time.localtime(meta["started"]))
     included = "lane setup" if verifying else "lane setup and the check after you end"
     report = "your verdict and report" if verifying else "your report"
-    verdict = "; a verdict on what you reached is worth more than none" if verifying else ""
-    return (f"- This run may take {lane.get('timeout_min', LANE_TIMEOUT_MIN)} minutes in all, counted from {began} "
-            f"(this machine's local time), including {included}.\n"
-            f"  `date` gives the time now; hansa stops the run when time is up, so write {report} before then{verdict}.\n")
+    verdict = ", and a verdict on what you reached is worth more than none" if verifying else ""
+    clock = (f"- This run may take {lane.get('timeout_min', LANE_TIMEOUT_MIN)} minutes in all, counted from {began} "
+             f"(this machine's local time, shown by `date`), including {included}.\n")
+    if adapter:
+        return (clock + f"  hansa stops the run at a ceiling of {turns} (counting {adapter.get('turn_unit', 'turns')}) "
+                "or when time is up, and keeps only what you have written in your messages as the report "
+                "because it cannot continue the run.\n"
+                f"  Write down what you find as you go, a few lines at a time, and write {report} "
+                f"well before either limit{verdict}.\n")
+    return (clock + f"  Your ceiling is {turns} (counted in Claude Code turns).\n"
+            f"  hansa stops the run at either limit and gives you one short chance to write {report}{verdict}.\n")
 
 
 def around_note(desk: Desk, lane: dict, meta: dict, lane_name: str = "", tmp: str = "") -> str:
@@ -5468,11 +5482,13 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
     effort_from = "task" if meta.get("effort") else "provider" if effort else ""  # views.effort_text says it
     brief = desk.lanes_dir / lane_name / "brief.md"
     verifying = meta.get("kind") == "verify"
+    adapter = worker_adapter(p)
+    turns = meta.get("max_turns") or lane.get("max_turns", LANE_MAX_TURNS)
     tmp = make_worker_tmp(desk, tid)  # removed by not_started too, should the start fail on the way
     long = LONG_RUNS.format(bash_ms=60000 * bash_minutes(lane), bash_min=bash_minutes(lane),
                             default_min=bash_default_minutes(lane), check_min=merge_minutes(lane))
     system = (VERIFY_PROTOCOL if verifying else PROTOCOL).format(tid=tid, lane=lane_name, tmp=commands_tmp(tmp),
-                                                                 long=total_time_note(lane, meta) + long)
+                                                                 long=total_time_note(lane, meta, turns, adapter) + long)
     system += around_note(desk, lane, meta, lane_name, tmp)
     if getattr(desk, "_bench", None) and not getattr(desk, "_bench_off", False) and s["bench"]["enabled"]:
         system += BENCH_NOTE
@@ -5489,7 +5505,7 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
         system += "\nStanding instructions for this lane:\n" + brief.read_text(encoding="utf-8")
     sid = str(uuid.uuid4())  # known up front, so a worker stopped before its report still has a record
     argv = [provider_program(p), "-p", "--output-format", "json", "--session-id", sid, "--permission-mode", "acceptEdits",
-            "--max-turns", str(meta.get("max_turns") or lane.get("max_turns", LANE_MAX_TURNS)),
+            "--max-turns", str(turns),
             "--model", model, "--append-system-prompt", system]
     if effort:
         argv += ["--effort", effort]
@@ -5558,7 +5574,7 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
     for line in not_kept:
         desk.event("no_read_left_out", task=tid, lane=lane_name, why=line)
     d, raw = desk.tasks_dir / tid, desk.raw_dir(tid)  # the raw runs folder already exists when Read rules are made
-    if adapter_of(p) or old_codex_provider(p):
+    if adapter:
         # The adapter consumes the sandbox settings. Preserve its launch arguments independently of Claude's rules.
         reads = [*desk_read_rules(desk), *desk_fence_rules(desk, wt, tmp), *no_read_rules(kept),
                  *no_read_rules(session_private(desk)), *no_read_rules(other_desks_hidden(desk)),
@@ -5598,8 +5614,9 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
             return None
         # the session id is on the worker's command line: a server that stops right after starting it
         # can still find it when it comes back
+        # The adapter flag describes this launch even if the provider's settings change later.
         desk.change(tid, lambda x: {"launch": sid, "session_id": sid, "base": base, "branch": f"task/{tid}",
-                                   "provider_stamp": stamp,
+                                   "provider_stamp": stamp, "adapter_run": bool(adapter),
                                    "worktree": str(wt), "setup_ran": bool(lane.get("setup")), "resumed": None, "wrap_up": None,
                                    "check_retry": None, "conversation": going_on, **oom_begin(x)})
         with open(raw / "first-message.md" if first is not None else d / "task.md", "rb") as stdin, \
@@ -5634,7 +5651,7 @@ def worker_env(desk: Desk, tid: str, lane_name: str, lane: dict, pname: str, p: 
 #    so the run is not lost: hansa stopped that work with the worker, so it runs it again in the foreground and
 #    then reports. Only once (meta "resumed"): a second time it ends as it is, and the task says what was left
 #    running. Its time limit still counts from the task's start.
-# 2. It was stopped at a ceiling: the lane's time ceiling (timed_out), or its ceiling of turns (its answer's subtype
+# 2. Claude Code was stopped at a ceiling: the lane's time ceiling (timed_out), or its ceiling of turns (its answer's subtype
 #    error_max_turns). Continued with WRAP_UP_NOTE, for a few minutes and turns, only to write its report from what
 #    it already has (wrap_up, meta "wrap_up", whose "limit_turns" says it was the turn ceiling). The task still
 #    fails (a verification with a verdict in that report ends with it): a run that did not finish is not checked
@@ -5727,8 +5744,7 @@ def wrap_up(desk: Desk, tid: str):
     """Continue a task or verification worker stopped at a ceiling once, in its own session, only to write its
     report (see RESUME_ARGV): the lane's time ceiling (timed_out; it wins when the run met both), or its ceiling of
     turns (its answer's subtype error_max_turns). Its new process, or None when it is not continued (then it ends
-    as a run stopped at that ceiling did before). Not after a cancel or any other stop, and never twice (meta
-    "wrap_up"), whichever ceiling."""
+    with what it already wrote). Claude Code only, once (meta "wrap_up"), whichever ceiling."""
     meta = desk.meta(tid)
     raw = desk.state_dir / "runs" / tid
     run = read_json(raw / "run.json", {}) or {}  # the stopped run's answer, before the continuation's replaces it
@@ -5741,6 +5757,8 @@ def wrap_up(desk: Desk, tid: str):
     s = desk.settings()
     lane_name, pname = meta.get("lane") or "", meta.get("provider") or ""
     lane, p = s["lanes"].get(lane_name), provider_entry(s, pname)
+    if meta.get("adapter_run", bool(worker_adapter(p))):
+        return None  # the adapter cannot resume; finish uses the stopped run's answer
     sid, tmp = own_session(desk, meta), meta.get("worker_tmp") or ""
     if not (lane and p and sid and tmp and os.path.isdir(tmp) and (raw / RESUME_ARGV).is_file()
             and meta.get("worktree")) or (meta.get("setup_ran") and not (raw / "setup.log.done").exists()):
@@ -6637,7 +6655,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
         report = late[0] + "".join(LATE_NOTE + x for x in late[1])
     if stopped and not result.strip() and wu and stopped_report is not None:
         report = stopped_report  # the continuation gave no report: the one the stop left, as wrap_up read it
-    elif stopped and not result.strip() and p:
+    elif stopped and not result.strip() and p and not meta.get("adapter_run", bool(worker_adapter(p))):
         notes = read_detail(desk, tid, "notes", "", notes_of, config_home(desk, meta["provider"], p), sid)
         report = STOPPED_NOTE + notes if notes else ""
         if meta.get("timed_out"):  # what it was doing when the time ran out: a long command, say

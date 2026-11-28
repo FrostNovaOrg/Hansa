@@ -94,6 +94,12 @@ and page. `HANSA_CODEX_LOGS` is accepted for compatibility and has no effect.
 
 ## Stopping runs
 
+The adapter cannot continue a run stopped at its turn or time ceiling. hansa
+keeps the stopped run's answer when it leaves one, including its turn count,
+completed messages and any recent commands and file changes. The answer includes
+the latest usage Codex reported in `turn.completed`. Before any message, counted
+item or usage, the adapter leaves no answer at the time ceiling.
+
 The adapter keeps already recorded processes available for cleanup after their
 parent exits. It records a new descendant only when the current process table
 confirms the parent's recorded start time, so a reused parent PID cannot bring

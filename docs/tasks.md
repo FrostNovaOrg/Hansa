@@ -125,7 +125,9 @@ existing task, merge and release records; reports and checks remain on their tas
 
 New lanes stop at 200 turns or 240 minutes; saved lanes keep their limits.
 Change them with `hansa lane set L max_turns N` and `hansa lane set L timeout_min N`.
-Each run is told its total time limit and the local clock time it counts from, including lane setup and, for a worker, the check after it ends.
+Each worker and verifier is told its turn ceiling and total time limit, including the local clock time it counts
+from. The time includes lane setup and, for a worker, the check after it ends. Claude Code counts turns, Codex
+counts commands and file changes, and Antigravity counts tool steps apart from `command_status` polls.
 `hansa add --max-turns N` sets a task's turn ceiling (1 or more). A follow-up keeps
 that ceiling; `hansa retry ID "..." --max-turns N` overrides it. Without a task
 ceiling, each run uses its lane's current limit.
@@ -134,8 +136,8 @@ ceiling, each run uses its lane's current limit.
 and effort together on one `task options:` line. Options left to the lane or
 provider defaults are omitted; the run's own line still shows what it actually used.
 
-A worker or verification stopped at a ceiling, of time or of turns, is continued once, in its own session,
-only to write its report: hansa stops what the run left running, as at any run's end, then resumes the session
+On Claude Code, hansa continues a worker or verifier stopped at either ceiling once in its own session to
+write its report. hansa stops what the run left running, as at any run's end, then resumes the session
 with a note saying which limit it reached, for at most 10 turns and 10 minutes of its own (fixed, not a setting;
 the lane's time limit no longer counts then). That answer is the task's report, but the task still fails, its
 error naming the ceiling and saying the report was written after the stop: a run that did not finish is never
@@ -144,21 +146,29 @@ checked or merged as if it had. A verification whose answer ends with a verdict 
 of N minutes or N turns; without a verdict it fails, with the answer as its report. While it writes, `hansa
 status`, `hansa show ID` and the page (the lane's row and the task's own page) say so where they say how far a
 run got. Its tokens count with the stopped run's, each once. When the continuation fails, gives no text, cannot
-start (no saved command line or temporary folder; the Codex and Antigravity adapters refuse a resume) or does not end in its 10
+start (no saved command line or temporary folder) or does not end in its 10
 minutes (the error then says so too), the run ends as below, with the report it had when it was stopped. A
 cancel cancels it; it is never continued a second time, whichever ceiling it reached (a run that meets both is
 continued once, for the time ceiling), queued again or a cause for a provider's rest. A run cancelled or stopped
 otherwise is not continued.
 
-A run stopped at a ceiling with no report has its notes along the way as its report. At the
+A Claude Code run stopped at a ceiling with no report has its notes along the way as its report. At the
 time ceiling, a line follows them: the last tool call the session record shows the worker starting, whether
 or not it ended, and how many minutes before the stop it started (a Bash call's command on one line, cut
 to 300 characters; another tool's name and its file path or pattern). Many minutes there points to one
-long command, not a task too big. No line when the record holds no call or the provider keeps none.
-At a ceiling or on cancellation, the Codex and Antigravity adapters keep the messages written so far and add
-a short list of recent tool steps when available. The stdout answer (`run.json`) also holds the reply count
-and the usage the provider reported. hansa reads it at the run's end. Before any message, tool step or usage,
-a stop signal leaves no answer. See [Codex](codex.md#adapter-output) and [Antigravity](antigravity.md#how-it-runs).
+long command. The line appears when the session record holds a tool call.
+
+Codex and Antigravity runs end at either ceiling. At a ceiling or on cancellation, the adapters keep the
+messages written so far and add a short list of recent tool steps when available. At the run's end, hansa
+keeps the adapter's stdout answer (`run.json`) with its subtype, counted turns and the usage the provider
+reported, and uses its text as the report. Codex's usage comes from its latest `turn.completed` event. Before
+any message, tool step or usage, a stop signal leaves no answer. See [Codex](codex.md#stopping-runs) and
+[Antigravity](antigravity.md#how-it-runs).
+
+The launch instructions ask workers and verifiers on both adapters to write down findings as they go and
+report before either limit. The failed task and its post say whether anything was kept and point to
+`hansa show ID --report` when there is a report. Split the task or, if it was simply long, raise the limit
+it reached.
 
 One Bash call of a task or verification worker may run as long as the lane's
 check may, plus 5 minutes, but never past the worker's own limit: hansa sets

@@ -60,8 +60,9 @@ other failures and what hansa does with each.
 - **Only macOS for now.** The adapter has not been run with a real `agy` on Linux; there hansa refuses to start it.
 - **No going on in an earlier conversation.** A follow-up (`hansa retry`) or a repeated verification on this
   provider starts a new conversation, and so does a try hansa starts again by itself after a cut-off; `hansa show`
-  says why. A run stopped at the lane's ceiling ends with the messages and recent steps the adapter had
-  collected by then.
+  says why. The adapter cannot continue a run stopped at its turn or time ceiling. hansa keeps the stopped
+  run's answer when it leaves one, including its turn count, the messages `agy` had written and any recent
+  tool steps the adapter had collected.
 - **One sign-in folder serves one project.** `agy` keeps every run's stored data in its home, and while runs share
   that folder their commands can read each other's. Give each project its own Antigravity home, signed in on
   its own.
