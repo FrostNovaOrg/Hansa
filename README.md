@@ -91,6 +91,8 @@ Or open Claude Code on that machine and ask it to follow [SETUP.md](SETUP.md): i
 `~/shop/repo` is your project's git repository: `hansa init` gives a new or empty project a repository and an empty
 first commit; commit existing files first. `~/shop/desk` is the new desk. [Getting started](docs/getting-started.md) covers the rest.
 
+To try Hansa first on a sample, without a project of your own, `hansa example` makes a sample project, a desk and a first task ([Try the sample first](docs/getting-started.md#try-the-sample-first)).
+
 ## How it works
 
 ```mermaid

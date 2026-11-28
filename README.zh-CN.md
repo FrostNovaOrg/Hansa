@@ -82,6 +82,8 @@ hansa
 
 `~/shop/repo` 是你项目的 git 仓库：对于新项目或空项目，`hansa init` 会新建仓库并做一次不含文件的初始提交；如果已有文件，请先提交。`~/shop/desk` 是新建的工作台。后面的步骤见[上手指南](docs/zh-CN/getting-started.md)。
 
+如果想先在示例上试试 Hansa，不用自己的项目，可以用 `hansa example` 建一个示例项目、工作台和第一件任务（[先试试示例](docs/zh-CN/getting-started.md#先试试示例)）。
+
 ## 工作原理
 
 ```mermaid

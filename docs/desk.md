@@ -2001,7 +2001,7 @@ This rule may go when a desk's settings carry the principal's signature.
 | A task's text, record, report and result | `tasks/<id>/task.md`, `meta.json`, `result.md`, `run.json` | a few KB to some tens of KB each; kept whole |
 | What a task's processes printed | `tasks/<id>/run.err` (the worker's errors), `setup.log`, `check.log`, `merge-check.log`, `merge-setup.log`, `merge-check.err` | about 4 MiB per saved log, taken from both ends |
 | A lane's last try | `lanes/<lane>/try.log`, `merge-check-try.log` | at most 4 MB per step (its first and last 2 MB), replaced by the next try |
-| The event log | `events.jsonl` | a few hundred bytes per event, append-only; never trimmed |
+| The event log | `events.jsonl` | a few hundred bytes per event, append-only (except when a provider's safety check stops a run: that run's left-running command lines are replaced with process ids in place, padded with spaces); never trimmed |
 | Server output from `hansa up` | `.hansa/serve.log`, `serve.log.1` | the log rotates on the next start when over 20 MB; one backup |
 | A release's output | `.hansa/releases/<id>.log` | whatever its command prints; kept |
 | A running task's output | `.hansa/runs/<id>/` | grows with whatever its commands print. Published into `tasks/<id>/` when it ends, or set aside if blocked |
