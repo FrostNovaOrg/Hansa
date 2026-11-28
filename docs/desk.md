@@ -1459,7 +1459,9 @@ its own installation run hansa --desk DIR status`. A missing or empty list says
 `No desks listed. Make one with: hansa init DIR`.
 An unreadable list gives the same reason as `hansa status`. `hansa desks --json`
 gives the same facts, including `desk_name` and the full folder in `desk`, in
-`desks` and a list-level `problem` string. A desk with a problem has only `desk`
+`desks` and a list-level `problem` string. Each desk without a problem has an
+`id` and a `pass` object saying whether this machine's other desks could reach
+its page. A desk with a problem has only `desk`
 and `problem`. Neither format includes task titles, notes, reports, to-do texts,
 provider keys, release codes or the page's key.
 

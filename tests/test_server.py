@@ -1635,7 +1635,8 @@ class ServerTest(DeskCase):
         import hansa.run as run
         run.record_serve_code(self.desk)
         self.assertEqual(json.loads((self.desk.state_dir / "serve-code").read_text()),
-                         {"pid": os.getpid(), "build": hansa.build(), "installed": hansa.installed()})
+                         {"pid": os.getpid(), "build": hansa.build(), "installed": hansa.installed(),
+                          "page_prefix_version": 1})
 
     # -- free space: the floor, and what old tasks kept (hansa/disk.py) ----------------------------------------------
     def test_under_the_memory_floor_nothing_starts_and_running_work_goes_on(self):
@@ -2019,7 +2020,8 @@ class ServerTest(DeskCase):
             main(["--desk", str(self.desk.root), "serve", "--port", "8765"])
         held[0].close()
         self.assertEqual(json.loads((self.desk.state_dir / "serve-code").read_text()),
-                         {"pid": os.getpid(), "build": hansa.build(), "installed": hansa.installed()})
+                         {"pid": os.getpid(), "build": hansa.build(), "installed": hansa.installed(),
+                          "page_prefix_version": 1})
 
     def test_on_linux_what_a_check_leaves_is_swept_by_its_marker_or_its_folder_on_disk(self):
         from hansa import run

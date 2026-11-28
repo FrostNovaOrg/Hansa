@@ -9459,8 +9459,9 @@ def server_state(desk: Desk) -> dict:
 
 
 def record_serve_code(desk: Desk) -> None:
-    """hansa serve, as it starts: which code it runs and when that was installed, as serve_code reads it."""
-    write_json(desk.state_dir / "serve-code", {"pid": os.getpid(), "build": build(), "installed": installed()})
+    """Record the running build, its install time and its page's URL prefix support."""
+    write_json(desk.state_dir / "serve-code", {"pid": os.getpid(), "build": build(), "installed": installed(),
+                                             "page_prefix_version": 1})
 
 
 LOCALE_ENV = ("LANG", "LC_ALL")  # the locale variables of BASE_ENV: what of hansa's own locale its runs get

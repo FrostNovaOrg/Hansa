@@ -27,7 +27,7 @@ What commands and the page show. `hansa/views.py` builds page and `desks` data, 
 
 ## Data
 
-Only `hansa/views.py::ready_news` writes (via `hansa/desk.py::Desk.ready_news` on provider changes): under the desk lock it updates `told_ready` in `asks.json` (adding ready, dropping unready), then logs `ask_ready` (`hansa/desk.py::Desk.event`). Everything else reads desk/task/lane files, `notes/PROJECT.md`, `hansa/agents`, `events.jsonl`, `.hansa/web-*`/`serve-code`, desk list and Git; `hansa/views.py::timeline_events` caches starts in `hansa/views.py::_TIMELINE_BOUNDARIES`.
+Only `hansa/views.py::ready_news` writes. On provider changes it updates `told_ready` in `asks.json` under the desk lock via `hansa/desk.py::Desk.ready_news` and logs `ask_ready`. Views read desk/task/lane files, `notes/PROJECT.md`, `hansa/agents`, `events.jsonl`, page and server records, desk list and Git. `desks` reads `page_prefix_version` and stats `web-token`. `hansa/views.py::timeline_events` caches starts in `_TIMELINE_BOUNDARIES`.
 
 ## Dependencies
 
@@ -48,7 +48,7 @@ At load `hansa/views.py` imports `desk`, `run`, `release`, `notify`, `up`, `aler
 - `hansa/views.py::ready_now` to `hansa/views.py::ping_text`: readiness, to-do hints/`ask_ready`, `notes/PROJECT.md`, pings.
 - `hansa/views.py::web_address` to `hansa/views.py::killed_last`: page port/address, held-port, requeued kills.
 - `hansa/views.py::_TIMELINE_BOUNDARIES` to `hansa/views.py::timeline`: rolling-day timeline.
-- `hansa/views.py::desks` to `hansa/views.py::status_text`: desk record problems, status, to-dos.
+- `hansa/views.py::_desk_id` to `hansa/views.py::status_text`: desk ids, page eligibility, desk record problems, status, to-dos.
 - `hansa/views.py::provider_status_problem` to `hansa/views.py::background_note`: provider limits, markers, moved branches, background work.
 - `hansa/views.py::TEXT_LINES` to `hansa/views.py::run_text`: readers, check/report flags, OOM retries, effort/run labels.
 - `hansa/views.py::BLOCKED_FIELDS` to `hansa/views.py::next_step`: blocked redaction, `/api/task`, project-files, `show`, `next:`.
