@@ -823,6 +823,19 @@ def one_line(text: str, n: int = 400) -> str:
     return excerpt(" ".join(str(text).split()), n)
 
 
+def item_step(item: dict) -> str:
+    """A brief description from a command or file change event, without output or diffs."""
+    if item["type"] == "command_execution":
+        label, detail = "command", item.get("command")
+    else:
+        label, detail = "file change", ""
+        changes = item.get("changes")
+        if isinstance(changes, list):
+            detail = ", ".join(f"{c.get('kind') or ''} {c['path']}".strip() for c in changes
+                               if isinstance(c, dict) and c.get("path"))
+    return one_line(f"- {label}: {detail}", 120) if detail else ""
+
+
 def login_failure(said: str, home: str, codex: str) -> dict:
     """The adapter owns the login remedy; hansa keeps login_hint when resting the provider."""
     login = (f"CODEX_HOME={shlex.quote(home)} " if home else "") + f"{shlex.quote(codex)} login"
@@ -1127,7 +1140,9 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
 
     # Codex's stdout is a temporary file, never a pipe: a write to a regular file does not fail with EAGAIN,
     # whoever sets O_NONBLOCK on it (codex's print panics on that when a pipe is full). The shim follows the file.
-    seen, said, errors, failure, usage, thread, done, over = set(), "", [], None, None, "", False, False
+    seen = {}  # counted item id to one-line summary, in first-seen order
+    messages, errors = [], []
+    failure, usage, thread, done, over = None, None, "", False, False
     progress = Progress(env.get("CLAUDE_CONFIG_DIR", "") if not check else "", sid)
     retries, warnings = [], []
     info, rerouted = None, False  # the last codex_error_info's code; the provider moved the request to another model
@@ -1135,7 +1150,7 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
     offset = 0
 
     def read_events(ended, stopping=False):
-        nonlocal partial, said, failure, usage, thread, done, over, offset, info, rerouted
+        nonlocal partial, failure, usage, thread, done, over, offset, info, rerouted
         if jsonl.closed or rerouted:  # nothing after the reroute is read
             return False
         chunk = os.pread(jsonl.fileno(), os.fstat(jsonl.fileno()).st_size - offset, offset)
@@ -1161,12 +1176,17 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
             if t == "thread.started":
                 thread = str(ev.get("thread_id") or "")
             elif t in ("item.started", "item.completed") and item.get("type") in COUNTED_ITEMS:
-                seen.add(item.get("id") or f"#{len(seen)}")
+                item_id = item.get("id") or f"#{len(seen)}"
+                step = item_step(item)
+                if step:
+                    seen[item_id] = step
+                else:
+                    seen.setdefault(item_id, "- " + item["type"].replace("_", " "))
                 if len(seen) > max_turns:
                     over = True
             elif (t == "item.completed" and item.get("type") == "agent_message"
                   and isinstance(item.get("text"), str) and item["text"]):
-                said = item["text"]
+                messages.append(item["text"])
             elif t == "item.completed" and item.get("type") == "error" and item.get("message"):
                 warnings.append(str(item["message"]))  # a model warning, not a failure
             elif t == "turn.completed":
@@ -1179,10 +1199,23 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
                 m = str(ev.get("message") or "")
                 (retries if RETRY.match(m) else errors).append(m)
             if not stopping:
-                progress.event(len(seen), said)
+                progress.event(len(seen), messages[-1] if messages else "")
                 if over:
                     break
         return bool(chunk)
+
+    def unfinished_answer(subtype, diagnostic="", warned="", **extra):
+        result = diagnostic + warned
+        if extra.get("stop_reason") != "content_filter":  # a safety stop sets aside the run's output
+            said = "\n\n".join(s for message in messages if (s := message.strip()))
+            result = "\n\n".join(filter(None, (diagnostic, said))) + warned
+            if seen:
+                tail = ["Recent tool steps", *list(seen.values())[-9:]]
+                extra["report_tail_lines"] = len(tail)
+                result = "\n\n".join(filter(None, (result, "\n".join(tail))))
+            if result != diagnostic + warned:
+                extra["error_diagnostic"] = diagnostic  # hansa classifies the failure without the report
+        return answer(subtype, result, sid, len(seen), model, usage, **extra)
 
     def rerouted_answer(extra):  # Codex's output after the reroute, its last message included, is not used
         return answer("error_during_execution", SAFETY_SAID.format("the request was moved to another model; "
@@ -1199,8 +1232,8 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
         extra = {"codex_thread_id": thread} if thread else {}
         if rerouted:
             emit(rerouted_answer(extra))
-        elif seen or said or usage:
-            emit(answer("error_during_execution", said, sid, len(seen), model, usage, **extra))
+        elif seen or messages or usage:
+            emit(unfinished_answer("error_during_execution", **extra))
         shutil.rmtree(mine, ignore_errors=True)
         os._exit(128 + sig)
     for s in STOP_SIGNALS:
@@ -1268,13 +1301,14 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
     if warnings:
         extra["codex_warnings"] = warnings
     if over:
-        return emit(answer("error_max_turns", said + warned, sid, len(seen), model, usage, **extra))
+        return emit(unfinished_answer("error_max_turns", warned=warned, **extra))
     # killed from outside (the system's out-of-memory killer, say): no answer, and the exit of a killed process, as
     # a killed claude leaves, so that hansa runs it again
     if sig := killed_by(code):
         sys.stderr.write(f"hansa-codex-shim: the run was killed by {sig.name} (exit {code}); no answer\n")
         return 128 + sig
     if failure is None and done and code == 0:
+        said = messages[-1] if messages else ""
         report = said.strip() or said
         return emit(answer("success", report + warned, sid, len(seen), model, usage, **extra))
     # the final error: turn.failed's, else the last error event that is not a retry, else codex's stderr (a failure
@@ -1307,8 +1341,8 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
             classified["result"] += f" (codex login status: {how})"
     if classified["result"].startswith(SAFETY_SAID.format("")[:-2]):
         warned = ""  # the shim's own words alone
-    return emit(answer("error_during_execution", classified.pop("result") + warned.replace("\n\n", " · "), sid,
-                       len(seen), model, usage, **classified, **extra))
+    return emit(unfinished_answer("error_during_execution", classified.pop("result") + warned.replace("\n\n", " · "),
+                                  **classified, **extra))
 
 
 def given_env() -> dict:

@@ -393,12 +393,14 @@ class AntigravityAdapterTest(DeskCase):
         self.assertIsNone(m.get("wrap_up"), m)
         self.assertEqual((m["subtype"], m["turns"]), ("error_max_turns", 3))
         answer = json.loads((self.desk.tasks_dir / tid / "run.json").read_text())
+        report = ("Looking at the files.\n\nStill working.\n\nRecent tool steps\n"
+                  "- run_command: ls\n- run_command: ls\n- run_command: ls")
         self.assertEqual((answer["subtype"], answer["num_turns"], answer["result"]),
-                         ("error_max_turns", 3, "Looking at the files.\n\nStill working."))
+                         ("error_max_turns", 3, report))
         self.assertEqual(m["attempts"], [], m)
         self.assertEqual(self.desk.provider_state(), {})
         self.nothing_committed(m)
-        self.assertEqual((self.desk.tasks_dir / tid / "result.md").read_text(), "Looking at the files.\n\nStill working.\n")
+        self.assertEqual((self.desk.tasks_dir / tid / "result.md").read_text(), report + "\n")
         shown = self.hansa("show", tid)
         self.assertIn(f"{tid} · failed · lane a · ag ({MODEL}", shown)
         self.assertIn(f"error: {expected_error}", shown)

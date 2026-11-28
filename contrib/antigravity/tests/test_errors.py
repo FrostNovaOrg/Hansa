@@ -174,9 +174,12 @@ class Errors(Scratch):
                 self.assertTrue(run["result"].startswith("API Error: 402 credit balance too low (Antigravity: "))
 
     def test_a_safety_block_is_a_safety_stop(self):
-        run = self.like_codex(self.failed(*SAFETY, plain=False), "flagged for possible cybersecurity risk")
+        step = {"event": "step_update", "step_update": {
+            "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"}}
+        run = self.like_codex(self.failed(step, *SAFETY, plain=False), "flagged for possible cybersecurity risk")
         self.assertEqual(run["result"], "Antigravity: the provider's safety check stopped the run (blocked by "
                                         "content safety filters)")
+        self.assertEqual(run["num_turns"], 1)
         self.assertEqual(run["stop_reason"], "content_filter")
         self.assertTrue(hansa_run.safety_stopped(run))
 
@@ -220,6 +223,14 @@ class Errors(Scratch):
     def test_a_task_failure_is_neither(self):
         run = self.failed("exit_1_after_success.jsonl")
         self.assertTrue(run["result"].endswith("crashed late"), run["result"])
+
+    def test_a_tool_only_error_keeps_its_diagnostic_and_steps(self):
+        step = {"event": "step_update", "step_update": {
+            "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "write_to_file",
+            "tool_info": {"parameters": {"TargetFile": "not logged in.txt"}}}}
+        run = self.failed(step, result(status="ERROR", error="the plan file is missing"), exit_with(1))
+        self.assertEqual(run["result"], "Antigravity: the plan file is missing\n\nRecent tool steps\n"
+                                       "- write_to_file: not logged in.txt")
 
     def test_success_with_an_empty_response_is_an_error(self):
         run = self.failed("empty_response.jsonl")

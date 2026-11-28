@@ -1,4 +1,5 @@
 """The turn ceiling stops codex; hansa's kill at its time ceiling reaches srt, codex and what codex started."""
+import json
 import os
 import signal
 import subprocess
@@ -82,6 +83,23 @@ class LoginStatusStopGroup(unittest.TestCase):
 
 
 class TurnCeiling(Scratch):
+    def test_ceiling_keeps_all_three_messages_in_order(self):
+        run, code = self.run_worker("many_items.jsonl", argv=self.worker_argv(max_turns=3))
+        self.assertEqual((code, run["subtype"], run["num_turns"]), (1, "error_max_turns", 4))
+        messages = run["result"].partition("\n\nRecent tool steps\n")[0]
+        self.assertEqual(messages.split("\n\n"), [f"Done step {i}." for i in range(3)])
+
+    def test_a_stopped_verifier_can_leave_a_verdict_before_the_tail(self):
+        fixture = self.root / "stopped-verifier.jsonl"
+        events = [{"type": "item.completed", "item": {"type": "agent_message", "text": "VERDICT: does not hold"}},
+                  {"type": "item.started", "item": {"type": "command_execution", "id": "a", "command": "ls"}},
+                  {"type": "item.started", "item": {"type": "command_execution", "id": "b", "command": "git diff"}}]
+        fixture.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        run, code = self.run_worker(fixture, argv=self.worker_argv(max_turns=1))
+        self.assertEqual((code, run["subtype"]), (1, "error_max_turns"))
+        self.assertTrue(run["result"].endswith("- command: git diff"))
+        self.assertEqual(hansa_run.verdict_of_answer(run, run["result"]), "does not hold")
+
     def test_more_items_than_max_turns_stops_codex(self):
         done = self.root / "codex-finished"
         t0 = time.time()
@@ -92,7 +110,8 @@ class TurnCeiling(Scratch):
         self.assertLess(time.time() - t0, 60, "a hang guard only: that codex was stopped, not waited for, is below")
         self.assertEqual(code, 1)
         self.assertEqual((run["subtype"], run["is_error"], run["num_turns"]), ("error_max_turns", True, 4))
-        self.assertEqual(run["result"], "Done step 2.")
+        self.assertEqual(run["result"], "Done step 0.\n\nDone step 1.\n\nDone step 2.\n\nRecent tool steps\n" +
+                         "\n".join(f"- command: bash -lc 'echo step {i}'" for i in range(4)))
         pid, end = self.codex_called()["pid"], time.time() + 10
         while alive(pid) and time.time() < end:
             time.sleep(0.1)

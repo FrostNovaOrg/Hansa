@@ -118,18 +118,24 @@ The task goes in on stdin, as hansa gives it. Why each part:
 - Any `ANTHROPIC_*` keys in the environment (the old way's made-up address and key) are removed from Codex's
   environment.
 
-**The turn ceiling.** Each `command_execution` and `file_change` counts once; past `--max-turns`, the adapter
+**The turn ceiling.** Each `command_execution` and `file_change` counts once as a reply. Past `--max-turns`, the adapter
 stops codex and answers `error_max_turns`. **The time limit.** srt runs in a session of its own. On SIGTERM, SIGINT
 or SIGHUP (hansa's ceiling, or a cancel) the adapter sends SIGTERM to srt's group and to every process found below
 srt by parent (so commands codex put in groups of their own go too), and SIGKILL three seconds later, within
 hansa's ten-second stop grace and five-second sweep grace. The adapter then drains Codex's events and writes a
-JSON answer on stdout with the last message, turns and latest `turn.completed` usage, keeping exit 128 + signal.
-hansa reads that answer from `run.json` in `finish`, saves the full message in the report, and records the turns
+JSON answer on stdout with the report, turns and latest `turn.completed` usage, keeping exit 128 + signal.
+hansa reads that answer from `run.json` in `finish`, saves the full report, and records the turns
 and usage. Read the whole report with `hansa show ID --report`. The task still fails at the time ceiling, or
 stays cancelled on request. Before any message, counted item or usage, there is no answer.
 If the adapter is killed outright, a watchdog in a session of its own does the same cleanup.
 A run killed by a signal the adapter did not send (the out-of-memory killer, say) gets no answer and exits
 128 + n, as a killed claude does, so hansa runs it again.
+
+**The report.** A successful run keeps the last agent message. A run stopped at a ceiling or cancelled keeps
+every message so far in order. An ordinary failure keeps its diagnostic followed by those messages. When there
+were tool steps, each of these unsuccessful reports ends with up to nine recent commands and file changes,
+one shortened line each, newest last. The adapter builds this list from events it has already read.
+A provider safety stop keeps the safety diagnostic alone.
 
 **Live progress.** Worker runs atomically replace `CLAUDE_CONFIG_DIR/progress/<session-id>.json` with
 `{"replies": <turn count>, "last": <event epoch seconds>, "note": "<latest agent message's first line>"}`.
@@ -174,7 +180,6 @@ What it cannot close:
 - **Codex and the commands it runs share one sandbox**, so a run's own commands can read the Codex login and
   write the rest of the home: Codex refreshes its token into `auth.json` during a run. Runs on other providers cannot read
   it: hansa keeps the home from them (setup).
-- A task stopped at a ceiling or cancelled has only Codex's last message as its report.
 - **None of hansa's tool rules** (`--allowedTools`, `--disallowedTools`, Read denials) and no browser
   (`--mcp-config` is ignored): srt's file and network rules are the boundary. `permission_denials` is always empty.
 - **hansa shows these runs' cost as 0 because it has no price for them**, until the principal adds the model to the

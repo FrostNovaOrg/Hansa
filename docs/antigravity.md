@@ -41,11 +41,14 @@ when the run ends, however it ended.
 - **Model names** are `agy`'s ids, not the names `agy models` shows beside them. A name that ends in a level
   (`-low`, `-medium`, `-high`, `-xhigh`) carries its effort, and the task's effort is not passed then; a name
   without one runs at the task's or the provider's effort. A task's `--model` is not used; the provider's is.
-- **Replies** in `hansa status` and `hansa show` count `agy`'s tool steps. The lane's ceiling of turns counts
-  the same steps.
-- **The report** of a successful run is `agy`'s last message. A run stopped at a ceiling or cancelled keeps
-  the messages written so far. The adapter passes the full report text to hansa. Use `hansa show ID --report`
-  to read the whole saved report.
+- **Replies** in `hansa status` and `hansa show` count `agy`'s tool steps, apart from `command_status` steps that
+  poll a running command. The lane's ceiling of turns counts the same steps, including unfamiliar tool kinds.
+- **The report** of a successful run is `agy`'s last message, leaving out what it said between tool steps.
+  `agy`'s own `response` joins every message, and the adapter uses it if no streamed message has text. A run
+  stopped at a ceiling or cancelled keeps the messages written so far, and a run with refused actions keeps
+  the refusal line and `agy`'s response. Unsuccessful runs with tool activity add up to nine recent tool steps,
+  one shortened line each, newest last. A provider safety stop keeps its diagnostic alone. The adapter passes
+  the full report text to hansa. Use `hansa show ID --report` to read the whole saved report.
 - **Usage** shows as input what missed `agy`'s cache and as cache read what hit it; `agy` counts them apart.
 
 Providers on one Antigravity home share their rests, as [Codex](codex.md) providers on one home do
@@ -58,7 +61,8 @@ other failures and what hansa does with each.
 - **No going on in an earlier conversation.** A follow-up (`hansa retry`) or a repeated verification on this
   provider starts a new conversation, and so does a try hansa starts again by itself after a cut-off; `hansa show`
   says why. The adapter cannot continue a run stopped at its turn or time ceiling. hansa keeps the stopped
-  run's answer when it leaves one, including its turn count and what `agy` had written as the report.
+  run's answer when it leaves one, including its turn count, the messages `agy` had written and any recent
+  tool steps the adapter had collected.
 - **One sign-in folder serves one project.** `agy` keeps every run's stored data in its home, and while runs share
   that folder their commands can read each other's. Give each project its own Antigravity home, signed in on
   its own.

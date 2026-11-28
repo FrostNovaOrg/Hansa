@@ -27,7 +27,8 @@ class WorkerProgress(Scratch):
         self.assertEqual((code, run["subtype"], run["num_turns"]), (1, "error_max_turns", 2))
         progress = json.loads((self.root / "claude-home" / "progress" / f"{self.sid}.json").read_text())
         self.assertEqual(progress["note"], "Real progress note.")
-        self.assertEqual(run["result"], "Real progress note.")
+        self.assertEqual(run["result"], "Real progress note.\n\nRecent tool steps\n"
+                                       "- command: cat README.md\n- command: git diff")
 
     def test_progress_note_strips_message_before_taking_first_line(self):
         run, code = self.run_worker("progress_blank_line.jsonl")
