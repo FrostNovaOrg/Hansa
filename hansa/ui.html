@@ -535,6 +535,9 @@ dialog.picture-view p.picture-missing { position:absolute; inset:0; display:flex
 </main>
 <script>
 "use strict";
+const pathname = location.pathname || "/";
+const pagePath = pathname.slice(0, pathname.lastIndexOf("/") + 1);
+const sessionKey = key => pagePath === "/" ? key : pagePath + key;
 // Site data may be unavailable, including access to the storage property itself.
 function keptChoice(storage, key, choices, fallback) {
   try {
@@ -554,10 +557,10 @@ const tokenAddress = tokenFragment.has("t") || tokenQuery.has("t");
 let pageToken = "";
 if (tokenAddress) {
   pageToken = tokenFragment.has("t") ? tokenFragment.get("t") : tokenQuery.get("t");
-  keepChoice("sessionStorage", "hansa.token", pageToken);
-  history.replaceState(null, "", "/");
+  keepChoice("sessionStorage", sessionKey("hansa.token"), pageToken);
+  history.replaceState(null, "", pagePath);
 } else {
-  try { pageToken = sessionStorage.getItem("hansa.token") || ""; } catch (_) {}
+  try { pageToken = sessionStorage.getItem(sessionKey("hansa.token")) || ""; } catch (_) {}
 }
 const TABS = ["status", "goals", "tasks", "todos", "gaps", "notes", "settings", "cost"], COST_PERIODS = [1, 7, 30, 90, "all"];
 const language = keptChoice("localStorage", "hansa.language", ["zh-CN", "en"],
@@ -1478,6 +1481,7 @@ function notFromServe() {
 const reloadButton = () => h("button", {type:"button", onclick:() => location.reload()}, T.reloadPage);
 const loadFailed = (e, failed, retry) => e?.notFromServe ? [h("p", {class:"bad"}, e.message), reloadButton()]
   : [h("p", {class:"bad"}, failed), h("button", {onclick:retry}, T.retry)];
+const apiUrl = path => pagePath + path.slice(1);
 // The key travels in the Authorization header of every call, never in an address (pictures too: pictureUrl).
 const apiOptions = () => ({credentials:"same-origin", mode:"same-origin", redirect:"manual", cache:"no-store", headers:{Authorization:"Bearer " + pageToken}});
 async function api(path, body) {
@@ -1493,7 +1497,7 @@ async function api(path, body) {
     opt.body = JSON.stringify(body);
   }
   let r;
-  try { r = await fetch(path, opt); }
+  try { r = await fetch(apiUrl(path), opt); }
   catch (e) {
     // A browser rejects with a TypeError ("Failed to fetch", "Load failed") only when no answer came at all.
     if (e?.name !== "TypeError") throw e;
@@ -1518,7 +1522,7 @@ function show(tab) {
   current = tab;
   clearTimeout(statusPollTimer);
   clearTimeout(goalsPollTimer);
-  keepChoice("sessionStorage", "hansa.tab", tab);
+  keepChoice("sessionStorage", sessionKey("hansa.tab"), tab);
   for (const b of document.querySelectorAll("#tabs button")) {
     b.classList.toggle("on", b.dataset.tab === tab); b.setAttribute("aria-current", b.dataset.tab === tab ? "page" : "false");
   }
@@ -1852,7 +1856,7 @@ function pictureUrl(tid, n) {
   const key = tid + "/" + n;
   if (!pictureBlobs.has(key)) pictureBlobs.set(key, (async () => {
     let r;
-    try { r = await fetch(`/api/picture?task=${encodeURIComponent(tid)}&n=${n}`, apiOptions()); }
+    try { r = await fetch(apiUrl(`/api/picture?task=${encodeURIComponent(tid)}&n=${n}`), apiOptions()); }
     catch (e) { if (e?.name !== "TypeError") throw e; throw new Error(T.serveUnreachedRead); }
     if (r.type === "opaqueredirect" || !r.headers?.get("X-Hansa-Serve")) throw notFromServe();
     if (r.status === 403) { pageRefused = true; throw new Error(T.forbidden); }
@@ -2919,7 +2923,7 @@ const SETTINGS_GROUPS = [
   ["releases", T.releasesGroup, T.releasesIntro], ["alerts", T.alertsGroup, T.alertsIntro],
   ["prices", T.pricesGroup, T.pricesIntro]
 ];
-settingsGroup = keptChoice("sessionStorage", "hansa.settingsSection", SETTINGS_GROUPS.map(([key]) => key), settingsGroup);
+settingsGroup = keptChoice("sessionStorage", sessionKey("hansa.settingsSection"), SETTINGS_GROUPS.map(([key]) => key), settingsGroup);
 const GROUP_KEYS = {
   providers:["providers", "cool_minutes"], coordinator:["coordinator", "coordinator_compact", "helpers_model", "helpers_effort"], lanes:["desk_name", "settings_from_outside"],
   security:["workers_may_not_read", "workers_may_not_read_added"],
@@ -3027,7 +3031,7 @@ function ensureSettings() {
 function showSettingsGroup(key) {
   if (!settingsPanels[key]) return;
   settingsGroup = key;
-  keepChoice("sessionStorage", "hansa.settingsSection", key);
+  keepChoice("sessionStorage", sessionKey("hansa.settingsSection"), key);
   for (const [name, panel] of Object.entries(settingsPanels)) panel.hidden = name !== key;
   for (const [name, button] of Object.entries(settingsNavButtons)) {
     button.className = name === key ? "on" : "";
@@ -4236,7 +4240,7 @@ async function loadTasks() {
 }
 
 /* ---------- cost ---------- */
-const savedCostPeriod = keptChoice("sessionStorage", "hansa.costPeriod", COST_PERIODS.map(String), "7");
+const savedCostPeriod = keptChoice("sessionStorage", sessionKey("hansa.costPeriod"), COST_PERIODS.map(String), "7");
 let costDays = savedCostPeriod === "all" ? "all" : Number(savedCostPeriod), costEpoch = 0, costLoading = false, costExporting = false, costLoadError = false, costRenderedDays = null;
 let costSelect, costExportButton, costFeedback, costRetryButton, costPlaceholder, costBody;
 let costForeign = false;  // the last failure was an answer not from hansa serve: the button reloads the page
@@ -4414,7 +4418,7 @@ function renderCost(r) {
     return panel;
   };
   costSelect = h("select", {id:"cost-period", "aria-label":T.period}, COST_PERIODS.map(days => h("option", {value:String(days), selected:days === costDays}, T.periodDays(days))));
-  costSelect.addEventListener("change", e => { costDays = e.target.value === "all" ? "all" : Number(e.target.value); keepChoice("sessionStorage", "hansa.costPeriod", costDays); loadCost(false).catch(err); });
+  costSelect.addEventListener("change", e => { costDays = e.target.value === "all" ? "all" : Number(e.target.value); keepChoice("sessionStorage", sessionKey("hansa.costPeriod"), costDays); loadCost(false).catch(err); });
   costExportButton = h("button", {onclick:() => exportCsv()}, T.export);
   costRetryButton = h("button", {type:"button", hidden:true, onclick:() => costForeign ? location.reload() : loadCost().catch(err)}, T.retry);
   costFeedback = h("div", {class:"cost-feedback", role:"status", "aria-live":"polite"});
@@ -4509,7 +4513,7 @@ if (typeof ResizeObserver !== "undefined") {
   const header = document.querySelector("header");
   new ResizeObserver(() => document.documentElement.style.setProperty("--header-height", header.getBoundingClientRect().height + "px")).observe(header);
 }
-const initialTab = tokenAddress ? "status" : keptChoice("sessionStorage", "hansa.tab", TABS, "status");
+const initialTab = tokenAddress ? "status" : keptChoice("sessionStorage", sessionKey("hansa.tab"), TABS, "status");
 show(initialTab);
 // The shared header and browser title need status even when another tab is restored.
 if (initialTab !== "status") loadStatus().catch(err);
