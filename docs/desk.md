@@ -539,6 +539,8 @@ selected cost period. It has one row per current lane
 lanes are omitted. Workers, lane checks, verifications, merge checks, lane tries
 and releases each have a palette colour; failures are red. Running work extends
 to now with a fading, dashed end. Work crossing the left edge is clipped there.
+A task's segment shows its task ID inside it when the whole ID fits the segment's
+width (the first ID, for a merge batch); a narrower one stays plain.
 Hover, focus or tap a segment for its kind, task IDs and titles (or release number
 and target), original start, minutes and result. Clicking a task segment opens
 its task in the task panel, as its ID elsewhere does; a merge batch names all its tasks.

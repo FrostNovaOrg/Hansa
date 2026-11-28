@@ -5108,6 +5108,26 @@ class ProviderTest(DeskCase):
     def test_status_provider_distinguishes_unchecked_failed_and_successful_checks(self):
         self.status_refresh_page("status-provider-checks")
 
+    def test_status_last_ping_says_a_one_word_answer_once(self):
+        st = self.picture_status()
+        row = {"kind": "subscription", "model": "example-model", "effort": "", "rest_minutes": 0, "problem": ""}
+        st["providers"] = [{**row, "name": name, "check": {"ok": ok, "detail": detail, "at": 1700000000}}
+                           for name, ok, detail in (("only-word", True, "OK"), ("lower-word", True, "ok."),
+                                                    ("models", True, "example-model"), ("refused", False, "OK"))]
+        for language, [page] in self.picture_pages(st):
+            with self.subTest(language=language):
+                table = next(t for t in page["tables"] if "only-word" in t)
+                names = ("only-word", "lower-word", "models", "refused")
+                cells = {name: table[table.index(name):table.index(after) if after else None]
+                         for name, after in zip(names, (*names[1:], None))}
+                # the state, once; then the time of the Ping
+                for name in ("only-word", "lower-word"):
+                    self.assertRegex(cells[name], r"OK \(\d")
+                    self.assertNotRegex(cells[name], r"(?i)ok ok")
+                # an answer that says anything else, or a failed Ping, stays as it was
+                self.assertIn("OK example-model (", cells["models"])
+                self.assertIn("✗ OK (", cells["refused"])
+
     def test_both_page_languages_name_ping_and_operator(self):
         ui = (Path(__file__).resolve().parent.parent / "hansa" / "ui.html").read_text()
         for label in ('check:"Ping"', 'lastCheck:"last ping"', 'lastCheck:"上次 Ping"',

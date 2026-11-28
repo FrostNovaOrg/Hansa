@@ -1094,7 +1094,10 @@ class CostTest(DeskCase):
                     else:
                         labels = ["Worker", "Check", "Verification", "Merge check", "Lane try", "Release"] if language == "en" else ["工作智能体", "检查", "核验", "合并检查", "工作线试跑", "发布"]
                         for segment, label in zip(page["segments"], labels):
-                            self.assertEqual(segment["text"], "")
+                            # a task's block holds its id, a lane try's or a release's nothing
+                            self.assertEqual(segment["text"], "" if segment["kind"] in ("try", "release") else "t0001")
+                            self.assertEqual(segment["idClass"], None if segment["kind"] in ("try", "release")
+                                             else "timeline-label")
                             self.assertEqual(segment["aria"], segment["label"])
                             self.assertEqual(segment["hover"], segment["label"])
                             self.assertEqual(segment["tap"], segment["label"])
@@ -1107,6 +1110,8 @@ class CostTest(DeskCase):
                                 self.assertTrue(segment["opened"])
                                 self.assertEqual(segment["detail"], "Task opened")
                         self.assertEqual(len({re.search(r"top:(\d+)px", s["style"])[1] for s in page["segments"]}), 6)
+                        # the id shows in a block 60 wide (36 needed), not in one 30 wide; blocks without one never
+                        self.assertEqual([s["fits"] for s in page["segments"]], [True, False, True, False, False, False])
                         self.assertIn("timeline-failed", page["segments"][1]["tone"])
                         self.assertIn("timeline-running", page["segments"][0]["tone"])
                         self.assertIn("could not run" if language == "en" else "无法运行", page["segments"][1]["label"])
@@ -1116,8 +1121,12 @@ class CostTest(DeskCase):
                         self.assertNotIn("Task opened", page["text"], "the task opens in the page's panel, not in the timeline")
                     for css in (".timeline-row { display:grid; grid-template-columns:72px minmax(0,1fr)",
                                 ".timeline-track { position:relative; min-width:0;", ".timeline-legend { display:flex; flex-wrap:wrap;",
-                                '.timeline-hour:not([data-mobile="true"]) { font-size:0; }'):
+                                '.timeline-hour:not([data-mobile="true"]) { font-size:0; }',
+                                ".timeline-segment[data-label-fits] .timeline-label { visibility:visible; }"):
                         self.assertIn(css, page["css"])
+                    # an id that does not fit is not seen; no phone rule makes a block's text nothing
+                    self.assertRegex(page["css"], r"\.timeline-label \{[^}]*visibility:hidden")
+                    self.assertNotRegex(page["css"], r"\.timeline-segment[^{]*\{ font-size:0; \}")
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
     def test_cost_timeline_task_details_survive_delayed_replies(self):

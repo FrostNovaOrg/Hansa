@@ -3090,3 +3090,58 @@ class PageTest(DeskCase):
                     data=json.dumps({"id": 1, "text": "new", "answer": "Yes", "outcome": "Done"}).encode())
                 self.assertEqual(code, 404)
                 self.assertEqual((self.desk.asks_path.read_bytes(), self.desk.events_path.read_bytes()), before)
+
+
+class PageChineseWordsTest(unittest.TestCase):
+    """The page's Chinese says 工作线 and the helpers' Chinese names everywhere; read from the file, no node needed."""
+
+    PAGE = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
+    CJK = re.compile(r"[一-鿿]")
+
+    @staticmethod
+    def without_interpolations(line):
+        out, depth, i = [], 0, 0
+        while i < len(line):
+            if line.startswith("${", i):
+                depth += 1
+                i += 2
+                continue
+            if depth and line[i] == "{":
+                depth += 1
+            elif depth and line[i] == "}":
+                depth -= 1
+            elif not depth:
+                out.append(line[i])
+            i += 1
+        return "".join(out)
+
+    def chinese_literals(self):
+        for number, line in enumerate(self.PAGE.read_text(encoding="utf-8").splitlines(), 1):
+            if not self.CJK.search(line):
+                continue
+            for found in re.finditer(r'"((?:[^"\\]|\\.)*)"|`([^`]*)`', self.without_interpolations(line)):
+                text = found.group(1) if found.group(1) is not None else found.group(2)
+                if self.CJK.search(text):
+                    yield number, text
+
+    def test_chinese_sentences_say_gongzuoxian_not_lane(self):
+        bare = []
+        for number, text in self.chinese_literals():
+            # a command, an option, a folder's name or a {placeholder} keeps its English word
+            text = re.sub(r"hansa lane(?: [a-z-]+)?|--lane\b|\blanes/|\{\w+\}", "", text)
+            if re.search(r"(?<![\w.-])lanes?(?!\w)", text, re.IGNORECASE):
+                bare.append((number, text))
+        self.assertEqual(bare, [])
+        page = self.PAGE.read_text(encoding="utf-8")
+        for said in ('releaseForbiddenExcept:"按工作线豁免禁词', 'forbiddenLanes:"豁免的工作线"', "项工作线豁免也会移除"):
+            self.assertIn(said, page)
+
+    def test_chinese_names_the_three_helpers_one_way(self):
+        page = self.PAGE.read_text(encoding="utf-8")
+        for other in ("侦察员", "审阅员", "操作员"):
+            self.assertFalse(other in page, other)
+        hint = re.search(r'helpersModelHint:"([^"]*)"', page)[1]
+        for name in ("调研助手", "复核助手", "操作助手"):
+            self.assertIn(name, hint)
+        for key, name in (("reviewer", "复核助手"), ("scout", "调研助手"), ("operator", "操作助手")):
+            self.assertIn(f'helper_{key}:"{name}"', page)
