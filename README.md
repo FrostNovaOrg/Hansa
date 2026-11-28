@@ -69,11 +69,11 @@ tasks. Day to day you get:
 - **Whoever sets it up** needs an always-on machine (a Mac or a Linux server) and is at ease with a command line: installing, signing in and reaching the machine over SSH. Claude Code can follow [SETUP.md](SETUP.md) and do it with them, one question at a time.
 - **Whoever uses it day to day** says what they want in plain language, reads the page or their phone, and approves releases; they never need to read code.
 
-**Not for:**
+**What it is not:**
 
-- An editor plug-in or a pair-programming chat. You hand Hansa work and come back to results.
-- A hosted, mobile or remote-control product. Hansa runs on your own machine; your phone gets alerts and the page.
-- Iterating on screen designs. Do that elsewhere, then hand the finished design to Hansa as a task's input.
+- **Not an editor plug-in or a pair-programming chat.** You hand Hansa work and come back to results.
+- **Not a hosted, mobile or remote-control product.** Hansa runs on your own machine; your phone gets alerts and the page.
+- **Not for iterating on screen designs.** Do that elsewhere, then hand the finished design to Hansa as a task's input.
 
 ## Quick start
 
