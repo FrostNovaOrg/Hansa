@@ -58,7 +58,7 @@ A desk is one folder of plain files:
 | `tasks/<id>/` | Each task's text, record and report, and what its processes wrote, keys removed |
 | `worktrees/<lane>/` | One git worktree per lane |
 | `notes/` | The coordinator's notes; `notes/PROJECT.md` holds the project's own rules |
-| `events.jsonl` | Append-only record of everything that happened |
+| `events.jsonl` | Append-only record of everything that happened; the one exception is when a provider's safety check stops a run, where hansa rewrites that run's earlier left-running-process lines in place, replacing command lines with process ids padded with spaces to the same length |
 | `asks.json` | Requests from the agents to the principal |
 | `PAUSED` | Present: queued tasks and releases without asking wait |
 | `statusline.json` | What `hansa serve` last counted, for the status line of the coordinator's session |

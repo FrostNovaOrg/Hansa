@@ -97,6 +97,8 @@ if other:
 steps = [
     (' doctor', '检查 hansa 所需的工具，并说明如何安装缺少的工具',
      'checks the tools hansa needs and says how to get what is missing'),
+    (' example', '创建示例项目、工作台和第一件任务',
+     'makes a sample project, a desk and a first task'),
     (' init ~/shop/desk --repo ~/shop/repo', '为你的项目创建工作台',
      'creates a desk for your project'),
     ('', '打开菜单：选择工作台，按 s 启动，按 Enter 打开协调员',

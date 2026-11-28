@@ -133,18 +133,19 @@ class InstallTest(unittest.TestCase):
                 self.assertFalse((self.tmp / "relative-home").exists())
 
     def assert_next_steps(self, command):
-        commands = [command + " doctor", command + " init ~/shop/desk --repo ~/shop/repo", command]
+        commands = [command + " doctor", command + " example",
+                    command + " init ~/shop/desk --repo ~/shop/repo", command]
         lines = self.output.splitlines()
         indices = [next(i for i, line in enumerate(lines) if line.startswith(cmd + " "))
-                   for cmd in commands[:2]]
+                   for cmd in commands[:3]]
         indices.append(next(i for i, line in enumerate(lines) if line.startswith(command + " ")
                             and "opens the menu" in line))
         ssh = next(line for line in lines if line.startswith("ssh "))
         indices += [lines.index(ssh), next(i for i, line in enumerate(lines)
                                          if str(self.install / "docs/getting-started.md") in line)]
         self.assertEqual(indices, sorted(indices))
-        for words in ("checks the tools", "what is missing", "creates a desk", "s starts it",
-                      "Enter opens its coordinator"):
+        for words in ("checks the tools", "what is missing", "sample project", "first task",
+                      "creates a desk", "s starts it", "Enter opens its coordinator"):
             self.assertIn(words, self.output)
 
     def test_pipe_install_and_missing_path_print_full_commands(self):
@@ -167,7 +168,7 @@ class InstallTest(unittest.TestCase):
         doctor = next(line for line in lines if " doctor " in line)
         self.assertEqual(shlex.split(doctor)[:2], [str(self.link), "doctor"])
         self.assertLess(lines.index(warning), lines.index(doctor))
-        for suffix in (" doctor", " init ~/shop/desk --repo ~/shop/repo", ""):
+        for suffix in (" doctor", " example", " init ~/shop/desk --repo ~/shop/repo", ""):
             self.assertTrue(any(line.startswith(shlex.quote(str(self.link)) + suffix + " ")
                                 for line in lines))
         self.assertFalse((self.tmp / "other-hansa-ran").exists())
@@ -390,7 +391,9 @@ sys.exit(42)
             with self.subTest(env=env):
                 self.assert_success(self.run_install(**env))
                 self.assertEqual("检查" in self.output, chinese)
+                self.assertEqual("示例项目" in self.output, chinese)
                 self.assertEqual("creates a desk" in self.output, not chinese)
+                self.assertEqual("sample project" in self.output, not chinese)
                 guide = "docs/zh-CN/getting-started.md" if chinese else "docs/getting-started.md"
                 label = "上手指南：" if chinese else "Getting started: "
                 self.assertIn(label + str(self.install / guide), self.output)
@@ -398,7 +401,7 @@ sys.exit(42)
                 self.assertNotIn(str(self.install / other), self.output)
                 self.assertEqual((self.install / "docs/zh-CN/getting-started.md").read_text(encoding="utf-8"),
                                  "中文版指南\n")
-                for command in ("doctor", "init ~/shop/desk --repo ~/shop/repo", "YOUR-HOST"):
+                for command in ("doctor", "example", "init ~/shop/desk --repo ~/shop/repo", "YOUR-HOST"):
                     self.assertIn(command, self.output)
                 if chinese:
                     for words in ("工作台", "协调员", "上手指南", "Enter", "s"):
