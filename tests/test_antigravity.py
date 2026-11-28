@@ -454,6 +454,25 @@ class AntigravityRunTest(DeskCase):
         self.assertFalse(self.desk.key_file("ag").exists())
         self.assertEqual(self.desk.meta(tid)["state"], "done", self.desk.meta(tid))
 
+    def test_both_limits_reach_antigravity_workers_and_verifiers(self):
+        s = self.save()
+        s["lanes"]["a"].update(timeout_min=83, max_turns=47)
+        self.assertEqual(self.desk.save_settings(s), [])
+        for kind in ("task", "verify"):
+            with self.subTest(kind=kind):
+                tid = self.desk.new_task("Report the result", lane="a", kind=kind,
+                                         max_turns=13 if kind == "task" else 0)
+                self.run_task(tid)
+                argv = json.loads(self.seen.read_text())["argv"]
+                ceiling = argv[argv.index("--max-turns") + 1]
+                self.assertEqual(ceiling, "13" if kind == "task" else "47")
+                said = " ".join(argv[argv.index("--append-system-prompt") + 1].split())
+                for words in ("83 minutes in all", f"ceiling of {ceiling} (counting tool steps)", "or when time is up",
+                              "cannot continue the run", "what you have written in your messages",
+                              "a few lines at a time", "before either limit"):
+                    self.assertIn(words, said)
+                self.assertIn("verdict and report" if kind == "verify" else "write your report", said)
+
     def test_the_read_policy_of_a_run_and_of_a_check(self):
         from hansa import run
         self.save()

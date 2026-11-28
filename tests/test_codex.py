@@ -27,37 +27,31 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 class CodexTest(DeskCase):
     # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
-    def test_total_time_instructions_reach_codex(self):
+    def test_both_limits_reach_codex_workers_and_verifiers(self):
         from hansa import run
-        from contrib.codex.tests.codexkit import FAKES, FIXTURES, WRAPPER, shim
-        record = self.tmp / "codex-time.json"
-        s = self.desk.settings()
-        s["providers"]["codex"] = {"kind": "compatible", "model": "codex", "effort": "",
-                                   "base_url": shim.PLACEHOLDER}
-        s["lanes"]["a"]["timeout_min"] = 83
+        s = self.codex_runtime_settings()
+        s["lanes"]["a"].update(timeout_min=83, max_turns=47)
         self.assertEqual(self.desk.save_settings(s), [])
-        self.desk.write_key("codex", "sk-placeholder-1234")
-        os.environ["HANSA_CLAUDE"] = str(WRAPPER)
-        adapter_env = dict(HANSA_CODEX_BIN=str(FAKES / "codex"), HANSA_CODEX_HOME=str(self.tmp / "codex-home"),
-                           HANSA_CODEX_LOGS=str(self.tmp / "codex-logs"), HANSA_CODEX_SRT=str(FAKES / "srt"),
-                           HANSA_REAL_CLAUDE=str(FAKES / "claude"), FAKE_CODEX_RECORD=str(record),
-                           FAKE_CODEX_FIXTURE=str(FIXTURES / "success.jsonl"))
-        given = run.provider_env
         for kind in ("task", "verify"):
             with self.subTest(kind=kind):
-                tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a")
-                with unittest.mock.patch.object(run, "provider_env", lambda *a: {**given(*a), **adapter_env}), \
+                with self.codex_runtime() as (calls, record), \
                         unittest.mock.patch.object(run, "now", return_value=1900000000):
-                    proc = run.start(self.desk, tid, "a", "codex")
-                self.addCleanup(run.remove_sandbox_tmp, self.desk, tid)
-                self.addCleanup(proc.wait, timeout=15)
-                self.addCleanup(lambda p=proc: p.kill() if p.poll() is None else None)
-                self.assertEqual(proc.wait(timeout=60), 0, (self.desk.raw_dir(tid) / "run.err").read_text())
+                    m = self.codex_attempt(kind=kind, max_turns=13 if kind == "verify" else 0)
+                self.assertEqual(m["exit"], 0, m)
+                [call] = calls
+                worker_argv = call["argv"]
+                ceiling = worker_argv[worker_argv.index("--max-turns") + 1]
+                self.assertEqual(ceiling, "13" if kind == "verify" else "47")
                 argv = json.loads(record.read_text())["argv"]
                 [system] = [json.loads(arg.split("=", 1)[1]) for arg in argv
                             if arg.startswith("developer_instructions=")]
+                system = " ".join(system.split())
                 self.assertIn("83 minutes in all", system)
-                self.assertIn("counted from " + time.strftime("%H:%M", time.localtime(self.desk.meta(tid)["started"])), system)
+                self.assertIn("counted from " + time.strftime("%H:%M", time.localtime(m["started"])), system)
+                for words in (f"ceiling of {ceiling} (counting commands and file changes)",
+                              "or when time is up", "cannot continue the run",
+                              "what you have written in your messages", "a few lines at a time", "before either limit"):
+                    self.assertIn(words, system)
                 self.assertIn("verdict and report" if kind == "verify" else "write your report", system)
 
     def test_codex_shared_rests_same_home_on_one_and_two_desks(self):
@@ -1583,11 +1577,16 @@ class CodexTest(DeskCase):
             self.assertTrue(run.check_provider(self.desk, "adapter")["ok"])
             self.assertTrue(run.check_provider(self.desk, "codex")["ok"])
         with self.codex_runtime(HANSA_CODEX_BIN=str(FAKES / "codex"),
-                                HANSA_CODEX_HOME=s["providers"]["codex"]["codex_home"], HANSA_CODEX_SRT=run.srt_bin()):
+                                HANSA_CODEX_HOME=s["providers"]["codex"]["codex_home"],
+                                HANSA_CODEX_SRT=run.srt_bin()) as (_, record):
             tid = self.desk.new_task("Legacy report", lane="a")
             proc = run.start(self.desk, tid, "a", "adapter")
             m = run.finish(self.desk, tid, proc.wait(timeout=60))
         self.assertEqual((m["state"], m["provider"]), ("done", "adapter"), m)
+        [system] = [json.loads(arg.split("=", 1)[1]) for arg in json.loads(record.read_text())["argv"]
+                    if arg.startswith("developer_instructions=")]
+        self.assertIn("counting commands and file changes", system)
+        self.assertIn("cannot continue the run", system)
 
     def test_codex_native_provider_works_when_serve_was_started_with_adapter(self):
         from contrib.codex.tests.codexkit import WRAPPER

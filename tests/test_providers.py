@@ -5704,6 +5704,79 @@ class AdapterRunTableTest(DeskCase):
         self.assertEqual(sorted(run.ADAPTERS), sorted(desk_module.ADAPTER_KINDS))
         self.assertIn("codex", run.ADAPTERS)
 
+    def test_stopped_adapter_keeps_its_original_answer_and_posts_what_is_kept(self):
+        from hansa import notify, run, views
+        self.fake_kind()
+        self.save_fake()
+        dispatcher = run.Dispatcher(self.desk)
+        popen = run.subprocess.Popen
+        for report in ("The first check passed.", ""):
+            with self.subTest(has_report=bool(report)):
+                answer = {"type": "result", "subtype": "error_max_turns", "is_error": True,
+                          "num_turns": 8, "result": report}
+                write_json(self.answer, answer)
+                started = []
+
+                def start(argv, *args, **kwargs):
+                    if str(self.stub) in argv:
+                        started.append(argv)
+                    return popen(argv, *args, **kwargs)
+
+                tid = self.desk.new_task("Report the result", lane="a", max_turns=7)
+                with unittest.mock.patch.object(run.subprocess, "Popen", start), \
+                        unittest.mock.patch.object(run, "notes_of", return_value="A Claude Code session note.") as notes:
+                    m = self.settle(dispatcher, tid)
+                notes.assert_not_called()
+                self.assertEqual(len(started), 1)
+                [argv] = started
+                self.assertNotIn("--resume", argv)
+                self.assertFalse(m.get("wrap_up"), m)
+                self.assertEqual((m["state"], m["subtype"], m["turns"]), ("failed", "error_max_turns", 8))
+                self.assertEqual(read_json(self.desk.tasks_dir / tid / "run.json"), answer)
+                self.assertEqual(self.hansa("show", tid, "--report").strip(), report or f"(no report: {tid} is failed)")
+
+                shown, status = self.hansa("show", tid), self.hansa("status")
+                next_step = views.next_step(self.desk, m)
+                self.assertIn(f"next: {next_step}", shown)
+                post = notify.task_line(self.desk, m)
+                self.assertIn(next_step, post.split(" · next: ", 1)[1])
+                for output in (shown, status, post):
+                    self.assertNotIn("writing its report", output)
+                    self.assertNotIn("its report was written after the stop", output)
+                self.assertIn("split the task or, if it was simply long, raise the ceiling", next_step)
+                self.assertIn("hansa lane set a max_turns N or --max-turns on the task", next_step)
+                if report:
+                    self.assertIn("holds what the worker had written when it was stopped", next_step)
+                    self.assertIn(f"hansa show {tid} --report", next_step)
+                else:
+                    self.assertIn("nothing was kept for the report", next_step)
+                    self.assertIn("cannot be continued to write one", next_step)
+                    self.assertNotIn("--report", next_step)
+
+    def test_adapter_time_ceiling_keeps_its_answer_and_advice_after_the_provider_is_removed(self):
+        from hansa import run
+        self.fake_kind()
+        s = self.save_fake()
+        report = "Read the fixture."
+        answer = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                  "num_turns": 3, "result": report}
+        write_json(self.answer, answer)
+        vid = self.desk.new_task("Verify the fixture", lane="a", kind="verify")
+        proc = run.start(self.desk, vid, "a", "fx")
+        code = proc.wait(timeout=60)
+        self.desk.update(vid, timed_out=True)
+        run.Dispatcher(self.desk).ended(vid, code)
+        m = self.desk.meta(vid)
+        self.assertIsNone(m.get("wrap_up"), m)
+        self.assertEqual((m["state"], m["subtype"], m["turns"]), ("failed", "error_during_execution", 3))
+        self.assertEqual(self.hansa("show", vid, "--report").strip(), report)
+        s["lanes"]["a"]["providers"] = ["claude"]
+        del s["providers"]["fx"]
+        self.assertEqual(self.desk.save_settings(s), [])
+        shown = self.hansa("show", vid)
+        self.assertIn(f"the report (hansa show {vid} --report)", shown)
+        self.assertIn("raise the ceiling (hansa lane set a timeout_min N)", shown)
+
     def test_a_task_on_the_kind_runs_its_adapter_with_its_variables(self):
         from hansa import run
         self.fake_kind()

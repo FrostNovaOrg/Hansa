@@ -520,11 +520,11 @@ class VerifyTest(DeskCase):
                 self.assertEqual(m["run_start"]["why"], "")
                 self.assertTrue(m["leaked"] if what == "key" else m["markers"])  # merge guards still cover the whole task
 
-    def test_workers_and_verifiers_are_told_the_total_limit_and_claim_time(self):
+    def test_claude_workers_and_verifiers_are_told_both_limits_and_claim_time(self):
         from hansa import run
         seen = self.tmp / "time-argv.jsonl"
         s = self.desk.settings()
-        s["lanes"]["a"].update(timeout_min=83, merge_timeout_min=11, setup="true", check="true",
+        s["lanes"]["a"].update(max_turns=47, timeout_min=83, merge_timeout_min=11, setup="true", check="true",
                                 env={"FAKE_SHOW_ARGV": str(seen)})
         self.assertEqual(self.desk.save_settings(s), [])
         prepare = run.prepare
@@ -538,7 +538,7 @@ class VerifyTest(DeskCase):
         for kind in ("task", "verify"):
             with self.subTest(kind=kind):
                 began = clock[0]
-                tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a")
+                tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a", max_turns=13 if kind == "task" else 0)
                 with unittest.mock.patch.object(run, "now", side_effect=lambda: clock[0]), \
                         unittest.mock.patch.object(run, "prepare", side_effect=prepared):
                     m = self.settle(Dispatcher(self.desk), tid)
@@ -549,11 +549,13 @@ class VerifyTest(DeskCase):
                 self.assertIn("83 minutes in all", said)
                 self.assertIn("counted from " + time.strftime("%H:%M", time.localtime(began)), said)
                 self.assertNotIn("counted from " + time.strftime("%H:%M", time.localtime(clock[0])), said)
-                for words in ("local time", "lane setup", "`date`", "hansa stops", "before"):
+                ceiling = argv[argv.index("--max-turns") + 1]
+                self.assertEqual(ceiling, "13" if kind == "task" else "47")
+                for words in ("local time", "lane setup", "`date`", f"ceiling is {ceiling} (counted in Claude Code turns)",
+                              "hansa stops the run at either limit", "one short chance to write"):
                     self.assertIn(words, said)
                 if kind == "verify":
                     self.assertIn("verdict and report", said)
-                    self.assertIn("a verdict on what you reached is worth more than none", said)
                 else:
                     self.assertIn("check after you end", said)
                     self.assertIn("write your report", said)

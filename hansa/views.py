@@ -2297,16 +2297,30 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
 
 def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) -> str | None:
     """The task's next step for show and posts. Reuse the verification records when show has already read them."""
-    from .run import blocked_held, blocked_next, verification_due
+    from .run import blocked_held, blocked_next, verification_due, worker_adapter
     if m.get("blocked"):
         return blocked_next(desk, m) or None
     m = as_closed_now(m)
     tid, state = m["id"], m["state"]
     if state == "running" and m.get("cancel"):
         return f"wait for it to stop: {notify.wait_step(desk, tid, heard)}"
-    if m.get("kind") == "verify":
-        if m.get("closed"):
-            return None
+    verifying = m.get("kind") == "verify"
+    if verifying and m.get("closed"):
+        return None
+    at_ceiling = state == "failed" and str(m.get("error", "")).startswith("stopped at the ceiling")
+    if at_ceiling:
+        adapter = m.get("adapter_run")
+        if adapter is None:  # older run records
+            adapter = bool(worker_adapter(provider_entry(desk.settings(), m.get("provider"))))
+        if adapter:
+            kept = (f"the report (hansa show {tid} --report) holds what the worker had written when it was stopped"
+                    if report_of(desk, tid) else
+                    "nothing was kept for the report because this provider's runs cannot be continued to write one")
+            lane = m["lane"]
+            limit = (f"hansa lane set {lane} timeout_min N" if m.get("timed_out")
+                     else f"hansa lane set {lane} max_turns N or --max-turns on the task")
+            return f"{kept}, and you can split the task or, if it was simply long, raise the ceiling ({limit})"
+    if verifying:
         if state == "done":
             if verified_task is None:
                 verified_task = read_json(desk.tasks_dir / str(m.get("parent")) / "meta.json", {}) or {}
@@ -2331,7 +2345,7 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) ->
         return (f"{wait}: it merges by itself if the check passes, and comes back for review if not · "
                 f"hansa cancel {tid} stops it")
     if state == "failed":
-        if str(m.get("error", "")).startswith("stopped at the ceiling"):
+        if at_ceiling:
             return "read its notes, then split the task or make it clearer (hansa add ...); do not re-run it unchanged"
         if m.get("setup_exit"):
             return interruption_next(desk.settings(), m, {"note": "the lane's setup failed"})

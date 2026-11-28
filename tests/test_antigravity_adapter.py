@@ -364,13 +364,14 @@ class AntigravityAdapterTest(DeskCase):
         expected_error = f"stopped at the ceiling of 2 turns: {run.CEILING}"
         self.assertEqual((m["state"], m["error"]), ("failed", expected_error), m)
         self.assertNotIn("report was written after the stop", m["error"])
-        # Stopped at the ceiling; hansa tries wrap_up, the adapter refuses --resume without starting srt or agy again.
+        # Stopped at the ceiling, with the adapter's answer as the run's record.
         self.assertEqual(len(self.calls("agy")), 1, self.calls("agy"))
         self.assertEqual(len(self.calls("srt")), 1, self.calls("srt"))
-        wu = m.get("wrap_up") or {}
-        self.assertEqual((wu.get("limit_turns"), wu.get("wrote")), (2, False), m)
-        refused = json.loads((self.desk.tasks_dir / tid / "run.json").read_text())
-        self.assertIn("resume is not supported on the Antigravity provider", refused["result"])
+        self.assertIsNone(m.get("wrap_up"), m)
+        self.assertEqual((m["subtype"], m["turns"]), ("error_max_turns", 3))
+        answer = json.loads((self.desk.tasks_dir / tid / "run.json").read_text())
+        self.assertEqual((answer["subtype"], answer["num_turns"], answer["result"]),
+                         ("error_max_turns", 3, "Looking at the files.\n\nStill working."))
         self.assertEqual(m["attempts"], [], m)
         self.assertEqual(self.desk.provider_state(), {})
         self.nothing_committed(m)
@@ -382,7 +383,8 @@ class AntigravityAdapterTest(DeskCase):
         self.assertIn("report:\n  Looking at the files.\n  \n  Still working.\n", shown)
         self.assertNotIn("resume is not supported", shown)
         self.assertIn(f"usage {MODEL}: in 11,000 · out 250 · cache read 3,000 · cache write 0", shown)
-        self.assertIn("split the task or make it clearer", shown)
+        self.assertIn(f"the report (hansa show {tid} --report) holds what the worker had written", shown)
+        self.assertIn("hansa lane set a max_turns N or --max-turns on the task", shown)
         pids = recorded_pids()
         self.assertEqual(len(pids), 4 if check_children else 2, pids)
         until(self, lambda: not any(run.alive(pid) for pid in pids), 10,
