@@ -4,10 +4,12 @@ same kind, else in agy's own words; and thinking tokens in the usage."""
 import importlib.util
 import json
 import shlex
+import signal
 import time
 from datetime import datetime, timezone
 
-from .agykit import FAKES, MODEL, REPO, Scratch, hansa_run, shim
+from .agykit import FAKES, MODEL, REPO, Scratch, hansa_run, shim, wait_for
+from .test_stop import INIT, text, tool
 
 # The Codex shim, loaded here only to compare: the adapter itself imports nothing of it
 _spec = importlib.util.spec_from_file_location("codex_shim_compared",
@@ -98,6 +100,55 @@ class Errors(Scratch):
         """How hansa reads the answer: (unusable_reason, network_reason, safety_stopped)."""
         err = self.err if err is None else err
         return (hansa_run.unusable_reason(run, err), hansa_run.network_reason(run, err), hansa_run.safety_stopped(run))
+
+    def answer_with_notice(self, message, notice, ending):
+        first = "Checking the fixture." if ending == "provider error" else message
+        events = [INIT, text(1, first), text(2, "I checked the fixture."), tool(3, command="git status")]
+        if ending == "turn ceiling":
+            events.append(tool(4, command="git status"))
+        if ending == "provider error":
+            events.extend((result(status="ERROR", error=notice), exit_with(1)))
+        if ending == "time limit":
+            events.append({"fake": "pause", "name": "after-tool"})
+        fixture = self.fixture(*events, base=None)
+
+        if ending == "time limit":
+            p = self.start(fixture)
+            try:
+                self.assertTrue(wait_for((self.root / "paused-after-tool").exists, timeout=20),
+                                "agy did not finish replaying its fixture")
+            finally:
+                p.terminate()  # the signal hansa sends at the time limit
+                out, err = p.communicate(timeout=20)
+            self.err = err.decode(errors="replace")
+            self.assertEqual(p.returncode, 128 + signal.SIGTERM, self.err)
+            run = json.loads(out)
+        else:
+            argv = self.worker_argv(max_turns=1) if ending == "turn ceiling" else None
+            run, code = self.run_worker(fixture, argv=argv)
+            self.assertEqual(code, 1, self.err)
+        subtype = "error_max_turns" if ending == "turn ceiling" else "error_during_execution"
+        self.assertEqual((run["subtype"], run["is_error"]), (subtype, True), run)
+        if ending != "provider error":
+            self.assertTrue(run["result"].startswith(message), run["result"])
+        return run
+
+    def test_safety_notice_in_the_report_or_from_the_provider(self):
+        notice = "The provider's safeguards flagged this message. The response was blocked by content safety filters."
+        for ending in ("turn ceiling", "time limit", "provider error"):
+            with self.subTest(ending=ending):
+                run = self.answer_with_notice(notice, notice, ending)
+                if ending != "provider error":
+                    self.assertIsNotNone(hansa_run.SAFETY_NOTICE.match(run["result"]))
+                self.assertEqual(hansa_run.safety_stopped(run), ending == "provider error", run["result"])
+
+    def test_usage_limit_in_the_report_or_from_the_provider(self):
+        notice = "Usage limit reached: quota exhausted for this model."
+        for ending in ("turn ceiling", "time limit", "provider error"):
+            with self.subTest(ending=ending):
+                run = self.answer_with_notice(f'The fixture says "{notice}"', notice, ending)
+                reason = ("quota", "out of quota (HTTP 429)") if ending == "provider error" else ("", "")
+                self.assertEqual(hansa_run.unusable_reason(run, self.err), reason, run["result"])
 
     def like_codex(self, run, codex_text):
         """The answer has the fields Codex's has for the same kind, the same sentence before agy's words, and hansa
