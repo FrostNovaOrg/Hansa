@@ -4601,8 +4601,6 @@ const deskMark = h("span", {class:"desk-mark", "aria-hidden":"true"});
 let desksReply = null, desksLoading = null, desksTimer = null, desksStopped = false, desksWaiting = 0;
 headerMenuButton(deskToggle, $("#desk-menu"), T.deskMenu("", 0), "lanes");
 deskToggle.addEventListener("click", () => { if (headerMenu?.button === deskToggle) loadDesks(); });
-// The folder's last two parts, as the caption names a desk without a name (loadStatus).
-const deskFolderName = folder => String(folder || "").split("/").filter(Boolean).slice(-2).join("/") || "/";
 function deskNeeds(row) {  // what waits for the principal there: releases, to-dos, blocked tasks
   return (row.releases || 0) + (row.todos || 0) + (row.blocked || 0);
 }

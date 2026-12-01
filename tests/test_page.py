@@ -2999,6 +2999,22 @@ class PageTest(DeskCase):
                 self.assertEqual(out["afterFailure"]["toggle"]["mark"], "5")
                 self.assertEqual(out["afterFailure"]["rows"], opened["rows"])
 
+    def test_desk_chooser_polls_each_minute_while_visible_and_refreshes_on_return(self):
+        reply = {"account": True, "here": self.DESK_HERE, "desks": self.desk_rows()}
+        counts = self.desk_chooser("en", reply, watchDeskPolls=True)
+        self.assertEqual(counts, {"onLoad": 1, "beforeMinute": 1, "firstMinute": 2, "secondMinute": 3,
+                                  "onHide": 3, "whileHidden": 3, "onReturn": 4, "minuteAfterReturn": 5})
+
+    def test_desk_chooser_rejected_refresh_keeps_the_open_menu_and_header(self):
+        reply = {"account": True, "here": self.DESK_HERE, "desks": self.desk_rows()}
+        out = self.desk_chooser("en", reply, rejectDeskRefresh=True)
+        self.assertEqual(out["askedOnReopen"], 1)
+        self.assertFalse(out["open"]["menuHidden"])
+        self.assertEqual(out["open"]["toggle"]["mark"], "5")
+        self.assertEqual(len(out["open"]["rows"]), len(reply["desks"]))
+        self.assertTrue(out["open"]["status"]["noticeHidden"])
+        self.assertEqual(out["afterRejection"], out["open"])
+
     def test_desk_chooser_words_every_reason_and_names_desks_that_share_a_name(self):
         """Table 2, row 3, for each why views.desks can give and each problem; the folder for two equal names; no mark
         when nothing waits on another desk."""
