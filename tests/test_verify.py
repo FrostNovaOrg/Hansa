@@ -28,7 +28,7 @@ from hansa import account, alert, cli, cost, notify, up, views  # noqa: E402
 from hansa.cli import main  # noqa: E402
 from hansa.desk import Desk, now, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem, waiting_reason  # noqa: E402
-from tests.kit import setUpModule, sh, sh_out, as_home, partial_write  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
+from tests.kit import setUpModule, sh, sh_out, as_home, partial_write, until  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
 
 
@@ -1209,6 +1209,76 @@ class VerifyTest(DeskCase):
         self.hansa("cancel", follow)
         self.assertFalse(self.desk.meta(vid).get("closed"))
         self.assertIn(f"next: hansa merge {tid}", self.hansa("show", vid))
+
+    def test_retry_names_the_queued_verification_and_keeps_its_lane_in_the_command(self):
+        d, tid = self.verify_lane_task()
+        self.hansa("lane", "add", "b", "--like", "a")
+        self.add_verify_lane("first-look", "b")
+        self.add_verify_lane("second-look", "a", "b")
+        vid = self.assert_verifies_on(tid, "second-look")
+        self.assertEqual(self.desk.meta(vid)["state"], "queued")
+
+        out = self.hansa("retry", tid, "Change the badge", "--lane", "b")
+        follow = out.split()[0]
+        v = self.desk.meta(vid)
+        self.assertEqual((v["state"], v["error"]), ("cancelled", f"closed: {tid} was replaced by {follow}"))
+        self.assertEqual(len(out.splitlines()), 2, out)
+        notice = out.splitlines()[1]
+        for words in (f"Verification {vid} on lane second-look was stopped", "work the follow-up replaces",
+                      f"hansa verify {follow} --lane second-look", f"once {follow} ends"):
+            self.assertIn(words, notice)
+
+        self.assertEqual(self.settle(d, follow)["state"], "done")
+        self.hansa("verify", follow)
+        plain = self.desk.meta(follow)["verify"]
+        self.assertEqual(self.desk.meta(plain)["lane"], "first-look")
+        self.hansa("cancel", plain)
+        self.hansa("verify", follow, "--lane", "second-look")
+        asked_again = self.desk.meta(follow)["verify"]
+        self.assertEqual(self.desk.meta(asked_again)["lane"], "second-look")
+
+    def test_retry_names_the_running_verification_without_a_flag_for_the_default_lane(self):
+        d, tid = self.verify_lane_task()
+        self.add_verify_lane("first-look")
+        self.add_verify_lane("second-look")
+        ready = self.tmp / "verification-ready"
+        s = self.desk.settings()
+        s["lanes"]["first-look"]["env"] = {"FAKE_SEE_TMP": str(ready), "FAKE_TMP_WAIT": "60"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        vid = self.assert_verifies_on(tid, "first-look")
+        until(self, ready.exists, timeout=30, tick=d.tick, desks=(self.desk,))
+        self.assertEqual(self.desk.meta(vid)["state"], "running")
+        self.hansa("pause")
+
+        out = self.hansa("retry", tid, "Change the badge")
+        follow = out.split()[0]
+        v = self.settle(d, vid)
+        self.assertEqual((v["state"], v["error"], v["closed"]),
+                         ("cancelled", "cancelled", f"closed: {tid} was replaced by {follow}"))
+        self.assertEqual(len(out.splitlines()), 2, out)
+        notice = out.splitlines()[1]
+        for words in (f"Verification {vid} on lane first-look was stopped", "work the follow-up replaces",
+                      f"hansa verify {follow} once {follow} ends"):
+            self.assertIn(words, notice)
+
+    def test_retry_leaves_output_unchanged_for_an_ended_verification_but_names_its_replacement(self):
+        _, tid = self.verify_lane_task()
+        ended = self.ended(tid, "done", "Earlier report", "holds", "Verification report")
+        out = self.hansa("retry", tid, "Change the badge")
+        follow = out.split()[0]
+        self.assertEqual(out, f"{follow} queued as a follow-up to {tid}\n")
+        v = self.desk.meta(ended)
+        self.assertEqual((v["state"], v["verdict"]), ("done", "holds"))
+
+        self.hansa("cancel", follow)
+        vid = self.assert_verifies_on(tid, "a", automatic=False)
+        out = self.hansa("retry", tid, "Change the badge")
+        follow = out.split()[0]
+        self.assertEqual(len(out.splitlines()), 2, out)
+        notice = out.splitlines()[1]
+        self.assertIn(f"Verification {vid} on lane a was stopped", notice)
+        self.assertIn(f"hansa verify {follow} once {follow} ends", notice)
+        self.assertNotIn(ended, notice)
 
     def test_retry_stops_a_running_verification_with_its_reason_and_no_claim_of_a_verdict(self):
         d = Dispatcher(self.desk)
