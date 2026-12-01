@@ -15,6 +15,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
@@ -1089,7 +1090,19 @@ def _desk_id(root: Path) -> str:
     return hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
 
 
-def _desk_pass_problem(desk: Desk, server: dict, host: str, served: bool, code: dict) -> str:
+def listed_desk_ids() -> list[tuple[Path, str | None]]:
+    """The list's paths and their IDs, following aliases without reading any desk records."""
+    paths = []
+    for root, _ in listed_desks(include_missing=True):
+        try:
+            desk_id = _desk_id(root.resolve())
+        except (OSError, ValueError, RuntimeError):
+            desk_id = None  # keep an invalid path in the list for reporting
+        paths.append((root, desk_id))
+    return paths
+
+
+def _desk_pass_problem(desk: Desk, server: dict, host: str, served: bool, code: dict, same_id: bool) -> str:
     """The first reason this desk's page is ineligible for request passing."""
     from .web import loopback
     if server["state"] == "gone":
@@ -1112,7 +1125,31 @@ def _desk_pass_problem(desk: Desk, server: dict, host: str, served: bool, code: 
         return "not_ours"
     if token.st_uid != uid or not stat.S_ISREG(token.st_mode) or token.st_mode & 0o077:
         return "not_ours"
-    return ""
+    return "same_id" if same_id else ""
+
+
+class DeskPage(NamedTuple):
+    server: str
+    host: str
+    port: int
+    served: bool
+    version: str | None
+    problem: str
+
+
+def desk_page(desk: Desk, *, same_id: bool) -> DeskPage:
+    """Read the recorded page address and its first eligibility problem, using only this desk's server records."""
+    server = server_state(desk)
+    host, port = web_address(desk, strict=True)
+    # Before the first bound page, the default port may be another desk's.
+    served = (desk.state_dir / "web-port").exists()
+    code_path = desk.state_dir / "serve-code"
+    code = read_desk_record(code_path, dict, {})
+    if type(code.get("pid", 0)) is not int or not isinstance(code.get("build", ""), str):
+        raise DeskRecordError(code_path)
+    version = code.get("build") if server["state"] != "gone" and code.get("pid") == server["pid"] else None
+    return DeskPage(server["state"], host, port, served, version,
+                    _desk_pass_problem(desk, server, host, served, code, same_id))
 
 
 def desks() -> dict:
@@ -1120,31 +1157,27 @@ def desks() -> dict:
     from .run import blocked_held
     problem = desks_list_problem()
     rows = []
-    for root, _ in listed_desks(include_missing=True) if not problem else []:
+    paths = listed_desk_ids() if not problem else []
+    ids = Counter(desk_id for _, desk_id in paths)
+    for root, desk_id in paths:
         row = {"desk": str(root)}
         try:
-            if not root.exists():
+            if desk_id is None or not root.exists():
                 rows.append({"desk": str(root), "problem": "folder is gone"})
                 continue
             desk = Desk(root)
             desk.settings_path.read_text(encoding="utf-8")
             if not desk.tasks_dir.is_dir():
                 raise OSError
-            tasks, server = desk.tasks(strict=True), server_state(desk)
-            host, port = web_address(desk, strict=True)
-            shown_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-            # none before its server first served the page: the default port may be another desk's
-            served = (desk.state_dir / "web-port").exists()
-            code_path = desk.state_dir / "serve-code"
-            code = read_desk_record(code_path, dict, {})
-            if type(code.get("pid", 0)) is not int or not isinstance(code.get("build", ""), str):
-                raise DeskRecordError(code_path)
+            tasks = desk.tasks(strict=True)
+            page = desk_page(desk, same_id=ids[desk_id] > 1)
+            shown_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(page.host, page.host)
             releases = read_desk_record(release.releases_file(desk), list, [])
             asks = read_desk_record(desk.asks_path, list, [])
             held = sum(m.get("state") == "blocked" and blocked_held(desk, m) for m in tasks)
-            row.update(desk_name=alert.desk_name(desk, strict=True), server=server["state"],
-                       address=f"http://{'[' + shown_host + ']' if ':' in shown_host else shown_host}:{port}/" if served else None,
-                       version=code.get("build") if server["state"] != "gone" and code.get("pid") == server["pid"] else None,
+            row.update(desk_name=alert.desk_name(desk, strict=True), server=page.server,
+                       address=f"http://{'[' + shown_host + ']' if ':' in shown_host else shown_host}:{page.port}/" if page.served else None,
+                       version=page.version,
                        running=sum(m.get("state") == "running" for m in tasks),
                        waiting=sum(m.get("state") == "queued" for m in tasks),
                        review=sum(map(awaiting_review, tasks)),
@@ -1152,8 +1185,8 @@ def desks() -> dict:
                        todos=sum(not a.get("closed") for a in asks))
             if held:
                 row["blocked"] = held
-            why = _desk_pass_problem(desk, server, host, served, code)
-            row["id"] = _desk_id(desk.root)
+            why = page.problem
+            row["id"] = desk_id
             row["pass"] = {"ok": False, "why": why} if why else {"ok": True}
         except (DeskRecordError, AttributeError, TypeError):
             status = f"hansa --desk {shlex.quote(str(root))} status"
@@ -1163,10 +1196,6 @@ def desks() -> dict:
         except (OSError, UnicodeError, SettingsError):
             row = {"desk": str(root), "problem": "folder cannot be read as a desk"}
         rows.append(row)
-    ids = Counter(row["id"] for row in rows if "id" in row)
-    for row in rows:
-        if "id" in row and ids[row["id"]] > 1 and row["pass"]["ok"]:
-            row["pass"] = {"ok": False, "why": "same_id"}
     return {"desks": rows, "problem": problem}
 
 

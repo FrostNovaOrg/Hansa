@@ -3,6 +3,8 @@ import concurrent.futures
 import contextlib
 import copy
 import csv
+import gzip
+import http.client
 import inspect
 import io
 import json
@@ -28,9 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
 git_env.apply()
 
-from hansa import alert, cli, cost, notify, plugin, up, views  # noqa: E402
+from hansa import alert, cli, cost, notify, plugin, up, views, web  # noqa: E402
 from hansa.cli import main  # noqa: E402
-from hansa.desk import now, public_settings, validate, write_json  # noqa: E402
+from hansa.desk import Desk, account_web_token_file, now, public_settings, validate, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem  # noqa: E402
 from hansa.web import start_web  # noqa: E402
 from hansa.web import _save_settings as save_from_page  # noqa: E402
@@ -3304,6 +3306,506 @@ class PageTest(DeskCase):
                     data=json.dumps({"id": 1, "text": "new", "answer": "Yes", "outcome": "Done"}).encode())
                 self.assertEqual(code, 404)
                 self.assertEqual((self.desk.asks_path.read_bytes(), self.desk.events_path.read_bytes()), before)
+
+
+class ForwardedReadTest(DeskCase):
+    PASSED_HEADERS = {
+        "Content-Type", "Content-Encoding", "Content-Length", "Vary", "ETag", "Cache-Control",
+        "X-Content-Type-Options", "Content-Security-Policy", "Content-Disposition", "Referrer-Policy", "X-Hansa-Serve",
+    }
+
+    class Wire:
+        def __init__(self, data):
+            self.input, self.output = io.BytesIO(data), io.BytesIO()
+
+        def makefile(self, *args):
+            return self.input
+
+        def sendall(self, data):
+            self.output.write(data)
+
+    def setUp(self):
+        super().setUp()
+        self.target = self.other_desk("target")
+        self.path = "/d/" + views._desk_id(self.target.root)
+        self.target_key = self.target.web_token()
+        self.key_file = self.target.state_dir / "web-token"
+        self.record_address("127.0.0.1", 8766)
+        self.lock = cli.hold_server_lock(self.target)
+        self.assertIsNotNone(self.lock)
+        self.addCleanup(self.lock.close)
+        self.handler = self.web_handler(self.desk)
+        self.handler.date_time_string = lambda *args: "Thu, 01 Jan 1970 00:00:00 GMT"
+        self.account_key = account_web_token_file().read_text()
+        self.auth = {"Authorization": "Bearer " + self.account_key}
+
+    def record_address(self, host, port):
+        (self.target.state_dir / "web-host").write_text(host)
+        (self.target.state_dir / "web-port").write_text(str(port))
+        write_json(self.target.state_dir / "serve-code",
+                   {"pid": os.getpid(), "build": "target-build", "page_prefix_version": 1})
+
+    def response(self, data):
+        response = http.client.HTTPResponse(self.Wire(data))
+        response.begin()
+        return response
+
+    def exchange(self, path, *, method="GET", headers=None, data=b"", handler=None):
+        headers = {"Host": "localhost", **(headers or {})}
+        head = "".join(f"{name}: {value}\r\n" for name, value in headers.items() if value is not None)
+        wire = self.Wire(f"{method} {path} HTTP/1.1\r\n{head}\r\n".encode() + data)
+        (handler or self.handler)(wire, ("127.0.0.1", 12345), unittest.mock.Mock())
+        return wire.output.getvalue()
+
+    def request(self, path, **kwargs):
+        with self.response(self.exchange(path, **kwargs)) as response:
+            return response.status, response.read(), dict(response.getheaders())
+
+    def fake_reply(self, body=b"target reply", *, status=200, headers=None):
+        if headers is None:
+            headers = {"X-Hansa-Serve": "1", "Content-Type": "text/plain", "Content-Length": str(len(body))}
+        head = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+        return unittest.mock.patch.object(web.http.client, "HTTPConnection", **{
+            "return_value.getresponse.side_effect":
+                lambda: self.response(f"HTTP/1.1 {status} Test\r\n{head}\r\n".encode() + body)
+        })
+
+    def assert_problem(self, status, code, reply):
+        actual, data, headers = reply
+        self.assertEqual((actual, headers["X-Hansa-Serve"]), (status, "1"))
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        problem = json.loads(data)
+        self.assertEqual((problem["ok"], problem["code"]), (False, code))
+        line, = problem["problems"]
+        self.assertTrue(line and len(line.splitlines()) == 1)
+
+    def test_desk_path_redirects_to_slash_without_a_key(self):
+        with self.fake_reply() as connect:
+            for path in (self.path, "/d/unlisted"):
+                with self.subTest(path=path):
+                    status, body, headers = self.request(path + "?keep=%2f")
+                    self.assertEqual((status, body, headers["Location"]), (302, b"", path + "/?keep=%2f"))
+                    self.assertEqual(headers["X-Hansa-Serve"], "1")
+            connect.assert_not_called()
+
+    def test_desk_shell_goes_to_the_target_root_without_a_key(self):
+        with self.fake_reply(b"<html>Target page</html>") as connect:
+            reply = self.request(self.path + "/?keep=%2f", headers={"Authorization": "Bearer browser-key"})
+            self.assertEqual(reply[:2], (200, b"<html>Target page</html>"))
+            conn = connect.return_value
+            conn.putrequest.assert_called_once_with("GET", "/?keep=%2f", skip_host=True, skip_accept_encoding=True)
+            self.assertIn(unittest.mock.call("Authorization", "Bearer " + self.target_key), conn.putheader.call_args_list)
+
+    def test_unknown_and_unavailable_desk_shells_give_the_same_plain_404(self):
+        with self.fake_reply() as connect:
+            unknown = self.request("/d/unlisted/")
+            self.assertEqual(unknown[0], 404)
+            self.assertEqual(unknown[2]["Content-Type"], "text/plain; charset=utf-8")
+            self.assertEqual(unknown[2]["X-Hansa-Serve"], "1")
+            self.lock.close()
+            self.assertEqual(self.request(self.path + "/", headers=self.auth), unknown)
+            self.assertEqual(self.request("/d/" + views._desk_id(self.desk.root) + "/"), unknown)
+            connect.assert_not_called()
+
+    def test_desk_api_requires_the_account_key_before_looking_up_the_route(self):
+        with self.fake_reply() as connect, \
+                unittest.mock.patch.object(views, "listed_desk_ids", side_effect=AssertionError("unkeyed lookup")):
+            refused = self.request("/api/status")
+            self.assertEqual(refused[0], 403)
+            self.assertEqual(refused[2]["X-Hansa-Serve"], "1")
+            for key in (None, self.desk.web_token(), self.target_key, "wrong"):
+                headers = {} if key is None else {"Authorization": "Bearer " + key}
+                for path in (self.path + "/api/status", "/d/unknown/d/another/", "/d/unknown/api/status"):
+                    self.assertEqual(self.request(path, headers=headers), refused)
+
+            # Neither a query parameter nor a second Authorization header supplies the account key.
+            self.assertEqual(self.request(self.path + "/api/status?t=" + self.account_key), refused)
+            raw = self.exchange(self.path + "/api/status", headers={
+                "Authorization": "Bearer wrong", "authorization": "Bearer " + self.account_key})
+            with self.response(raw) as response:
+                self.assertEqual(response.status, 403)
+            connect.assert_not_called()
+
+    def test_desk_api_refuses_a_nested_desk_path(self):
+        with self.fake_reply() as connect, \
+                unittest.mock.patch.object(views, "listed_desk_ids", side_effect=AssertionError("nested lookup")):
+            for path in (self.path + "/d/another/", self.path + "///d/another/", "/d/unknown/d/another/"):
+                status, _, headers = self.request(path, headers=self.auth)
+                self.assertEqual((status, headers["X-Hansa-Serve"]), (404, "1"))
+            connect.assert_not_called()
+
+    def test_desk_api_refuses_the_fronts_own_id(self):
+        with self.fake_reply() as connect, \
+                unittest.mock.patch.object(views, "listed_desk_ids", side_effect=AssertionError("self lookup")):
+            self.assert_problem(409, "self", self.request("/d/" + views._desk_id(self.desk.root) + "/api/status",
+                                                          headers=self.auth))
+            connect.assert_not_called()
+
+    def test_desk_api_names_an_unlisted_id(self):
+        with self.fake_reply() as connect:
+            self.assert_problem(404, "no_such_desk", self.request("/d/unlisted/api/status", headers=self.auth))
+            connect.assert_not_called()
+
+    def test_desk_forward_continues_past_invalid_listed_paths(self):
+        listed = up.desks_file()
+        root = self.tmp.resolve()
+        odd = (root / "unencodable-\ud800", root / "invalid-\0")
+        write_json(listed, [{"desk": str(path)} for path in odd] + json.loads(listed.read_text()))
+        rows = views.desks()["desks"]
+        self.assertEqual(rows[:2], [{"desk": str(path), "problem": "folder is gone"} for path in odd])
+        with self.fake_reply() as connect:
+            invalid_id = views._desk_id(odd[1])
+            self.assert_problem(404, "no_such_desk", self.request("/d/" + invalid_id + "/api/status", headers=self.auth))
+            connect.assert_not_called()
+            self.assertEqual(self.request(self.path + "/api/status", headers=self.auth)[:2], (200, b"target reply"))
+            connect.assert_called_once()
+
+    def test_desk_api_and_listing_agree_on_ineligible_reasons(self):
+        other = self.other_desk("unrelated")
+        host = self.target.state_dir / "web-host"
+        port = self.target.state_dir / "web-port"
+        held = views.page_held_file(self.target)
+        with self.fake_reply() as connect:
+            for reason in ("port_held", "no_page", "not_local", "old", "not_ours", "same_id", "not_running"):
+                with self.subTest(reason=reason), contextlib.ExitStack() as patches:
+                    self.record_address("127.0.0.1", 8766)
+                    if reason == "port_held":
+                        write_json(held, {"pid": os.getpid(), "port": 8766})
+                        patches.callback(held.unlink)
+                    elif reason == "no_page":
+                        port.unlink()
+                    elif reason == "not_local":
+                        host.write_text("0.0.0.0")
+                    elif reason == "old":
+                        write_json(self.target.state_dir / "serve-code", {"pid": os.getpid()})
+                    elif reason == "not_ours":
+                        self.key_file.chmod(0o644)
+                        patches.callback(self.key_file.chmod, 0o600)
+                    elif reason == "same_id":
+                        other.tasks_dir.rmdir()
+                        desk_id = views._desk_id
+                        patches.enter_context(unittest.mock.patch.object(views, "_desk_id", side_effect=lambda root:
+                            desk_id(self.target.root if root == other.root else root)))
+                    elif reason == "not_running":
+                        self.lock.close()
+                    row = next(row for row in views.desks()["desks"] if row["desk"] == str(self.target.root))
+                    self.assertEqual(row["pass"], {"ok": False, "why": reason})
+
+                    def state(desk):
+                        self.assertEqual(desk.root, self.target.root)
+                        return actual_state(desk)
+
+                    actual_state = views.server_state
+                    with unittest.mock.patch.object(views, "server_state", side_effect=state), \
+                            unittest.mock.patch.object(Desk, "tasks", side_effect=AssertionError("reads tasks")), \
+                            unittest.mock.patch.object(views, "desks", side_effect=AssertionError("builds rows")):
+                        self.assert_problem(409, reason, self.request(self.path + "/api/status", headers=self.auth))
+            connect.assert_not_called()
+
+    def test_desk_api_passes_only_listed_headers_and_uses_the_target_key(self):
+        raw_body = gzip.compress(b"a target response", mtime=0)
+        passed = {"Content-Type": "image/png", "Content-Encoding": "gzip", "Content-Length": str(len(raw_body)),
+                  "Vary": "Accept-Encoding", "ETag": 'W/"asset"', "Cache-Control": "private, no-store",
+                  "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox",
+                  "Content-Disposition": 'inline; filename="asset.png"', "Referrer-Policy": "no-referrer",
+                  "X-Hansa-Serve": "1"}
+        incoming = {"accept": "image/png", "Accept-Encoding": "gzip", "Accept-Language": "zh",
+                    "If-None-Match": 'W/"other"', **self.auth, "Host": "127.0.0.1:4321", "Cookie": "browser=private",
+                    "User-Agent": "browser", "Range": "bytes=0-1", "X-Hansa": "1", "Connection": "close",
+                    "Origin": "http://localhost:4321", "Sec-Fetch-Site": "same-origin"}
+        with self.fake_reply(raw_body, status=206, headers={
+                **passed, "Set-Cookie": "target=private", "Location": "/private", "Connection": "close",
+                "Date": "from target", "Server": "from target", "X-Private": "private"}) as connect:
+            status, body, headers = self.request(self.path + "/api/picture?task=t0001&n=0&extra=%2F+", headers=incoming)
+            self.assertEqual((status, body, headers), (206, raw_body, passed))
+            connect.assert_called_once_with("127.0.0.1", 8766, timeout=2)
+            conn = connect.return_value
+            conn.connect.assert_called_once_with()
+            conn.sock.settimeout.assert_called_once_with(30)
+            conn.putrequest.assert_called_once_with("GET", "/api/picture?task=t0001&n=0&extra=%2F+",
+                                                    skip_host=True, skip_accept_encoding=True)
+            self.assertEqual(dict(call.args for call in conn.putheader.call_args_list), {
+                "Host": "127.0.0.1:8766", "Authorization": "Bearer " + self.target_key,
+                **{name: incoming[name] for name in ("accept", "Accept-Encoding", "Accept-Language", "If-None-Match")},
+            })
+            conn.endheaders.assert_called_once_with()
+            conn.close.assert_called_once_with()
+
+    def test_desk_post_refuses_before_reading_or_inviting_the_body_and_closes(self):
+        def no_body_reads(data):
+            wire = ForwardedReadTest.Wire(data)
+            wire.input.read = unittest.mock.Mock(side_effect=AssertionError("reads a forwarded POST's body"))
+            return wire
+
+        with self.fake_reply() as connect:
+            following = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            headers = {"Content-Length": str(len(following)), "Expect": "100-continue"}
+            for credentials in (self.auth, {"Authorization": "Bearer " + self.desk.web_token()}):
+                for origin in ("127.0.0.1", "0.0.0.0"):
+                    handler = self.web_handler(self.desk, origin)
+                    with self.subTest(origin=origin, account=credentials == self.auth):
+                        for given, expected in ((credentials, 403), ({"X-Hansa": "1"}, 403),
+                                                ({**credentials, "X-Hansa": "1"}, 200)):
+                            with unittest.mock.patch.object(self, "Wire", side_effect=no_body_reads):
+                                wire = self.exchange(self.path + "/api/pause", method="POST",
+                                                     headers={**headers, **given}, data=following, handler=handler)
+                            self.assertEqual(wire.count(b"HTTP/1.1 "), 1)
+                            self.assertNotIn(b"100 Continue", wire)
+                            with self.response(wire) as response:
+                                self.assertEqual(response.status, expected)
+                                self.assertEqual(response.getheader("Connection"), "close")
+                                self.assertEqual(response.getheader("X-Hansa-Serve"), "1")
+                                if expected == 200:
+                                    self.assertEqual(json.load(response), {"ok": False, "code": "forward_reads_only"})
+            self.assertFalse(self.target.paused())
+            self.assertFalse(self.desk.paused())
+            connect.assert_not_called()
+
+    def test_desk_forward_marks_outside_only_when_the_front_does(self):
+        wide = self.web_handler(self.desk, "0.0.0.0")
+        cases = (
+            (self.handler, {}, False),
+            (self.handler, {"Host": "localhost", "Origin": "http://127.0.0.1:1234"}, False),
+            (self.handler, {"Forwarded": "for=browser"}, True),
+            (self.handler, {"Via": "browser proxy", "X-Forwarded-Host": "browser host"}, True),
+            (self.handler, {"Origin": "https://desk.example"}, True),
+            (self.handler, {"Sec-Fetch-Site": "cross-site"}, True),
+            (self.handler, {"Host": "desk.example"}, True),
+            (self.handler, {"Host": None}, True),
+            (self.handler, {"host": "localhost"}, True),
+            (wide, {"Host": "localhost"}, True),
+        )
+        for handler, incoming, is_outside in cases:
+            with self.subTest(headers=incoming, outside=is_outside), self.fake_reply() as connect:
+                self.assertEqual(self.request(self.path + "/api/settings", headers={**self.auth, **incoming},
+                                              handler=handler)[0], 200)
+                sent = dict(call.args for call in connect.return_value.putheader.call_args_list)
+                expected = {"Host": "127.0.0.1:8766", "Authorization": "Bearer " + self.target_key}
+                if is_outside:
+                    expected["Via"] = "1.1 hansa"
+                self.assertEqual(sent, expected)
+                self.assertIs(web.from_outside(sent), is_outside)
+
+    def test_desk_forward_connects_to_recorded_loopback_and_sends_a_local_host(self):
+        for host, header in (("localhost", "localhost:8766"), ("::1", "[::1]:8766"),
+                             ("127.0.0.2", "localhost:8766")):
+            self.record_address(host, 8766)
+            with self.subTest(host=host), self.fake_reply() as connect:
+                self.assertEqual(self.request(self.path + "/api/settings", headers=self.auth)[0], 200)
+                connect.assert_called_once_with(host, 8766, timeout=2)
+                sent = dict(call.args for call in connect.return_value.putheader.call_args_list)
+                self.assertEqual(sent["Host"], header)
+                self.assertFalse(web.from_outside(sent))
+
+    def test_desk_forward_never_writes_or_creates_a_target_key(self):
+        def snapshot(path):
+            seen = path.lstat()
+            data = path.read_bytes() if stat.S_ISREG(seen.st_mode) else None
+            return seen.st_mtime_ns, seen.st_ctime_ns, seen.st_ino, seen.st_mode, data
+
+        path = self.path + "/api/status"
+        writer = Desk.web_token
+
+        def front_only(desk):
+            self.assertEqual(desk.root, self.desk.root)
+            return writer(desk)
+
+        with unittest.mock.patch.object(Desk, "web_token", front_only):
+            for content, mode, wanted in ((self.target_key, 0o600, 200), ("bad-key", 0o600, 409),
+                                          (self.target_key, 0o640, 409)):
+                with self.subTest(mode=mode, status=wanted), self.fake_reply() as connect:
+                    self.key_file.write_text(content)
+                    self.key_file.chmod(mode)
+                    os.utime(self.key_file, (1000, 1000))
+                    before = snapshot(self.key_file)
+                    reply = self.request(path, headers=self.auth)
+                    self.assertEqual(reply[0], wanted)
+                    if wanted == 409:
+                        self.assert_problem(409, "not_ours", reply)
+                        connect.assert_not_called()
+                    self.assertEqual(snapshot(self.key_file), before)
+
+            self.key_file.unlink()
+            for kind in ("missing", "symlink", "directory", "fifo"):
+                with self.subTest(kind=kind), self.fake_reply() as connect:
+                    if kind == "symlink":
+                        self.key_file.symlink_to(account_web_token_file())
+                    elif kind == "directory":
+                        self.key_file.mkdir()
+                    elif kind == "fifo":
+                        os.mkfifo(self.key_file, 0o600)
+                    before = None if kind == "missing" else snapshot(self.key_file)
+                    self.assert_problem(409, "not_ours", self.request(path, headers=self.auth))
+                    connect.assert_not_called()
+                    if kind == "missing":
+                        self.assertFalse(os.path.lexists(self.key_file))
+                    else:
+                        self.assertEqual(snapshot(self.key_file), before)
+                        self.key_file.rmdir() if kind == "directory" else self.key_file.unlink()
+
+    def test_desk_forward_rechecks_key_metadata_after_opening(self):
+        target = self.key_file.stat()
+        actual_fstat = os.fstat
+
+        for field, replacement in (("st_mode", target.st_mode | stat.S_IRGRP), ("st_uid", target.st_uid + 1),
+                                   ("st_ino", target.st_ino + 1)):
+            def changed(fd):
+                info = actual_fstat(fd)
+                if os.path.samestat(info, target):
+                    fields = {name: getattr(info, name) for name in ("st_mode", "st_uid", "st_ino", "st_dev")}
+                    fields[field] = replacement
+                    return types.SimpleNamespace(**fields)
+                return info
+
+            with self.subTest(field=field), self.fake_reply() as connect:
+                with unittest.mock.patch.object(os, "fstat", side_effect=changed):
+                    self.assert_problem(409, "not_ours", self.request(self.path + "/api/status", headers=self.auth))
+                connect.assert_not_called()
+
+    def test_desk_forward_turns_connection_refused_into_not_reached(self):
+        with self.fake_reply() as connect:
+            connect.return_value.connect.side_effect = ConnectionRefusedError
+            self.assert_problem(502, "not_reached", self.request(self.path + "/api/status", headers=self.auth))
+            connect.return_value.close.assert_called_once_with()
+
+    def test_desk_forward_turns_timeout_before_reply_into_not_reached(self):
+        for at in ("connect", "getresponse", "body"):
+            with self.subTest(at=at), self.fake_reply() as connect:
+                conn = connect.return_value
+                if at == "body":
+                    reply = conn.getresponse.side_effect()
+                    reply.read1 = unittest.mock.Mock(side_effect=TimeoutError)
+                    conn.getresponse.side_effect = None
+                    conn.getresponse.return_value = reply
+                else:
+                    getattr(conn, at).side_effect = TimeoutError
+                self.assert_problem(502, "not_reached", self.request(self.path + "/api/status", headers=self.auth))
+                conn.close.assert_called_once_with()
+
+    def test_desk_forward_turns_missing_or_wrong_marker_into_not_reached(self):
+        for marker in ({}, {"X-Hansa-Serve": "0"}):
+            with self.subTest(marker=marker), self.fake_reply(b"private", status=403, headers={
+                    **marker, "Content-Length": "7", "Set-Cookie": "target=private"}):
+                reply = self.request(self.path + "/api/status", headers=self.auth)
+                self.assert_problem(502, "not_reached", reply)
+                self.assertNotIn(b"private", reply[1])
+                self.assertNotIn("Set-Cookie", reply[2])
+
+    def test_desk_forward_turns_target_401_and_403_into_key_refused(self):
+        for code in (401, 403):
+            with self.subTest(status=code), self.fake_reply(b"target auth challenge", status=code, headers={
+                    "X-Hansa-Serve": "1", "WWW-Authenticate": "Basic", "Content-Length": "21"}):
+                reply = self.request(self.path + "/api/status", headers=self.auth)
+                self.assert_problem(502, "key_refused", reply)
+                self.assertNotIn(b"target auth challenge", reply[1])
+                self.assertNotIn("WWW-Authenticate", reply[2])
+
+    def test_desk_forward_turns_missing_or_bad_content_length_into_not_reached(self):
+        for framing in ({}, {"Content-Length": "7, 7"}, {"Content-Length": "+7"},
+                        {"Content-Length": "7", "Transfer-Encoding": "chunked"}):
+            with self.subTest(framing=framing), self.fake_reply(b"private", headers={
+                    "X-Hansa-Serve": "1", "Content-Type": "application/private", **framing}):
+                reply = self.request(self.path + "/api/status", headers=self.auth)
+                self.assert_problem(502, "not_reached", reply)
+                self.assertNotIn(b"private", reply[1])
+
+    def test_desk_forward_passes_a_bodyless_304_without_content_length(self):
+        headers = {"X-Hansa-Serve": "1", "ETag": 'W/"same"', "Cache-Control": "no-store"}
+        with self.fake_reply(b"", status=304, headers=headers) as connect:
+            self.assertEqual(self.request(self.path + "/api/status", headers={**self.auth, "If-None-Match": 'W/"same"'}),
+                             (304, b"", headers))
+            self.assertIn(unittest.mock.call("If-None-Match", 'W/"same"'), connect.return_value.putheader.call_args_list)
+
+    def test_desk_forward_streams_pieces_and_closes_a_reply_cut_short(self):
+        body = b"x" * 65536
+        for second in (b"y", b"", TimeoutError):
+            with self.subTest(second=second), self.fake_reply(body, headers={
+                    "X-Hansa-Serve": "1", "Content-Length": str(len(body) + 1)}) as connect:
+                wire = self.Wire((f"GET {self.path}/api/status HTTP/1.1\r\nHost: localhost\r\n"
+                                  f"Authorization: Bearer {self.account_key}\r\n\r\n"
+                                  "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").encode())
+
+                def read_chunk(size):
+                    if size == len(body):
+                        return body
+                    self.assertTrue(wire.output.getvalue().endswith(body))
+                    if second is TimeoutError:
+                        raise TimeoutError
+                    return second
+
+                conn = connect.return_value
+                reply = conn.getresponse.side_effect()
+                reply.read1 = unittest.mock.Mock(side_effect=read_chunk)
+                conn.getresponse.side_effect = None
+                conn.getresponse.return_value = reply
+                self.handler(wire, ("127.0.0.1", 12345), unittest.mock.Mock())
+                raw = wire.output.getvalue()
+                _, sent = raw.split(b"\r\n\r\n", 1)
+                if second == b"y":
+                    self.assertTrue(sent.startswith(body + b"yHTTP/1.1 200"))
+                else:
+                    self.assertEqual(sent, body)
+                self.assertEqual(reply.read1.call_args_list, [unittest.mock.call(len(body)), unittest.mock.call(1)])
+                conn.close.assert_called_once_with()
+
+    def test_forwarded_reads_match_direct_reads_for_each_origin_and_settings_switch(self):
+        skip_unless_ports(self)
+        tid = self.target.new_task("Kept picture", state="done")
+        pic_dir = self.target.tasks_dir / tid / "pictures"
+        pic_dir.mkdir()
+        (pic_dir / "record.png").write_bytes(self.PNG)
+        self.target.update(tid, pictures=[{"name": "record.png", "kind": "png", "bytes": len(self.PNG)}])
+        picture_path = f"/api/picture?task={tid}&n=0"
+
+        def get(server, path, headers):
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)) as conn:
+                conn.request("GET", path, headers=headers)
+                with conn.getresponse() as response:
+                    return response.status, response.read(), dict(response.getheaders())
+
+        target = start_web(self.target, "127.0.0.1", 0)
+        self.addCleanup(target.server_close)
+        self.addCleanup(target.shutdown)
+        self.record_address("127.0.0.1", target.server_port)
+        for bind in ("127.0.0.1", cli.serve_host("outside:0.0.0.0")):
+            front = start_web(self.desk, bind, 0)
+            try:
+                origins = (False, True) if bind == "127.0.0.1" else (True,)
+                for external in origins:
+                    for settings_from_outside in (False, True):
+                        settings = self.target.settings()
+                        settings["settings_from_outside"] = settings_from_outside
+                        self.assertEqual(self.target.save_settings(settings, by="page"), [])
+                        direct_headers = {"Authorization": "Bearer " + self.target_key, "Accept-Encoding": "gzip"}
+                        front_headers = {**self.auth, "Accept-Encoding": "gzip"}
+                        if external:
+                            direct_headers["X-Forwarded-Proto"] = "https"
+                            if bind == "127.0.0.1":
+                                front_headers["X-Forwarded-Proto"] = "https"
+                        _, _, poll_headers = get(target, "/api/status", direct_headers)
+                        for path, extra, expected in (("/api/status", {}, 200), ("/api/settings", {}, 200),
+                                                      (picture_path, {}, 200), ("/api/missing", {}, 404),
+                                                      ("/api/status", {"If-None-Match": poll_headers["ETag"]}, 304)):
+                            with self.subTest(bind=bind, outside=external, switch=settings_from_outside,
+                                              path=path, status=expected):
+                                status, body, headers = get(target, path, {**direct_headers, **extra})
+                                self.assertEqual(status, expected)
+                                passed = {name: value for name, value in headers.items() if name in self.PASSED_HEADERS}
+                                self.assertEqual(get(front, self.path + path, {**front_headers, **extra}),
+                                                 (status, body, passed))
+                                if path == "/api/settings":
+                                    public = json.loads(gzip.decompress(body))
+                                    self.assertIs(public["from_outside"], external)
+                                    self.assertIs(public["settings"]["settings_from_outside"], settings_from_outside)
+                                if path == picture_path:
+                                    self.assertEqual(body, self.PNG)
+                shell = get(target, "/", {})
+                self.assertEqual(get(front, self.path + "/", {}), (*shell[:2], {
+                    name: value for name, value in shell[2].items() if name in self.PASSED_HEADERS}))
+            finally:
+                front.shutdown()
+                front.server_close()
 
 
 class PageChineseWordsTest(unittest.TestCase):
