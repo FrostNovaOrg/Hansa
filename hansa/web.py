@@ -587,6 +587,17 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                     return self._send(404, {"error": "note unavailable"})
             if url.path == "/api/status":
                 return self._send(200, views.status(desk), conditional=True)
+            if url.path == "/api/desks":
+                if not self._account_authed(self.headers.get("Authorization", "").encode()):
+                    return self._send(200, {"account": False, "desks": []}, conditional=True)
+                summary = views.desks()
+                here = None
+                if not summary["problem"]:
+                    own_id = views._desk_id(desk.root)
+                    here = next((listed_id for _, listed_id in views.listed_desk_ids() if listed_id == own_id), None)
+                rows = [{key: value for key, value in row.items() if key != "address"} for row in summary["desks"]]
+                return self._send(200, {"account": True, "here": here, "desks": rows,
+                                        "problem": summary["problem"]}, conditional=True)
             if url.path == "/api/goals":
                 return self._send(200, goals.page_list(desk), conditional=True)
             if url.path == "/api/history":

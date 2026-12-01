@@ -3418,6 +3418,117 @@ class ForwardedDeskRequestTest(DeskCase):
         line, = problem["problems"]
         self.assertTrue(line and len(line.splitlines()) == 1)
 
+    def test_desks_api_refuses_missing_or_wrong_key_like_other_reads(self):
+        refused = self.request("/api/status")
+        self.assertEqual(refused[0], 403)
+        with unittest.mock.patch.object(views, "desks", side_effect=AssertionError("reads desks")), \
+                unittest.mock.patch.object(views, "listed_desk_ids", side_effect=AssertionError("reads IDs")):
+            for key in (None, "wrong", self.target_key):
+                headers = {} if key is None else {"Authorization": "Bearer " + key}
+                self.assertEqual(self.request("/api/desks", headers=headers), refused)
+
+    def test_desks_api_desk_key_returns_an_empty_list(self):
+        with unittest.mock.patch.object(views, "desks", side_effect=AssertionError("reads desks")), \
+                unittest.mock.patch.object(views, "listed_desk_ids", side_effect=AssertionError("reads IDs")):
+            code, body, _ = self.request("/api/desks", headers={"Authorization": "Bearer " + self.front_key})
+        self.assertEqual((code, json.loads(body)), (200, {"account": False, "desks": []}))
+
+    def test_desks_api_account_key_returns_desk_rows_without_addresses_keys_or_writes(self):
+        unreadable = self.other_desk("unreadable")
+        unreadable_key = unreadable.web_token()
+        write_json(unreadable.asks_path, {"requests": []})
+        linked = self.other_desk("linked")
+        (linked.state_dir / "web-token").symlink_to(account_web_token_file())
+        (linked.state_dir / "web-port").write_text("8767")
+        write_json(linked.state_dir / "serve-code", {"pid": os.getpid(), "build": "linked-build",
+                                                     "page_prefix_version": 1})
+        lock = cli.hold_server_lock(linked)
+        self.assertIsNotNone(lock)
+        self.addCleanup(lock.close)
+        self.target.new_task("Queued work", state="queued")
+        provider_key = "fixture-provider-key"
+        self.target.key_file("claude").write_text(provider_key)
+
+        folders = [d.root for d in (self.desk, self.target, unreadable, linked)]
+
+        def snapshot():
+            files = {}
+            for folder in [*folders, up.desks_file().parent]:
+                for path in (folder, *folder.rglob("*")):
+                    info = path.lstat()
+                    contents = path.read_bytes() if stat.S_ISREG(info.st_mode) else None
+                    files[path] = (info.st_mode, info.st_mtime_ns, info.st_ctime_ns, contents)
+            return files
+
+        before = snapshot()
+        expected = views.desks()
+        with unittest.mock.patch.object(Desk, "web_token", side_effect=AssertionError("writes a key")):
+            code, body, _ = self.request("/api/desks", headers=self.auth)
+        self.assertEqual(code, 200)
+        self.assertTrue(snapshot() == before, "desk or account files changed")
+        self.assertFalse(any(key.encode() in body for key in (unreadable_key, provider_key)), "reply exposes a key")
+        answer = json.loads(body)
+        self.assertEqual(answer, {
+            "account": True, "here": dict(views.listed_desk_ids())[self.desk.root], "problem": expected["problem"],
+            "desks": [{k: v for k, v in row.items() if k != "address"} for row in expected["desks"]],
+        })
+        self.assertEqual([row["desk"] for row in answer["desks"]], list(map(str, folders)))
+        _, target, problem, link = answer["desks"]
+        self.assertEqual((target["waiting"], target["pass"]), (1, {"ok": True}))
+        self.assertEqual(set(problem), {"desk", "problem"})
+        self.assertIn("cannot read its records", problem["problem"])
+        self.assertEqual(link["pass"], {"ok": False, "why": "not_ours"})
+
+    def test_desks_api_unlisted_server_has_null_here_and_reports_an_unreadable_list(self):
+        unlisted = self.other_desk("unlisted", listed=False)
+        handler = self.web_handler(unlisted)
+        code, body, headers = self.request("/api/desks", headers=self.auth, handler=handler)
+        self.assertEqual(code, 200)
+        answer = json.loads(body)
+        self.assertIsNone(answer["here"])
+        self.assertEqual([row["desk"] for row in answer["desks"]], [str(self.desk.root), str(self.target.root)])
+
+        up.desks_file().write_text("not JSON")
+        code, body, changed = self.request("/api/desks", handler=handler,
+                                           headers={**self.auth, "If-None-Match": headers["ETag"]})
+        self.assertEqual((code, json.loads(body)), (200, {"account": True, "here": None, "desks": [],
+                                                         "problem": views.desks()["problem"]}))
+        self.assertIn("cannot read the account's list of desks", json.loads(body)["problem"])
+        self.assertNotEqual(changed["ETag"], headers["ETag"])
+
+    def test_desks_api_reads_from_outside_with_gzip_and_a_weak_etag(self):
+        code, plain, headers = self.request("/api/desks", headers=self.auth)
+        self.assertEqual(code, 200)
+        tag = headers["ETag"]
+        self.assertTrue(tag.startswith('W/"'))
+        wide = self.web_handler(self.desk, cli.serve_host("outside:0.0.0.0"))
+        for handler, origin in ((self.handler, {"Forwarded": "for=192.0.2.1"}), (wide, {})):
+            with self.subTest(outside=origin or "wide bind"):
+                auth = {**self.auth, **origin, "Accept-Encoding": "gzip"}
+                code, body, headers = self.request("/api/desks", headers=auth, handler=handler)
+                self.assertEqual((code, headers["Content-Encoding"], gzip.decompress(body)), (200, "gzip", plain))
+                self.assertEqual((headers["Cache-Control"], headers["Vary"], headers["ETag"]),
+                                 ("no-store", "Accept-Encoding", tag))
+                code, body, headers = self.request("/api/desks", handler=handler,
+                                                   headers={**auth, "If-None-Match": tag})
+                self.assertEqual((code, body, headers["ETag"]), (304, b"", tag))
+
+    def test_forwarded_desks_api_sees_only_the_targets_desk_key(self):
+        target = self.web_handler(self.target)
+        with self.fake_reply() as connect, \
+                unittest.mock.patch.object(views, "desks", side_effect=AssertionError("reads desks")):
+            conn = connect.return_value
+
+            def target_reply():
+                method, path = conn.putrequest.call_args.args
+                headers = dict(call.args for call in conn.putheader.call_args_list)
+                return self.response(self.exchange(path, method=method, headers=headers, handler=target))
+
+            conn.getresponse.side_effect = target_reply
+            # The front uses the target's desk key. The page asks its front at the root for the account list.
+            code, body, _ = self.forward("GET", "/api/desks")
+            self.assertEqual((code, json.loads(body)), (200, {"account": False, "desks": []}))
+
     def test_desk_path_redirects_to_slash_without_a_key(self):
         with self.fake_reply() as connect:
             for path in (self.path, "/d/unlisted"):
