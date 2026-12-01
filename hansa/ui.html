@@ -13,7 +13,7 @@ body { margin:0; font:14px/1.6 system-ui,-apple-system,"PingFang SC","Noto Sans 
 /* Long commands and paths stay inside the page. */
 body, td, label, code, .mono { overflow-wrap:anywhere; }
 header { display:grid; grid-template-columns:minmax(90px,160px) minmax(0,max-content) minmax(100px,1fr) auto auto; gap:12px; align-items:center; padding:12px 24px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:5; }
-#title { display:flex; align-items:center; gap:9px; min-width:0; font-size:15px; letter-spacing:-.3px; white-space:nowrap; }
+#title { position:relative; display:flex; align-items:center; gap:9px; min-width:0; font-size:15px; letter-spacing:-.3px; white-space:nowrap; }
 .brand-mark { display:grid; place-items:center; flex:none; width:27px; height:27px; border-radius:8px; background:var(--fg); color:var(--card); font-size:15px; font-weight:700; }
 .brand-label { display:flex; flex-direction:column; min-width:0; line-height:1.3; }
 .brand-caption { color:var(--muted); font-size:12px; font-weight:400; overflow:hidden; text-overflow:ellipsis; }
@@ -34,6 +34,22 @@ nav button.on { background:var(--card); border-color:var(--line); color:var(--fg
 #state-list li { display:flex; align-items:baseline; gap:7px; padding:5px; white-space:normal; }
 #language-menu button { display:flex; width:100%; justify-content:flex-start; border:0; }
 #language-menu [aria-current=true] { color:var(--link); background:var(--tint); }
+#desk-toggle { display:flex; align-items:center; min-width:0; max-width:100%; min-height:20px; padding:0 2px; margin:0 -2px; border:0; border-radius:5px; background:none; color:var(--muted); font:inherit; cursor:pointer; }
+#desk-toggle:hover, #desk-toggle[aria-expanded=true] { background:var(--surface); color:var(--fg); }
+/* the count of what waits on other desks sits on the brand mark's corner, leaving the name its room */
+.desk-mark { position:absolute; left:17px; top:-7px; min-width:16px; padding:0 4px; box-sizing:border-box; border:2px solid var(--card); border-radius:9px; background:var(--warn); color:var(--card); font-size:10px; font-weight:700; line-height:14px; text-align:center; }
+#desk-menu { left:12px; right:auto; width:420px; }
+#desk-menu ul { list-style:none; margin:0; padding:0; }
+.desk-row { display:flex; flex-direction:column; align-items:flex-start; gap:2px; width:100%; padding:7px 8px; border:0; border-radius:7px; background:none; color:var(--fg); text-align:left; white-space:normal; }
+button.desk-row:hover { background:var(--surface); }
+.desk-row[aria-current=page] { background:var(--tint); }
+.desk-row[aria-disabled=true] { color:var(--muted); }
+.desk-row strong { display:flex; align-items:center; gap:6px; }
+.desk-row .desk-waits { color:var(--warn); font-size:13px; }
+.desk-row small { color:var(--muted); font-size:12px; }
+.desk-row .desk-why { font-size:12px; }
+/* no chevron: the header gives the name little room; a dotted line says it opens a menu */
+#desk-toggle .brand-caption { min-width:0; text-decoration:underline dotted; text-underline-offset:3px; }
 #state::before { content:""; width:6px; height:6px; flex:none; border-radius:50%; background:var(--ok); }
 #state.warn::before { background:var(--warn); } #state.bad::before { background:var(--bad); }
 main { max-width:1240px; margin:0 auto; padding:30px 28px; }
@@ -402,6 +418,7 @@ dialog.picture-view p.picture-missing { position:absolute; inset:0; display:flex
   header { padding:8px 12px; }
   #title { font-size:14px; max-width:18vw; } .brand-mark { width:25px; height:25px; }
   #title .brand-name { display:none; }
+  #desk-toggle { min-height:30px; }
   #tabs button { padding:6px 9px; }
   #tabs .icon { display:none; }
   .settings-head { display:block; position:relative; margin-bottom:8px; }
@@ -524,6 +541,7 @@ dialog.picture-view p.picture-missing { position:absolute; inset:0; display:flex
   </a>
   <ul id="state-list" class="header-menu" hidden></ul>
   <div id="language-menu" class="header-menu" hidden></div>
+  <div id="desk-menu" class="header-menu" hidden></div>
 </header>
 <main>
   <p id="status-connection" class="warn" role="status" hidden></p>
@@ -1372,6 +1390,32 @@ Object.assign(T, ZH ? {
   noteSize:n => `${n.toLocaleString(language)} bytes`, noteBytes:"Size", noteChanged:"Changed", noteHeadings:"Headings", noteFile:"File",
   noteBinary:"Not UTF-8 text; cannot display.", noteCut:"Truncated: showing only the first 1 MB.", notesFailed:"Could not load notes. Try again."
 });
+// The account's desks in the header (deskChooser): the words of /api/desks's whys and problems (views.desks).
+Object.assign(T, ZH ? {
+  deskMenu:(name, n) => `工作台：当前是 ${name}` + (n ? `；其他工作台有 ${n} 件事在等你` : ""),
+  deskCurrent:"当前工作台", deskWaitsFor:"等你处理：",
+  deskReleases:n => `${n} 个发布`, deskTodos:n => `${n} 条待办`, deskBlocked:n => `${n} 件被拦下的任务`,
+  deskWork:(running, review) => `${running} 件运行中 · ${review} 件做完待审`,
+  deskWhy:{not_running:"它的后台没在运行。", port_held:"它的页面端口被别的程序占用。", no_page:"它还没有页面地址（后台尚未提供过页面）。",
+    not_local:"它的页面不只在本机地址上提供，因此不经这里转交。", old:"它的后台是较旧的 hansa，不能经这里显示页面。",
+    not_ours:"无法核实它的记录或页面私钥。", same_id:"名单上有多个路径指向它。"},
+  deskStart:cmd => `请启动它：${cmd}`, deskOwnPage:cmd => `请打开它自己的页面：${cmd}`, deskForget:cmd => `从名单上去掉：${cmd}`,
+  deskProblems:{gone:"它的文件夹已不存在。", unreadable:"它的文件夹无法作为工作台读取。",
+    records:cmd => `这个 hansa 无法读取它的记录（可能由另一个 hansa 版本保管，或有文件损坏）；请用它自己的安装运行 ${cmd}`}
+} : {
+  deskMenu:(name, n) => `Desks: this is ${name}` + (n ? `; ${n} waiting for you on other desks` : ""),
+  deskCurrent:"this desk", deskWaitsFor:"Waiting for you: ",
+  deskReleases:n => n === 1 ? "1 release" : `${n} releases`, deskTodos:n => n === 1 ? "1 to-do" : `${n} to-dos`,
+  deskBlocked:n => n === 1 ? "1 blocked task" : `${n} blocked tasks`,
+  deskWork:(running, review) => `${running} running · ${review} waiting for review`,
+  deskWhy:{not_running:"Its server is not running.", port_held:"Its page's port is held by another program.",
+    no_page:"It has no page address yet (its server has not served a page).",
+    not_local:"Its page is served beyond this machine's own address, so it is not passed on here.",
+    old:"Its server is an older hansa that cannot show its page here.",
+    not_ours:"Its records or private page key could not be verified.", same_id:"More than one listed path leads to it."},
+  deskStart:cmd => `Start it with: ${cmd}`, deskOwnPage:cmd => `Open its own page with: ${cmd}`, deskForget:cmd => `Take it off the list with: ${cmd}`,
+  deskProblems:{gone:"Its folder is gone.", unreadable:"Its folder cannot be read as a desk.", records:null}
+});
 Object.assign(T, ZH ? {
   gaps:"已知问题", gapsIntro:"核验留下的备注。此处只读；请用 hansa gaps mark 标记。", noGaps:"暂无已知问题",
   gapId:"备注编号", gapText:"备注", gapMark:"标记", gapWhy:"原因", gapBy:"标记者", gapAt:"标记时间",
@@ -1512,7 +1556,7 @@ async function api(path, body) {
   if (r.status === 304 && previous) return previous.reply;
   const reply = await r.json();
   if (reply?.code === "settings_unavailable") throw new Error((reply.problems || []).join("; "));
-  if (r.status >= 400) throw new Error(reply.error || (reply.problems || []).join("; ") || `HTTP ${r.status}`);
+  if (r.status >= 400) throw new Error(reply.error || deskRouteText(reply) || (reply.problems || []).join("; ") || `HTTP ${r.status}`);
   const etag = conditional && r.headers?.get("ETag");
   if (etag) pollReplies.set(path, {etag, reply});
   return reply;
@@ -2054,8 +2098,21 @@ const serverMessagesZh = {
   release_missing:v => `发布 #${v.id} 已不存在；请重新加载页面`,
   release_answered:v => `发布 #${v.id} 已不在等待答复；请重新加载页面查看当前状态`,
   release_changed:v => `发布 #${v.id} 已与页面显示的不同；请重新加载页面，核对后再答复`,
-  release_void:v => `发布 #${v.id} 已作废：${v.why_zh}；什么都没运行。协调员已获通知，请等它重新请求后再答复`
+  release_void:v => `发布 #${v.id} 已作废：${v.why_zh}；什么都没运行。协调员已获通知，请等它重新请求后再答复`,
+  // a request under /d/<id>/ (web.DESK_ROUTE_PROBLEMS): its reply's code; deskRouteText
+  self:() => "这是前台工作台本身，请在 / 打开它的页面", no_such_desk:() => "这个工作台不在账户的名单上",
+  not_running:() => "目标工作台的后台没在运行", port_held:() => "目标工作台的页面端口被占用",
+  no_page:() => "目标工作台没有记录页面地址", not_local:() => "目标工作台的页面不只在本机地址上提供",
+  old:() => "目标工作台的后台是较旧的 hansa，不支持经这里转交页面", not_ours:() => "无法核实目标工作台的记录或页面私钥",
+  same_id:() => "名单上有多个路径对应这个工作台编号", too_large:() => "发给目标工作台的请求超过 1 MiB",
+  not_reached:() => "目标工作台的页面没有给出完整的 hansa 答复", key_refused:() => "目标工作台的后台拒绝了它自己的页面密钥",
+  no_reply:() => "目标工作台可能已经做了这项改动，但它的页面没有给出完整的 hansa 答复；请重新加载页面查看，再决定是否重做"
 };
+// The codes hansa serve answers a request under /d/<id>/ with ({ok:false, code, problems:[its sentence]}).
+const DESK_ROUTE_CODES = ["self", "no_such_desk", "not_running", "port_held", "no_page", "not_local", "old", "not_ours",
+  "same_id", "too_large", "not_reached", "no_reply", "key_refused"];
+const deskRouteText = reply => DESK_ROUTE_CODES.includes(reply?.code) && typeof reply.problems?.[0] === "string"
+  ? messageText({code:reply.code, text:reply.problems[0], values:{}}) : "";
 // Where srt was looked for (hansa/run.py, srt_problem); an unknown form is shown as the server wrote it.
 function srtWhere(where = "") {
   if (where === "on the PATH of this command; hansa serve has not tried srt yet, and its PATH may differ")
@@ -2427,6 +2484,7 @@ async function renderStatus(force) {
   const waiting = principalCount(st);
   document.title = (waiting ? `(${waiting}) ` : "") + "Hansa · " + name;
   deskCaption.textContent = name; deskCaption.setAttribute("title", name);
+  if (brandLabel.contains(deskToggle)) deskToggle.setAttribute("aria-label", T.deskMenu(name, desksWaiting));
   const pad = n => String(n).padStart(2, "0"), now = new Date(), installed = new Date(st.installed * 1000);
   const clock = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   const parts = [], part = (key, text, warn = false) => { if (text) parts.push({key, text, tone:warn ? "warn" : "muted"}); };
@@ -4518,9 +4576,9 @@ async function exportCsv() {
 
 /* ---------- start ---------- */
 document.body.append(taskPanel);
-const deskCaption = h("span", {class:"brand-caption"});
-$("#title").replaceChildren(h("span", {class:"brand-mark", "aria-hidden":"true"}, "H"),
-  h("span", {class:"brand-label"}, h("span", {class:"brand-name"}, "Hansa"), deskCaption));
+const deskCaption = h("span", {class:"brand-caption"}), brandName = h("span", {class:"brand-name"}, "Hansa");
+const brandLabel = h("span", {class:"brand-label"}, brandName, deskCaption);
+$("#title").replaceChildren(h("span", {class:"brand-mark", "aria-hidden":"true"}, "H"), brandLabel);
 $("#tabs").setAttribute("aria-label", T.primaryNav);
 for (const tab of TABS) {
   mainTabLabels[tab] = h("span", {}, T[tab]);
@@ -4534,6 +4592,101 @@ $("#language-menu").append(...[ ["zh-CN", "中文"], ["en", "English"] ].map(([v
   h("button", {type:"button", lang:value, "aria-current":value === language ? "true" : null, onclick:() => {
     closeHeaderMenu(true); keepChoice("localStorage", "hansa.language", value); location.reload();
   }}, value === language ? icon("check") : null, label)));
+/* The account's desks (deskChooser): the list always comes from the server this page was loaded from, at its root
+   (/api/desks), never from a desk whose page is passed on under /d/<id>/: that desk's answer is account:false. */
+const deskRoute = /^(.*\/)d\/([^/]+)\/$/.exec(pagePath);
+const serverRoot = deskRoute ? deskRoute[1] : pagePath;
+const deskToggle = h("button", {id:"desk-toggle", type:"button", "aria-controls":"desk-menu", "aria-expanded":"false"});
+const deskMark = h("span", {class:"desk-mark", "aria-hidden":"true"});
+let desksReply = null, desksLoading = null, desksTimer = null, desksStopped = false, desksWaiting = 0;
+headerMenuButton(deskToggle, $("#desk-menu"), T.deskMenu("", 0), "lanes");
+deskToggle.addEventListener("click", () => { if (headerMenu?.button === deskToggle) loadDesks(); });
+// The folder's last two parts, as the caption names a desk without a name (loadStatus).
+const deskFolderName = folder => String(folder || "").split("/").filter(Boolean).slice(-2).join("/") || "/";
+function deskNeeds(row) {  // what waits for the principal there: releases, to-dos, blocked tasks
+  return (row.releases || 0) + (row.todos || 0) + (row.blocked || 0);
+}
+function deskReason(row) {
+  const folder = shellWord(row.desk), lines = [];
+  if (row.problem) {
+    const records = /so from its own installation run (.+)$/.exec(row.problem);
+    lines.push(row.problem === "folder is gone" ? T.deskProblems.gone
+      : row.problem === "folder cannot be read as a desk" ? T.deskProblems.unreadable
+      : records && T.deskProblems.records ? T.deskProblems.records(records[1]) : row.problem);
+    if (row.problem === "folder is gone") lines.push(T.deskForget(`hansa desks --forget ${folder}`));
+  } else {
+    const why = row.pass?.why;
+    lines.push(T.deskWhy[why] || String(why || ""));
+    if (why === "not_running") lines.push(T.deskStart(`hansa --desk ${folder} up`));
+    if (why === "old") lines.push(T.deskOwnPage(`hansa --desk ${folder} web`));
+  }
+  return lines.join(ZH ? "" : " ");
+}
+// Going to another desk's page: its key goes along in this tab's storage under that page's path, never in the address.
+function goToDesk(path) {
+  if (pageToken) keepChoice("sessionStorage", path === "/" ? "hansa.token" : path + "hansa.token", pageToken);
+  closeHeaderMenu();
+  location.href = path;
+}
+function deskRow(row, currentId, names) {
+  const name = row.desk_name && names.get(row.desk_name) === 1 ? row.desk_name : row.desk;
+  const current = row.id != null && row.id === currentId, here = row.id != null && row.id === desksReply.here;
+  const needs = [row.releases && T.deskReleases(row.releases), row.todos && T.deskTodos(row.todos),
+    row.blocked && T.deskBlocked(row.blocked)].filter(Boolean);
+  const kids = [h("strong", {}, name, current ? h("span", {class:"muted"}, "· " + T.deskCurrent) : null),
+    needs.length ? h("span", {class:"desk-waits"}, T.deskWaitsFor + needs.join(" · ")) : null,
+    row.problem ? null : h("small", {}, T.deskWork(row.running || 0, row.review || 0))];
+  // The page this server serves at its root is always open to it; another desk's only when it can be passed on.
+  const open = !row.problem && (here || row.pass?.ok === true);
+  if (current) return h("li", {}, h("div", {class:"desk-row", "aria-current":"page", "data-desk":row.id}, kids));
+  if (!open) return h("li", {}, h("div", {class:"desk-row", "aria-disabled":"true", "data-desk":row.id ?? row.desk},
+    kids, h("span", {class:"desk-why"}, deskReason(row))));
+  const path = here ? serverRoot : serverRoot + "d/" + encodeURIComponent(row.id) + "/";
+  return h("li", {}, h("button", {type:"button", class:"desk-row", "data-desk":row.id, onclick:() => goToDesk(path)}, kids));
+}
+function renderDesks() {
+  const r = desksReply, rows = r?.account === true && Array.isArray(r.desks) ? r.desks : [];
+  if (rows.length < 2) {  // a desk's own key, or one desk: the header as it was
+    if (headerMenu?.button === deskToggle) closeHeaderMenu();
+    if (brandLabel.contains(deskToggle)) brandLabel.replaceChildren(brandName, deskCaption);
+    return;
+  }
+  const currentId = deskRoute ? decodeURIComponent(deskRoute[2]) : r.here;
+  const names = new Map();
+  for (const row of rows) if (row.desk_name) names.set(row.desk_name, (names.get(row.desk_name) || 0) + 1);
+  const waiting = desksWaiting = rows.filter(row => !(row.id != null && row.id === currentId)).reduce((n, row) => n + deskNeeds(row), 0);
+  deskMark.textContent = String(waiting); deskMark.hidden = !waiting;
+  deskToggle.setAttribute("aria-label", T.deskMenu(deskCaption.textContent, waiting));
+  const focused = $("#desk-menu").contains(document.activeElement) ? document.activeElement.getAttribute("data-desk") : null;
+  // Moved only when it is not there yet, so a focused button keeps its focus across a refresh.
+  if (!deskToggle.contains(deskCaption)) deskToggle.replaceChildren(deskCaption, deskMark);
+  if (!brandLabel.contains(deskToggle)) brandLabel.replaceChildren(brandName, deskToggle);
+  $("#desk-menu").replaceChildren(h("ul", {}, rows.map(row => deskRow(row, currentId, names))));
+  if (focused != null) [...$("#desk-menu").querySelectorAll("button")].find(b => b.getAttribute("data-desk") === focused)?.focus();
+}
+// Asked on load, when the menu opens and once a minute while the page is visible; a failure changes nothing.
+function loadDesks() {
+  if (desksStopped || pageRefused) return Promise.resolve();
+  if (desksLoading) return desksLoading;
+  clearTimeout(desksTimer);
+  desksLoading = (async () => {
+    try {
+      const r = await fetch(serverRoot + "api/desks", apiOptions());
+      if (r.status === 401 || r.status === 403) { desksStopped = true; return; }
+      if (r.type === "opaqueredirect" || r.status !== 200 || !r.headers?.get("X-Hansa-Serve")) return;
+      const reply = await r.json();
+      if (!reply || typeof reply !== "object") return;
+      desksReply = reply; renderDesks();
+      // A desk's own key stays a desk's own key: no account list to follow.
+      if (reply.account === false) desksStopped = true;
+    } catch (_) {}
+  })().finally(() => {
+    desksLoading = null;
+    if (!desksStopped && !pageRefused && !document.hidden) desksTimer = setTimeout(() => { if (!document.hidden) loadDesks(); }, 60000);
+  });
+  return desksLoading;
+}
+loadDesks();
 if (typeof ResizeObserver !== "undefined") {
   const header = document.querySelector("header");
   new ResizeObserver(() => document.documentElement.style.setProperty("--header-height", header.getBoundingClientRect().height + "px")).observe(header);
@@ -4547,6 +4700,7 @@ document.addEventListener("visibilitychange", () => {
   clearTimeout(statusPollTimer);
   clearTimeout(goalsPollTimer);
   if (pageRefused) return;
+  if (!document.hidden) loadDesks();
   if (current === "status" && !document.hidden) loadStatus().catch(err);
   if (current === "goals" && !document.hidden) loadGoals();
 });
