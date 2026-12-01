@@ -15,7 +15,8 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | [helpers](helpers.md) | `hansa/agents`, `hansa/helper_bash.py`, `hansa/helper_spawn.py` | The coordinator's scout, reviewer and operator, and the hooks that hold them. |
 | [desk](desk.md) | `hansa/desk.py`, `hansa/states.py`, `hansa/outside.py`, `hansa/history.py` | The desk's files: settings and their owners, keys, task records, events, locks and path rules. |
 | [views](views.md) | `hansa/views.py`, `hansa/page_messages.py` | What status, show, explain and the page say about the work, and the codes for the page's Chinese. |
-| [page](page.md) | `hansa/ui.html`, `hansa/web.py` | The principal's page and its authenticated API. |
+| [page](page.md) | `hansa/ui.html` | The principal's page and its authenticated API. |
+| [forwarding](forwarding.md) | `hansa/web.py` | Desk routes, request forwarding, desk summaries and the header desk menu. |
 | [release](release.md) | `hansa/release.py`, `hansa/changelog.py` | Releases: what goes out, its scan, the principal's answer, the target's run and watch, and the changelog. |
 | [bringing up](bringing-up.md) | `hansa/up.py`, `hansa/menu.py`, `hansa/doctor.py`, `hansa/plugin.py`, `hansa/mod`, `bin`, `hansa/__init__.py`, `hansa/account.py`, `install.sh` | Installing, the launcher, the menu, `hansa doctor`, saved starts and `hansa up`, the coordinator's mod, and the desk's account on Linux. |
 | [notify](notify.md) | `hansa/notify.py` | Followers that tell a coordinator's session, through its inbox, of its tasks and of events of the whole desk. |
@@ -51,6 +52,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | alerts and push services | [alerts](alerts.md), [page](page.md) (the alert settings), [desk](desk.md) (who saves them) |
 | what the coordinator hears, and when | [notify](notify.md), [alerts](alerts.md) (when the principal is told instead) |
 | the page's wording, layout, and its Chinese | [page](page.md), [views](views.md) (`page_messages`) |
+| desk forwarding, `/api/desks` or the header desk menu | [forwarding](forwarding.md), [views](views.md) (desk summaries and eligibility) |
 | what `hansa status`, `show` or `explain` print | [views](views.md) |
 | the card and the help topics | [cli](cli.md) |
 | a command's options or who may run it | [cli](cli.md) |

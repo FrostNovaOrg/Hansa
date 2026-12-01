@@ -2,29 +2,29 @@
 
 ## Responsibility
 
-Settings, keys, tasks, to-dos, the event log, the desk lock and path rules. `hansa/states.py` groups task states, `hansa/outside.py` finds outside paths in release and alert commands without running them, and `hansa/history.py` records settings changes. See [run](run.md) for running work and [views](views.md) for its status.
+Settings, keys, tasks, to-dos, events, locking and path rules. `hansa/states.py` groups task states. `hansa/outside.py` finds outside paths in release and alert commands without running them. `hansa/history.py` records settings changes. [Running work](run.md) and [status](views.md).
 
 ## Where to enter
 
-- `hansa/desk.py::Desk`: one desk; `find`, `settings`, `save_settings`, `change`, `transition`, `new_task`, `event`, `lock` and the key methods.
-- `hansa/desk.py::SETTING_SPECS`: every setting, its default and who saves it (principal, coordinator, either, coordinator_adds, hansa).
+- One `hansa/desk.py::Desk` has `find`, `settings`, `save_settings`, `change`, `transition`, `new_task`, `event`, `lock` and key methods.
+- `hansa/desk.py::SETTING_SPECS` defines all settings, defaults and owners (principal, coordinator, either, coordinator_adds, hansa).
 - `hansa/desk.py::LANE_FIELD_SPECS`, `hansa/desk.py::TARGET_FIELD_SPECS`: a lane's and a release target's fields.
-- `hansa/desk.py::validate`: a settings object's own problems; `Desk.save_settings` adds the desk's (owners, tasks, keys).
+- `hansa/desk.py::validate` checks settings. `Desk.save_settings` adds desk checks (owners, tasks, keys).
 
 ## Data
 
-`settings.json`, `secrets/`, `tasks/<id>/`, `events.jsonl`, `asks.json`, `PAUSED`, `.hansa/`, and the account's list of desks and page key (`hansa/desk.py::desks_file`, `hansa/desk.py::account_web_token_file`): [where they are](../desk.md#where-a-desks-files-are).
+`settings.json`, `secrets/`, `tasks/<id>/`, `events.jsonl`, `asks.json`, `PAUSED`, `.hansa/`. Desk lists use `hansa/desk.py::desks_file` and `hansa/desk.py::server_desks_file` (from `serve-start.json`). Account keys use `hansa/desk.py::account_web_token_file`. [Locations](../desk.md#where-a-desks-files-are).
 
 ## Dependencies
 
-At load it imports only `states`, `outside` and the package, so any module may import it. Keep its other imports inside functions.
+It loads only `states`, `outside` and the package, so any module may import it. Keep other imports in functions.
 
 ## Traps
 
-- `Desk.change`, `update` and `transition` hold the desk lock. Followers resume reading the append-only event log. Blocked-run cleanup rewrites lines at their original length (`hansa/run.py::_quiet_left_running_events`).
+- `Desk.change`, `update` and `transition` lock the desk. Followers resume reading the append-only log. `hansa/run.py::_quiet_left_running_events` preserves line lengths during blocked-run cleanup.
 - A new setting needs an entry in `SETTING_SPECS`, a check in `validate` and, if the principal saves it, a page field ([page](page.md)); tests compare whole lists of settings.
-- Compare paths through `hansa/desk.py::_seen`, `hansa/desk.py::stored` or `hansa/desk.py::resolved` to cover alternate spellings.
-- `Desk.keys` supplies page keys for redaction, merge refusal, desk names and settings history. `Desk.redact` takes known keys out of new output. `Desk.scrub` takes a new key out of existing files except the event log.
+- Compare paths with `hansa/desk.py::_seen`, `hansa/desk.py::stored` or `hansa/desk.py::resolved` to cover aliases.
+- `hansa/desk.py::Desk.keys` supplies page keys for redaction, merge refusal, desk names and settings history, including the account key from the desk server's recorded state folder. `Desk.redact` removes known keys from new output. `Desk.scrub` removes a new key from old files except the event log.
 
 ## Parts of the file
 
