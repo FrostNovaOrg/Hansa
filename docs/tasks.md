@@ -913,8 +913,12 @@ kept on its own beside its task, as `note.md` in the task's folder (keys
 removed, as from what else hansa writes there).
 
 When retry stops a queued or running verification, its record names the task and
-the follow-up that replaced it. The earlier-round line says the verification was
-stopped before a verdict; a verification with no verdict is never called "verified by".
+the follow-up that replaced it. Retry prints “Verification V on lane L was stopped
+because it was checking work the follow-up replaces, so run `hansa verify NEW`
+once NEW ends.” The command includes `--lane L` when plain `hansa verify NEW`
+would choose a different lane using the current settings and queue, with the
+stopped verification out of the way. The earlier-round line says the verification
+was stopped before a verdict; a verification with no verdict is never called "verified by".
 
 A change holding a key hansa knows cannot continue from its commits: an ordinary
 retry or `--update` keeps that key in history and would be refused at merge again.

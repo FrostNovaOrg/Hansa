@@ -1458,8 +1458,10 @@ def _retry(desk: Desk, a) -> None:
         opts["fresh"] = True
     tid = desk.new_task(text, attach=a.attach, attachments_from=a.id, **opts)
     write_text(desk.tasks_dir / tid / NOTE_FILE, desk.redact(note) + "\n")  # later rounds quote it
+    last_verification = None
     if m["state"] in REPLACEABLE:  # one replacement carries unmerged work on
         desk.update(a.id, state="replaced", replaced_by=tid, ended_as=m["state"])
+        last_verification = desk.meta(m["verify"]) if m.get("verify") else None
         close_verification(desk, m, f"closed: {a.id} was replaced by {tid}")
     if a.model:
         _model_note(lane)
@@ -1469,6 +1471,12 @@ def _retry(desk: Desk, a) -> None:
                                                       f", with the current {base} merged into its branch when it starts "
                                                       f"(a conflict is left for the worker to settle)" if a.update else "")
           + (f". {_queued_wait(desk, tid, opts)}" if notify.hears_of(desk, tid) else "") + _waits(desk, tid))
+    if last_verification and last_verification["state"] in UNFINISHED:
+        vid, verify_lane = last_verification["id"], last_verification["lane"]
+        default = _selected_verify_lane(desk, lanes, lane, excluding=vid) or lane
+        flag = f" --lane {verify_lane}" if verify_lane != default else ""
+        print(f"Verification {vid} on lane {verify_lane} was stopped because it was checking work the follow-up "
+              f"replaces, so run hansa verify {tid}{flag} once {tid} ends.")
     warning = _text_warning(desk, desk.settings(), note, lane, "the note", tid,
                             f"send {a.id} back again with a neutral one (hansa retry {a.id} \"...\")")
     if warning:
@@ -1657,6 +1665,18 @@ def quoted_report(text: str, who: str) -> str:
             f"BEGIN REPORT {token}\n{text}\nEND REPORT {token}")
 
 
+def _selected_verify_lane(desk: Desk, lanes: dict, lane: str, *, excluding: str = "") -> str:
+    """Select a configured verify lane, or return an empty string to keep the work lane."""
+    candidates = [n for n, ln in lanes.items() if lane in ln.get("verify_for", [])]
+    if not candidates:
+        return ""
+    # A running verification closed by retry can still occupy its lane until serve stops it.
+    tasks = [t for t in desk.tasks() if t["id"] != excluding]
+    busy = busy_lanes(desk, tasks, tries=False)
+    queued = {n: sum(t["state"] == "queued" and t.get("lane") == n for t in tasks) for n in candidates}
+    return min(candidates, key=lambda n: (n in busy or queued[n] > 0, queued[n]))
+
+
 def queue_verification(desk: Desk, tid: str, *, lane="", effort="", note="", session=None) -> tuple:
     """Build a verification for the command or server. The caller holds desk.lock()."""
     m = desk.meta(tid)
@@ -1673,14 +1693,7 @@ def queue_verification(desk: Desk, tid: str, *, lane="", effort="", note="", ses
         raise SystemExit(f"hansa: {v['task']} is already verifying {tid}")
     target, lane = lane, m.get("lane", "")
     s = desk.settings()
-    selected = ""
-    if not target:
-        candidates = [n for n, ln in s["lanes"].items() if lane in ln.get("verify_for", [])]
-        if candidates:
-            tasks = desk.tasks()
-            busy = busy_lanes(desk, tasks, tries=False)
-            queued = {n: sum(t["state"] == "queued" and t.get("lane") == n for t in tasks) for n in candidates}
-            selected = min(candidates, key=lambda n: (n in busy or queued[n] > 0, queued[n]))
+    selected = _selected_verify_lane(desk, s["lanes"], lane) if not target else ""
     target = target or selected or lane
     _work_lane(s, target, verifying=True)
     own = s["lanes"].get(lane)
@@ -4488,7 +4501,8 @@ def main(argv=None):
                      "verdict, whatever the verdict was. Earlier notes are not carried, so repeat in this note what "
                      "still holds of them. The follow-up replaces the earlier task: the earlier "
                      "task is replaced at once (its verification, if one is open, closed), and the follow-up is the "
-                     "one to review and merge; a second retry of it is refused. A merged task stays merged, and each "
+                     "one to review and merge; a second retry of it is refused. When retry stops a verification, it "
+                     "names its lane and gives the command to verify the follow-up once it ends. A merged task stays merged, and each "
                      "retry of it is new work on top. A follow-up cancelled before it started gives the earlier task "
                      "back as it was. Its own lane must still be on the desk and, when recorded, on the "
                      "repository where it ran; otherwise give the work again with hansa add --lane L. "
