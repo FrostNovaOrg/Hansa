@@ -1861,8 +1861,10 @@ class PageTest(DeskCase):
                 self.assertIn("/d/k3/api/status", paths)
                 self.assertIn("/d/k3/api/picture?task=t0042&n=0", paths)
                 self.assertEqual(output["posts"], [{"path": "/d/k3/api/pause", "body": {}}])
+                # Every request goes under the page's path, but the account's list of desks, asked at the server's root.
+                self.assertEqual({r["path"] for r in output["requests"] if not r["path"].startswith("/d/k3/api/")},
+                                 {"/api/desks"})
                 for request in output["requests"]:
-                    self.assertTrue(request["path"].startswith("/d/k3/api/"), request["path"])
                     self.assertEqual(request["headers"]["Authorization"], "Bearer desk-token")
                 self.assertEqual(output["historyReplacements"], [[None, "", "/d/k3/"]])
 
@@ -2904,6 +2906,202 @@ class PageTest(DeskCase):
                 # Narrow pages keep one scrolling tab row above the status line.
                 self.assertRegex(phone, r"#tabs\s*\{[^}]*flex-wrap:nowrap")
                 self.assertNotIn("flex-wrap", re.search(r"#tabs\s*\{([^}]+)\}", css)[1])  # wide pages keep one row
+
+    # -- the account's desks in the header (/api/desks; ui.html deskChooser) ----------------------------------------
+    DESK_HERE, DESK_LAB, DESK_OLD = "a" * 12, "b" * 12, "c" * 12
+
+    def desk_rows(self):
+        """As web.py answers /api/desks to the account key: this desk, one that can be passed on with things waiting
+        for the principal, one whose server is stopped, and a folder that is gone."""
+        row = dict(server="up", version="test", running=0, waiting=0, review=0, releases=0, todos=0, pass_={"ok": True})
+        rows = [dict(row, id=self.DESK_HERE, desk="/home/shop/desk", desk_name="shop", running=1, review=2),
+                dict(row, id=self.DESK_LAB, desk="/home/lab/desk", desk_name="lab", running=2, review=1,
+                     releases=2, todos=1, blocked=1),
+                dict(row, id=self.DESK_OLD, desk="/home/old desk", desk_name="old", server="gone", version=None, releases=1,
+                     pass_={"ok": False, "why": "not_running"}),
+                {"desk": "/home/gone", "problem": "folder is gone"}]
+        return [{("pass" if k == "pass_" else k): v for k, v in r.items()} for r in rows]
+
+    def desk_chooser(self, language, desks, *, pathname="/", session=None, hash="", choose=None, **given):
+        if not shutil.which("node"):
+            self.skipTest("needs node to run the page's script")
+        st = self.picture_status()
+        st.update(desk="/home/shop/desk", desk_name=None, paused="", server={"state": "up"}, mod=None, mod_line="",
+                  clear_line="", srt_missing="", serve_code="", alert_failed="", disk=None, memory=None,
+                  no_read_stop="", no_read_left_out=[], unreached=[])
+        harness = self.tmp / "desk-chooser.js"
+        harness.write_text(self.PAGE_HARNESS)
+        replies = {"/api/status": st, "/api/events": [], "/api/desks": desks, "choose": choose,
+                   "pagePreferences": {"pathname": pathname, "hash": hash, "session": session or {}}, **given}
+        result = subprocess.run(["node", str(harness), str(web.UI), "desk-chooser", language], input=json.dumps(replies),
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_desk_chooser_leaves_the_header_as_today_without_an_account_list_of_two_desks(self):
+        """Table 1, row 1: a desk's own key (account false), a failure of /api/desks, or one desk: the caption as it was."""
+        one = {"account": True, "here": self.DESK_HERE, "desks": self.desk_rows()[:1], "problem": ""}
+        cases = {"desk key": {"desks": {"account": False, "desks": []}},
+                 "one desk": {"desks": one},
+                 "list unreadable": {"desks": {"account": True, "here": None, "desks": [], "problem": "cannot read"}},
+                 "failure": {"desks": {"account": True, "here": self.DESK_HERE, "desks": self.desk_rows(), "problem": ""},
+                             "serverErrorPaths": ["/api/desks"]}}
+        for language in ("en", "zh"):
+            for case, given in cases.items():
+                with self.subTest(language=language, case=case):
+                    out = self.desk_chooser(language, **given)
+                    for page in (out["loaded"], out["afterFailure"]):
+                        self.assertEqual(page["label"], ["brand-name", "brand-caption"])
+                        self.assertEqual(page["caption"], "shop/desk")
+                        self.assertIsNone(page["toggle"])
+                        self.assertEqual(page["rows"], [])
+                    self.assertTrue(out["desksRequests"])
+                    self.assertEqual({r["path"] for r in out["desksRequests"]}, {"/api/desks"})
+
+    def test_desk_chooser_menu_marks_waiting_work_and_says_why_a_desk_cannot_be_chosen_in_both_languages(self):
+        """Table 1, rows 2 and 3, and table 2: the name becomes a menu button with a mark of what waits on the other
+        desks; the menu's rows; Escape closes it; a failed refresh a minute later leaves the header as it was."""
+        reply = {"account": True, "here": self.DESK_HERE, "desks": self.desk_rows(), "problem": ""}
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                zh = language == "zh"
+                out = self.desk_chooser(language, reply, choose=self.DESK_OLD)
+                page = out["loaded"]
+                self.assertEqual(page["label"], ["brand-name", "desk-toggle"])
+                self.assertEqual(page["caption"], "shop/desk5")  # the name, then the mark
+                toggle = page["toggle"]
+                self.assertEqual((toggle["mark"], toggle["markHidden"], toggle["controls"]), ("5", "true", "desk-menu"))
+                self.assertIn("shop/desk", toggle["label"])
+                self.assertIn("其他工作台有 5 件事在等你" if zh else "5 waiting for you on other desks", toggle["label"])
+                self.assertTrue(page["menuHidden"])
+                opened = out["open"]
+                self.assertFalse(opened["menuHidden"])
+                self.assertEqual(opened["toggle"]["expanded"], "true")
+                self.assertEqual(out["askedOnOpen"], 1)
+                here, lab, old, gone = opened["rows"]
+                self.assertEqual((here["tag"], here["current"], here["desk"]), ("div", "page", self.DESK_HERE))
+                self.assertIn("当前工作台" if zh else "this desk", here["text"])
+                self.assertEqual((lab["tag"], lab["current"], lab["disabled"]), ("button", None, None))
+                for words in (["2 个发布", "1 条待办", "1 件被拦下的任务", "2 件运行中", "1 件做完待审"] if zh else
+                              ["2 releases", "1 to-do", "1 blocked task", "2 running", "1 waiting for review"]):
+                    self.assertIn(words, lab["text"])
+                self.assertEqual((old["tag"], old["disabled"]), ("div", "true"))
+                self.assertIn("它的后台没在运行" if zh else "server is not running", old["text"])
+                self.assertIn("hansa --desk '/home/old desk' up", old["text"])
+                self.assertEqual((gone["tag"], gone["disabled"]), ("div", "true"))
+                self.assertIn("它的文件夹已不存在" if zh else "Its folder is gone", gone["text"])
+                self.assertIn("hansa desks --forget /home/gone", gone["text"])
+                self.assertTrue(all(r["href"] is None for r in opened["rows"]))
+                self.assertEqual(out["escaped"], {"expanded": "false", "menuHidden": True, "focused": True})
+                # a desk that cannot be chosen goes nowhere
+                self.assertIsNone(out["chosen"]["href"])
+                self.assertEqual(out["afterFailure"]["label"], page["label"])
+                self.assertEqual(out["afterFailure"]["toggle"]["mark"], "5")
+                self.assertEqual(out["afterFailure"]["rows"], opened["rows"])
+
+    def test_desk_chooser_words_every_reason_and_names_desks_that_share_a_name(self):
+        """Table 2, row 3, for each why views.desks can give and each problem; the folder for two equal names; no mark
+        when nothing waits on another desk."""
+        whys = ["not_running", "port_held", "no_page", "not_local", "old", "not_ours", "same_id"]
+        source = inspect.getsource(views._desk_pass_problem) + inspect.getsource(views.desk_page)
+        self.assertLessEqual(set(whys), set(re.findall(r'"(\w+)"', source)))  # each why the server can give
+        base = self.desk_rows()[0]
+        rows = [base] + [dict(base, id=f"{i:012d}", desk=f"/home/d{i}", desk_name="twin", **{"pass": {"ok": False, "why": why}})
+                         for i, why in enumerate(whys)]
+        status = "hansa --desk /home/x status"
+        rows += [{"desk": "/home/unreadable", "problem": "folder cannot be read as a desk"},
+                 {"desk": "/home/x", "problem": f"{views.DESK_RECORDS_UNREADABLE} (another hansa version may keep it or "
+                                                f"a file may be damaged), so from its own installation run {status}"}]
+        reply = {"account": True, "here": self.DESK_HERE, "desks": rows, "problem": ""}
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                out = self.desk_chooser(language, reply)
+                self.assertIsNone(out["loaded"]["toggle"]["mark"])
+                self.assertNotIn("waiting for you" if language == "en" else "在等你", out["loaded"]["toggle"]["label"])
+                listed = out["open"]["rows"]
+                for i, (row, why) in enumerate(zip(listed[1:], whys)):
+                    self.assertEqual(row["disabled"], "true")
+                    self.assertTrue(row["text"].startswith(f"/home/d{i}"), row["text"])  # two names alike: the folders
+                    self.assertNotRegex(row["text"], rf"\b{why}\b")  # worded, not the code
+                self.assertIn("hansa --desk /home/d4 web", listed[5]["text"])
+                self.assertIn(status, listed[-1]["text"])
+                if language == "zh":
+                    self.assertIn("无法作为工作台读取", listed[-2]["text"])
+                    self.assertIn("无法读取它的记录", listed[-1]["text"])
+                    self.assertNotIn("cannot read", listed[-1]["text"])
+
+    def test_desk_chooser_at_a_desk_route_asks_the_root_and_goes_back_to_the_front_desk(self):
+        """The list is asked at the server's root with the page's key, also from a page at /d/<id>/, which is the
+        current desk there; choosing the front desk goes to the root with the key kept for the root's page."""
+        reply = {"account": True, "here": self.DESK_HERE, "desks": self.desk_rows(), "problem": ""}
+        route = f"/d/{self.DESK_LAB}/"
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                out = self.desk_chooser(language, reply, pathname=route, session={route + "hansa.token": "acct-key"},
+                                        choose=self.DESK_HERE)
+                self.assertTrue(out["desksRequests"])
+                self.assertTrue(all(r["path"] == "/api/desks" and r["headers"]["Authorization"] == "Bearer acct-key"
+                                    for r in out["desksRequests"]))
+                self.assertIn(route + "api/status", out["gets"])  # the page's own requests stay under its path
+                here, lab = out["open"]["rows"][:2]
+                self.assertEqual((lab["tag"], lab["current"]), ("div", "page"))
+                self.assertEqual(here["tag"], "button")
+                # the lab desk is current, so only the stopped desk's release waits elsewhere
+                self.assertEqual(out["loaded"]["toggle"]["mark"], "1")
+                self.assertEqual(out["chosen"]["href"], "/")
+                self.assertIn(["hansa.token", "acct-key"], out["chosen"]["sessionWrites"])
+                self.assertTrue(out["chosen"]["menuHidden"])
+
+    def test_desk_chooser_keeps_the_key_out_of_the_address_and_stores_it_for_the_destination(self):
+        reply = {"account": True, "here": self.DESK_HERE, "desks": self.desk_rows(), "problem": ""}
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                out = self.desk_chooser(language, reply, hash="#t=acct-key", choose=self.DESK_LAB)
+                href = out["chosen"]["href"]
+                self.assertEqual(href, f"/d/{self.DESK_LAB}/")
+                self.assertNotIn("acct-key", json.dumps([href, out["open"]["rows"], out["historyReplacements"]]))
+                self.assertIn([f"/d/{self.DESK_LAB}/hansa.token", "acct-key"], out["chosen"]["sessionWrites"])
+                # with no key of its own (a sign-in proxy supplies one), the page just goes
+                bare = self.desk_chooser(language, reply, choose=self.DESK_LAB)
+                self.assertEqual(bare["chosen"]["href"], f"/d/{self.DESK_LAB}/")
+                self.assertFalse([w for w in bare["chosen"]["sessionWrites"] if w[0].endswith("hansa.token")])
+
+    def test_desk_chooser_button_works_at_phone_width(self):
+        """The button and its menu at phone width: the button keeps a finger's height, the mark sits on the brand mark, and the
+        menu stays inside the header as the other header menus do."""
+        css = web.UI.read_text()
+        css = css[css.index("<style>"):css.index("</style>")]
+        phone = re.search(r"@media \(max-width:640px\)\s*\{\s*header(.*?)\n\}", css, re.S)[1]
+        self.assertRegex(phone, r"#desk-toggle\s*\{[^}]*min-height:30px")
+        self.assertRegex(css, r"#title\s*\{[^}]*position:relative")
+        self.assertRegex(css, r"\.desk-mark\s*\{[^}]*position:absolute")  # on the brand mark: the name keeps its room
+        self.assertRegex(css, r"#desk-toggle \.brand-caption\s*\{[^}]*min-width:0")
+        self.assertRegex(css, r"\.header-menu\s*\{[^}]*max-width:calc\(100% - 24px\)")
+        self.assertIn('<div id="desk-menu" class="header-menu" hidden></div>', web.UI.read_text())
+
+    def test_a_request_a_desk_route_refuses_is_worded_in_both_languages(self):
+        """Each code hansa serve answers under /d/<id>/ (web.DESK_ROUTE_PROBLEMS) has Chinese words in serverMessagesZh;
+        a request that fails with one shows them where a failed request is shown (here: the header's error)."""
+        page = web.UI.read_text()
+        table = re.search(r"\nconst serverMessagesZh = \{\n(.*?)\n\};\n", page, re.S)[1]
+        words = set(re.findall(r"(?:^|,)\s*(\w+):(?:v|\(\)) =>", table, re.M))
+        self.assertEqual(set(web.DESK_ROUTE_PROBLEMS) - words, set())
+        codes = re.search(r"const DESK_ROUTE_CODES = \[(.*?)\];", page, re.S)[1]
+        self.assertEqual(set(re.findall(r'"(\w+)"', codes)), set(web.DESK_ROUTE_PROBLEMS))
+        reply = {"account": False, "desks": []}
+        for code, status in (("no_reply", 502), ("no_such_desk", 404), ("not_running", 409)):
+            body = {"ok": False, "code": code, "problems": [web.DESK_ROUTE_PROBLEMS[code]]}
+            for language in ("en", "zh"):
+                with self.subTest(code=code, language=language):
+                    out = self.desk_chooser(language, reply, failWith={"/api/goals": [status, body]})
+                    failed = out["failed"]
+                    self.assertEqual(failed["header"], failed["message"])
+                    if language == "en":
+                        self.assertEqual(failed["message"], web.DESK_ROUTE_PROBLEMS[code])
+                    else:
+                        self.assertNotIn("desk", failed["message"])
+                        if code == "no_reply":
+                            self.assertIn("可能已经做了这项改动", failed["message"])
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
     def test_page_title_and_caption_name_the_desk_and_its_parent(self):

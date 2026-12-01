@@ -4492,7 +4492,7 @@ let confirmReply = true, dispatchPostError = null, dispatchPostReply = null;
 // foreignAnswer: what something in front of hansa serve answers instead of it (a sign-in proxy): its kind
 let foreignAnswer = null;
 // serverErrorPaths: the paths hansa serve answers with a 500
-let serverErrorPaths = [];
+let serverErrorPaths = given.serverErrorPaths || [];
 const foreignReply = kind => {
   const unparsed = async () => { throw new SyntaxError(kind === "html" ? `Unexpected token '<', "<!DOCTYPE "... is not valid JSON` : "Unexpected end of JSON input"); };
   if (kind === "redirect") return {type:"opaqueredirect", status:0, ok:false, headers:{get:() => null}, json:unparsed};
@@ -4512,6 +4512,8 @@ const serveAnswer = async (path, options) => {
   if (serverGone) throw new TypeError("Failed to fetch");
   if (foreignAnswer) return {...foreignReply(foreignAnswer), foreign:true};
   if (serverErrorPaths.some(p => path.startsWith(p))) return {status:500, json:async () => ({error:"example server failure"})};
+  // given.failWith: {path: [status, body]}, as hansa serve answers a request it cannot pass on to a desk (web._desk_problem)
+  if (given.failWith?.[path]) return {status:given.failWith[path][0], json:async () => JSON.parse(JSON.stringify(given.failWith[path][1]))};
   if ((given.notFound || []).includes(path)) return {status:404, json:async () => ({error:"no such task"})};
   if (refuseToken) return {status:403, json:async () => { throw new Error("a 403 says Open the address, as text"); }};
   if (path.startsWith("/api/picture?")) {  // given.pictures: {"task/n": its Content-Type}
@@ -4890,6 +4892,47 @@ else if (ask === "token-refused") (async () => {
   console.log(JSON.stringify({header:ids["#state-text"].textContent, parts:descendants(ids["#state-list"], "li").map(el => el.textContent),
     notice:{hidden:ids["#status-connection"].hidden, text:ids["#status-connection"].textContent},
     status:ids["#tab-status"].textContent, links:headerLinks(), gets, after:apiGets.length}));
+})().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
+else if (ask === "desk-chooser") (async () => {
+  // The account's desks in the header (given["/api/desks"]): what the header and its menu show, then (given.choose)
+  // what choosing a desk does, then whether a failed refresh a minute later changes the header.
+  const run = code => vm.runInContext(code, ctx), flush = async () => { for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r)); };
+  const text = el => el.textContent.replace(/\s+/g, " ").trim();
+  const snapshot = () => {
+    const label = ids["#title"].kids.at(-1), toggle = descendants(label, "button")[0];
+    const mark = toggle && descendants(toggle, "span").find(el => el.className === "desk-mark");
+    return {label:label.kids.map(el => el.attrs?.id || el.className), caption:text(label.kids.at(-1)),
+      toggle:toggle ? {label:toggle.attrs["aria-label"], expanded:toggle.attrs["aria-expanded"], controls:toggle.attrs["aria-controls"],
+        mark:mark && !mark.hidden ? mark.textContent : null, markHidden:mark?.attrs["aria-hidden"] ?? null} : null,
+      menuHidden:ids["#desk-menu"].hidden,
+      rows:descendants(ids["#desk-menu"], "li").map(li => { const row = li.kids[0];
+        return {tag:row.tag, desk:row.attrs["data-desk"], current:row.attrs["aria-current"] ?? null,
+          disabled:row.attrs["aria-disabled"] ?? null, text:text(row), href:row.attrs.href ?? null}; })};
+  };
+  await flush();
+  const out = {loaded:snapshot()};
+  const toggle = descendants(ids["#title"], "button")[0];
+  if (toggle) {
+    const asked = apiGets.filter(p => p.endsWith("api/desks")).length;
+    toggle.focus(); toggle.click(); await flush();
+    out.open = snapshot(); out.askedOnOpen = apiGets.filter(p => p.endsWith("api/desks")).length - asked;
+    for (const handler of windowEvents.keydown || []) handler({key:"Escape", preventDefault() {}});
+    out.escaped = {expanded:toggle.attrs["aria-expanded"], menuHidden:ids["#desk-menu"].hidden, focused:document.activeElement === toggle};
+    toggle.click(); await flush();
+    if (given.choose) {
+      const row = descendants(ids["#desk-menu"], "button").find(el => el.attrs["data-desk"] === given.choose)
+        || descendants(ids["#desk-menu"], "div").find(el => el.attrs["data-desk"] === given.choose);
+      if (row) row.click();
+      out.chosen = {href:ctx.location.href ?? null, sessionWrites:session.writes, menuHidden:ids["#desk-menu"].hidden};
+    }
+  }
+  serverErrorPaths = ["/api/desks"]; await advance(60000); await flush();
+  out.afterFailure = snapshot();
+  if (given.failWith) out.failed = await run("api('/api/goals')").then(() => null, e => { run("err")(e); return {message:e.message, header:ids["#state-text"].textContent}; });
+  out.desksRequests = apiRequests.filter(r => r.path.endsWith("api/desks"));
+  out.gets = apiGets; out.historyReplacements = historyReplacements; out.pathname = ctx.location.pathname;
+  out.css = page.slice(page.indexOf("<style>") + 7, page.indexOf("</style>"));
+  console.log(JSON.stringify(out));
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
 else if (ask === "events-fold") (async () => {
   // Recent events: the sentences, the fold of the other records, and the fold kept open across a poll
