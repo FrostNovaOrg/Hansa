@@ -9775,7 +9775,10 @@ def provider_unchanged(desk: Desk, s: dict, name: str, stamp: str | None) -> boo
     return stamp is None or stamp == provider_stamp(desk, name, provider_entry(s, name))
 
 
-def check_provider(desk: Desk, name: str, timeout: int = 90, claude: str = "", *, quota_probe: bool = False) -> dict:
+CHECK_PROVIDER_TIMEOUT = 90
+
+
+def check_provider(desk: Desk, name: str, timeout: int = CHECK_PROVIDER_TIMEOUT, claude: str = "", *, quota_probe: bool = False) -> dict:
     """Send one tiny request through a provider and record whether it answered, through `claude` when it is given
     (the program a recorded hansa serve start runs), else through this process's; Codex always uses its adapter.
     A good answer names any

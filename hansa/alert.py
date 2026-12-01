@@ -179,6 +179,7 @@ URGENT = ("server_stuck", "coordinator", "sandbox", "disk", "credit", "model", "
 GATHER = 20  # seconds: alerts that come within this of each other go out in one run
 MOST_WAIT = 120  # seconds an alert waits at most for others to gather with it
 TIMEOUT = 30  # seconds a run may take
+COMMAND_STOP_WAIT = 5  # seconds to reap a timed-out alert command
 MOST_TEXT = 1000  # characters on the command's standard input
 MIN_ALERT_TEXT = 60  # keep crowded batches readable while they share one character cap; excludes "- " and newline
 MIN_ALERT_START = 20  # keep enough context to identify an alert when preserving its final next step
@@ -604,7 +605,7 @@ def run(desk: Desk, cmd: str, kinds: str, text: str, timeout: float = TIMEOUT, c
                 with contextlib.suppress(OSError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=COMMAND_STOP_WAIT)
             if said is not None:
                 said.seek(0)
                 out = said.read()

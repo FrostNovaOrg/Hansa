@@ -22,6 +22,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.parse
@@ -29,7 +30,7 @@ from pathlib import Path
 
 from . import alert, cost, disk, gaps, goals, history, notes, pictures, release, views
 from .desk import Desk, KeyScrubError, SettingsError, account_web_token, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
-from .run import check_provider
+from .run import CHECK_PROVIDER_TIMEOUT, check_provider
 
 UI = Path(__file__).with_name("ui.html")
 
@@ -118,6 +119,8 @@ WIDE_READ_ONLY = ("this page only shows, as hansa serve serves it beyond this ma
                   "on the page at this machine's own address (127.0.0.1, through the SSH tunnel)")
 
 FORWARD_REQUEST_HEADERS = frozenset(("accept", "accept-encoding", "accept-language", "if-none-match"))
+FORWARD_POST_HEADERS = (FORWARD_REQUEST_HEADERS - {"if-none-match"}) | {"content-type"}
+FORWARD_BODY_LIMIT = 1024 * 1024
 FORWARD_REPLY_HEADERS = frozenset((
     "content-type", "content-encoding", "content-length", "vary", "etag", "cache-control",
     "x-content-type-options", "content-security-policy", "content-disposition", "referrer-policy", "x-hansa-serve",
@@ -132,18 +135,59 @@ DESK_ROUTE_PROBLEMS = {
     "old": "The target desk's server does not support page prefixes.",
     "not_ours": "The target desk's records or private page key could not be verified.",
     "same_id": "More than one listed path has this desk ID.",
+    "too_large": "The request to the target desk exceeds 1 MiB.",
     "not_reached": "The target desk's page did not give a complete hansa response.",
+    "no_reply": "The target desk may have made the change, but its page did not give a complete hansa response.",
     "key_refused": "The target desk's server refused its own page key.",
 }
 
 
-def _read_desk_chunk(response, remaining: int) -> bytes:
-    if not remaining:
-        return b""
-    chunk = response.read1(min(65536, remaining))
-    if not chunk:
-        raise http.client.IncompleteRead(b"", remaining)
-    return chunk
+def _desk_forward_timeout(path: str, *, post: bool) -> float:
+    if post:
+        route = urllib.parse.urlparse("/" + path.lstrip("/")).path
+        if route == "/api/check":
+            return CHECK_PROVIDER_TIMEOUT + 5
+        if route in ("/api/alert/test", "/api/alert/push-test"):
+            from .alert_services import SERVICES
+            push = max(service.deadline_s for service in SERVICES.values())
+            # The command and its push channels run in parallel.
+            limit = max(alert.TIMEOUT + alert.COMMAND_STOP_WAIT, push) if route == "/api/alert/test" else push
+            return limit + 5
+    return 30
+
+
+def _time_left(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+@contextlib.contextmanager
+def _desk_deadline(sock, deadline: float):
+    # Socket timeouts renew with each recv, even inside HTTPResponse's header parser.
+    # Shutdown interrupts the parser and the body reader, including on a response with Connection: close.
+    def expire():
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+    timer = threading.Timer(_time_left(deadline), expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+
+
+def _read_desk_chunks(response, remaining: int, deadline: float):
+    while remaining:
+        chunk = response.read1(min(65536, remaining))
+        _time_left(deadline)
+        if not chunk:
+            raise http.client.IncompleteRead(b"", remaining)
+        remaining -= len(chunk)
+        yield chunk
 
 
 def loopback(host: str) -> bool:
@@ -285,7 +329,7 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
             if not self._valid_framing():
                 return False
             if self.command == "POST" and urllib.parse.urlparse(self.path).path.startswith("/d/"):
-                return True  # dispatch to the final refusal without inviting the client to send its body
+                return True  # let the desk route decide whether to invite the client to send its body
             return super().handle_expect_100()
 
         def _valid_framing(self):
@@ -318,6 +362,17 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
 
         def _get_forbidden(self):
             return self._send(403, b"Open the address that `hansa web` prints.", "text/plain; charset=utf-8")
+
+        def _post_forbidden(self):
+            self.close_connection = True  # the unread body cannot become the next HTTP/1.1 request
+            return self._send(403, {"error": "forbidden"})
+
+        def _page_read_only(self):
+            return self._send(200, {"ok": False, "code": "page_read_only", "problems": [WIDE_READ_ONLY],
+                                    "problem_details": [{"code": "page_read_only", "values": {}}]})
+
+        def _content_length(self) -> str:
+            return self.headers.get("Content-Length", "0").strip(" \t").lstrip("0") or "0"
 
         def _settings_refused(self) -> bool:
             """A request from outside this machine, while the principal's switch is off."""
@@ -394,14 +449,22 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 return self._send(404, b"Desk page not found.", "text/plain; charset=utf-8")
             return self._send(status, {"ok": False, "code": code, "problems": [DESK_ROUTE_PROBLEMS[code]]})
 
-        def _desk_get(self, url):
+        def _desk_request(self, url):
+            post = self.command == "POST"
+            close_connection = getattr(self, "close_connection", False)
+            if post:
+                self.close_connection = True
+                if not self._account_authed(self.headers.get("Authorization", "").encode()):
+                    return self._post_forbidden()
+                if everyone_outside:
+                    return self._page_read_only()
             desk_id, slash, rest = url.path[len("/d/"):].partition("/")
-            if desk_id and not slash:
+            if not post and desk_id and not slash:
                 location = urllib.parse.urlunsplit(("", "", url.path + "/", url.query, ""))
                 return self._send(302, b"", "text/plain; charset=utf-8", headers={"Location": location})
-            public = not rest
+            public = not post and not rest
             if not public:
-                if not self._account_authed(self.headers.get("Authorization", "").encode()):
+                if not post and not self._account_authed(self.headers.get("Authorization", "").encode()):
                     return self._get_forbidden()
                 if rest.lstrip("/").startswith("d/"):
                     return self._send(404, {"error": "not found"})
@@ -413,71 +476,98 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
             try:
                 target = Desk(roots[0])
                 page = views.desk_page(target, same_id=len(roots) > 1)
-                token = target.read_web_token() if not page.problem else ""
             except (OSError, ValueError, RuntimeError, AttributeError, TypeError):
                 return self._desk_problem(409, "not_ours", public=public)
-            if not token:
-                return self._desk_problem(409, page.problem or "not_ours", public=public)
+            if page.problem:
+                return self._desk_problem(409, page.problem, public=public)
             path = urllib.parse.urlunsplit(("", "", "/" + rest, url.query, ""))
-            return self._forward_read(page, path, token)
+            body = None
+            if post:
+                size = self._content_length()
+                if len(size) > len(str(FORWARD_BODY_LIMIT)) or int(size) > FORWARD_BODY_LIMIT:
+                    return self._desk_problem(413, "too_large")
+                length = int(size)
+                if self.request_version >= "HTTP/1.1" and self.headers.get("Expect", "").lower() == "100-continue":
+                    super().handle_expect_100()
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    return self._refuse_length()
+                self.close_connection = close_connection
+            return self._forward_desk(page, path, body)
 
-        def _forward_read(self, page, path: str, token: str):
+        def _forward_desk(self, page, path: str, body: bytes | None):
             host = f"[{page.host}]" if ":" in page.host else page.host
             authority = f"{host}:{page.port}"
             if not LOOPBACK_HOST.fullmatch(authority):
                 # Some loopback bind addresses have no spelling from_outside accepts as a local Host.
                 authority = f"localhost:{page.port}"
+            post = body is not None
+            failure = "not_reached"
+            timeout = _desk_forward_timeout(path, post=post)
+            deadline = time.monotonic() + timeout
             try:
                 with contextlib.closing(http.client.HTTPConnection(page.host, page.port, timeout=2)) as conn:
                     conn.connect()
-                    conn.sock.settimeout(30)
-                    conn.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
-                    conn.putheader("Host", authority)
-                    conn.putheader("Authorization", "Bearer " + token)
-                    for name, value in self.headers.items():
-                        if name.lower() in FORWARD_REQUEST_HEADERS:
-                            conn.putheader(name, value)
-                    if outside(self.headers):
-                        conn.putheader("Via", "1.1 hansa")
-                    conn.endheaders()
-                    with conn.getresponse() as response:
-                        return self._copy_desk_reply(response)
+                    with _desk_deadline(conn.sock, deadline):
+                        conn.sock.settimeout(None)  # the watchdog now bounds the whole exchange
+                        conn.putrequest(self.command, path, skip_host=True, skip_accept_encoding=True)
+                        conn.putheader("Host", authority)
+                        conn.putheader("Authorization", "Bearer " + page.token)
+                        permitted = FORWARD_POST_HEADERS if post else FORWARD_REQUEST_HEADERS
+                        for name, value in self.headers.items():
+                            if name.lower() in permitted:
+                                conn.putheader(name, value)
+                        if outside(self.headers):
+                            conn.putheader("Via", "1.1 hansa")
+                        _time_left(deadline)
+                        if post:
+                            conn.putheader("X-Hansa", "1")
+                            conn.putheader("Content-Length", str(len(body)))
+                            conn.endheaders(body)
+                            failure = "no_reply"
+                        else:
+                            conn.endheaders()
+                        with conn.getresponse() as response:
+                            _time_left(deadline)
+                            return self._copy_desk_reply(response, deadline, failure, post=post)
             except (OSError, ValueError, http.client.HTTPException):
                 if self.answering:
                     # Once headers and part of the body have been sent, closing signals an incomplete reply.
                     self.close_connection = True
                     return
-                return self._desk_problem(502, "not_reached")
+                return self._desk_problem(502, failure)
 
-        def _copy_desk_reply(self, response):
+        def _copy_desk_reply(self, response, deadline: float, failure: str, *, post: bool):
             if response.getheader("X-Hansa-Serve") != "1":
-                return self._desk_problem(502, "not_reached")
+                return self._desk_problem(502, failure)
             if response.status in (401, 403):
                 return self._desk_problem(502, "key_refused")
             length = response.getheader("Content-Length")
             if (response.getheader("Transfer-Encoding") is not None
                     or (length is not None and not re.fullmatch(r"[0-9]+", length))
                     or (length is None and response.status != 304)):
-                return self._desk_problem(502, "not_reached")
+                return self._desk_problem(502, failure)
             remaining = 0 if response.status == 304 else int(length)
-            chunk = _read_desk_chunk(response, remaining)
+            chunks = _read_desk_chunks(response, remaining, deadline)
+            # Keep a POST reply in memory so a cut-short answer can still report an uncertain change.
+            first = b"".join(chunks) if post else next(chunks, b"")
             self.answering = True
             self.send_response_only(response.status)
             for name, value in response.getheaders():
                 if name.lower() in FORWARD_REPLY_HEADERS:
                     self.send_header(name, value)
             self.end_headers()
-            while chunk:
+            if first:
+                self.wfile.write(first)
+            for chunk in chunks:
                 self.wfile.write(chunk)
-                remaining -= len(chunk)
-                chunk = _read_desk_chunk(response, remaining)
 
         def _get(self):
             url = urllib.parse.urlparse(self.path)
             if url.path == "/":
                 return self._send(200, UI.read_bytes(), "text/html; charset=utf-8", conditional=True)
             if url.path.startswith("/d/"):
-                return self._desk_get(urllib.parse.urlsplit(self.path))
+                return self._desk_request(urllib.parse.urlsplit(self.path))
             if not self._authed():
                 return self._get_forbidden()
             q = urllib.parse.parse_qs(url.query, keep_blank_values=True)
@@ -576,16 +666,13 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
         def do_POST(self):
             self.answering = False
             if not self._authed() or self.headers.get("X-Hansa") != "1":
-                self.close_connection = True  # the unread body cannot become the next HTTP/1.1 request
-                return self._send(403, {"error": "forbidden"})
+                return self._post_forbidden()
             try:
                 path = urllib.parse.urlparse(self.path).path
                 if path.startswith("/d/"):
-                    self.close_connection = True
-                    return self._send(200, {"ok": False, "code": "forward_reads_only"})
-                length = self.headers.get("Content-Length", "0").strip(" \t").lstrip("0") or "0"
+                    return self._desk_request(urllib.parse.urlsplit(self.path))
                 try:
-                    data = self.rfile.read(int(length)) or b"{}"
+                    data = self.rfile.read(int(self._content_length())) or b"{}"
                 except (OverflowError, ValueError):
                     return self._refuse_length()
                 try:
@@ -595,8 +682,7 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 if not isinstance(body, dict):
                     return self._bad_request("invalid_type", "body", "body must be a JSON object")
                 if everyone_outside:  # the key and the page's answers travel unencrypted there: it only shows
-                    return self._send(200, {"ok": False, "code": "page_read_only", "problems": [WIDE_READ_ONLY],
-                                            "problem_details": [{"code": "page_read_only", "values": {}}]})
+                    return self._page_read_only()
                 if path not in OUTSIDE_OPEN_POSTS and self._settings_refused():
                     settings = path in ("/api/settings", "/api/key")
                     code = "settings_local_only" if settings else "outside_local_only"
