@@ -480,6 +480,13 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 return self._desk_problem(409, "not_ours", public=public)
             if page.problem:
                 return self._desk_problem(409, page.problem, public=public)
+            permitted = FORWARD_POST_HEADERS if post else FORWARD_REQUEST_HEADERS
+            headers = [(name, value) for name, value in self.headers.items() if name.lower() in permitted]
+            for name, value in headers:
+                if any(char in value for char in "\r\n\0"):
+                    self.close_connection = True
+                    return self._bad_request("invalid_forward_header", name,
+                                             "forwarded header values cannot contain CR, LF or NUL")
             path = urllib.parse.urlunsplit(("", "", "/" + rest, url.query, ""))
             body = None
             if post:
@@ -493,9 +500,9 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 if len(body) != length:
                     return self._refuse_length()
                 self.close_connection = close_connection
-            return self._forward_desk(page, path, body)
+            return self._forward_desk(page, path, body, headers)
 
-        def _forward_desk(self, page, path: str, body: bytes | None):
+        def _forward_desk(self, page, path: str, body: bytes | None, headers: list[tuple[str, str]]):
             host = f"[{page.host}]" if ":" in page.host else page.host
             authority = f"{host}:{page.port}"
             if not LOOPBACK_HOST.fullmatch(authority):
@@ -513,10 +520,8 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                         conn.putrequest(self.command, path, skip_host=True, skip_accept_encoding=True)
                         conn.putheader("Host", authority)
                         conn.putheader("Authorization", "Bearer " + page.token)
-                        permitted = FORWARD_POST_HEADERS if post else FORWARD_REQUEST_HEADERS
-                        for name, value in self.headers.items():
-                            if name.lower() in permitted:
-                                conn.putheader(name, value)
+                        for name, value in headers:
+                            conn.putheader(name, value)
                         if outside(self.headers):
                             conn.putheader("Via", "1.1 hansa")
                         _time_left(deadline)
