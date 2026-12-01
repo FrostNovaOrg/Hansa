@@ -1074,14 +1074,15 @@ class NotesTest(DeskCase):
     def test_web_notes_api_requires_bearer_and_refuses_unsafe_names(self):
         from hansa import notes
         headers = {"Authorization": "Bearer " + self.desk.web_token()}
+        handler = self.web_handler(self.desk)
         (self.desk.notes_dir / "read.md").write_text("# Read\n")
         for path in ("/api/notes", "/api/notes?archived=1", "/api/note?name=read.md"):
             for credentials in ({}, {"Authorization": "Bearer wrong"}):
                 with unittest.mock.patch.object(notes, "_page_folder") as folder:
-                    self.assertEqual(self.web_request(path, headers=credentials)[0], 403)
+                    self.assertEqual(self.web_handler_request(handler, path, headers=credentials)[0], 403)
                     folder.assert_not_called()
-            self.assertEqual(self.web_request(path, headers=headers)[0], 200)
-        # The request runs in this thread (web_request): only its opens are caught. notes.os is the os module, so
+            self.assertEqual(self.web_handler_request(handler, path, headers=headers)[0], 200)
+        # The handler is already started and the request runs in this thread. notes.os is the os module, so
         # a background thread's (the server's pulse, say) open goes on to the real one, unseen by the test.
         real_open, request_thread = os.open, threading.get_ident()
         for name in ("../settings.json", str(self.desk.settings_path), "other/note.md"):
@@ -1089,10 +1090,10 @@ class NotesTest(DeskCase):
             def watched(*args, **kwargs):
                 return (opened if threading.get_ident() == request_thread else real_open)(*args, **kwargs)
             with unittest.mock.patch.object(notes.os, "open", watched):
-                self.assertEqual(self.web_request("/api/note?" + urllib.parse.urlencode({"name": name}),
-                                                 headers=headers)[0], 404)
+                self.assertEqual(self.web_handler_request(handler, "/api/note?" + urllib.parse.urlencode({"name": name}),
+                                                         headers=headers)[0], 404)
                 opened.assert_not_called()
-        self.assertEqual(self.web_request("/api/note?id=unknown", headers=headers)[0], 404)
+        self.assertEqual(self.web_handler_request(handler, "/api/note?id=unknown", headers=headers)[0], 404)
 
     # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_known_gaps_tab_is_restored_on_reload(self):

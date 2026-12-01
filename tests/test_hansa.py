@@ -1862,6 +1862,16 @@ class DesksTest(unittest.TestCase):
                 row, = self.page_rows()
                 self.assertEqual(row["pass"], {"ok": True})
 
+    def test_desks_id_matches_when_the_list_uses_a_symlink(self):
+        desk = self.desk_with_page()
+        self.list_desks(desk)
+        real, = self.page_rows()
+        link = self.tmp / "linked-desk"
+        link.symlink_to(desk.root)
+        write_json(self.listed, [{"desk": str(link)}])
+        linked, = self.page_rows()
+        self.assertEqual(linked["id"], real["id"])
+
     def test_desks_id_is_stable_across_calls_and_current_folders(self):
         first, second = self.desk_with_page("first"), self.desk_with_page("second")
         self.list_desks(first, second)
@@ -2514,6 +2524,26 @@ class UpTest(unittest.TestCase):
         occupied.clear()  # even the original default is free again; the saved port wins
         self.assertEqual(self.fake_serve(bind)[1], [8767])
 
+    def test_serve_records_page_prefix_support_after_the_bound_address(self):
+        state = self.desk.state_dir
+        (state / "web-host").write_text("old-host")
+        (state / "web-port").write_text("8765")
+        record = cli.record_serve_code
+
+        def bind(desk, host, port):
+            self.assertNotIn("page_prefix_version", read_json(state / "serve-code"))
+            return types.SimpleNamespace(server_address=(host, 9876))
+
+        def record_after_address(desk, *, page_bound=False):
+            if page_bound:
+                self.assertEqual((state / "web-host").read_text(), "127.0.0.1")
+                self.assertEqual((state / "web-port").read_text(), "9876")
+            record(desk, page_bound=page_bound)
+
+        with unittest.mock.patch.object(cli, "record_serve_code", side_effect=record_after_address):
+            self.fake_serve(bind, "--port", "0")
+        self.assertEqual(read_json(state / "serve-code")["page_prefix_version"], 1)
+
     def test_up_replays_legacy_default_port_automatically(self):
         from hansa import up
         rec = self.record(options={**vars(self.options), "port": 8765})
@@ -2600,6 +2630,7 @@ class UpTest(unittest.TestCase):
         self.assertIn("hansa serve --port N", said)
         self.assertEqual(len([x for x in said.splitlines() if "9123" in x]), 1)
         self.assertEqual(cli.web_port(self.desk), 9123)  # the record stays
+        self.assertNotIn("page_prefix_version", read_json(self.desk.state_dir / "serve-code"))
         self.assertTrue((self.desk.state_dir / "serve-start.json").exists())  # hansa up starts it so again
         # hansa status: the same sentence while this server runs
         me = {"state": "up", "pid": os.getpid(), "answers": True}
@@ -5066,6 +5097,8 @@ class CoordinatorUpTest(unittest.TestCase):
             (self.desk.root / d).mkdir()
         mailbox = str(self.tmp / "mailbox")  # on the principal's list: this session's own work may read it
         write_json(self.desk.settings_path, {"workers_may_not_read": [mailbox]})
+        # The server started with an XDG state folder. This recorded session started without XDG_STATE_HOME.
+        write_json(self.desk.state_dir / "serve-start.json", {"env": {"XDG_STATE_HOME": os.environ["XDG_STATE_HOME"]}})
         own = ["--disallowedTools", "WebFetch", "Bash(rm:*)", "--settings", '{"env": {"A": "1"}}',
                "--permission-mode", "auto", "--add-dir", str(extra), "--name", "desk b"]
         rec = {"kind": "notify", "hansa": up.hansa_command(), "argv": [str(fake), *own], "folder": str(folder),
@@ -5083,7 +5116,14 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertEqual(words.count("--disallowedTools"), 1, words)  # one list: Claude Code is not left to join two
         self.assertNotIn("--disallowed-tools", words)
         denied, root, home = self.denied(words), str(self.desk.root).lstrip("/"), str(self.tmp).lstrip("/")
-        self.assertEqual(denied, [*cli.launch_rules(self.desk, str(self.tmp)), "WebFetch", "Bash(rm:*)"])
+        state = os.environ["XDG_STATE_HOME"].lstrip("/")
+        with unittest.mock.patch.dict(os.environ):
+            del os.environ["XDG_STATE_HOME"]
+            launch = cli.launch_rules(self.desk, str(self.tmp))
+        self.assertEqual(denied, [*launch, "WebFetch", "Bash(rm:*)"])
+        for tool in ("Read", "Edit"):
+            self.assertIn(f"{tool}(//{home}/.local/state/hansa/**)", denied)
+            self.assertIn(f"{tool}(//{state}/hansa/**)", denied)
         # git push origin main in its shell, and reading a file in the desk's secrets/, are refused
         for rule in ("Bash(git push:*)", "Bash(git * push *)", "Bash(npm publish:*)", f"Read(//{root}/secrets/**)",
                      f"Read(//{root}/.hansa/**)", f"Edit(//{root}/settings.json)", f"Edit(//{root}/tasks/**)",
@@ -5102,7 +5142,7 @@ class CoordinatorUpTest(unittest.TestCase):
         # the record keeps the command as it was, and the rules it starts with
         rec = up.read_coordinator(self.desk)
         self.assertEqual(rec["argv"], [str(fake), *own])
-        self.assertEqual(rec["launch_rules"], cli.launch_rules(self.desk, str(self.tmp)))
+        self.assertEqual(rec["launch_rules"], launch)
         self.assertEqual([os.path.realpath(x) for x in up.recorded_folders(self.desk)], [os.path.realpath(folder)])
 
     def test_hansas_rules_go_into_the_commands_own_list_whichever_way_it_spells_it(self):
@@ -16961,6 +17001,16 @@ class DeskNameSettingTest(unittest.TestCase):
                 self.assertIn("desk_name must not contain a saved key", result["problems"])
                 self.assertNotIn(key, json.dumps(result))
                 self.assertEqual(self.snapshot(), before)
+
+    def test_desk_name_explicitly_refuses_the_account_page_key(self):
+        from hansa.desk import account_web_token
+        key = account_web_token()
+        before = self.snapshot()
+        result = self.save_name(key)
+        self.assertFalse(result["ok"])
+        self.assertIn("desk_name must not contain a saved key", result["problems"])
+        self.assertNotIn(key, json.dumps(result))
+        self.assertEqual(self.snapshot(), before)
 
     def test_only_a_page_save_can_set_change_or_clear_the_desk_name(self):
         for previous in ("", "网店台子"):

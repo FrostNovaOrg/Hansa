@@ -4,7 +4,7 @@ It only reads and writes the desk's files and never calls a model. It listens on
 127.0.0.1; open it through an SSH tunnel with the address `hansa web` prints.
 The page keeps the address's token in sessionStorage for its origin and tab,
 and sends it explicitly in Authorization. Changes also need X-Hansa: 1.
-The HTML shell is public; every API request requires the bearer token.
+The HTML shell is public; every API request requires the desk or account bearer token.
 A request from outside this machine (from_outside: a proxy's) may only read, answer or stop releases,
 and pause or resume while the principal's switch, settings_from_outside, is off. A page bound beyond
 this machine's own address (hansa serve --host outside:ADDRESS) counts every request as from outside,
@@ -26,7 +26,7 @@ import urllib.parse
 from pathlib import Path
 
 from . import alert, cost, disk, gaps, goals, history, notes, pictures, release, views
-from .desk import Desk, KeyScrubError, SettingsError, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
+from .desk import Desk, KeyScrubError, SettingsError, account_web_token, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
 from .run import check_provider
 
 UI = Path(__file__).with_name("ui.html")
@@ -233,7 +233,7 @@ def _top_up_provider(desk: Desk, name: str) -> dict:
 
 
 def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
-    token = desk.web_token()
+    desk_bearer = ("Bearer " + desk.web_token()).encode()
     # Beyond this machine's own address a client names any Host it likes: every request there is from outside.
     everyone_outside = not loopback(host)
 
@@ -274,8 +274,10 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
             return False
 
         def _authed(self) -> bool:
-            return hmac.compare_digest(self.headers.get("Authorization", "").encode(),
-                                       ("Bearer " + token).encode())
+            bearer = self.headers.get("Authorization", "").encode()
+            desk_ok = hmac.compare_digest(bearer, desk_bearer)
+            account_ok = account_bearer is not None and hmac.compare_digest(bearer, account_bearer)
+            return desk_ok or account_ok
 
         def _settings_refused(self) -> bool:
             """A request from outside this machine, while the principal's switch is off."""
@@ -513,5 +515,7 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 return self._failed(e)
 
     httpd = http.server.ThreadingHTTPServer((host, port), Page)
+    token = account_web_token()  # only once, after binding succeeds even when serve tries several ports
+    account_bearer = ("Bearer " + token).encode() if token else None
     threading.Thread(target=httpd.serve_forever, daemon=True, name="hansa-web").start()
     return httpd

@@ -316,6 +316,33 @@ class ProviderTest(DeskCase):
         self.desk.event("anything", detail=f"the endpoint said: bad key {key}")
         self.assertNotIn(key, self.desk.events_path.read_text())
 
+    def test_a_change_holding_the_account_page_key_is_refused_at_merge(self):
+        from hansa.desk import account_web_token
+        key = account_web_token()
+        base = self.git_out("rev-parse", "HEAD")
+        self.git_out("checkout", "-qb", "fixture")
+        head = self.commit_in_repo("private.txt", "The page key is " + key + "\n")
+        self.git_out("checkout", "main")
+        tid = self.desk.new_task("Add private.txt", state="done", lane="a", base=base, head=head, commits=1,
+                                 worktree=str(self.desk.worktrees_dir / "removed"))
+        self.git_out("branch", f"task/{tid}", head)
+        said = self.refused("merge", tid, "--despite-check")
+        for words in (said, views.diff_text(self.desk, tid)):
+            self.assertIn("key of the account's page", words)
+            self.assertNotIn(key, words)
+        self.assertEqual(self.desk.meta(tid)["leaked"], ["the account's page"])
+        self.assertEqual(self.git_out("rev-parse", "main"), base)
+
+    def test_the_account_page_key_is_redacted_in_shown_and_recorded_text(self):
+        from hansa.desk import account_web_token
+        key = account_web_token()
+        tid = self.desk.new_task("Look up " + key, lane="a")
+        self.desk.event("example", detail="received " + key)
+        task = (self.desk.tasks_dir / tid / "task.md").read_text()
+        for text in (self.hansa("show", tid), task, self.desk.events_path.read_text()):
+            self.assertIn("[key of the account's page]", text)
+            self.assertNotIn(key, text)
+
     def test_retry_of_a_change_holding_a_known_key_requires_fresh(self):
         key = "sk-retry-example-0123456789"
         s = self.desk.settings()

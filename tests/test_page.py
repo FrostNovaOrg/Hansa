@@ -1,4 +1,5 @@
 """The tests of the page (hansa web, its tabs, header, languages, settings and messages), moved out of tests/test_hansa.py's DeskTest."""
+import concurrent.futures
 import contextlib
 import copy
 import csv
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 import urllib.error
@@ -26,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
 git_env.apply()
 
-from hansa import alert, cli, cost, notify, plugin, views  # noqa: E402
+from hansa import alert, cli, cost, notify, plugin, up, views  # noqa: E402
 from hansa.cli import main  # noqa: E402
 from hansa.desk import now, public_settings, validate, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem  # noqa: E402
@@ -1560,6 +1562,218 @@ class PageTest(DeskCase):
                 self.assertEqual(page.headers.get_all("Authorization"), ["Bearer ", "Bearer " + token])
                 self.assertEqual(page.wfile.getvalue().split(b"\r\n", 1)[0].split()[1], b"403")
                 self.assertFalse(self.desk.paused())
+
+    def account_key_file(self):
+        return up.desks_file().with_name("account-web-token")
+
+    def test_first_page_makes_a_private_account_key_and_accepts_it(self):
+        path = self.account_key_file()
+        self.assertFalse(path.exists())
+        handler = self.web_handler(self.desk)
+        token = path.read_text()
+        self.assertRegex(token, r"\Av2_[A-Za-z0-9_-]{43}\Z")
+        info = path.stat()
+        self.assertEqual((info.st_uid, stat.S_IMODE(info.st_mode)), (os.getuid(), 0o600))
+        self.assertNotEqual(token, self.desk.web_token())
+        self.assertEqual(self.web_handler_request(handler, "/api/status",
+                                                  headers={"Authorization": "Bearer " + token})[0], 200)
+
+    def test_valid_account_page_key_keeps_its_contents_and_mtime(self):
+        from hansa.desk import account_web_token
+        path = self.account_key_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        token = "v2_" + "A" * 43
+        path.write_text(token + "\n")
+        path.chmod(0o600)
+        os.utime(path, (1000, 1000))
+        before = (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino)
+        self.assertEqual(account_web_token(), token)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino), before)
+
+    def test_malformed_account_page_key_is_replaced(self):
+        from hansa.desk import account_web_token
+        path = self.account_key_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for bad in (b"", b"v2_too_short", b"v2_" + b"A" * 42 + b"!", b"\xff", b" " * 128):
+            with self.subTest(bad=bad):
+                path.write_bytes(bad)
+                token = account_web_token()
+                self.assertRegex(token, r"\Av2_[A-Za-z0-9_-]{43}\Z")
+                self.assertEqual(path.read_text(), token)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_open_account_page_key_is_closed_and_kept(self):
+        from hansa.desk import account_web_token
+        path = self.account_key_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        token = "v2_" + "A" * 43
+        for mode in (0o644, 0o066):
+            with self.subTest(mode=mode):
+                path.write_text(token)
+                path.chmod(mode)
+                os.utime(path, (1000, 1000))
+                before = (path.stat().st_mtime_ns, path.stat().st_ino)
+                self.assertEqual(account_web_token(), token)
+                self.assertEqual(path.read_text(), token)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual((path.stat().st_mtime_ns, path.stat().st_ino), before)
+
+    def test_unusable_account_key_leaves_the_page_open_with_its_own_key(self):
+        path = self.account_key_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        token = "v2_" + "A" * 43
+        own = self.desk.web_token()
+        target = self.tmp / "other-account-token"
+        target.write_text(token)
+        target.chmod(0o644)
+        lstat = Path.lstat
+
+        def pretend_foreign(p):
+            st = lstat(p)
+            if p in (path, target) and stat.S_ISREG(st.st_mode):
+                return types.SimpleNamespace(st_mode=st.st_mode, st_uid=os.getuid() + 1)
+            return st
+
+        for kind in ("file", "symlink", "directory", "fifo"):
+            with self.subTest(kind=kind):
+                if kind == "file":
+                    path.write_text(token)
+                    path.chmod(0o644)
+                elif kind == "symlink":
+                    path.symlink_to(target)
+                elif kind == "directory":
+                    path.mkdir()
+                else:
+                    os.mkfifo(path)
+                before = (path.lstat(), target.stat())
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), unittest.mock.patch.object(Path, "lstat", pretend_foreign):
+                    handler = self.web_handler(self.desk)
+                line, = err.getvalue().splitlines()
+                self.assertIn("account's page key", line)
+                self.assertIn("another account" if kind == "file" else "not a regular file", line)
+                self.assertNotIn(token, line)
+                self.assertEqual((path.lstat(), target.stat()), before)
+                self.assertEqual(target.read_text(), token)
+                if kind == "file":
+                    self.assertEqual(path.read_text(), token)
+                for key, expected in ((own, 200), (token, 403), ("", 403)):
+                    self.assertEqual(self.web_handler_request(handler, "/api/status",
+                                                              headers={"Authorization": "Bearer " + key})[0], expected)
+                path.rmdir() if kind == "directory" else path.unlink()
+
+    def test_two_pages_starting_together_use_one_account_key_without_ports(self):
+        from hansa import desk, web
+        import fcntl
+        second = cli.init_desk(self.tmp / "second")
+        own_keys = (self.desk.web_token(), second.web_token())
+        ready = threading.Barrier(2, timeout=15)
+        generate = desk._secrets.token_urlsafe
+
+        def bind(address, handler):
+            ready.wait()
+            return unittest.mock.Mock(handler=handler)
+
+        def generate_while_locked(size):
+            with up._private_lock(up.desks_file()) as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return generate(size)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            # Leave the executor's own threads real. The binding stand-in needs no server thread.
+            started = threading.Event()
+
+            def open_page(d):
+                self.assertTrue(started.wait(15))
+                return start_web(d).handler
+
+            pages = [pool.submit(open_page, d) for d in (self.desk, second)]
+            with unittest.mock.patch.object(web.http.server, "ThreadingHTTPServer", bind), \
+                    unittest.mock.patch.object(web.threading, "Thread"), \
+                    unittest.mock.patch.object(desk._secrets, "token_urlsafe", side_effect=generate_while_locked) as make:
+                started.set()
+                handlers = [page.result(timeout=20) for page in pages]
+                make.assert_called_once_with(32)
+        token = self.account_key_file().read_text()
+        for handler, own, other in zip(handlers, own_keys, reversed(own_keys)):
+            for key, expected in ((token, 200), (own, 200), (other, 403)):
+                self.assertEqual(self.web_handler_request(handler, "/api/status",
+                                                          headers={"Authorization": "Bearer " + key})[0], expected)
+
+    def test_account_and_desk_page_keys_have_the_same_verdicts_without_ports(self):
+        from hansa import web
+        from hansa.desk import account_web_token
+        account_key = account_web_token()
+        own_key = self.desk.web_token()
+        other_key = cli.init_desk(self.tmp / "second").web_token()
+        handler = self.web_handler(self.desk)
+        wide = self.web_handler(self.desk, "0.0.0.0")
+        self.account_key_file().unlink()  # the serving handlers keep their startup key
+        request = self.web_handler_request
+        for key in (own_key, account_key):
+            for host, external in (("localhost", False), ("desk.example", True)):
+                with self.subTest(key=key == account_key, external=external), \
+                        unittest.mock.patch.object(web.hmac, "compare_digest", wraps=web.hmac.compare_digest) as match:
+                    auth = {"Authorization": "Bearer " + key, "Host": host}
+                    status, body, _ = request(handler, "/api/settings", headers=auth)
+                    self.assertEqual((status, body["from_outside"]), (200, external))
+                    self.assertEqual(match.call_args_list, [unittest.mock.call(auth["Authorization"].encode(),
+                                                                            ("Bearer " + k).encode())
+                                                          for k in (own_key, account_key)])
+                    self.assertEqual(request(handler, "/api/pause", method="POST", headers=auth)[0], 403)
+                    headers = {**auth, "X-Hansa": "1"}
+                    if external:
+                        status, denied, _ = request(handler, "/api/settings", method="POST", headers=headers)
+                        self.assertEqual((status, denied["code"]), (200, "settings_local_only"))
+                    status, paused, _ = request(handler, "/api/pause", method="POST", headers=headers)
+                    self.assertEqual((status, paused), (200, {"ok": True}))
+                    self.desk.resume()
+                    status, denied, _ = request(wide, "/api/pause", method="POST", headers=headers)
+                    self.assertEqual((status, denied["code"]), (200, "page_read_only"))
+        for key in (other_key, "wrong", None):
+            headers = {"Authorization": None if key is None else "Bearer " + key, "X-Hansa": "1"}
+            self.assertEqual(request(handler, "/api/settings", headers=headers)[0], 403)
+            self.assertEqual(request(handler, "/api/pause", method="POST", headers=headers)[0], 403)
+        self.assertFalse(self.desk.paused())
+        code, shell, headers = request(handler, "/")
+        self.assertEqual(code, 200)
+        self.assertNotIn("Set-Cookie", headers)
+        for key in (own_key, account_key, other_key):
+            self.assertNotIn(key.encode(), shell)
+
+    def test_two_listening_pages_accept_the_shared_key_and_only_their_own(self):
+        skip_unless_ports(self)
+        import http.client
+        second = cli.init_desk(self.tmp / "second")
+        own_keys = (self.desk.web_token(), second.web_token())
+        ready = threading.Barrier(2, timeout=15)
+
+        def serve(d):
+            ready.wait()
+            return start_web(d, "127.0.0.1", 0)
+
+        with contextlib.ExitStack() as cleanup, concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            servers = []
+            for server in pool.map(serve, (self.desk, second), timeout=20):
+                cleanup.callback(server.server_close)
+                cleanup.callback(server.shutdown)
+                servers.append(server)
+            shared = self.account_key_file().read_text()
+            self.assertEqual(stat.S_IMODE(self.account_key_file().stat().st_mode), 0o600)
+            self.assertEqual(len({shared, *own_keys}), 3)
+            for server, own, other in zip(servers, own_keys, reversed(own_keys)):
+                for token, expected in ((shared, 200), (own, 200), (other, 403), ("wrong", 403), (None, 403)):
+                    conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                    try:
+                        headers = {} if token is None else {"Authorization": "Bearer " + token}
+                        conn.request("GET", "/api/settings", headers=headers)
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, expected)
+                        if expected == 200:
+                            self.assertFalse(json.load(response)["from_outside"])
+                    finally:
+                        conn.close()
 
     def test_every_answer_of_hansa_serve_carries_its_own_header(self):
         # The page tells hansa serve's answers from a proxy's by this header (a proxy may replace Server).

@@ -273,6 +273,8 @@ kept when its alert held a code. The token is held in the clear in
 (Read is denied there) and the workers' sandbox; a release's code is made
 immediately before its alert command runs, kept in memory and passed through
 a pipe on standard input without a temporary input file.
+The key in `account-web-token` beside `desks.json` opens the page of every desk
+on the account and is closed to agents.
 Where hansa replaces known keys in shown or recorded text, it also replaces
 the saved page token and the key used to hash release codes. It replaces
 longer keys first when one key is a prefix of another.

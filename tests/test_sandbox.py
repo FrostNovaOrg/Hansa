@@ -1534,6 +1534,26 @@ class SandboxTest(DeskCase):
         self.assertEqual(r.returncode, 0, r.stderr)  # a here-document, a temporary file in some shells
         self.assertEqual(len(self.desk.tasks()), 2)
 
+    def test_worker_fence_and_file_inputs_keep_the_account_page_key_private(self):
+        from hansa.desk import account_web_token, account_web_token_file
+        from hansa.run import worker_read_denials
+        key = account_web_token()
+        token = account_web_token_file()
+        self.assertIn(str(token.resolve().parent), worker_read_denials(self.desk))
+        link, hard = self.tmp / "linked.txt", self.tmp / "hard.txt"
+        link.symlink_to(token)
+        os.link(token, hard)
+        command = [sys.executable, "-m", "hansa", "--desk", str(self.desk.root), "add", "--file"]
+        for path in (token, link, hard):
+            for use_stdin in (False, True):
+                with self.subTest(path=path, stdin=use_stdin), path.open() as f:
+                    r = subprocess.run([*command, "-" if use_stdin else str(path)], stdin=f if use_stdin else None,
+                                       capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("which no agent reads", r.stderr)
+                    self.assertNotIn(key, r.stdout + r.stderr)
+        self.assertEqual(self.desk.tasks(), [])
+
     def test_text_files_follow_worker_read_permissions_and_links(self):
         private = self.tmp / "private"
         private.mkdir()
@@ -2141,6 +2161,12 @@ class SandboxTest(DeskCase):
             s["lanes"]["a"]["write"] = [str(above)]
             said = self.desk.save_settings(s)
             self.assertTrue(said and str(above) in said[0] and "account's list of desks" in said[0], said)
+
+    def test_a_lane_cannot_name_the_account_page_key_on_its_write_list(self):
+        from hansa.desk import account_web_token_file
+        s = self.desk.settings()
+        s["lanes"]["a"]["write"] = [str(account_web_token_file())]
+        self.assertTrue(any("open the account's page key" in p for p in self.desk.save_settings(s)))
 
     def test_helpers_effort_refuses_unknown_or_non_string_values_on_save_and_start(self):
         for effort in EFFORTS:

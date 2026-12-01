@@ -179,6 +179,32 @@ class SettingsHistoryTest(DeskCase):
             self.assertNotIn(secret, raw)
             self.assertNotIn(secret, shown)
 
+    def test_settings_history_withholds_the_account_page_key(self):
+        from hansa.desk import account_web_token
+        key = account_web_token()
+        self.hansa("lane", "set", "a", "env", "EXAMPLE=" + key)
+        entry = self.history_entries()[-1]
+        self.assertEqual(entry["path"], "lanes.a.env")
+        self.assertTrue(entry["redacted"])
+        self.assertNotIn("new", entry)
+        raw = (self.desk.state_dir / "settings-history.jsonl").read_text()
+        shown = self.hansa("explain", "history", "lane", "a", "--last", "1")
+        self.assertIn("changed (values withheld)", shown)
+        self.assertNotIn(key, raw)
+        self.assertNotIn(key, shown)
+
+    def test_settings_history_also_withholds_the_account_page_key_from_older_records(self):
+        from hansa.desk import account_web_token_file
+        key = "v2_" + "A" * 43
+        self.hansa("lane", "set", "a", "env", "EXAMPLE=" + key)
+        path = account_web_token_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(key)
+        path.chmod(0o600)
+        shown = self.hansa("explain", "history", "lane", "a", "--last", "1")
+        self.assertIn("changed (values withheld)", shown)
+        self.assertNotIn(key, shown)
+
     def test_settings_history_provider_tokens_and_nested_credentials_are_private(self):
         from hansa import history
         before = len(self.history_entries())

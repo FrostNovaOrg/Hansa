@@ -1969,6 +1969,8 @@ desk for hansa to find:
   start, and `hansa web` does not open it), in one sentence: remove the file and
   start `hansa serve` again for a new key.
 - The account's list of desks (`desks.json`) and its lock are 0600.
+- The `account-web-token` file beside `desks.json` is 0600 and holds a key that
+  opens the page of every desk on the account and is closed to agents.
 
 ### A folder inside a desk
 
