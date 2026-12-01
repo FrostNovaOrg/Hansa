@@ -153,13 +153,15 @@ enclosing denial takes the worktree out of the read exceptions, and the run's
 temporary folder gets its own exception.
 
 Nor does a run read the other desks on the account's list of desks (the one
-`hansa up` reads, `desks.json`; see [desk.md](desk.md)), or that list itself:
+`hansa up` reads, `desks.json`; see [desk.md](desk.md)), or the account's state
+folder (which holds `desks.json` and the account page key `account-web-token`):
 each other listed folder that is still a desk is hidden whole, as given on the
 list, with its links resolved and, on macOS, without `/private` in front, from
 the workers' commands and Read tool, the setup and the check. A desk whose
 folder is gone, one not on the list, or this desk is left alone; so is one
 inside this desk, which this desk's own fence covers. The coordinator's session
-is denied Read and Edit on each listed desk's `secrets/` and `.hansa/` too.
+is denied Read and Edit on each listed desk's `secrets/` and `.hansa/`, and
+Read on the account's state folder too.
 
 A listed desk whose folder holds this desk, or one of its lanes' repositories,
 cannot be hidden whole: instead each file and folder hansa keeps there
@@ -449,8 +451,8 @@ cache folders. A lane writes only folders of its own. The rule, in two lines:
   another volume, `/tmp`.
 
 Neither may name the desk's folder or another desk's on the account's list, or
-a folder above one, nor a folder above the account's list file itself
-(`desks.json`), which would open it to the runs. `<desk>` in `~/hansa-cache/<desk>/<lane>/<tool>` is the
+a folder above one, nor a folder above the account's list file (`desks.json`)
+or account page key (`account-web-token`), which would open them to the runs. `<desk>` in `~/hansa-cache/<desk>/<lane>/<tool>` is the
 last two folders of the desk's path joined by `-`, such as `shop-desk`
 for `/work/shop/desk` (just `desk` for `/desk`). Desks with the same last two
 folders need distinct cache folders chosen by the coordinator. `hansa status`

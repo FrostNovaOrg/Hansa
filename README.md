@@ -57,7 +57,7 @@ tasks. Day to day you get:
 - the project run for you ([Goals and product decisions](docs/tasks.md#goals-and-product-decisions)): goals in your
   words, decisions with their reason and author, tasks and to-dos under each goal; per goal, the page shows progress,
   missing evidence, cost and rounds; a fresh session picks up from these records;
-- a web page that shows the work under way, what waits for you, and what the work has cost;
+- a web page that shows the work under way, what waits for you, and what the work has cost; when you run several desks on one account, one address opens them all from the header menu;
 - alerts on your phone or in team chat (Bark, ntfy, Telegram, Slack, Discord, WeCom, DingTalk, Feishu and more: [Push services](docs/push-services.md));
 - approvals: releases wait for your yes, or for a target you approved in advance;
 - several products on one machine: one **desk** (a folder holding a team's settings, tasks and history) per product, running for weeks with nobody watching.

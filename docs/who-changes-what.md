@@ -163,7 +163,7 @@ like, and hansa's `show`, `diff`, `git`, `status`, `explain`, one at a time);
 `operator` does one hands-on job on the machine
 (installing software, setting up a tool) with the coordinator's rights, each
 command with the principal's permission. Three things stay closed by design:
-reading `secrets/` (the keys), reading or editing the files directly in the
+reading `secrets/` (the keys), `.hansa/`, and the account's state folder, reading or editing the files directly in the
 Claude Code folder it runs from and its `sessions/` (its other folders stay
 open, its memory under `projects/` among them; a file that appears directly
 in the folder after the session starts is closed from the next start), and
@@ -268,15 +268,16 @@ Nothing else hansa prints holds the token or a one-time code: `hansa serve`,
 page logs no requests and answers an API request without the token with a fixed
 refusal; the event log, posts to a session and errors never carry either; a
 release's code is kept as a keyed hash, and an alert command's output is not
-kept when its alert held a code. The token is held in the clear in
+kept when its alert held a code. The desk's own page key is held in the clear in
 `.hansa/web-token`, closed to agents by the coordinator's permission rules
 (Read is denied there) and the workers' sandbox; a release's code is made
 immediately before its alert command runs, kept in memory and passed through
 a pipe on standard input without a temporary input file.
 The key in `account-web-token` beside `desks.json` opens the page of every desk
-on the account and is closed to agents.
+on the account and is closed to agents (Read is denied on the account's state
+folder to the coordinator's session and to workers).
 Where hansa replaces known keys in shown or recorded text, it also replaces
-the saved page token and the key used to hash release codes. It replaces
+the saved page token, the account key and the key used to hash release codes. It replaces
 longer keys first when one key is a prefix of another.
 The coordinator runs outside any sandbox, so a
 Bash command the principal approves could still read them; it should never be
