@@ -3475,11 +3475,27 @@ def desks_file(*, env=None) -> Path:
     return Path(env.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "hansa" / "desks.json"
 
 
+def server_desks_file(desk: Desk) -> Path | None:
+    """The desk list in the server's recorded environment, when it runs as this account."""
+    from . import account
+    if account.desk_account(desk.root):  # for root on another account's desk, its own hansa reads its record
+        return None
+    record = desk.state_dir / "serve-start.json"
+    try:
+        start = read_json(record) if record.is_file() else None
+    except (OSError, UnicodeError):
+        return None
+    env = start.get("env") if isinstance(start, dict) else None
+    if isinstance(env, dict) and isinstance(env.get("XDG_STATE_HOME", ""), str):
+        return desks_file(env=env)
+    return None
+
+
 WEB_TOKEN = re.compile(r"v2_[A-Za-z0-9_-]{43}")
 
 
-def account_web_token_file() -> Path:
-    return desks_file().with_name("account-web-token")
+def account_web_token_file(*, listed: Path | None = None) -> Path:
+    return (desks_file() if listed is None else listed).with_name("account-web-token")
 
 
 def _check_account_token_file(st) -> None:
@@ -3509,11 +3525,11 @@ def _read_web_token(path: Path, *, close_to_others: bool = False, require_privat
     return token if len(raw) < 128 and WEB_TOKEN.fullmatch(token) else ""
 
 
-def account_web_token() -> str | None:
-    """Return or create the account's page key at server start, or report why it could not be used."""
+def account_web_token(*, command: str = "serve", listed: Path | None = None) -> str | None:
+    """Return or create the account's page key under the desk-list lock, or report why it could not be used."""
     from .up import _private_lock
-    listed = desks_file()
-    path = account_web_token_file()
+    listed = desks_file() if listed is None else listed
+    path = account_web_token_file(listed=listed)
     try:
         mkdir_private(listed.parent)
         with _private_lock(listed) as held:
@@ -3531,16 +3547,16 @@ def account_web_token() -> str | None:
                 write_text(path, token, mode=0o600, follow_symlinks=False)
             return token
     except OSError as e:
-        print(f"hansa serve: the account's page key at {str(path)!r} is unavailable ({e.strerror or e}). "
+        print(f"hansa {command}: the account's page key at {str(path)!r} is unavailable ({e.strerror or e}). "
               "Using this desk's page key.", file=sys.stderr, flush=True)
         return None
 
 
-def _desks_entries() -> tuple:
+def _desks_entries(*, listed: Path | None = None) -> tuple:
     """(what the account's list of desks holds, '' or why it cannot be used): a missing list holds nothing; one that
     is there but cannot be read, is empty, is not JSON or not a list, or is a link that leads nowhere, holds nothing
     and says why."""
-    f = desks_file()
+    f = desks_file() if listed is None else listed
     try:
         text = "" if f.is_symlink() and not f.exists() else f.read_text(encoding="utf-8")
         entries = json.loads(text) if text.strip() else None
@@ -3564,11 +3580,11 @@ def desks_list_problem() -> str:
     return _desks_entries()[1]
 
 
-def listed_desks(*, include_missing: bool = False) -> list:
+def listed_desks(*, include_missing: bool = False, listed: Path | None = None) -> list:
     """The desks on the account's list, as hansa up reads it: (folder, entry) for each folder that is a desk now;
     none while the list cannot be read (desks_list_problem, which keeps runs from starting meanwhile).
     include_missing keeps missing or unreadable folders too, for the account's overview."""
-    entries = _desks_entries()[0]
+    entries = _desks_entries(listed=listed)[0]
     out = []
     for rec in entries if isinstance(entries, list) else []:
         if not isinstance(rec, dict) or not isinstance(rec.get("desk"), str) or not rec["desk"]:
@@ -4347,10 +4363,17 @@ class Desk:
                 continue
             if len(k) >= 8:  # shorter strings would match ordinary text
                 out[name] = k
-        with contextlib.suppress(OSError):  # readers neither make the account key nor report a startup problem
-            token = _read_web_token(account_web_token_file())
-            if token:
-                out["the account's page"] = token
+        lists = [desks_file()]
+        with contextlib.suppress(OSError):
+            recorded = server_desks_file(self)
+            if recorded is not None:
+                lists.append(recorded)
+        for listed in dict.fromkeys(lists):
+            with contextlib.suppress(OSError, ValueError):  # only read and validate the file
+                token = _read_web_token(account_web_token_file(listed=listed))
+                first = out.get("the account's page")
+                if token and token != first:
+                    out["the server's account page" if first else "the account's page"] = token
         out.update(push_keys(self))
         return out
 

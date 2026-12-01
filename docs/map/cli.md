@@ -2,11 +2,11 @@
 
 ## Responsibility
 
-The `hansa` command: its parsers, argument checks, who may run each subcommand, and each `cmd_*`. Many call another module; `init`, `merge`, `retry`, `verify`, `lane`, `git`, `serve`'s loop and the coordinator's start do their work here. Also the card, the `hansa help` topics, and `hansa/no-signature`, `hansa git`'s gpg stand-in, which checks no signature (`hansa/cli.py::NO_SIGNATURE`). Runs and queued merges are in [run](run.md), releases in [release](release.md), the text of status, show, diff and explain in [views](views.md), saved starts in [bringing up](bringing-up.md).
+Parsers, argument checks, who may run each subcommand, and each `cmd_*`. Many delegate. `init`, `merge`, `retry`, `verify`, `lane`, `git`, the server loop and coordinator startup work here. Also the card, help topics and `hansa/no-signature`, the gpg stand-in that skips signature checks for `hansa git` (`hansa/cli.py::NO_SIGNATURE`). See [run](run.md) for runs and queued merges, [release](release.md) for releases, [views](views.md) for status, show, diff and explain text, and [bringing up](bringing-up.md) for saved starts.
 
 ## Data
 
-It writes a new desk's folders, first settings, `CLAUDE.md` and `PROJECT.md`; the card, helpers and permissions in the desk's `.claude` (old versions in `.hansa/`); a lane's `brief.md`; and in `.hansa/` the coordinator's start, the server's lock, the page's port and host. Later settings go through [desk](desk.md) (`hansa/cli.py::_save`).
+Writes a new desk's folders, first settings, `CLAUDE.md` and `PROJECT.md`, the card, helpers and permissions in `.claude` (backups in `.hansa/`), and each lane's `brief.md`. In `.hansa/` it writes the coordinator's start, server lock and page port and host. Later settings use [desk](desk.md) (`hansa/cli.py::_save`).
 
 ## Dependencies
 
@@ -28,9 +28,10 @@ At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `
 - what `hansa git` lets the coordinator run: `hansa/cli.py::cmd_git`, `hansa/cli.py::GIT_READS`
 - concurrency, the floors or `hansa hide`: `hansa/cli.py::cmd_disk_floor`, `hansa/cli.py::cmd_hide` and the `cmd_*` beside them
 - goal, decision, to-do, gap or note commands: `hansa/cli.py::cmd_goal`, `hansa/cli.py::cmd_ask` and the `cmd_*` named for each
-- `hansa serve`'s start, address or lock, or `hansa web`: `hansa/cli.py::cmd_serve`, `hansa/cli.py::cmd_web`
+- server start, address or lock: `hansa/cli.py::cmd_serve`
+- `hansa/cli.py::cmd_web` prints the account key if usable, falling back for older servers
 - the coordinator's start, model, helpers or `--clear-daily`: `hansa/cli.py::cmd_coordinator`, `hansa/cli.py::coordinator_desk`
-- the coordinator's permission and deny rules: `hansa/cli.py::permissions`, `hansa/cli.py::cmd_coordinator`; `hansa/cli.py::launch_rules` for one `hansa up` launches
+- coordinator rules: `hansa/cli.py::permissions`, `hansa/cli.py::cmd_coordinator`, `hansa/cli.py::launch_rules` for `hansa up`, `hansa/cli.py::account_state_paths` for both state folders, shared with redaction via `hansa/desk.py::server_desks_file`
 - `hansa notify` or `hansa wait`: `hansa/cli.py::cmd_notify`, `hansa/cli.py::cmd_wait`
 - the card or a help topic: `hansa/card.md`, `hansa/cli.py::TOPICS` (and its page under `docs/`)
 - `ping`, `changelog`, `example`, `desks`, `up`, `menu`, `doctor`, `pause` or `resume`: its `cmd_*`, as `hansa/cli.py::cmd_ping`; `--version`: `hansa/cli.py::_Version`
@@ -38,9 +39,9 @@ At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `
 
 ## Traps
 
-- A test caps the card's size (`test_the_card_is_no_larger_than_its_limit`), and another wants every topic named in it; details go to `docs/` behind `More: hansa help TOPIC`.
-- No topic name may equal a command, a lane subcommand or an explain target, their plural, or a prefix of one.
-- A hidden command, but the session's own hooks (`hansa/cli.py::HOOK_COMMANDS`), is refused from a Claude Code session's shell; a new one goes in `HIDDEN_COMMANDS` with who runs it.
+- Tests cap the card's size (`test_the_card_is_no_larger_than_its_limit`) and require every topic there. Details go in `docs/` behind `More: hansa help TOPIC`.
+- Topics cannot match or prefix a command, lane subcommand, explain target or their plurals.
+- Only hooks (`hansa/cli.py::HOOK_COMMANDS`) are allowed among hidden commands from Claude Code shells. Add new hidden commands and callers to `HIDDEN_COMMANDS`.
 - As root on a Linux desk owned by an ordinary account, a command reruns as that account (`hansa/cli.py::_as_desk_account`), root reading a `--file` and passing its text; except `hansa bench run` and those `main` lists before that call.
 
 ## Parts of the file

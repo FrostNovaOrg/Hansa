@@ -1101,6 +1101,14 @@ def listed_desk_ids() -> list[tuple[Path, str | None]]:
     return paths
 
 
+def supports_page_prefix(code, pid: int | None) -> bool:
+    """Whether this server recorded support for pages under a URL prefix."""
+    if not isinstance(code, dict) or type(code.get("pid")) is not int or code["pid"] != pid:
+        return False
+    version = code.get("page_prefix_version")
+    return type(version) is int and version >= 1
+
+
 def _desk_pass_problem(desk: Desk, server: dict, host: str, served: bool, code: dict) -> str:
     """The first reason this desk's page is ineligible for request passing."""
     from .web import loopback
@@ -1112,8 +1120,7 @@ def _desk_pass_problem(desk: Desk, server: dict, host: str, served: bool, code: 
         return "no_page"
     if not loopback(host):
         return "not_local"
-    prefix_version = code.get("page_prefix_version")
-    if code.get("pid", 0) != server["pid"] or type(prefix_version) is not int or prefix_version < 1:
+    if not supports_page_prefix(code, server["pid"]):
         return "old"
     try:
         owned = desk.root.stat().st_uid == account.uid()

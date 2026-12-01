@@ -441,15 +441,18 @@ class NotifyTest(DeskCase):
                          sorted(self.SESSION_ENV))
 
     def test_the_web_command_refuses_in_a_claude_code_session_and_says_how_the_principal_opens_the_page(self):
+        from hansa.desk import account_web_token
         bin_ = str(Path(__file__).resolve().parent.parent / "bin" / "hansa")
         env = {k: v for k, v in os.environ.items() if k not in ("HANSA_ROLE", "HANSA_TASK")}
-        token = self.desk.web_token()
+        keys = (self.desk.web_token(), account_web_token())
         for given in ({"CLAUDE_CODE_SESSION_ID": "s"}, {"CLAUDECODE": "1"}, {"CLAUDE_CODE_MESSAGING_TOKEN": "t"},
                       self.SESSION_ENV):  # a session's Bash tool, its ! prefix, a tmux it opened: any of them set
             r = subprocess.run([bin_, "--desk", str(self.desk.root), "web"], input="", capture_output=True, text=True,
                                env={**env, **given}, timeout=30)
             self.assertNotEqual(r.returncode, 0)
-            self.assertNotIn(token, r.stdout + r.stderr)
+            self.assertEqual(r.stdout, "")
+            for key in keys:
+                self.assertNotIn(key, r.stderr)
             self.assertNotIn("?t=", r.stdout + r.stderr)
             self.assertNotIn("#t=", r.stdout + r.stderr)
             self.assertIn("inside a Claude Code session", r.stderr)
