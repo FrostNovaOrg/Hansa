@@ -5052,12 +5052,15 @@ class ProviderTest(DeskCase):
         self.assertIn("/api/timeline", body["error"])
         self.assertEqual(body["problems"], [body["error"]])
         self.assertTrue(headers["Content-Type"].startswith("application/json"))
-        # a save with no settings in it
-        code, body, _ = self.web_request("/api/settings", method="POST", data=b"{}",
-                                         headers={**auth, "X-Hansa": "1", "Content-Type": "application/json"})
+        # A valid request reaches the settings write, which fails on the server.
+        data = json.dumps({"settings": self.desk.settings()}).encode()
+        with unittest.mock.patch.object(alert_push, "save", side_effect=OSError("settings write failed")):
+            code, body, _ = self.web_request("/api/settings", method="POST", data=data,
+                                             headers={**auth, "X-Hansa": "1", "Content-Type": "application/json"})
         self.assertEqual(code, 500)
         self.assertFalse(body["ok"])
         self.assertIn("/api/settings", body["problems"][0])
+        self.assertIn("settings write failed", body["problems"][0])
 
     def test_header_long_part_reads_once_with_rests_before_rotating_in_both_languages(self):
         actions = [{"widths": [100, 400]}, {"advance": 800}, {"advance": 1000}, {"advance": 1000},

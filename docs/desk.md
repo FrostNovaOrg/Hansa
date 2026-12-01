@@ -254,10 +254,13 @@ invalid `days` query value (`invalid_query`, field `days`), malformed JSON
 (`invalid_type`, field `body`). `problems` is a list of explanations. Work and cost
 defaults to 7 days, clamps integer values to 1–90 and accepts `all`; invalid event counts
 continue to use the default of 60. An empty POST body still means `{}`.
-A request the server fails on itself (a record it cannot read, a save without its
-`settings`) gets HTTP 500 with `ok: false`, `error` and `problems` naming the path
-and the failure, and the connection closes after it; the page shows that text where
-the request's answer would go, rather than the browser's "Failed to fetch".
+A settings save with missing or mistyped fields can return HTTP 200 with
+`ok: false` and `problems`. Other routes can return HTTP 400 with `problems`
+for mistyped fields. The outside-access check reads the saved switch without
+applying legacy settings migrations. A server failure such as an unreadable
+record can return HTTP 500 with `ok: false`, `error` and `problems` naming the
+path and failure. The server then closes the connection and the page shows the
+error.
 
 Requests passed on to another desk under `/d/<id>/` allow a body of at most
 1 MiB and have one deadline of 30 seconds from connecting to the last byte

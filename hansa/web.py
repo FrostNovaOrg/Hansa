@@ -228,44 +228,49 @@ def from_outside(headers) -> bool:
 NOT_FROM_PAGE = settings_saved_only_by("coordinator")
 
 
+def _settings_problems(problems: list) -> dict:
+    return {"ok": False, "problems": problems,
+            "problem_details": [getattr(p, "detail", {"code": "unknown", "values": {}}) for p in problems]}
+
+
 def _save_settings(desk: Desk, body: dict) -> dict:
     from . import alert_push
     new = body.get("settings")
+    rev = body.get("rev")
+    changes = body.get("alert_push_changes", [])
+    if not isinstance(new, dict):
+        return _settings_problems(["settings must be an object"])
+    if "rev" in body and not isinstance(rev, str):
+        return _settings_problems(["settings revision must be text"])
+    if not isinstance(changes, list):
+        return _settings_problems(["push changes must be a list"])
     with desk.lock():
         on_disk = desk.settings()
-        if body.get("rev") is not None and body["rev"] != desk.settings_rev():
+        if rev is not None and rev != desk.settings_rev():
             return {"ok": False, "problems": ["the settings changed since this page loaded them (another tab or a command); "
                                               "press Reload, then make the change again"]}
-        writes, removes = [], []
-        problems = []
-        if isinstance(new, dict):
-            new = {**new, **{k: on_disk[k] for k in NOT_FROM_PAGE if k in on_disk}}
-            new.setdefault("alert_push", on_disk["alert_push"])
-            try:
-                changes = body.get("alert_push_changes", [])
-                if not isinstance(changes, list):
-                    raise ValueError("push changes must be a list")
-                value, writes, removes = alert_push.prepare(desk, new, changes, by="page")
-                new["alert_push"] = value
-                old_ids = {e["id"] for e in alert_push.entries(on_disk)}
-                removes += list(old_ids - {e["id"] for e in value})
-            except ValueError as error:
-                problems = [str(error)]
-        if not problems:
-            problems = desk.save_settings(new, by="page", rev=body.get("rev"), dry=True)
+        new = {**new, **{k: on_disk[k] for k in NOT_FROM_PAGE if k in on_disk}}
+        new.setdefault("alert_push", on_disk["alert_push"])
+        try:
+            value, writes, removes = alert_push.prepare(desk, new, changes, by="page")
+            new["alert_push"] = value
+            old_ids = {e["id"] for e in alert_push.entries(on_disk)}
+            removes += list(old_ids - {e["id"] for e in value})
+        except ValueError as error:
+            return _settings_problems([str(error)])
+        problems = desk.save_settings(new, by="page", rev=rev, dry=True)
         if not problems:
             problems = alert_push.save(desk, new, writes, removes)
-    if not problems:
-        for name in desk.settings()["lanes"]:
-            brief = desk.lanes_dir / name / "brief.md"
-            brief.parent.mkdir(parents=True, exist_ok=True)
-            brief.touch(exist_ok=True)
-    warnings = [] if problems else lane_warnings(new)
+    if problems:
+        return _settings_problems(problems)
+    for name in desk.settings()["lanes"]:
+        brief = desk.lanes_dir / name / "brief.md"
+        brief.parent.mkdir(parents=True, exist_ok=True)
+        brief.touch(exist_ok=True)
+    warnings = lane_warnings(new)
     # A minutes box of the coordinator alert emptied on the page leaves its key out: say which default applies now
-    emptied = {} if problems else _emptied_minutes(on_disk, new)
-    return {"ok": not problems, "problems": problems,
-            **({"problem_details": [getattr(p, "detail", {"code": "unknown", "values": {}}) for p in problems]}
-               if problems else {}), **({"lane_warnings": warnings} if warnings else {}),
+    emptied = _emptied_minutes(on_disk, new)
+    return {"ok": True, "problems": [], **({"lane_warnings": warnings} if warnings else {}),
             **({"coordinator_alert_defaults": emptied} if emptied else {})}
 
 
@@ -279,10 +284,16 @@ def _emptied_minutes(before: dict, after: dict) -> dict:
     return {k: v for k, v in COORDINATOR_ALERT.items() if k in was and k not in now_}
 
 
+def _post_text(value, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be text")
+    return value
+
+
 def _push_test(desk: Desk, body: dict) -> dict:
     from . import alert_push
-    id = body.get("id")
-    if not isinstance(id, str) or not alert_push.ID.fullmatch(id):
+    id = _post_text(body.get("id"), "id")
+    if not alert_push.ID.fullmatch(id):
         return {"ok": False, "why": "no_address", "last": None}
     why = alert_push.test(desk, id)
     return {"ok": why == "sent", "why": why, "last": alert_push.last_result(desk, id)}
@@ -376,7 +387,8 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
 
         def _settings_refused(self) -> bool:
             """A request from outside this machine, while the principal's switch is off."""
-            return outside(self.headers) and desk.settings().get("settings_from_outside") is not True
+            # Reading the saved switch leaves legacy settings on disk until a normal settings read or save.
+            return outside(self.headers) and desk._saved_settings().get("settings_from_outside") is not True
 
         def _send(self, code: int, body, ctype: str = "application/json; charset=utf-8", *, conditional=False,
                   headers=None):
@@ -708,25 +720,34 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 if path == "/api/settings":
                     return self._send(200, _save_settings(desk, body))
                 if path == "/api/key":
-                    desk.write_key(body["provider"], body.get("key", ""), by="page")
+                    provider = _post_text(body["provider"], "provider")
+                    desk.write_key(provider, _post_text(body.get("key", ""), "key"), by="page")
                     return self._send(200, {"ok": True})
                 if path == "/api/provider/top-up":
-                    return self._send(200, _top_up_provider(desk, body["provider"]))
+                    return self._send(200, _top_up_provider(desk, _post_text(body["provider"], "provider")))
                 if path == "/api/pause":
-                    desk.pause(body.get("reason") or "paused on the page", by="page")
+                    reason = _post_text(body.get("reason", ""), "reason")
+                    desk.pause(reason or "paused on the page", by="page")
                     return self._send(200, {"ok": True})
                 if path == "/api/resume":
                     desk.resume(by="page")
                     return self._send(200, {"ok": True})
                 if path == "/api/check":
-                    return self._send(200, check_provider(desk, body["provider"]))
-                if path == "/api/release/answer":  # the principal's yes or no, to the release as the page showed it
-                    return self._send(200, release.answer(desk, int(body["id"]), body.get("yes") is True,
-                                                          str(body.get("reason") or ""), str(body.get("commit") or ""),
-                                                          str(body.get("command") or ""), by="page"))
-                if path == "/api/release/stop":  # the principal's Stop: one not started is closed, a running one ended
-                    return self._send(200, release.stop_release(desk, int(body["id"]), str(body.get("reason") or ""),
-                                                                by="page"))
+                    return self._send(200, check_provider(desk, _post_text(body["provider"], "provider")))
+                if path in ("/api/release/answer", "/api/release/stop"):
+                    rid = body["id"]
+                    if type(rid) not in (int, str):
+                        raise ValueError("id must be a whole number")
+                    rid = int(rid)
+                    reason = _post_text(body.get("reason", ""), "reason")
+                    if path == "/api/release/stop":
+                        return self._send(200, release.stop_release(desk, rid, reason, by="page"))
+                    yes = body.get("yes", False)
+                    if not isinstance(yes, bool):
+                        raise ValueError("yes must be true or false")
+                    commit = _post_text(body.get("commit", ""), "commit")
+                    command = _post_text(body.get("command", ""), "command")
+                    return self._send(200, release.answer(desk, rid, yes, reason, commit, command, by="page"))
                 if path == "/api/alert/test":  # the principal's test of the alert command; no command sends one
                     return self._send(200, alert.test(desk))
                 if path == "/api/alert/push-test":
