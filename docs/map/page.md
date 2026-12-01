@@ -2,19 +2,20 @@
 
 ## Responsibility
 
-`hansa/web.py` serves the public page shell (`hansa/ui.html`) and authenticates API requests with the desk or account bearer token. POST also needs `X-Hansa`. With `settings_from_outside` off, outside requests can read, answer or stop releases, and pause or resume. `--host outside:ADDRESS` is read-only. API answers draw on [views](views.md), [desk](desk.md), [records](records.md) and [release](release.md).
+`hansa/web.py` serves `hansa/ui.html` publicly. API requests take the desk or account bearer token. POST also needs `X-Hansa`. With `settings_from_outside` off, outside requests can read, answer or stop releases, and pause or resume. `--host outside:ADDRESS` is read-only. `/d/<id>` redirects to `/d/<id>/` for the target's public shell. Prefixed API reads require the account key. The front passes its outside verdict, reads the target key without writing and refuses prefixed POST before reading its body.
 
 ## Data
 
-Saves go through [desk](desk.md), `alert_push`, `rests` and [release](release.md). Alert tests, push tests and Ping use `hansa/alert.py::test`, `hansa/alert_push.py::test` and `check_provider`. A settings save creates a lane's missing `brief.md`. `hansa/web.py::start_web` loads `hansa/desk.py::Desk.web_token` and `hansa/desk.py::account_web_token` once. Language uses shared local storage. Non-root page paths prefix session keys for token, tab, settings section and cost period.
+Saves use [desk](desk.md), `alert_push`, `rests` and [release](release.md). A settings save creates missing lane `brief.md` files. `hansa/web.py::start_web` loads both bearer tokens once. Language uses shared local storage. Non-root paths prefix session keys for token, tab, settings section and cost period.
 
 ## Dependencies
 
-`hansa/web.py` imports `desk`, `run`, `views`, `alert`, `cost`, `goals`, `gaps`, `notes`, `history`, `pictures`, `release` and `disk` at load, and `alert_push`, `alert_services` and `rests` inside handlers. Only `cli` imports it, in `hansa/cli.py::cmd_serve` and `hansa/cli.py::serve_host`. `hansa/ui.html` is read as a file and imports nothing.
+`hansa/web.py` imports `desk`, `run`, `views`, `alert`, `cost`, `goals`, `gaps`, `notes`, `history`, `pictures`, `release` and `disk` at load, and `alert_push`, `alert_services` and `rests` in handlers. `cli` and `views` import it in functions. The server reads `hansa/ui.html` as a file.
 
 ## Where a change starts
 
 - an API route or a new one: `hansa/web.py::_get` or `hansa/web.py::do_POST`, and `hansa/ui.html::api`
+- forwarding a desk read: `hansa/web.py::_desk_get`, `hansa/web.py::_forward_read`, `hansa/views.py::desk_page`, `hansa/desk.py::Desk.read_web_token`
 - what a request from outside may do: `hansa/web.py::OUTSIDE_OPEN_POSTS`, `hansa/web.py::from_outside`
 - `hansa serve --host` and the page that only shows: `hansa/cli.py::serve_host`, `hansa/web.py::WIDE_READ_ONLY`
 - when the server records page prefix support: `hansa/cli.py::cmd_serve`, after binding and writing the page's host and port

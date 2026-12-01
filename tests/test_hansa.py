@@ -18826,6 +18826,7 @@ from tests.test_sandbox import SandboxTest  # noqa: E402 - the sandbox and what 
 from tests.test_lanes import LaneTest  # noqa: E402 - lanes and lane tries, split out of DeskTest
 from tests.test_server import ServerTest  # noqa: E402 - the server, status, waits and floors, split out of DeskTest
 from tests.test_page import PageTest  # noqa: E402 - the page, split out of DeskTest
+from tests.test_page import ForwardedReadTest  # noqa: E402 - forwarding desk reads between page servers
 from tests.test_page import PageChineseWordsTest  # noqa: E402 - the page's Chinese words, read from the file
 from tests.test_antigravity_page import AntigravityPageTest  # noqa: E402 - kind antigravity on the page and in messages
 from tests.test_notify import NotifyTest  # noqa: E402 - the coordinator's session, notifying and posts, split out of DeskTest

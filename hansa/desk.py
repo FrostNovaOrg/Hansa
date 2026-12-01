@@ -3489,7 +3489,7 @@ def _check_account_token_file(st) -> None:
         raise OSError(errno.EACCES, "belongs to another account")
 
 
-def _read_account_web_token(path: Path, *, close_to_others: bool = False) -> str:
+def _read_web_token(path: Path, *, close_to_others: bool = False, require_private: bool = False) -> str:
     """Read only this account's regular file, even if the path changes between checking and opening it."""
     seen = path.lstat()
     _check_account_token_file(seen)
@@ -3500,6 +3500,8 @@ def _read_account_web_token(path: Path, *, close_to_others: bool = False) -> str
         _check_account_token_file(st)
         if not os.path.samestat(seen, st):
             raise OSError(errno.EAGAIN, "the file changed while it was being opened")
+        if require_private and st.st_mode & 0o077:
+            raise OSError(errno.EACCES, "open to other accounts")
         if close_to_others and stat.S_IMODE(st.st_mode) != 0o600:
             os.fchmod(f.fileno(), 0o600)
         raw = f.read(128)  # a key and incidental whitespace, without reading an arbitrarily large malformed file
@@ -3517,7 +3519,7 @@ def account_web_token() -> str | None:
         with _private_lock(listed) as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             try:
-                token = _read_account_web_token(path, close_to_others=True)
+                token = _read_web_token(path, close_to_others=True)
             except FileNotFoundError:
                 token = ""
             if not token:
@@ -4346,7 +4348,7 @@ class Desk:
             if len(k) >= 8:  # shorter strings would match ordinary text
                 out[name] = k
         with contextlib.suppress(OSError):  # readers neither make the account key nor report a startup problem
-            token = _read_account_web_token(account_web_token_file())
+            token = _read_web_token(account_web_token_file())
             if token:
                 out["the account's page"] = token
         out.update(push_keys(self))
@@ -4630,6 +4632,10 @@ class Desk:
             a.update(closed=now(), answer="", closed_by="coordinator", reason=reason)
             write_json(self.asks_path, asks)
         self.event("ask_closed", id=n, by=by, coordinator=True, reason=reason)
+
+    def read_web_token(self) -> str:
+        """Read this desk's private page key without creating or repairing the file."""
+        return _read_web_token(self.state_dir / "web-token", require_private=True)
 
     def web_token(self) -> str:
         f = self.state_dir / "web-token"

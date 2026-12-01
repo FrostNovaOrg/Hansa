@@ -27,7 +27,7 @@ What commands and the page show. `hansa/views.py` builds page and `desks` data, 
 
 ## Data
 
-Only `hansa/views.py::ready_news` writes. On provider changes it updates `told_ready` in `asks.json` under the desk lock via `hansa/desk.py::Desk.ready_news` and logs `ask_ready`. Views read desk/task/lane files, `notes/PROJECT.md`, `hansa/agents`, `events.jsonl`, page and server records, desk list and Git. `desks` reads `page_prefix_version` and stats `web-token`. `hansa/views.py::timeline_events` caches starts in `_TIMELINE_BOUNDARIES`.
+`hansa/views.py::ready_news` is the only writer. It updates `told_ready` in `asks.json` under the desk lock via `hansa/desk.py::Desk.ready_news` and logs `ask_ready`. `hansa/views.py::desk_page` shares eligibility rules between `desks` and forwarded reads, using server and page records and `web-token` metadata. Collisions use only paths from `hansa/views.py::listed_desk_ids`. `hansa/views.py::timeline_events` caches starts in `_TIMELINE_BOUNDARIES`.
 
 ## Dependencies
 
