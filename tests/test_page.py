@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
 git_env.apply()
 
-from hansa import alert, cli, cost, notify, plugin, up, views, web  # noqa: E402
+from hansa import alert, cli, cost, disk, memory, notify, plugin, up, views, web  # noqa: E402
 from hansa.cli import main  # noqa: E402
 from hansa.desk import Desk, account_web_token_file, now, public_settings, validate, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem  # noqa: E402
@@ -3998,6 +3998,16 @@ class ForwardedDeskRequestTest(DeskCase):
         (pic_dir / "record.png").write_bytes(self.PNG)
         self.target.update(tid, pictures=[{"name": "record.png", "kind": "png", "bytes": len(self.PNG)}])
         picture_path = f"/api/picture?task={tid}&n=0"
+
+        # Status includes wall-clock ages and live disk and memory readings. Settings also
+        # includes free disk bytes. Give each request the same inputs so the full bodies
+        # and status ETag stay comparable while both pages handle real HTTP requests.
+        readings = contextlib.ExitStack()
+        self.addCleanup(readings.close)
+        readings.enter_context(unittest.mock.patch.object(time, "time", return_value=time.time()))
+        readings.enter_context(unittest.mock.patch.object(disk, "desk_free", return_value=(3_000_000_000, 4_000_000_000)))
+        readings.enter_context(unittest.mock.patch.object(memory, "measure",
+                                                          return_value={"available": 1_000_000_000, "total": 2_000_000_000}))
 
         def get(server, path, headers):
             with contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)) as conn:
