@@ -218,8 +218,8 @@ The Failed panel counts every failed task not closed, and when it lists fewer
 After upgrading, restart the desk's server and reopen the printed address:
 the token is renewed automatically when its format changes. A current token
 persists across server restarts. Closing a tab discards its session storage
-unless the browser restores that session. To revoke all copies, stop the
-desk's server, delete `.hansa/web-token`, restart it and open the new address.
+unless the browser restores that session. To revoke the desk's own key, stop
+its server, delete `.hansa/web-token` and restart it.
 No browser, proxy or server setting is needed for this authentication.
 
 ### API errors
@@ -1964,10 +1964,9 @@ desk for hansa to find:
   with `--desk` or `HANSA_DESK`, or on the account's list of desks, is taken as
   before, and so is root's own use of an ordinary account's desk on a Linux server
   ([linux-root](linux-server.md#the-coordinator-as-root-the-desk-as-an-ordinary-account)).
-- The page's key, `.hansa/web-token`, is brought to 0600 when this account owns
-  it; when it does not, hansa refuses to serve the page (`hansa serve` does not
-  start, and `hansa web` does not open it), in one sentence: remove the file and
-  start `hansa serve` again for a new key.
+- The desk's own page key, `.hansa/web-token`, is brought to 0600 when this account owns
+  it. When another account owns it, `hansa serve` refuses to start and says to
+  remove the file and start `hansa serve` again for a new key.
 - The account's list of desks (`desks.json`) and its lock are 0600.
 - The `account-web-token` file beside `desks.json` is 0600 and holds a key that
   opens the page of every desk on the account and is closed to agents.

@@ -33,7 +33,7 @@ git_env.apply()
 
 from hansa import alert, cli, cost, disk, memory, notify, plugin, up, views, web  # noqa: E402
 from hansa.cli import main  # noqa: E402
-from hansa.desk import Desk, account_web_token_file, now, public_settings, validate, write_json  # noqa: E402
+from hansa.desk import Desk, account_web_token, account_web_token_file, now, public_settings, validate, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem  # noqa: E402
 from hansa.web import start_web  # noqa: E402
 from hansa.web import _save_settings as save_from_page  # noqa: E402
@@ -250,16 +250,105 @@ class PageTest(DeskCase):
         self.assertEqual((self.desk.state_dir / "web-port").read_text(), str(port))
         r = subprocess.run([bin_, "--desk", str(self.desk.root), "web"], input="", capture_output=True, text=True,
                            env=env, timeout=20)
-        address = r.stdout.splitlines()[0]
-        self.assertTrue(address.startswith(f"Open http://127.0.0.1:{port}/#t="), address)
-        self.assertNotIn("not running", r.stdout)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        address, keep_open = r.stdout.splitlines()
+        account_key = account_web_token_file().read_text()
+        self.assertTrue(address == f"Open http://127.0.0.1:{port}/#t={account_key}")
+        self.assertIn("Keep this window open", keep_open)
         with urllib.request.urlopen(address.partition(" ")[2], timeout=10) as page:  # the page of this desk
             self.assertEqual(page.status, 200)
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/api/desks",
+                                         headers={"Authorization": "Bearer " + address.split("#t=", 1)[1]})
+        with urllib.request.urlopen(request, timeout=10) as desks:
+            self.assertEqual(desks.status, 200)
+            self.assertTrue(json.load(desks)["account"])
         r = subprocess.run([bin_, "--desk", str(self.desk.root), "web", "--port", "9999"], input="",
                            capture_output=True, text=True, env=env, timeout=20)
-        self.assertIn("http://127.0.0.1:9999/", r.stdout)
+        self.assertTrue(r.stdout.splitlines()[0] == f"Open http://127.0.0.1:9999/#t={account_key}")
         stop()
         self.assertEqual(os.listdir(self.tmp / "t"), [])
+
+    def printed_web(self, *args):
+        err = io.StringIO()
+        with unittest.mock.patch.object(cli.os, "read", return_value=b""), contextlib.redirect_stderr(err):
+            return self.hansa("web", *args).splitlines(), err.getvalue().splitlines()
+
+    def test_web_creates_and_prints_the_account_key_when_the_server_is_stopped(self):
+        path = account_web_token_file()
+        self.assertFalse(path.exists())
+        lines, errors = self.printed_web()
+        self.assertTrue(path.exists())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(errors, [])
+        address, stopped, keep_open = lines
+        self.assertTrue(address == f"Open http://127.0.0.1:8765/#t={path.read_text()}")
+        self.assertIn("hansa serve is not running", stopped)
+        self.assertIn(" up", stopped)
+        self.assertIn("Keep this window open", keep_open)
+
+    def test_web_reports_an_unusable_account_key_and_prints_the_desks_key(self):
+        path = account_web_token_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        target = self.tmp / "linked-key"
+        target.write_text("v2_" + "A" * 43)
+        path.symlink_to(target)
+        with contextlib.redirect_stderr(io.StringIO()) as serve:
+            self.assertIsNone(account_web_token())
+        lines, errors = self.printed_web("--port", "9999")
+        (warning,) = errors
+        self.assertIn("not a regular file", warning)
+        self.assertEqual(warning, serve.getvalue().strip().replace("hansa serve:", "hansa web:", 1))
+        address, stopped, keep_open = lines
+        self.assertTrue(address == f"Open http://127.0.0.1:9999/#t={self.desk.web_token()}")
+        self.assertIn("hansa serve is not running", stopped)
+        self.assertIn("Keep this window open", keep_open)
+        self.assertTrue(path.is_symlink())
+
+    def test_web_reports_an_older_running_server_and_prints_the_desks_key(self):
+        account_web_token()
+        running = {"state": "up", "pid": 123}
+        (self.desk.state_dir / "web-port").write_text("9876")
+        for code in ({"pid": 123}, {"pid": 122, "page_prefix_version": 1}):
+            with self.subTest(code=code), unittest.mock.patch.object(cli, "server_state", return_value=running):
+                write_json(self.desk.state_dir / "serve-code", code)
+                lines, errors = self.printed_web()
+                self.assertEqual(errors, [])
+                address, older, keep_open = lines
+                self.assertTrue(address == f"Open http://127.0.0.1:9876/#t={self.desk.web_token()}")
+                self.assertIn("older hansa", older)
+                self.assertIn("only its own page key", older)
+                self.assertIn("hansa up", older)
+                self.assertIn("one address for all the account's desks", older)
+                self.assertIn("Keep this window open", keep_open)
+
+    def test_web_mentions_the_header_only_when_the_account_lists_multiple_desks(self):
+        account_key = account_web_token()
+        self.assertEqual(up.list_desk(self.desk), "")
+        self.assertEqual(up.list_desk(cli.init_desk(self.tmp / "second")), "")
+        lines, errors = self.printed_web()
+        self.assertEqual(errors, [])
+        address, header, stopped, keep_open = lines
+        self.assertTrue(address == f"Open http://127.0.0.1:8765/#t={account_key}")
+        self.assertIn("page's header lists the other desks", header)
+        self.assertIn("hansa serve is not running", stopped)
+        self.assertIn("Keep this window open", keep_open)
+
+    def test_web_uses_the_running_servers_account_key_and_list_with_a_different_state_home(self):
+        server_env = {"XDG_STATE_HOME": str(self.tmp / "server-state")}
+        with unittest.mock.patch.dict(os.environ, server_env):
+            account_key = account_web_token()
+            self.assertEqual(up.list_desk(self.desk), "")
+            self.assertEqual(up.list_desk(cli.init_desk(self.tmp / "second")), "")
+        write_json(self.desk.state_dir / "serve-start.json", {"env": server_env})
+        write_json(self.desk.state_dir / "serve-code", {"pid": 123, "page_prefix_version": 1})
+        with unittest.mock.patch.object(cli, "server_state", return_value={"state": "up", "pid": 123}):
+            lines, errors = self.printed_web()
+        address, header, keep_open = lines
+        self.assertTrue(address == f"Open http://127.0.0.1:8765/#t={account_key}")
+        self.assertIn("page's header lists the other desks", header)
+        self.assertIn("Keep this window open", keep_open)
+        self.assertEqual(errors, [])
+        self.assertFalse(account_web_token_file().exists())
 
     def test_the_web_command_ends_when_its_connection_does(self):
         # run over ssh to keep a tunnel to the page open; a closed window or a laptop gone to sleep

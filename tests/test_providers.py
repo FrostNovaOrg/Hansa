@@ -343,6 +343,44 @@ class ProviderTest(DeskCase):
             self.assertIn("[key of the account's page]", text)
             self.assertNotIn(key, text)
 
+    def test_the_servers_account_page_key_is_redacted_with_a_different_state_home(self):
+        from hansa.desk import account_web_token
+        current_key = account_web_token()
+        server_env = {"XDG_STATE_HOME": str(self.tmp / "server-state")}
+        with unittest.mock.patch.dict(os.environ, server_env):
+            server_key = account_web_token()
+        write_json(self.desk.state_dir / "serve-start.json", {"env": server_env})
+        tid = self.desk.new_task("Read the report", state="done")
+        (self.desk.tasks_dir / tid / "result.md").write_text(f"Account keys: {current_key} and {server_key}\n")
+        shown = self.hansa("show", tid)
+        self.assertIn("[key of the account's page]", shown)
+        self.assertIn("[key of the server's account page]", shown)
+        self.assertNotIn(current_key, shown)
+        self.assertNotIn(server_key, shown)
+
+    def test_the_recorded_account_page_key_is_read_only_from_a_regular_valid_file(self):
+        from hansa.desk import account_web_token_file
+        server_env = {"XDG_STATE_HOME": str(self.tmp / "server-state")}
+        write_json(self.desk.state_dir / "serve-start.json", {"env": server_env})
+        with unittest.mock.patch.dict(os.environ, server_env):
+            path = account_web_token_file()
+        path.parent.mkdir(parents=True)
+        token = "v2_" + "A" * 43
+        path.write_text(token)
+        path.chmod(0o644)
+        self.assertIn(token, self.desk.keys().values())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+        target = path.with_name("linked-key")
+        path.rename(target)
+        path.symlink_to(target)
+        self.assertNotIn(token, self.desk.keys().values())
+        self.assertTrue(path.is_symlink())
+        path.unlink()
+        path.write_text("old-format")
+        self.assertNotIn("old-format", self.desk.keys().values())
+        self.assertEqual(path.read_text(), "old-format")
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["account-web-token", "linked-key"])
+
     def test_retry_of_a_change_holding_a_known_key_requires_fresh(self):
         key = "sk-retry-example-0123456789"
         s = self.desk.settings()

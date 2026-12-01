@@ -28,7 +28,8 @@ from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model
                    LANE_FIELD_SPECS, LANE_MERGE_BATCH, TARGET_FIELD_SPECS, WATCH_TIMEOUT_MIN,
                    lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
-                   PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, desks_file, work_lane_problem, write_text, mkdir_private)
+                   PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, desks_file, work_lane_problem, write_text, mkdir_private,
+                   account_web_token, listed_desks, server_desks_file)
 from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO_SUBMODULES,
                   HOLDING_VERDICTS, repo_gone_text, VERIFY_END, VERIFY_TASK, Dispatcher, blocked_held, blocked_line, blocked_next, branch_holds, busy_lanes, check_provider, close_verification, conflict_advice,
                   conflict_places, conflicted_files, finish_merge_check, rounds_of, git, identity_env, keys_in_change, lane_holder,
@@ -456,15 +457,9 @@ def desk_read_denials(desk: Desk, state_paths=None) -> list:
 def account_state_paths(desk: Desk) -> list:
     """The state folder now and the server's, when the coordinator starts in a different environment."""
     paths = [os.path.abspath(desks_file().parent)]
-    if not account.desk_account(desk.root):  # for root on another account's desk, its own hansa reads its record
-        record = desk.state_dir / "serve-start.json"
-        try:
-            start = read_json(record) if record.is_file() else None
-        except (OSError, UnicodeError):
-            start = None
-        env = start.get("env") if isinstance(start, dict) else None
-        if isinstance(env, dict) and isinstance(env.get("XDG_STATE_HOME", ""), str):
-            paths.append(os.path.abspath(desks_file(env=env).parent))
+    recorded = server_desks_file(desk)
+    if recorded is not None:
+        paths.append(os.path.abspath(recorded.parent))
     return list(dict.fromkeys(paths))
 
 
@@ -2583,11 +2578,28 @@ def cmd_web(a):
                          f"{shlex.quote(str(me))} --desk {shlex.quote(str(desk.root))} web; on this machine, hansa web. "
                          + see_more("session-identity"))
     # The key goes after #: a browser sends the fragment to no server, so no proxy on the way records it.
-    held = None if a.port else views.held_port(desk, server_state(desk))
+    server = server_state(desk)
+    held = None if a.port else views.held_port(desk, server)
     if held:  # the address would hand the key to whatever holds that port
         raise SystemExit(f"hansa: nothing was printed, as {views.page_held_text(held)}, then run hansa web again")
-    print(f"Open http://127.0.0.1:{a.port or web_port(desk)}/#t={desk.web_token()}", flush=True)
-    if server_state(desk)["state"] == "gone":
+    running = server["state"] != "gone"
+    code = None
+    if running:
+        try:
+            code = read_json(desk.state_dir / "serve-code")
+        except (OSError, UnicodeError):
+            pass
+    older = running and not views.supports_page_prefix(code, server["pid"])
+    listed = server_desks_file(desk) if running and not older else None
+    account_key = None if older else account_web_token(command="web", listed=listed)
+    print(f"Open http://127.0.0.1:{a.port or web_port(desk)}/#t={account_key or desk.web_token()}", flush=True)
+    if older:
+        print("This desk's server was started by an older hansa and takes only its own page key. "
+              "Stop it and restart it with hansa up, then hansa web gives one address for all the account's desks.",
+              flush=True)
+    elif account_key and len(listed_desks(include_missing=True, listed=listed)) >= 2:
+        print("The page's header lists the other desks.", flush=True)
+    if not running:
         print("hansa serve is not running, so the page will not open until it is: start it with "
               + notify._up_hint(desk, str(Path.cwd())), flush=True)
     print("Keep this window open while you use the page; close it or press Ctrl+C when you are done.", flush=True)

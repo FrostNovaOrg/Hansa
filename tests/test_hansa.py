@@ -2615,6 +2615,7 @@ class UpTest(unittest.TestCase):
 
     def test_serve_with_its_recorded_port_held_runs_tasks_without_the_page_and_says_so(self):
         from hansa import alert, up
+        from hansa.desk import account_web_token
         write_json(self.desk.settings_path, {"alert": {"command": "cat >/dev/null"}})
         (self.desk.state_dir / "web-port").write_text("9123")
         (self.desk.state_dir / "web-host").write_text("127.0.0.1")
@@ -2644,12 +2645,17 @@ class UpTest(unittest.TestCase):
         self.assertIn("port 9123", held[0]["text"])
         self.assertEqual(held[0]["level"], "urgent")
         # hansa web prints no address with the key, which would go to whatever holds 9123
+        keys = (self.desk.web_token(), account_web_token())
         with unittest.mock.patch.object(cli, "server_state", return_value=me), \
                 unittest.mock.patch.object(cli.os, "read", return_value=b""), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err, \
                 self.assertRaises(SystemExit) as e:
-            printed = self.say("web")
+            main(["--desk", str(self.desk.root), "web"])
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
         self.assertIn("nothing was printed", str(e.exception.code))
-        self.assertNotIn(self.desk.web_token(), str(e.exception.code))
+        self.assertNotIn("#t=", str(e.exception.code))
+        for key in keys:
+            self.assertNotIn(key, str(e.exception.code))
         # hansa up says it too
         write_json(self.desk.state_dir / "web-held", {"port": 9123, "pid": 123})
         self.record()
