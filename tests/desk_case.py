@@ -4894,9 +4894,26 @@ else if (ask === "token-refused") (async () => {
     status:ids["#tab-status"].textContent, links:headerLinks(), gets, after:apiGets.length}));
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
 else if (ask === "desk-chooser") (async () => {
-  // The account's desks in the header (given["/api/desks"]): what the header and its menu show, then (given.choose)
-  // what choosing a desk does, then whether a failed refresh a minute later changes the header.
+  // Follow the desk list's requests, or exercise its menu and a failed refresh.
   const run = code => vm.runInContext(code, ctx), flush = async () => { for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r)); };
+  await flush();
+  if (given.watchDeskPolls) {
+    const count = () => apiGets.filter(path => path === "/api/desks").length;
+    const setHidden = hidden => {
+      document.hidden = hidden;
+      for (const handler of windowEvents.visibilitychange || []) handler();
+    };
+    const counts = {onLoad:count()};
+    await advance(59999); counts.beforeMinute = count();
+    await advance(1); counts.firstMinute = count();
+    await advance(60000); counts.secondMinute = count();
+    setHidden(true); counts.onHide = count();
+    await advance(120000); counts.whileHidden = count();
+    setHidden(false); await flush(); counts.onReturn = count();
+    await advance(60000); counts.minuteAfterReturn = count();
+    console.log(JSON.stringify(counts));
+    return;
+  }
   const text = el => el.textContent.replace(/\s+/g, " ").trim();
   const snapshot = () => {
     const label = ids["#title"].kids.at(-1), toggle = descendants(label, "button")[0];
@@ -4905,19 +4922,28 @@ else if (ask === "desk-chooser") (async () => {
       toggle:toggle ? {label:toggle.attrs["aria-label"], expanded:toggle.attrs["aria-expanded"], controls:toggle.attrs["aria-controls"],
         mark:mark && !mark.hidden ? mark.textContent : null, markHidden:mark?.attrs["aria-hidden"] ?? null} : null,
       menuHidden:ids["#desk-menu"].hidden,
+      status:{summary:text(ids["#state-text"]), tone:ids["#state"].className,
+        details:text(ids["#state-list"]), noticeHidden:ids["#status-connection"].hidden},
       rows:descendants(ids["#desk-menu"], "li").map(li => { const row = li.kids[0];
         return {tag:row.tag, desk:row.attrs["data-desk"], current:row.attrs["aria-current"] ?? null,
           disabled:row.attrs["aria-disabled"] ?? null, text:text(row), href:row.attrs.href ?? null}; })};
   };
-  await flush();
   const out = {loaded:snapshot()};
   const toggle = descendants(ids["#title"], "button")[0];
   if (toggle) {
-    const asked = apiGets.filter(p => p.endsWith("api/desks")).length;
+    const count = () => apiGets.filter(p => p.endsWith("api/desks")).length;
+    const asked = count();
     toggle.focus(); toggle.click(); await flush();
-    out.open = snapshot(); out.askedOnOpen = apiGets.filter(p => p.endsWith("api/desks")).length - asked;
+    out.open = snapshot(); out.askedOnOpen = count() - asked;
     for (const handler of windowEvents.keydown || []) handler({key:"Escape", preventDefault() {}});
     out.escaped = {expanded:toggle.attrs["aria-expanded"], menuHidden:ids["#desk-menu"].hidden, focused:document.activeElement === toggle};
+    if (given.rejectDeskRefresh) {
+      const before = count();
+      serverGone = true;
+      toggle.click(); await flush();
+      console.log(JSON.stringify({open:out.open, afterRejection:snapshot(), askedOnReopen:count() - before}));
+      return;
+    }
     toggle.click(); await flush();
     if (given.choose) {
       const row = descendants(ids["#desk-menu"], "button").find(el => el.attrs["data-desk"] === given.choose)
