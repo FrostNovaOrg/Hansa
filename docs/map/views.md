@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-What commands and the page show. `hansa/views.py` builds page and `desks` data, formats `status`, `show`, `explain` (not `history`: `hansa/history.py::text`), `diff`, `desks`, `ask`, `lane try` and `cost`, and shares helpers with `merge`, `wait` and [notify](notify.md). `hansa/page_messages.py` decodes English to `{code, values, text}` for Chinese and words release failures directly (`hansa/page_messages.py::release_problem_zh`). Layout is [page](page.md)'s, cost [records](records.md)'s, waits [run](run.md)'s (`hansa/run.py::waiting_detail`).
+`views` builds page data, formats `status`, `show`, `explain`, `diff`, `desks`, `ask`, `lane try` and `cost`, and shares helpers with `merge`, `wait` and [notify](notify.md). `hansa/history.py::text` formats `history`. `page_messages` decodes English to `{code, values, text}` for Chinese and words release failures directly in `hansa/page_messages.py::release_problem_zh`. See [page](page.md) for layout, [records](records.md) for cost and [run](run.md) for waits.
 
 ## Where a change starts
 
@@ -27,11 +27,11 @@ What commands and the page show. `hansa/views.py` builds page and `desks` data, 
 
 ## Data
 
-`hansa/views.py::ready_news` is the only writer. It updates `told_ready` in `asks.json` under the desk lock via `hansa/desk.py::Desk.ready_news` and logs `ask_ready`. `hansa/views.py::desk_page` shares eligibility rules between `desks` and forwarded reads, using server and page records and `web-token` metadata. Collisions use only paths from `hansa/views.py::listed_desk_ids`. `hansa/views.py::timeline_events` caches starts in `_TIMELINE_BOUNDARIES`.
+Views read desk, task and lane files, `notes/PROJECT.md`, `hansa/agents`, `events.jsonl`, page and server records, the desk list and Git. Only `hansa/views.py::ready_news` writes. It updates `told_ready` in `asks.json` under lock via `hansa/desk.py::Desk.ready_news` and logs `ask_ready`. `hansa/views.py::desk_page` checks the server and page records, including `page_prefix_version`, for listing and forwarding. Both use `hansa/desk.py::Desk.read_web_token`, which rejects links and invalid keys without writing. Collisions use `hansa/views.py::listed_desk_ids`. `hansa/views.py::timeline_events` caches starts in `_TIMELINE_BOUNDARIES`.
 
 ## Dependencies
 
-At load `hansa/views.py` imports `desk`, `run`, `release`, `notify`, `up`, `alert`, `alert_push`, `cost`, `goals`, `gaps`, `history`, `pictures`, `plugin`, `disk`, `memory`, `states`, `account` and the package (`alert`, `desk`, `notify`, `plugin`, `up` import it in functions; `cli`, `menu`, `web` at load), and `page_messages` in functions. `hansa/page_messages.py` imports no hansa module at load, reaches `alert`, `desk`, `disk`, `memory`, `rests`, `run` in functions, and is imported in functions by `views`, `desk`, `run`, `release`.
+`views` imports `desk`, `run`, `release`, `notify`, `up`, `alert`, `alert_push`, `cost`, `goals`, `gaps`, `history`, `pictures`, `plugin`, `disk`, `memory`, `states`, `account` and the package at load. `cli`, `menu` and `web` import `views` at load. `views`, `desk`, `run` and `release` import `page_messages` in functions. It reaches `alert`, `desk`, `disk`, `memory`, `rests` and `run` in functions.
 
 ## Traps
 

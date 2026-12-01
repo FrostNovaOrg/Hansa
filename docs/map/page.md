@@ -2,62 +2,65 @@
 
 ## Responsibility
 
-`hansa/web.py` serves `hansa/ui.html` publicly. API requests take the desk or account bearer token. POST also needs `X-Hansa`. With `settings_from_outside` off, outside requests can read, answer or stop releases, and pause or resume. `--host outside:ADDRESS` is read-only. `/d/<id>` redirects to `/d/<id>/` for the target's public shell. Prefixed API reads require the account key. The front passes its outside verdict, reads the target key without writing and refuses prefixed POST before reading its body.
+The HTML shell is public, including at `/d/<id>/`. GET `/d/<id>` redirects to the slash. API calls take a desk or account key. Prefixed API calls require the account key. POST also needs `X-Hansa: 1`. For a prefixed POST the front checks auth, bind, target eligibility and the 1 MiB limit before reading the body. It sends its outside verdict in `Via` and uses the target's private key. The target applies its own `settings_from_outside` switch. A `--host outside:ADDRESS` bind beyond loopback is read-only.
 
 ## Data
 
-Saves use [desk](desk.md), `alert_push`, `rests` and [release](release.md). A settings save creates missing lane `brief.md` files. `hansa/web.py::start_web` loads both bearer tokens once. Language uses shared local storage. Non-root paths prefix session keys for token, tab, settings section and cost period.
+Saves use [desk](desk.md), `alert_push`, `rests` and [release](release.md). Alert tests, push tests and Ping use `hansa/alert.py::test`, `hansa/alert_push.py::test` and `hansa/run.py::check_provider`. Settings save creates missing lane `brief.md` files. `hansa/web.py::start_web` loads both keys once. Local storage shares language. Session keys for token, tab, settings section and cost period use the page path.
+
+Forwarding allows 30 seconds from connect through the reply body. Ping gets 95 seconds for a 90-second check, the alert test 40 for a 30-second command plus 5 for cleanup, and the push test 35 for a 30-second push. The alert test runs its command and push channels in parallel. The front sends each POST once and buffers its reply. For POST, `not_reached` reports a failed connect or send. `no_reply` means the change may have happened and the reply did not complete. GET streams and closes on interruption after the reply starts.
 
 ## Dependencies
 
-`hansa/web.py` imports `desk`, `run`, `views`, `alert`, `cost`, `goals`, `gaps`, `notes`, `history`, `pictures`, `release` and `disk` at load, and `alert_push`, `alert_services` and `rests` in handlers. `cli` and `views` import it in functions. The server reads `hansa/ui.html` as a file.
+`web` imports `desk`, `run`, `views`, `alert`, `cost`, `goals`, `gaps`, `notes`, `history`, `pictures`, `release` and `disk` at load. Handlers import `alert_push`, `alert_services` and `rests`. `cli` and `views` import `web` in functions.
 
 ## Where a change starts
 
-- an API route or a new one: `hansa/web.py::_get` or `hansa/web.py::do_POST`, and `hansa/ui.html::api`
-- forwarding a desk read: `hansa/web.py::_desk_get`, `hansa/web.py::_forward_read`, `hansa/views.py::desk_page`, `hansa/desk.py::Desk.read_web_token`
-- what a request from outside may do: `hansa/web.py::OUTSIDE_OPEN_POSTS`, `hansa/web.py::from_outside`
-- `hansa serve --host` and the page that only shows: `hansa/cli.py::serve_host`, `hansa/web.py::WIDE_READ_ONLY`
-- when the server records page prefix support: `hansa/cli.py::cmd_serve`, after binding and writing the page's host and port
-- the page's words in either language: `hansa/ui.html::T`
-- hansa's own sentences in Chinese: `hansa/ui.html::serverMessagesZh`, `hansa/page_messages.py::describe` (or another maker: `message`, `annotate`, `status`)
+- API routes in `hansa/web.py::_get`, `hansa/web.py::do_POST` and `hansa/ui.html::api`
+- Desk forwarding in `hansa/web.py::_desk_request`, `hansa/web.py::_forward_desk`, `hansa/web.py::_desk_forward_timeout` and `hansa/views.py::desk_page`
+- Outside requests in `hansa/web.py::OUTSIDE_OPEN_POSTS` and `hansa/web.py::from_outside`
+- Read-only `--host` in `hansa/cli.py::serve_host` and `hansa/web.py::WIDE_READ_ONLY`
+- Prefix support is recorded after binding in `hansa/cli.py::cmd_serve`
+- Page words in `hansa/ui.html::T`
+- Chinese replies in `hansa/ui.html::serverMessagesZh` and `hansa/page_messages.py::describe`, `message`, `annotate` or `status`
 - a tab or which one opens: `hansa/ui.html::TABS`, `hansa/ui.html::show`
 - Status or the header's summary: `hansa/ui.html::renderStatus`, `hansa/views.py::status`
 - the task panel or pictures: `hansa/ui.html::openTask`, `hansa/views.py::task_page`
 - Status's events: `hansa/ui.html::eventList`, `hansa/web.py::_events`
-- a release's answer or Stop: `hansa/ui.html::releaseBlock`, `hansa/release.py::answer`; Stop: `hansa/ui.html::releaseStop`, `hansa/release.py::stop_release`
+- Release answers in `hansa/ui.html::releaseBlock` and `hansa/release.py::answer`. Stop uses `hansa/ui.html::releaseStop` and `hansa/release.py::stop_release`.
 - pause and resume: `hansa/ui.html::loadDispatch`, `hansa/desk.py::pause`
 - a settings field or the save: `hansa/ui.html::renderSettings`, `hansa/web.py::_save_settings`
 - a refused save's words: `hansa/ui.html::settingsReplyProblems`
 - a provider's card, models or key: `hansa/ui.html::providerCard`, `hansa/desk.py::write_key`
-- Ping: `hansa/ui.html::checkButton`, `hansa/run.py::check_provider`; a confirmed top-up: `hansa/ui.html::topUpProvider`, `hansa/web.py::_top_up_provider`
+- Ping in `hansa/ui.html::checkButton`. Top-up uses `hansa/ui.html::topUpProvider` and `hansa/web.py::_top_up_provider`.
 - the alert test and push addresses: `hansa/ui.html::alertSection`, `hansa/web.py::_push_test`
 - release approvals or forbidden words: `hansa/ui.html::releaseTicks`, `hansa/ui.html::forbiddenWordsField`
 - the settings history: `hansa/ui.html::loadHistory`, `hansa/history.py::read`
-- Goals, Notes, Known gaps, To-dos or All tasks: `hansa/ui.html::loadGoals` and each tab's `load` after it, `hansa/web.py::_get`
-- Work and cost, its timeline or CSV: `hansa/ui.html::loadCost`, `hansa/cost.py::report`
+- Goals through All tasks in `hansa/ui.html::loadGoals` and following tab loaders
+- Work and cost in `hansa/ui.html::loadCost` and `hansa/cost.py::report`
 
 ## Traps
 
-- Every string needs an English and a Chinese entry in `T`; `tests/test_page.py` renders both, and `tests/test_docs.py`'s vocabulary tests hold state, code and verdict words to hansa's.
-- A new POST route is refused from outside unless it joins `OUTSIDE_OPEN_POSTS` (a safety decision) or the principal turns on `settings_from_outside`; the page locks its buttons by `hansa/ui.html::readOutsideRule`.
-- The settings answer says whether a key or push secret is set and shows a push address hidden, never their values; keep secrets out of API answers.
-- Before a release whose changes touch the page, start the workflow by hand so it runs on macOS too ([CONTRIBUTING](../../CONTRIBUTING.md#what-githubs-checks-run)).
+- `T` entries need English and Chinese. `tests/test_page.py` renders both and `tests/test_docs.py` checks vocabulary.
+- From outside, only release answer and stop, pause and resume are open with the target's switch off. `hansa/ui.html::readOutsideRule` locks controls.
+- The front keeps POST bodies in memory. Large settings forms or pause reasons can exceed its limit.
+- Settings replies show key and push secret presence and mask push addresses.
+- Run the macOS workflow before releasing page changes. [CONTRIBUTING](../../CONTRIBUTING.md#what-githubs-checks-run)
 
 ## Parts of the file
 
-- `head` to `main`: the document, styles, header controls and tab containers.
-- `pathname` to `T`: directory, choices, token, tabs and translations.
-- `EFFORTS` to `headerMenuButton`: elements, the API call, tab switching, the header's summary and menus.
-- `taskStepTime` to `clearLine`: the task panel, pictures, hansa's sentences in Chinese, waiting reasons, events, the coordinator's mod and daily-clear lines.
-- `FLOW_STEPS` to `checkButton`: the Status tab (strip, lanes, polling, render, waiting to-dos and top-ups, releases, Ping), and Work and cost's timeline.
-- `S` to `pick`: settings state, the outside rule, push drafts, refused-save words, pause and resume, load, save, keys, top-ups, form controls, forbidden words, lane fields.
-- `alertSection` to `settingsNameProblem`: the alert command, push addresses, coordinator alert minutes, release-target approvals, name checks.
-- `MODEL_DRAFTS` to `renderSettings`: provider cards, model rows, adapter kinds and fields, the Settings tab.
-- `historyFold` to `loadHistory`: the settings history, polled on its own.
-- `goalsRows` to `loadTasks`: the Goals, Notes, Known gaps, To-dos and All tasks tabs.
-- `savedCostPeriod` to `exportCsv`: the Work and cost tab: calendar, charts, CSV export.
-- `deskCaption` to the `visibilitychange` handler: wiring the header, opening the kept tab, and on return to the tab reloading the settings history and Status or Goals.
+- `head` to `main` contains the layout, styles and header.
+- `pathname` to `T` handles path, token, tabs and translations.
+- `EFFORTS` to `headerMenuButton` handles elements, API calls, tabs and header menus.
+- `taskStepTime` to `clearLine` builds task details, pictures, translations, events and coordinator lines.
+- `FLOW_STEPS` to `checkButton` builds Status and the Work and cost timeline.
+- `S` to `pick` handles settings forms and drafts, outside restrictions, saves, keys, top-ups, pause and resume.
+- `alertSection` to `settingsNameProblem` handles alert channels, coordinator minutes, release approvals and name checks.
+- `MODEL_DRAFTS` to `renderSettings` builds providers, models and the Settings tab.
+- `historyFold` to `loadHistory` polls settings history.
+- `goalsRows` to `loadTasks` builds Goals, Notes, Known gaps, To-dos and All tasks.
+- `savedCostPeriod` to `exportCsv` handles the cost calendar, charts and CSV.
+- `deskCaption` to `visibilitychange` wires the header and restores or reloads the tab.
 
 ## Documentation
 

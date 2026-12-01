@@ -1711,6 +1711,8 @@ class AlertTextTest(unittest.TestCase):
 
 
 class DesksTest(unittest.TestCase):
+    PAGE_KEY = "v2_" + "A" * 43
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -1748,7 +1750,7 @@ class DesksTest(unittest.TestCase):
         (desk.state_dir / "web-port").write_text("8765")
         (desk.state_dir / "web-host").write_text("127.0.0.1")
         token = desk.state_dir / "web-token"
-        token.write_text("private-page-key")
+        token.write_text(self.PAGE_KEY)
         token.chmod(0o600)
         write_json(desk.state_dir / "serve-code", {"pid": 123, "build": "server-version", "page_prefix_version": 1})
         return desk
@@ -1759,18 +1761,11 @@ class DesksTest(unittest.TestCase):
     def page_rows(self, *, running=True):
         before = self.snapshot()
         server = {"state": "up", "pid": 123} if running else {"state": "gone", "pid": None}
-        opener = Path.open
-
-        def open_without_token(path, *args, **kwargs):
-            self.assertNotEqual(path.name, "web-token", "the listing must use only the token's metadata")
-            return opener(path, *args, **kwargs)
-
         with unittest.mock.patch.object(views, "server_state", return_value=server), \
-                unittest.mock.patch.object(Path, "open", open_without_token), \
                 unittest.mock.patch.object(Desk, "web_token", side_effect=AssertionError("private token")):
             raw = self.say("--json")
         self.assertEqual(self.snapshot(), before)
-        self.assertNotIn("private-page-key", raw)
+        self.assertNotIn(self.PAGE_KEY, raw)
         result = json.loads(raw)
         self.assertEqual(result["problem"], "")
         return result["desks"]
@@ -1818,16 +1813,16 @@ class DesksTest(unittest.TestCase):
         desk = self.desk_with_page()
         self.list_desks(desk)
         token = desk.state_dir / "web-token"
-        real_stat = Path.stat
+        for foreign, operation in ((desk.root, "stat"), (token, "lstat")):
+            real_stat = getattr(Path, operation)
 
-        for foreign in (desk.root, token):
             def foreign_owner(path, *args, **kwargs):
                 info = real_stat(path, *args, **kwargs)
                 if path == foreign:
                     return types.SimpleNamespace(st_uid=info.st_uid + 1, st_mode=info.st_mode)
                 return info
 
-            with self.subTest(foreign=foreign), unittest.mock.patch.object(Path, "stat", foreign_owner):
+            with self.subTest(foreign=foreign), unittest.mock.patch.object(Path, operation, foreign_owner):
                 row, = self.page_rows()
                 self.assertEqual(row["pass"], {"ok": False, "why": "not_ours"})
         for mode in (0o640, 0o604):
@@ -1835,6 +1830,10 @@ class DesksTest(unittest.TestCase):
                 token.chmod(mode)
                 row, = self.page_rows()
                 self.assertEqual(row["pass"], {"ok": False, "why": "not_ours"})
+        token.chmod(0o600)
+        token.write_text("malformed-key")
+        row, = self.page_rows()
+        self.assertEqual(row["pass"], {"ok": False, "why": "not_ours"})
         token.unlink()
         row, = self.page_rows()
         self.assertEqual(row["pass"], {"ok": False, "why": "not_ours"})
@@ -18826,7 +18825,7 @@ from tests.test_sandbox import SandboxTest  # noqa: E402 - the sandbox and what 
 from tests.test_lanes import LaneTest  # noqa: E402 - lanes and lane tries, split out of DeskTest
 from tests.test_server import ServerTest  # noqa: E402 - the server, status, waits and floors, split out of DeskTest
 from tests.test_page import PageTest  # noqa: E402 - the page, split out of DeskTest
-from tests.test_page import ForwardedReadTest  # noqa: E402 - forwarding desk reads between page servers
+from tests.test_page import ForwardedDeskRequestTest  # noqa: E402 - forwarding requests between desk pages
 from tests.test_page import PageChineseWordsTest  # noqa: E402 - the page's Chinese words, read from the file
 from tests.test_antigravity_page import AntigravityPageTest  # noqa: E402 - kind antigravity on the page and in messages
 from tests.test_notify import NotifyTest  # noqa: E402 - the coordinator's session, notifying and posts, split out of DeskTest

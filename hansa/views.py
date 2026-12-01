@@ -9,13 +9,12 @@ import json
 import os
 import re
 import shlex
-import stat
 import statistics
 import sys
 import time
 from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NamedTuple
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
@@ -1102,7 +1101,7 @@ def listed_desk_ids() -> list[tuple[Path, str | None]]:
     return paths
 
 
-def _desk_pass_problem(desk: Desk, server: dict, host: str, served: bool, code: dict, same_id: bool) -> str:
+def _desk_pass_problem(desk: Desk, server: dict, host: str, served: bool, code: dict) -> str:
     """The first reason this desk's page is ineligible for request passing."""
     from .web import loopback
     if server["state"] == "gone":
@@ -1116,29 +1115,26 @@ def _desk_pass_problem(desk: Desk, server: dict, host: str, served: bool, code: 
     prefix_version = code.get("page_prefix_version")
     if code.get("pid", 0) != server["pid"] or type(prefix_version) is not int or prefix_version < 1:
         return "old"
-    uid = account.uid()
     try:
-        if desk.root.stat().st_uid != uid:
-            return "not_ours"
-        token = (desk.state_dir / "web-token").stat()
+        owned = desk.root.stat().st_uid == account.uid()
     except OSError:
-        return "not_ours"
-    if token.st_uid != uid or not stat.S_ISREG(token.st_mode) or token.st_mode & 0o077:
-        return "not_ours"
-    return "same_id" if same_id else ""
+        owned = False
+    return "" if owned else "not_ours"
 
 
-class DeskPage(NamedTuple):
+@dataclass(frozen=True)
+class DeskPage:
     server: str
     host: str
     port: int
     served: bool
     version: str | None
     problem: str
+    token: str = field(repr=False)
 
 
 def desk_page(desk: Desk, *, same_id: bool) -> DeskPage:
-    """Read the recorded page address and its first eligibility problem, using only this desk's server records."""
+    """Check eligibility using server records and the same private key the front will send."""
     server = server_state(desk)
     host, port = web_address(desk, strict=True)
     # Before the first bound page, the default port may be another desk's.
@@ -1148,8 +1144,18 @@ def desk_page(desk: Desk, *, same_id: bool) -> DeskPage:
     if type(code.get("pid", 0)) is not int or not isinstance(code.get("build", ""), str):
         raise DeskRecordError(code_path)
     version = code.get("build") if server["state"] != "gone" and code.get("pid") == server["pid"] else None
-    return DeskPage(server["state"], host, port, served, version,
-                    _desk_pass_problem(desk, server, host, served, code, same_id))
+    problem = _desk_pass_problem(desk, server, host, served, code)
+    token = ""
+    if not problem:
+        try:
+            token = desk.read_web_token()
+        except OSError:
+            pass
+        if not token:
+            problem = "not_ours"
+        elif same_id:
+            problem, token = "same_id", ""
+    return DeskPage(server["state"], host, port, served, version, problem, token)
 
 
 def desks() -> dict:

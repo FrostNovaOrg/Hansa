@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -3308,7 +3309,7 @@ class PageTest(DeskCase):
                 self.assertEqual((self.desk.asks_path.read_bytes(), self.desk.events_path.read_bytes()), before)
 
 
-class ForwardedReadTest(DeskCase):
+class ForwardedDeskRequestTest(DeskCase):
     PASSED_HEADERS = {
         "Content-Type", "Content-Encoding", "Content-Length", "Vary", "ETag", "Cache-Control",
         "X-Content-Type-Options", "Content-Security-Policy", "Content-Disposition", "Referrer-Policy", "X-Hansa-Serve",
@@ -3359,6 +3360,32 @@ class ForwardedReadTest(DeskCase):
 
     def request(self, path, **kwargs):
         with self.response(self.exchange(path, **kwargs)) as response:
+            return response.status, response.read(), dict(response.getheaders())
+
+    def post(self, path, *, data=b"{}", headers=None, handler=None):
+        return self.request(path, method="POST", data=data, handler=handler, headers={
+            **self.auth, "X-Hansa": "1", "Content-Length": str(len(data)), **(headers or {})})
+
+    def forward(self, method, route, *, headers=None, handler=None):
+        send = self.post if method == "POST" else self.request
+        return send(self.path + route, headers={**self.auth, **(headers or {})}, handler=handler)
+
+    def unread_post(self, path, *, headers=None, handler=None):
+        def no_body_reads(data):
+            wire = ForwardedDeskRequestTest.Wire(data)
+            wire.input.read = unittest.mock.Mock(side_effect=AssertionError("reads a refused POST's body"))
+            return wire
+
+        following = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        with unittest.mock.patch.object(self, "Wire", side_effect=no_body_reads):
+            reply = self.exchange(path, method="POST", data=following, handler=handler, headers={
+                **self.auth, "X-Hansa": "1", "Content-Length": str(len(following)), "Expect": "100-continue",
+                **(headers or {})})
+        self.assertEqual(reply.count(b"HTTP/1.1 "), 1)
+        self.assertNotIn(b"100 Continue", reply)
+        with self.response(reply) as response:
+            self.assertEqual(response.getheader("Connection"), "close")
+            self.assertEqual(response.getheader("X-Hansa-Serve"), "1")
             return response.status, response.read(), dict(response.getheaders())
 
     def fake_reply(self, body=b"target reply", *, status=200, headers=None):
@@ -3522,7 +3549,7 @@ class ForwardedReadTest(DeskCase):
             connect.assert_called_once_with("127.0.0.1", 8766, timeout=2)
             conn = connect.return_value
             conn.connect.assert_called_once_with()
-            conn.sock.settimeout.assert_called_once_with(30)
+            conn.sock.settimeout.assert_called_once_with(None)
             conn.putrequest.assert_called_once_with("GET", "/api/picture?task=t0001&n=0&extra=%2F+",
                                                     skip_host=True, skip_accept_encoding=True)
             self.assertEqual(dict(call.args for call in conn.putheader.call_args_list), {
@@ -3532,35 +3559,97 @@ class ForwardedReadTest(DeskCase):
             conn.endheaders.assert_called_once_with()
             conn.close.assert_called_once_with()
 
-    def test_desk_post_refuses_before_reading_or_inviting_the_body_and_closes(self):
-        def no_body_reads(data):
-            wire = ForwardedReadTest.Wire(data)
-            wire.input.read = unittest.mock.Mock(side_effect=AssertionError("reads a forwarded POST's body"))
-            return wire
-
-        with self.fake_reply() as connect:
-            following = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
-            headers = {"Content-Length": str(len(following)), "Expect": "100-continue"}
-            for credentials in (self.auth, {"Authorization": "Bearer " + self.desk.web_token()}):
-                for origin in ("127.0.0.1", "0.0.0.0"):
-                    handler = self.web_handler(self.desk, origin)
-                    with self.subTest(origin=origin, account=credentials == self.auth):
-                        for given, expected in ((credentials, 403), ({"X-Hansa": "1"}, 403),
-                                                ({**credentials, "X-Hansa": "1"}, 200)):
-                            with unittest.mock.patch.object(self, "Wire", side_effect=no_body_reads):
-                                wire = self.exchange(self.path + "/api/pause", method="POST",
-                                                     headers={**headers, **given}, data=following, handler=handler)
-                            self.assertEqual(wire.count(b"HTTP/1.1 "), 1)
-                            self.assertNotIn(b"100 Continue", wire)
-                            with self.response(wire) as response:
-                                self.assertEqual(response.status, expected)
-                                self.assertEqual(response.getheader("Connection"), "close")
-                                self.assertEqual(response.getheader("X-Hansa-Serve"), "1")
-                                if expected == 200:
-                                    self.assertEqual(json.load(response), {"ok": False, "code": "forward_reads_only"})
-            self.assertFalse(self.target.paused())
-            self.assertFalse(self.desk.paused())
+    def test_desk_post_requires_account_key_and_hansa_header_before_reading(self):
+        with self.fake_reply() as connect, \
+                unittest.mock.patch.object(views, "listed_desk_ids", side_effect=AssertionError("unkeyed lookup")):
+            for origin in ("127.0.0.1", "0.0.0.0"):
+                handler = self.web_handler(self.desk, origin)
+                for given in ({"Authorization": None}, {"Authorization": "Bearer " + self.desk.web_token()},
+                              {"Authorization": "Bearer " + self.target_key},
+                              {"X-Hansa": None}, {"X-Hansa": "0"}):
+                    with self.subTest(origin=origin, header=list(given)):
+                        status, body, _ = self.unread_post(self.path + "/api/pause", headers=given, handler=handler)
+                        self.assertEqual((status, json.loads(body)), (403, {"error": "forbidden"}))
             connect.assert_not_called()
+
+    def test_desk_post_wide_front_refuses_before_looking_up_the_target(self):
+        handler = self.web_handler(self.desk, "0.0.0.0")
+        direct = self.post("/api/pause", handler=handler)
+        self.assertEqual(direct[0], 200)
+        self.assertEqual(json.loads(direct[1])["code"], "page_read_only")
+        with self.fake_reply() as connect, \
+                unittest.mock.patch.object(views, "listed_desk_ids", side_effect=AssertionError("wide lookup")):
+            self.assertEqual(self.unread_post("/d/unlisted/d/nested", handler=handler, headers={
+                "Content-Length": "1048577"})[:2], direct[:2])
+            connect.assert_not_called()
+
+    def test_desk_post_checks_target_before_reading_or_bounding_the_body(self):
+        write_json(self.target.state_dir / "serve-code", {"pid": os.getpid()})
+        own = "/d/" + views._desk_id(self.desk.root)
+        with self.fake_reply() as connect:
+            for path, status, code in ((self.path + "/d/another/", 404, None),
+                                       (own + "/api/pause", 409, "self"),
+                                       ("/d/unlisted/api/pause", 404, "no_such_desk"),
+                                       (self.path + "/api/pause", 409, "old")):
+                with self.subTest(code=code):
+                    reply = self.unread_post(path, headers={"Content-Length": "1048577"})
+                    if code:
+                        self.assert_problem(status, code, reply)
+                    else:
+                        self.assertEqual((reply[0], json.loads(reply[1])), (status, {"error": "not found"}))
+            connect.assert_not_called()
+
+    def test_desk_post_rejects_oversize_body_before_reading(self):
+        with self.fake_reply() as connect:
+            for length in ("1048577", "0001048577", "9" * 5000):
+                with self.subTest(digits=len(length)):
+                    self.assert_problem(413, "too_large", self.unread_post(self.path + "/api/pause", headers={
+                        "Content-Length": length}))
+            connect.assert_not_called()
+
+    def test_desk_post_sends_exact_body_once_after_continue(self):
+        body = b"{}".ljust(1024 * 1024)
+        following = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        with self.fake_reply() as connect:
+            raw = self.exchange(self.path + "/api/pause", method="POST", data=body + following, headers={
+                **self.auth, "X-Hansa": "1", "Content-Length": "0001048576", "Expect": "100-continue"})
+            self.assertTrue(raw.startswith(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"))
+            self.assertIn(b"target replyHTTP/1.1 200", raw)
+            connect.assert_called_once()
+            connect.return_value.endheaders.assert_called_once_with(body)
+            self.assertIn(unittest.mock.call("Content-Length", "1048576"), connect.return_value.putheader.call_args_list)
+
+    def test_desk_post_does_not_forward_a_short_request_body(self):
+        with self.fake_reply() as connect:
+            status, body, headers = self.post(self.path + "/api/pause", headers={"Content-Length": "3"})
+            self.assertEqual((status, json.loads(body)["code"], headers["Connection"]), (400, "invalid_length", "close"))
+            connect.assert_not_called()
+
+    def test_desk_post_passes_only_listed_headers_and_uses_the_target_key(self):
+        sent_body = '{ "reason": "换页" }\n'.encode()
+        reply_body = gzip.compress(b'{"ok":true}', mtime=0)
+        passed = {"X-Hansa-Serve": "1", "Content-Length": str(len(reply_body)), "Content-Encoding": "gzip",
+                  "Content-Type": "application/json", "Cache-Control": "no-store", "Vary": "Accept-Encoding"}
+        chosen = {"accept": "application/json", "Accept-Encoding": "gzip", "Accept-Language": "zh",
+                  "Content-Type": "application/json"}
+        incoming = {**chosen, "If-None-Match": 'W/"other"', "Host": "localhost:4321", "Cookie": "browser=private",
+                    "Proxy-Authorization": "Basic browser-proxy-key", "User-Agent": "browser", "Connection": "close",
+                    "Origin": "http://localhost:4321", "Sec-Fetch-Site": "same-origin"}
+        with self.fake_reply(reply_body, status=202, headers={**passed, "Set-Cookie": "target=private",
+                             "Location": "/private", "Connection": "close", "X-Private": "private"}) as connect:
+            self.assertEqual(self.post(self.path + "/api/pause?extra=%2F+", data=sent_body, headers=incoming),
+                             (202, reply_body, passed))
+            conn = connect.return_value
+            conn.putrequest.assert_called_once_with("POST", "/api/pause?extra=%2F+",
+                                                    skip_host=True, skip_accept_encoding=True)
+            self.assertEqual(dict(call.args for call in conn.putheader.call_args_list), {
+                "Host": "127.0.0.1:8766", "Authorization": "Bearer " + self.target_key,
+                **chosen, "X-Hansa": "1", "Content-Length": str(len(sent_body)),
+            })
+            self.assertEqual(conn.putheader.call_count, len(chosen) + 4)
+            conn.endheaders.assert_called_once_with(sent_body)
+            conn.getresponse.assert_called_once_with()
+            conn.close.assert_called_once_with()
 
     def test_desk_forward_marks_outside_only_when_the_front_does(self):
         wide = self.web_handler(self.desk, "0.0.0.0")
@@ -3577,15 +3666,29 @@ class ForwardedReadTest(DeskCase):
             (wide, {"Host": "localhost"}, True),
         )
         for handler, incoming, is_outside in cases:
-            with self.subTest(headers=incoming, outside=is_outside), self.fake_reply() as connect:
-                self.assertEqual(self.request(self.path + "/api/settings", headers={**self.auth, **incoming},
-                                              handler=handler)[0], 200)
-                sent = dict(call.args for call in connect.return_value.putheader.call_args_list)
-                expected = {"Host": "127.0.0.1:8766", "Authorization": "Bearer " + self.target_key}
-                if is_outside:
-                    expected["Via"] = "1.1 hansa"
-                self.assertEqual(sent, expected)
-                self.assertIs(web.from_outside(sent), is_outside)
+            for method in (("GET",) if handler is wide else ("GET", "POST")):
+                with self.subTest(method=method, headers=incoming, outside=is_outside), self.fake_reply() as connect:
+                    self.assertEqual(self.forward(method, "/api/settings", headers=incoming, handler=handler)[0], 200)
+                    sent = dict(call.args for call in connect.return_value.putheader.call_args_list)
+                    expected = {"Host": "127.0.0.1:8766", "Authorization": "Bearer " + self.target_key}
+                    if method == "POST":
+                        expected.update({"X-Hansa": "1", "Content-Length": "2"})
+                    if is_outside:
+                        expected["Via"] = "1.1 hansa"
+                    self.assertEqual(sent, expected)
+                    self.assertIs(web.from_outside(sent), is_outside)
+
+    def test_desk_post_does_not_consult_the_fronts_settings(self):
+        settings = Desk.settings
+
+        def target_only(desk, *args, **kwargs):
+            self.assertNotEqual(desk.root, self.desk.root)
+            return settings(desk, *args, **kwargs)
+
+        with unittest.mock.patch.object(Desk, "settings", target_only), self.fake_reply() as connect:
+            self.assertEqual(self.post(self.path + "/api/settings", headers={"Forwarded": "for=browser"})[:2],
+                             (200, b"target reply"))
+            connect.return_value.endheaders.assert_called_once_with(b"{}")
 
     def test_desk_forward_connects_to_recorded_loopback_and_sends_a_local_host(self):
         for host, header in (("localhost", "localhost:8766"), ("::1", "[::1]:8766"),
@@ -3663,11 +3766,37 @@ class ForwardedReadTest(DeskCase):
                     self.assert_problem(409, "not_ours", self.request(self.path + "/api/status", headers=self.auth))
                 connect.assert_not_called()
 
-    def test_desk_forward_turns_connection_refused_into_not_reached(self):
+    def test_desk_list_and_front_refuse_a_link_to_a_private_key(self):
+        private_key = self.key_file.with_name("real-web-token")
+        self.key_file.rename(private_key)
+        self.key_file.symlink_to(private_key)
+        self.assertEqual(stat.S_IMODE(private_key.stat().st_mode), 0o600)
         with self.fake_reply() as connect:
-            connect.return_value.connect.side_effect = ConnectionRefusedError
-            self.assert_problem(502, "not_reached", self.request(self.path + "/api/status", headers=self.auth))
-            connect.return_value.close.assert_called_once_with()
+            row = next(row for row in views.desks()["desks"] if row["desk"] == str(self.target.root))
+            self.assertEqual(row["pass"], {"ok": False, "why": "not_ours"})
+            self.assertNotIn(self.target_key, repr(row))
+            for method in ("GET", "POST"):
+                self.assert_problem(409, "not_ours", self.forward(method, "/api/settings"))
+            connect.assert_not_called()
+
+    def test_desk_forward_turns_connection_refused_into_not_reached(self):
+        for method in ("GET", "POST"):
+            with self.subTest(method=method), self.fake_reply() as connect:
+                connect.return_value.connect.side_effect = ConnectionRefusedError
+                self.assert_problem(502, "not_reached", self.forward(method, "/api/settings"))
+                connect.assert_called_once()
+                connect.return_value.endheaders.assert_not_called()
+                connect.return_value.close.assert_called_once_with()
+
+    def test_desk_post_failed_send_is_not_reached_and_is_never_retried(self):
+        with self.fake_reply() as connect:
+            conn = connect.return_value
+            conn.endheaders.side_effect = BrokenPipeError
+            self.assert_problem(502, "not_reached", self.post(self.path + "/api/pause"))
+            connect.assert_called_once()
+            conn.endheaders.assert_called_once_with(b"{}")
+            conn.getresponse.assert_not_called()
+            conn.close.assert_called_once_with()
 
     def test_desk_forward_turns_timeout_before_reply_into_not_reached(self):
         for at in ("connect", "getresponse", "body"):
@@ -3685,30 +3814,58 @@ class ForwardedReadTest(DeskCase):
 
     def test_desk_forward_turns_missing_or_wrong_marker_into_not_reached(self):
         for marker in ({}, {"X-Hansa-Serve": "0"}):
-            with self.subTest(marker=marker), self.fake_reply(b"private", status=403, headers={
-                    **marker, "Content-Length": "7", "Set-Cookie": "target=private"}):
-                reply = self.request(self.path + "/api/status", headers=self.auth)
-                self.assert_problem(502, "not_reached", reply)
-                self.assertNotIn(b"private", reply[1])
-                self.assertNotIn("Set-Cookie", reply[2])
+            for method, code in (("GET", "not_reached"), ("POST", "no_reply")):
+                with self.subTest(marker=marker, method=method), self.fake_reply(b"private", status=403, headers={
+                        **marker, "Content-Length": "7", "Set-Cookie": "target=private"}):
+                    reply = self.forward(method, "/api/settings")
+                    self.assert_problem(502, code, reply)
+                    self.assertNotIn(b"private", reply[1])
+                    self.assertNotIn("Set-Cookie", reply[2])
 
     def test_desk_forward_turns_target_401_and_403_into_key_refused(self):
         for code in (401, 403):
-            with self.subTest(status=code), self.fake_reply(b"target auth challenge", status=code, headers={
-                    "X-Hansa-Serve": "1", "WWW-Authenticate": "Basic", "Content-Length": "21"}):
-                reply = self.request(self.path + "/api/status", headers=self.auth)
-                self.assert_problem(502, "key_refused", reply)
-                self.assertNotIn(b"target auth challenge", reply[1])
-                self.assertNotIn("WWW-Authenticate", reply[2])
+            for method in ("GET", "POST"):
+                with self.subTest(status=code, method=method), self.fake_reply(b"target auth challenge", status=code,
+                        headers={"X-Hansa-Serve": "1", "WWW-Authenticate": "Basic", "Content-Length": "21"}):
+                    reply = self.forward(method, "/api/settings")
+                    self.assert_problem(502, "key_refused", reply)
+                    self.assertNotIn(b"target auth challenge", reply[1])
+                    self.assertNotIn("WWW-Authenticate", reply[2])
 
     def test_desk_forward_turns_missing_or_bad_content_length_into_not_reached(self):
         for framing in ({}, {"Content-Length": "7, 7"}, {"Content-Length": "+7"},
                         {"Content-Length": "7", "Transfer-Encoding": "chunked"}):
-            with self.subTest(framing=framing), self.fake_reply(b"private", headers={
-                    "X-Hansa-Serve": "1", "Content-Type": "application/private", **framing}):
-                reply = self.request(self.path + "/api/status", headers=self.auth)
-                self.assert_problem(502, "not_reached", reply)
-                self.assertNotIn(b"private", reply[1])
+            for method, code in (("GET", "not_reached"), ("POST", "no_reply")):
+                with self.subTest(framing=framing, method=method), self.fake_reply(b"private", headers={
+                        "X-Hansa-Serve": "1", "Content-Type": "application/private", **framing}):
+                    reply = self.forward(method, "/api/settings")
+                    self.assert_problem(502, code, reply)
+                    self.assertNotIn(b"private", reply[1])
+
+    def test_desk_post_reply_cut_short_is_no_reply_and_the_body_is_never_kept_or_resent(self):
+        def front_files():
+            return {p: p.read_bytes() for folder in (self.desk.state_dir, self.desk.secrets_dir)
+                    for p in folder.rglob("*") if p.is_file()}
+
+        before = front_files()
+        body = b'{"id":1,"yes":true,"code":"W9H2P4","reason":"private reason"}'
+        path = self.path + "/api/release/answer"
+        for failure in (None, http.client.RemoteDisconnected, ConnectionResetError, TimeoutError):
+            with self.subTest(failure=failure), self.fake_reply(body, headers={
+                    "X-Hansa-Serve": "1", "Content-Length": str(len(body) + 1)}) as connect:
+                conn = connect.return_value
+                if failure:
+                    conn.getresponse.side_effect = failure
+                reply = self.post(path, data=body)
+                self.assert_problem(502, "no_reply", reply)
+                self.assertIn(b"may have made the change", reply[1])
+                self.assertNotIn(b"W9H2P4", reply[1])
+                self.assertNotIn(b"private reason", reply[1])
+                connect.assert_called_once()
+                conn.endheaders.assert_called_once_with(body)
+                conn.getresponse.assert_called_once_with()
+                conn.close.assert_called_once_with()
+        self.assertEqual(front_files(), before)
 
     def test_desk_forward_passes_a_bodyless_304_without_content_length(self):
         headers = {"X-Hansa-Serve": "1", "ETag": 'W/"same"', "Cache-Control": "no-store"}
@@ -3748,6 +3905,90 @@ class ForwardedReadTest(DeskCase):
                     self.assertEqual(sent, body)
                 self.assertEqual(reply.read1.call_args_list, [unittest.mock.call(len(body)), unittest.mock.call(1)])
                 conn.close.assert_called_once_with()
+
+    def test_desk_forward_deadline_covers_connect_and_trickled_headers_and_body(self):
+        class Trickle(io.RawIOBase):
+            def __init__(self, pieces, receive):
+                self.pieces = iter(pieces)
+                self.receive = receive
+
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                data = self.receive(next(self.pieces, b""))
+                buffer[:len(data)] = data
+                return len(data)
+
+        head = b"HTTP/1.1 200 OK\r\nX-Hansa-Serve: 1\r\nContent-Length: 5\r\n\r\n"
+        for phase, pieces in (("headers", [head[:16], head[16:32], head[32:48], head[48:-2], head[-2:], b"abcde"]),
+                              ("body", [head, b"a", b"b", b"c", b"d", b"e"])):
+            for method in ("GET", "POST"):
+                with self.subTest(phase=phase, method=method), self.fake_reply() as connect:
+                    conn = connect.return_value
+                    elapsed, expires, expire = 0, float("inf"), None
+                    timer = unittest.mock.Mock()
+
+                    def dial():
+                        nonlocal elapsed
+                        elapsed = 1.5
+
+                    def watchdog(delay, action):
+                        nonlocal expires, expire
+                        expires, expire = elapsed + delay, action
+                        return timer
+
+                    def receive(piece):
+                        nonlocal elapsed
+                        elapsed = min(elapsed + 7, expires)
+                        if elapsed == expires and not conn.sock.shutdown.called:
+                            expire()
+                        return b"" if conn.sock.shutdown.called else piece
+
+                    def read_reply():
+                        peer = unittest.mock.Mock()
+                        peer.makefile.return_value = io.BufferedReader(Trickle(pieces, receive))
+                        response = http.client.HTTPResponse(peer)
+                        response.begin()
+                        return response
+
+                    conn.connect.side_effect = dial
+                    conn.getresponse.side_effect = read_reply
+                    with unittest.mock.patch.object(web.time, "monotonic", side_effect=lambda: elapsed), \
+                            unittest.mock.patch.object(web.threading, "Timer", side_effect=watchdog):
+                        if (method, phase) == ("GET", "body"):
+                            raw = self.exchange(self.path + "/api/status", headers=self.auth)
+                            self.assertTrue(raw.startswith(b"HTTP/1.1 200"))
+                            self.assertEqual(raw.split(b"\r\n\r\n", 1)[1], b"abc")
+                        else:
+                            code = "not_reached" if method == "GET" else "no_reply"
+                            self.assert_problem(502, code, self.forward(method, "/api/status"))
+                    self.assertEqual(elapsed, 30)
+                    timer.start.assert_called_once_with()
+                    timer.cancel.assert_called_once_with()
+                    conn.sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+                    conn.close.assert_called_once_with()
+                    conn.endheaders.assert_called_once()
+
+    def test_desk_post_waiting_routes_have_their_own_exchange_deadlines(self):
+        for path, seconds in (("/api/check?extra=1", 95), ("//api/check", 95), ("/api/alert/test", 40),
+                              ("/api/alert/push-test", 35)):
+            with self.subTest(path=path), self.fake_reply() as connect, \
+                    unittest.mock.patch.object(web.threading, "Timer") as timer:
+                conn = connect.return_value
+                elapsed = 0
+                respond = conn.getresponse.side_effect
+
+                def after_waiting():
+                    nonlocal elapsed
+                    elapsed = seconds - 1
+                    return respond()
+
+                conn.getresponse.side_effect = after_waiting
+                with unittest.mock.patch.object(web.time, "monotonic", side_effect=lambda: elapsed):
+                    self.assertEqual(self.post(self.path + path)[:2], (200, b"target reply"))
+                self.assertEqual(timer.call_args.args[0], seconds)
+                timer.return_value.cancel.assert_called_once_with()
 
     def test_forwarded_reads_match_direct_reads_for_each_origin_and_settings_switch(self):
         skip_unless_ports(self)
@@ -3806,6 +4047,79 @@ class ForwardedReadTest(DeskCase):
             finally:
                 front.shutdown()
                 front.server_close()
+
+    def test_forwarded_posts_match_direct_posts_for_each_origin_and_settings_switch(self):
+        skip_unless_ports(self)
+        from hansa import release
+
+        def post(server, path, key, body, origin_headers):
+            headers = {"Authorization": "Bearer " + key, "X-Hansa": "1", "Content-Type": "application/json",
+                       "Accept": "application/json", "Accept-Encoding": "gzip", **origin_headers}
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)) as conn:
+                conn.request("POST", path, json.dumps(body).encode(), headers)
+                with conn.getresponse() as response:
+                    passed = {name: value for name, value in response.getheaders() if name in self.PASSED_HEADERS}
+                    return response.status, response.read(), passed
+
+        def start(desk, bind, stack):
+            server = start_web(desk, bind, 0)
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+            return server
+
+        def prepare(settings):
+            self.assertEqual(self.target.save_settings(settings, by="page"), [])
+            self.target.paused_path.unlink(missing_ok=True)
+            self.target.write_key("mimo", "fixture-old-key", by="page")
+            waiting = {"lane": "a", "target": "default", "state": "waiting", "commit": "a" * 40, "command": "true"}
+            write_json(release.releases_file(self.target), [{**waiting, "id": 1}, {**waiting, "id": 2}])
+
+        def state(desk):
+            settings = desk.settings()
+            return ([(r["state"], r.get("reason"), r.get("stop_reason")) for r in release.releases(desk)],
+                    desk.paused(), settings["cool_minutes"], settings["settings_from_outside"],
+                    desk.read_key("mimo") if desk.has_key("mimo") else None)
+
+        routes = (
+            ("/api/release/answer", {"id": 1, "yes": False, "reason": "Later", "commit": "a" * 40, "command": "true"}),
+            ("/api/release/stop", {"id": 2, "reason": "Stopped from page"}),
+            ("/api/pause", {"reason": "Paused from page"}), ("/api/resume", {}),
+            ("/api/settings", None), ("/api/key", {"provider": "mimo", "key": "fixture-new-key"}),
+            ("/api/alert/push-preview", {"address": "https://ntfy.sh/example", "service": "ntfy"}),
+            ("/api/missing", {}),
+        )
+        initial = self.target.settings()
+        for bind, origins in (("127.0.0.1", ("local", "proxy")), (cli.serve_host("outside:0.0.0.0"), ("wide",))):
+            with contextlib.ExitStack() as servers:
+                target = start(self.target, bind, servers)
+                front = start(self.desk, bind, servers)
+                self.record_address(bind, target.server_port)
+                for origin in origins:
+                    proxy = {"Forwarded": "for=192.0.2.1;proto=https"} if origin == "proxy" else {}
+                    for switch in (False, True):
+                        settings = {**initial, "settings_from_outside": switch}
+                        self.assertEqual(self.desk.save_settings({**self.desk.settings(),
+                                                                 "settings_from_outside": not switch}, by="page"), [])
+                        front_state = state(self.desk)
+                        direct = []
+                        for server, key, prefix in ((target, self.target_key, ""), (front, self.account_key, self.path)):
+                            prepare(settings)
+                            for route, payload in routes:
+                                with self.subTest(origin=origin, switch=switch, route=route, through_front=bool(prefix)):
+                                    body = payload if payload is not None else {
+                                        "settings": {**settings, "cool_minutes": 44}, "rev": self.target.settings_rev()}
+                                    before = state(self.target)
+                                    answer = post(server, prefix + route, key, body, proxy)
+                                    after = state(self.target)
+                                    changed = (origin != "wide" and (route in web.OUTSIDE_OPEN_POSTS or
+                                               (route in ("/api/settings", "/api/key") and (origin == "local" or switch))))
+                                    self.assertEqual(after != before, changed)
+                                    if prefix:
+                                        self.assertEqual((answer, after), direct.pop(0))
+                                        self.assertEqual(state(self.desk), front_state)
+                                    else:
+                                        direct.append((answer, after))
+                        self.assertEqual(direct, [])
 
 
 class PageChineseWordsTest(unittest.TestCase):
