@@ -162,8 +162,8 @@ read (their shell runs reading commands only: `grep`, `find`, `cat` and the
 like, and hansa's `show`, `diff`, `git`, `status`, `explain`, one at a time);
 `operator` does one hands-on job on the machine
 (installing software, setting up a tool) with the coordinator's rights, each
-command with the principal's permission. Three things stay closed by design:
-reading `secrets/` (the keys), `.hansa/`, and the account's state folder, reading or editing the files directly in the
+command with the principal's permission. Four things stay closed by design:
+reading `secrets/` (the keys) and `.hansa/`, reading or editing the account's state folder, reading or editing the files directly in the
 Claude Code folder it runs from and its `sessions/` (its other folders stay
 open, its memory under `projects/` among them; a file that appears directly
 in the folder after the session starts is closed from the next start), and

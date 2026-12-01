@@ -161,7 +161,7 @@ the workers' commands and Read tool, the setup and the check. A desk whose
 folder is gone, one not on the list, or this desk is left alone; so is one
 inside this desk, which this desk's own fence covers. The coordinator's session
 is denied Read and Edit on each listed desk's `secrets/` and `.hansa/`, and
-Read on the account's state folder too.
+Read and Edit on the account's state folder too.
 
 A listed desk whose folder holds this desk, or one of its lanes' repositories,
 cannot be hidden whole: instead each file and folder hansa keeps there
