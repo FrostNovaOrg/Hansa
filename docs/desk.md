@@ -155,6 +155,7 @@ Keeping that address in a password manager is the easy way on a phone. Two locks
 
 **The proxy supplies it.** Choose a proxy that can set a request header; set `Authorization: Bearer KEY`, replacing the page's header. Adding a second `Authorization` beside it does not work: hansa serve reads the first.
 The address is just `https://HOST/`; no device needs to hold the key. The page still sends API requests with no key of its own, so signing in at the proxy is enough, including after its sign-in has ended and you sign in again.
+When the key the proxy sets is the account key, the page also gets the header's desk menu and can reach the account's other desks; with one desk's own key, it shows only that desk.
 One lock: whoever passes the proxy's sign-in is in. The key also sits in its configuration; prefer this only with that configuration on a machine of your own, and turn on the proxy's own second factor.
 
 When the proxy's sign-in ends and it answers instead, the page says “This answer did not come from hansa serve.” and offers **Reload** to sign in again.
@@ -165,6 +166,8 @@ Settings shows this restriction at the top of every section and locks its fields
 A request counts as from outside if its `Host` is not a loopback name (`127.0.0.1`, `localhost`, `[::1]`), or it carries `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`, a non-loopback `Origin` or `Sec-Fetch-Site: cross-site`.
 If a proxy rewrites `Host` to loopback, add a forwarding header so requests without those browser headers still count as outside.
 
+When you open another desk through `/d/<id>/`, whether a request counts as coming from outside is decided by the server the browser reached and carried along (`Via: 1.1 hansa`) to the target desk's server. What may then be changed is decided by the target desk's own **Allow changing settings from outside this machine** switch, not the first server's. A server started with `hansa serve --host outside:ADDRESS` only shows: it refuses every change for every desk reached through it, as well as for its own.
+
 ## Status, work and cost on the web page
 
 ### Opening the page and its token
@@ -172,15 +175,31 @@ If a proxy rewrites `Host` to loopback, add a forwarding header so requests with
 For opening the page and setting providers, models and prices, follow
 [Getting started](getting-started.md#open-the-principals-page); for a remote
 desk, use its [SSH tunnel instructions](getting-started.md#work-over-ssh).
+A desk's server accepts two page keys: the **account key** (one per account,
+kept in `account-web-token` beside the account's desk list in
+`$XDG_STATE_HOME/hansa/` or `~/.local/state/hansa/`, mode `0600`, private to
+the account's user) and the **desk's own key** in `.hansa/web-token`. The first
+`hansa serve` or `hansa web` that needs the account key creates it. Every
+desk's server reads it once when it starts and accepts it beside the desk's own
+key. A key file that is a symbolic link, is not a regular file, or belongs to
+another user is never used: the command prints one line saying why and goes on
+with the desk's own key only.
+
+`hansa web` prints `Open http://127.0.0.1:PORT/#t=<key>` with the account key.
+It prints the desk's own key instead, with a line saying why, when the account
+key cannot be used, or when this desk's running server was started by an older
+hansa (stop it and start it again with `hansa up`). When the account key is
+used and the account lists two or more desks, `hansa web` adds a line saying
+the page's header lists the other desks.
 When hansa serve is not running, `hansa web` says so under the address, with the command that
 starts it (`hansa up`): the page opens only while the server runs.
 `hansa web` prints the token after `#` (`/#t=...`): a browser sends what
 follows `#` to no server, so no proxy or server on the way records it. An
 older address with `?t=` still works; if an address has both, the token after
 `#` is used. The page keeps
-its token in `sessionStorage`, scoped to the browser tab and origin (scheme,
-host and port), and removes it from the address before requesting desk data.
-Reloading in that tab keeps access; another desk or forwarded port has its own
+its token in `sessionStorage`, scoped to the browser tab, origin (scheme,
+host and port) and page path, and removes it from the address before requesting desk data.
+Reloading in that tab keeps access; another page path or forwarded port has its own
 storage. If session storage is unavailable, access lasts for the current page
 load; reopen the printed address after a refresh. The token is never stored in
 `localStorage` or issued as a cookie, and responses use `Referrer-Policy: no-referrer`.
@@ -218,8 +237,13 @@ The Failed panel counts every failed task not closed, and when it lists fewer
 After upgrading, restart the desk's server and reopen the printed address:
 the token is renewed automatically when its format changes. A current token
 persists across server restarts. Closing a tab discards its session storage
-unless the browser restores that session. To revoke the desk's own key, stop
-its server, delete `.hansa/web-token` and restart it.
+unless the browser restores that session. To revoke a desk's own key, stop
+its server, delete `.hansa/web-token` and restart it. To revoke the account
+key, stop every running desk's server, delete `account-web-token` beside
+`desks.json` (in `$XDG_STATE_HOME/hansa/` or `~/.local/state/hansa/`), and
+restart the servers: the first `hansa serve` or `hansa web` creates a new
+account key, and each desk's server reads it once on startup (a server left
+running still accepts the old key until restarted).
 No browser, proxy or server setting is needed for this authentication.
 
 ### API errors
@@ -234,6 +258,35 @@ A request the server fails on itself (a record it cannot read, a save without it
 `settings`) gets HTTP 500 with `ok: false`, `error` and `problems` naming the path
 and the failure, and the connection closes after it; the page shows that text where
 the request's answer would go, rather than the browser's "Failed to fetch".
+
+Requests passed on to another desk under `/d/<id>/` allow a body of at most
+1 MiB and have one deadline of 30 seconds from connecting to the last byte
+(95 seconds for Ping, 40 seconds for the alert test, and 35 seconds for a push
+test). Opening `/d/<id>/` itself returns HTTP 404 (`Desk page not found.`) if
+the desk cannot be shown; API and POST requests under `/d/<id>/` return JSON
+with `ok: false`, `code` and `problems` (and `field` on 400):
+
+| Status | Code | Message |
+|---|---|---|
+| 404 | `no_such_desk` | `This desk is not on the account's list.` |
+| 409 | `self` | `This is the front desk. Open its page at /.` |
+| 409 | `not_running` | `The target desk's server is not running.` |
+| 409 | `port_held` | `The target desk's page port is held.` |
+| 409 | `no_page` | `The target desk has no recorded page address.` |
+| 409 | `not_local` | `The target desk's page is not served on loopback.` |
+| 409 | `old` | `The target desk's server does not support page prefixes.` |
+| 409 | `not_ours` | `The target desk's records or private page key could not be verified.` |
+| 409 | `same_id` | `More than one listed path has this desk ID.` |
+| 413 | `too_large` | `The request to the target desk exceeds 1 MiB.` |
+| 400 | `invalid_length` | `body needs a nonnegative Content-Length` (field `Content-Length`) |
+| 400 | `invalid_forward_header` | `forwarded header values cannot contain CR, LF or NUL` (field is the header name) |
+| 502 | `not_reached` | `The target desk's page did not give a complete hansa response.` |
+| 502 | `key_refused` | `The target desk's server refused its own page key.` |
+| 502 | `no_reply` | `The target desk may have made the change, but its page did not give a complete hansa response.` |
+
+When `no_reply` comes back after a change, the target desk may have made the
+change although no complete answer came back: look at the desk before doing it
+again.
 
 ### The tab title and narrow windows
 
@@ -423,6 +476,48 @@ Escape closes it. Both header buttons are reachable with Tab; Escape returns
 focus to the button that opened the list or menu. On the Chinese page, the desk
 and version items are labelled
 `工作台` and `hansa 版本`; the English current-time item uses `now`, as `hansa status` does.
+
+### Switching desks from one page
+
+On a page opened with the account key, when the account lists two or more
+desks, the desk's name in the header opens a menu of the account's desks.
+A number beside the name counts the releases, to-dos and blocked tasks waiting
+for the principal on the other desks (hidden when zero). Each row in the menu
+shows one desk: the current desk is marked (`this desk`), along with what waits
+for the principal (releases, to-dos, blocked tasks) and how many tasks are
+running and waiting for review. When two desks share a name, the menu shows
+their folder paths instead.
+
+Choosing another desk opens its page at `/d/<id>/` on the same server (or back
+at `/` for the server's own desk) without asking for the key again: the page
+keeps the key for that page path in the browser tab's storage and never puts it
+in an address. A desk that cannot be shown this way cannot be chosen, and its
+row says why and what to run:
+
+| Reason (`pass.why` / problem) | Shown in the menu | Command shown |
+|---|---|---|
+| `not_running` | Its server is not running. | `hansa --desk DIR up` |
+| `port_held` | Its page's port is held by another program. | — |
+| `no_page` | It has no page address yet (its server has not served a page). | — |
+| `not_local` | Its page is served beyond this machine's own address, so it is not passed on here. | — |
+| `old` | Its server is an older hansa that cannot show its page here. | `hansa --desk DIR web` |
+| `not_ours` | Its records or private page key could not be verified. | — |
+| `same_id` | More than one listed path leads to it. | — |
+| `folder is gone` | Its folder is gone. | `hansa desks --forget DIR` |
+| `folder cannot be read as a desk` | Its folder cannot be read as a desk. | — |
+| Unreadable records | This hansa cannot read its records (another hansa version may keep it or a file may be damaged). | `hansa --desk DIR status` (from its own installation) |
+
+The page asks the server it was loaded from for the desk list (`GET /api/desks`)
+on load, when the menu opens, when the tab becomes visible again, and once a
+minute while the page is visible. A page opened with one desk's own key shows
+no desk menu and learns nothing of the other desks.
+
+`<id>` in `/d/<id>/` is 12 hex characters made from the desk folder's real path
+(`hansa desks --json` gives each row's `id` and `pass`). The server the page
+was loaded from passes reads and changes under `/d/<id>/` on to that desk's own
+server on this machine, authenticating with that desk's own key. It takes only
+the account key for `/d/<id>/` (its own desk key is refused), and only for a
+desk on the account's list.
 
 ### Releases, to-dos and top-ups waiting for the principal
 
@@ -879,10 +974,16 @@ page's native CSS and JavaScript controls and reduced-motion support.
 
 ### What the page remembers in a browser tab
 
-The page keeps navigation for the current browser tab in `sessionStorage`:
+The page keeps its key and navigation for the current browser tab in
+`sessionStorage`, scoped to the page path (`hansa.token`, `hansa.tab`,
+`hansa.settingsSection` and `hansa.costPeriod` at `/`, and prefixed with the
+path—such as `/d/<id>/hansa.token`—on another desk's page):
 `hansa.tab` is written whenever Status, Goals, All tasks, To-dos, Gaps, Notes, Settings or Work and cost is shown (including
 startup), `hansa.settingsSection` whenever a Settings section is shown, and
-`hansa.costPeriod` when the Work and cost range changes. Reloading restores those choices;
+`hansa.costPeriod` when the Work and cost range changes. When you switch desks
+from the header menu, the page writes the account key into the target desk's
+page-path entry before navigating, so the key is never placed in an address.
+Reloading restores those choices;
 a fresh browser tab starts on Status. An address containing a token (`#t=`,
 or an older `?t=`) always opens Status, where releases and to-dos wait for the principal.
 Unknown saved choices fall back to Status, Providers and 7 days.
@@ -1460,8 +1561,10 @@ its own installation run hansa --desk DIR status`. A missing or empty list says
 An unreadable list gives the same reason as `hansa status`. `hansa desks --json`
 gives the same facts, including `desk_name` and the full folder in `desk`, in
 `desks` and a list-level `problem` string. Each desk without a problem has an
-`id` and a `pass` object saying whether this machine's other desks could reach
-its page. A desk with a problem has only `desk`
+`id` (the 12-hex-character desk ID used in `/d/<id>/`) and a `pass` object
+(`{"ok": true}` or `{"ok": false, "why": "..."}`) saying whether this machine's
+other desks can reach its page. A page opened with the account key shows this
+same list in its header menu ([Switching desks from one page](#switching-desks-from-one-page)). A desk with a problem has only `desk`
 and `problem`. Neither format includes task titles, notes, reports, to-do texts,
 provider keys, release codes or the page's key.
 
