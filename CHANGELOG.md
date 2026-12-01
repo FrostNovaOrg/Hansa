@@ -10,6 +10,12 @@ a web page for the principal (the person directing the work), and task workers. 
 
 Upgrading needs a few things done:
 
+- A desk's server started before the upgrade takes only its own page key and cannot be shown from another
+  desk's page until it is started again (stop it, then `hansa up`); until then `hansa web` prints the
+  desk's own key and says so. A sign-in proxy that puts a desk's page key into the `Authorization` header
+  keeps working; put the account key there instead to get the desk menu
+  ([Opening the page and its token](docs/desk.md#opening-the-page-and-its-token),
+  [Opening the page from outside the machine](docs/desk.md#opening-the-page-from-outside-the-machine)).
 - `hansa up` starts a recorded claude only when it is the one its shell finds, the one at `~/.local/bin/claude`,
   or hansa's own Codex adapter inside a hansa installation. A desk whose server was started with `HANSA_CLAUDE`
   naming a copy of the adapter kept elsewhere must point it at the shipped one, or better change the provider
@@ -56,6 +62,8 @@ Upgrading needs a few things done:
 
 ### Tasks and workers
 
+- `hansa retry` says when it stops an open verification of the task it replaces, names its lane, and gives
+  the `hansa verify` command to ask again for the follow-up.
 - Hand-edited lanes without limits stop at 200 turns, like new lanes.
 - An interrupted notice that a verification was refused is delivered once, when the server restarts.
 - `hansa cancel` says “restored to closed” for closed work; `hansa goal show` marks closed work `(closed)`.
@@ -157,6 +165,8 @@ Upgrading needs a few things done:
 
 ### The sandbox
 
+- The coordinator's session can neither read nor edit the account's state folder (the desk list and the
+  account page key).
 - Security: four fixes.
 - Claude Code workers and verifiers keep private account and provider files closed to their file tools even under
   a lane's broad Read grants. They can start with thousands of past sessions and still read their own saved tool
@@ -407,6 +417,26 @@ Upgrading needs a few things done:
 
 ### The web page
 
+- **One page for every desk of an account.** An account now has an account key (`account-web-token` beside
+  the account's desk list), which every desk's server accepts beside its own page key. On a page opened
+  with it, when the account lists two or more desks, the header counts the releases, to-dos and blocked
+  tasks waiting for the principal on the other desks, and the desk's name opens a menu that goes to another
+  desk's page at `/d/<id>/` on the same server, without entering the key again and without putting it in
+  the address. The server passes reads and changes on to that desk's own server on the same machine with
+  that desk's own key; what may be changed from outside the machine follows the target desk's own switch,
+  and a server started with `--host outside:ADDRESS` stays read-only for every desk reached through it.
+  A page opened with one desk's own key shows no menu and learns nothing of the other desks. A change whose
+  answer did not come back complete is reported as possibly made (`no_reply`), not as failed
+  ([Switching desks from one page](docs/desk.md#switching-desks-from-one-page),
+  [Opening the page from outside the machine](docs/desk.md#opening-the-page-from-outside-the-machine),
+  [API errors](docs/desk.md#api-errors)).
+- `hansa web` prints the page's address with the account key, so one address opens all the account's desks
+  (noting the header menu when the account lists two or more); it prints the desk's own key, and says why,
+  when the account key cannot be used or the desk's server was started by an older hansa
+  ([Opening the page and its token](docs/desk.md#opening-the-page-and-its-token)).
+- The page's API refuses a request whose fields have the wrong type instead of answering a server error or
+  taking the value as something else; a release answer or stop needs a whole-number `id`
+  ([API errors](docs/desk.md#api-errors)).
 - A refused name for a new provider is explained at the name field, which gets the focus; the name's rule
   is shown under the field before typing.
 - A release whose check after the push still runs reads “sent · check after the push running”.
@@ -545,6 +575,9 @@ Upgrading needs a few things done:
 
 ### The terminal menu and `hansa doctor`
 
+- `hansa desks --json` rows without a problem gain `id` (the `/d/<id>/` of that desk) and `pass` (whether
+  its page can be shown through another desk's server, and why not)
+  ([Starting the server and the coordinator again](docs/desk.md#starting-the-server-and-the-coordinator-again)).
 - A coordinator's session started by `hansa up` is now compacted when idle at the principal's setting.
   `hansa status` and the page identify those sessions, and `hansa status` gives the idle compaction threshold.
 - Help and error messages give commands and states that work.
