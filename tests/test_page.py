@@ -1021,6 +1021,131 @@ class PageTest(DeskCase):
             lines[language] = table.split("Rest row", 1)[1]
         return lines
 
+    def post_desk_files(self):
+        return {
+            path.relative_to(self.desk.root): (path.stat().st_mode, path.read_bytes() if path.is_file() else None)
+            for path in self.desk.root.rglob("*")
+        }
+
+    def assert_post_refusals(self, route, cases=(), *, headers=None):
+        auth = {"Authorization": "Bearer " + self.desk.web_token(), "X-Hansa": "1", **(headers or {})}
+        handler = self.web_handler(self.desk)
+        non_objects = [(value, 400, "JSON object") for value in ([], "text", 7, None, True)]
+        for body, expected_status, problem in [*non_objects, *cases]:
+            with self.subTest(body=body):
+                before = self.post_desk_files()
+                status, reply, _ = self.web_handler_request(handler, route, method="POST", headers=auth,
+                                                          data=json.dumps(body).encode())
+                self.assertEqual(self.post_desk_files(), before)
+                self.assertEqual(status, expected_status, reply)
+                self.assertIs(reply["ok"], False)
+                self.assertIn(problem, " ".join(reply["problems"]))
+                if not isinstance(body, dict):
+                    self.assertEqual((reply["code"], reply["field"]), ("invalid_type", "body"))
+
+    def test_settings_refuse_malformed_posts(self):
+        settings = {**self.desk.settings(), "cool_minutes": 44}
+        self.assert_post_refusals("/api/settings", [
+            ({}, 200, "settings must be an object"),
+            *(({"settings": value}, 200, "settings must be an object") for value in (None, 7, [], "text")),
+            *(({"settings": settings, "rev": value}, 200, "revision must be text")
+              for value in (None, 7, {}, [])),
+            *(({"settings": settings, "alert_push_changes": value}, 200, "push changes must be a list")
+              for value in (None, 7, {})),
+        ])
+        write_json(self.desk.settings_path, {**settings, "settings_from_outside": True, "alert_bark": {"on": False}})
+        with self.subTest(origin="outside"):
+            self.assert_post_refusals("/api/settings", [({}, 200, "settings must be an object")],
+                                      headers={"Forwarded": "for=192.0.2.1"})
+
+    def test_key_refuses_malformed_posts(self):
+        self.desk.write_key("mimo", "fixture-old-key", by="page")
+        self.assert_post_refusals("/api/key", [
+            ({}, 400, "provider"),
+            *(({"provider": value, "key": "fixture-new-key"}, 400, "provider must be text")
+              for value in (None, 7, {}, [])),
+            *(({"provider": "mimo", "key": value}, 400, "key must be text") for value in (None, 7, {}, [])),
+        ])
+
+    def test_provider_top_up_refuses_malformed_posts(self):
+        settings = {**self.desk.settings(), "alert_bark": {"on": False}}
+        write_json(self.desk.settings_path, settings)
+        self.assert_post_refusals("/api/provider/top-up", [
+            ({}, 400, "provider"),
+            *(({"provider": value}, 400, "provider must be text") for value in (None, 7, {}, [])),
+        ])
+
+    def test_pause_refuses_malformed_posts(self):
+        reasons = (None, 7, {}, [], 0, False, {"nonempty": True}, ["nonempty"])
+        self.assert_post_refusals("/api/pause", [
+            ({"reason": value}, 400, "reason must be text") for value in reasons
+        ])
+        with self.subTest(body={}):
+            before = self.post_desk_files()
+            status, reply, _ = self.settings_post("/api/pause", {}, {})
+            self.assertEqual((status, reply), (200, {"ok": True}))
+            self.assertEqual(self.desk.paused(), "paused on the page")
+            self.assertNotEqual(self.post_desk_files(), before)
+
+    def test_resume_refuses_malformed_posts(self):
+        self.desk.pause("an existing pause")
+        self.assert_post_refusals("/api/resume")
+        with self.subTest(body={}):
+            before = self.post_desk_files()
+            status, reply, _ = self.settings_post("/api/resume", {}, {})
+            self.assertEqual((status, reply), (200, {"ok": True}))
+            self.assertIsNone(self.desk.paused())
+            self.assertNotEqual(self.post_desk_files(), before)
+
+    def test_provider_check_refuses_malformed_posts(self):
+        self.assert_post_refusals("/api/check", [
+            ({}, 400, "provider"),
+            *(({"provider": value}, 400, "provider must be text") for value in (None, 7, {}, [])),
+        ])
+
+    def test_release_answer_refuses_malformed_posts(self):
+        from hansa import release
+        answer = {"id": 1, "yes": False, "reason": "Later", "commit": "1" * 40, "command": "7"}
+        waiting = {"lane": "a", "target": "default", "state": "waiting",
+                   **{key: answer[key] for key in ("id", "commit", "command")}}
+        write_json(release.releases_file(self.desk), [waiting])
+        self.assert_post_refusals("/api/release/answer", [
+            ({}, 400, "id"),
+            *(({**answer, "id": value}, 400, "id must be a whole number") for value in (None, 1.5, True, {}, [])),
+            *(({**answer, field: value}, 400, f"{field} must be text")
+              for field in ("reason", "commit", "command") for value in (None, 7, {}, [])),
+            ({**answer, "commit": int(answer["commit"])}, 400, "commit must be text"),
+            *(({**answer, "yes": value}, 400, "yes must be true or false") for value in (None, 7, "false", {}, [])),
+        ])
+
+    def test_release_stop_refuses_malformed_posts(self):
+        from hansa import release
+        write_json(release.releases_file(self.desk), [
+            {"id": 1, "lane": "a", "target": "default", "state": "waiting", "commit": "a" * 40, "command": "true"},
+        ])
+        self.assert_post_refusals("/api/release/stop", [
+            ({}, 400, "id"),
+            *(({"id": value}, 400, "id must be a whole number") for value in (None, 1.5, True, {}, [])),
+            *(({"id": 1, "reason": value}, 400, "reason must be text") for value in (None, 7, {}, [])),
+        ])
+
+    def test_alert_test_refuses_malformed_posts(self):
+        self.assert_post_refusals("/api/alert/test", [({}, 200, "no alert channel is set up")])
+
+    def test_alert_push_test_refuses_malformed_posts(self):
+        self.assert_post_refusals("/api/alert/push-test", [
+            ({}, 400, "id must be text"),
+            *(({"id": value}, 400, "id must be text") for value in (None, 7, {}, [])),
+        ])
+
+    def test_alert_push_preview_refuses_malformed_posts(self):
+        preview = {"address": "https://ntfy.sh/fixture-topic", "service": "ntfy"}
+        self.assert_post_refusals("/api/alert/push-preview", [
+            ({}, 200, "address and service must be text"),
+            *(({**preview, field: value}, 200, "address and service must be text")
+              for field in preview for value in (None, 7, {}, [])),
+        ])
+
     def test_web_refuses_unavailable_settings_without_writing_them(self):
         saved = self.desk.settings()
         headers = {"Authorization": "Bearer " + self.desk.web_token(), "X-Hansa": "1"}

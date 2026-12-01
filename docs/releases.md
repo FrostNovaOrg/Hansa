@@ -1185,7 +1185,8 @@ The page interface, for use on the page, Settings, Alerts:
   No reply includes submitted credentials.
 - `POST /api/alert/push-test` with `{id}` sends exactly one saved entry a test
   batch now, even while off, without touching the queue. It returns
-  `{ok, why, last}`. No coordinator command saves or tests an address.
+  `{ok, why, last}`. A missing or non-text `id` gets HTTP 400 with
+  `problems`. No coordinator command saves or tests an address.
 
 The page builds its service choices and paste hints from `alert_push_services`.
 Blank replacement address and extra secret fields omit those edits, preserving
