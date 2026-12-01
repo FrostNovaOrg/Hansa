@@ -3337,6 +3337,7 @@ class ForwardedDeskRequestTest(DeskCase):
         self.addCleanup(self.lock.close)
         self.handler = self.web_handler(self.desk)
         self.handler.date_time_string = lambda *args: "Thu, 01 Jan 1970 00:00:00 GMT"
+        self.front_key = self.desk.web_token()
         self.account_key = account_web_token_file().read_text()
         self.auth = {"Authorization": "Bearer " + self.account_key}
 
@@ -3345,6 +3346,13 @@ class ForwardedDeskRequestTest(DeskCase):
         (self.target.state_dir / "web-port").write_text(str(port))
         write_json(self.target.state_dir / "serve-code",
                    {"pid": os.getpid(), "build": "target-build", "page_prefix_version": 1})
+
+    def listen_on_target(self):
+        server = start_web(self.target, "127.0.0.1", 0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.record_address("127.0.0.1", server.server_port)
+        return server
 
     def response(self, data):
         response = http.client.HTTPResponse(self.Wire(data))
@@ -3356,7 +3364,10 @@ class ForwardedDeskRequestTest(DeskCase):
         head = "".join(f"{name}: {value}\r\n" for name, value in headers.items() if value is not None)
         wire = self.Wire(f"{method} {path} HTTP/1.1\r\n{head}\r\n".encode() + data)
         (handler or self.handler)(wire, ("127.0.0.1", 12345), unittest.mock.Mock())
-        return wire.output.getvalue()
+        reply = wire.output.getvalue()
+        self.assertFalse(any(key.encode() in reply for key in (self.account_key, self.target_key, self.front_key)),
+                         "reply exposes a page key")
+        return reply
 
     def request(self, path, **kwargs):
         with self.response(self.exchange(path, **kwargs)) as response:
@@ -3624,6 +3635,76 @@ class ForwardedDeskRequestTest(DeskCase):
             status, body, headers = self.post(self.path + "/api/pause", headers={"Content-Length": "3"})
             self.assertEqual((status, json.loads(body)["code"], headers["Connection"]), (400, "invalid_length", "close"))
             connect.assert_not_called()
+
+    def test_desk_post_framing_rejects_ambiguity_and_keeps_request_boundaries(self):
+        path = self.path + "/api/pause"
+        body = b'{"reason":"probe"}'
+        following = b"POST /api/pause HTTP/1.1\r\nHost: localhost\r\nX-Hansa: 1\r\nContent-Length: 2\r\n\r\n{}"
+        headers = {**self.auth, "X-Hansa": "1", "Content-Length": "18"}
+        invalid = (
+            {"Transfer-Encoding": "chunked", "Content-Length": None},
+            {"Transfer-Encoding": "chunked"},
+            {"Transfer-Encoding": "identity", "Content-Length": None},
+            {"content-length": "19"},
+            *({"Content-Length": value} for value in ("-1", "abc", "+18", "18, 18")),
+        )
+        for framing in invalid:
+            with self.subTest(framing=framing), self.fake_reply() as connect:
+                raw = self.exchange(path, method="POST", headers={**headers, **framing}, data=body + following)
+                self.assertEqual(raw.count(b"HTTP/1.1 "), 1)
+                with self.response(raw) as response:
+                    self.assertEqual(response.getheader("Connection"), "close")
+                    self.assert_problem(400, "invalid_length",
+                                        (response.status, response.read(), dict(response.getheaders())))
+                connect.assert_not_called()
+
+        for framing, tail in (({"content-length": "0018"}, b""), ({"Content-Length": "0018"}, b""),
+                              ({}, following)):
+            with self.subTest(framing=framing, following=bool(tail)), self.fake_reply() as connect:
+                raw = self.exchange(path, method="POST", headers={**headers, **framing}, data=body + tail)
+                with self.response(raw) as response:
+                    reply_body = response.read()
+                    self.assertEqual((response.status, reply_body), (200, b"target reply"))
+                remainder = raw.split(b"\r\n\r\n", 1)[1][len(reply_body):]
+                if tail:
+                    with self.response(remainder) as response:
+                        self.assertEqual((response.status, json.loads(response.read())), (403, {"error": "forbidden"}))
+                        self.assertEqual(response.getheader("Connection"), "close")
+                else:
+                    self.assertEqual(remainder, b"")
+                connect.assert_called_once()
+                conn = connect.return_value
+                lengths = [call.args[1] for call in conn.putheader.call_args_list
+                           if call.args[0].lower() == "content-length"]
+                self.assertEqual(lengths, ["18"])
+                conn.endheaders.assert_called_once_with(body)
+                self.assertIsNone(self.desk.paused())
+
+    def test_desk_read_refuses_control_characters_in_forwarded_headers(self):
+        for value in ("a\r\n Via: 1.1 x", "a\r b", "a\n b", "a\x00b"):
+            with self.subTest(value=value), self.fake_reply() as connect:
+                reply = self.request(self.path + "/api/settings", headers={
+                    **self.auth, "Accept": "text/plain", "accept": value})
+                self.assert_problem(400, "invalid_forward_header", reply)
+                self.assertEqual(reply[2]["Connection"], "close")
+                connect.assert_not_called()
+        with self.subTest(header="Content-Type"), self.fake_reply() as connect:
+            reply = self.request(self.path + "/api/settings", headers={**self.auth, "Content-Type": "a\x00b"})
+            self.assertEqual(reply[:2], (200, b"target reply"))
+            connect.assert_called_once()
+            self.assertNotIn("content-type", [call.args[0].lower() for call in connect.return_value.putheader.call_args_list])
+
+    def test_desk_post_refuses_control_characters_before_reading_the_body(self):
+        for value in ("a\r\n Via: 1.1 x", "a\r b", "a\n b", "a\x00b"):
+            with self.subTest(value=value), self.fake_reply() as connect:
+                reply = self.unread_post(self.path + "/api/pause", headers={"Content-Type": value})
+                self.assert_problem(400, "invalid_forward_header", reply)
+                connect.assert_not_called()
+        with self.subTest(header="If-None-Match"), self.fake_reply() as connect:
+            reply = self.post(self.path + "/api/pause", headers={"If-None-Match": "a\x00b"})
+            self.assertEqual(reply[:2], (200, b"target reply"))
+            connect.assert_called_once()
+            self.assertNotIn("if-none-match", [call.args[0].lower() for call in connect.return_value.putheader.call_args_list])
 
     def test_desk_post_passes_only_listed_headers_and_uses_the_target_key(self):
         sent_body = '{ "reason": "换页" }\n'.encode()
@@ -3989,6 +4070,78 @@ class ForwardedDeskRequestTest(DeskCase):
                     self.assertEqual(self.post(self.path + path)[:2], (200, b"target reply"))
                 self.assertEqual(timer.call_args.args[0], seconds)
                 timer.return_value.cancel.assert_called_once_with()
+
+    def test_desk_forward_paths_stay_with_the_named_target(self):
+        skip_unless_ports(self)
+        third = self.other_desk("third")
+        server = self.listen_on_target()
+        connection = http.client.HTTPConnection
+        not_found = 404, b'{"error": "not found"}'
+
+        def through_front(path, *, forwarded):
+            with unittest.mock.patch.object(web.http.client, "HTTPConnection", wraps=connection) as connect:
+                reply = self.post(path)
+            if forwarded:
+                connect.assert_called_once_with("127.0.0.1", server.server_port, timeout=2)
+            else:
+                connect.assert_not_called()
+            for desk in (self.desk, self.target, third):
+                self.assertIsNone(desk.paused())
+            return reply
+
+        # Choose an ID with a letter so the uppercase spelling always differs.
+        target_id = "a1234567890b"
+        listed = [(root, target_id if root == self.target.root else desk_id)
+                  for root, desk_id in views.listed_desk_ids()]
+        prefix = "/d/" + target_id
+        with unittest.mock.patch.object(views, "listed_desk_ids", return_value=listed):
+            for route in ("/%2e%2e/api/pause", "/../api/pause", "/..%2fapi/pause",
+                          "/%2fapi/pause", "/./api/pause", "/api/%70ause"):
+                with self.subTest(route=route):
+                    direct = self.post(route, handler=server.RequestHandlerClass,
+                                       headers={"Authorization": "Bearer " + self.target_key})
+                    self.assertEqual(direct[:2], not_found)
+                    forwarded = through_front(prefix + route, forwarded=True)
+                    self.assertEqual(forwarded[:2], direct[:2])
+
+            for desk in (self.desk, third):
+                desk_id = views._desk_id(desk.root)
+                for nested in ("//d/", "/./d/", "/%64/", "/d%2f", "/D/"):
+                    with self.subTest(nested=nested, desk=desk.root.name):
+                        reply = through_front(prefix + nested + desk_id + "/api/pause", forwarded=nested != "//d/")
+                        self.assertEqual(reply[:2], not_found)
+
+            for desk_id in (target_id.upper(), "%61" + target_id[1:], target_id + ";x",
+                            "./" + target_id, target_id + ".", ""):
+                with self.subTest(desk_id=desk_id):
+                    self.assert_problem(404, "no_such_desk",
+                                        through_front("/d/" + desk_id + "/api/pause", forwarded=False))
+
+    def test_desk_forward_settings_keep_the_outside_verdict(self):
+        skip_unless_ports(self)
+        server = self.listen_on_target()
+        for desk, allowed in ((self.desk, True), (self.target, False)):
+            settings = desk.settings()
+            settings["settings_from_outside"] = allowed
+            self.assertEqual(desk.save_settings(settings, by="page"), [])
+        front_rev, target_rev = self.desk.settings_rev(), self.target.settings_rev()
+        settings = self.target.settings()
+        settings["cool_minutes"] += 1
+        data = json.dumps({"settings": settings}).encode()
+        outside_headers = (
+            ("X-Forwarded-For", "127.0.0.1"), ("x-forwarded-for", "127.0.0.1"),
+            ("x-FoRwArDeD-fOr", "127.0.0.1"), ("Forwarded", "for=127.0.0.1"), ("Via", "1.1 browser"),
+            ("X-Real-IP", "127.0.0.1"), ("X-Forwarded-Host", "localhost"),
+            ("Origin", "https://desk.example"), ("Host", "localhost.example"),
+        )
+        for name, value in outside_headers:
+            with self.subTest(header=name):
+                direct = self.post("/api/settings", data=data, handler=server.RequestHandlerClass, headers={
+                    "Authorization": "Bearer " + self.target_key, name: value})
+                self.assert_problem(200, "settings_local_only", direct)
+                forwarded = self.post(self.path + "/api/settings", data=data, headers={name: value})
+                self.assertEqual(forwarded[:2], direct[:2])
+                self.assertEqual((self.desk.settings_rev(), self.target.settings_rev()), (front_rev, target_rev))
 
     def test_forwarded_reads_match_direct_reads_for_each_origin_and_settings_switch(self):
         skip_unless_ports(self)

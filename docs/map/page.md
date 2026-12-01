@@ -2,13 +2,15 @@
 
 ## Responsibility
 
-The shell is public at `/` and `/d/<id>/`. GET `/d/<id>` redirects to the slash. APIs take desk or account bearer keys. Prefixed APIs need the account key. POST needs `X-Hansa: 1`. Before reading a prefixed POST body, the front checks auth, bind, target and the 1 MiB limit. It marks outside requests in `Via` and uses the target's private key without writing it. The target applies `settings_from_outside`. A `--host outside:ADDRESS` bind beyond loopback is read-only.
+Shells at `/` and `/d/<id>/` are public. GET `/d/<id>` redirects to the slash. APIs take desk or account bearer keys, prefixed APIs only account keys. POST needs `X-Hansa: 1`. The front checks auth, bind, target and the 1 MiB limit before reading prefixed POST bodies. It marks outside requests in `Via` and reads the target's private key without writing it. The target applies `settings_from_outside`. Non-loopback `--host outside:ADDRESS` is read-only.
+
+CR, LF or NUL in a forwarded header value closes the connection with 400 `invalid_forward_header` before body reads.
 
 ## Data
 
 Saves use [desk](desk.md), `alert_push`, `rests` and [release](release.md). Alert tests, push tests and Ping use `hansa/alert.py::test`, `hansa/alert_push.py::test` and `hansa/run.py::check_provider`. Settings saves create missing lane `brief.md` files. `hansa/web.py::start_web` loads both keys once. Language shares local storage. Non-root paths prefix token, tab, settings section and cost period session keys.
 
-Forwarding gets 30 seconds from connect through reply. Ping gets 95 (90 for the check), alert test 40 (30 for command, 5 for cleanup), push test 35 (30 for push). The alert test runs command and push in parallel. The front sends each POST once and buffers its reply. `not_reached` marks POST connect or send failure. `no_reply` means the POST may have taken effect and its reply was incomplete. GET streams and closes if interrupted mid-reply.
+Forwarding allows 30s from connect through reply. Ping gets 95s (90s check), alert test 40s (30s command, 5s cleanup), push test 35s (30s push). Alert tests run command and push in parallel. POSTs go once, replies buffered. `not_reached` marks POST connect or send failure. `no_reply` marks an incomplete reply to a POST that may have taken effect. GET streams close if interrupted.
 
 ## Dependencies
 
@@ -19,7 +21,7 @@ Forwarding gets 30 seconds from connect through reply. Ping gets 95 (90 for the 
 UI names are in `hansa/ui.html`.
 
 - API routes in `hansa/web.py::_get`, `hansa/web.py::do_POST` and `api`
-- Desk forwarding in `hansa/web.py::_desk_request`, `hansa/web.py::_forward_desk`, `hansa/web.py::_desk_forward_timeout` and `hansa/views.py::desk_page`. Key read in `hansa/desk.py::Desk.read_web_token`.
+- Desk forwarding in `hansa/web.py::_desk_request`, `hansa/web.py::_forward_desk`, `hansa/web.py::_desk_forward_timeout`, `hansa/views.py::desk_page` and `hansa/desk.py::Desk.read_web_token`.
 - Outside requests in `hansa/web.py::OUTSIDE_OPEN_POSTS` and `hansa/web.py::from_outside`
 - Read-only `--host` in `hansa/cli.py::serve_host` and `hansa/web.py::WIDE_READ_ONLY`
 - `hansa/cli.py::cmd_serve` records prefix support after binding and saving host and port.
@@ -42,8 +44,8 @@ UI names are in `hansa/ui.html`.
 ## Traps
 
 - `T` needs English and Chinese entries. `tests/test_page.py` renders both. `tests/test_docs.py` checks states, waiting codes and verdicts.
-- With the target's switch off, outside requests can read or use `OUTSIDE_OPEN_POSTS` (release answer and stop, pause and resume). New POSTs need the switch on unless listed. `readOutsideRule` locks controls.
-- The front buffers POST bodies in memory. Large settings forms or pause reasons can exceed the limit.
+- With the target's switch off, outside requests can read or use `OUTSIDE_OPEN_POSTS` (release answer/stop, pause/resume). Other POSTs need the switch on. `readOutsideRule` locks controls.
+- The front buffers POSTs in memory. Settings forms or pause reasons can exceed the body limit.
 - Settings shows key and push secret presence and masks push addresses. Keep secrets out of API replies.
 - Run the workflow by hand before a page release to include macOS. [CONTRIBUTING](../../CONTRIBUTING.md#what-githubs-checks-run)
 
