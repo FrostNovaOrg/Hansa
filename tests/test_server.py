@@ -169,7 +169,7 @@ class ServerTest(DeskCase):
         self.assertEqual(self.settle(d, cancelled)["state"], "cancelled")
 
     def test_serve_round_write_failure_table(self):
-        from hansa import disk, release, run, run_processes, run_records, run_sandbox, run_worktrees
+        from hansa import disk, release, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees
         steps = ("heartbeat", "finishing worker", "recovering", "check", "merge check", "time limits",
                  "cancels", "tries", "releases", "starting new work")
         s = self.desk.settings()
@@ -320,7 +320,7 @@ class ServerTest(DeskCase):
                         refuse(step == "merge check" and name == "merge_checked" and fields.get("task") == merges[0])
                         return event(name, **fields)
                     with contextlib.ExitStack() as full:
-                        for obj in (sys.modules["hansa.desk"], run, run_processes, run_records, run_sandbox, run_worktrees, release, disk):
+                        for obj in (sys.modules["hansa.desk"], run, run_checks, run_processes, run_records, run_sandbox, run_worktrees, release, disk):
                             for name in ("write_json", "write_bytes", "write_text"):
                                 if hasattr(obj, name):
                                     full.enter_context(unittest.mock.patch.object(obj, name, side_effect=failing_write(getattr(obj, name))))
@@ -385,7 +385,7 @@ class ServerTest(DeskCase):
                                         "state": "cancelled", "provider": m.get("provider"), "error": m["error"]}
 
     def test_a_full_disk_still_stops_every_kind_at_its_limit_and_records_it_later(self):
-        from hansa import release, run
+        from hansa import release, run, run_checks
         for kind in ("worker", "verification", "check", "merge check", "try", "release"):
             with self.subTest(kind=kind):
                 d = Dispatcher(self.desk)
@@ -394,10 +394,12 @@ class ServerTest(DeskCase):
                                                    kind="verify" if kind == "verification" else "work")
                 else:
                     key, proc = self.serve_other_run(d, kind)
-                with self.serve_full_disk():
+                with self.serve_full_disk() as attempted:
                     self.failed_round(d)
                     self.assertIsNotNone(proc.poll(), "full disk prevented a time-limit stop")
                     self.failed_round(d)
+                    if kind == "try":
+                        self.assertIn((run_checks, "write_json", run.try_file(self.desk, key)), attempted)
                 ending, finish_merge = [], run.finish_merge_check
 
                 def merge_end(desk, tid):  # the merge check's record as its end is recorded; it is cleared after

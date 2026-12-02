@@ -967,7 +967,7 @@ class VocabularyTest(unittest.TestCase):
                 'VERDICT_COUNTS = {**dict.fromkeys(HOLDING_VERDICTS, "held"), "does not hold": "did_not_hold", '
                 '"unsure": "unsure"}': "cost.VERDICT_COUNTS gives each unheld verdict its own count name",
             },
-            "run.py": {
+            "run_checks.py": {
                 'return {"does not hold": "found it does not hold",':
                     "the note about an unverified merge says what each unheld verdict found",
             },

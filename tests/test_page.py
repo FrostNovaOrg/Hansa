@@ -1185,6 +1185,7 @@ class PageTest(DeskCase):
         with unittest.mock.patch.object(self.desk, "tasks", wraps=self.desk.tasks) as read, \
                 unittest.mock.patch.object(views, "show_text", side_effect=AssertionError("details read")), \
                 unittest.mock.patch("hansa.run.git", side_effect=AssertionError("git history read")) as git, \
+                unittest.mock.patch("hansa.run_checks.git", git), \
                 unittest.mock.patch("hansa.run_worktrees.git", git):
             start = time.perf_counter()
             code, first, _ = self.web_request("/api/tasks", headers=headers)

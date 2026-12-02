@@ -103,14 +103,14 @@ class NotifyTest(DeskCase):
         self.assertIn("hook of a hansa merge", r.stderr)
 
     def test_a_check_retry_sweeps_its_detached_process_after_clearing_the_checks_start(self):
-        from hansa import run
+        from hansa import run, run_checks
         [pid] = self.unmarked_worktree_process(self.repo)
         when = run.process_table()[pid][2]
         tid = self.desk.new_task("A killed check", lane="a")
         self.desk.update(tid, state="running", phase="checking", worktree=str(self.repo),
                          started=when - 20, check_started=when - 10)
         (self.desk.raw_dir(tid) / "check.exit").write_text("137\n")
-        with unittest.mock.patch.object(run, "check_killed", return_value=True):
+        with unittest.mock.patch.object(run_checks, "check_killed", return_value=True):
             m = run.finish_check(self.desk, tid)
         self.assertIsNone(m["check_started"])
         self.assertTrue(m["check_retry"])
