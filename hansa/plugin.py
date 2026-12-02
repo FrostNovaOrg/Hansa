@@ -3,11 +3,12 @@
 `hansa coordinator` starts the session with `--plugin-dir <a copy of hansa/mod>` and `--autocompact <working_at>`,
 both for that start only; hansa sets no environment variable but HANSA_MOD_SETTINGS, the path of the desk's own
 settings file, HANSA_MOD_CLEAR_DAILY, the window of `--clear-daily HH-HH` when the start gives one, those of the
-status line (line_env) and those of what the session started with (started_env), and changes no settings file, so no
-worker or `claude` the session starts gets it from hansa. When the page's coordinator model or effort differs from
-what the session started with, the mod sends the page's on the main loop's model requests from the next turn on
-(hooks/register.js says when exactly, and what it leaves as it is). The mod compacts the context once a turn has ended and the session is idle, at idle_at tokens after a minute
-(hooks/register.js says when exactly): it reads idle_at in the desk's settings file, the one the page saves, at each
+status line (line_env) and those of what the session started with and what the page held then (started_env), and
+changes no settings file, so no worker or `claude` the session starts gets it from hansa. When the page's coordinator
+model or effort differs from what the page held when the session started (so not when only the person's own --model
+or --effort did), the mod sends the page's on the main loop's model requests from the next turn on
+(hooks/register.js says when exactly, and what it leaves as it is). The mod compacts the context once a turn has ended
+and the session is idle, at idle_at tokens after a minute (hooks/register.js says when exactly): it reads idle_at in the desk's settings file, the one the page saves, at each
 decision, so a change there needs nothing kept in step. While the session works, Claude Code's own auto-compact
 compacts it, at the window --autocompact gives (working_at, read when the session starts). Both are the principal's,
 on the page (desk.COMPACT_DEFAULTS). Below idle_at, Claude Code's own idle compaction (2.1.299 or later) may compact a
@@ -24,9 +25,10 @@ files, and the mod writes none.
 The status line: the mod pins one line of hansa's own under the prompt with Claude Code's $.ui.status (one per
 plugin, beside the engine's own pinned notices). Only the person at the terminal sees it, never the model; it does
 not touch the statusLine command of a person's own settings, which stays as it is (hansa gives no statusLine). It
-shows hansa and the desk's name (alert.desk_name); the model and effort of the main loop's latest model request as
-it went out (turn.step; the effort also a Stop's), before the first request the session's model as /model shows it
-($.session.model) and the --effort the start gave (HANSA_MOD_EFFORT); then, each only when not zero, what is wrong,
+shows hansa and the desk's name (alert.desk_name); the session's model as /model shows it ($.session.model), or the
+model the mod sent on the main loop's latest model request when it sent another, and the effort of that request as it
+went out (turn.step; the effort also a Stop's), before the first request the --effort the start gave
+(HANSA_MOD_EFFORT); then, each only when not zero, what is wrong,
 what waits for the principal, the work and the workers' worth in the last 24 h; last the page's address without its
 key, which approves releases and which the coordinator could read off its own terminal (hansa web prints the link).
 Its figures come from summary(), which hansa serve writes at each round into SUMMARY in the desk's folder: counts and

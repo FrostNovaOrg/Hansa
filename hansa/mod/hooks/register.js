@@ -29,10 +29,11 @@
 //   start.
 // Otherwise the request goes on as the engine made it, so the person's own /model and /effort and the engine's
 // fallback model hold as before. A change saved in the middle of a turn holds from the next turn. A file it cannot
-// read, a value hansa would refuse, or a start that handed over less than all of what the page held: nothing is sent. A request on the page's model that came back with no response
-// (no stop reason, no usage, not interrupted, nothing of it shown) before any on that model came back whole: that
-// model is refused; it is sent once more, at once, on the model the engine had, says so once, and sends that model no
-// more until the page's model changes. It never changes the settings, and sends nothing a subagent asks.
+// read, a value hansa would refuse, or a start that handed over less than all of what the page held: nothing is sent.
+// A request on the page's model that came back with no response (no stop reason, no usage, not interrupted, nothing of
+// it shown) before any on that model came back whole: that model is refused; it is sent once more, at once, on the
+// model the engine had, says so once, and sends that model no more until the page's model changes. It never changes
+// the settings, and sends nothing a subagent asks.
 //
 // The daily clear: with `hansa coordinator --clear-daily HH-HH`, hansa also gives it HANSA_MOD_CLEAR_DAILY, a window of
 // hours in local time (22-03 runs past midnight), for that start only. Once in each window it clears the session
@@ -47,10 +48,10 @@
 // line of the person's own, which it leaves as it is. It reads the summary hansa serve writes at each round (plugin.py:
 // summary) every LINE_MS and when a turn of the main conversation ends: hansa and the desk's name; the session's model
 // as /model shows it, or the one the mod sent on the main loop's latest model request when it sent another, and the
-// effort of that request as it went out (before the first, the one the start gave, HANSA_MOD_EFFORT); then what is wrong, what waits for the principal, the work and the
-// last 24 h's cost; last, the
-// page's address, never its key. A summary missing or older than STALE_MS: hansa serve is not running. Words in the
-// alert language (the summary's; HANSA_MOD_LANGUAGE until there is one).
+// effort of that request as it went out (before the first, the one the start gave, HANSA_MOD_EFFORT); then what is
+// wrong, what waits for the principal, the work and the last 24 h's cost; last, the page's address, never its key. A
+// summary missing or older than STALE_MS: hansa serve is not running. Words in the alert language (the summary's;
+// HANSA_MOD_LANGUAGE until there is one).
 //
 // The launcher's session: with HANSA_MOD_LINE_ONLY=1 (a session hansa up starts through hansa notify-launch, which
 // gives it HANSA_MOD_SETTINGS as hansa coordinator does) it pins the line and compacts when idle at idle_at, as above,
