@@ -3,6 +3,7 @@
   "cards": [
     "docs/map/run.md",
     "docs/map/run-records.md",
+    "docs/map/run-processes.md",
     "docs/map/cli.md",
     "docs/map/helpers.md",
     "docs/map/desk.md",

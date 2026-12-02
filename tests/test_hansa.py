@@ -5984,7 +5984,7 @@ class DeskTest(DeskCase):
         self.assert_oom_launches(linux=False)
 
     def test_the_oom_wrapper_gives_way_to_the_command_so_the_recorded_pid_is_the_commands(self):
-        from hansa import run
+        from hansa import run, run_processes
         ready = self.tmp / "worker-pid"
         fake = self.tmp / "claude"
         fake.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''\
@@ -5999,7 +5999,7 @@ class DeskTest(DeskCase):
         # bash and dash exec a -c string's last command by themselves: a command after it, which never runs
         # once the script execs, makes the script's own exec what gives the worker the shell's pid
         with unittest.mock.patch.object(account, "LINUX", True), \
-                unittest.mock.patch.object(run, "OOM_SCRIPT", run.OOM_SCRIPT + "\n:"):
+                unittest.mock.patch.object(run_processes, "OOM_SCRIPT", run.OOM_SCRIPT + "\n:"):
             proc = run.start(self.desk, tid, "a", "claude")
         self.addCleanup(proc.wait, timeout=10)
         self.addCleanup(proc.kill)
@@ -7220,7 +7220,7 @@ class DeskTest(DeskCase):
         self.assertFalse(run._mac_parse_args(cut)[2])
 
     def test_a_process_that_keeps_execing_itself_does_not_stop_the_lookup(self):
-        from hansa import run
+        from hansa import run, run_processes
         tid, orphan = self.orphan_starting()
         again = ("import os, sys, time; time.sleep(0.01); "
                  "os.execv(sys.executable, [sys.executable, '-c', sys.argv[1], sys.argv[1], str(int(sys.argv[2]) + 1)])")
@@ -7233,7 +7233,7 @@ class DeskTest(DeskCase):
                 first.append(p)
                 return [b"ython3", b"", b""], [], False
             return real(p)
-        with unittest.mock.patch.object(run, "_mac_procargs", side_effect=procargs):
+        with unittest.mock.patch.object(run_processes, "_mac_procargs", side_effect=procargs):
             for _ in range(20):
                 first.clear()
                 self.assertEqual(run.pids_with_arg(m["launch"], m["started"]), [orphan.pid])
@@ -7692,7 +7692,7 @@ class DeskTest(DeskCase):
         # What a run leaves is reparented: once stopped it waits as a zombie until its new parent reaps it, at any
         # moment. Reaped between alive() and _state(), one look reads it as running (its start and state are both
         # unreadable then); an earlier look that saw it ended stands, whichever look the reaping falls in.
-        from hansa import run
+        from hansa import run, run_processes
         pid, start = 2 ** 31 - 2, "start-of-the-leftover"  # no process: the kernel's answers are told below
         real_kill, real_alive, real_state = os.kill, run.alive, run._state
         for reaped_in in range(1, 5):  # the look after the polite signal during which it is reaped
@@ -7721,8 +7721,8 @@ class DeskTest(DeskCase):
                 tid = self.desk.new_task("Add hello.txt")
                 self.desk.update(tid, started_procs={str(pid): start})
                 with unittest.mock.patch.object(run.os, "kill", kill), \
-                        unittest.mock.patch.object(run, "alive", alive), \
-                        unittest.mock.patch.object(run, "_state", state):
+                        unittest.mock.patch.object(run_processes, "alive", alive), \
+                        unittest.mock.patch.object(run_processes, "_state", state):
                     stopped = run.sweep(self.desk, tid)
                 self.assertNotEqual(now[0], "running")  # it was signalled
                 self.assertEqual([x["pid"] for x in stopped], [pid])
@@ -16858,7 +16858,7 @@ class PageLanguageTest(unittest.TestCase):
         from hansa import alert, release
         # These modules supply release/page summaries and the principal's alerts.
         # Read literals (including f-string parts), without treating English copy or commands as prose.
-        for name in ("release.py", "alert.py", "run.py", "run_records.py", "desk.py", "alert_push.py"):
+        for name in ("release.py", "alert.py", "run.py", "run_records.py", "run_processes.py", "desk.py", "alert_push.py"):
             path = Path(hansa.__file__).with_name(name)
             for node in ast.walk(ast.parse(path.read_text())):
                 if not isinstance(node, ast.Constant) or not isinstance(node.value, str):

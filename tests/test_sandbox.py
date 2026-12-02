@@ -74,10 +74,10 @@ class SandboxTest(DeskCase):
         self.assertEqual(len(self.desk.tasks()), 3)
 
     def test_a_refused_oom_score_write_still_executes_the_command(self):
-        from hansa import run
+        from hansa import run, run_processes
         script = run.OOM_SCRIPT.replace("/proc/self/oom_score_adj", str(self.tmp / "missing" / "oom_score_adj"))
         with unittest.mock.patch.object(account, "LINUX", True), \
-                unittest.mock.patch.object(run, "OOM_SCRIPT", script):
+                unittest.mock.patch.object(run_processes, "OOM_SCRIPT", script):
             argv = run.with_oom_score([sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(7)",
                                        "an argument with spaces; $still_literal"])
         self.assertEqual(argv[:4], ["/bin/sh", "-c", script, "hansa-oom"])
@@ -1059,7 +1059,7 @@ class SandboxTest(DeskCase):
         self.assertEqual(self.desk.meta(other)["state"], "queued")  # its lane is still the running task's
 
     def test_a_lookup_denied_for_another_reason_is_gone_only_by_a_different_start(self):
-        from hansa import run
+        from hansa import run, run_processes
         p = self.sleeper()
         start = run.proc_start(p.pid)
         self.assertTrue(start)
@@ -1071,7 +1071,7 @@ class SandboxTest(DeskCase):
                 self.assertTrue(run.alive(p.pid, ""))  # no start saved, so none says it is another: not gone
             with self.subTest(errno=error.errno, start_unreadable=True), \
                     unittest.mock.patch.object(run.os, "kill", side_effect=error), \
-                    unittest.mock.patch.object(run, "proc_start", return_value=""):
+                    unittest.mock.patch.object(run_processes, "proc_start", return_value=""):
                 self.assertTrue(run.alive(p.pid, start))  # its start cannot be read now: not gone
         with unittest.mock.patch.object(run.os, "kill",
                                         side_effect=ProcessLookupError(errno.ESRCH, "no such process")):
@@ -1098,29 +1098,29 @@ class SandboxTest(DeskCase):
         self.assertTrue(has_ended(p))  # ESRCH: gone, as before
 
     def test_a_process_whose_arguments_cannot_be_read_is_not_taken_for_gone(self):
-        from hansa import run
+        from hansa import run, run_processes
         if not run._ON_MAC:
             self.skipTest("Linux reads /proc")
         tid, orphan = self.orphan_starting()
         real = run._mac_procargs
-        with unittest.mock.patch.object(run, "_mac_procargs", side_effect=lambda p: None if p == orphan.pid else real(p)), \
+        with unittest.mock.patch.object(run_processes, "_mac_procargs", side_effect=lambda p: None if p == orphan.pid else real(p)), \
                 unittest.mock.patch.object(run.time, "sleep"), self.assertRaises(run.CannotLook):
             run.pids_with_arg(self.desk.meta(tid)["launch"])
         self.assertEqual(run.pids_with_arg(self.desk.meta(tid)["launch"]), [orphan.pid])
 
     def test_a_process_read_half_way_through_an_exec_is_read_again(self):
-        from hansa import run
+        from hansa import run, run_processes
         if not run._ON_MAC:
             self.skipTest("Linux reads /proc")
         tid, orphan = self.orphan_starting()
         real, halves = run._mac_procargs, [([b"ython3", b"", b""], [], False), ([b""], [], False)]  # as mid-exec
-        with unittest.mock.patch.object(run, "_mac_procargs",
+        with unittest.mock.patch.object(run_processes, "_mac_procargs",
                                         side_effect=lambda p: halves.pop(0) if p == orphan.pid and halves else real(p)), \
                 unittest.mock.patch.object(run.time, "sleep"):
             self.assertEqual(run.pids_with_arg(self.desk.meta(tid)["launch"]), [orphan.pid])
 
     def test_a_process_never_read_whole_is_not_the_worker_and_does_not_stop_the_lookup(self):
-        from hansa import run
+        from hansa import run, run_processes
         if not run._ON_MAC:
             self.skipTest("Linux reads /proc")
         tid, orphan = self.orphan_starting()
@@ -1135,14 +1135,14 @@ class SandboxTest(DeskCase):
             if p == other.pid:
                 return [b"x" * reads[p]], [], False
             return ([b"ython3", b"", b""], [], False) if reads[p] == 1 else real(p)
-        with unittest.mock.patch.object(run, "_mac_procargs", side_effect=procargs), \
+        with unittest.mock.patch.object(run_processes, "_mac_procargs", side_effect=procargs), \
                 unittest.mock.patch.object(run.time, "sleep"):
             self.assertEqual(run.pids_with_arg(self.desk.meta(tid)["launch"], self.desk.meta(tid)["started"]),
                              [orphan.pid])
         self.assertEqual(reads[other.pid], 1 + run.LOOK_TRIES)
 
     def test_a_process_read_alike_twice_is_taken_as_it_reads_after_the_second_read(self):
-        from hansa import run
+        from hansa import run, run_processes
         if not run._ON_MAC:
             self.skipTest("Linux reads /proc")
         tid, orphan = self.orphan_starting()
@@ -1153,7 +1153,7 @@ class SandboxTest(DeskCase):
         while (run._mac_procargs(other.pid) or [[b"perl"]])[0][:1] != [b"60"] and time.time() < end:
             time.sleep(0.02)
         real, reads = run._mac_procargs, []
-        with unittest.mock.patch.object(run, "_mac_procargs", side_effect=lambda p: (reads.append(p), real(p))[1]):
+        with unittest.mock.patch.object(run_processes, "_mac_procargs", side_effect=lambda p: (reads.append(p), real(p))[1]):
             m = self.desk.meta(tid)
             self.assertEqual(run.pids_with_arg(m["launch"], m["started"]), [orphan.pid])
         self.assertEqual(reads.count(other.pid), 2)
@@ -1178,7 +1178,7 @@ class SandboxTest(DeskCase):
 
     def test_working_in_checks_the_controlling_terminal_and_skips_unreadable_processes(self):
         import ctypes
-        from hansa import run
+        from hansa import run, run_processes
         folder = str(self.repo)
         table = {p: (1, f"start-{p}", 200) for p in (8101, 8102, 8103)}
 
@@ -1200,11 +1200,11 @@ class SandboxTest(DeskCase):
             return size
         for system in ("linux", "macos"):
             with self.subTest(system=system), \
-                    unittest.mock.patch.object(run, "process_table", return_value=table) as listing, \
+                    unittest.mock.patch.object(run_processes, "process_table", return_value=table) as listing, \
                     unittest.mock.patch.object(Path, "is_dir", return_value=system == "linux"), \
                     unittest.mock.patch.object(Path, "read_bytes", linux_stat), \
                     unittest.mock.patch.object(os, "readlink", return_value=folder), \
-                    unittest.mock.patch.object(run, "_mac_proc", side_effect=mac_proc), \
+                    unittest.mock.patch.object(run_processes, "_mac_proc", side_effect=mac_proc), \
                     unittest.mock.patch.object(ctypes, "CDLL", return_value=types.SimpleNamespace(proc_pidinfo=cwd)):
                 self.assertEqual(run.working_in([folder], since=100), {8101: "start-8101"})
                 listing.return_value = {}  # a supplied snapshot also keeps hansa's exclusions consistent with the scan
@@ -1623,12 +1623,12 @@ class SandboxTest(DeskCase):
 
     def test_off_macos_an_unreadable_proc_gives_an_unknown_start_and_state(self):
         import ctypes
-        from hansa import run
+        from hansa import run, run_processes
         p = self.sleeper()
-        with unittest.mock.patch.object(run, "_ON_MAC", False), \
+        with unittest.mock.patch.object(run_processes, "_ON_MAC", False), \
                 unittest.mock.patch.object(Path, "read_text", side_effect=OSError("gone")), \
                 unittest.mock.patch.object(Path, "read_bytes", side_effect=OSError("gone")), \
-                unittest.mock.patch.object(run, "_sysctl", side_effect=AssertionError("sysctl off macOS")):
+                unittest.mock.patch.object(run_processes, "_sysctl", side_effect=AssertionError("sysctl off macOS")):
             self.assertEqual(run.proc_start(p.pid), "")
             self.assertEqual(run._state(p.pid), "")
         with unittest.mock.patch.object(ctypes, "CDLL", return_value=object()):  # a libc without sysctl
@@ -4287,6 +4287,7 @@ class SandboxTest(DeskCase):
         with unittest.mock.patch.object(Desk, "tasks", count("tasks", tasks)), \
                 unittest.mock.patch.object(Desk, "paused", count("paused", paused)), \
                 unittest.mock.patch("hansa.run.server_state", count("server", server)), \
+                unittest.mock.patch("hansa.run_processes.server_state", count("server", server)), \
                 unittest.mock.patch("hansa.views.server_state", count("server", server)):
             st = views.status(self.desk)
         self.assertEqual(reads, {"tasks": 1, "paused": 2, "server": 1})  # paused: the status's own, and the waiting lines'
