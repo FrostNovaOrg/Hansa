@@ -29,7 +29,7 @@ from hansa.cli import main  # noqa: E402
 from hansa.desk import Desk, now, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem, waiting_reason  # noqa: E402
 from tests.kit import setUpModule, sh, sh_out, as_home, partial_write, until  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
-from tests.desk_case import DeskCase  # noqa: E402
+from tests.desk_case import DeskCase, probe_minutes  # noqa: E402
 
 
 class VerifyTest(DeskCase):
@@ -1953,7 +1953,7 @@ class VerifyTest(DeskCase):
         self.assertIn("conversation: a new one, as it runs model mimo-y, not mimo-x", shown)
         self.assertEqual(self.calls_of("forked.jsonl"), [])
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_a_follow_up_hansa_starts_again_after_a_dropped_connection_starts_a_new_conversation(self):
         # its first try went on from its parent's conversation, then the connection dropped before the model replied:
         # that try's own part holds no reply (only the parent's copied rows), so the next one begins a new conversation
@@ -1978,7 +1978,7 @@ class VerifyTest(DeskCase):
         self.assertIn("conversation: a new one, as its last try never reached the model",
                       views.show_text(self.desk, new))
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_a_verification_hansa_starts_again_goes_on_in_its_last_tries_conversation(self):
         from hansa import run
         tid = self.continued_parent()
@@ -2158,7 +2158,7 @@ class VerifyTest(DeskCase):
         self.assertNotIn("--resume", argv)
         self.assertIsNone(v.get("conversation"))
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_a_continued_verification_claude_code_cannot_go_on_with_starts_again_anew(self):
         from hansa import run
         tid = self.continued_parent()
@@ -2193,7 +2193,7 @@ class VerifyTest(DeskCase):
         self.assertIn(m["worktree"], told)
         self.assertIn(parent["head"][:12], told)
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_a_retry_after_a_resumed_run_dropped_its_connection_keeps_its_own_record(self):
         # Resumed, the run ends on a dropped connection: the task is queued again, in a new session, which also
         # leaves background work. That try is resumed in its own right, and nothing of the first try's carries.

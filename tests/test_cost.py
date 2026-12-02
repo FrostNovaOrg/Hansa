@@ -27,7 +27,7 @@ from hansa.desk import Desk, public_settings, validate, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem  # noqa: E402
 from hansa.web import start_web  # noqa: E402
 from tests.kit import setUpModule, NEED_UNIX_SOCKETS, skip_in_sandbox, skip_unless_ports, unix_sockets_refused  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
-from tests.desk_case import DeskCase  # noqa: E402
+from tests.desk_case import DeskCase, probe_minutes  # noqa: E402
 
 
 class CostTest(DeskCase):
@@ -382,7 +382,7 @@ class CostTest(DeskCase):
         self.assertEqual(text.count(taken), 1)  # only within the report
         self.assertEqual(cli.quoted_report("x", "w").count("BEGIN REPORT "), 2)  # the real module again
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_cost_counts_a_resumed_run_whose_answer_covers_the_whole_conversation_once(self):
         # RESUME_FACTS 2: a resumed call's modelUsage covers the run before it too; its own part is counted once
         m = self.resumed_tries(FAKE_RESUME_WHOLE="1")
@@ -1455,7 +1455,7 @@ class CostTest(DeskCase):
         d.tick()
         self.assertEqual(cost.report(self.desk, 1)["total"]["tokens"], total)
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_cost_counts_a_resumed_run_and_the_tries_around_it_once(self):
         from hansa import run
         # resumed, and the resumed run ends without its totals: its part of the session record, after the resume

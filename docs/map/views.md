@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-`views` builds page and `desks` data and formats `status`, `show`, `explain`, `diff`, `desks`, `ask`, `lane try` and `cost`. `merge`, `wait` and [notify](notify.md) share its helpers. `history` uses `hansa/history.py::text`. `page_messages` decodes English to `{code, values, text}` for Chinese. `hansa/page_messages.py::release_problem_zh` gives Chinese release errors directly. [Page](page.md), [cost](records.md), [waits](run.md) (`hansa/run.py::waiting_detail`).
+`views` builds page and `desks` data and formats `status`, `show`, `explain`, `diff`, `desks`, `ask`, `lane try` and `cost`. `merge`, `wait` and [notify](notify.md) use its helpers. `history` uses `hansa/history.py::text`. `page_messages` decodes English to `{code, values, text}`. `hansa/page_messages.py::release_problem_zh` gives Chinese release errors. [Page](page.md), [cost](records.md), [waits](run-providers.md) (`hansa/run_providers.py::waiting_detail`).
 
 ## Where a change starts
 

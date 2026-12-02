@@ -33,7 +33,7 @@ from hansa.desk import Desk, EFFORTS, now, public_settings, push_record, read_js
 from hansa.run import Dispatcher, provider_problem, waiting_reason  # noqa: E402
 from hansa.web import start_web  # noqa: E402
 from tests.kit import setUpModule, HELPER_DENY_LINE, NEED_PROCESSES, NEED_UNIX_SOCKETS, helper_as_shipped, partial_write, processes_refused, sh, skip_in_sandbox, stop_started_on, unix_sockets_refused, until  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
-from tests.desk_case import DeskCase  # noqa: E402
+from tests.desk_case import DeskCase, probe_minutes  # noqa: E402
 
 
 class ProviderTest(DeskCase):
@@ -1054,8 +1054,9 @@ class ProviderTest(DeskCase):
                     raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
                 return actual(argv, **kwargs)
 
-            with unittest.mock.patch.object(run, "PROBE_MINUTES", 0.004, create=True), \
+            with probe_minutes(0.004), \
                     unittest.mock.patch.object(run.subprocess, "run", answer):
+                self.assertIn("checked every 0.004 minutes", provider_problem(desk, s, "claude"))
                 try:
                     m = wait(d, desk, tid, lambda m: m["state"] == "done")
                 finally:
@@ -1181,7 +1182,7 @@ class ProviderTest(DeskCase):
                     desk.set_provider_state("claude", unreachable_since=time.time() - 600,
                                             unreachable_reason="the connection failed")
                     d = Dispatcher(desk)
-                    with unittest.mock.patch.object(run, "PROBE_MINUTES", 0, create=True):
+                    with probe_minutes(0):
                         d.tick()
                     self.assertFalse(getattr(d, "probes", {}))
                     self.assertEqual(desk.meta(tid)["state"], "queued")
@@ -1214,7 +1215,7 @@ class ProviderTest(DeskCase):
             def probe(desk, name):
                 return check(desk, name, timeout=8)
 
-            with unittest.mock.patch.object(run, "PROBE_MINUTES", 0, create=True), \
+            with probe_minutes(0), \
                     unittest.mock.patch.object(run, "check_provider", probe), \
                     unittest.mock.patch.object(run.subprocess, "run", request):
                 try:
@@ -3772,7 +3773,7 @@ class ProviderTest(DeskCase):
 
     def test_page_provider_check_keeps_translated_detail_after_reload(self):
         detail = "claude was not found; install Claude Code or set HANSA_CLAUDE"
-        with unittest.mock.patch("hansa.run.claude_bin", side_effect=RuntimeError(detail)):
+        with unittest.mock.patch("hansa.run_providers.claude_bin", side_effect=RuntimeError(detail)):
             reply = self.page_post("/api/check", {"provider": "claude"})
         reloaded = Desk(self.desk.root)
         saved = reloaded.provider_state()["claude"]["check"]
@@ -4229,7 +4230,7 @@ class ProviderTest(DeskCase):
         self.assertIn("not written in the", m["error"])
         self.assertFalse(run.alive(m.get("pid")))
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_a_restarted_try_claude_code_cannot_go_on_with_starts_again_once_anew(self):
         from hansa import run
         self.restart_lane("econnreset", {"FAKE_FORK_LOST": "gone"})
@@ -5738,7 +5739,7 @@ class AdapterKindTableTest(DeskCase):
 
 
 class AdapterRunTableTest(DeskCase):
-    """hansa/run.py's ADAPTERS: what a run of an adapter kind's provider starts, with which environment, and what is
+    """hansa/run_providers.py's ADAPTERS: what a run of an adapter kind's provider starts, with which environment, and what is
     kept from workers, by kind. A made-up kind, added to both tables (desk.py's ADAPTER_KINDS too) for the length of a
     test, gets each of codex's treatments; the old code, which tested the name, did not."""
 
@@ -5750,7 +5751,7 @@ class AdapterRunTableTest(DeskCase):
 
     def fake_kind(self):
         """Adds kind fake to both tables until the test ends: in desk.py's, fake_home (its sign-in folder) and
-        fake_mode; in run.py's, the stub adapter self.stub, which records its environment in self.seen and then runs
+        fake_mode; in run_providers.py's, the stub adapter self.stub, which records its environment in self.seen and then runs
         the suite's worker program, and its variables HANSA_FAKE_."""
         from hansa import desk as desk_module, run
         self.stub, self.seen = self.tmp / "fake-adapter", self.tmp / "fake-adapter-env.json"
@@ -5959,12 +5960,14 @@ class AdapterRunTableTest(DeskCase):
                     self.stub.write_text("#!/bin/sh\n")
                     self.stub.chmod(0o644)
                 said = f"Fake adapter cannot be run: {self.stub} (missing or not an executable file)"
-                with unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")):
+                with unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")) as no_start, \
+                        unittest.mock.patch("hansa.run_providers.provider_env", no_start):
                     self.assertEqual(provider_problem(self.desk, s, "fx"), said)
                     self.assertEqual(run.check_provider(self.desk, "fx")["detail"], said)
                     Dispatcher(self.desk).tick()
                     self.assertEqual(self.desk.meta(tid)["state"], "queued")
                     self.assertIn(said, waiting_reason(self.desk, self.desk.settings(), self.desk.meta(tid), set()))
+                    no_start.assert_not_called()
 
     def test_a_lost_sign_in_names_the_kinds_own_sign_in(self):
         from hansa import run
@@ -5998,8 +6001,11 @@ class AdapterRunTableTest(DeskCase):
         s["lanes"]["d"] = {**copy.deepcopy(s["lanes"]["a"]), "providers": ["fx", "claude"]}
         self.assertEqual(self.desk.save_settings(s), [])
         tid = self.desk.new_task("Wait for claude", lane="a")
-        with unittest.mock.patch.object(run, "claude_bin", side_effect=RuntimeError("claude was not found")):
-            Dispatcher(self.desk).tick()
+        with unittest.mock.patch("hansa.run_providers.claude_bin", side_effect=RuntimeError("claude was not found")) as missing, \
+                unittest.mock.patch("hansa.run_sandbox.claude_bin", missing):
+            dispatcher = Dispatcher(self.desk)
+            dispatcher.tick()
+            self.assertTrue(dispatcher.start_waits("a", s, {}))
         self.assertEqual(self.desk.meta(tid)["state"], "queued")
         # held: a, on claude alone; not b (fx) nor c (fx, codex); d, which can run on fx, is not held either, as a
         # lane with codex and claude was not before
@@ -6061,13 +6067,16 @@ class AdapterRunTableTest(DeskCase):
         s["lanes"]["c"] = {**copy.deepcopy(s["lanes"]["a"]), "providers": ["codex"]}
         self.assertEqual(self.desk.save_settings(s), [])
         tid = self.desk.new_task("Wait for claude", lane="a")
-        with unittest.mock.patch.object(run, "claude_bin", side_effect=RuntimeError("claude was not found")):
-            Dispatcher(self.desk).tick()
+        with unittest.mock.patch("hansa.run_providers.claude_bin", side_effect=RuntimeError("claude was not found")) as missing, \
+                unittest.mock.patch("hansa.run_sandbox.claude_bin", missing):
+            dispatcher = Dispatcher(self.desk)
+            dispatcher.tick()
+            self.assertTrue(dispatcher.start_waits("a", s, {}))
         self.assertEqual(self.desk.meta(tid)["state"], "queued")
         held = run.sandbox_held(self.desk)  # lane b, on fx alone, is the other test's
         self.assertEqual(("a" in held, "c" in held), (True, False))
 
-    # -- what run.py reads of an adapter kind's runs and checks, asked of the table, not of the name ----------
+    # -- what run_providers.py reads of an adapter kind's runs and checks, asked of the table, not of the name ----------
     def run_task(self, tid, provider="fx", lane="a"):
         """Starts task tid on this provider, as the dispatcher does, waits for it and finishes it: its command line."""
         from hansa import run

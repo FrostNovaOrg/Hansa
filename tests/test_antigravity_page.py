@@ -358,9 +358,9 @@ class AntigravityPageTest(DeskCase):
         with unittest.mock.patch.object(run.sys, "platform", "linux"):
             texts["antigravity_not_mac"] = run.antigravity_problem(entry)
         with unittest.mock.patch.object(run.sys, "platform", "darwin"):
-            with unittest.mock.patch.object(run, "ANTIGRAVITY_ADAPTER", self.tmp / "nowhere" / "claude-or-agy"):
+            with unittest.mock.patch("hansa.run_providers.ANTIGRAVITY_ADAPTER", self.tmp / "nowhere" / "claude-or-agy"):
                 texts["adapter"] = run.antigravity_problem(entry)
-            with unittest.mock.patch.object(run, "ANTIGRAVITY_ADAPTER", adapter):
+            with unittest.mock.patch("hansa.run_providers.ANTIGRAVITY_ADAPTER", adapter):
                 texts["program"] = run.antigravity_problem(entry)
                 entry["antigravity_path"] = str(adapter)
                 texts["antigravity_missing"] = run.antigravity_problem(entry)

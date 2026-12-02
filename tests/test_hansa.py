@@ -60,7 +60,7 @@ from tests.kit import (  # noqa: E402 - the suite's shared support (tests/kit.py
     BG_NOTICE, FAKE, MACOS_GLOB, macos_rx, FAKE_SRT, tmp_writable, TURN_SESSION_ID, SECRETS, HELPER_DENY_LINE,
     HELPER_BASH_HOOK, turn_hook_input, check_turn_hooks, stop_started_on, sh, sandbox_glob, macos_match, may_write,
     sh_out, FAKEHOME, ROOT_ABOVE, as_home, root_above, unreadable_proc_root, partial_write, helper_as_shipped)
-from tests.desk_case import DeskCase  # noqa: E402 - DeskTest's setUp, helpers and class attributes
+from tests.desk_case import DeskCase, probe_minutes  # noqa: E402 - DeskTest's setUp, helpers and class attributes
 
 
 # The write inventory below groups callers that use the same writer. The failure column describes the tests
@@ -6026,7 +6026,7 @@ class DeskTest(DeskCase):
                     tid = self.desk.new_task("Start a missing program")
                     # gone after claude_bin found it, or never found by Popen: claude_bin's own fallback would be the real one
                     with unittest.mock.patch.object(account, "LINUX", linux), \
-                            unittest.mock.patch.object(run, "claude_bin", lambda: missing):
+                            unittest.mock.patch("hansa.run_providers.claude_bin", lambda: missing):
                         self.assertEqual(run.with_oom_score([missing, "-p"], str(self.tmp), dict(os.environ)),
                                          [missing, "-p"])
                         Dispatcher(self.desk).tick()
@@ -12027,7 +12027,7 @@ class DeskTest(DeskCase):
         self.assert_page_code(m["error"], "program_error", reason="no_output")
         self.assert_page_code(m["error"].removeprefix("error_during_execution: "), "no_output", exit="1")
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_a_task_hansa_starts_again_goes_on_in_its_last_tries_conversation(self):
         from hansa import run
         ended = {"econnreset": "the connection to the provider dropped", "kill": "the system stopped it (exit ",
@@ -12074,7 +12074,7 @@ class DeskTest(DeskCase):
                 self.assertEqual(sum(r["usage"]["mimo-x"]["in"] for r in cost.task_runs(m)), 300 + own)
                 self.assertEqual(run.progress_of(self.desk, m)["replies"], 3)
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_a_task_hansa_starts_again_elsewhere_or_without_a_record_starts_anew(self):
         from hansa import run
         s = self.desk.settings()
@@ -12162,7 +12162,7 @@ class DeskTest(DeskCase):
         self.assertEqual(run.lacks_switches(run.provider_program(p)), "")  # all listed: it goes on
         self.assertIn("no-such-claude", run.lacks_switches(str(self.tmp / "no-such-claude")))  # not there: no going on
 
-    @unittest.mock.patch("hansa.run.PROBE_MINUTES", 0, create=True)
+    @probe_minutes(0)
     def test_a_continued_start_claude_code_cannot_go_on_with_starts_again_once_anew(self):
         # Told by its shape (run.conversation_lost): a start that carried --resume ended at once on an error, with no
         # model's reply; the stand-in's "gone" ends with no answer at all, its "long" with an error answer and a
@@ -16862,7 +16862,7 @@ class PageLanguageTest(unittest.TestCase):
         # These modules supply release/page summaries and the principal's alerts.
         # Read literals (including f-string parts), without treating English copy or commands as prose.
         for name in ("release.py", "alert.py", "run.py", "run_records.py", "run_processes.py",
-                     "run_worktrees.py", "run_sandbox.py", "run_checks.py", "desk.py", "alert_push.py"):
+                     "run_worktrees.py", "run_sandbox.py", "run_checks.py", "run_providers.py", "desk.py", "alert_push.py"):
             path = Path(hansa.__file__).with_name(name)
             for node in ast.walk(ast.parse(path.read_text())):
                 if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
@@ -18822,7 +18822,7 @@ from tests.test_codex import CodexTest  # noqa: E402 - the Codex provider, split
 from tests.test_cost import CostTest  # noqa: E402 - cost, prices and the work calendar, split out of DeskTest
 from tests.test_providers import ProviderTest  # noqa: E402 - providers, rests and pings, split out of DeskTest
 from tests.test_providers import AdapterKindTableTest  # noqa: E402 - desk.py's table of adapter kinds (ADAPTER_KINDS)
-from tests.test_providers import AdapterRunTableTest  # noqa: E402 - run.py's table of adapter kinds (ADAPTERS)
+from tests.test_providers import AdapterRunTableTest  # noqa: E402 - run_providers.py's table of adapter kinds (ADAPTERS)
 from tests.test_antigravity import AntigravitySettingsTest  # noqa: E402 - kind antigravity's settings and shared fences
 from tests.test_antigravity import AntigravityRunTest  # noqa: E402 - what a run of kind antigravity gets
 from tests.test_antigravity_adapter import AntigravityAdapterTest  # noqa: E402 - hansa with the real Antigravity adapter over its fake agy

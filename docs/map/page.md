@@ -6,7 +6,7 @@ The public page shell at `/` and its authenticated API. Root APIs accept desk or
 
 ## Data
 
-Saves use [desk](desk.md), `alert_push`, `rests` and [release](release.md). Alert test, push test, Ping: `hansa/alert.py::test`, `hansa/alert_push.py::test`, `hansa/run.py::check_provider`. Settings saves create missing lane `brief.md`. `hansa/web.py::start_web` loads keys once. Language shares local storage. Non-root paths prefix token, tab, settings section and cost period session keys.
+Saves use [desk](desk.md), `alert_push`, `rests` and [release](release.md). Alert test, push test, Ping: `hansa/alert.py::test`, `hansa/alert_push.py::test`, `hansa/run_providers.py::check_provider`. Settings saves create missing lane `brief.md`. `hansa/web.py::start_web` loads keys once. Language shares local storage. Non-root paths prefix token, tab, settings section and cost period session keys.
 
 ## Dependencies
 

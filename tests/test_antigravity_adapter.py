@@ -28,7 +28,7 @@ REPO = Path(__file__).resolve().parent.parent
 AGY_TESTS = REPO / "contrib" / "antigravity" / "tests"
 FAKES, FIXTURES = AGY_TESTS / "fakes", AGY_TESTS / "fixtures"
 MODEL = "gemini-3.8-flash-low"  # the model the adapter's fixtures name (their init event)
-# The srt hansa names (run.srt_bin, patched to it), which hansa gives the adapter (HANSA_ANTIGRAVITY_SRT): the adapter's
+# The srt hansa names (run_providers.srt_bin, patched to it), which hansa gives the adapter (HANSA_ANTIGRAVITY_SRT): the adapter's
 # calls (their command runs its inner script, named hansa-agy) go to the adapter's fake srt, every other to the
 # suite's. The srt first on PATH, which the adapter falls back to when hansa names none, refuses the adapter's calls.
 SRT = """#!{py}
@@ -50,12 +50,12 @@ class AntigravityAdapterTest(DeskCase):
 
     def setUp(self):
         super().setUp()
-        from hansa import run, run_sandbox
+        from hansa import run_sandbox
         for f in FAKES.iterdir():  # as agykit does: the fakes may have lost their mode in a checkout
             if f.is_file() and not f.name.startswith("."):
                 f.chmod(0o755)
         if sys.platform != "darwin":  # the adapter has been tried on macOS only (run.ANTIGRAVITY_SYSTEMS)
-            patch = unittest.mock.patch.object(run, "ANTIGRAVITY_SYSTEMS", (sys.platform,))
+            patch = unittest.mock.patch("hansa.run_providers.ANTIGRAVITY_SYSTEMS", (sys.platform,))
             patch.start()
             self.addCleanup(patch.stop)
         # the fakes' folder: fake.json and their records (srt-calls.jsonl apart from the suite's srt's, in self.tmp)
@@ -74,7 +74,7 @@ class AntigravityAdapterTest(DeskCase):
             srt.write_text(SRT.format(py=sys.executable, named=named, agy_srt=str(FAKES / "srt"),
                                       suite_srt=str(suite / "srt")))
             srt.chmod(0o755)
-        named = unittest.mock.patch.object(run, "srt_bin", lambda: str(self.tmp / "hansa-srt" / "srt"))
+        named = unittest.mock.patch("hansa.run_providers.srt_bin", lambda: str(self.tmp / "hansa-srt" / "srt"))
         named.start()
         self.addCleanup(named.stop)
         self.home = self.tmp / "agy-home"

@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-The optional Antigravity adapter, for macOS: a provider of the kind `antigravity` runs its workers through Google's `agy` instead of Claude Code, shaped as the Codex adapter is. hansa starts the adapter's wrapper in `claude`'s place for that provider's runs alone; the shim runs `agy` in the sandbox runtime inside the worker's sandbox and answers in the shape hansa reads from `claude -p --output-format json`. Its provider check makes no model call. Choosing the adapter and its environment is [run](run.md)'s; the provider's settings and set-up suggestions are [desk](desk.md)'s.
+The optional Antigravity adapter, for macOS: a provider of the kind `antigravity` runs its workers through Google's `agy` instead of Claude Code, shaped as the Codex adapter is. hansa starts the adapter's wrapper in `claude`'s place for that provider's runs alone; the shim runs `agy` in the sandbox runtime inside the worker's sandbox and answers in the shape hansa reads from `claude -p --output-format json`. Its provider check makes no model call. Choosing the adapter and its environment is [run providers](run-providers.md)'s; the provider's settings and set-up suggestions are [desk](desk.md)'s.
 
 ## Where to enter
 
@@ -13,7 +13,7 @@ The optional Antigravity adapter, for macOS: a provider of the kind `antigravity
 - `contrib/antigravity/shim/hansa_antigravity_shim.py::srt_settings`: the sandbox `agy` runs in.
 - `contrib/antigravity/shim/hansa_antigravity_shim.py::classify` and `contrib/antigravity/shim/hansa_antigravity_shim.py::final_error`: failures read.
 - `contrib/antigravity/bin/claude-or-agy`: the Perl wrapper.
-- `hansa/run.py::ANTIGRAVITY_ADAPTER` and `hansa/desk.py::antigravity_suggestion`.
+- `hansa/run_providers.py::ANTIGRAVITY_ADAPTER` and `hansa/desk.py::antigravity_suggestion`.
 
 ## Data
 
@@ -25,7 +25,7 @@ The shim imports neither hansa nor the Codex adapter: what it shares with the Co
 
 ## Traps
 
-- It has been tried on macOS only; on another system hansa reports the provider as unusable (`hansa/run.py::antigravity_problem`).
+- It has been tried on macOS only; on another system hansa reports the provider as unusable (`hansa/run_providers.py::antigravity_problem`).
 - Resume is not supported: a `--resume` call gets an error answer.
 - A fix in code it shares with the Codex shim may be needed there too ([Codex adapter](codex.md)).
 

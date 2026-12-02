@@ -1832,11 +1832,11 @@ class SandboxTest(DeskCase):
         self.assertAlmostEqual(until, t0 + 31 * 86400, delta=5)
 
     def test_a_detail_reader_that_raises_does_not_keep_a_run_from_ending(self):
-        from hansa import run, run_records
+        from hansa import run, run_providers, run_records
 
         def broken(*_):
             raise RuntimeError("a reader broke")
-        for owner, name in ((run_records, "usage_of"), (run, "reset_time"), (run, "background_left")):
+        for owner, name in ((run_records, "usage_of"), (run_providers, "reset_time"), (run, "background_left")):
             patch = unittest.mock.patch.object(owner, name, broken)
             patch.start()
             self.addCleanup(patch.stop)
@@ -4287,6 +4287,7 @@ class SandboxTest(DeskCase):
         with unittest.mock.patch.object(Desk, "tasks", count("tasks", tasks)), \
                 unittest.mock.patch.object(Desk, "paused", count("paused", paused)), \
                 unittest.mock.patch("hansa.run.server_state", count("server", server)), \
+                unittest.mock.patch("hansa.run_providers.server_state", count("server", server)), \
                 unittest.mock.patch("hansa.run_processes.server_state", count("server", server)), \
                 unittest.mock.patch("hansa.views.server_state", count("server", server)):
             st = views.status(self.desk)
