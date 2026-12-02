@@ -2070,8 +2070,8 @@ class NotifyTest(DeskCase):
         # inherit them), nothing in a settings file, no second copy of the thresholds
         self.assertEqual(env["HANSA_MOD_SETTINGS"], str(self.desk.settings_path))
         self.assertEqual(sorted(k for k in env if k.startswith("HANSA_MOD")), ["HANSA_MOD_DESK", "HANSA_MOD_EFFORT",
-                         "HANSA_MOD_LANGUAGE", "HANSA_MOD_MODEL", "HANSA_MOD_PROVIDER", "HANSA_MOD_SETTINGS",
-                         "HANSA_MOD_SUMMARY"])
+                         "HANSA_MOD_LANGUAGE", "HANSA_MOD_MODEL", "HANSA_MOD_PAGE_EFFORT", "HANSA_MOD_PAGE_MODEL",
+                         "HANSA_MOD_PAGE_PROVIDER", "HANSA_MOD_PROVIDER", "HANSA_MOD_SETTINGS", "HANSA_MOD_SUMMARY"])
         self.assertEqual(sorted(p.name for p in self.desk.mod_dir.iterdir()), sorted([copy.name, "start.json"]))
         self.assertNotIn("CLAUDE_CODE_PLUGIN_DIRS", env)
         self.assertFalse({"enabledPlugins", "env", "autoCompactWindow"} & set(json.loads(argv[argv.index("--settings") + 1])))
@@ -2406,44 +2406,64 @@ class NotifyTest(DeskCase):
     # -- the daily clear: hansa hands the window to the mod, and records each clear ---------------------------------
 
     def test_the_start_hands_the_mod_and_records_the_provider_model_and_effort_the_session_started_with(self):
-        # the page's: the provider, its model or the coordinator's own, the effort
+        # the page's: the provider, its model or the coordinator's own, the effort; and what the page held, the same
         argv, env, said = self.start_with_mod()
-        began = {"HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "opus", "HANSA_MOD_EFFORT": "max"}
+        began = {"HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "opus", "HANSA_MOD_EFFORT": "max",
+                 "HANSA_MOD_PAGE_PROVIDER": "claude", "HANSA_MOD_PAGE_MODEL": "opus", "HANSA_MOD_PAGE_EFFORT": "max"}
         self.assertEqual({k: env.get(k) for k in began}, began)
-        self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
-                         {"provider": "claude", "model": "opus", "effort": "max"})
+        recorded = ("provider", "model", "effort", "page_provider", "page_model", "page_effort")
+        self.assertEqual((plugin.STARTED_WITH, plugin.PAGE_AT_START), (recorded[:3], recorded[3:]))
+        self.assertEqual({k: self.mod_record()[k] for k in recorded}, {"provider": "claude", "model": "opus",
+                         "effort": "max", "page_provider": "claude", "page_model": "opus", "page_effort": "max"})
         s = self.desk.settings()
         s["providers"]["claude"]["model"] = "claude-sonnet-5-5[1m]"
         s["coordinator"].update(model="", effort="")
         self.desk.save_settings(s)
-        argv, env, said = self.start_with_mod()
-        self.assertEqual((env["HANSA_MOD_MODEL"], env["HANSA_MOD_EFFORT"]), ("claude-sonnet-5-5[1m]", ""))
-        self.assertEqual((self.mod_record()["model"], self.mod_record()["effort"]), ("claude-sonnet-5-5[1m]", ""))
-        # the caller's own --model and --effort come after hansa's, and Claude Code takes the last: those
+        argv, env, said = self.start_with_mod()  # a blank model on the page: its provider's, at the start and held
+        self.assertEqual((env["HANSA_MOD_MODEL"], env["HANSA_MOD_EFFORT"], env["HANSA_MOD_PAGE_MODEL"],
+                          env["HANSA_MOD_PAGE_EFFORT"]), ("claude-sonnet-5-5[1m]", "", "claude-sonnet-5-5[1m]", ""))
+        self.assertEqual({k: self.mod_record()[k] for k in recorded}, {"provider": "claude",
+                         "model": "claude-sonnet-5-5[1m]", "effort": "", "page_provider": "claude",
+                         "page_model": "claude-sonnet-5-5[1m]", "page_effort": ""})
+        # the caller's own --model and --effort come after hansa's, and Claude Code takes the last: those are what the
+        # session starts with; what the page held is handed over apart, as it was
         argv, env, said = self.start_with_mod("--model", "haiku", "--effort=low")
         self.assertEqual((argv[-3:], env["HANSA_MOD_MODEL"], env["HANSA_MOD_EFFORT"]),
                          (["--model", "haiku", "--effort=low"], "haiku", "low"))
-        self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
-                         {"provider": "claude", "model": "haiku", "effort": "low"})
+        self.assertEqual((env["HANSA_MOD_PAGE_PROVIDER"], env["HANSA_MOD_PAGE_MODEL"], env["HANSA_MOD_PAGE_EFFORT"]),
+                         ("claude", "claude-sonnet-5-5[1m]", ""))
+        self.assertEqual({k: self.mod_record()[k] for k in recorded}, {"provider": "claude", "model": "haiku",
+                         "effort": "low", "page_provider": "claude", "page_model": "claude-sonnet-5-5[1m]",
+                         "page_effort": ""})
         # no mod: nothing handed over, and the record keeps what the session started with all the same
         argv, env, said = self.start_with_mod(version="2.1.200")
-        self.assertFalse({"HANSA_MOD_PROVIDER", "HANSA_MOD_MODEL", "HANSA_MOD_EFFORT"} & set(env))
-        self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
-                         {"provider": "claude", "model": "claude-sonnet-5-5[1m]", "effort": ""})
-        # what is not a provider's or a model's name is not handed over (the plan may be the account's to write)
+        self.assertFalse({k for k in env if k.startswith("HANSA_MOD")})
+        self.assertEqual({k: self.mod_record()[k] for k in recorded}, {"provider": "claude",
+                         "model": "claude-sonnet-5-5[1m]", "effort": "", "page_provider": "claude",
+                         "page_model": "claude-sonnet-5-5[1m]", "page_effort": ""})
+        # what is not a provider's or a model's name is not handed over (the plan may be the account's to write); what
+        # the page held, only all of it, each of its kind (a blank model never: the start names the provider's)
+        page = {"provider": "claude", "model": "opus", "effort": ""}
         self.assertEqual(plugin.started_env("Claude Code", "-x"), {})
         self.assertEqual(plugin.started_env("claude", "opus"), {"HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "opus"})
+        self.assertEqual(plugin.started_env("claude", "haiku", page), {
+            "HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "haiku", "HANSA_MOD_PAGE_PROVIDER": "claude",
+            "HANSA_MOD_PAGE_MODEL": "opus", "HANSA_MOD_PAGE_EFFORT": ""})
+        for bad in ({"provider": "Claude"}, {"provider": None}, {"model": ""}, {"model": "-x"}, {"model": None},
+                    {"effort": "extreme"}, {"effort": None}):
+            self.assertEqual(plugin.started_env("claude", "haiku", {**page, **bad}),
+                             {"HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "haiku"}, bad)
         # what root gives the account to record is checked: each of its kind, else not known
-        for bad in ({"provider": "../x", "model": "-x", "effort": "extreme"}, {"provider": 5, "model": None, "effort": []},
-                    {}):
-            plugin.record_start(self.desk, {**self.mod_record(), **{k: None for k in plugin.STARTED_WITH}, **bad},
-                                root=True)
-            self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
-                             {"provider": None, "model": None, "effort": None}, bad)
-        plugin.record_start(self.desk, {**self.mod_record(), "provider": "zhipu", "model": "glm-5", "effort": ""},
+        for bad in ({"provider": "../x", "model": "-x", "effort": "extreme", "page_provider": "../x", "page_model": "-x",
+                     "page_effort": "extreme"}, {"provider": 5, "model": None, "effort": [], "page_provider": 5,
+                                                 "page_model": None, "page_effort": []}, {}):
+            plugin.record_start(self.desk, {**self.mod_record(), **{k: None for k in recorded}, **bad}, root=True)
+            self.assertEqual({k: self.mod_record()[k] for k in recorded}, {k: None for k in recorded}, bad)
+        plugin.record_start(self.desk, {**self.mod_record(), "provider": "zhipu", "model": "glm-5", "effort": "",
+                                        "page_provider": "zhipu", "page_model": "glm-5", "page_effort": "high"},
                             root=True)
-        self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
-                         {"provider": "zhipu", "model": "glm-5", "effort": ""})
+        self.assertEqual({k: self.mod_record()[k] for k in recorded}, {"provider": "zhipu", "model": "glm-5",
+                         "effort": "", "page_provider": "zhipu", "page_model": "glm-5", "page_effort": "high"})
 
     def test_given_model_is_the_last_model_a_command_line_gives(self):
         self.assertEqual(plugin.given_model([]), "")
@@ -2456,7 +2476,8 @@ class NotifyTest(DeskCase):
         self.assertEqual(env["HANSA_MOD_CLEAR_DAILY"], "22-03")
         self.assertEqual(sorted(k for k in env if k.startswith("HANSA_MOD")),
                          sorted(["HANSA_MOD_CLEAR_DAILY", "HANSA_MOD_SETTINGS", *plugin.line_env(self.desk, "", "en"),
-                                 *plugin.started_env("claude", "opus")]))
+                                 *plugin.started_env("claude", "opus",
+                                                     {"provider": "claude", "model": "opus", "effort": "max"})]))
         self.assertFalse({"--clear-daily", "22-03"} & set(argv))
         self.assertIn("dontAsk", argv)
         self.assertNotIn("did not", said)

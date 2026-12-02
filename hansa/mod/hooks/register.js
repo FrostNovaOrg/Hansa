@@ -13,18 +13,23 @@
 // file of its own, keeps nothing in $.store, and never repeats what a read of the file said.
 //
 // The coordinator's model and effort: hansa coordinator also gives it what the session started with, the coordinator
-// provider's name (HANSA_MOD_PROVIDER), the model (HANSA_MOD_MODEL) and the effort (HANSA_MOD_EFFORT, '' for none).
-// When a turn of the main conversation starts it reads the same file once, for that whole turn: under "coordinator"
-// the provider, model and effort the page holds now (a blank model: the provider's, under "providers"), each only as
-// hansa would take it (desk.py: model_name_ok, EFFORTS). On each model request of that turn's main loop it sends
-// - the page's effort, when it is a level and not the one the session started with (a blank one waits for the next
+// provider's name (HANSA_MOD_PROVIDER), the model (HANSA_MOD_MODEL) and the effort (HANSA_MOD_EFFORT, '' for none,
+// which the line shows), and what the page held for the coordinator then, before the person's own --model and
+// --effort: the provider (HANSA_MOD_PAGE_PROVIDER), the model (HANSA_MOD_PAGE_MODEL, its provider's when the page left
+// it blank) and the effort (HANSA_MOD_PAGE_EFFORT, '' for none). When a turn of the main conversation starts it reads
+// the same file once, for that whole turn: under "coordinator" the provider, model and effort the page holds now (a
+// blank model: the provider's, under "providers"), each only as hansa would take it (desk.py: model_name_ok, EFFORTS).
+// It sends only what the page changed after the start, so a --model or --effort the person gave holds until then. On
+// each model request of that turn's main loop it sends
+// - the page's effort, when it is a level and not the one the page held at the start (a blank one waits for the next
 //   start: Claude Code's own default cannot be sent);
-// - the page's model, when it is not the one the session started with and the provider is the same, or both are
-//   subscriptions on the same login (the same config_dir), which differ only in the model. Another provider is
-//   another endpoint, key or login, which the process got at its start: that waits for the next start.
+// - the page's model, when the page's provider or model is not the one it held at the start, and its provider is the
+//   session's own, or both are subscriptions on the same login (the same config_dir), which differ only in the model.
+//   Another provider is another endpoint, key or login, which the process got at its start: that waits for the next
+//   start.
 // Otherwise the request goes on as the engine made it, so the person's own /model and /effort and the engine's
 // fallback model hold as before. A change saved in the middle of a turn holds from the next turn. A file it cannot
-// read, or a value hansa would refuse: nothing is sent. A request on the page's model that came back with no response
+// read, a value hansa would refuse, or a start that handed over less than all of what the page held: nothing is sent. A request on the page's model that came back with no response
 // (no stop reason, no usage, not interrupted, nothing of it shown) before any on that model came back whole: that
 // model is refused; it is sent once more, at once, on the model the engine had, says so once, and sends that model no
 // more until the page's model changes. It never changes the settings, and sends nothing a subagent asks.
@@ -40,9 +45,9 @@
 // The status line: when hansa gives it HANSA_MOD_SUMMARY (whenever it loads the mod: plugin.py MOD_NEEDS), it pins one
 // line under the prompt with $.ui.status, for the person at the terminal (the model never reads it), beside a status
 // line of the person's own, which it leaves as it is. It reads the summary hansa serve writes at each round (plugin.py:
-// summary) every LINE_MS and when a turn of the main conversation ends: hansa and the desk's name; the model and effort
-// of the main loop's latest model request as it went out (before the first, the session's model as /model shows it and
-// the effort the start gave, HANSA_MOD_EFFORT); then what is wrong, what waits for the principal, the work and the
+// summary) every LINE_MS and when a turn of the main conversation ends: hansa and the desk's name; the session's model
+// as /model shows it, or the one the mod sent on the main loop's latest model request when it sent another, and the
+// effort of that request as it went out (before the first, the one the start gave, HANSA_MOD_EFFORT); then what is wrong, what waits for the principal, the work and the
 // last 24 h's cost; last, the
 // page's address, never its key. A summary missing or older than STALE_MS: hansa serve is not running. Words in the
 // alert language (the summary's; HANSA_MOD_LANGUAGE until there is one).
@@ -77,7 +82,7 @@ function fresh() {
     clearFailed: false, // a clear failed since the last turn started: no other until another starts
     lined: false, // the line's refresh was set going (or there is no line)
     effort: undefined, // the effort of the main loop's latest model request ('' for none); undefined before one
-    model: undefined, // the model of the main loop's latest model request, as it went out; undefined before one
+    model: undefined, // the model the mod sent on the main loop's latest model request; undefined when it sent none
     wanted: {}, // what this turn sends on the main loop's requests (wanted): { model, effort, page }, each if any
     refused: null, // the page's model a request came back from with no response: not sent until the page's changes
     worked: new Set(), // the page's models a request came back from with a response: never taken as refused
@@ -157,8 +162,9 @@ function oneLogin(providers, a, b) {
 }
 
 // What the main loop's requests of the turn starting now are to carry, from the desk's settings file as it is now and
-// what the session started with: { model, effort } each only when the page's differs and can be sent, and page, the
-// page's model as hansa would take it; {} when the file cannot be read, or in the launcher's session
+// what the page held when the session started: { model, effort } each only when the page's differs from that and can be
+// sent, and page, the page's model as hansa would take it; {} when the file cannot be read, in the launcher's session,
+// or when the start did not hand over what the page held
 async function wanted($) {
   if (await $.env.get('HANSA_MOD_LINE_ONLY') === '1') return {}
   let x
@@ -171,14 +177,18 @@ async function wanted($) {
   }
   const co = x && objectOf(x.coordinator)
   if (!co) return {}
-  const at = {
-    provider: await $.env.get('HANSA_MOD_PROVIDER'), model: await $.env.get('HANSA_MOD_MODEL'),
-    effort: await $.env.get('HANSA_MOD_EFFORT'),
+  const session = await $.env.get('HANSA_MOD_PROVIDER') // the provider the session runs on
+  const at = { // what the page held at the start
+    provider: await $.env.get('HANSA_MOD_PAGE_PROVIDER'), model: await $.env.get('HANSA_MOD_PAGE_MODEL'),
+    effort: await $.env.get('HANSA_MOD_PAGE_EFFORT'),
   }
+  if (typeof at.provider !== 'string' || !PROVIDER_NAME.test(at.provider) || !modelOk(at.model) ||
+      !EFFORTS.includes(at.effort)) return {} // without it a change on the page cannot be told from the person's words
   const out = {}
   const effort = co.effort === undefined ? '' : co.effort
-  if (typeof effort === 'string' && EFFORTS.includes(effort) && effort !== '' && typeof at.effort === 'string' &&
-      effort !== at.effort) out.effort = effort
+  if (typeof effort === 'string' && EFFORTS.includes(effort) && effort !== '' && effort !== at.effort) {
+    out.effort = effort
+  }
   const providers = objectOf(x.providers) || {}
   const provider = co.provider
   if (typeof provider !== 'string' || !PROVIDER_NAME.test(provider)) return out
@@ -188,15 +198,16 @@ async function wanted($) {
   const model = co.model ? co.model : own.model
   if (!modelOk(model)) return out
   out.page = model
-  if (!modelOk(at.model) || typeof at.provider !== 'string' || !PROVIDER_NAME.test(at.provider)) return out
-  if (provider !== at.provider && !oneLogin(providers, at.provider, provider)) return out
-  if (model !== at.model) out.model = model
+  if (typeof session !== 'string' || !PROVIDER_NAME.test(session)) return out
+  if (provider !== session && !oneLogin(providers, session, provider)) return out
+  if (provider !== at.provider || model !== at.model) out.model = model
   return out
 }
 
-// Note a request of the main loop as it goes out, for the line
-function sent(st, e) {
-  st.model = e.model
+// Note a request of the main loop as it goes out, for the line: its effort, and its model when the mod sent another
+// (else the line shows the session's own, as /model does)
+function sent(st, e, mine = false) {
+  st.model = mine ? e.model : undefined
   st.effort = e.effort === undefined ? '' : String(e.effort)
 }
 
@@ -428,7 +439,7 @@ async function refresh($, st) {
     } catch {
       sum = null // missing or unreadable: as if hansa serve never wrote it; what the read said is not repeated
     }
-    let model = st.model !== undefined ? st.model : ''
+    let model = st.model !== undefined ? st.model : '' // one the mod sent; else the session's own, as /model shows it
     if (st.model === undefined) {
       try {
         model = await $.session.model()
@@ -491,7 +502,7 @@ export function register(on) {
       return yield* next(out)
     }
     out.model = model
-    sent(st, out)
+    sent(st, out, true)
     // The engine's own chunks (the envelope, a retry's marker) are held until the response shows something: a request
     // that ends with nothing shown and no response may be sent again with nothing of it shown
     const stream = next(out)

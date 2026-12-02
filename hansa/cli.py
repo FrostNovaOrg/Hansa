@@ -2710,7 +2710,7 @@ def cmd_coordinator(a):
     # effort, the caller's own --model and --effort after hansa's included, as Claude Code takes the last one given
     provider = plan.get("provider") if isinstance(plan.get("provider"), str) else ""
     began = {"provider": provider, "model": plugin.given_model(["--model", model, *rest]),
-               "effort": plugin.given_effort(["--effort", effort, *rest] if effort else rest)}
+             "effort": plugin.given_effort(["--effort", effort, *rest] if effort else rest)}
     # preparing the mod never stops the start: a step that fails leaves it off
     mod = plugin.plan(desk, claude)
     argv += ["--autocompact", str(working_at)] if mod["autocompact"] else []
@@ -2721,8 +2721,10 @@ def cmd_coordinator(a):
             env["HANSA_MOD_CLEAR_DAILY"] = clear
         # its status line, from what hansa serve writes (plugin.summary), with the effort the session starts with
         env.update(plugin.line_env(desk, began["effort"], plan.get("language")))
-        # and the provider and model it starts with: the mod sends the page's model and effort when they differ
-        env.update(plugin.started_env(began["provider"], began["model"]))
+        # and the provider and model it starts with, and what the page held then (the plan's, before the caller's
+        # own words): the mod sends the page's model or effort once the page differs from that
+        env.update(plugin.started_env(began["provider"], began["model"],
+                                      {"provider": provider, "model": model, "effort": effort}))
     for line in [plugin.left_text(mod)] + plugin.start_lines(mod, clear):
         if line:
             print(f"hansa: {line}", file=sys.stderr)
@@ -2752,7 +2754,8 @@ def cmd_coordinator(a):
     cmd_coordinator_turn(argparse.Namespace(desk=str(desk.root), pid=os.getpid(), forget=True))
     # what hansa did at this start, kept in the desk by its owner (root's, by the account's hansa) for status and the
     # page, with the --autocompact options of the whole command line, the caller's too, as given, and the window
-    rec = plugin.start_record(mod, argv + rest, plan.get("started"), clear, began)
+    rec = plugin.start_record(mod, argv + rest, plan.get("started"), clear,
+                              {**began, "page_provider": provider, "page_model": model, "page_effort": effort})
     unrecorded = "" if not talk else _record_roots_mod(theirs, desk, rec) if theirs else plugin.record(desk, rec)
     if unrecorded:
         print(f"hansa: {unrecorded}", file=sys.stderr)
