@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from .codexkit import FIXTURES, Scratch, alive, hansa_run, shim
-from hansa import cost, views
+from hansa import cost, run_records, views
 from hansa.cli import cmd_cancel, init_desk
 
 
@@ -84,7 +84,7 @@ class Stopped(Scratch):
         (raw / "run.json").write_bytes(out)
         (raw / "run.err").write_bytes(err)
         # No Claude session record exists; all three fields must come from the shim's stdout.
-        with mock.patch.object(hansa_run, "usage_from_record", side_effect=AssertionError("no Codex session")) as record:
+        with mock.patch.object(run_records, "usage_from_record", side_effect=AssertionError("no Codex session")) as record:
             meta = hansa_run.finish(desk, tid, p.returncode)
         record.assert_not_called()
         self.assertEqual((meta["state"], meta["turns"], meta["exit"]),
