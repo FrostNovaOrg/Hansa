@@ -166,7 +166,7 @@ class BenchIntegrationTest(unittest.TestCase):
         self.assertIn("poll failed", self.bench_failure_starts(settings))
         self.desk._bench.register.assert_not_called()
 
-    def test_both_workers_submit(self):
+    def test_all_three_workers_submit(self):
         from contrib.antigravity.tests import agykit
         from contrib.codex.tests.codexkit import WRAPPER, FAKES, shim
         self.enable()
@@ -225,9 +225,13 @@ class BenchIntegrationTest(unittest.TestCase):
                 self.assertIn(request.stem, worker.claimed)
                 self.bench.broker.vm.start.assert_not_called()
                 self.assertLessEqual(deadline - run.time.monotonic(), 60 * 240)
-                resume_argv = (self.desk.raw_dir(tid) / run.RESUME_ARGV).read_text()
-                self.assertIn("/out", resume_argv)
-                self.assertIn("HANSA_BENCH_DIR", resume_argv)
+                resume_argv = json.loads((self.desk.raw_dir(tid) / run.RESUME_ARGV).read_text())
+                prompt = resume_argv[resume_argv.index("--append-system-prompt") + 1]
+                self.assertIn("/out", prompt)
+                artifact_location = re.search(r"\bArtifacts appear\b[^.]*", prompt)
+                self.assertIsNotNone(artifact_location, "Worker prompt must say where artifacts appear")
+                self.assertNotRegex(artifact_location[0], r"\btemporary\s+folder\b")
+                self.assertRegex(artifact_location[0], r"\bin\s+`?HANSA_BENCH_DIR\b")
                 run.remove_sandbox_tmp(self.desk, tid)
                 self.desk.update(tid, state="done", pid=None)
 
