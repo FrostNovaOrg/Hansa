@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-In `hansa serve`: workers, verifiers, sandboxes, checks, tries, queued merges, provider rests and probes. Immediate merges: [CLI](cli.md). See [run records](run-records.md) for progress, verdicts and log publication, and [run processes](run-processes.md) for process cleanup and server health.
+In `hansa serve`: workers, verifiers, sandboxes, checks, tries, queued merges, provider rests and probes. Immediate merges: [CLI](cli.md). See [run records](run-records.md) for progress, verdicts and log publication, [run processes](run-processes.md) for process cleanup and server health, and [run worktrees](run-worktrees.md) for Git guards, commits and change scans.
 
 ## Data
 
@@ -22,7 +22,7 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 - To change provider programs, connections or keys at launch: `hansa/run.py::provider_program`, `hansa/run.py::provider_env`
 - To change quota resets, credit, login or model rests, or Ping: `hansa/run.py::rest_provider`, `hansa/run.py::check_provider`
 - To change automatic provider checks or their advice: `hansa/run.py::Dispatcher.probe_providers`, `hansa/run.py::quota_probe_text`
-- Launch prompts, limits, model, effort, `retry --update`: `hansa/run.py::start`, `hansa/run.py::prepare`, `hansa/run.py::total_time_note`
+- Launch prompts, limits, model and effort: `hansa/run.py::start`, `hansa/run.py::total_time_note`
 - To change results, usage, commits, retries or their conversations: `hansa/run.py::finish`, `hansa/run.py::continuation`
 - Claude Code reports after a ceiling: `hansa/run.py::Dispatcher.ended`, `hansa/run.py::wrap_up`
 - To change blocked results or to-dos: `hansa/run.py::block`, `hansa/run.py::open_blocked_todo`
@@ -36,17 +36,15 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 ## Parts of the file
 
 - `hansa/run.py::SRT_OUTPUT` to `hansa/run.py::PROVIDER_VARS`: output relay, provider errors and env.
-- `hansa/run.py::NO_SUBMODULES` to `hansa/run.py::TRY_SCRIPT`: Git settings and lane command scripts.
+- `hansa/run.py::SCRIPT_GIT` to `hansa/run.py::TRY_SCRIPT`: lane command scripts.
 - `hansa/run.py::KEY_REST_MINUTES` to `hansa/run.py::LATE_NOTE`: retry limits, reset and refusal patterns, prompts and tools.
-- `hansa/run.py::LaneCannotStart` to `hansa/run.py::srt_problem`: sandbox probes and start holds.
-- `hansa/run.py::_NO_HOOKS` to `hansa/run.py::no_read_rules`: temp cleanup, Git and Read rules.
+- `hansa/run.py::START_RETRY` to `hansa/run.py::srt_problem`: sandbox probes and start holds.
+- `hansa/run.py::rule` to `hansa/run.py::no_read_rules`: Read rules.
 - `hansa/run.py::_zone` to `hansa/run.py::unreachable_text`: rests, notices, try counts and provider order.
 - `hansa/run.py::CODEX_ADAPTER` to `hansa/run.py::provider_problem`: programs, login and readiness.
 - `hansa/run.py::codex_read_policy` to `hansa/run.py::resumed_worker_argv`: launch env and isolation.
-- `hansa/run.py::full_paths` to `hansa/run.py::commit_work`: Git and project settings guards and commits.
 - `hansa/run.py::is_local` to `hansa/run.py::worker_hooks`: sandbox env, lists, temp folders and tools.
-- `hansa/run.py::words_in_merge` to `hansa/run.py::markers_text`: forbidden words, keys and conflict markers.
-- `hansa/run.py::ready_worktree` to `hansa/run.py::wrap_up`: checkout, conflicts, setup, launch, continuations.
+- `hansa/run.py::with_setup` to `hansa/run.py::wrap_up`: setup, launch, continuations.
 - `hansa/run.py::run_diagnostic` to `hansa/run.py::interrupted_restart`: failure diagnostics, retry work.
 - `hansa/run.py::BLOCKED_DIR` to `hansa/run.py::blocked_line`: blocked output, event cleanup and review.
 - `hansa/run.py::finish` to `hansa/run.py::keep_lost_run`: worker outcomes and lost-run records.

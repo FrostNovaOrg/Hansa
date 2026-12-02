@@ -1184,7 +1184,8 @@ class PageTest(DeskCase):
         headers = {"Authorization": "Bearer " + self.desk.web_token()}
         with unittest.mock.patch.object(self.desk, "tasks", wraps=self.desk.tasks) as read, \
                 unittest.mock.patch.object(views, "show_text", side_effect=AssertionError("details read")), \
-                unittest.mock.patch("hansa.run.git", side_effect=AssertionError("git history read")):
+                unittest.mock.patch("hansa.run.git", side_effect=AssertionError("git history read")) as git, \
+                unittest.mock.patch("hansa.run_worktrees.git", git):
             start = time.perf_counter()
             code, first, _ = self.web_request("/api/tasks", headers=headers)
             elapsed = time.perf_counter() - start
@@ -2506,8 +2507,8 @@ class PageTest(DeskCase):
         tree = self.tmp / "tree <&>"
         tree.mkdir()
         (tree / ".git").write_text("gitdir: /example\n")
-        with unittest.mock.patch.object(run, "check_git_file"), \
-                unittest.mock.patch.object(run, "clear_repos_inside", side_effect=RuntimeError("fatal: not a repository")), \
+        with unittest.mock.patch("hansa.run_worktrees.check_git_file"), \
+                unittest.mock.patch("hansa.run_worktrees.clear_repos_inside", side_effect=RuntimeError("fatal: not a repository")), \
                 self.assertRaises(run.LaneCannotStart) as raised:
             run.ready_worktree(self.desk, self.repo, tree, tid, "HEAD")
         tie(str(raised.exception), "worktree_failed", path=str(tree), said="fatal: not a repository")

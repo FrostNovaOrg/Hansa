@@ -3277,7 +3277,8 @@ class MergeTest(DeskCase):
         self.desk.update(missing, state="merged", finished=ended, merged=ended)
         old = self.desk.new_task("Merged before this period")
         self.desk.update(old, state="merged", finished=1, merged=1, stat="1 file changed, 8 deletions(-)")
-        with unittest.mock.patch("hansa.run.git", side_effect=AssertionError("must not read git")):
+        with unittest.mock.patch("hansa.run.git", side_effect=AssertionError("must not read git")) as git, \
+                unittest.mock.patch("hansa.run_worktrees.git", git):
             recent = cost.report(self.desk)["work"]
             whole = cost.report(self.desk, None)["work"]
         self.assertEqual([recent[k] for k in ("merged", "lines_added", "lines_removed", "lines_omitted")], [2, 12, 3, 1])

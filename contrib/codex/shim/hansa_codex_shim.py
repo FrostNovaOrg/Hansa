@@ -102,7 +102,7 @@ PROJECT_CONFIG_DIRS = (".claude", ".codex", ".agents")
 # stripWriteGlobs), so there only the top folders hold at write time; hansa refuses nested settings at commit.
 NESTED_CONFIG = (*PROJECT_CONFIG_DIRS,
                  ".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".claude/skills")
-# hansa's worker deny list in git's folders (run.py: GIT_COMMON_DENY, GIT_OWN_DENY, GIT_OPS); the tests hold
+# hansa's worker deny list in git's folders (run_worktrees.py: GIT_COMMON_DENY, GIT_OWN_DENY, GIT_OPS); the tests hold
 # these to hansa's own
 GIT_COMMON_DENY = ("objects", "refs", "packed-refs", "HEAD", "config", "hooks", "info", "logs", "config.worktree")
 GIT_OPS = ("MERGE_HEAD", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")
@@ -346,7 +346,7 @@ def denied(path: str, deny_write: list) -> bool:
 
 
 def git_required(wt: str):
-    """What in git's folders hansa's worker settings deny for the worktree `wt` (run.py's git_write_deny), and so
+    """What in git's folders hansa's worker settings deny for the worktree `wt` (run_worktrees.py's git_write_deny), and so
     what srt's must, as (named, others): named, each by its path: the worktree's .git, the common folder's
     GIT_COMMON_DENY and, for a linked worktree, its own folder's GIT_OWN_DENY (on Linux, GIT_OPS only where
     present, as hansa); others, by its path or a pattern (what was made after hansa listed them): every other

@@ -818,7 +818,7 @@ class DeskCase(unittest.TestCase):
                         "the process's child is still running")
 
     def unrecordable_start(self, kind, recovering, persistent, restart=False):
-        from hansa import release, run, run_processes, run_records
+        from hansa import release, run, run_processes, run_records, run_worktrees
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
         folder.mkdir()
@@ -893,9 +893,9 @@ class DeskCase(unittest.TestCase):
                 self.assertEqual(e.errno, errno.ENOSPC)
         with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch):
             with contextlib.ExitStack() as faults:
-                for module in (hansa.desk, run, run_processes, release):
+                for module in (hansa.desk, run, run_processes, run_worktrees, release):
                     faults.enter_context(unittest.mock.patch.object(module, "write_json", side_effect=save))
-                for module in (hansa.desk, run, run_processes, run_records, release):
+                for module in (hansa.desk, run, run_processes, run_records, run_worktrees, release):
                     for name in ("write_bytes", "write_text"):
                         if hasattr(module, name):
                             original = getattr(module, name)
@@ -1029,9 +1029,9 @@ class DeskCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def serve_full_disk(self):
-        from hansa import desk, disk, release, run, run_processes, run_records
+        from hansa import desk, disk, release, run, run_processes, run_records, run_worktrees
         with contextlib.ExitStack() as full:
-            for obj in (desk, disk, release, run, run_processes, run_records):
+            for obj in (desk, disk, release, run, run_processes, run_records, run_worktrees):
                 for name in ("write_json", "write_bytes", "write_text"):
                     if hasattr(obj, name):
                         full.enter_context(unittest.mock.patch.object(obj, name, side_effect=OSError(errno.ENOSPC, "disk full")))

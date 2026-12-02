@@ -73,7 +73,7 @@ SHIM = "hansa-antigravity-shim: "  # an error answer's result for the adapter's 
 PROJECT_CONFIG_DIRS = (".claude", ".codex", ".agents")
 NESTED_CONFIG = (*PROJECT_CONFIG_DIRS,
                  ".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".claude/skills")
-# hansa's worker deny list in git's folders (run.py: GIT_COMMON_DENY, GIT_OWN_DENY, GIT_OPS); the tests hold
+# hansa's worker deny list in git's folders (run_worktrees.py: GIT_COMMON_DENY, GIT_OWN_DENY, GIT_OPS); the tests hold
 # these to hansa's own
 GIT_COMMON_DENY = ("objects", "refs", "packed-refs", "HEAD", "config", "hooks", "info", "logs", "config.worktree")
 GIT_OPS = ("MERGE_HEAD", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")
