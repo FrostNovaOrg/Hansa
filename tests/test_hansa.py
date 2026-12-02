@@ -16858,7 +16858,7 @@ class PageLanguageTest(unittest.TestCase):
         from hansa import alert, release
         # These modules supply release/page summaries and the principal's alerts.
         # Read literals (including f-string parts), without treating English copy or commands as prose.
-        for name in ("release.py", "alert.py", "run.py", "desk.py", "alert_push.py"):
+        for name in ("release.py", "alert.py", "run.py", "run_records.py", "desk.py", "alert_push.py"):
             path = Path(hansa.__file__).with_name(name)
             for node in ast.walk(ast.parse(path.read_text())):
                 if not isinstance(node, ast.Constant) or not isinstance(node.value, str):

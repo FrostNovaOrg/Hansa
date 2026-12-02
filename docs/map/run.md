@@ -44,7 +44,7 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 - `hansa/run.py::_NO_HOOKS` to `hansa/run.py::no_read_rules`: temp cleanup, Git and Read rules.
 - `hansa/run.py::_zone` to `hansa/run.py::unreachable_text`: rests, notices, try counts and provider order.
 - `hansa/run.py::CODEX_ADAPTER` to `hansa/run.py::config_home`: programs, login and readiness.
-- `hansa/run.py::ForkedSession` to `hansa/run.py::progress_of`: session records, reports and progress.
+- `hansa/run.py::progress_of` reads live progress through [run records](run-records.md).
 - `hansa/run.py::codex_read_policy` to `hansa/run.py::resumed_worker_argv`: launch env and isolation.
 - `hansa/run.py::full_paths` to `hansa/run.py::commit_work`: Git and project settings guards and commits.
 - `hansa/run.py::is_local` to `hansa/run.py::worker_hooks`: sandbox env, lists, temp folders and tools.
@@ -52,7 +52,7 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 - `hansa/run.py::OUTPUT_MARGIN` to `hansa/run.py::publish`: log bounds, redaction and check hints.
 - `hansa/run.py::_CTL_KERN` to `hansa/run.py::sweep`: process lookup and cleanup.
 - `hansa/run.py::ready_worktree` to `hansa/run.py::wrap_up`: checkout, conflicts, setup, launch, continuations.
-- `hansa/run.py::holds_usage` to `hansa/run.py::interrupted_restart`: usage, failure diagnostics, retry work.
+- `hansa/run.py::run_diagnostic` to `hansa/run.py::interrupted_restart`: failure diagnostics, retry work.
 - `hansa/run.py::BLOCKED_DIR` to `hansa/run.py::blocked_line`: blocked output, event cleanup and review.
 - `hansa/run.py::finish` to `hansa/run.py::keep_lost_run`: worker outcomes and lost-run records.
 - `hansa/run.py::start_check` to `hansa/run.py::killed_twice`: task checks, retries and verification requests.

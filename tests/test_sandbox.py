@@ -1832,12 +1832,12 @@ class SandboxTest(DeskCase):
         self.assertAlmostEqual(until, t0 + 31 * 86400, delta=5)
 
     def test_a_detail_reader_that_raises_does_not_keep_a_run_from_ending(self):
-        from hansa import run
+        from hansa import run, run_records
 
         def broken(*_):
             raise RuntimeError("a reader broke")
-        for name in ("usage_of", "reset_time", "background_left"):
-            patch = unittest.mock.patch.object(run, name, broken)
+        for owner, name in ((run_records, "usage_of"), (run, "reset_time"), (run, "background_left")):
+            patch = unittest.mock.patch.object(owner, name, broken)
             patch.start()
             self.addCleanup(patch.stop)
         t0 = time.time()
@@ -1854,12 +1854,13 @@ class SandboxTest(DeskCase):
         self.assertTrue(all("a reader broke" in e["error"] for e in events if e["event"] == "detail_unread"))
 
     def test_a_run_whose_readers_at_its_end_all_break_still_ends(self):
-        from hansa import run
+        from hansa import run, run_records
 
         def broken(*_, **__):
             raise RuntimeError("a reader broke")
-        for name in ("usage_of", "usage_from_record", "report_after_notices", "background_left"):
-            patch = unittest.mock.patch.object(run, name, broken)
+        for owner, name in ((run_records, "usage_of"), (run_records, "usage_from_record"),
+                            (run, "report_after_notices"), (run, "background_left")):
+            patch = unittest.mock.patch.object(owner, name, broken)
             patch.start()
             self.addCleanup(patch.stop)
         m = self.settle(Dispatcher(self.desk), self.desk.new_task("Add hello.txt"))
