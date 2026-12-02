@@ -1252,7 +1252,7 @@ class LaneTest(DeskCase):
                 self.assertFalse((wt / "mine.txt").exists())
 
     def test_a_worktree_git_cannot_prepare_holds_its_lane_alone_until_it_is_fixed(self):
-        from hansa import run
+        from hansa import run, run_sandbox
         if os.geteuid() == 0:
             self.skipTest("root reads a file whatever its mode: git can set it aside")
         self.hansa("lane", "add", "b", "--like", "a")
@@ -1282,7 +1282,7 @@ class LaneTest(DeskCase):
         self.assertNotIn("\n", told[0])
         unreadable.chmod(0o644)
         unreadable.unlink()
-        with unittest.mock.patch.object(run, "START_RETRY", 0):  # tried again at once, rather than in a minute
+        with unittest.mock.patch.object(run_sandbox, "START_RETRY", 0):  # tried again at once, rather than in a minute
             for tid in (b, c):
                 m = self.settle(d, tid)
                 self.assertEqual(m["state"], "done", m)

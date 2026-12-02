@@ -130,7 +130,7 @@ class Packages(Scratch):
                     self.assertIn(path, fs["denyRead"])
                 self.assertFalse(any(p in fs["allowRead"] for p in shim.both([self.packages])))
         # Hansa's shared builder remains closed for Claude workers, verifiers, setups and lane checks.
-        with mock.patch.object(hansa_run, "account_home", return_value=str(self.account)):
+        with mock.patch("hansa.run_sandbox.account_home", return_value=str(self.account)):
             for path in shim.both([self.codex]):
                 self.assertIn(path, hansa_run.full_paths(hansa_run.worker_home_denials()))
 

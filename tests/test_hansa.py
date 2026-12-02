@@ -91,7 +91,7 @@ from tests.desk_case import DeskCase  # noqa: E402 - DeskTest's setUp, helpers a
 # | `.hansa/web-token`, `Desk.web_token` | In place; keep link | Whole creation at `0600`; failed-creation matrix checks retry |
 # | `secrets/release-code.hmac`, `release._code_key` | Replacement; replace link | Whole creation at `0600`; failed-creation matrix checks retry |
 # | Finished `.hansa/releases/<id>.log`, `release.finish` | In place; keep link | Whole replacement after redaction; other-sites matrix |
-# | Git evidence `what-was-found.txt`, `run.git_file_changed` (two branches) | In place; keep link | Whole writes; other-sites matrix, two rows |
+# | Git evidence `what-was-found.txt`, `run_worktrees.git_file_changed` (two branches) | In place; keep link | Whole writes; other-sites matrix, two rows |
 # | Git evidence `config` and files under `hooks/`, `desk.copy_file` used directly and by `copytree` | In place; keep link | Whole copies, including copied metadata before replacement; private-files matrix covers both paths |
 # | Check and merge-check `.exit`, `run.CHECK_SCRIPT` | In place; keep link | Whole writes through the shared shell helper; shell-completion matrix |
 # | Try `<step>.exit`, `run.TRY_SCRIPT` | In place; keep link | Whole write, with the same exit code and elapsed seconds; shell-completion matrix |
@@ -168,7 +168,7 @@ class FailedWriteTest(unittest.TestCase):
         Extracting the call from its function keeps this table on the production write path; copying the
         expression into the test would still pass if a caller reverted to an in-place write.
         """
-        from hansa import release, run
+        from hansa import release, run, run_sandbox, run_worktrees
         task, raw = self.desk.tasks_dir / "t0001", self.desk.raw_dir("t0001")
         task.mkdir()
         brief = self.desk.lanes_dir / "a" / "brief.md"
@@ -185,18 +185,19 @@ class FailedWriteTest(unittest.TestCase):
         (task / "task.md").write_text("the task text\n")
         # Each call below is a row; ENOSPC part way is the column. All rows start at 0600.
         scopes = [(cli, cli.init_desk, 3), (cli, cli._retry, 1), (cli, cli.cmd_serve, 2),
-                  (cli, cli._bring, 2), (cli, cli.cmd_lane, 3), (run, run.git_file_changed, 2),
+                  (cli, cli._bring, 2), (cli, cli.cmd_lane, 3), (run_worktrees, run_worktrees.git_file_changed, 2),
                   (run, run.start, 2), (run, run.finish, 1),
-                  (run, run.around_note, 1), (run, run._srt_writes, 1),
+                  (run, run.around_note, 1), (run_sandbox, run_sandbox._srt_writes, 1),
                   (release, release.finish, 1)]
         with unittest.mock.patch("time.time", return_value=1700000000):
             for module, function, count in scopes:
+                self.assertIs(inspect.getmodule(inspect.unwrap(function)), module, function.__name__)
                 tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
                 calls = sorted((c for c in ast.walk(tree) if isinstance(c, ast.Call) and (
                     isinstance(c.func, ast.Name) and c.func.id in ("write_text", "write_bytes") or
                     isinstance(c.func, ast.Attribute) and c.func.attr in ("write_text", "write_bytes"))),
                     key=lambda c: c.lineno)
-                if function is run.git_file_changed:  # the worktree's git repairs belong to a separate task
+                if function is run_worktrees.git_file_changed:  # the worktree's git repairs belong to a separate task
                     calls = [c for c in calls if "what-was-found.txt" in ast.get_source_segment(
                         textwrap.dedent(inspect.getsource(function)), c)]
                 self.assertEqual(len(calls), count, function.__name__)
@@ -875,7 +876,7 @@ class SrtOutputTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 23)
 
     def test_relay_keeps_the_commands_environment_before_python_starts(self):
-        from hansa import run, srt_output
+        from hansa import run, run_sandbox, srt_output
         # Every lane command starts with a shell; inspect its complete environment with a
         # native env, so another Python startup cannot hide a change made by the relay.
         utf8 = "C.UTF-8" if sys.platform.startswith("linux") else "en_US.UTF-8"
@@ -889,8 +890,8 @@ class SrtOutputTest(unittest.TestCase):
                         env = {"PATH": "/usr/bin:/bin", **locale}
                         if cf is not None:
                             env["__CF_USER_TEXT_ENCODING"] = cf
-                        with unittest.mock.patch.object(run, "sandbox_env", return_value={"LANG": lane_lang} if lane_lang else {}), \
-                                unittest.mock.patch.object(run, "sandbox_prelude", return_value=""):
+                        with unittest.mock.patch.object(run_sandbox, "sandbox_env", return_value={"LANG": lane_lang} if lane_lang else {}), \
+                                unittest.mock.patch.object(run_sandbox, "sandbox_prelude", return_value=""):
                             command = ["/bin/sh", "-c", run.in_sandbox(None, {}, "exec /usr/bin/env -0")]
                         direct = subprocess.run(command, env=env, capture_output=True, check=True, timeout=120)
                         relayed = subprocess.run(srt_output.protected(command), env=env, capture_output=True, check=True, timeout=120)
@@ -905,7 +906,7 @@ class SrtOutputTest(unittest.TestCase):
                 self.assertEqual(argv[4:], [sys.executable, str(Path(srt_output.__file__).resolve()), mode, *command])
 
     def test_startup_chain_keeps_bursts_and_reports_its_failure(self):
-        from hansa import run
+        from hansa import run, run_sandbox
         for rc in (0, 23):
             with self.subTest(exit=rc):
                 folder = self.tmp / f"startup-{rc}"
@@ -922,7 +923,7 @@ class SrtOutputTest(unittest.TestCase):
                         return subprocess.CompletedProcess(argv, rc, "", "")
                     return self.paused_run(argv, **kwargs)
                 with unittest.mock.patch.dict(os.environ, env), \
-                        unittest.mock.patch.object(run, "base_env", return_value=env), \
+                        unittest.mock.patch.object(run_sandbox, "base_env", return_value=env), \
                         unittest.mock.patch.object(run.subprocess, "run", probe):
                     if rc:
                         with self.assertRaises(run.SrtCannotRun) as failed:
@@ -965,7 +966,8 @@ class SrtOutputTest(unittest.TestCase):
                     env = {**self.env, "OUTPUT_READY": str(folder / "ready")}
                     with unittest.mock.patch.object(run, "branch_holds", return_value=""), \
                             unittest.mock.patch.object(run, "ready_worktree"), \
-                            unittest.mock.patch.object(run, "git", return_value="a" * 40), \
+                            unittest.mock.patch.object(run, "git", return_value="a" * 40) as git, \
+                            unittest.mock.patch("hansa.run_worktrees.git", git), \
                             unittest.mock.patch.object(run, "wgit", return_value="b" * 40), \
                             unittest.mock.patch.object(run, "merge_lane", return_value="a"), \
                             unittest.mock.patch.object(run, "in_srt", sandbox), \
@@ -1131,21 +1133,21 @@ class SrtOutputTest(unittest.TestCase):
                     self.assertNotIn(b"Traceback", err)
 
     def test_worker_probes_do_not_need_a_readable_relay_but_startup_does(self):
-        from hansa import run, srt_output
+        from hansa import run, run_sandbox, srt_output
         folder = self.tmp / "hidden-relay"
         folder.mkdir()
         sh("git", "init", "-q", str(folder), cwd=self.tmp)
         settings = {"filesystem": {"denyRead": [str(Path(srt_output.__file__).resolve().parent)]}}
         env = {**self.env, "OUTPUT_READY": str(folder / "ready")}
-        with unittest.mock.patch.object(run, "base_env", return_value=env), \
+        with unittest.mock.patch.object(run_sandbox, "base_env", return_value=env), \
                 unittest.mock.patch.object(run.shutil, "which", return_value=str(self.srt)):
             self.assertEqual(run._srt_true(str(self.srt), settings, str(folder), folder), (True, "", ""))
             self.assertEqual(run._srt_writes(str(self.srt), settings, str(folder), folder, []), ("", "", ""))
             box = {"filesystem": {"denyRead": settings["filesystem"]["denyRead"], "denyWrite": [], "allowWrite": [str(folder)]},
                    "network": {"allowedDomains": [], "deniedDomains": []}}
-            with unittest.mock.patch.object(run, "SANDBOX_TRIES", {}), \
-                    unittest.mock.patch.object(run, "git_needs_open", return_value=[]), \
-                    unittest.mock.patch.object(run, "git_needs_kept", return_value=[]):
+            with unittest.mock.patch.object(run_sandbox, "SANDBOX_TRIES", {}), \
+                    unittest.mock.patch.object(run_sandbox, "git_needs_open", return_value=[]), \
+                    unittest.mock.patch.object(run_sandbox, "git_needs_kept", return_value=[]):
                 self.assertEqual(run.try_sandbox(box, folder), {"ok": True})
             f = folder / "settings.json"
             write_json(f, settings)
@@ -1365,13 +1367,13 @@ class ScriptGitTest(unittest.TestCase):
 
 class TrySrtTest(unittest.TestCase):
     def setUp(self):
-        from hansa import run
+        from hansa import run, run_sandbox
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.desk = types.SimpleNamespace(state_dir=self.tmp / "state")
         self.srt = str(self.tmp / "srt")
         for patch in (unittest.mock.patch.object(run.shutil, "which", return_value=self.srt),
-                      unittest.mock.patch.object(run, "base_env", return_value={"PATH": "/usr/bin:/bin"})):
+                      unittest.mock.patch.object(run_sandbox, "base_env", return_value={"PATH": "/usr/bin:/bin"})):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -6295,9 +6297,9 @@ class DeskTest(DeskCase):
                 sh("git", "update-index", "--add", "--cacheinfo", f"100644,{blob},.claude/settings.json", cwd=where)
             return out
 
-        with unittest.mock.patch.object(run, "wgit", late):
+        with unittest.mock.patch("hansa.run_worktrees.wgit", late):
             m = run.finish(self.desk, tid, 0)
-        self.assertTrue(staged)
+        self.assertEqual(staged, ["diff-tree"])
         self.assertEqual((m["state"], m["files"]), ("done", ["ordinary.txt"]), m)
         self.assertEqual(self.git_out("ls-tree", m["head"], "--", ".claude", cwd=wt), "")
 
@@ -10143,7 +10145,7 @@ class DeskTest(DeskCase):
             self.assertEqual("a folder on the PATH" in told["problems"][0], said, told)
 
     def test_each_worker_run_gets_its_own_temporary_folder_gone_when_it_ends(self):
-        from hansa import run
+        from hansa import run, run_sandbox
         seen, argvs = self.tmp / "tmp.jsonl", self.tmp / "argv.jsonl"
         s = self.desk.settings()
         s["lanes"]["a"]["env"] = {"FAKE_SEE_TMP": str(seen), "FAKE_SHOW_ARGV": str(argvs), "TMPDIR": "/tmp"}
@@ -10162,7 +10164,7 @@ class DeskTest(DeskCase):
         self.assertEqual(WORKER_TMP_ROOT, "/tmp")  # as hansa has it: not the server's TMPDIR
         for r, a, tid in zip(runs, argv, (t1, t2)):
             where, name = os.path.split(r["tmp"])
-            self.assertEqual(where, run.WORKER_TMP_ROOT)  # /tmp, or the test's own folder when a sandbox keeps /tmp closed
+            self.assertEqual(where, run_sandbox.WORKER_TMP_ROOT)  # /tmp, or the test's own folder when a sandbox keeps /tmp closed
             self.assertTrue(name.startswith(f"hansa-{tid}-"), r)
             self.assertLessEqual(len(f"/tmp/{name}".encode()), 30, r)  # short: Claude Code makes sockets in it
             self.assertEqual((r["there"], r["mode"]), (True, 0o700), r)
@@ -10258,7 +10260,7 @@ class DeskTest(DeskCase):
             self.assertEqual(len(asked), n + 2)
             (wt / ".git").write_text(mine)
             return first, moved, n
-        with unittest.mock.patch("hansa.run.git", git):
+        with unittest.mock.patch("hansa.run_worktrees.git", git):
             first, moved, n = a_start()
             self.assertEqual(n, 2)  # once, for all the builds
             self.assertEqual(moved, run.git_folders(other))
@@ -10313,7 +10315,7 @@ class DeskTest(DeskCase):
         (copy / "hooks").mkdir(parents=True)
         (wt / ".git").write_text(f"gitdir: {copy}\n")
         tid = self.desk.new_task("Add hello.txt again")
-        with unittest.mock.patch.object(run, "git", wraps=run.git) as ran:
+        with unittest.mock.patch("hansa.run_worktrees.git", wraps=run.git) as ran:
             with self.assertRaisesRegex(RuntimeError, f"the worktree's .git file was changed: it now points to {copy}"):
                 run.prepare(self.desk, "a", lane, self.desk.meta(tid))
             self.assertFalse([c for c in ran.call_args_list if c.kwargs.get("cwd") == wt])
@@ -10351,13 +10353,13 @@ class DeskTest(DeskCase):
                     self.assertFalse(self.read_open(fs, path), fs)
 
     def test_a_worker_run_start_gives_is_kept_from_the_desk_but_its_own(self):
-        from hansa import run
+        from hansa import run, run_sandbox
         seen = self.tmp / "argv.jsonl"
-        root = unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(self.tmp / "runs"))
+        root = unittest.mock.patch.object(run_sandbox, "WORKER_TMP_ROOT", str(self.tmp / "runs"))
         (self.tmp / "runs").mkdir()
         root.start()
         self.addCleanup(root.stop)
-        other = tempfile.mkdtemp(prefix="hansa-t0999-", dir=run.WORKER_TMP_ROOT)  # another run's, going on
+        other = tempfile.mkdtemp(prefix="hansa-t0999-", dir=run_sandbox.WORKER_TMP_ROOT)  # another run's, going on
         s = self.desk.settings()
         s["lanes"]["a"]["env"] = {"FAKE_SHOW_ARGV": str(seen)}
         self.assertEqual(self.desk.save_settings(s), [])
@@ -10724,7 +10726,7 @@ class DeskTest(DeskCase):
                                     ("gitdir", "/elsewhere/.git\n", "gitdir now holds")):
             (own / name).write_text(planted)
             tid = self.desk.new_task("Add hello.txt again")
-            with unittest.mock.patch.object(run, "git", wraps=run.git) as ran:
+            with unittest.mock.patch("hansa.run_worktrees.git", wraps=run.git) as ran:
                 with self.assertRaisesRegex(RuntimeError, f"the worktree's git folder was changed: .*{said}"):
                     run.prepare(self.desk, "a", lane, self.desk.meta(tid))
                 self.assertFalse([c for c in ran.call_args_list if c.kwargs.get("cwd") == wt])
@@ -11031,7 +11033,7 @@ class DeskTest(DeskCase):
         sh("git", "checkout", "-q", "-B", f"task/{tid}", base, cwd=wt)
         (common / "refs" / "heads" / "task" / tid).write_text("ref: refs/heads/main\n")
         (wt / "more.txt").write_text("more\n")
-        with unittest.mock.patch.object(run, "check_branch_ref", return_value=base):  # the id it read
+        with unittest.mock.patch("hansa.run_worktrees.check_branch_ref", return_value=base):  # the id it read
             run.commit_work(self.desk, wt, "a commit", f"task/{tid}")
         self.assertEqual(self.git_out("rev-parse", "main"), base)
         self.assertEqual(self.git_out("rev-parse", f"task/{tid}^"), base)
@@ -11081,6 +11083,7 @@ class DeskTest(DeskCase):
                     link()
                 return markers(*a, **k)
             with unittest.mock.patch.object(run, "wgit", after_the_commit), \
+                    unittest.mock.patch("hansa.run_worktrees.wgit", after_the_commit), \
                     unittest.mock.patch.object(run, "commit_work", committed), \
                     unittest.mock.patch.object(run, "markers_in_change", at_the_end):
                 m = run.finish(self.desk, tid, 0)
@@ -16858,7 +16861,8 @@ class PageLanguageTest(unittest.TestCase):
         from hansa import alert, release
         # These modules supply release/page summaries and the principal's alerts.
         # Read literals (including f-string parts), without treating English copy or commands as prose.
-        for name in ("release.py", "alert.py", "run.py", "run_records.py", "run_processes.py", "desk.py", "alert_push.py"):
+        for name in ("release.py", "alert.py", "run.py", "run_records.py", "run_processes.py",
+                     "run_worktrees.py", "run_sandbox.py", "desk.py", "alert_push.py"):
             path = Path(hansa.__file__).with_name(name)
             for node in ast.walk(ast.parse(path.read_text())):
                 if not isinstance(node, ast.Constant) or not isinstance(node.value, str):

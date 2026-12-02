@@ -1595,7 +1595,7 @@ class SandboxTest(DeskCase):
         self.assertEqual((self.desk.tasks_dir / self.desk.tasks()[-1]["id"] / "task.md").read_text(), "Add greeting.txt\n")
 
     def test_text_sources_follow_builtin_worker_read_permissions(self):
-        from hansa import run
+        from hansa import run_sandbox
         home = self.tmp / "home"
         (home / ".ssh").mkdir(parents=True)
         login = home / ".ssh" / "id_test"
@@ -1609,7 +1609,7 @@ class SandboxTest(DeskCase):
         settings = self.desk.settings()
         settings["providers"]["claude"]["config_dir"] = str(provider)
         self.assertEqual(self.desk.save_settings(settings), [])
-        with unittest.mock.patch.object(run, "account_home", lambda: str(home)):
+        with unittest.mock.patch.object(run_sandbox, "account_home", lambda: str(home)):
             for source in (login, note, config, self.desk.root / "CLAUDE.md"):
                 for redirected in (False, True):
                     self.text_source_refused(source, "workers may not read", redirected)
@@ -2605,8 +2605,8 @@ class SandboxTest(DeskCase):
                     self.assertTrue(self.read_open(fs, path), fs)
 
     def test_a_lane_repository_inside_the_desk_keeps_its_git_folder_readable(self):
-        from hansa import run
-        root = unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(self.tmp / "runs"))
+        from hansa import run, run_sandbox
+        root = unittest.mock.patch.object(run_sandbox, "WORKER_TMP_ROOT", str(self.tmp / "runs"))
         root.start()
         self.addCleanup(root.stop)
         repo = self.desk.root / "repo-b"
@@ -2628,7 +2628,7 @@ class SandboxTest(DeskCase):
                 self.assertFalse(self.read_open(fs, path), fs)
 
     def test_claude_read_rules_leave_worktree_and_temporary_files_open_under_a_configured_home(self):
-        from hansa import run
+        from hansa import run, run_sandbox
         seen, home, runs = self.tmp / "argv.jsonl", self.tmp / "account", self.tmp / "runs"
         for folder in (home, runs):
             folder.mkdir()
@@ -2643,7 +2643,7 @@ class SandboxTest(DeskCase):
         for folder in (other_run, other_tree, codex_data):
             folder.mkdir(parents=True)
             (folder / "private.txt").write_text("synthetic data\n")
-        with as_home(home), unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(runs)), \
+        with as_home(home), unittest.mock.patch.object(run_sandbox, "WORKER_TMP_ROOT", str(runs)), \
                 unittest.mock.patch.object(tempfile, "tempdir", str(self.tmp)):
             self.assertEqual(self.desk.save_settings(s), [])
             tid = self.desk.new_task("Read fence with overlapping homes", lane="a")
@@ -2666,8 +2666,8 @@ class SandboxTest(DeskCase):
             self.assertTrue(self.read_ruled(rules, path), path)
 
     def test_read_rules_of_a_run_on_a_lane_repository_inside_the_desk_leave_its_git_folder(self):
-        from hansa import run
-        root = unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(self.tmp / "runs"))
+        from hansa import run, run_sandbox
+        root = unittest.mock.patch.object(run_sandbox, "WORKER_TMP_ROOT", str(self.tmp / "runs"))
         (self.tmp / "runs").mkdir()
         root.start()
         self.addCleanup(root.stop)
@@ -2680,8 +2680,8 @@ class SandboxTest(DeskCase):
         self.hansa("lane", "add", "b", "--repo", str(repo))
         wt = self.desk.worktrees_dir / "b"
         sh("git", "worktree", "add", "-q", "--detach", str(wt), cwd=repo)
-        mine = tempfile.mkdtemp(prefix="hansa-t0998-", dir=run.WORKER_TMP_ROOT)
-        other = tempfile.mkdtemp(prefix="hansa-t0999-", dir=run.WORKER_TMP_ROOT)
+        mine = tempfile.mkdtemp(prefix="hansa-t0998-", dir=run_sandbox.WORKER_TMP_ROOT)
+        other = tempfile.mkdtemp(prefix="hansa-t0999-", dir=run_sandbox.WORKER_TMP_ROOT)
         rules = run.desk_fence_rules(self.desk, wt, mine)
         for path in (wt / "README.md", repo / ".git" / "HEAD", repo / ".git" / "worktrees" / "b" / "HEAD", Path(mine) / "f"):
             with self.subTest(path=path):
@@ -3093,7 +3093,7 @@ class SandboxTest(DeskCase):
         for system in ("linux", "darwin"):
             with self.subTest(system=system), unittest.mock.patch.object(sys, "platform", system), \
                     unittest.mock.patch.object(run.account, "LINUX", system == "linux"), \
-                    unittest.mock.patch("hansa.run.account_home", return_value=str(home)):
+                    unittest.mock.patch("hansa.run_sandbox.account_home", return_value=str(home)):
                 worker = run.sandbox_settings(self.desk, lane, "claude", provider, self.repo)
                 check = run.srt_settings(self.desk, lane, "claude", provider, self.repo, str(self.tmp / "check"))
                 codex = shim.srt_settings(worker, str(self.repo), str(self.tmp / "codex-tmp"), str(self.tmp / "codex-home"))
@@ -3255,7 +3255,7 @@ class SandboxTest(DeskCase):
         self.assertEqual(self.srt_calls(tries=True, sandbox=True), [])
 
     def test_what_workers_cannot_be_kept_from_reading_is_refused_on_saving_and_left_out_at_start(self):
-        from hansa import run
+        from hansa import run, run_sandbox
         home, tools = Path(os.path.expanduser("~")), self.tmp.resolve() / "tools"
         (tools / "bin").mkdir(parents=True)
         seen, good, tmp = self.tmp / "argv.jsonl", self.tmp.resolve() / "keys", self.tmp.resolve()
@@ -3304,7 +3304,7 @@ class SandboxTest(DeskCase):
             self.assertEqual((len(public_settings(self.desk)["deny_skipped"]), public_settings(self.desk)["no_read_stop"]),
                              (len(left), ""))
             tid = self.desk.new_task("Add hello.txt")
-            with unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(tmp)), \
+            with unittest.mock.patch.object(run_sandbox, "WORKER_TMP_ROOT", str(tmp)), \
                     unittest.mock.patch.object(tempfile, "tempdir", str(tmp)):
                 m = self.settle(Dispatcher(self.desk), tid)
             self.assertEqual(m["state"], "done", m)
@@ -4048,7 +4048,7 @@ class SandboxTest(DeskCase):
                 written.append(wgit(desk, w, "log", "-1", "--format=%an <%ae>|%cn <%ce>", out))
             return out
         sweep, commit_work = run.sweep, run.commit_work
-        with unittest.mock.patch.object(run, "wgit", linked_in_the_window), \
+        with unittest.mock.patch("hansa.run_worktrees.wgit", linked_in_the_window), \
                 unittest.mock.patch.object(run, "sweep", lambda d, t: order.append("sweep") or sweep(d, t)), \
                 unittest.mock.patch.object(run, "commit_work",
                                            lambda *a, **k: order.append("commit") or commit_work(*a, **k)):

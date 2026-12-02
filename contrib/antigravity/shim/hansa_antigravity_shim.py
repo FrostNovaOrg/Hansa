@@ -73,7 +73,7 @@ SHIM = "hansa-antigravity-shim: "  # an error answer's result for the adapter's 
 PROJECT_CONFIG_DIRS = (".claude", ".codex", ".agents")
 NESTED_CONFIG = (*PROJECT_CONFIG_DIRS,
                  ".claude/settings.json", ".claude/settings.local.json", ".claude/hooks", ".claude/skills")
-# hansa's worker deny list in git's folders (run.py: GIT_COMMON_DENY, GIT_OWN_DENY, GIT_OPS); the tests hold
+# hansa's worker deny list in git's folders (run_worktrees.py: GIT_COMMON_DENY, GIT_OWN_DENY, GIT_OPS); the tests hold
 # these to hansa's own
 GIT_COMMON_DENY = ("objects", "refs", "packed-refs", "HEAD", "config", "hooks", "info", "logs", "config.worktree")
 GIT_OPS = ("MERGE_HEAD", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")
@@ -105,7 +105,7 @@ CHECK_HOME_SECRETS = (".ssh", ".aws", ".config/gh", ".claude", ".claude.json", "
 
 # srt sets its child's TMPDIR to this variable of its own environment, else to /tmp/claude, whatever TMPDIR it was
 # given (srt 0.0.77, generateProxyEnvVars; measured: agy's commands saw TMPDIR=/tmp/claude, a folder that did not
-# exist). hansa starts its own srt calls with it too (run.py).
+# exist). hansa starts its own srt calls with it too (run_sandbox.py).
 SRT_TMP_VAR = "CLAUDE_CODE_TMPDIR"
 # Run inside srt: the lane's env and sandbox prelude (hansa's CLAUDE_ENV_FILE, copied where the sandbox can read
 # it), then agy, with HOME set after whatever the lane's env said, and without SRT_TMP_VAR (no CLAUDE_* for agy).

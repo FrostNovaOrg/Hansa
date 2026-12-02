@@ -2163,7 +2163,7 @@ class ForbiddenWordsTest(DeskCase):
         real = run.others_than
         unkept = lambda folder, names: [p if Path(folder).name != "worktrees" or "[" not in p
                                         else p[:p.rindex("[")] + "[" + "0123456789abcdefg" + "]*" for p in real(folder, names)]
-        with unittest.mock.patch("hansa.run.others_than", unkept):
+        with unittest.mock.patch("hansa.run_worktrees.others_than", unkept):
             tid = self.desk.new_task("Add hello.txt")
             Dispatcher(self.desk).tick()
         m = self.desk.meta(tid)
@@ -2185,13 +2185,14 @@ class ForbiddenWordsTest(DeskCase):
         real = run.others_than
         unkept = lambda folder, names: [p if Path(folder).name != "worktrees" or "[" not in p
                                         else p[:p.rindex("[")] + "[" + "0123456789abcdefg" + "]*" for p in real(folder, names)]
-        with unittest.mock.patch("hansa.run.others_than", unkept), unittest.mock.patch.object(account, "LINUX", True):
+        with unittest.mock.patch("hansa.run_worktrees.others_than", unkept), unittest.mock.patch.object(account, "LINUX", True):
             tid = self.desk.new_task("Add hello.txt")
             m = self.settle(Dispatcher(self.desk), tid)
             self.assertEqual(m["state"], "done", m)
             self.assertFalse(m.get("held"))
             self.assertEqual(run.sandbox_held(self.desk), {})
-            self.assertGreater(len(self.srt_calls(sandbox=True)), 0)  # tried, and passed
+            self.assertTrue(any(p.endswith("[0123456789abcdefg]*") for call in self.srt_calls(sandbox=True)
+                                for p in call["settings"]["filesystem"]["denyWrite"]))
             self.assertIn(run.LINUX_TRY_NOTE, views.status_text(views.status(self.desk)))
 
     def test_a_linux_try_with_the_patterns_dropped_passes_and_a_macos_one_fails_closed(self):

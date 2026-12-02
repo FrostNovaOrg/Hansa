@@ -452,7 +452,8 @@ class CostTest(DeskCase):
         tid = self.desk.new_task("Old work")
         self.desk.update(tid, state="done", started=1, finished=3601, provider="claude",
                          usage={"unpriced-engine": {"in": 10, "out": 5}})
-        with unittest.mock.patch("hansa.run.git", side_effect=AssertionError("must not read git history")):
+        with unittest.mock.patch("hansa.run.git", side_effect=AssertionError("must not read git history")) as git, \
+                unittest.mock.patch("hansa.run_worktrees.git", git):
             rep = cost.report(self.desk, None)
         self.assertNotIn("transcripts_omitted", rep)  # the coordinator's records are read since the desk began too
         self.assertEqual((rep["work"]["finished"], rep["work"]["worker_hours"]), (1, 1))

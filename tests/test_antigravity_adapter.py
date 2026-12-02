@@ -50,7 +50,7 @@ class AntigravityAdapterTest(DeskCase):
 
     def setUp(self):
         super().setUp()
-        from hansa import run
+        from hansa import run, run_sandbox
         for f in FAKES.iterdir():  # as agykit does: the fakes may have lost their mode in a checkout
             if f.is_file() and not f.name.startswith("."):
                 f.chmod(0o755)
@@ -62,7 +62,7 @@ class AntigravityAdapterTest(DeskCase):
         self.agy = self.tmp / "agy"
         for folder in ("runs", "checks"):
             (self.agy / folder).mkdir(parents=True)
-        root = unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(self.agy / "runs"))
+        root = unittest.mock.patch.object(run_sandbox, "WORKER_TMP_ROOT", str(self.agy / "runs"))
         root.start()
         self.addCleanup(root.stop)
         os.environ["TMPDIR"] = str(self.agy / "checks")  # a check's TMPDIR (BASE_ENV); put back after the test

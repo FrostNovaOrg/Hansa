@@ -23,7 +23,7 @@ _handed = os.environ.pop("HANSA_BUILD", "")  # root's answer to build(), read on
 # run from the session reads CLAUDE_PID, to record which session asked, and CLAUDE_CODE_MESSAGING_SOCKET, the
 # inbox `hansa notify on` gives its follower on the command line; the account's hansa is given CLAUDE_PID alone
 # (account.py). By name, and by rule: every CLAUDE_CODE_MESSAGING_*, CLAUDE_CODE_SESSION_* and CLAUDE_CODE_CHILD_*.
-# Not CLAUDE_ENV_FILE: hansa gives its workers one of its own, the lane's env (run.py), through hansa's own process.
+# Not CLAUDE_ENV_FILE: hansa gives its workers one of its own, the lane's env (run_sandbox.py), through hansa's own process.
 SESSION_NAMES = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_EFFORT",
                  "CLAUDE_AGENT_SDK_VERSION", "AI_AGENT")
 SESSION_PREFIXES = ("CLAUDE_CODE_MESSAGING_", "CLAUDE_CODE_SESSION_", "CLAUDE_CODE_CHILD_")

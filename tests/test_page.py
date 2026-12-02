@@ -857,7 +857,7 @@ class PageTest(DeskCase):
             self.assertEqual(len(looks), 5)
         # a run checks the list itself as it starts, whatever the page has kept
         with unittest.mock.patch("hansa.desk.no_read_parts", counted), \
-                unittest.mock.patch("hansa.run.no_read_parts", counted):
+                unittest.mock.patch("hansa.run_sandbox.no_read_parts", counted):
             run.no_read(self.desk)
         self.assertEqual(len(looks), 6)
 
@@ -1184,7 +1184,8 @@ class PageTest(DeskCase):
         headers = {"Authorization": "Bearer " + self.desk.web_token()}
         with unittest.mock.patch.object(self.desk, "tasks", wraps=self.desk.tasks) as read, \
                 unittest.mock.patch.object(views, "show_text", side_effect=AssertionError("details read")), \
-                unittest.mock.patch("hansa.run.git", side_effect=AssertionError("git history read")):
+                unittest.mock.patch("hansa.run.git", side_effect=AssertionError("git history read")) as git, \
+                unittest.mock.patch("hansa.run_worktrees.git", git):
             start = time.perf_counter()
             code, first, _ = self.web_request("/api/tasks", headers=headers)
             elapsed = time.perf_counter() - start
@@ -2393,7 +2394,7 @@ class PageTest(DeskCase):
     def test_page_messages_are_tied_to_the_sentences_hansa_writes(self):
         """Every exact sentence, prefix and pattern of page_messages, as the code that writes it writes it: a
         rewording there fails here, rather than the Chinese page falling back to English unnoticed."""
-        from hansa import page_messages as pm, plugin, run, release, alert, notify, desk as desk_module
+        from hansa import page_messages as pm, plugin, run, run_sandbox, release, alert, notify, desk as desk_module
         records = []
 
         def tie(text, code, **values):
@@ -2506,8 +2507,8 @@ class PageTest(DeskCase):
         tree = self.tmp / "tree <&>"
         tree.mkdir()
         (tree / ".git").write_text("gitdir: /example\n")
-        with unittest.mock.patch.object(run, "check_git_file"), \
-                unittest.mock.patch.object(run, "clear_repos_inside", side_effect=RuntimeError("fatal: not a repository")), \
+        with unittest.mock.patch("hansa.run_worktrees.check_git_file"), \
+                unittest.mock.patch("hansa.run_worktrees.clear_repos_inside", side_effect=RuntimeError("fatal: not a repository")), \
                 self.assertRaises(run.LaneCannotStart) as raised:
             run.ready_worktree(self.desk, self.repo, tree, tid, "HEAD")
         tie(str(raised.exception), "worktree_failed", path=str(tree), said="fatal: not a repository")
@@ -2527,12 +2528,12 @@ class PageTest(DeskCase):
             tie(run.serve_code(self.desk, server), "serve_started", build="new-build")
         lanes = self.desk.settings()
         lanes["lanes"]["a"]["setup"] = "true"
-        with unittest.mock.patch.object(run, "srt_record", return_value={}), \
+        with unittest.mock.patch.object(run_sandbox, "srt_record", return_value={}), \
                 unittest.mock.patch.object(run.shutil, "which", return_value=None):
             tie(run.srt_problem(self.desk, lanes), "srt_missing")
-        with unittest.mock.patch.object(run, "srt_record", return_value={"at": 1700000000, "found": False}):
+        with unittest.mock.patch.object(run_sandbox, "srt_record", return_value={"at": 1700000000, "found": False}):
             tie(run.srt_problem(self.desk, lanes), "srt_missing")
-        with unittest.mock.patch.object(run, "srt_record", return_value={
+        with unittest.mock.patch.object(run_sandbox, "srt_record", return_value={
                 "at": 1700000000, "found": True, "path": "/example/srt <&>", "said": "bwrap: denied"}):
             tie(run.srt_problem(self.desk, lanes), "srt_failed", path="/example/srt <&>", said="bwrap: denied")
         for failed, values in (({"exit": 4, "tail": ["program <&>"]}, dict(timeout=False, number="4", said="program <&>")),

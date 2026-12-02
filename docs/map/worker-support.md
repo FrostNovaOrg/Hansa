@@ -2,17 +2,16 @@
 
 ## Responsibility
 
-The small pieces around a worker's run that [run](run.md) calls or installs. `hansa/worker_agent.py` and `hansa/worker_monitor.py` are hooks Claude Code runs inside a worker: only a plain local subagent may start, and a Monitor call must give a non-empty shell command with no fields beyond the command, its description, time limit and persistence. `hansa/project_files.py` puts the project's agent settings (`.claude`, `.codex`, `.agents`, `.mcp.json`, at any depth) back to the start commit's before a run. `hansa/srt_output.py` gives a command inside the sandbox runtime blocking output pipes of its own. `hansa/pictures.py` keeps the pictures a worker or verifier left for the principal. `hansa/attach.py` checks and copies a task's attachments before it is queued. The sandbox's lists and the run itself are [run](run.md)'s; the coordinator's helpers' hooks are [helpers](helpers.md)'.
+The small pieces used by [run](run.md) and [run sandbox](run-sandbox.md). `hansa/worker_agent.py` and `hansa/worker_monitor.py` are hooks Claude Code runs inside a worker: only a plain local subagent may start, and a Monitor call must give a non-empty shell command with no fields beyond the command, its description, time limit and persistence. `hansa/project_files.py` puts the project's agent settings (`.claude`, `.codex`, `.agents`, `.mcp.json`, at any depth) back to the start commit's before a run. `hansa/srt_output.py` gives a command inside the sandbox runtime blocking output pipes of its own. `hansa/pictures.py` keeps the pictures a worker or verifier left for the principal. `hansa/attach.py` checks and copies a task's attachments before it is queued. [Run sandbox](run-sandbox.md) sets the sandbox lists and worker hooks. The coordinator's helpers' hooks are [helpers](helpers.md)'.
 
 ## Where to enter
 
 - `hansa/worker_agent.py::main`, `hansa/worker_agent.py::PLAIN` and `hansa/worker_agent.py::PLAIN_DEFINITION`: the Agent call's allowed fields and an agent definition's allowed keys; `hansa/worker_agent.py::reaching` for the definitions that reach further.
 - `hansa/worker_monitor.py::main`: the allowed Monitor call's fields; the command itself is left to Claude Code's permission check and sandbox.
-- `hansa/project_files.py::settle` and `hansa/project_files.py::NAMES`: putting the project's settings back; `hansa/run.py::clear_project_files` calls it.
+- `hansa/project_files.py::settle` and `hansa/project_files.py::NAMES`: putting the project's settings back; `hansa/run_worktrees.py::clear_project_files` calls it.
 - `hansa/srt_output.py::protected`: the wrapper a sandboxed command is started through.
 - `hansa/pictures.py::take` and `hansa/pictures.py::ENV`: the pictures folder a run gets, and what is kept.
 - `hansa/attach.py::snapshot`: the attachments a task is queued with.
-- `hansa/run.py::worker_hooks`: where the worker's hooks are set.
 
 ## Data
 
@@ -20,7 +19,7 @@ A task's kept pictures (`tasks/<id>/pictures/` and the record's lists of kept, l
 
 ## Dependencies
 
-The hooks, `project_files` and `srt_output` import nothing of hansa, because each also runs as a program of its own: the hooks under Claude Code, `project_files` under `python3 -I` before a run, `srt_output` inside the sandbox before the lane's environment is applied. Keep them so; `run` also imports `project_files` and `srt_output` for their functions. `pictures` reaches `disk` inside a function; `attach` imports `desk` and `pictures`, and `run` inside a function. `run` imports `pictures`, `project_files` and `srt_output` at load.
+The hooks, `project_files` and `srt_output` import nothing of hansa, because each also runs as a program of its own: the hooks under Claude Code, `project_files` under `python3 -I` before a run, `srt_output` inside the sandbox before the lane's environment is applied. Keep them so; `run_worktrees` uses `project_files` to restore settings and `run_sandbox` uses `srt_output` to build commands. `pictures` reaches `disk` inside a function; `attach` imports `desk` and `pictures`, and `run` inside a function. `run` imports `pictures`, `project_files` and `srt_output` at load.
 
 ## Traps
 

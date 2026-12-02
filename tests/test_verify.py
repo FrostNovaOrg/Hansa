@@ -541,6 +541,7 @@ class VerifyTest(DeskCase):
                 tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a", max_turns=13 if kind == "task" else 0)
                 with unittest.mock.patch.object(run, "now", side_effect=lambda: clock[0]) as now_on_clock, \
                         unittest.mock.patch("hansa.run_processes.now", now_on_clock), \
+                        unittest.mock.patch("hansa.run_sandbox.now", now_on_clock), \
                         unittest.mock.patch.object(run, "prepare", side_effect=prepared):
                     m = self.settle(Dispatcher(self.desk), tid)
                 self.assertEqual(m["state"], "done", m)
@@ -916,7 +917,7 @@ class VerifyTest(DeskCase):
                         self.assertFalse(self.read_ruled(rules, spelling), rules)
 
     def test_claude_read_rules_match_sandbox_denials_for_workers_and_verifiers(self):
-        from hansa import run, up
+        from hansa import run, run_sandbox, up
         from hansa.desk import HOME_STARTS, argv_rules_problem
         seen, home = self.tmp / "argv.jsonl", self.tmp / "account"
         # The launch and the expected fence must see the same run folders during parallel checks.
@@ -971,7 +972,7 @@ class VerifyTest(DeskCase):
         coordinator = self.tmp / "coordinator folder"
         coordinator.mkdir()
         self.record_folder(coordinator)
-        with as_home(home), unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(worker_tmp)), \
+        with as_home(home), unittest.mock.patch.object(run_sandbox, "WORKER_TMP_ROOT", str(worker_tmp)), \
                 unittest.mock.patch.object(tempfile, "tempdir", str(system_tmp)):
             self.assertEqual(self.desk.save_settings(s), [])
             for kind, allow in (("work", "Read(//Users/**)"), ("verify", "Read")):
@@ -1029,7 +1030,7 @@ class VerifyTest(DeskCase):
         settings["lanes"]["a"].update(setup="true", check="true", merge_check="true", env={"FAKE_SHOW_ARGV": str(seen)})
         self.assertEqual(self.desk.save_settings(settings), [])
         with unittest.mock.patch("hansa.desk.account_home", return_value=str(home)), \
-                unittest.mock.patch("hansa.run.account_home", return_value=str(home)):
+                unittest.mock.patch("hansa.run_sandbox.account_home", return_value=str(home)):
             worker_tid = tid = self.desk.new_task("Add hello.txt")
             for role in ("worker", "verifier"):
                 if role == "verifier":

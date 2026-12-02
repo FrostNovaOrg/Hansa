@@ -3311,7 +3311,7 @@ _NO_READ_SEEN: dict = {}
 def no_read_parts_shown(s: dict, root=None) -> tuple:
     """no_read_parts for what is only shown (hansa status, the page's polls and its Settings): the same look is
     used again for NO_READ_KEEP seconds while the list, the lanes, the PATH and the desk's worktrees are what they
-    were. Each run checks the list itself as it starts (run.py), so nothing rests on this copy."""
+    were. Each run checks the list itself as it starts (run_sandbox.py), so nothing rests on this copy."""
     wts = Path(root) / "worktrees" if root else None
     try:
         names = sorted(os.listdir(wts)) if wts else []

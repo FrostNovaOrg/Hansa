@@ -69,7 +69,7 @@ class SrtSettings(Scratch):
             path.write_text("export EXAMPLE=value\n")
         desk = init_desk(self.root / "desk")
         provider = desk.settings()["providers"]["claude"]
-        with mock.patch("hansa.run.account_home", return_value=str(account_home)):
+        with mock.patch("hansa.run_sandbox.account_home", return_value=str(account_home)):
             box = hansa_run.sandbox_settings(desk, {}, "claude", provider, self.wt, str(self.tmp))
         result, _ = self.run_worker("success.jsonl", argv=self.worker_argv(box=box))
         self.assertEqual(result["subtype"], "success")

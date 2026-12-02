@@ -3146,7 +3146,7 @@ class NotifyTest(DeskCase):
                 self.assertEqual(r.stderr.strip(), f"hansa: {why}")
 
     def test_claude_worker_launch_arguments_stay_bounded_with_3000_sessions(self):
-        from hansa import run
+        from hansa import run, run_sandbox
         # Use the canonical account home, as with a normal home under /Users on macOS.
         home, runs, seen = self.tmp.resolve() / "account", self.tmp / "runs", self.tmp / "argv.jsonl"
         projects = home / ".claude" / "projects"
@@ -3169,7 +3169,7 @@ class NotifyTest(DeskCase):
                 run.remove_sandbox_tmp(self.desk, tid)
             return json.loads(seen.read_text().splitlines()[-1])
 
-        with as_home(home), unittest.mock.patch.object(run, "WORKER_TMP_ROOT", str(runs)), \
+        with as_home(home), unittest.mock.patch.object(run_sandbox, "WORKER_TMP_ROOT", str(runs)), \
                 unittest.mock.patch.object(tempfile, "tempdir", str(runs)):
             self.assertEqual(self.desk.save_settings(settings), [])
             empty = launch()

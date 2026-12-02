@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from hansa import cli, run
+from hansa import cli, run, run_sandbox
 from hansa.desk import write_json
 
 
@@ -212,7 +212,7 @@ class BenchIntegrationTest(unittest.TestCase):
                                HANSA_ANTIGRAVITY_READ_POLICY=run.antigravity_read_policy(self.desk))
                 with contextlib.ExitStack() as stack:
                     if kind == "antigravity":
-                        stack.enter_context(patch.object(run, "WORKER_TMP_ROOT", str(agy_runs)))
+                        stack.enter_context(patch.object(run_sandbox, "WORKER_TMP_ROOT", str(agy_runs)))
                     stack.enter_context(patch.object(run, "claude_bin", return_value=str(program)))
                     stack.enter_context(patch.object(run, "provider_env", return_value=env))
                     proc = run.start(self.desk, tid, "a", "claude")
@@ -375,7 +375,7 @@ class BenchIntegrationTest(unittest.TestCase):
             self.assertFalse(wait, "serve must not wait for bench teardown")
             return real_revoke(desk, task, wait=wait)
         with patch.object(self.bench.broker, "revoke", side_effect=revoke), \
-                patch.object(run, "bench_revoke", side_effect=nonblocking), \
+                patch.object(run_sandbox, "bench_revoke", side_effect=nonblocking), \
                 patch.object(run, "with_setup", side_effect=cancel):
             self.dispatch.tick()
             self.assertTrue(entered.wait(10))
