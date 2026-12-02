@@ -13,6 +13,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | [run](run.md) | `hansa/run.py` | The server's round: sandboxes, workers' runs and results, checks, merges, lane tries, provider rests and probes. |
 | [run records](run-records.md) | `hansa/run_records.py` | Worker sessions, usage, progress and verifier verdicts. Bounded log reads, key redaction and publication. |
 | [run processes](run-processes.md) | `hansa/run_processes.py` | Process identity, restart recovery, process groups and cleanup, memory kills and server liveness. |
+| [run worktrees](run-worktrees.md) | `hansa/run_worktrees.py` | Worktree preparation, Git write boundaries, staging, commits and change scans before landing. |
 | [cli](cli.md) | `hansa/cli.py`, `hansa/card.md`, `hansa/__main__.py`, `hansa/no-signature` | The `hansa` command, who may run each subcommand, the coordinator's card and help topics, and its start. |
 | [helpers](helpers.md) | `hansa/agents`, `hansa/helper_bash.py`, `hansa/helper_spawn.py` | The coordinator's scout, reviewer and operator, and the hooks that hold them. |
 | [desk](desk.md) | `hansa/desk.py`, `hansa/states.py`, `hansa/outside.py`, `hansa/history.py` | The desk's files: settings and their owners, keys, task records, events, locks and path rules. |
@@ -35,7 +36,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 
 ## Main flows
 
-- **A task, from `hansa add` to a merge:** `cli` → `desk` (with `after`, `attach`) → `run` (round, start; `project_files`, `worker_agent`) → `run` (finish, check; `run_processes` stops leftovers, `run_records` reads verdicts and publishes output, `pictures`) → `desk` → `notify` → `views` (`hansa show`) → `cli` (`hansa merge`: merges at once, or queues a merge check or a wait) → `run` (merge check, land) → `desk` → `notify`.
+- **A task, from `hansa add` to a merge:** `cli` → `desk` (with `after`, `attach`) → `run` (round, start; `run_worktrees` prepares the checkout, `worker_agent`) → `run` (finish, check; `run_worktrees` commits the work, `run_processes` stops leftovers, `run_records` reads verdicts and publishes output, `pictures`) → `desk` → `notify` → `views` (`hansa show`) → `cli` (`hansa merge`: merges at once, or queues a merge check or a wait) → `run` (merge check, land; `run_worktrees` scans the change) → `desk` → `notify`.
 - **A release:** `cli` (`hansa release`), or `run` (round) → `release` (tick, after merges) → `release` (ask, scan) → `desk` → `alert` → the answer, from `ui.html` and `web` (alert or not) or `cli` (the one-time code) → `release` (answer; a ticked target goes out without one) → `run` (round) → `release` (start, finish, watch) → `desk` → `notify` and `alert`.
 - **An alert from an event** (others start in `alert`'s own thread or in `notify`): `desk` (event) → `alert` (from event, queue) → `alert` (the server's thread, gathering) → the principal's command, and `alert_push` → `alert_services` → `alert_http`.
 - **The coordinator's session starting and hearing from hansa:** `bin` → `cli` (card, helpers, rules) → `plugin` → `up` (record) → `notify` (follower; or `hansa notify on` from a session already running) → `notify` (read the log, message, post to the inbox); turn hooks → `up` → `notify` (repost or alert).
@@ -47,7 +48,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | You want to change | Card |
 |---|---|
 | a lane's settings: a field, its check, setup or merge check | [cli](cli.md) (`hansa lane`), [desk](desk.md) (fields and checks), [run](run.md) (how they run), [views](views.md) (`hansa explain lane`), [page](page.md) (the lane's facts on the page), [tests](tests.md) (whole lists of fields) |
-| the sandbox's lists: what a run may read, write or reach | [run](run.md), [desk](desk.md) (path rules), [cli](cli.md) (`hansa lane`, `hansa hide`), [views](views.md) (`hansa explain lane`), [page](page.md) (what workers may not read) |
+| the sandbox's lists: what a run may read, write or reach | [run](run.md), [run worktrees](run-worktrees.md) (Git write boundaries), [desk](desk.md) (path rules), [cli](cli.md) (`hansa lane`, `hansa hide`), [views](views.md) (`hansa explain lane`), [page](page.md) (what workers may not read) |
 | providers, their models, keys and connections | [desk](desk.md), [run](run.md) (`provider_env`), [page](page.md), [views](views.md) (`hansa explain provider`) |
 | a provider's rest after a limit, and its end | [run](run.md), [records](records.md) (`rests`), [views](views.md) (waiting reasons, `page_messages`), [page](page.md) (rests and their Chinese), [notify](notify.md) (what the coordinator is told) |
 | release targets, the yes, one-time codes, forbidden words | [release](release.md), [cli](cli.md) (`hansa lane target`, `hansa release`), [desk](desk.md) (target fields), [page](page.md) (the answer, approvals, forbidden words) |

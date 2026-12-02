@@ -4048,7 +4048,7 @@ class SandboxTest(DeskCase):
                 written.append(wgit(desk, w, "log", "-1", "--format=%an <%ae>|%cn <%ce>", out))
             return out
         sweep, commit_work = run.sweep, run.commit_work
-        with unittest.mock.patch.object(run, "wgit", linked_in_the_window), \
+        with unittest.mock.patch("hansa.run_worktrees.wgit", linked_in_the_window), \
                 unittest.mock.patch.object(run, "sweep", lambda d, t: order.append("sweep") or sweep(d, t)), \
                 unittest.mock.patch.object(run, "commit_work",
                                            lambda *a, **k: order.append("commit") or commit_work(*a, **k)):

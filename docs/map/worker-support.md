@@ -8,7 +8,7 @@ The small pieces around a worker's run that [run](run.md) calls or installs. `ha
 
 - `hansa/worker_agent.py::main`, `hansa/worker_agent.py::PLAIN` and `hansa/worker_agent.py::PLAIN_DEFINITION`: the Agent call's allowed fields and an agent definition's allowed keys; `hansa/worker_agent.py::reaching` for the definitions that reach further.
 - `hansa/worker_monitor.py::main`: the allowed Monitor call's fields; the command itself is left to Claude Code's permission check and sandbox.
-- `hansa/project_files.py::settle` and `hansa/project_files.py::NAMES`: putting the project's settings back; `hansa/run.py::clear_project_files` calls it.
+- `hansa/project_files.py::settle` and `hansa/project_files.py::NAMES`: putting the project's settings back; `hansa/run_worktrees.py::clear_project_files` calls it.
 - `hansa/srt_output.py::protected`: the wrapper a sandboxed command is started through.
 - `hansa/pictures.py::take` and `hansa/pictures.py::ENV`: the pictures folder a run gets, and what is kept.
 - `hansa/attach.py::snapshot`: the attachments a task is queued with.
@@ -20,7 +20,7 @@ A task's kept pictures (`tasks/<id>/pictures/` and the record's lists of kept, l
 
 ## Dependencies
 
-The hooks, `project_files` and `srt_output` import nothing of hansa, because each also runs as a program of its own: the hooks under Claude Code, `project_files` under `python3 -I` before a run, `srt_output` inside the sandbox before the lane's environment is applied. Keep them so; `run` also imports `project_files` and `srt_output` for their functions. `pictures` reaches `disk` inside a function; `attach` imports `desk` and `pictures`, and `run` inside a function. `run` imports `pictures`, `project_files` and `srt_output` at load.
+The hooks, `project_files` and `srt_output` import nothing of hansa, because each also runs as a program of its own: the hooks under Claude Code, `project_files` under `python3 -I` before a run, `srt_output` inside the sandbox before the lane's environment is applied. Keep them so; `run_worktrees` uses `project_files` to restore settings and `run` uses `srt_output` to build commands. `pictures` reaches `disk` inside a function; `attach` imports `desk` and `pictures`, and `run` inside a function. `run` imports `pictures`, `project_files` and `srt_output` at load.
 
 ## Traps
 
