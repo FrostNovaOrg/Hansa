@@ -42,10 +42,14 @@ from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TI
 from .desk import _one_look, adapter_kind, lane_env as checked_env
 from .rests import REST_KINDS, rest_kind
 from .run_records import (
-    ForkedSession, _own, _record, notes_of, last_call, _rows, _strings, BASH_ID, AGENT_ID,
-    NOTICE, NOTICE_ID, NOTICE_STATUS, ENDED, background_left, report_after_notices, FORKED_ROWS,
-    own_session, forked_before, holds_usage, less_usage, continued_usage, run_usage, add_usage,
-    usage_of, usage_from_record, DENIAL_KEPT, denial_of, refusal_reasons, read_detail,
+    VERDICTS, HOLDING_VERDICTS, DEFINITE_VERDICTS, UNHELD_VERDICTS, VERIFY_END, VERDICT, CODEX_WARNED,
+    verdict_of, verdict_of_parts, verdict_of_answer, config_home, ForkedSession, _own, _record, notes_of,
+    last_call, _rows, _strings, BASH_ID, AGENT_ID, NOTICE, NOTICE_ID, NOTICE_STATUS, ENDED, background_left,
+    report_after_notices, progress_of, OUTPUT_MARGIN, OUTPUT_OMISSION, _OUTPUT_OMISSION_BYTES, TASK_LOG_SLACK,
+    margin_said, read_bounded, read_task_log, MKTEMP_REFUSED, MAVEN_407, PROXY_AUTH, MAVEN_WORDS, NOT_MAVEN,
+    MKTEMP_HINT, MKTEMP_OUTSIDE_HINT, MAVEN_407_HINT, maven_407, output_hints, cut_redacted, publish,
+    FORKED_ROWS, own_session, forked_before, holds_usage, less_usage, continued_usage, run_usage, add_usage,
+    usage_of, usage_from_record, DENIAL_KEPT, denial_of, refusal_reasons, read_detail, TRY_KEEP,
 )
 from .srt_output import protected
 from .states import UNFINISHED, lane_occupied, merge_check_running, occupied_lane
@@ -449,73 +453,6 @@ VERIFY_TASK = """Find out, by running things, whether task {id} does what it ask
 2. Read the code only to decide what to run and to explain what you saw.
 3. For text or documentation, compare what it says with the code it describes.
 """
-# The verdicts a verification can give, in the order its prompt lists them. "holds, with notes" comes before "holds"
-# (which it starts with), so that the verdict line's pattern (VERDICT) tries it first. The holding ones come first,
-# then "does not hold", the last definite one; "unsure" settles nothing.
-VERDICTS = ("holds, with notes", "holds", "does not hold", "unsure")
-HOLDING_VERDICTS = VERDICTS[:2]
-DEFINITE_VERDICTS = VERDICTS[:3]  # a verdict that stands until a later definite one (standing_verification)
-UNHELD_VERDICTS = VERDICTS[2:]  # a verdict after which the work goes back, or is merged despite it
-# How a verification ends: after the task and its worker's report, so that hansa's words come last
-VERIFY_END = """## Your report and verdict
-Report what you ran and what happened (the command and the lines that matter); then, for each
-thing the task asked, whether it holds, holds with notes, does not hold or is unsure, with that evidence; then
-anything the change does that the task did not ask for and each part no test watches. End with
-exactly one of these lines, as your report's last line:
-""" + "".join(f"VERDICT: {v}\n" for v in VERDICTS) + """Write it in English exactly as shown, whatever the report's language: hansa reads only those words.
-Say "does not hold" when any of these is true:
-- In ordinary use, something the task asked for does not hold, or something that worked before
-  no longer does.
-- In any state, the change merges into the wrong branch, loses work, shows a key, or reports
-  a check passed that did not pass.
-- The only tests for a defect the task names still pass with the code undone: such a test checks
-  nothing, even if the task asked for it that way.
-Say "holds, with notes" when everything holds in ordinary use and the gaps found show only in
-rare combinations of states, except for the failures above that always mean "does not hold".
-Examples: something coming between two steps (a cancel, a restart, a failed write); records or
-settings left from before the change; a setting made by hand. List these gaps under "Notes",
-each with what it would take to meet it.
-A coverage test the task asked for that passes either
-way does not count against the change; a test whose name promises one case and tests another
-does, coverage or not.
-"""
-# A verdict line: only spaces and the emphasis or code marks *, _ and ` may come before and after "VERDICT:"
-VERDICT = re.compile(r"^[ \t*_`]*VERDICT:[ \t*_`]*(" + "|".join(map(re.escape, VERDICTS)) + r")\b", re.I)
-CODEX_WARNED = "Codex warned: "  # the Codex adapter's line after the answer, one for each warning (codex_warnings)
-
-
-def verdict_of(text: str, warnings: int = 0) -> str:
-    """The verdict one message gives: its last non-blank line outside fenced blocks, when that is a verdict line;
-    "unsure" when another verdict line there, outside fences, names a different one; else "". The last `warnings`
-    lines the Codex adapter added after the answer are left out first."""
-    from .gaps import outside_fences
-    lines = text.splitlines()
-    while warnings and lines and (not lines[-1].strip() or lines[-1].startswith(CODEX_WARNED)):
-        warnings -= bool(lines.pop().strip())
-    said = [line for line, shown in zip(lines, outside_fences(lines)) if shown and line.strip()]
-    last = VERDICT.match(said[-1]) if said else None
-    if not last:
-        return ""
-    named = {m[1].lower() for m in map(VERDICT.match, said) if m}
-    return last[1].lower() if len(named) == 1 else "unsure"
-
-
-def verdict_of_parts(parts: list[str], warnings: int = 0) -> str:
-    """The verdict of a report and what followed it, each part read as one message: the last part that gives one.
-    The Codex adapter's warning lines follow the last part."""
-    found = [verdict_of(x, warnings if i == len(parts) - 1 else 0) for i, x in enumerate(parts)]
-    return next((v for v in reversed(found) if v), "")
-
-
-def verdict_of_answer(run: dict, result: str, late=None) -> str:
-    """A verification's verdict: from its answer (result, the text its run.json gives), or, when it went on after
-    a background notice (report_after_notices), from its report and what it wrote after. The adapters' tool
-    tail and Codex's warning lines are left out."""
-    tail = run.get("report_tail_lines")
-    if run.get("is_error") and isinstance(tail, int) and 1 < tail <= 10:
-        result = result.rsplit("\n", tail)[0]
-    warned = run.get("codex_warnings")
-    return verdict_of_parts([late[0], *late[1]] if late else [result], len(warned) if isinstance(warned, list) else 0)
 VERIFY_ALLOW = ["Bash(git checkout:*)", "Bash(git restore:*)"]
 # A task or verification worker may run any command: its sandbox (sandbox_settings) holds what the command
 # can reach, and the deny rules, weighed before this, still hold. Without it Claude Code asks about commands
@@ -1908,41 +1845,6 @@ def provider_problem(desk: Desk, s: dict, name: str) -> str:
         return (f"resting until {time.strftime('%m-%d %H:%M', time.localtime(st['cool_until']))} ({st.get('reason', '')})"
                 + (f": {how}" if how else ""))
     return unreachable_text(st)
-
-
-def config_home(desk: Desk, name: str, p: dict) -> Path:
-    """Where Claude Code keeps this provider's login or settings, and its session records."""
-    return claude_home(desk.state_dir, name, p)
-
-
-def progress_of(desk: Desk, m: dict) -> dict:
-    """How far a running worker has got: model replies so far, minutes since it last did
-    anything, and the last thing it wrote. hansa records turns and tokens only at the end."""
-    if (m.get("state") == "running" and m.get("phase") not in ("starting", "checking")
-            and m.get("setup_ran") and not (desk.state_dir / "runs" / m["id"] / "setup.log.done").exists()):
-        return {"replies": 0, "idle_min": None, "note": "",
-                "setup_min": max(0, int((time.time() - (m.get("started") or time.time())) // 60))}
-    p = provider_entry(desk.settings(), m.get("provider") or "")
-    home = config_home(desk, m["provider"], p) if p else None
-    sid = own_session(desk, m)
-    texts, replies, last, _ = _record(home, sid) if home else ([], 0, None, {})
-    note = texts[-1].splitlines()[0] if texts else ""
-    if last is None and home and sid:
-        try:
-            d = json.loads((home / "progress" / f"{sid}.json").read_text(encoding="utf-8"))
-            if (not isinstance(d, dict) or type(d.get("replies")) is not int
-                    or type(d.get("last")) not in (int, float) or not math.isfinite(d["last"])
-                    or not isinstance(d.get("note"), str)):
-                raise ValueError("malformed progress")
-            replies, last, note = d["replies"], d["last"], d["note"]
-        except (OSError, ValueError, UnicodeError, OverflowError):
-            pass
-    wu = m.get("wrap_up") or {}  # continued after a ceiling, writing its report (wrap_up): which ceiling
-    return {"replies": replies, "idle_min": int((time.time() - last) // 60) if last is not None else None,
-            "note": desk.redact(note[:160]),
-            **({"wrap_up": {"count": wu.get("limit_turns") or wu.get("limit_min"),
-                            "unit": "turns" if wu.get("limit_turns") else "minutes"}}
-               if wu and m.get("state") == "running" else {})}
 
 
 def codex_read_policy(desk: Desk, *, check: bool = False) -> str:
@@ -3752,158 +3654,6 @@ def markers_text(markers: dict, *, name_text=str) -> str:
     """Where a change's conflict markers are, in words: `a.txt lines 1, 3, 5; b.txt line 2`."""
     return "; ".join(f"{name_text(f)} line{'s' if len(ns) > 1 else ''} {', '.join(map(str, ns[:12]))}"
                      + (" ..." if len(ns) > 12 else "") for f, ns in markers.items())
-
-
-OUTPUT_MARGIN = 4096  # bytes dropped around a cut inside a line, longer than any key
-OUTPUT_OMISSION = r"\[hansa: ([0-9]{1,20}) bytes left out here(?:, [^\]\n]+)?\]"
-_OUTPUT_OMISSION_BYTES = re.compile(rb"^" + OUTPUT_OMISSION.encode("ascii") + rb"\n", re.M)
-TASK_LOG_SLACK = 4096  # room for the omission line and changes in size from decoding or redaction
-
-
-def margin_said(margin: bool) -> str:
-    """What the line saying how much output was left out adds when a cut fell inside a line (OUTPUT_MARGIN)."""
-    return (f", with {OUTPUT_MARGIN} bytes on each side of a cut inside a line, so that no key is left in part"
-            if margin else "")
-
-
-def read_bounded(path: Path, head: int, tail: int, *, errors: str = "surrogateescape", slack: int = 0) -> str:
-    """A file's text, or of a longer one its first `head` and last `tail` bytes, cut at whole lines, with a line
-    in between saying how much was left out. Slack allows a saved log's cut line to fit without cutting it again.
-    A cut that falls inside a line drops OUTPUT_MARGIN bytes more on its side, so no key is left there in part.
-    The default decoding keeps bytes that are not UTF-8 as one character each: written back with errors="replace",
-    each is one byte again."""
-    with open(path, "rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        if size <= head + tail + slack:
-            return f.read(size).decode("utf-8", errors=errors)
-        first = f.read(head)
-        f.seek(size - tail)
-        last = f.read(tail)
-    a, b = first.rfind(b"\n"), last.find(b"\n")
-    first = first[:a + 1] if a >= 0 else first[:max(0, len(first) - OUTPUT_MARGIN)]
-    last = last[b + 1:] if b >= 0 else last[OUTPUT_MARGIN:]
-    return (first.decode("utf-8", errors=errors)
-            + f"\n[hansa: {size - len(first) - len(last)} bytes left out here{margin_said(a < 0 or b < 0)}]\n"
-            + last.decode("utf-8", errors=errors))
-
-
-def read_task_log(path: Path, *, saved: bool = True) -> str:
-    """Read a task log with UTF-8 replacement and universal newlines, keeping both ends of a large log."""
-    text = read_bounded(path, TRY_KEEP // 2, TRY_KEEP // 2, errors="replace", slack=TASK_LOG_SLACK if saved else 0)
-    return text.replace("\r\n", "\n").replace("\r", "\n")
-
-
-# What a failed step's output says about the machine or the build script rather than the change: (the pattern,
-# the line hansa adds). Matched line by line, so the words must be on one line.
-# mktemp refused where it may not write: macOS's (mkdtemp failed on /var/folders/...) or Linux's (failed to create
-# ...), only for Operation not permitted, not for a full disk or other errors.
-MKTEMP_REFUSED = re.compile(r"(mkdtemp failed on|mktemp:).*Operation not permitted")
-# Maven's own words for a download that failed, on the line that says 407: Maven 3.9's Apache binary prints
-# "status code: 407, reason phrase: Proxy Authentication Required (407)", a distribution's "proxy authentication
-# failed for ..., status: 407 Proxy Authentication Required". A 407 or the words inside a path do not count.
-MAVEN_407 = re.compile(r"(?<![\w/.-])407(?![\w/.-])")
-PROXY_AUTH = re.compile(r"(?<![\w/.-])proxy\s+authentication(?![\w/-])", re.I)
-MAVEN_WORDS = re.compile(r"Could not transfer artifact|Could not resolve|Failed to read artifact descriptor"
-                         r"|Plugin \S+ .*could not be resolved")
-NOT_MAVEN = re.compile(r"npm ERR!|npm error|^\s*curl:|Received status code|Could not (GET|HEAD) '")  # npm, curl, Gradle
-MKTEMP_HINT = ("mktemp was refused: macOS's mktemp -d, mktemp -t PREFIX and a bare mktemp ignore TMPDIR and write "
-               "under /var/folders, which a lane may not write; give it a template in TMPDIR instead: "
-               "mktemp -d \"${TMPDIR:-/tmp}/name.XXXXXX\" or mktemp -d -p \"$TMPDIR\". More: hansa help java")
-MKTEMP_OUTSIDE_HINT = ("mktemp was refused: the folder it writes in is outside what the lane may write; give it a "
-                       "template in TMPDIR: mktemp -d \"${TMPDIR:-/tmp}/name.XXXXXX\". More: hansa help java")
-MAVEN_407_HINT = ("Maven got 407 Proxy Authentication Required: hansa gives Maven the sandbox's proxy through "
-                  "MAVEN_ARGS (-gs <file>), and a build script that sets MAVEN_ARGS itself drops it (in bash "
-                  "MAVEN_ARGS=(-B) makes an array, which is not exported); keep it: MAVEN_ARGS=(-B ${MAVEN_ARGS:-}). "
-                  "More: hansa help java")
-
-
-def maven_407(line: str) -> bool:
-    """Whether the line is Maven saying a download got 407 from the proxy."""
-    return bool(MAVEN_407.search(line) and PROXY_AUTH.search(line) and MAVEN_WORDS.search(line)
-                and not NOT_MAVEN.search(line))
-
-
-def output_hints(text: str, platform: str = "") -> list:
-    """The lines hansa adds to a failed check's, merge check's or try step's report when its output shows a
-    known cause that is not the change itself: mktemp refused (macOS's, on macOS or under /var/folders), or Maven
-    without the sandbox's proxy. platform: sys.platform's word for the machine the step ran on."""
-    lines = text.splitlines()
-    mac = (platform or sys.platform) == "darwin"
-    out = []
-    refused = [x for x in lines if MKTEMP_REFUSED.search(x)]
-    if any(mac or "/var/folders/" in x for x in refused):
-        out.append(MKTEMP_HINT)
-    elif refused:
-        out.append(MKTEMP_OUTSIDE_HINT)
-    if any(maven_407(x) for x in lines):
-        out.append(MAVEN_407_HINT)
-    return out
-
-
-def cut_redacted(data: bytes, most: int, *, combine_omissions: bool = False) -> bytes:
-    """Text with keys already removed, cut again to at most `most` bytes when a key's longer [key of NAME] label
-    made it longer: its start and end, at whole lines where there are some, with a line in between saying how much
-    was left out. No margin is needed here: no key is left to split, and a character a cut splits is dropped.
-    For a task log, combine_omissions includes the first cut in the new omission line."""
-    if len(data) <= most:
-        return data
-    half = max(0, most // 2 - 128)  # 128: room for the line in between
-    first, last = data[:half], data[len(data) - half:]
-    a, b = first.rfind(b"\n"), last.find(b"\n")
-    first, last = (first[:a + 1] if a >= 0 else first), (last[b + 1:] if b >= 0 else last)
-    previous = _OUTPUT_OMISSION_BYTES.search(data) if combine_omissions else None
-    if previous:
-        first = _OUTPUT_OMISSION_BYTES.sub(b"", first, count=1)
-        last = _OUTPUT_OMISSION_BYTES.sub(b"", last, count=1)
-    omitted = len(data) - len(first) - len(last)
-    if previous:
-        omitted += int(previous[1]) - len(previous[0])
-    note = f"\n[hansa: {omitted} bytes left out here, after keys were removed]\n"
-    return (first.decode("utf-8", errors="ignore") + note + last.decode("utf-8", errors="ignore")).encode("utf-8")
-
-
-def publish(desk: Desk, tid: str, *names: str) -> None:
-    """Move the output into the task's folder, keys removed. Read the logs outside the lock and keep both ends."""
-    from .disk import TRIMMED
-    raw, d = desk.state_dir / "runs" / tid, desk.tasks_dir / tid
-    for name in names:
-        pending, dst = raw / name, d / name
-        is_log = name in TRIMMED
-        while True:
-            if is_log:
-                src = pending if pending.exists() else dst  # in d: a retry, or a run started before separation
-                try:
-                    before = src.stat()
-                    text = read_task_log(src, saved=src == dst)
-                except FileNotFoundError:
-                    if src == pending:
-                        continue
-                    break
-            with desk.lock():  # a key saved meanwhile is either known here or scrubbed from it after (Desk.scrub)
-                if is_log:
-                    # Start over if another writer replaced the file, as a key scrub or trim can do.
-                    try:
-                        same = os.path.samestat(before, src.stat())
-                    except FileNotFoundError:
-                        continue
-                    if not same or (src == dst and pending.exists()):
-                        continue
-                else:
-                    src = pending if pending.exists() else dst
-                    if not src.exists():
-                        break
-                    text = src.read_text(encoding="utf-8", errors="replace")
-                data = desk.redact(text).encode("utf-8", errors="replace")
-                if is_log:
-                    data = cut_redacted(data, TRY_KEEP + TASK_LOG_SLACK, combine_omissions=True)
-                write_bytes(dst, data)
-                if src == pending:
-                    src.unlink()
-                break
-    try:
-        raw.rmdir()
-    except OSError:
-        pass
 
 
 # macOS has no /proc, and Claude Code's sandbox there will not start ps: these ask the kernel with
@@ -7713,7 +7463,6 @@ def land_merge(desk: Desk, tid: str, result: dict) -> dict | None:
 # detached at the base's tip, and puts the worktree back clean at that tip after. .hansa/tries/<lane>.json holds
 # the try: {id, phase: queued | running | done, ...}, and when done its result, which the command waits for.
 TRY_STEPS = ("setup", "check", "merge_check")
-TRY_KEEP = 4 * 2 ** 20  # bytes of each step's output kept, its first and last half (try_log)
 
 
 def try_file(desk: Desk, lane_name: str) -> Path:

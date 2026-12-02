@@ -423,7 +423,7 @@ class ProviderTest(DeskCase):
         self.assertTrue((d / "run.json").read_bytes() == provider)
 
     def test_republishing_a_log_keeps_a_key_scrub_done_during_the_read(self):
-        from hansa import run
+        from hansa import run, run_records
         tid = self.desk.new_task("Read a saved log")
         log = self.desk.tasks_dir / tid / "check.log"
         key = "sk-later-example-key"
@@ -437,7 +437,7 @@ class ProviderTest(DeskCase):
                 self.desk.write_key("mimo", "")
             return text
 
-        with unittest.mock.patch.object(run, "read_bounded", side_effect=read):
+        with unittest.mock.patch.object(run_records, "read_bounded", side_effect=read):
             run.publish(self.desk, tid, "check.log")
         self.assertEqual(log.read_text(), "using [key of mimo]\n")
 
@@ -555,7 +555,7 @@ class ProviderTest(DeskCase):
                         if task == tid:
                             raise OSError(errno.ENOSPC, "disk full")
                         return real(task, decide)
-                    patch = unittest.mock.patch("hansa.run.write_bytes", side_effect=OSError(errno.ENOSPC, "disk full")) \
+                    patch = unittest.mock.patch("hansa.run_records.write_bytes", side_effect=OSError(errno.ENOSPC, "disk full")) \
                         if failure == "publication" else unittest.mock.patch.object(self.desk, "change", side_effect=full)
                     with patch:
                         self.failed_round(d)

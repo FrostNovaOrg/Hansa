@@ -594,7 +594,7 @@ class SandboxTest(DeskCase):
         self.assertEqual([(d / name).stat().st_size for name in names], [len(output)] * len(names))
 
     def test_publish_reads_outside_the_lock_and_redacts_keys_in_both_kept_ends(self):
-        from hansa import run
+        from hansa import run, run_records
         tid = self.desk.new_task("Run a check")
         raw = self.desk.raw_dir(tid)
         first, last = "sk-first-example-key", "sk-last-example-key"
@@ -608,7 +608,7 @@ class SandboxTest(DeskCase):
             self.desk.write_key("mimo", last)
             return text
 
-        with unittest.mock.patch.object(run, "read_bounded", side_effect=read) as reader:
+        with unittest.mock.patch.object(run_records, "read_bounded", side_effect=read) as reader:
             run.publish(self.desk, tid, "check.log")
         reader.assert_called_once()
         kept = (self.desk.tasks_dir / tid / "check.log").read_text()
