@@ -717,7 +717,7 @@ def error_words(result_ev, stderr: str, other_lines: list) -> str:
     return "\n".join(other_lines[-10:])[-4000:].strip()
 
 
-# ---- what kind of failure (as the Codex shim's classify: the fields and sentences hansa/run.py reads) -----------
+# ---- what kind of failure (as the Codex shim's classify: the fields and sentences hansa/run_providers.py reads) -----------
 
 # Measured (agy 1.5.14) unless marked: each matched in all agy said (its result's error and all of stderr)
 # Not signed in: "Error: authentication required. Run 'agy' to log in, then retry.", "authentication failed or

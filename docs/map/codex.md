@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-The optional Codex adapter, for macOS and Linux: a provider of the kind Codex runs its workers and its provider check through `codex exec` instead of Claude Code. hansa starts the adapter's wrapper in `claude`'s place for that provider's runs alone; the wrapper hands the environment on exactly to the shim, which runs Codex inside the sandbox runtime with the sandbox hansa gave the worker and answers in the shape hansa reads from `claude -p --output-format json`. Choosing the adapter and building its environment is [run](run.md)'s (`provider_env`); the provider's settings and the adapter's allowed places are [desk](desk.md)'s; the page's fields are [page](page.md)'s.
+The optional Codex adapter, for macOS and Linux: a provider of the kind Codex runs its workers and its provider check through `codex exec` instead of Claude Code. hansa starts the adapter's wrapper in `claude`'s place for that provider's runs alone; the wrapper hands the environment on exactly to the shim, which runs Codex inside the sandbox runtime with the sandbox hansa gave the worker and answers in the shape hansa reads from `claude -p --output-format json`. Choosing the adapter and building its environment is [run providers](run-providers.md)'s (`provider_env`); the provider's settings and the adapter's allowed places are [desk](desk.md)'s; the page's fields are [page](page.md)'s.
 
 ## Where to enter
 
@@ -13,7 +13,7 @@ The optional Codex adapter, for macOS and Linux: a provider of the kind Codex ru
 - `contrib/codex/shim/hansa_codex_shim.py::classify` and `contrib/codex/shim/hansa_codex_shim.py::answer`: failures read, and the answer hansa gets.
 - `contrib/codex/bin/claude-or-codex`: the Perl wrapper.
 - `contrib/codex/dry-run.sh`: a real run tried by hand.
-- `hansa/run.py::CODEX_ADAPTER`: where hansa finds it.
+- `hansa/run_providers.py::CODEX_ADAPTER`: where hansa finds it.
 
 ## Data
 

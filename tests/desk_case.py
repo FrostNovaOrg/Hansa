@@ -44,6 +44,14 @@ from tests.kit import (  # noqa: E402 - the suite's shared support (tests/kit.py
     root_above, processes_refused, skip_in_sandbox, NEED_PROCESSES, skip_where_processes_refused)
 
 
+@contextlib.contextmanager
+def probe_minutes(minutes):
+    """Give the dispatcher and the waiting text the same shortened outage-check interval."""
+    with unittest.mock.patch("hansa.run.PROBE_MINUTES", minutes), \
+            unittest.mock.patch("hansa.run_providers.PROBE_MINUTES", minutes):
+        yield
+
+
 class DeskCase(unittest.TestCase):
     def display_paths(self, lines):
         """Supply text at the boundary where each view receives it, before capturing its output."""
@@ -818,7 +826,7 @@ class DeskCase(unittest.TestCase):
                         "the process's child is still running")
 
     def unrecordable_start(self, kind, recovering, persistent, restart=False):
-        from hansa import release, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees
+        from hansa import release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
         folder.mkdir()
@@ -893,7 +901,7 @@ class DeskCase(unittest.TestCase):
                 self.assertEqual(e.errno, errno.ENOSPC)
         with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch):
             with contextlib.ExitStack() as faults:
-                for module in (hansa.desk, run, run_checks, run_processes, run_sandbox, run_worktrees, release):
+                for module in (hansa.desk, run, run_checks, run_processes, run_sandbox, run_worktrees, release, rests):
                     faults.enter_context(unittest.mock.patch.object(module, "write_json", side_effect=save))
                 for module in (hansa.desk, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees, release):
                     for name in ("write_bytes", "write_text"):
@@ -1029,7 +1037,7 @@ class DeskCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def serve_full_disk(self):
-        from hansa import desk, disk, release, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees
+        from hansa import desk, disk, release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees
         attempted = []
 
         def refuse(module, writer):
@@ -1039,7 +1047,7 @@ class DeskCase(unittest.TestCase):
             return full_disk
 
         with contextlib.ExitStack() as full:
-            for obj in (desk, disk, release, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees):
+            for obj in (desk, disk, release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees):
                 for name in ("write_json", "write_bytes", "write_text"):
                     if hasattr(obj, name):
                         full.enter_context(unittest.mock.patch.object(obj, name, side_effect=refuse(obj, name)))
@@ -1709,9 +1717,9 @@ class DeskCase(unittest.TestCase):
     def net_lane(self, what: str, times: int, **env) -> Path:
         from hansa import run
         # These existing resume tests let the real one-line check answer between dropped runs.
-        probe = unittest.mock.patch.object(run, "PROBE_MINUTES", 0, create=True)
-        probe.start()
-        self.addCleanup(probe.stop)
+        patches = contextlib.ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(probe_minutes(0))
         if (self.desk.provider_state().get("claude") or {}).get("unreachable_since"):
             self.assertTrue(run.check_provider(self.desk, "claude")["ok"])
         count = self.tmp / f"net-{what}-{times}"
@@ -2288,6 +2296,7 @@ class DeskCase(unittest.TestCase):
             return popen(argv, *args, **kwargs)
 
         with unittest.mock.patch.object(run, "provider_env", env), \
+                unittest.mock.patch("hansa.run_providers.provider_env", env), \
                 unittest.mock.patch.object(run.subprocess, "Popen", started):
             yield calls, record
 

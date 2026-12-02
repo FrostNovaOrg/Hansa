@@ -382,7 +382,6 @@ class AntigravityRunTest(DeskCase):
 
     def setUp(self):
         super().setUp()
-        from hansa import run
         root = self.tmp / "adapter"
         self.stub, self.seen = root / "bin" / "claude-or-agy", self.tmp / "agy-adapter-env.json"
         self.answer = self.tmp / "agy-adapter-answer.json"  # when there: the stub prints it and ends, failed
@@ -401,8 +400,8 @@ class AntigravityRunTest(DeskCase):
         self.agy.write_text("#!/bin/sh\n")
         self.agy.chmod(0o755)
         self.home = (self.tmp / "agy-home").resolve()
-        for patch in (unittest.mock.patch.object(run, "ANTIGRAVITY_ADAPTER", self.stub),
-                      unittest.mock.patch.object(run, "ANTIGRAVITY_SYSTEMS", (sys.platform,))):
+        for patch in (unittest.mock.patch("hansa.run_providers.ANTIGRAVITY_ADAPTER", self.stub),
+                      unittest.mock.patch("hansa.run_providers.ANTIGRAVITY_SYSTEMS", (sys.platform,))):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -544,23 +543,25 @@ class AntigravityRunTest(DeskCase):
                     self.stub.with_name("elsewhere").rename(self.stub)
                     shim.unlink()
                     said = f"Antigravity adapter is missing: {shim}"
-                with unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")):
+                with unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")) as no_start, \
+                        unittest.mock.patch("hansa.run_providers.provider_env", no_start):
                     self.assertEqual(provider_problem(self.desk, s, "ag"), said)
                     self.assertEqual(run.check_provider(self.desk, "ag")["detail"], said)
                     Dispatcher(self.desk).tick()
                     self.assertEqual(self.desk.meta(tid)["state"], "queued")
                     self.assertIn(said, waiting_reason(self.desk, self.desk.settings(), self.desk.meta(tid), set()))
+                    no_start.assert_not_called()
 
     def test_not_on_a_mac_the_provider_cannot_take_work(self):
         from hansa import run
         s = self.save()
         said = "Antigravity adapter has been tried on macOS only, and this machine is not a Mac"
-        with unittest.mock.patch.object(run, "ANTIGRAVITY_SYSTEMS", ("darwin",)), \
+        with unittest.mock.patch("hansa.run_providers.ANTIGRAVITY_SYSTEMS", ("darwin",)), \
                 unittest.mock.patch.object(run.sys, "platform", "linux"):
             self.assertEqual(provider_problem(self.desk, s, "ag"), said)
             self.stub.unlink()  # the platform comes first
             self.assertEqual(provider_problem(self.desk, s, "ag"), said)
-        with unittest.mock.patch.object(run, "ANTIGRAVITY_SYSTEMS", ("darwin",)), \
+        with unittest.mock.patch("hansa.run_providers.ANTIGRAVITY_SYSTEMS", ("darwin",)), \
                 unittest.mock.patch.object(run.sys, "platform", "darwin"):
             self.assertIn("Antigravity adapter cannot be run", provider_problem(self.desk, s, "ag"))
 

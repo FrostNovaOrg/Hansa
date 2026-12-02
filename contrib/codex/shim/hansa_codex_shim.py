@@ -774,7 +774,7 @@ CONNECT_WORDS = re.compile(r"error sending request|connection (?:reset|refused|c
 
 
 def model_error(text: str, status=None) -> tuple:
-    """The HTTP status and whether the error identifies an unknown model. Keep in step with hansa/run.py."""
+    """The HTTP status and whether the error identifies an unknown model. Keep in step with hansa/run_providers.py."""
     if status is None and (m := HTTP_STATUS.search(text)):
         status = int(m.group(1) or m.group(2))
     return status, status in (None, 400, 404) and bool(NO_MODEL.search(text))

@@ -2455,7 +2455,7 @@ class PageTest(DeskCase):
         with unittest.mock.patch.object(run.sys, "platform", "linux"):
             tie(run.antigravity_problem(ag), "antigravity_not_mac")
         with unittest.mock.patch.object(run.sys, "platform", "darwin"), \
-                unittest.mock.patch.object(run, "ANTIGRAVITY_ADAPTER", adapter):
+                unittest.mock.patch("hansa.run_providers.ANTIGRAVITY_ADAPTER", adapter):
             tie(run.antigravity_problem(ag), "antigravity_cannot_run", what="program", path=ag["antigravity_path"])
             tie(run.antigravity_problem({**ag, "antigravity_path": str(adapter)}), "antigravity_missing",
                 path=str(self.tmp / "ag" / "shim" / "hansa_antigravity_shim.py"))

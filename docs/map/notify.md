@@ -12,7 +12,7 @@ How a coordinator's Claude Code session hears from hansa: a follower (a process 
 - which events are posted, or a task's line and next step: `hansa/notify.py::_item`, `hansa/notify.py::task_line`
 - a merge check or merge message: `hansa/notify.py::_item`, `hansa/views.py::merge_failure_reason`
 - a release answer, end, void or stop: `hansa/notify.py::_release_item`, `hansa/release.py::watch_text`
-- a provider rest, credit or ready message: `hansa/notify.py::_item`; the text: `hansa/run.py::provider_rest_news`, `hansa/run.py::provider_credit_notice`, `hansa/views.py::ready_news`
+- provider messages in `hansa/notify.py::_item` use `hansa/run_providers.py::provider_rest_news`, `hansa/run_providers.py::provider_credit_notice`, `hansa/views.py::ready_news`
 - the server stopped, stuck or back lines: `hansa/notify.py::server_news`, `hansa/notify.py::_item`
 - who hears a task, or a cancel's silence to its canceller: `hansa/notify.py::items_for`, `hansa/notify.py::hears_of`
 - how events are gathered into one post (latest line per subject): `hansa/notify.py::follow`, `hansa/notify.py::message`

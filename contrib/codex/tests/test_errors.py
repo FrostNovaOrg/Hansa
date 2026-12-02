@@ -318,7 +318,7 @@ class ProviderFailures(Scratch):
                              "retry": {"type": "error", "message": f"Reconnecting... 5/5 ({text})"}}.get(source, final)
                     fixture.write_text(json.dumps(event) + "\n" + json.dumps({"fake": "exit", "code": 1}) + "\n")
                     if source == "provider check":
-                        with mock.patch.object(hansa_run, "provider_env", return_value=self.env(fixture)):
+                        with mock.patch("hansa.run_providers.provider_env", return_value=self.env(fixture)):
                             check = hansa_run.check_provider(self.desk, "adapter", claude=str(WRAPPER))
                         self.assertFalse(check["ok"])
                         self.assertIn("Connection error" if direct == network else "Codex failed:", check["detail"])

@@ -1404,23 +1404,27 @@ class CodexTest(DeskCase):
                     s["providers"]["codex"]["codex_path"] = str(path)
                     self.assertEqual(self.desk.save_settings(s), [])
                 with self.subTest(which=which, state=state), \
-                        unittest.mock.patch.object(run, "CODEX_ADAPTER", path if which == "adapter" else run.CODEX_ADAPTER), \
-                        unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")):
+                        unittest.mock.patch("hansa.run_providers.CODEX_ADAPTER", path if which == "adapter" else run.CODEX_ADAPTER), \
+                        unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")) as no_start, \
+                        unittest.mock.patch("hansa.run_providers.provider_env", no_start):
                     problem = provider_problem(self.desk, self.desk.settings(), "codex")
                     self.assertIn(str(path), problem)
                     self.assertIn("cannot be run", problem)
-                    self.assertFalse(run.check_provider(self.desk, "codex")["ok"])
+                    check = run.check_provider(self.desk, "codex")
+                    self.assertFalse(check["ok"])
+                    self.assertEqual(check["detail"], problem)
                     Dispatcher(self.desk).tick()
                     self.assertEqual(self.desk.meta(tid)["state"], "queued")
                     self.assertIn(str(path), waiting_reason(self.desk, self.desk.settings(), self.desk.meta(tid), set()))
                     self.assertIn(str(path), self.hansa("ping", "codex"))
                     self.assertNotIn("Traceback", self.hansa("ping", "codex"))
+                    no_start.assert_not_called()
         self.codex_runtime_settings()
         wrapper = self.tmp / "incomplete" / "bin" / "claude-or-codex"
         wrapper.parent.mkdir(parents=True)
         wrapper.write_text("#!/bin/sh\n")
         wrapper.chmod(0o755)
-        with unittest.mock.patch.object(run, "CODEX_ADAPTER", wrapper):
+        with unittest.mock.patch("hansa.run_providers.CODEX_ADAPTER", wrapper):
             self.assertIn(str(wrapper.parent.parent / "shim" / "hansa_codex_shim.py"),
                           provider_problem(self.desk, self.desk.settings(), "codex"))
 

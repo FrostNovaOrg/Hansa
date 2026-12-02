@@ -168,8 +168,8 @@ class HansasCheck(Scratch):
         settings = {k: v for k, v in self.env(TMPDIR=None).items() if k.startswith("HANSA_ANTIGRAVITY_")}
         given = hansa_run.provider_env
         with unittest.mock.patch.dict(os.environ, {"TMPDIR": str(self.tmp)}), \
-                unittest.mock.patch.object(hansa_run, "provider_env",
-                                           lambda *a, **kw: {**given(*a, **kw), **settings, "TMPDIR": str(self.tmp)}):
+                unittest.mock.patch("hansa.run_providers.provider_env",
+                                    lambda *a, **kw: {**given(*a, **kw), **settings, "TMPDIR": str(self.tmp)}):
             return hansa_run.check_provider(self.desk, "agy", timeout=60, claude=str(WRAPPER))
 
     def test_a_good_check_passes_and_a_lost_sign_in_rests(self):

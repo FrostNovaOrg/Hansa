@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Dispatch workers and verifiers, record their outcomes and manage provider rests and probes in `hansa serve`. The dispatcher schedules [checks, tries and queued merges](run-checks.md). See [run sandbox](run-sandbox.md) for sandbox settings, probes, tools and lane-command scripts, [run records](run-records.md) for progress, verdicts and log publication, [run processes](run-processes.md) for process cleanup and server health, and [run worktrees](run-worktrees.md) for Git guards, commits and change scans.
+Dispatch workers and verifiers and record their outcomes. Provider environments, failure diagnostics, rests, probes and waiting reasons belong to [run providers](run-providers.md). The dispatcher schedules [checks, tries and queued merges](run-checks.md). See [run sandbox](run-sandbox.md) for sandbox settings, probes, tools and lane-command scripts, [run records](run-records.md) for progress, verdicts and log publication, [run processes](run-processes.md) for process cleanup and server health, and [run worktrees](run-worktrees.md) for Git guards, commits and change scans.
 
 ## Data
 
@@ -10,15 +10,13 @@ Task records, redacted logs, raw and blocked runs, worktrees and holds. [Provide
 
 ## Dependencies
 
-Local imports avoid cycles with `cli`, `release`, `goals` via `release` and `bench.broker` via `snapshot`. The dispatcher imports `plugin` locally for the coordinator summary. Imports of `disk`, `memory`, `gaps` and `page_messages` never lead back at load.
+Local imports avoid cycles with `cli`, `release`, `goals` via `release` and `bench.broker` via `snapshot`. The dispatcher imports `plugin` locally for the coordinator summary. Resource checks import `disk` and `memory` locally. Outcome handling imports `gaps` locally.
 
 ## Where a change starts
 
-- To change dispatch, restart recovery or queue reasons: `hansa/run.py::Dispatcher._tick`, `hansa/run.py::waiting_detail`
+- To change dispatch or restart recovery: `hansa/run.py::Dispatcher._tick`
 - To change the environment passed at launch: `hansa/run.py::worker_env`
-- To change provider programs, connections or keys at launch: `hansa/run.py::provider_program`, `hansa/run.py::provider_env`
-- To change quota resets, credit, login or model rests, or Ping: `hansa/run.py::rest_provider`, `hansa/run.py::check_provider`
-- To change automatic provider checks or their advice: `hansa/run.py::Dispatcher.probe_providers`, `hansa/run.py::quota_probe_text`
+- To change when the dispatcher starts a provider check: `hansa/run.py::Dispatcher.probe_providers`
 - Launch prompts, limits, model and effort: `hansa/run.py::start`, `hansa/run.py::total_time_note`
 - To change results, usage, commits, retries or their conversations: `hansa/run.py::finish`, `hansa/run.py::continuation`
 - Claude Code reports after a ceiling: `hansa/run.py::Dispatcher.ended`, `hansa/run.py::wrap_up`
@@ -29,18 +27,13 @@ Local imports avoid cycles with `cli`, `release`, `goals` via `release` and `ben
 
 ## Parts of the file
 
-- `hansa/run.py::CREDIT` to `hansa/run.py::PROVIDER_VARS`: provider errors and env.
-- `hansa/run.py::KEY_REST_MINUTES` to `hansa/run.py::LATE_NOTE`: retry limits, reset and refusal patterns and prompts.
-- `hansa/run.py::_zone` to `hansa/run.py::unreachable_text`: rests, notices, try counts and provider order.
-- `hansa/run.py::CODEX_ADAPTER` to `hansa/run.py::provider_problem`: programs, login and readiness.
-- `hansa/run.py::codex_read_policy` to `hansa/run.py::resumed_worker_argv`: launch env and isolation.
-- `hansa/run.py::with_setup` to `hansa/run.py::wrap_up`: setup, launch, continuations.
-- `hansa/run.py::run_diagnostic` to `hansa/run.py::interrupted_restart`: failure diagnostics, retry work.
+- `hansa/run.py::PROTOCOL` to `hansa/run.py::LATE_NOTE`: worker and verifier prompts.
+- `hansa/run.py::resumed_worker_argv` to `hansa/run.py::wrap_up`: setup, launch, continuations.
+- `hansa/run.py::interrupted_restart`: preserve interrupted work for a retry.
 - `hansa/run.py::BLOCKED_DIR` to `hansa/run.py::blocked_line`: blocked output, event cleanup and review.
 - `hansa/run.py::finish` to `hansa/run.py::keep_lost_run`: worker outcomes and lost-run records.
 - `hansa/run.py::END_RECOVERY_BYTES` to `hansa/run.py::WorkerBench`: recovery log bound and bench access.
 - `hansa/run.py::Dispatcher` to `hansa/run.py::Dispatcher.verify_after`: dispatch, recovery and release calls.
-- `hansa/run.py::record_serve_code` to `hansa/run.py::waiting_reason`: server version, locale and queue reasons.
-- `hansa/run.py::key_stamp` to `hansa/run.py::check_provider`: provider checks and stale results.
+- `hansa/run.py::record_serve_code` to `hansa/run.py::serve_code`: server version, locale and session records.
 
-Page queue text: `hansa/ui.html::waitReasons`. [Sandbox](../sandbox.md), [task outcomes](../tasks.md).
+[Sandbox](../sandbox.md), [task outcomes](../tasks.md).

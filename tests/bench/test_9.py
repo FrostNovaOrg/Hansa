@@ -213,7 +213,7 @@ class BenchIntegrationTest(unittest.TestCase):
                 with contextlib.ExitStack() as stack:
                     if kind == "antigravity":
                         stack.enter_context(patch.object(run_sandbox, "WORKER_TMP_ROOT", str(agy_runs)))
-                    stack.enter_context(patch.object(run, "claude_bin", return_value=str(program)))
+                    stack.enter_context(patch("hansa.run_providers.claude_bin", return_value=str(program)))
                     stack.enter_context(patch.object(run, "provider_env", return_value=env))
                     proc = run.start(self.desk, tid, "a", "claude")
                     self.assertEqual(proc.wait(timeout=30), 0, (self.desk.raw_dir(tid) / "run.err").read_text())

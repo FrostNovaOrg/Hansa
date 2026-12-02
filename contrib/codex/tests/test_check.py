@@ -42,10 +42,10 @@ class ProviderCheck(Scratch):
         given = hansa_run.provider_env
         isolated = hansa_run.isolated
         with unittest.mock.patch.dict(os.environ, {"HANSA_CLAUDE": str(WRAPPER), "TMPDIR": str(self.tmp)}), \
-                unittest.mock.patch.object(hansa_run, "provider_env",
-                                           lambda *a, **kw: {**given(*a, **kw), **given_settings}), \
-                unittest.mock.patch.object(hansa_run, "isolated",
-                                           lambda *a: isolated(*a) + ([] if tools is None else ["--tools", tools])):
+                unittest.mock.patch("hansa.run_providers.provider_env",
+                                    lambda *a, **kw: {**given(*a, **kw), **given_settings}), \
+                unittest.mock.patch("hansa.run_providers.isolated",
+                                    lambda *a: isolated(*a) + ([] if tools is None else ["--tools", tools])):
             return hansa_run.check_provider(self.desk, "codex", timeout=60)
 
     def assert_codex_ran(self):

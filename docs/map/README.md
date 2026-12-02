@@ -10,12 +10,13 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 
 | Card | Modules | Responsible for |
 |---|---|---|
-| [run](run.md) | `hansa/run.py` | The server's round: dispatch, worker runs and results, provider rests and probes. |
+| [run](run.md) | `hansa/run.py` | The server's round: dispatch, worker runs, results and probe scheduling. |
 | [run records](run-records.md) | `hansa/run_records.py` | Worker sessions, usage, progress and verifier verdicts. Bounded log reads, key redaction and publication. |
 | [run processes](run-processes.md) | `hansa/run_processes.py` | Process identity, restart recovery, process groups and cleanup, memory kills and server liveness. |
 | [run worktrees](run-worktrees.md) | `hansa/run_worktrees.py` | Worktree preparation, Git write boundaries, staging, commits and change scans before landing. |
 | [run sandbox](run-sandbox.md) | `hansa/run_sandbox.py` | Sandbox settings and probes, worker tools, temporary folders and lane-command scripts. |
 | [run checks](run-checks.md) | `hansa/run_checks.py` | Task checks, lane tries, verification and merge requirements, queued merge checks and landing. |
+| [run providers](run-providers.md) | `hansa/run_providers.py` | Provider environments, failure diagnostics, rests, probes and queue waiting reasons. |
 | [cli](cli.md) | `hansa/cli.py`, `hansa/card.md`, `hansa/__main__.py`, `hansa/no-signature` | The `hansa` command, who may run each subcommand, the coordinator's card and help topics, and its start. |
 | [helpers](helpers.md) | `hansa/agents`, `hansa/helper_bash.py`, `hansa/helper_spawn.py` | The coordinator's scout, reviewer and operator, and the hooks that hold them. |
 | [desk](desk.md) | `hansa/desk.py`, `hansa/states.py`, `hansa/outside.py`, `hansa/history.py` | The desk's files: settings and their owners, keys, task records, events, locks and path rules. |
@@ -38,21 +39,21 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 
 ## Main flows
 
-- **A task, from `hansa add` to a merge:** `cli` → `desk` (with `after`, `attach`) → `run` (round, start; `run_worktrees` prepares the checkout, `run_sandbox` sets permissions and installs the worker hooks) → `run` (finish; `run_checks` runs the task check, `run_worktrees` commits the work, `run_processes` stops leftovers, `run_records` reads verdicts and publishes output, `pictures`) → `desk` → `notify` → `views` (`hansa show`) → `cli` (`hansa merge`: merges at once, or queues a merge check or a wait) → `run_checks` (merge check, land; `run_worktrees` scans the change) → `desk` → `notify`.
+- **A task, from `hansa add` to a merge:** `cli` → `desk` (with `after`, `attach`) → `run` (round, start; `run_worktrees` prepares the checkout, `run_providers` builds the environment, `run_sandbox` sets permissions and installs the worker hooks) → `run` (finish; `run_checks` runs the task check, `run_worktrees` commits the work, `run_processes` stops leftovers, `run_records` reads verdicts and publishes output, `pictures`) → `desk` → `notify` → `views` (`hansa show`) → `cli` (`hansa merge`: merges at once, or queues a merge check or a wait) → `run_checks` (merge check, land; `run_worktrees` scans the change) → `desk` → `notify`.
 - **A release:** `cli` (`hansa release`), or `run` (round) → `release` (tick, after merges) → `release` (ask, scan) → `desk` → `alert` → the answer, from `ui.html` and `web` (alert or not) or `cli` (the one-time code) → `release` (answer; a ticked target goes out without one) → `run` (round) → `release` (start, finish, watch) → `desk` → `notify` and `alert`.
 - **An alert from an event** (others start in `alert`'s own thread or in `notify`): `desk` (event) → `alert` (from event, queue) → `alert` (the server's thread, gathering) → the principal's command, and `alert_push` → `alert_services` → `alert_http`.
 - **The coordinator's session starting and hearing from hansa:** `bin` → `cli` (card, helpers, rules) → `plugin` → `up` (record) → `notify` (follower; or `hansa notify on` from a session already running) → `notify` (read the log, message, post to the inbox); turn hooks → `up` → `notify` (repost or alert).
 - **A page request:** `ui.html` (`api`) → `web` (token, outside rule) → `views`, `desk`, `cost`, `goals`, `notes`, `gaps` (verification notes), `history` (settings history), `pictures` or `release` (with `page_messages` where hansa's own sentences are shown) → `ui.html` (render, Chinese text).
-- **A provider's rest:** `run` (finish reads a limit) → `rests` → `desk` (provider state) → `notify`, `views` (waiting reasons) and, for a credit or model rest, `alert` → `run` (probe) → `rests` (rest ends; or `desk` and `web`, on a new key or a confirmed top-up); a timed rest also ends by itself when its time is up.
+- **A provider's rest:** `run` (finish) → `run_providers` (reads a limit and decides the rest) → `rests` → `desk` (provider state) → `notify`, `views` (waiting reasons) and, for a credit or model rest, `alert` → `run` (schedules the probe) → `run_providers` (checks the provider) → `rests` (rest ends; or `desk` and `web`, on a new key or a confirmed top-up); a timed rest also ends by itself when its time is up.
 
 ## To change this, go there
 
 | You want to change | Card |
 |---|---|
-| a lane's settings: a field, its check, setup or merge check | [cli](cli.md) (`hansa lane`), [desk](desk.md) (fields and checks), [run sandbox](run-sandbox.md) (lane commands), [run checks](run-checks.md) (task and merge checks, lane tries), [views](views.md) (`hansa explain lane`), [page](page.md) (the lane's facts on the page), [tests](tests.md) (whole lists of fields) |
+| a lane's settings: a field, its check, setup or merge check | [cli](cli.md) (`hansa lane`), [desk](desk.md) (fields and checks), [run](run.md) (setup command), [run sandbox](run-sandbox.md) (lane commands), [run checks](run-checks.md) (task and merge checks, lane tries), [views](views.md) (`hansa explain lane`), [page](page.md) (the lane's facts on the page), [tests](tests.md) (whole lists of fields) |
 | the sandbox's lists: what a run may read, write or reach | [run sandbox](run-sandbox.md), [run worktrees](run-worktrees.md) (Git write boundaries), [desk](desk.md) (path rules), [cli](cli.md) (`hansa lane`, `hansa hide`), [views](views.md) (`hansa explain lane`), [page](page.md) (what workers may not read) |
-| providers, their models, keys and connections | [desk](desk.md), [run](run.md) (`provider_env`), [page](page.md), [views](views.md) (`hansa explain provider`) |
-| a provider's rest after a limit, and its end | [run](run.md), [records](records.md) (`rests`), [views](views.md) (waiting reasons, `page_messages`), [page](page.md) (rests and their Chinese), [notify](notify.md) (what the coordinator is told) |
+| providers, their models, keys and connections | [desk](desk.md), [run providers](run-providers.md) (`provider_env`), [page](page.md), [views](views.md) (`hansa explain provider`) |
+| a provider's rest after a limit, and its end | [run providers](run-providers.md), [records](records.md) (`rests`), [views](views.md) (waiting reasons, `page_messages`), [page](page.md) (rests and their Chinese), [notify](notify.md) (what the coordinator is told) |
 | release targets, the yes, one-time codes, forbidden words | [release](release.md), [cli](cli.md) (`hansa lane target`, `hansa release`), [desk](desk.md) (target fields), [page](page.md) (the answer, approvals, forbidden words) |
 | alerts and push services | [alerts](alerts.md), [page](page.md) (the alert settings), [desk](desk.md) (who saves them) |
 | what the coordinator hears, and when | [notify](notify.md), [alerts](alerts.md) (when the principal is told instead) |
@@ -70,7 +71,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | a worker's pictures, attachments, subagents | [worker support](worker-support.md), [views](views.md) and [page](page.md) (where pictures show) |
 | the bench | [bench](bench.md), [run](run.md) (hand-ins in the round), [cli](cli.md) (`hansa bench`) |
 | the sample from `hansa example` | [example](example.md) |
-| the Codex adapter | [Codex adapter](codex.md), [run](run.md) and [desk](desk.md) (the provider's kind and settings), [page](page.md) (its fields) |
-| the Antigravity adapter | [Antigravity adapter](antigravity.md), [run](run.md) and [desk](desk.md) (the provider's kind and settings), [page](page.md) (its fields) |
+| the Codex adapter | [Codex adapter](codex.md), [run providers](run-providers.md) and [desk](desk.md) (the provider's kind and settings), [page](page.md) (its fields) |
+| the Antigravity adapter | [Antigravity adapter](antigravity.md), [run providers](run-providers.md) and [desk](desk.md) (the provider's kind and settings), [page](page.md) (its fields) |
 | this map's checker | [project map kit](projectmap.md) |
 | the tests and their runner | [tests](tests.md) |

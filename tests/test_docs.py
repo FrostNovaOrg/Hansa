@@ -687,7 +687,7 @@ def rest_values_written(source, names=None):
 
 
 def waiting_codes_given(source):
-    """{"result": codes, "reason": codes}: every code hansa/run.py's waiting_detail (given its source) can pass to
+    """{"result": codes, "reason": codes}: every code hansa/run_providers.py's waiting_detail (given its source) can pass to
     its result (waiting_code) and to its reason (the lanes' and providers' reasons). A code can come from a name
     assigned in waiting_detail (the provider code map) or from a dict that waiting_looks builds (the resource
     codes, resource["code"])."""
@@ -808,7 +808,7 @@ class VocabularyTest(unittest.TestCase):
         lists = [run.WAITING_CODES, run.WAITING_LANE_CODES, run.WAITING_PROVIDER_CODES]
         everything = [code for codes in lists for code in codes]
         self.assertEqual(len(everything), len(set(everything)), "a code is in two lists")
-        given = waiting_codes_given((ROOT / "hansa" / "run.py").read_text(encoding="utf-8"))
+        given = waiting_codes_given((ROOT / "hansa" / "run_providers.py").read_text(encoding="utf-8"))
         self.assertLessEqual(given["result"], set(run.WAITING_CODES), "waiting codes missing from WAITING_CODES")
         self.assertLessEqual(given["reason"], set(run.WAITING_LANE_CODES + run.WAITING_PROVIDER_CODES),
                              "reasons missing from WAITING_LANE_CODES and WAITING_PROVIDER_CODES")
@@ -853,10 +853,10 @@ class VocabularyTest(unittest.TestCase):
                 (('"no key": "no_key"', '"no key": "made_up"'), "reason"),  # the provider code map
                 (('else "unknown"))', 'else "made_up"))'), "reason")):
             with self.subTest(change=change[1]):
-                given = waiting_codes_given(self.mutated("run.py", change))
+                given = waiting_codes_given(self.mutated("run_providers.py", change))
                 self.assertIn("made_up", given[where])
         with self.assertRaisesRegex(AssertionError, re.escape("made_up_code()")):
-            waiting_codes_given(self.mutated("run.py", ('result("paused", ', 'result(made_up_code(), ')))
+            waiting_codes_given(self.mutated("run_providers.py", ('result("paused", ', 'result(made_up_code(), ')))
 
     def test_the_release_state_scan_finds_a_made_up_state_and_leaves_out_watches_and_replies(self):
         for change in (('{"state": "refused", ', '{"state": "made_up", '),
@@ -882,14 +882,14 @@ class VocabularyTest(unittest.TestCase):
         names = {"kind": [ast.Constant(kind) for kind in sorted(unusable - {"model", "credit"})]}
         written = {"rest_how": set(), "rest_kind": set()}
         for path in sorted((ROOT / "hansa").glob("*.py")):
-            values = rest_values_written(path.read_text(encoding="utf-8"), names if path.name == "run.py" else None)
+            values = rest_values_written(path.read_text(encoding="utf-8"), names if path.name == "run_providers.py" else None)
             for field in written:
                 written[field].update(values[field])
         self.assertEqual(written["rest_how"], {"", *rests.REST_HOWS})
         self.assertEqual(written["rest_kind"] | unusable, set(rests.REST_KINDS))
-        mutated = self.mutated("run.py", ('start_rest(desk, name, "model",', 'start_rest(desk, name, "made_up",'))
+        mutated = self.mutated("run_providers.py", ('start_rest(desk, name, "model",', 'start_rest(desk, name, "made_up",'))
         self.assertIn("made_up", rest_values_written(mutated, names)["rest_kind"])
-        mutated = self.mutated("run.py", ('end_rest(desk, name, model=True, quota_checked=checked_rest,',
+        mutated = self.mutated("run_providers.py", ('end_rest(desk, name, model=True, quota_checked=checked_rest,',
                                          'end_rest(desk, name, model=True, rest_kind="made_up", '
                                          'rest_how="made_up_how", quota_checked=checked_rest,'))
         values = rest_values_written(mutated, names)
