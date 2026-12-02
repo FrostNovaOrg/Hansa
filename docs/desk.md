@@ -1261,12 +1261,15 @@ one-hour split is counted as one-hour writes.
 
 After saving, it describes the timing for each kind of setting changed:
 prices apply immediately on the next report read, recalculating past usage too;
-provider settings apply to new worker/verifier runs and the next coordinator start;
+provider settings apply to new worker/verifier runs, while the coordinator's
+session keeps the address, key and login it started with until its next start;
 rest minutes apply when a new rest begins, keeping existing rest end times;
 not-read rules apply at the next worker, verifier or coordinator start, leaving
-running processes' access as it was. Coordinator model, provider, effort and
-working compaction apply at its next start; idle compaction reads its threshold
-at the mod's next decision. Release rules apply at the next relevant task-title,
+running processes' access as it was. For the coordinator's model, provider,
+effort, helpers' model and effort and working compaction, the note says when
+each reaches the desk's coordinator session, from what the save's answer gives
+(see [When the coordinator's settings apply](#when-the-coordinators-settings-apply));
+idle compaction reads its threshold at the mod's next decision. Release rules apply at the next relevant task-title,
 merge or release check, and alert settings at the next alert check.
 The visible not-read warning says that while the list holds an entry containing
 `()[]{}*?\`, hansa starts no worker, verifier or coordinator until it is changed here.
@@ -2355,7 +2358,7 @@ never come, so a save that sets that is refused (a pair saved before this rule s
 save beside it). A new turn cancels the wait; after a compact (done, skipped or refused) the
 mod asks again only after a new turn. It reads the first in the desk's settings file at each decision (a turn or a
 wait ends): a missing value is its default, a file it cannot read or parse means no idle compact. The second applies
-from the next start. The mod needs Claude Code 2.1.306 or later, and `--autocompact` 2.1.290 or later; `--autocompact`
+from the next start: Claude Code reads `--autocompact` once, when the session starts. The mod needs Claude Code 2.1.306 or later, and `--autocompact` 2.1.290 or later; `--autocompact`
 is given whenever Claude Code is new enough, whether or not the mod loads. On a Claude Code older than 2.1.306 the
 start says that hansa did not load the coordinator's mod, with the version, 2.1.306 and `claude update`. When hansa skips it, the start, `hansa status` and
 the page say why. A session whose settings turn hooks off runs without the mod's rules, and hansa cannot see that;
@@ -2366,7 +2369,41 @@ on`) compacts when idle at the same **compact when idle at**: the launcher hands
 `hansa coordinator` does, and the mod reads it there at each decision. It gets no `--autocompact` (`hansa up` starts
 the recorded command as it was) and no daily clear. `hansa status` says so for such a session; for one only recorded
 with `hansa notify on`, which has no mod, it says it has neither and that the page's compaction setting does not
-reach it.
+reach it. The page's coordinator model, provider and effort, and **compact while working at**, never reach either
+kind, after a restart too: the session runs as its recorded command says
+([When the coordinator's settings apply](#when-the-coordinators-settings-apply)).
+
+#### When the coordinator's settings apply
+
+In a session `hansa coordinator` started with the mod loaded, the start records in the mod's `start.json` what the
+session started with and what the page held for the coordinator then. When a turn of the main conversation starts,
+the mod reads the page's coordinator settings once, and sends on that turn's model requests only what the page
+changed since the start, so a `--model` or `--effort` the person gave holds until the page changes:
+
+- the page's effort, from the next turn; a cleared effort waits for the next start (Claude Code's own default cannot
+  be sent);
+- the page's model (its provider's, when the page leaves it blank), from the next turn, when the page's provider is
+  the session's own or a subscription on the same login (the same `config_dir`); another provider is another
+  endpoint, key or login, which the process got at its start, so that waits for the next start.
+
+The helpers' model and effort: a save rewrites the helper definitions in the desk's `.claude/agents/` (where a start
+put them), and Claude Code uses them for the next helper it starts. When the save could not rewrite them (the event
+`helpers_unrefreshed`), the save still stands, and the note after it, `hansa status` and `hansa explain` say that
+the helpers' new values wait for the next start, and why. **Compact while working at** waits for the next start; the
+idle threshold is read at each decision.
+
+A session started outside `hansa coordinator`, from a command `hansa up` runs as recorded, gets none of the page's
+coordinator model, provider or effort, nor the working threshold, after a restart either; the helper definitions
+reach it only if it uses the desk's `.claude/agents/`. Only the idle threshold reaches it, when `hansa up`'s launcher
+gave it the mod.
+
+`hansa status` says, for the desk's session, whether the page's coordinator settings are as at its start, which
+change applies from the next turn and which waits for the next start; `hansa explain` says it too, with the
+helpers' model and effort. hansa cannot see what the mod sent (the mod writes no file): the status line under the
+session's prompt shows the model and effort each request went out with, so the person at the terminal can see
+whether a change took. That the requests honour what the mod sends was checked in Claude Code's test kit on versions
+2.1.332 to 2.1.334; no older version could be tried. Typing `/model` or `/effort` with a value in the session, or
+`/autocompact` with one, saves the account's default for later sessions too: change these on the page.
 
 The mod's copy is under `.hansa/coordinator-mod/` in the desk, or
 `~/.hansa/coordinator-mod/<hash>/` for root on another account's desk.
@@ -2403,8 +2440,10 @@ hansa 网店台子 · Opus 5.5 max · 后台没在跑（5 分钟没更新）
 In order, each item only when it is not zero:
 
 - `hansa` and the desk's name, as alerts give it;
-- the session's model, as `/model` shows it, and the effort of its latest model request (before the first, the
-  `--effort` the start gave, if any);
+- the session's model, as `/model` shows it, or the page's model when the mod sent it on the latest model request,
+  and the effort of that request as it went out (before the first, the `--effort` the start gave, if any): so a
+  change of the coordinator's model or effort on the page shows here from the next turn when it applies
+  ([When the coordinator's settings apply](#when-the-coordinators-settings-apply));
 - what is wrong: dispatch paused, free space or memory under its floor, the coordinator's turns ending in API
   errors and since when, the last push to an alert channel failed (by service: `bark`, or `command` for the alert
   command), no alert channel set up;

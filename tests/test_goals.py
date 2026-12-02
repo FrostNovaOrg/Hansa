@@ -1136,3 +1136,6 @@ class GoalTest(DeskCase):
 
     def test_coordinator_save_distinguishes_next_start_from_idle_decision(self):
         self.run_settings_fix_scenario("saved-coordinator")
+
+    def test_coordinator_save_says_from_its_answer_when_each_setting_reaches_the_session(self):
+        self.run_settings_fix_scenario("saved-reach")

@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Installing and bringing a desk up: the installer and the launcher, the package's identity (build, shipped files, dropped session variables), the installation check, the account's list of desks, the saved starts of server and coordinator and their restart (`hansa up`: the server in tmux or the background, the coordinator in tmux or by hand), the menu, the mod (status line, idle compaction, daily clear, model and effort), and, on Linux, commands as the desk's account. The coordinator's start itself is [cli](cli.md)'s (`cmd_coordinator`); hearing is [notify](notify.md)'s.
+Installing and bringing a desk up: the installer and the launcher, the package's identity (build, shipped files, dropped session variables), the installation check, the account's list of desks, the saved starts of server and coordinator and their restart (`hansa up`, in tmux or not), the menu, the mod (status line, idle compaction, daily clear, model and effort), and, on Linux, commands as the desk's account. The coordinator's start itself is [cli](cli.md)'s (`cmd_coordinator`); hearing is [notify](notify.md)'s.
 
 ## Where to enter
 
@@ -14,7 +14,7 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 
 ## Dependencies
 
-`up` imports `desk`, `run`, `notify` and `account` at load and `cli`, `plugin` and `views` in functions; `cli`, `cost`, `menu`, `views`, `plugin` and `example` import `up` at load, `run_sandbox`, `notify`, `alert`, `desk` and `rests` inside functions. `plugin` reaches most reporting modules inside `summary`. The package imports no hansa modules. `account` imports only the package, so both load first. `bin/hansa` runs this checkout's package, not one in the current folder.
+`up` imports `desk`, `run`, `notify` and `account` at load and `cli`, `plugin` and `views` in functions; `cli`, `cost`, `menu`, `views`, `plugin` and `example` import `up` at load, `run_sandbox`, `notify`, `alert`, `desk` and `rests` inside functions. The package imports no hansa modules. `account` imports only the package, so both load first. `bin/hansa` runs this checkout's package, not one in the current folder.
 
 ## Traps
 
@@ -27,13 +27,13 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 
 - `DEFAULTS` to `forget_desk`: the constants, launcher, launch environment, tmux and the account's desk list.
 - `record_start` to `server_up`: the server's start record and restart, and the pane command keeping a failed coordinator start's screen.
-- `unpicked` to `notify_replay_words`: claude's words edited: picks dropped, rules and settings added or removed, notify starts stable.
+- `unpicked` to `notify_replay_words`: claude's words edited (picks, rules, settings, notify starts).
 - `TURNS_DIR` to `resumed`: turn records by session and pid, the status lines on them, and resume words.
 - `UNKNOWN` to `desktop_step`: the conversation a start picks and records, who may record it, interactive, running and desktop sessions.
 - `_keep` to `notify_on_line`: the coordinator's start records (hansa coordinator's, notify on's), what a restart replays, and new versus older desks.
-- `UNRULED` to `_card_note`: the recorded session's rules, the card's import, copies, Git exclusions, staleness and status note.
-- `ALLOWED_WHOLE` to `coordinator_up`: the allow rules, refused words and question switches, their status lines, attaching, starting.
-- `_same_file` to `all_desks_up`: recorded programs and environments checked before restarting one desk or all, and the text for none or a listed one.
+- `UNRULED` to `_card_note`: the recorded session's rules; the card's import, copies, exclusions and note.
+- `ALLOWED_WHOLE` to `coordinator_up`: allow rules, refused words, question switches and their lines; attaching, starting.
+- `_same_file` to `all_desks_up`: recorded programs and environments checked before a restart; the texts for none or a listed desk.
 
 ## Where a change starts
 
@@ -50,8 +50,9 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 - to change the coordinator's status line: `hansa/plugin.py::summary`, `hansa/mod/hooks/register.js::lineText`
 - to change idle compaction or the daily clear: `hansa/mod/hooks/register.js::decide`, `hansa/plugin.py::parse_window`
 - to change what `hansa status` and the page say of the mod and clear: `hansa/plugin.py::status_line`, `hansa/plugin.py::clear_line`
+- to change when the page's coordinator model and effort reach a running session, or what hansa says of it: `hansa/mod/hooks/register.js::wanted`, `hansa/plugin.py::started_env`, `hansa/plugin.py::reach`
 - to change the card copy a session outside the desk reads: `hansa/up.py::place_card`, `hansa/up.py::card_check`
-- to change the menu's keys or wording: `hansa/menu.py::run`, `hansa/menu.py::WORDS`
+- to change the menu's words: `hansa/menu.py::run`, `hansa/menu.py::WORDS`
 - to change what `hansa doctor` checks: `hansa/doctor.py::check`, `hansa/doctor.py::text`
 - to change the account's desk list (`hansa desks`, `--forget`): `hansa/up.py::list_desk`, `hansa/up.py::forget_desk`
 - to change the desk's account on Linux, or another user's repository: `hansa/account.py::switch`, `hansa/account.py::foreign_repo`

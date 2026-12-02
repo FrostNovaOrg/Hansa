@@ -2172,7 +2172,7 @@ class SandboxTest(DeskCase):
     def test_helpers_effort_refuses_unknown_or_non_string_values_on_save_and_start(self):
         for effort in EFFORTS:
             with self.subTest(effort=effort):
-                self.assertEqual(self.page_save(lambda s: s.update(helpers_effort=effort)), {"ok": True, "problems": []})
+                self.assertEqual(self.page_save(lambda s: s.update(helpers_effort=effort)), self.saved() if effort else {"ok": True, "problems": []})
         before = self.desk.settings_path.read_bytes()
         for bad in ("ultra", "-p", 5, None, False, []):
             with self.subTest(bad=bad):

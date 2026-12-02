@@ -1593,21 +1593,21 @@ class NotifyTest(DeskCase):
         start()
         self.assertEqual(installed(), shipped)
         history_start = len(self.history_entries())
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), self.saved("start", "current"))
         # the start put them in the desk: the save writes them again at once (cli.refresh_helpers)
         self.assertEqual(installed(), {name: text.replace("\neffort: medium\n", "\neffort: high\n", 1)
                                        for name, text in shipped.items()})
         for model in ("", "sonnet"):
             with self.subTest(model=model):
                 if model:
-                    self.assertEqual(self.page_save(lambda s: s.update(helpers_model=model)), {"ok": True, "problems": []})
+                    self.assertEqual(self.page_save(lambda s: s.update(helpers_model=model)), self.saved("start", "current"))
                 start()
                 for text in installed().values():
                     head = text.partition("\n---\n")[0].splitlines()
                     self.assertEqual([line for line in head if line.startswith("effort:")], ["effort: high"])
                     self.assertEqual([line for line in head if line.startswith("model:")], ['model: "sonnet"'] if model else [])
 
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="")), self.saved("start", "current"))
         start()
         self.assertEqual(installed(), {name: text.replace('\n---\n', '\nmodel: "sonnet"\n---\n', 1)
                                        for name, text in shipped.items()})
@@ -1642,7 +1642,7 @@ class NotifyTest(DeskCase):
         for row, change, (model, effort) in rows:
             with self.subTest(row=row):
                 before, was = len(self.events("helper_refreshed")), self.helpers_in_desk()
-                self.assertEqual(self.page_save(lambda s: s.update(change)), {"ok": True, "problems": []})
+                self.assertEqual(self.page_save(lambda s: s.update(change)), self.saved("start", "current"))
                 self.assertEqual((self.desk.settings()["helpers_model"], self.desk.settings()["helpers_effort"]),
                                  (model, effort))
                 self.assertEqual(self.helpers_in_desk(), self.helpers_as_a_start_writes(model, effort))
@@ -1658,7 +1658,7 @@ class NotifyTest(DeskCase):
         # and a start after those saves finds nothing to change
         before = len(self.events("helper_refreshed"))
         self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet", helpers_effort="low")),
-                         {"ok": True, "problems": []})
+                         self.saved("start", "current"))
         written = self.helpers_in_desk()
         self.assertEqual(written, self.helpers_as_a_start_writes("sonnet", "low"))
         self.assertEqual(len(self.events("helper_refreshed")), before + len(names))
@@ -1669,7 +1669,7 @@ class NotifyTest(DeskCase):
 
     def test_a_save_that_changes_neither_helper_setting_leaves_the_definitions_alone(self):
         self.started_with_helpers()
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet")), self.saved("start", "current"))
         scout = self.desk.root / ".claude" / "agents" / "scout.md"
         scout.write_text(scout.read_text() + "a line the save must leave\n")  # would be undone by a write
         kept = self.helpers_in_desk()
@@ -1683,7 +1683,7 @@ class NotifyTest(DeskCase):
     def test_a_save_writes_no_helpers_on_a_desk_where_no_start_put_them(self):
         # no session was ever started here with hansa coordinator (one hansa up starts from a recorded command)
         self.assertEqual(self.helpers_in_desk(), {name: None for name in self.helpers_in_desk()})
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet")), self.saved())
         self.assertEqual(self.desk.settings()["helpers_model"], "sonnet")
         self.assertEqual(self.helpers_in_desk(), {name: None for name in self.helpers_in_desk()})
         self.assertEqual((self.events("helper_refreshed"), self.events("helpers_unrefreshed")), ([], []))
@@ -1691,7 +1691,7 @@ class NotifyTest(DeskCase):
         other = self.desk.root / ".claude" / "agents" / "theirs.md"
         other.parent.mkdir(parents=True, exist_ok=True)
         other.write_text("---\nname: theirs\ndescription: x\n---\n")
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), self.saved())
         self.assertEqual(sorted(p.name for p in other.parent.iterdir()), ["theirs.md"])
 
     def test_helper_values_a_start_refuses_write_nothing(self):
@@ -1736,7 +1736,8 @@ class NotifyTest(DeskCase):
         for model, (label, failing, words) in zip(("sonnet", "haiku"), cases):
             with self.subTest(case=label):
                 with failing:
-                    self.assertEqual(self.page_save(lambda s: s.update(helpers_model=model)), {"ok": True, "problems": []})
+                    self.assertEqual(self.page_save(lambda s: s.update(helpers_model=model)), self.saved(
+                        "start", "behind", why=self.events("helpers_unrefreshed")[-1]["error"]))
                 self.assertEqual(self.desk.settings()["helpers_model"], model)  # the settings are saved
                 self.assertIn("helpers_model", self.events("settings_saved")[-1]["changed"])
                 self.assertIn(words, self.events("helpers_unrefreshed")[-1]["error"])
@@ -2228,7 +2229,7 @@ class NotifyTest(DeskCase):
         # while working, from the next start
         changed = {"idle_at": 300000, "working_at": 700000}
         before = sorted(self.desk.mod_dir.iterdir())
-        self.assertEqual(self.page_save(lambda s: s.update(coordinator_compact=changed)), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(coordinator_compact=changed)), self.saved("mod", "current", "same", "same"))
         self.assertEqual(json.loads(Path(env["HANSA_MOD_SETTINGS"]).read_text())["coordinator_compact"], changed)
         self.assertEqual(sorted(self.desk.mod_dir.iterdir()), before)
         # status: what hansa did at the start, and the desk's settings as they are now
@@ -2430,6 +2431,118 @@ class NotifyTest(DeskCase):
         with unittest.mock.patch.object(plugin, "record_start", side_effect=OSError("disk full")):
             self.start_with_mod()
         self.assertFalse((self.desk.mod_dir / "start.json").exists())
+
+    def page_line(self) -> str:
+        """hansa status's line on when the page's coordinator model and effort reach the session (plugin.page_line)."""
+        return plugin.page_line(self.desk.settings(), plugin.status(self.desk))
+
+    def test_status_and_explain_say_when_the_pages_coordinator_model_and_effort_reach_the_session(self):
+        # no start recorded: they apply at the start; hansa status says nothing of a session, hansa explain says so
+        self.assertEqual(plugin.reach(self.desk.settings(), None)["session"], "none")
+        self.assertIn("no start of the coordinator's session is recorded, so they apply when it is started with "
+                      "hansa coordinator", self.hansa("explain"))
+        # the page as at the start (claude, opus, max): the mod sends nothing
+        self.start_with_mod()
+        self.assertEqual(self.page_line(), "the page's coordinator settings are as at the session's start (opus on "
+                                           "claude, effort max): the mod sends nothing.")
+        self.assertIn(self.page_line(), self.status_lines())
+        # model and effort changed, on the session's own provider: from the next turn
+        s = self.desk.settings()
+        s["providers"]["claude-b"] = {"kind": "subscription", "model": "sonnet", "effort": "", "config_dir": ""}
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assertEqual(self.page_save(lambda s: s["coordinator"].update(model="sonnet", effort="high")),
+                         self.saved("mod", "current", "turn", "turn", moved=True))
+        line = self.page_line()
+        for words in ("changed since the session's start (then opus on claude, effort max; now sonnet on claude, "
+                      "effort high)", "its model sonnet applies from the session's next turn",
+                      "its effort high applies from the session's next turn",
+                      "The status line under the session's prompt shows the model and effort each request went out with"):
+            self.assertIn(words, line)
+        self.assertNotIn("the mod sent", line)  # hansa cannot see it
+        self.assertIn(line, " ".join(self.hansa("explain").split()))
+        # a subscription on the same login: from the next turn too; a cleared effort waits
+        self.assertEqual(self.page_save(lambda s: s["coordinator"].update(provider="claude-b", model="", effort="")),
+                         self.saved("mod", "current", "turn", "start", moved=True))
+        line = self.page_line()
+        self.assertIn("its model sonnet applies from the session's next turn", line)
+        self.assertIn("its effort, cleared, waits for the coordinator's next start", line)
+        # a provider on another endpoint: waits for the next start
+        s = self.desk.settings()
+        s["providers"]["other"] = {"kind": "compatible", "model": "glm-5", "effort": "", "base_url": "https://example.org"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assertEqual(self.page_save(lambda s: s["coordinator"].update(provider="other", model="", effort="max")),
+                         self.saved("mod", "current", "start", "same", moved=True, model_why="login"))
+        line = self.page_line()
+        self.assertIn("its provider other and model glm-5 wait for the coordinator's next start (other is another "
+                      "endpoint or login than claude's, which the session got at its start)", line)
+        self.assertIn("its effort is as at the start", line)
+        self.assertNotIn("from the session's next turn", line)
+        self.assertNotIn("status line", line)
+        # a start whose record does not hold what the page held: at the next start
+        rec = self.mod_record()
+        (self.desk.mod_dir / "start.json").write_text(json.dumps({**rec, "page_model": None}))
+        self.assertIn("apply at the coordinator's next start: the start's record does not hold what the page held "
+                      "then", self.page_line())
+        # a session started from a recorded command: they do not reach it at all
+        from hansa import up
+        self.assertEqual(up.record_session(self.desk, {"pid": 12345, "start": "x"}, ["claude"], str(self.desk.root),
+                                           [], mod=True), "")
+        line = self.page_line()
+        self.assertIn("do not reach the coordinator's session: it was started outside hansa coordinator, from a "
+                      "recorded command, which hansa up runs as it is, after a restart too", line)
+        self.assertIn(line, " ".join(" ".join(self.status_lines()).split()))
+
+    def test_a_coordinator_provider_the_session_cannot_run_on_waits_for_the_next_start(self):
+        # a Codex provider is not one a Claude Code session runs on: the mod sends nothing, so its model waits, even
+        # when the session started on a provider of that name (plugin.reach: the provider's kind)
+        self.start_with_mod()
+        s = self.desk.settings()
+        s["providers"]["cx"] = {"kind": "codex", "model": "gpt-example", "effort": ""}
+        s["coordinator"] = {"provider": "cx", "model": "", "effort": "max"}
+        for session in ("claude", "cx"):
+            with self.subTest(session=session):
+                st = {**plugin.status(self.desk), "provider": session}
+                r = plugin.reach(s, st)
+                self.assertEqual((r["session"], r["model"], r["model_why"], r["effort"]), ("mod", "start", "value", "same"))
+                line = plugin.page_line(s, st)
+                self.assertIn("its provider and model wait for the coordinator's next start (the mod would not send them)",
+                              line)
+                self.assertNotIn("next turn", line)
+
+    def test_without_the_mod_the_pages_coordinator_settings_wait_for_the_next_start(self):
+        # the start recorded what the page held, but hansa did not load the mod: nothing is sent (plugin.reach)
+        self.start_with_mod()
+        self.assertEqual(self.page_save(lambda s: s["coordinator"].update(model="sonnet", effort="high")),
+                         self.saved("mod", "current", "turn", "turn", moved=True))
+        rec = self.mod_record()
+        (self.desk.mod_dir / "start.json").write_text(json.dumps({**rec, "loaded": False, "why": "it was too old"}))
+        r = plugin.reach(self.desk.settings(), plugin.status(self.desk))
+        self.assertEqual((r["session"], r["model"], r["effort"]), ("start", None, None))
+        self.assertEqual(self.page_line(), "the page's coordinator settings (sonnet on claude, effort high) apply at the "
+                                           "coordinator's next start: hansa did not load the coordinator's mod at its "
+                                           "start.")
+        self.assertIn(self.page_line(), " ".join(self.hansa("explain").split()))
+
+    def test_status_and_explain_say_the_helpers_wait_when_a_save_could_not_rewrite_their_definitions(self):
+        self.assertIn("Both apply from the coordinator's next start with hansa coordinator", self.hansa("explain"))
+        code, _, err = self.start_coordinator()
+        self.assertEqual(code, 0, err)
+        explained = " ".join(self.hansa("explain").split())
+        self.assertIn("Both apply to the next helper the coordinator starts", explained)
+        self.assertFalse([x for x in self.status_lines() if x.startswith("helpers' model and effort")])
+        with unittest.mock.patch("hansa.cli.write_text", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="low")), self.saved(
+                "start", "behind", why=self.events("helpers_unrefreshed")[-1]["error"]))
+        why = "Both wait for the coordinator's next start: hansa could not rewrite the helper definitions in the desk's " \
+              ".claude/agents/ after the last save ("
+        self.assertIn(why, " ".join(self.hansa("explain").split()))
+        [line] = [x for x in self.status_lines() if x.startswith("helpers' model and effort")]
+        self.assertIn(why, line)
+        self.assertIn("No space left on device", line)
+        # the next start writes them
+        code, _, err = self.start_coordinator()
+        self.assertEqual(code, 0, err)
+        self.assertFalse([x for x in self.status_lines() if x.startswith("helpers' model and effort")])
 
     def test_hansa_status_says_only_what_hansa_did_at_the_coordinators_start(self):
         self.assertIsNone(plugin.status(self.desk))  # no coordinator started yet
@@ -4480,7 +4593,7 @@ class NotifyTest(DeskCase):
             s["coordinator_compact"] = bad
             self.assertTrue(any(x.startswith("coordinator_compact: ") for x in validate(s)), bad)
         edges = {"idle_at": 100000, "working_at": 1_000_000}
-        self.assertEqual(self.page_save(lambda s: s.update(coordinator_compact=edges)), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(coordinator_compact=edges)), self.saved())
         self.assertEqual(self.desk.settings()["coordinator_compact"], edges)
         # at or above the working threshold, the idle one never comes: refused, naming both, and nothing is written
         before = self.desk.settings_path.read_bytes()

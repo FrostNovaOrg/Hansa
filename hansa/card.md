@@ -286,7 +286,7 @@ them: a shell command there asks.
 
 ## Your helpers
 Three helpers run inside this session, on the principal's helpers' model, else on yours, and at
-the principal's helpers' effort (from your next start), else each at its own (`hansa explain` says
+the principal's helpers' effort, else each at its own (`hansa explain` says
 which); one call may name another model (the Agent tool's `model`). `scout` (medium effort)
 answers one question about the desk or a repository with file:line; `reviewer` (high effort) reads one
 finished task's change for high-stakes cases, for what a test run would miss; both only read. `operator` (medium)

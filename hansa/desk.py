@@ -386,7 +386,8 @@ SETTING_SPECS = {
     # hansa coordinator writes this model into the scout, reviewer and operator definitions at its start.
     # An empty value uses the coordinator's model.
     "helpers_model": SettingSpec("principal", "", restriction_order=14),
-    # Empty keeps each helper's shipped effort. A choice applies to all three at the coordinator's next start.
+    # Empty keeps each helper's shipped effort. A choice applies to all three from the next helper a running
+    # coordinator starts, once a save rewrote their definitions (cli.refresh_helpers), else at its next start.
     "helpers_effort": SettingSpec("principal", "", restriction_order=15),
     "coordinator_compact": SettingSpec("principal", COMPACT_DEFAULTS, restriction_order=10),
     "coordinator_alert": SettingSpec("principal", COORDINATOR_ALERT, restriction_order=11),
