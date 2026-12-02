@@ -107,7 +107,7 @@ class BenchRecipeTest(unittest.TestCase):
         fake.write_text("#!" + sys.executable + "\n" + FAKE)
         fake.chmod(0o755)
         run([str(fake)], env=dict(FAKE_LOG=os.devnull))  # One exec succeeds: provision.sh's cannot be busy.
-        for name in ("id dirname apt-get python3 useradd usermod passwd install cat chown chmod "
+        for name in ("id dirname apt-get python3 node useradd usermod passwd install cat chown chmod "
                      "dpkg-query sha256sum sysctl nft systemctl sshd sync truncate mkfs.ext4 grep mountpoint mount rmdir").split():
             (binary / name).symlink_to(fake)
         (root / "log").touch()
@@ -144,6 +144,17 @@ class BenchRecipeTest(unittest.TestCase):
         self.assertEqual(calls[-1], ["sync"])
         self.assertEqual((RECIPE / "provision.sh").read_text().splitlines()[-1], "sync")
 
+    def test_provision_checks_node_before_cleaning(self):
+        node = ["node", "-e", ""]
+        _, calls, result = self.provision()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(node, calls[:calls.index(["apt-get", "clean"])])
+
+        _, stopped, result = self.provision(fail="node")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(stopped[-1], node)
+        self.assertIn("step: check Python and Node.js", result.stdout.splitlines()[-1])
+
     def test_submission_key_required_before_install(self):
         for key in (None, ""):
             with self.subTest(key=key):
@@ -163,9 +174,9 @@ class BenchRecipeTest(unittest.TestCase):
         mask = ["systemctl", "mask", "user@1234.service"]
         self.assertLess(calls.index(["useradd", "-m", "-s", "/bin/sh", "bench"]), calls.index(mask))
         self.assertEqual((root / "etc/ssh/sshd_config").read_text(), "# existing Lima admin configuration\n")
-        self.assertIn(["apt-get", "install", "-y", "--no-install-recommends", "bubblewrap", "nftables", "tmux",
-                       "chromium", "fontconfig", "fonts-dejavu-core", "fonts-wqy-microhei", "git", "python3",
-                       "openssh-server", "e2fsprogs"], calls)
+        packages = ("bubblewrap nftables tmux chromium fontconfig fonts-dejavu-core fonts-wqy-microhei "
+                    "git python3 nodejs openssh-server e2fsprogs").split()
+        self.assertIn(["apt-get", "install", "-y", "--no-install-recommends", *packages], calls)
         match = (root / "etc/ssh/sshd_config.d/50-bench.conf").read_text().splitlines()
         self.assertEqual((match[0], match[-1]), ("Match User bench", "Match all"))
         options = dict(line.strip().split(" ", 1) for line in match[1:-1])
@@ -193,7 +204,8 @@ class BenchRecipeTest(unittest.TestCase):
         self.assertIn(["chmod", "0755", str(launcher)], calls)
         self.assertIn("ssh_deletekeys: false", (root / "etc/cloud/cloud.cfg.d/99-bench-keep-host-keys.cfg").read_text())
         self.assertIn("ssh_genkeytypes: []", (root / "etc/cloud/cloud.cfg.d/99-bench-keep-host-keys.cfg").read_text())
-        self.assertIn("bubblewrap\tfixture-version", (root / "var/lib/hansa-bench-build/packages.tsv").read_text())
+        self.assertEqual((root / "var/lib/hansa-bench-build/packages.tsv").read_text().splitlines(),
+                         [f"{package}\tfixture-version" for package in packages])
         self.assertIn("lima.yaml", (root / "var/lib/hansa-bench-build/recipe.sha256").read_text())
         self.assertLess(calls.index(["sshd", "-t"]), calls.index(["systemctl", "reload", "ssh.service"]))
         _, again, result = self.provision(exists=True)

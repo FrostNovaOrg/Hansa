@@ -526,6 +526,7 @@ class BenchManagementTest(unittest.TestCase):
         steps = [l for l in (RECIPE / "provision.sh").read_text().splitlines() if l.startswith("echo 'step: ")]
         self.assertIn("echo 'step: update package lists'", steps)
         self.assertIn("echo 'step: install packages (chromium, fonts and tools)'", steps)
+        self.assertIn("echo 'step: check Python and Node.js, then clean the package cache'", steps)
         self.assertIn("echo 'step: make the slots disk'", steps)
         self.assertTrue(all(len(l) < 80 for l in steps))
 
