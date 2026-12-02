@@ -19,6 +19,6 @@ Build the sandbox for a worker, verifier or lane command. Probe it before starti
 
 ## Dependencies
 
-[Run records](run-records.md) supplies session rows and provider config folders. [Run worktrees](run-worktrees.md) supplies Git checks, settings and paths. Lookups of desk spellings in `cli`, recorded folders in `up` and agent definitions in `worker_agent` are local imports.
+[Run records](run-records.md) supplies session rows and provider config folders. [Run worktrees](run-worktrees.md) supplies Git checks, settings and paths. Lookups of desk spellings in `cli`, the desk list and recorded folders in `hansa/up.py::desks_file` and `hansa/up.py::recorded_folders` and agent definitions in `worker_agent` are local imports.
 
 [Sandbox permissions](../sandbox.md)

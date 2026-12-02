@@ -938,7 +938,7 @@ class SrtOutputTest(unittest.TestCase):
                 self.report(folder)
 
     def test_merge_setup_and_check_use_the_merge_call_site(self):
-        from hansa import run
+        from hansa import run, run_checks
         for mode in ("write", "cat"):
             for setup_rc, check_rc in ((0, 0), (0, 23), (23, None)):
                 with self.subTest(mode=mode, setup=setup_rc, check=check_rc):
@@ -964,17 +964,17 @@ class SrtOutputTest(unittest.TestCase):
                         own.mkdir()
                         return str(self.srt), "unused", str(tmp), str(own)
                     env = {**self.env, "OUTPUT_READY": str(folder / "ready")}
-                    with unittest.mock.patch.object(run, "branch_holds", return_value=""), \
-                            unittest.mock.patch.object(run, "ready_worktree"), \
-                            unittest.mock.patch.object(run, "git", return_value="a" * 40) as git, \
+                    with unittest.mock.patch.object(run_checks, "branch_holds", return_value=""), \
+                            unittest.mock.patch.object(run_checks, "ready_worktree"), \
+                            unittest.mock.patch.object(run_checks, "git", return_value="a" * 40) as git, \
                             unittest.mock.patch("hansa.run_worktrees.git", git), \
-                            unittest.mock.patch.object(run, "wgit", return_value="b" * 40), \
-                            unittest.mock.patch.object(run, "merge_lane", return_value="a"), \
-                            unittest.mock.patch.object(run, "in_srt", sandbox), \
-                            unittest.mock.patch.object(run, "in_sandbox", side_effect=lambda d, ln, cmd: cmd), \
-                            unittest.mock.patch.object(run, "expected_git_line", return_value=(wt / ".git").read_text().strip()), \
-                            unittest.mock.patch.object(run, "run_mark", return_value="burst"), \
-                            unittest.mock.patch.object(run, "base_env", return_value=env):
+                            unittest.mock.patch.object(run_checks, "wgit", return_value="b" * 40), \
+                            unittest.mock.patch.object(run_checks, "merge_lane", return_value="a"), \
+                            unittest.mock.patch.object(run_checks, "in_srt", sandbox), \
+                            unittest.mock.patch.object(run_checks, "in_sandbox", side_effect=lambda d, ln, cmd: cmd), \
+                            unittest.mock.patch.object(run_checks, "expected_git_line", return_value=(wt / ".git").read_text().strip()), \
+                            unittest.mock.patch.object(run_checks, "run_mark", return_value="burst"), \
+                            unittest.mock.patch.object(run_checks, "base_env", return_value=env):
                         # The call site names the worktree after its lane.
                         desk.worktrees_dir = folder / "worktrees"
                         desk.worktrees_dir.mkdir()
@@ -16862,7 +16862,7 @@ class PageLanguageTest(unittest.TestCase):
         # These modules supply release/page summaries and the principal's alerts.
         # Read literals (including f-string parts), without treating English copy or commands as prose.
         for name in ("release.py", "alert.py", "run.py", "run_records.py", "run_processes.py",
-                     "run_worktrees.py", "run_sandbox.py", "desk.py", "alert_push.py"):
+                     "run_worktrees.py", "run_sandbox.py", "run_checks.py", "desk.py", "alert_push.py"):
             path = Path(hansa.__file__).with_name(name)
             for node in ast.walk(ast.parse(path.read_text())):
                 if not isinstance(node, ast.Constant) or not isinstance(node.value, str):

@@ -164,7 +164,8 @@ class VerifyTest(DeskCase):
         self.assertEqual([x["pid"] for x in m["left_running"]], [left.pid])
 
     def test_check_sweeps_use_the_checks_start_including_before_retry_and_when_it_never_started(self):
-        from hansa import run
+        from hansa import run, run_checks
+        self.hansa("lane", "set", "a", "check", "true")
         for ending in ("finished", "retry", "failed start", "sandbox unavailable", "cancelled before start"):
             with self.subTest(ending=ending):
                 [pid] = self.unmarked_worktree_process(self.repo)
@@ -175,7 +176,7 @@ class VerifyTest(DeskCase):
                 raw = self.desk.raw_dir(tid)
                 if ending in ("finished", "retry"):
                     (raw / "check.exit").write_text("137\n" if ending == "retry" else "0\n")
-                    with unittest.mock.patch.object(run, "check_killed", return_value=ending == "retry"):
+                    with unittest.mock.patch.object(run_checks, "check_killed", return_value=ending == "retry"):
                         run.finish_check(self.desk, tid)
                     if ending == "retry":
                         self.assertIsNone(self.desk.meta(tid)["check_started"])
@@ -183,10 +184,18 @@ class VerifyTest(DeskCase):
                 elif ending == "failed start":
                     run.check_not_started(self.desk, tid, RuntimeError("could not launch"))
                 else:
+                    if ending == "cancelled before start":
+                        self.desk.update(tid, cancel=True)
                     with unittest.mock.patch.object(run, "start_check", return_value=None,
                                                     side_effect=run.SrtCannotRun("unavailable")
-                                                    if ending == "sandbox unavailable" else None):
+                                                    if ending == "sandbox unavailable" else None) as start:
                         Dispatcher(self.desk).check(m, self.desk.settings())
+                    start.assert_called_once()
+                    saved = self.desk.meta(tid)
+                    if ending == "sandbox unavailable":
+                        self.assertTrue(saved["check"]["could_not_run"])
+                    else:
+                        self.assertEqual(saved["state"], "cancelled")
                 self.assertTrue(run.alive(pid))
                 self.assertFalse(self.desk.meta(tid).get("left_running"))
 
@@ -361,7 +370,7 @@ class VerifyTest(DeskCase):
                                 real_stop(proc.pid, proc=proc)
 
     def test_a_cancel_arriving_while_a_killed_checks_output_is_published_prevents_its_retry(self):
-        from hansa import run
+        from hansa import run, run_checks
         publish = run.publish
         with self.oom_counter() as vmstat:
             for merge in (False, True):
@@ -382,7 +391,7 @@ class VerifyTest(DeskCase):
                             desk.update(task, merge_check={**m["merge_check"], "cancel": True})
                         else:
                             desk.update(task, cancel=True)
-                    with unittest.mock.patch.object(run, "publish", side_effect=cancel):
+                    with unittest.mock.patch.object(run_checks, "publish", side_effect=cancel):
                         d.tick()
                     m = desk.meta(tid)
                     self.assertEqual(m["state"], "done" if merge else "cancelled")
@@ -540,12 +549,15 @@ class VerifyTest(DeskCase):
                 began = clock[0]
                 tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a", max_turns=13 if kind == "task" else 0)
                 with unittest.mock.patch.object(run, "now", side_effect=lambda: clock[0]) as now_on_clock, \
+                        unittest.mock.patch("hansa.run_checks.now", now_on_clock), \
                         unittest.mock.patch("hansa.run_processes.now", now_on_clock), \
                         unittest.mock.patch("hansa.run_sandbox.now", now_on_clock), \
                         unittest.mock.patch.object(run, "prepare", side_effect=prepared):
                     m = self.settle(Dispatcher(self.desk), tid)
                 self.assertEqual(m["state"], "done", m)
                 self.assertEqual(m["started"], began)
+                if kind == "task":
+                    self.assertEqual(m["check_started"], clock[0])
                 argv = json.loads(seen.read_text().splitlines()[-1])
                 said = " ".join(argv[argv.index("--append-system-prompt") + 1].split())
                 self.assertIn("83 minutes in all", said)

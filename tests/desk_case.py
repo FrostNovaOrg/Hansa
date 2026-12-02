@@ -818,7 +818,7 @@ class DeskCase(unittest.TestCase):
                         "the process's child is still running")
 
     def unrecordable_start(self, kind, recovering, persistent, restart=False):
-        from hansa import release, run, run_processes, run_records, run_sandbox, run_worktrees
+        from hansa import release, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
         folder.mkdir()
@@ -893,9 +893,9 @@ class DeskCase(unittest.TestCase):
                 self.assertEqual(e.errno, errno.ENOSPC)
         with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch):
             with contextlib.ExitStack() as faults:
-                for module in (hansa.desk, run, run_processes, run_sandbox, run_worktrees, release):
+                for module in (hansa.desk, run, run_checks, run_processes, run_sandbox, run_worktrees, release):
                     faults.enter_context(unittest.mock.patch.object(module, "write_json", side_effect=save))
-                for module in (hansa.desk, run, run_processes, run_records, run_sandbox, run_worktrees, release):
+                for module in (hansa.desk, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees, release):
                     for name in ("write_bytes", "write_text"):
                         if hasattr(module, name):
                             original = getattr(module, name)
@@ -1029,14 +1029,22 @@ class DeskCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def serve_full_disk(self):
-        from hansa import desk, disk, release, run, run_processes, run_records, run_sandbox, run_worktrees
+        from hansa import desk, disk, release, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees
+        attempted = []
+
+        def refuse(module, writer):
+            def full_disk(path, *args, **kwargs):
+                attempted.append((module, writer, path))
+                raise OSError(errno.ENOSPC, "disk full")
+            return full_disk
+
         with contextlib.ExitStack() as full:
-            for obj in (desk, disk, release, run, run_processes, run_records, run_sandbox, run_worktrees):
+            for obj in (desk, disk, release, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees):
                 for name in ("write_json", "write_bytes", "write_text"):
                     if hasattr(obj, name):
-                        full.enter_context(unittest.mock.patch.object(obj, name, side_effect=OSError(errno.ENOSPC, "disk full")))
+                        full.enter_context(unittest.mock.patch.object(obj, name, side_effect=refuse(obj, name)))
             full.enter_context(unittest.mock.patch.object(self.desk, "event", side_effect=OSError(errno.ENOSPC, "disk full")))
-            yield
+            yield attempted
 
     def serve_other_run(self, d, kind, *, cancelled=False, overdue=True):
         """A running merge check, try or release, with a real sleeper and its usual stored identity."""
@@ -1368,7 +1376,7 @@ class DeskCase(unittest.TestCase):
         self.assertEqual(self.settle(d, work, timeout=30)["state"], "done")
 
     def merge_check_sweeps_its_worktree(self, merge_lane=False):
-        from hansa import run
+        from hansa import run, run_checks
         d, tid = self.merge_check_lane(check="true")
         pidfile, go = self.tmp / "merge-leftover.pid", self.tmp / "merge-go"
         command = (self.detached_worktree_command(pidfile) +
@@ -1396,7 +1404,7 @@ class DeskCase(unittest.TestCase):
         def landing(*args, **kwargs):
             before_land.append((run.alive(pid), [x["pid"] for x in self.desk.meta(tid).get("left_running") or []]))
             return land(*args, **kwargs)
-        with unittest.mock.patch.object(run, "land_merge", side_effect=landing):
+        with unittest.mock.patch.object(run_checks, "land_merge", side_effect=landing):
             merged = self.settle_merge(Dispatcher(Desk(self.desk.root)), tid, timeout=30)
         self.assertEqual(merged["state"], "merged", merged)
         self.assertEqual(before_land, [(False, [pid])])
@@ -1459,7 +1467,7 @@ class DeskCase(unittest.TestCase):
         return [self.settle_merge(d, task) for task in tasks]
 
     def batch_interrupted_landing(self, after_move):
-        from hansa import run
+        from hansa import run, run_checks
         d, tasks, gates, runs, blocker = self.batch_queue()
         (gates / tasks[0]).touch()
         d.merge_procs[tasks[0]].wait(timeout=20)
@@ -1475,7 +1483,7 @@ class DeskCase(unittest.TestCase):
                 raise KeyboardInterrupt("server stopped after recording the first member")
             return real_update(tid, **fields)
 
-        with unittest.mock.patch.object(run, "git", git), unittest.mock.patch.object(self.desk, "update", update):
+        with unittest.mock.patch.object(run_checks, "git", git), unittest.mock.patch.object(self.desk, "update", update):
             with self.assertRaises(KeyboardInterrupt):
                 run.finish_merge_check(self.desk, tasks[0])
         self.assertTrue(list((self.desk.state_dir / "merge-batches").glob("*.json")))

@@ -1804,7 +1804,7 @@ class MergeTest(DeskCase):
                 self.assertEqual(self.desk.meta(tid)["merge_check_result"], saved["merge_check_result"])
 
     def test_merge_git_errors_without_conflicted_files_are_not_conflicts(self):
-        from hansa import run
+        from hansa import run, run_checks
         for mode in ("direct", "waited", "checked"):
             with self.subTest(mode=mode):
                 tid = self.done_with(env={"FAKE_HELLO": f"{mode}.txt"})
@@ -1824,7 +1824,7 @@ class MergeTest(DeskCase):
                 else:
                     mc = {"phase": "queued", **({"plain": True} if mode == "waited" else {})}
                     self.desk.update(tid, state="merging", merge_check=mc)
-                    with unittest.mock.patch.object(run, "wgit" if mode == "checked" else "git", side_effect=refuse_merge):
+                    with unittest.mock.patch.object(run_checks, "wgit" if mode == "checked" else "git", side_effect=refuse_merge):
                         if mode == "checked":
                             run.start_merge_check(self.desk, tid, "a", self.desk.settings()["lanes"]["a"])
                         else:
@@ -1852,7 +1852,7 @@ class MergeTest(DeskCase):
                 self.assertEqual(self.git_out("rev-parse", "main"), tip)
 
     def test_merge_check_file_obstruction_keeps_gits_error_and_owner_advice(self):
-        from hansa import run
+        from hansa import run, run_checks
         tid = self.done_with()
         tip = self.git_out("rev-parse", "main")
         ready = run.ready_worktree
@@ -1863,7 +1863,7 @@ class MergeTest(DeskCase):
             (wt / "hello.txt").write_text("the owner's file\n")
 
         self.desk.update(tid, state="merging", merge_check={"phase": "queued"})
-        with unittest.mock.patch.object(run, "ready_worktree", side_effect=obstruct):
+        with unittest.mock.patch.object(run_checks, "ready_worktree", side_effect=obstruct):
             run.start_merge_check(self.desk, tid, "a", self.desk.settings()["lanes"]["a"])
         shown = self.hansa("show", tid)
         for words in ("hello.txt", "untracked", "overwritten", "owner", "moves or commits", f"hansa merge {tid}"):
@@ -3278,6 +3278,7 @@ class MergeTest(DeskCase):
         old = self.desk.new_task("Merged before this period")
         self.desk.update(old, state="merged", finished=1, merged=1, stat="1 file changed, 8 deletions(-)")
         with unittest.mock.patch("hansa.run.git", side_effect=AssertionError("must not read git")) as git, \
+                unittest.mock.patch("hansa.run_checks.git", git), \
                 unittest.mock.patch("hansa.run_worktrees.git", git):
             recent = cost.report(self.desk)["work"]
             whole = cost.report(self.desk, None)["work"]
