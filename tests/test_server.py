@@ -169,7 +169,7 @@ class ServerTest(DeskCase):
         self.assertEqual(self.settle(d, cancelled)["state"], "cancelled")
 
     def test_serve_round_write_failure_table(self):
-        from hansa import disk, release, run, run_records
+        from hansa import disk, release, run, run_processes, run_records
         steps = ("heartbeat", "finishing worker", "recovering", "check", "merge check", "time limits",
                  "cancels", "tries", "releases", "starting new work")
         s = self.desk.settings()
@@ -294,7 +294,8 @@ class ServerTest(DeskCase):
                     def failing_write(fn):
                         def write(path, data, *args, **kwargs):
                             path = Path(path)
-                            selected = (step in ("heartbeat", "cancels") and path.name == "heartbeat" or
+                            selected = (step in ("heartbeat", "cancels") and path.name == "heartbeat"
+                                        and isinstance(data, dict) or
                                         step == "finishing worker" and path == self.desk.tasks_dir / worker / "meta.json"
                                         and isinstance(data, dict) and data.get("finished") is not None or
                                         step == "recovering" and path == self.desk.tasks_dir / recoveries[0] / "meta.json"
@@ -319,7 +320,7 @@ class ServerTest(DeskCase):
                         refuse(step == "merge check" and name == "merge_checked" and fields.get("task") == merges[0])
                         return event(name, **fields)
                     with contextlib.ExitStack() as full:
-                        for obj in (sys.modules["hansa.desk"], run, run_records, release, disk):
+                        for obj in (sys.modules["hansa.desk"], run, run_processes, run_records, release, disk):
                             for name in ("write_json", "write_bytes", "write_text"):
                                 if hasattr(obj, name):
                                     full.enter_context(unittest.mock.patch.object(obj, name, side_effect=failing_write(getattr(obj, name))))
@@ -826,7 +827,7 @@ class ServerTest(DeskCase):
         self.assertEqual((run.server_state(self.desk)["state"], run.server_state(self.desk)["pid"]), ("stuck", srv.pid))
 
     def test_where_the_lock_cannot_be_asked_the_start_and_then_the_heartbeat_tell(self):
-        from hansa import run
+        from hansa import run, run_processes
         other, _ = self.session()
         start = notify.proc_start(other.pid)
         self.desk.state_dir.mkdir(exist_ok=True)
@@ -838,7 +839,7 @@ class ServerTest(DeskCase):
                 raise PermissionError(1, "Operation not permitted")
             return real_kill(pid, sig)
         for kill in (real_kill, not_ours):
-            with unittest.mock.patch.object(run, "lock_held", lambda desk: None), \
+            with unittest.mock.patch.object(run_processes, "lock_held", lambda desk: None), \
                     unittest.mock.patch.object(run.os, "kill", kill):
                 lock.write_text(f"{other.pid} {start}")
                 self.round_at(run.STUCK_AFTER + 60)
@@ -853,7 +854,7 @@ class ServerTest(DeskCase):
                 self.assertEqual(run.server_state(self.desk)["state"], "gone")
 
     def test_a_failed_process_lookup_does_not_say_the_process_serve_lock_names_is_gone(self):
-        from hansa import run
+        from hansa import run, run_processes
         p = self.sleeper()
         start = run.proc_start(p.pid)
         self.assertTrue(start)
@@ -865,7 +866,7 @@ class ServerTest(DeskCase):
                 self.assertFalse(run._exists(p.pid, "1.000000"))  # another start: gone
             with self.subTest(errno=error.errno, start_unreadable=True), \
                     unittest.mock.patch.object(run.os, "kill", side_effect=error), \
-                    unittest.mock.patch.object(run, "proc_start", return_value=""):
+                    unittest.mock.patch.object(run_processes, "proc_start", return_value=""):
                 self.assertTrue(run._exists(p.pid, start))  # its start cannot be read now: still there
         with unittest.mock.patch.object(run.os, "kill",
                                         side_effect=ProcessLookupError(errno.ESRCH, "no such process")):
@@ -873,7 +874,7 @@ class ServerTest(DeskCase):
         self.desk.state_dir.mkdir(exist_ok=True)
         (self.desk.state_dir / "serve.lock").write_text(f"{p.pid} {start}")
         self.round_at(run.STUCK_AFTER + 60)
-        with unittest.mock.patch.object(run, "lock_held", lambda desk: None), \
+        with unittest.mock.patch.object(run_processes, "lock_held", lambda desk: None), \
                 unittest.mock.patch.object(run.os, "kill", side_effect=OSError(errno.EIO, "I/O error")):
             self.assertEqual(run.server_state(self.desk)["state"], "stuck")  # not gone: no second server starts
         self.assertIsNone(p.poll())
@@ -2041,7 +2042,7 @@ class ServerTest(DeskCase):
         s["lanes"]["a"]["check"] = f"test -f hello.txt && python3 -c {shlex.quote(leave)} {shlex.quote(str(out))}"
         self.assertEqual(self.desk.save_settings(s), [])
         with unittest.mock.patch.object(account, "LINUX", True), \
-                unittest.mock.patch("hansa.run.run_recorded", lambda m: {}):  # found by neither serve's record nor its group
+                unittest.mock.patch("hansa.run_processes.run_recorded", lambda m: {}):  # found by neither serve's record nor its group
             tid = self.desk.new_task("Add hello.txt")
             m = self.settle(Dispatcher(self.desk), tid)
         marked, bare, tmpdir = out.read_text().split()

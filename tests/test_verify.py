@@ -417,16 +417,16 @@ class VerifyTest(DeskCase):
 
     def test_a_failed_check_with_an_unreadable_oom_counter_does_not_retry(self):
         # Row 10's check policy: both snapshots must be readable, even for exit 137.
-        from hansa import run
+        from hansa import run_processes
         with self.oom_counter() as vmstat:
             for merge in (False, True):
                 for unavailable in ("start", "end", "both"):
                     with self.subTest(merge=merge, unavailable=unavailable):
                         d, desk, tid, root = self.oom_check_task(f"unknown-{merge}-{unavailable}", "kill-once", vmstat, merge)
-                        with unittest.mock.patch.object(run, "oom_kill", return_value=None) if unavailable in ("start", "both") else contextlib.nullcontext():
+                        with unittest.mock.patch.object(run_processes, "oom_kill", return_value=None) if unavailable in ("start", "both") else contextlib.nullcontext():
                             proc = self.oom_started_check(d, desk, tid, merge)
                             proc.wait(timeout=15)
-                        with unittest.mock.patch.object(run, "oom_kill", return_value=None) if unavailable in ("end", "both") else contextlib.nullcontext():
+                        with unittest.mock.patch.object(run_processes, "oom_kill", return_value=None) if unavailable in ("end", "both") else contextlib.nullcontext():
                             result = self.oom_settle(d, desk, tid)["merge_check_result" if merge else "check"]
                         self.assertFalse(result["ok"])
                         self.assertNotIn("oom_kills", result)
@@ -539,7 +539,8 @@ class VerifyTest(DeskCase):
             with self.subTest(kind=kind):
                 began = clock[0]
                 tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a", max_turns=13 if kind == "task" else 0)
-                with unittest.mock.patch.object(run, "now", side_effect=lambda: clock[0]), \
+                with unittest.mock.patch.object(run, "now", side_effect=lambda: clock[0]) as now_on_clock, \
+                        unittest.mock.patch("hansa.run_processes.now", now_on_clock), \
                         unittest.mock.patch.object(run, "prepare", side_effect=prepared):
                     m = self.settle(Dispatcher(self.desk), tid)
                 self.assertEqual(m["state"], "done", m)

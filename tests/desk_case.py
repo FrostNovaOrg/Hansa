@@ -754,7 +754,7 @@ class DeskCase(unittest.TestCase):
         """On macOS: a worker left in `starting`, and beside it a process of this account that leads its
         own group and never lets its arguments be read, whose kinfo_proc record `change` alters as it is
         read: (launch word, claim time, worker)."""
-        from hansa import run
+        from hansa import run, run_processes
         if not run._ON_MAC:
             self.skipTest("Linux reads /proc")
         other = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
@@ -771,8 +771,8 @@ class DeskCase(unittest.TestCase):
                         change(recs, i)
                 data = bytes(recs)
             return data
-        patches = [unittest.mock.patch.object(run, "_sysctl", side_effect=sysctl),
-                   unittest.mock.patch.object(run, "_mac_procargs", side_effect=lambda p: None if p == other.pid else real_args(p)),
+        patches = [unittest.mock.patch.object(run_processes, "_sysctl", side_effect=sysctl),
+                   unittest.mock.patch.object(run_processes, "_mac_procargs", side_effect=lambda p: None if p == other.pid else real_args(p)),
                    unittest.mock.patch.object(run.time, "sleep")]
         for p in patches:
             p.start()
@@ -818,7 +818,7 @@ class DeskCase(unittest.TestCase):
                         "the process's child is still running")
 
     def unrecordable_start(self, kind, recovering, persistent, restart=False):
-        from hansa import release, run, run_records
+        from hansa import release, run, run_processes, run_records
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
         folder.mkdir()
@@ -893,9 +893,9 @@ class DeskCase(unittest.TestCase):
                 self.assertEqual(e.errno, errno.ENOSPC)
         with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch):
             with contextlib.ExitStack() as faults:
-                for module in (hansa.desk, run, release):
+                for module in (hansa.desk, run, run_processes, release):
                     faults.enter_context(unittest.mock.patch.object(module, "write_json", side_effect=save))
-                for module in (hansa.desk, run, run_records, release):
+                for module in (hansa.desk, run, run_processes, run_records, release):
                     for name in ("write_bytes", "write_text"):
                         if hasattr(module, name):
                             original = getattr(module, name)
@@ -1029,9 +1029,9 @@ class DeskCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def serve_full_disk(self):
-        from hansa import desk, disk, release, run, run_records
+        from hansa import desk, disk, release, run, run_processes, run_records
         with contextlib.ExitStack() as full:
-            for obj in (desk, disk, release, run, run_records):
+            for obj in (desk, disk, release, run, run_processes, run_records):
                 for name in ("write_json", "write_bytes", "write_text"):
                     if hasattr(obj, name):
                         full.enter_context(unittest.mock.patch.object(obj, name, side_effect=OSError(errno.ENOSPC, "disk full")))
@@ -1860,10 +1860,10 @@ class DeskCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def oom_counter(self):
-        from hansa import run
+        from hansa import run_processes
         vmstat = self.tmp / "vmstat"
         vmstat.write_text("pgfault 100\noom_kill 10\n")
-        with unittest.mock.patch.object(account, "LINUX", True), unittest.mock.patch.object(run, "OOM_VMSTAT", vmstat):
+        with unittest.mock.patch.object(account, "LINUX", True), unittest.mock.patch.object(run_processes, "OOM_VMSTAT", vmstat):
             yield vmstat
 
     def oom_command(self, folder, mode, vmstat):
