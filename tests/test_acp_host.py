@@ -1,0 +1,355 @@
+"""Tests for Hansa Python ACP Host core (hook_shim, hook_rpc, inbox_bridge, lifecycle, session_driver)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from hansa import notify  # noqa: E402
+from hansa.acp_host import hook_rpc, hook_shim, inbox_bridge, lifecycle, session_driver  # noqa: E402
+from hansa.desk import Desk, default_settings  # noqa: E402
+from tests.desk_case import DeskCase  # noqa: E402
+from tests.kit import setUpModule  # noqa: E402,F401
+
+MOCK_ACP_AGENT = """
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0", "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": True}}}},
+                "agentInfo": {"name": "Mock ACP", "version": "0.1"},
+            },
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0", "id": req_id,
+            "result": {
+                "sessionId": "mock-sess-1",
+                "configOptions": [
+                    {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+                     "options": [{"value": "gemini-4-neon", "name": "Neon"}, {"value": "gemini-4-hydrogen", "name": "Hydrogen"}]},
+                    {"id": "thought_level", "name": "Thinking", "category": "thought_level", "type": "select", "currentValue": "high",
+                     "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+                    {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+                     "options": [{"value": "default", "name": "Default"}, {"value": "auto", "name": "Auto"}]},
+                ],
+            },
+        })
+    elif method == "session/set_config_option":
+        cid = msg["params"]["configId"]
+        val = msg["params"]["value"]
+        send({
+            "jsonrpc": "2.0", "id": req_id,
+            "result": {
+                "configOptions": [
+                    {"id": cid, "name": cid, "category": cid, "type": "select", "currentValue": val,
+                     "options": [{"value": val, "name": val}]},
+                ]
+            },
+        })
+    elif method == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        sid = msg["params"]["sessionId"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "usage_update", "used": 4200, "size": 1048576},
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"ECHO:{txt}"}},
+        }})
+        send({
+            "jsonrpc": "2.0", "id": req_id,
+            "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}},
+        })
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
+"""
+
+
+class ACPHostCoreTest(DeskCase):
+    def test_hook_shim_classifier_bypass_hard_denies_all_tools(self) -> None:
+        res = hook_shim.handle_pre_tool_use(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}},
+            env={"HANSA_CLASSIFIER_BYPASS": "1"},
+        )
+        self.assertEqual(res["decision"], "deny")
+
+    def test_hook_shim_fail_safe_when_socket_missing(self) -> None:
+        res = hook_shim.handle_pre_tool_use(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}},
+            env={"HANSA_HOOK_RPC_SOCKET": "/nonexistent/hansa.sock"},
+        )
+        self.assertEqual(res["decision"], "force_ask")
+
+    def test_hook_rpc_roundtrip(self) -> None:
+        async def run() -> None:
+            sock = self.tmp / "rpc.sock"
+            srv = hook_rpc.HookRPCServer(sock)
+
+            async def on_pre(req: dict) -> dict:
+                name = req["payload"]["toolCall"]["name"]
+                return {"decision": "auto_approve", "reason": f"ok:{name}"}
+
+            srv.register("pre_tool_use", on_pre)
+            await srv.start()
+            try:
+                loop = asyncio.get_running_loop()
+                out = await loop.run_in_executor(
+                    None,
+                    lambda: hook_shim.handle_pre_tool_use(
+                        {"toolCall": {"name": "read_file", "args": {"Path": "/tmp/a"}}},
+                        env={"HANSA_HOOK_RPC_SOCKET": str(sock), "HANSA_ROLE": "coordinator"},
+                    ),
+                )
+                self.assertEqual(out["decision"], "auto_approve")
+                self.assertEqual(out["reason"], "ok:read_file")
+            finally:
+                await srv.close()
+
+        asyncio.run(run())
+
+    def test_inbox_bridge_receives_notify_wire_format(self) -> None:
+        async def run() -> None:
+            sock = self.tmp / "inbox.sock"
+            bridge = inbox_bridge.InboxBridge(sock)
+            await bridge.start()
+            try:
+                # Write exact notify.py NDJSON frame
+                line = json.dumps({"type": "user", "message": {"role": "user", "content": "[hansa] desk test: t1 done"}}) + "\n"
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(str(sock))
+                    s.sendall(line.encode("utf-8"))
+                msg = await asyncio.wait_for(bridge.get(), timeout=3.0)
+                self.assertEqual(msg.origin, "hansa_untrusted")
+                self.assertIn("t1 done", msg.content)
+            finally:
+                await bridge.close()
+
+        asyncio.run(run())
+
+    def test_lifecycle_decide_compact_and_clear(self) -> None:
+        # Below idle_at -> nothing
+        self.assertEqual(
+            lifecycle.decide_action(tokens_used=100_000, idle_sec=120, idle_at=400_000, tried_compact=False, clear_status=None),
+            (None, None),
+        )
+        # Above idle_at, idle < 60s -> wait remainder
+        act, wait = lifecycle.decide_action(tokens_used=450_000, idle_sec=20, idle_at=400_000, tried_compact=False, clear_status=None)
+        self.assertIsNone(act)
+        self.assertAlmostEqual(wait or 0.0, 40.0, places=1)
+        # Above idle_at, idle >= 60s -> compact
+        self.assertEqual(
+            lifecycle.decide_action(tokens_used=450_000, idle_sec=65, idle_at=400_000, tried_compact=False, clear_status=None),
+            ("compact", None),
+        )
+        # Inside daily clear window -> clear waits for 5 min (suppressing idle compact)
+        cs = lifecycle.WindowStatus(opened_ts=1000.0, ends_in_sec=3600.0)
+        act2, wait2 = lifecycle.decide_action(tokens_used=500_000, idle_sec=120, idle_at=400_000, tried_compact=False, clear_status=cs)
+        self.assertIsNone(act2)
+        self.assertAlmostEqual(wait2 or 0.0, 180.0, places=1)
+        self.assertEqual(
+            lifecycle.decide_action(tokens_used=500_000, idle_sec=301, idle_at=400_000, tried_compact=False, clear_status=cs),
+            ("clear", None),
+        )
+
+    def test_session_driver_against_mock_acp_agent(self) -> None:
+        script = self.tmp / "mock_acp.py"
+        script.write_text(MOCK_ACP_AGENT, encoding="utf-8")
+
+        async def run() -> None:
+            events: list[dict] = []
+            drv = session_driver.ACPProcessDriver(
+                command=[sys.executable, str(script)],
+                cwd=self.tmp,
+                on_event=lambda ev: events.append(ev),
+            )
+            await drv.start()
+            try:
+                self.assertEqual(drv.agent_info.get("name"), "Mock ACP")
+                await drv.new_session(model="gemini-4-hydrogen", thought_level="low", lock_mode="default")
+                self.assertEqual(drv.session_id, "mock-sess-1")
+                self.assertEqual(drv.current_model, "gemini-4-hydrogen")
+                self.assertEqual(drv.current_thought_level, "low")
+                res = await drv.prompt("hello world", origin="principal")
+                self.assertEqual(res["text"], "ECHO:hello world")
+                self.assertEqual(drv.context_used, 4200)
+                self.assertEqual(drv.transcript.principal_requests, ["hello world"])
+                # Untrusted hansa turn must NOT enter principal_requests
+                res2 = await drv.prompt("[hansa] t1 done", origin="hansa_untrusted")
+                self.assertEqual(res2["text"], "ECHO:[hansa] t1 done")
+                self.assertEqual(drv.transcript.principal_requests, ["hello world"])
+            finally:
+                await drv.close()
+
+        asyncio.run(run())
+
+    def test_lifecycle_antigravity_defaults_override_claude_400k(self) -> None:
+        async def noop() -> None:
+            return None
+
+        lc = lifecycle.ContextLifecycleManager(
+            self.desk,
+            context_policy={
+                "idle_compact_tokens": 320_000,
+                "working_compact_tokens": 380_000,
+                "hard_rotate_tokens": 440_000,
+                "warn_tokens": 340_000,
+            },
+            on_compact=noop,
+            on_clear=noop,
+        )
+        # Must NOT inherit Claude Code's 400k/550k desk defaults when desk has no explicit override
+        self.assertEqual(lc.current_idle_at(), 320_000)
+        self.assertEqual(lc.current_working_at(), 380_000)
+        self.assertEqual(lc.hard_rotate_tokens(), 440_000)
+        self.assertFalse(lc.needs_working_compact(379_999))
+        self.assertTrue(lc.needs_working_compact(380_000))
+
+        # Lower explicit desk setting wins via min()
+        s = self.desk.settings()
+        s["coordinator_compact"] = {"idle_at": 200_000, "working_at": 300_000}
+        self.desk.settings_path.write_text(json.dumps(s), encoding="utf-8")
+        self.assertEqual(lc.current_idle_at(), 200_000)
+        self.assertEqual(lc.current_working_at(), 300_000)
+
+    def test_session_driver_stall_watchdog_transcript_tail_and_tool_pause(self) -> None:
+        stall_script = self.tmp / "mock_stall_acp.py"
+        stall_script.write_text(
+            """
+import json, os, pathlib, sys, threading, time
+
+lock = threading.Lock()
+cancel_ev = threading.Event()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\\n")
+        sys.stdout.flush()
+
+home = pathlib.Path(os.environ["MOCK_TRANSCRIPT_HOME"])
+tpath = home / ".gemini" / "antigravity-cli" / "brain" / "mock-stall-1" / ".system_generated" / "logs" / "transcript.jsonl"
+tpath.parent.mkdir(parents=True, exist_ok=True)
+tpath.write_text("", encoding="utf-8")
+
+def handle_prompt(req_id, sid, txt):
+    cancel_ev.clear()
+    if txt == "SLOW_TOOL":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "run_command", "name": "run_command", "status": "in_progress"}
+        }})
+        time.sleep(0.55)
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed"}
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "TOOL_OK"}}
+        }})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+    # Simulate hidden agy ERROR_MESSAGE written while SSE hangs silently
+    time.sleep(0.08)
+    with open(tpath, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "ERROR_MESSAGE", "error": "Post streamGenerateContent?alt=sse: EOF"}) + "\\n")
+    cancel_ev.wait(timeout=3.0)
+    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "session/cancel":
+        cancel_ev.set()
+        continue
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "StallMock", "version": "1"}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "mock-stall-1", "configOptions": []}})
+    elif method == "session/prompt":
+        threading.Thread(target=handle_prompt, args=(req_id, msg["params"]["sessionId"], msg["params"]["prompt"][0]["text"]), daemon=True).start()
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+""",
+            encoding="utf-8",
+        )
+
+        async def run() -> None:
+            fake_home = self.tmp / "stall-home"
+            events: list[dict] = []
+            drv = session_driver.ACPProcessDriver(
+                command=[sys.executable, str(stall_script)],
+                cwd=self.tmp,
+                env={**os.environ, "MOCK_TRANSCRIPT_HOME": str(fake_home)},
+                on_event=lambda ev: events.append(ev),
+                transcript_home=fake_home,
+            )
+            await drv.start()
+            try:
+                await drv.new_session(lock_mode="")
+                # 1. Slow in-flight tool call MUST pause watchdog (no false stall_warning/timeout)
+                ok_res = await drv.prompt(
+                    "SLOW_TOOL",
+                    stall_warn_sec=0.15,
+                    stall_abort_sec=0.30,
+                    inspect_transcript_errors=True,
+                    watchdog_poll_sec=0.03,
+                )
+                self.assertEqual(ok_res["text"], "TOOL_OK")
+                self.assertFalse(any(e.get("type") in ("stall_warning", "stall_timeout") for e in events))
+
+                # 2. Pure model-wait stall surfaces hidden transcript ERROR_MESSAGE, warns, then aborts cleanly
+                with self.assertRaises(session_driver.ACPStallTimeoutError) as ctx:
+                    await drv.prompt(
+                        "HANG_MODEL",
+                        stall_warn_sec=0.12,
+                        stall_repeat_sec=0.1,
+                        stall_abort_sec=0.30,
+                        inspect_transcript_errors=True,
+                        cancel_grace_sec=1.5,
+                        watchdog_poll_sec=0.03,
+                    )
+                self.assertFalse(ctx.exception.wedged)
+                self.assertEqual(ctx.exception.tool_calls_started, 0)
+                self.assertIn("EOF", ctx.exception.last_upstream_error)
+                etypes = [e.get("type") for e in events]
+                self.assertIn("upstream_error", etypes)
+                self.assertIn("stall_warning", etypes)
+                self.assertIn("stall_timeout", etypes)
+            finally:
+                await drv.close()
+
+        asyncio.run(run())
+
+
+if __name__ == "__main__":
+    unittest.main()

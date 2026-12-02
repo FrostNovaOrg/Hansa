@@ -1,0 +1,50 @@
+"""Tamper-resistant, privacy-safe JSONL audit log for auto-approval decisions.
+
+Ported from FrostNovaOrg/AutoKimi (`approvalReviewService.ts::audit`):
+- Opens `<desk>/.hansa/approval-audit.jsonl` with O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW
+  and mode 0o600.
+- Verifies `stat.S_ISREG` and `st_nlink == 1` before writing (rejects symlinks and hardlinks).
+- Records only metadata, fingerprint, verdict, risk, authorization, model, duration, and cost;
+  never writes raw command arguments or untrusted model free text.
+- Raises `AuditError` on failure so callers fail-closed.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import stat
+from pathlib import Path
+from typing import Any
+
+
+class AuditError(OSError):
+    """Raised when the tamper-resistant approval audit log cannot be safely written."""
+
+
+def write_audit_record(audit_path: Path, record: dict[str, Any]) -> None:
+    try:
+        audit_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(audit_path), flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise AuditError(f"Unsafe approval audit file: {audit_path}")
+            payload = {
+                "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                **record,
+            }
+            # Never persist raw free-text reasons from model decisions in the audit file
+            if payload.get("source") == "model":
+                payload["reason"] = "Model decision; see session transcript for reason."
+            line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except AuditError:
+        raise
+    except OSError as exc:
+        raise AuditError(f"Could not write approval audit record: {exc}") from exc

@@ -1,0 +1,460 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .project import ProjectContext, get_data_root, load_config
+
+HIGH_SIGNAL_TOOLS = (
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "apply_edits",
+    "notebook_edit",
+)
+
+DELEGATION_TOOLS = (
+    "invoke_subagent",
+    "run_workflow",
+    "hansa_helper",
+)
+
+COMMAND_TOOLS = (
+    "run_command",
+    "run_checks",
+)
+
+LOW_SIGNAL_TOOLS = (
+    "read_file",
+    "view_file",
+    "batch_search",
+    "quick_outline",
+    "read_slices",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "search_web",
+)
+
+ZERO_SIGNAL_TOOLS = (
+    "update_steps",
+    "ask_question",
+    "manage_task",
+    "manage_subagents",
+    "send_message",
+    "schedule",
+    "list_resources",
+    "read_resource",
+    "mcp_paseo_list_",
+    "mcp_paseo_get_",
+)
+
+MEMORY_SAVE_MARKERS = ("memory_save",)
+MEMORY_TOOL_MARKERS = ("memory_save", "memory_search")
+
+
+def _safe_conv_id(conversation_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", conversation_id or "default")[:96]
+
+
+def _state_dir(data_root: Optional[Path] = None) -> Path:
+    d = get_data_root(data_root) / "runtime"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _state_path(conversation_id: str, data_root: Optional[Path] = None) -> Path:
+    return _state_dir(data_root) / f"{_safe_conv_id(conversation_id)}.json"
+
+
+def _default_state(conversation_id: str) -> Dict[str, Any]:
+    return {
+        "conversation_id": conversation_id,
+        "score": 0.0,
+        "read_score": 0.0,
+        "has_write_signal": False,
+        "delegated_subagent": False,
+        "sent_agent_message": False,
+        "turns_since_checkpoint": 0,
+        "tool_calls_since_checkpoint": 0,
+        "had_command_error": False,
+        "touched_files": [],
+        "last_checkpoint_ts": 0.0,
+        "checkpoints_count": 0,
+        "awaiting_checkpoint_reply": False,
+        "updated_at": time.time(),
+    }
+
+
+def record_active_conversation(
+    project_key: str,
+    conversation_id: str,
+    *,
+    data_root: Optional[Path] = None,
+) -> None:
+    if not project_key or not conversation_id or conversation_id == "default":
+        return
+    p = _state_dir(data_root) / "_active_projects.json"
+    mapping: Dict[str, Any] = {}
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                mapping = loaded
+        except Exception:
+            pass
+    mapping[project_key] = {
+        "conversation_id": conversation_id,
+        "updated_at": time.time(),
+    }
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(mapping, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def get_active_conversation(
+    project_key: str,
+    *,
+    max_age_sec: float = 14400.0,
+    data_root: Optional[Path] = None,
+) -> str:
+    if not project_key:
+        return ""
+    p = _state_dir(data_root) / "_active_projects.json"
+    if not p.is_file():
+        return ""
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+        entry = loaded.get(project_key) if isinstance(loaded, dict) else None
+        if isinstance(entry, dict):
+            ts = float(entry.get("updated_at") or 0.0)
+            if time.time() - ts <= max_age_sec:
+                return str(entry.get("conversation_id") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def load_runtime_state(conversation_id: str, data_root: Optional[Path] = None) -> Dict[str, Any]:
+    p = _state_path(conversation_id, data_root)
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                merged = _default_state(conversation_id)
+                merged.update(data)
+                return merged
+        except Exception:
+            pass
+    return _default_state(conversation_id)
+
+
+def save_runtime_state(state: Dict[str, Any], data_root: Optional[Path] = None) -> None:
+    state["updated_at"] = time.time()
+    p = _state_path(str(state.get("conversation_id", "default")), data_root)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def prune_stale_runtime(max_age_days: int = 7, data_root: Optional[Path] = None) -> int:
+    cutoff = time.time() - max_age_days * 86400
+    removed = 0
+    for p in _state_dir(data_root).glob("*.json"):
+        try:
+            if p.stat().st_mtime < cutoff:
+                p.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _extract_touched_files(tool_name: str, args: Any) -> List[str]:
+    if not isinstance(args, dict):
+        return []
+    out: List[str] = []
+    for key in ("Path", "path", "TargetFile", "target_file", "file_path"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            out.append(val.strip())
+    edits = args.get("edits")
+    if isinstance(edits, list):
+        for item in edits:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                out.append(item["path"].strip())
+    return out
+
+
+def _matches_any(tool_name: str, patterns: Tuple[str, ...]) -> bool:
+    low = tool_name.lower()
+    return any(p in low for p in patterns)
+
+
+def record_tool_use(
+    conversation_id: str,
+    tool_name: str,
+    args: Any = None,
+    error: Optional[str] = None,
+    *,
+    data_root: Optional[Path] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    cfg = config if config is not None else load_config(data_root)
+    state = load_runtime_state(conversation_id, data_root)
+    low = (tool_name or "").lower()
+
+    # If the agent just called memory_save (either during checkpoint or manually),
+    # clear accumulated counters so we don't trigger a redundant checkpoint.
+    if _matches_any(low, MEMORY_SAVE_MARKERS):
+        if not error:
+            state["score"] = 0.0
+            state["read_score"] = 0.0
+            state["has_write_signal"] = False
+            state["turns_since_checkpoint"] = 0
+            state["tool_calls_since_checkpoint"] = 0
+            state["had_command_error"] = False
+            state["touched_files"] = []
+            state["last_checkpoint_ts"] = time.time()
+        save_runtime_state(state, data_root)
+        return state
+
+    if _matches_any(low, MEMORY_TOOL_MARKERS):
+        save_runtime_state(state, data_root)
+        return state
+
+    if "send_message" in low:
+        state["sent_agent_message"] = True
+
+    if _matches_any(low, ZERO_SIGNAL_TOOLS):
+        save_runtime_state(state, data_root)
+        return state
+
+    state["tool_calls_since_checkpoint"] = int(state.get("tool_calls_since_checkpoint", 0)) + 1
+    read_cap = float(cfg.get("read_score_cap", 1.5))
+
+    if _matches_any(low, HIGH_SIGNAL_TOOLS):
+        state["score"] = float(state.get("score", 0.0)) + 2.5
+        state["has_write_signal"] = True
+        existing = list(state.get("touched_files", []))
+        for f in _extract_touched_files(tool_name, args):
+            if f not in existing:
+                existing.append(f)
+        state["touched_files"] = existing[-20:]
+    elif _matches_any(low, DELEGATION_TOOLS):
+        state["score"] = float(state.get("score", 0.0)) + 1.5
+        state["delegated_subagent"] = True
+    elif _matches_any(low, COMMAND_TOOLS):
+        if error:
+            state["had_command_error"] = True
+            state["score"] = float(state.get("score", 0.0)) + 0.5
+        else:
+            bonus = 2.0 if state.get("had_command_error") else 0.0
+            state["had_command_error"] = False
+            state["score"] = float(state.get("score", 0.0)) + 1.0 + bonus
+    elif _matches_any(low, LOW_SIGNAL_TOOLS):
+        cur_read = float(state.get("read_score", 0.0))
+        if cur_read < read_cap:
+            add = min(0.2, read_cap - cur_read)
+            state["read_score"] = round(cur_read + add, 4)
+            state["score"] = round(float(state.get("score", 0.0)) + add, 4)
+    else:
+        state["score"] = float(state.get("score", 0.0)) + 0.5
+
+    save_runtime_state(state, data_root)
+    return state
+
+
+def _last_assistant_text_len(transcript_path: Optional[str]) -> int:
+    if not transcript_path:
+        return 0
+    p = Path(transcript_path).expanduser()
+    if not p.is_file():
+        return 0
+    try:
+        # Read tail efficiently (last 64 KB)
+        size = p.stat().st_size
+        with open(p, "rb") as fh:
+            if size > 65536:
+                fh.seek(size - 65536)
+            raw = fh.read().decode("utf-8", errors="replace")
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            # Support common Antigravity / generic JSONL transcript shapes
+            step_type = str(obj.get("type") or obj.get("role") or "").upper()
+            if step_type in ("PLANNER_RESPONSE", "ASSISTANT", "MODEL"):
+                text = obj.get("text") or obj.get("content") or obj.get("response") or ""
+                if isinstance(text, str):
+                    return len(text.strip())
+    except Exception:
+        pass
+    return 0
+
+
+def set_turn_origin(
+    conversation_id: str,
+    origin: str,
+    *,
+    data_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Record whether the active turn came from 'principal' or 'hansa_untrusted'."""
+    state = load_runtime_state(conversation_id, data_root)
+    state["turn_origin"] = origin or "principal"
+    save_runtime_state(state, data_root)
+    return state
+
+
+def build_pre_compact_prompt(
+    cwd: str,
+    conversation_id: str,
+    *,
+    min_score: float = 1.0,
+    data_root: Optional[Path] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Return a hot-cache memory checkpoint prompt before /compact or --clear-daily when warranted."""
+    from .project import resolve_project
+    from .prompts import build_checkpoint_reason
+    from .store import index_stats
+
+    cfg = config if config is not None else load_config(data_root)
+    project = resolve_project(cwd, data_root=data_root, config=cfg)
+    if project.excluded:
+        return None
+    state = load_runtime_state(conversation_id, data_root)
+    score = float(state.get("score", 0.0))
+    if score < min_score and not state.get("has_write_signal"):
+        return None
+    touched = list(state.get("touched_files", []))
+    stats = index_stats(project, cfg)
+    state["score"] = 0.0
+    state["read_score"] = 0.0
+    state["has_write_signal"] = False
+    state["turns_since_checkpoint"] = 0
+    state["tool_calls_since_checkpoint"] = 0
+    state["had_command_error"] = False
+    state["touched_files"] = []
+    state["awaiting_checkpoint_reply"] = True
+    state["checkpoints_count"] = int(state.get("checkpoints_count", 0)) + 1
+    state["last_checkpoint_ts"] = time.time()
+    save_runtime_state(state, data_root)
+    return build_checkpoint_reason(
+        project,
+        touched_files=touched,
+        stats=stats,
+        conversation_id=conversation_id,
+        is_fork=False,
+    )
+
+
+def evaluate_stop(
+    project: ProjectContext,
+    *,
+    conversation_id: str,
+    termination_reason: str = "NO_TOOL_CALL",
+    fully_idle: bool = True,
+    continuation_active: bool = False,
+    transcript_path: Optional[str] = None,
+    turn_origin: Optional[str] = None,
+    data_root: Optional[Path] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    cfg = config if config is not None else load_config(data_root)
+    state = load_runtime_state(conversation_id, data_root)
+
+    if project.excluded:
+        return False, "excluded_project", state
+
+    effective_origin = (turn_origin or state.get("turn_origin") or "principal").strip().lower()
+    if effective_origin == "hansa_untrusted":
+        return False, "untrusted_turn", state
+
+    if continuation_active:
+        state["awaiting_checkpoint_reply"] = False
+        save_runtime_state(state, data_root)
+        return False, "continuation_active", state
+
+    norm_reason = (termination_reason or "").strip()
+    if norm_reason and norm_reason not in ("NO_TOOL_CALL", "model_stop"):
+        state["awaiting_checkpoint_reply"] = False
+        save_runtime_state(state, data_root)
+        return False, f"termination:{norm_reason}", state
+
+    if not fully_idle:
+        return False, "not_fully_idle", state
+
+    # Read-only leaf subagents that report back to a parent agent via send_message should
+    # let the parent decide what is durable rather than running their own checkpoint.
+    if (
+        state.get("sent_agent_message")
+        and not state.get("has_write_signal")
+        and not state.get("delegated_subagent")
+    ):
+        state["score"] = 0.0
+        state["read_score"] = 0.0
+        save_runtime_state(state, data_root)
+        return False, "readonly_subagent", state
+
+    if state.get("awaiting_checkpoint_reply"):
+        state["awaiting_checkpoint_reply"] = False
+        save_runtime_state(state, data_root)
+        return False, "safety_valve_clear", state
+
+    state["turns_since_checkpoint"] = int(state.get("turns_since_checkpoint", 0)) + 1
+    score = float(state.get("score", 0.0))
+    turns = int(state["turns_since_checkpoint"])
+
+    score_threshold = float(cfg.get("score_threshold", 5.0))
+    min_turns = int(cfg.get("min_turns_fallback", 0))
+    min_chars = int(cfg.get("min_substantive_chars", 400))
+
+    should_trigger = False
+    trigger_why = "below_threshold"
+
+    if score >= score_threshold:
+        should_trigger = True
+        trigger_why = f"score:{score:.1f}>={score_threshold:.1f}"
+    elif min_turns > 0 and turns >= min_turns:
+        resp_len = _last_assistant_text_len(transcript_path)
+        if resp_len >= min_chars or score >= 1.0:
+            should_trigger = True
+            trigger_why = f"turns:{turns}>={min_turns}"
+
+    if not should_trigger:
+        save_runtime_state(state, data_root)
+        return False, trigger_why, state
+
+    snapshot_for_prompt = {
+        "touched_files": list(state.get("touched_files", [])),
+        "score": score,
+        "turns": turns,
+        "trigger_why": trigger_why,
+    }
+
+    state["score"] = 0.0
+    state["read_score"] = 0.0
+    state["has_write_signal"] = False
+    state["turns_since_checkpoint"] = 0
+    state["tool_calls_since_checkpoint"] = 0
+    state["had_command_error"] = False
+    state["touched_files"] = []
+    state["awaiting_checkpoint_reply"] = True
+    state["checkpoints_count"] = int(state.get("checkpoints_count", 0)) + 1
+    state["last_checkpoint_ts"] = time.time()
+    save_runtime_state(state, data_root)
+
+    return True, trigger_why, snapshot_for_prompt

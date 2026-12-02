@@ -82,12 +82,12 @@ SCENARIOS = r'''
         await run("saveSettings()");
         check(JSON.stringify(posted.settings.providers["ag-fast"]) === JSON.stringify({connection:"compatible", model:"gemini-4-neon-low", effort:""}),
           "a second model on the card: " + JSON.stringify(posted.settings.providers["ag-fast"]));
-        // the coordinator's choice: an Antigravity entry and a row on it are not offered, as a Codex one is not
+        // the coordinator's choice: Antigravity ACP is now selectable for the coordinator (while Codex remains disabled)
         run('showSettingsGroup("coordinator")');
         const select = find(el => el.tag === "select" && el._settingMeta?.matches("coordinator: provider"), run("settingsPanels.coordinator"));
         for (const value of ["compatible", "ag-fast"]) {
           const option = select.kids.find(o => o.value === value);
-          check(option && option.disabled && option.textContent.includes(run("T.coordinatorNoAntigravity")), "the coordinator is offered " + value);
+          check(option && !option.disabled && option.textContent.includes("Antigravity ACP"), "the coordinator should allow Antigravity ACP for " + value);
         }
         check(!select.kids.find(o => o.value === "other").disabled, "a compatible provider is not offered");
       } else if (ask === "settings-fix-antigravity-switch") {

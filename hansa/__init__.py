@@ -26,7 +26,7 @@ _handed = os.environ.pop("HANSA_BUILD", "")  # root's answer to build(), read on
 # Not CLAUDE_ENV_FILE: hansa gives its workers one of its own, the lane's env (run_sandbox.py), through hansa's own process.
 SESSION_NAMES = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_EFFORT",
                  "CLAUDE_AGENT_SDK_VERSION", "AI_AGENT")
-SESSION_PREFIXES = ("CLAUDE_CODE_MESSAGING_", "CLAUDE_CODE_SESSION_", "CLAUDE_CODE_CHILD_")
+SESSION_PREFIXES = ("CLAUDE_CODE_MESSAGING_", "CLAUDE_CODE_SESSION_", "CLAUDE_CODE_CHILD_", "ANTIGRAVITY_")
 
 
 def session_var(name: str) -> bool:
@@ -85,7 +85,7 @@ def shipped(rel: Path) -> bool:
         return False
     if len(rel.parts) == 1:
         return rel.suffix == ".py" or rel.name in SHIPPED
-    if rel.parts[0] == "bench":
+    if rel.parts[0] in ("bench", "project_memory", "acp_host", "auto_approve"):
         return len(rel.parts) == 2 and rel.suffix == ".py"
     if rel.parts[0] == "example":  # the sample `hansa example` copies into a new folder
         return len(rel.parts) == 2 and rel.suffix in (".py", ".md", ".txt")

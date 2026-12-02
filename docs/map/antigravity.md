@@ -1,33 +1,39 @@
-# `contrib/antigravity`
+# `contrib/antigravity`, `hansa/coord_antigravity.py`, `hansa/acp_host`, `hansa/auto_approve`, `hansa/project_memory`
 
 ## Responsibility
 
-The optional Antigravity adapter, for macOS: a provider of the kind `antigravity` runs its workers through Google's `agy` instead of Claude Code, shaped as the Codex adapter is. hansa starts the adapter's wrapper in `claude`'s place for that provider's runs alone; the shim runs `agy` in the sandbox runtime inside the worker's sandbox and answers in the shape hansa reads from `claude -p --output-format json`. Its provider check makes no model call. Choosing the adapter and its environment is [run providers](run-providers.md)'s; the provider's settings and set-up suggestions are [desk](desk.md)'s.
+Antigravity support covers two seats:
+
+1. **Workers (`contrib/antigravity`)**: The optional Antigravity worker adapter on macOS (`agy -p` inside `srt` sandbox), shaped as the Codex adapter is. Choosing the adapter and its environment is [run providers](run-providers.md)'s; provider settings and set-up suggestions are [desk](desk.md)'s.
+2. **Coordinator (Route 2A ACP Host)**: `hansa/coord_antigravity.py`, `hansa/acp_host`, `hansa/auto_approve`, and vendored `hansa/project_memory` run an `antigravity` provider as the desk's coordinator over `agy acp` using `agentclientprotocol/python-sdk` (Apache-2.0), with a Textual TUI frontend, `notify.py`-compatible inbox bridge, context lifecycle automation (`/compact` and `--clear-daily` with Pre-Compact memory flush), three-tier Auto-Approval (Tier 0 deterministic + Tier 1 cache + Tier 2 two-stage independent LLM classifier defaulting to Zero-Key warm `agy acp`), and isolated `agy acp --process-per-session` pseudo-subagent helpers (`scout`, `reviewer`, `operator`).
 
 ## Where to enter
 
-- `contrib/antigravity/shim/hansa_antigravity_shim.py::main` and `contrib/antigravity/shim/hansa_antigravity_shim.py::call_kind`: telling calls apart.
-- `contrib/antigravity/shim/hansa_antigravity_shim.py::run_agy` and `contrib/antigravity/shim/hansa_antigravity_shim.py::agy_argv`: one run.
-- `contrib/antigravity/shim/hansa_antigravity_shim.py::Events`: stream messages and tool steps for progress and the report. Both reply and ceiling counts omit the measured `command_status` polls.
-- `contrib/antigravity/shim/hansa_antigravity_shim.py::run_check`: the provider check.
-- `contrib/antigravity/shim/hansa_antigravity_shim.py::srt_settings`: the sandbox `agy` runs in.
-- `contrib/antigravity/shim/hansa_antigravity_shim.py::classify` and `contrib/antigravity/shim/hansa_antigravity_shim.py::final_error`: failures read.
-- `contrib/antigravity/bin/claude-or-agy`: the Perl wrapper.
-- `hansa/run_providers.py::ANTIGRAVITY_ADAPTER` and `hansa/desk.py::antigravity_suggestion`.
+- Worker adapter: `contrib/antigravity/shim/hansa_antigravity_shim.py::main`, `call_kind`, `run_agy`, `agy_argv`, `Events`, `run_check`, `srt_settings`, `classify`, `final_error`; `contrib/antigravity/bin/claude-or-agy`; `hansa/run_providers.py::ANTIGRAVITY_ADAPTER` and `hansa/desk.py::antigravity_suggestion`.
+- Coordinator desk prep & policy: `hansa/coord_antigravity.py::prepare_antigravity_desk`, `split_card_rules`, `load_policy`, `assert_not_cross_account_root`.
+- ACP Host runtime & TUI: `hansa/acp_host/runtime.py::AntigravityCoordinatorHost`, `hansa/acp_host/session_driver.py::ACPProcessDriver`, `hansa/acp_host/inbox_bridge.py::InboxBridge`, `hansa/acp_host/lifecycle.py::ContextLifecycleManager`, `hansa/acp_host/hook_rpc.py::HookRPCServer`, `hansa/acp_host/hook_shim.py`, `hansa/acp_host/tui.py::launch_tui`.
+- Pseudo-subagent broker: `hansa/acp_host/helper_broker.py::HelperBroker`, `hansa/acp_host/helper_mcp.py`.
+- Three-tier Auto-Approval: `hansa/auto_approve/policy.py::evaluate_tier0` & `protected_action`, `hansa/auto_approve/evidence.py::build_review_evidence`, `hansa/auto_approve/classifier.py::classify_approval`, `hansa/auto_approve/backends.py`, `hansa/auto_approve/challenges.py::ChallengeRegistry`, `hansa/auto_approve/audit.py::write_audit_record`, `hansa/auto_approve/service.py::AutoApprovalService`, `hansa/auto_approve/eval_harness.py`.
+- Vendored project memory: `hansa/project_memory/project.py`, `store.py`, `trigger.py`, `prompts.py`, `agy_hook.py`, `mcp_server.py`.
 
 ## Data
 
-None on the desk. One sign-in folder serves one project; the adapter refuses a start when a folder it relies on has become a link.
+- Worker adapter writes none on the desk.
+- Coordinator ACP runtime writes `<desk>/.agents/{rules,memory,hooks.json}` (rules split `<24 KB` for Antigravity's cap), `<desk>/.hansa/antigravity-coordinator.json` (`0600` principal-owned policy), `<desk>/.hansa/antigravity-sessions.json`, `<desk>/.hansa/helper-usage.jsonl`, `<desk>/.hansa/approval-audit.jsonl` (`0600`, `O_NOFOLLOW`), and transient `<desk>/.hansa/coordinator-status.json`.
 
 ## Dependencies
 
-The shim imports neither hansa nor the Codex adapter: what it shares with the Codex shim is copied. hansa imports nothing of `contrib`. The adapter's tests import hansa, and share a kit (`contrib/antigravity/tests/agykit.py`) with fakes for agy, srt and claude.
+- Worker shim imports neither hansa nor the Codex adapter.
+- Coordinator ACP runtime treats `agent-client-protocol` and `textual` as optional runtime dependencies (with a stdlib CLI fallback); Claude-only Hansa desks stay zero-dependency.
 
 ## Traps
 
-- It has been tried on macOS only; on another system hansa reports the provider as unusable (`hansa/run_providers.py::antigravity_problem`).
-- Resume is not supported: a `--resume` call gets an error answer.
-- A fix in code it shares with the Codex shim may be needed there too ([Codex adapter](codex.md)).
+- Worker adapter has been tried on macOS only; on another system hansa reports the provider as unusable (`hansa/run_providers.py::antigravity_problem`).
+- Worker adapter resume is unsupported: a `--resume` call gets an error answer.
+- A fix in code the worker shim shares with the Codex shim may be needed there too ([Codex adapter](codex.md)).
+- Antigravity coordinator refuses to run as `root` on another account's desk because `agy` loads workspace `.agents/hooks.json` without a `--setting-sources user` filter (`assert_not_cross_account_root`).
+- Helper `agy acp` processes must carry `PROJECT_MEMORY_MODE=readonly` so `project_memory`'s `Stop` hook never hijacks helper replies.
+- Coordinator cost is read from Antigravity `transcript.jsonl`, `helper-usage.jsonl`, and `approval-audit.jsonl` in [records](records.md) (`cost.py`).
 
 ## Documentation
 

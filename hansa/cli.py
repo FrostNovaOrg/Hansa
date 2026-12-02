@@ -23,8 +23,8 @@ import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
-from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
-from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model_name_ok, Desk, adapter_kind, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
+from . import account, after, alert, build, coord_antigravity, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
+from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model_name_ok, Desk, adapter_kind, coordinator_adapter_kind, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
                    LANE_FIELD_SPECS, LANE_MERGE_BATCH, TARGET_FIELD_SPECS, WATCH_TIMEOUT_MIN,
                    lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
@@ -2658,6 +2658,58 @@ def cmd_coordinator(a):
     for line in said:  # once: the copy is removed, or left for hansa status to name while it is there
         if isinstance(line, str) and line.isprintable():  # the account's to write when root starts it
             print(line, file=sys.stderr)  # each starts with hansa's name
+    # Route 2A: Antigravity ACP coordinator (TUI-first Python ACP Host + Auto-Approval + Helper Broker)
+    if plan.get("coordinator_kind") == "antigravity":
+        coord_antigravity.assert_not_cross_account_root(desk)
+        import asyncio
+        from .acp_host import acp_available
+        from .acp_host.runtime import run_one_off
+        from .acp_host.tui import launch_tui
+
+        if not acp_available():
+            raise SystemExit(
+                "hansa: Antigravity coordinator requires the `agent-client-protocol` Python package "
+                "(install with: pip install agent-client-protocol textual)"
+            )
+        plain = "--plain" in rest
+        filtered = [x for x in rest if x != "--plain"]
+        if not talk:
+            # Extract prompt after -p / --print
+            prompt_parts: list[str] = []
+            skip_next = False
+            for idx, tok in enumerate(filtered):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok in ("-p", "--print"):
+                    if idx + 1 < len(filtered) and not filtered[idx + 1].startswith("-"):
+                        prompt_parts.append(filtered[idx + 1])
+                        skip_next = True
+                elif not tok.startswith("-"):
+                    prompt_parts.append(tok)
+            prompt_text = " ".join(prompt_parts).strip() or sys.stdin.read().strip()
+            raise SystemExit(
+                asyncio.run(
+                    run_one_off(
+                        desk,
+                        prompt_text,
+                        provider_name=str(plan.get("provider") or ""),
+                        model=str(plan.get("model") or ""),
+                        effort=str(plan.get("effort") or ""),
+                    )
+                )
+            )
+        raise SystemExit(
+            launch_tui(
+                desk,
+                provider_name=str(plan.get("provider") or ""),
+                model=str(plan.get("model") or ""),
+                effort=str(plan.get("effort") or ""),
+                clear_daily=clear,
+                plain=plain,
+            )
+        )
+
     from .run import PROVIDER_VARS, claude_bin, no_read_rules
     # the plan may be the account's to write, and it goes on root's command line and into root's environment
     model, effort = plan.get("model"), plan.get("effort") or ""
@@ -2899,8 +2951,35 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
     s = desk.settings()
     co = s["coordinator"]
     p = provider_entry(s, co["provider"])
-    if adapter_kind(p):  # also refuse a hand-edited file before preparing a Claude Code session
+    if adapter_kind(p) and not coordinator_adapter_kind(p):  # also refuse a hand-edited file before preparing a session
         raise SystemExit(f"hansa: coordinator provider {co['provider']} is {p['kind']}; the coordinator's session is Claude Code")
+    if coordinator_adapter_kind(p):
+        coord_antigravity.assert_not_cross_account_root(desk)
+        helper_choices(s)
+        desk.state_dir.mkdir(mode=0o700, exist_ok=True)
+        started = None
+        if talk:
+            started = now()
+            write_json(desk.state_dir / "coordinator.json", {"uid": by, "user": account.name_of(by), "at": started})
+        kept, unkept, stops = no_read_parts(s, desk.root)
+        if stops:
+            raise SystemExit(f"hansa: {stop_text(stops)}")
+        for line in unkept:
+            desk.event("no_read_skipped", why=line)
+        return {
+            "coordinator_kind": "antigravity",
+            "provider": co["provider"],
+            "repos": sorted({ln["repo"] for ln in s["lanes"].values()}),
+            "model": co.get("model") or p["model"],
+            "effort": co.get("effort") or "",
+            "env": {},
+            "no_read": kept,
+            "no_read_refused": unkept,
+            "compact": {"working_at": compact_settings(s)["working_at"]},
+            "started": started,
+            "language": s.get("alert_language"),
+            "card_said": [],
+        }
     helpers_model, helpers_effort = helper_choices(s)
     card_said = bring_card(desk, starting=True)
     bring_helpers(desk, helpers_model, helpers_effort)

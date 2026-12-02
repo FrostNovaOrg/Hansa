@@ -3812,7 +3812,8 @@ const ADAPTER_KINDS = {
       homeHere:T.codexHomeHere, foundRefused:T.codexFoundRefused, notes:[T.codexInstall], login:T.codexLogin,
       after:[T.codexHomeKept], coordinator:T.coordinatorNoCodex}),
     login:(program, home) => `CODEX_HOME=${home} ${program} login`},
-  antigravity:{program:"antigravity_path", home:"antigravity_home", defaults:() => settingsDefaults.antigravity || {},
+  antigravity:{program:"antigravity_path", home:"antigravity_home", coordinatorSupported:true,
+    defaults:() => settingsDefaults.antigravity || {},
     rules:() => T.validationAntigravity,
     labels:() => ({program:T.antigravityPath, home:T.antigravityHome, homeNote:T.antigravityHomeNote,
       programHere:T.antigravityProgramHere, homeHere:T.antigravityHomeHere, foundRefused:T.antigravityFoundRefused,
@@ -4010,8 +4011,14 @@ function renderSettings(problems = settingsProblems) {
     coordinator: [
       section(T.compactTitle, fields(
         field(T.provider, pick(S.coordinator, "provider", Object.keys(S.providers),
-          Object.keys(S.providers).map(name => adapterKind(entryKind(name)) ? `${name} (${adapterKind(entryKind(name)).labels().coordinator})` : name),
-          Object.keys(S.providers).map(name => !!adapterKind(entryKind(name)))), "", "", true),
+          Object.keys(S.providers).map(name => {
+            const ak = adapterKind(entryKind(name));
+            return ak ? (ak.coordinatorSupported ? `${name} (Antigravity ACP)` : `${name} (${ak.labels().coordinator})`) : name;
+          }),
+          Object.keys(S.providers).map(name => {
+            const ak = adapterKind(entryKind(name));
+            return !!ak && !ak.coordinatorSupported;
+          })), "", "", true),
         field(T.baseModel, bind(S.coordinator, "model")), field(T.effort, pick(S.coordinator, "effort", EFFORTS)),
         field(T.helpersModel, bind(S, "helpers_model"), T.helpersModelHint),
         field(T.helpersEffort, pick(S, "helpers_effort", EFFORTS, [T.helpersEffortDefault, ...EFFORTS.slice(1)]), T.helpersEffortHint))),

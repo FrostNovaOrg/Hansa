@@ -587,6 +587,101 @@ def grouped(rows: list, key: str) -> dict:
     return dict(sorted(agg.items()))
 
 
+def antigravity_rows(desk: Desk, since: float) -> list:
+    """Cost rows for Antigravity ACP coordinator transcripts, pseudo-subagent helpers, and HTTP classifier."""
+    prices = desk.settings()["prices"]
+    per = defaultdict(lambda: {**{k: 0 for k in TOKEN_FIELDS}, "usd": 0.0, "priced_by": "no price", "turns": 0, "runs": 0})
+
+    # 1. Antigravity coordinator transcripts recorded in .hansa/antigravity-sessions.json
+    sessions = read_json(desk.state_dir / "antigravity-sessions.json", [])
+    if isinstance(sessions, list):
+        for entry in sessions:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            sid = str(entry["id"])
+            home = Path(str(entry.get("home") or os.path.expanduser("~")))
+            prov = str(entry.get("provider") or "antigravity")
+            tpath = home / ".gemini" / "antigravity-cli" / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            if not tpath.is_file():
+                continue
+            try:
+                for rec in records(tpath):
+                    if str(rec.get("type") or "").upper() != "PLANNER_RESPONSE":
+                        continue
+                    ts = _ts(rec.get("created_at") or rec.get("timestamp"))
+                    if ts < since:
+                        continue
+                    model = str(rec.get("model") or entry.get("model") or "?")
+                    u = {
+                        "in": int(rec.get("input_tokens") or 0),
+                        "out": int(rec.get("output_tokens") or 0) + int(rec.get("thought_tokens") or 0),
+                        "cache_read": int(rec.get("cache_read_tokens") or 0),
+                        "cache_write": int(rec.get("cache_write_tokens") or 0),
+                    }
+                    usd, source, _ = pricing(model, u, prices)
+                    row = per[(_day(ts), "coordinator", model, prov)]
+                    for k in TOKEN_FIELDS:
+                        row[k] += u[k]
+                    row["usd"] += usd or 0.0
+                    row["priced_by"] = source
+                    row["turns"] += 1
+            except OSError:
+                continue
+
+    # 2. Pseudo-subagent helper runs recorded in .hansa/helper-usage.jsonl
+    helper_log = desk.state_dir / "helper-usage.jsonl"
+    if helper_log.is_file():
+        co_prov = desk.settings().get("coordinator", {}).get("provider", "antigravity")
+        try:
+            for rec in records(helper_log):
+                ts = float(rec.get("ts") or 0.0)
+                if ts < since:
+                    continue
+                seat = str(rec.get("seat") or f"helper:{rec.get('role') or 'helper'}")
+                model = str(rec.get("model") or "?")
+                u = rec.get("usage") if isinstance(rec.get("usage"), dict) else {}
+                norm_u = {k: int(u.get(k) or 0) for k in TOKEN_FIELDS}
+                usd, source, _ = pricing(model, norm_u, prices)
+                row = per[(_day(ts), seat, model, co_prov)]
+                for k in TOKEN_FIELDS:
+                    row[k] += norm_u[k]
+                row["usd"] += usd or 0.0
+                row["priced_by"] = source
+                row["turns"] += int(rec.get("turns") or 0)
+                row["runs"] += 1
+        except OSError:
+            pass
+
+    # 3. Auto-approval classifier direct-HTTP spend recorded in .hansa/approval-audit.jsonl
+    audit_log = desk.state_dir / "approval-audit.jsonl"
+    if audit_log.is_file():
+        try:
+            for rec in records(audit_log):
+                cost_usd = float(rec.get("cost_usd") or 0.0)
+                if cost_usd <= 0.0:
+                    continue
+                ts = _ts(rec.get("timestamp"))
+                if ts < since:
+                    continue
+                model = str(rec.get("model") or "classifier")
+                row = per[(_day(ts), "classifier", model, "auto-approve")]
+                row["usd"] += cost_usd
+                row["priced_by"] = "classifier estimate"
+                row["runs"] += 1
+        except OSError:
+            pass
+
+    out = []
+    for (day, seat, model, provider), u in sorted(per.items()):
+        usd = None if u["priced_by"] == "no price" else u["usd"]
+        out.append({
+            "day": day, "seat": seat, "lane": "", "task": "", "goal": "", "provider": provider,
+            "model": model, **{k: u[k] for k in TOKEN_FIELDS}, "usd": usd,
+            "priced_by": u["priced_by"], "turns": u["turns"], "runs": u["runs"],
+        })
+    return out
+
+
 def report(desk: Desk, days: int | None = 7, since: float | None = None) -> dict:
     now = time.time()
     period = window(days, since, now)
@@ -595,7 +690,7 @@ def report(desk: Desk, days: int | None = 7, since: float | None = None) -> dict
     chart = work_buckets(tasks, since, now, period["days"])
     # the coordinator's records too since the desk began: one read of them, about 3 s for 500 MB of a weeks-long session
     got = scan(desk, since)
-    rows = worker_rows(desk, since, tasks=tasks) + got["rows"]
+    rows = worker_rows(desk, since, tasks=tasks) + got["rows"] + antigravity_rows(desk, since)
     by = {key: grouped(rows, key) for key in ("day", "seat", "lane", "task", "goal", "model", "provider")}
     total_usd = sum(r["usd"] for r in rows if r["usd"] is not None)
     work = {**work_history(tasks, release.releases(desk), since, chart),

@@ -1,0 +1,845 @@
+"""AntigravityCoordinatorHost: top-level Route 2A orchestrator for Hansa's coordinator seat.
+
+Connects every subsystem into a single clean asyncio lifecycle:
+- Desk preparation (`coord_antigravity.prepare_antigravity_desk`: <24KB card rules,
+  @[Project Rules], in_repo `.agents/memory/`, `.agents/hooks.json`).
+- Private 0600 `HookRPCServer` serving `pre_tool_use`, `helper_call`, `status`, `challenges`,
+  and `approve_challenge`.
+- `InboxBridge` compatible with `hansa/notify.py` + automatic follower start, delivering
+  `[hansa]` notifications only when idle & no pending permissions, tagged `hansa_untrusted`.
+- Three-tier `AutoApprovalService` defaulting to Zero-Key warm `agy acp` classifier
+  (`gemini-4-hydrogen` low -> `gemini-4-neon` medium) with opt-in HTTP API backend.
+- `HelperBroker` with warm `agy acp --process-per-session` standby pool & `helper_mcp.py`
+  injected into Coordinator's `session/new` `mcpServers`.
+- `ContextLifecycleManager` driving 60s `idle_at` `/compact` & `--clear-daily HH-HH` session
+  rotation, flushing vendored `project-memory` BEFORE compact/clear.
+- Live telemetry snapshots in `<desk>/.hansa/coordinator-status.json` and session registry in
+  `<desk>/.hansa/antigravity-sessions.json` for `hansa cost` and lean Web monitoring.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from .. import notify, plugin
+from ..auto_approve import AutoApprovalService, DenialChallenge
+from ..auto_approve.backends import AgyACPClassifierBackend, ClassifierBackend, HTTPClassifierBackend
+from ..coord_antigravity import (
+    assert_not_cross_account_root,
+    coordinator_antigravity_env,
+    load_policy,
+    prepare_antigravity_desk,
+    resolve_antigravity_bin,
+    split_antigravity_model_spec,
+)
+from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json, write_json
+from ..project_memory import build_pre_compact_prompt, set_turn_origin
+from .helper_broker import HelperBroker
+from .hook_rpc import HookRPCServer
+from .inbox_bridge import InboxBridge, InboxMessage
+from .lifecycle import ContextLifecycleManager
+from .session_driver import ACPProcessDriver, ACPStallTimeoutError, EventCallback, PermissionHandler, PermissionPromptEvent
+
+ANTIGRAVITY_SESSIONS_FILE = "antigravity-sessions.json"
+COORDINATOR_STATUS_FILE = "coordinator-status.json"
+
+
+class AntigravityCoordinatorHost:
+    """Full Route 2A runtime driving Antigravity (`agy acp`) as a Hansa coordinator."""
+
+    def __init__(
+        self,
+        desk: Desk,
+        *,
+        provider_name: str = "",
+        model_override: str = "",
+        effort_override: str = "",
+        clear_daily: str = "",
+        on_event: EventCallback | None = None,
+        on_permission: PermissionHandler | None = None,
+        on_challenge: Callable[[DenialChallenge], None] | None = None,
+        classifier_backend: ClassifierBackend | None = None,
+        agy_command_override: list[str] | None = None,
+        enable_notify_follower: bool = True,
+    ) -> None:
+        self.desk = desk
+        self.clear_daily = clear_daily
+        self._on_event = on_event
+        self._on_permission = on_permission
+        self._on_challenge = on_challenge
+        self._custom_classifier_backend = classifier_backend
+        self._agy_command_override = agy_command_override
+        self._enable_notify_follower = enable_notify_follower
+
+        s = desk.settings()
+        co = s["coordinator"]
+        self.provider_name = provider_name or co["provider"]
+        self.provider = provider_entry(s, self.provider_name)
+        raw_model = model_override or co.get("model") or self.provider.get("model") or "gemini-4-neon"
+        raw_effort = effort_override or co.get("effort") or self.provider.get("effort") or ""
+        self.model, self.thought_level = split_antigravity_model_spec(raw_model, raw_effort)
+        self.policy = load_policy(desk)
+
+        self.repos: list[Path] = sorted(
+            {Path(ln["repo"]).resolve() for ln in s.get("lanes", {}).values() if isinstance(ln.get("repo"), str) and os.path.isabs(ln["repo"])}
+        )
+        kept_no_read, _, _ = no_read_parts(s, desk.root)
+        home_dir = Path(os.path.expanduser("~"))
+        self.no_read_roots: list[Path] = [
+            *(Path(p) for p in kept_no_read),
+            *(home_dir / rel for rel in home_secrets(shell_startup=False)),
+        ]
+
+        pid = os.getpid()
+        self.hook_rpc_socket = self._safe_unix_socket_path(desk.state_dir, f"hook-rpc-{pid}.sock")
+        self.inbox_socket = self._safe_unix_socket_path(desk.state_dir, f"coord-acp-{pid}.sock")
+
+        self.agy_bin: str = ""
+        self.env: dict[str, str] = {}
+        self.card_append_prompt: str = ""
+
+        self.rpc_server: HookRPCServer | None = None
+        self.inbox_bridge: InboxBridge | None = None
+        self.classifier_backend: ClassifierBackend | None = None
+        self.auto_approve: AutoApprovalService | None = None
+        self.helper_broker: HelperBroker | None = None
+        self.lifecycle: ContextLifecycleManager | None = None
+        self.driver: ACPProcessDriver | None = None
+
+        self._turn_lock = asyncio.Lock()
+        self._inbox_task: asyncio.Task[None] | None = None
+        self._status_task: asyncio.Task[None] | None = None
+        self._pending_permissions_count = 0
+        self._closed = False
+        self._started_at = time.time()
+
+    @staticmethod
+    def _safe_unix_socket_path(state_dir: Path, filename: str) -> Path:
+        """Keep AF_UNIX paths strictly under macOS's 104-byte sun_path limit."""
+        cand = state_dir / filename
+        if len(str(cand).encode("utf-8")) <= 92:
+            return cand
+        import hashlib
+        short_dir = Path("/tmp") / f"hansa-acp-{os.getuid()}"
+        short_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(short_dir, 0o700)
+        except OSError:
+            pass
+        tag = hashlib.sha256(str(state_dir).encode("utf-8")).hexdigest()[:8]
+        return short_dir / f"{tag}-{filename}"
+
+    def _build_acp_command(self, *, process_per_session: bool = False) -> list[str]:
+        if self._agy_command_override is not None:
+            return list(self._agy_command_override)
+        cmd = [self.agy_bin, "acp", "--disable-telemetry"]
+        if process_per_session:
+            cmd.append("--process-per-session")
+        for repo in self.repos:
+            cmd += ["--add-dir", str(repo)]
+        return cmd
+
+    def _coordinator_mcp_servers(self) -> list[dict[str, Any]]:
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        helper_mcp = repo_root / "hansa" / "acp_host" / "helper_mcp.py"
+        servers: list[dict[str, Any]] = [
+            {
+                "name": "hansa_helper",
+                "command": sys.executable,
+                "args": [str(helper_mcp)],
+                "env": {
+                    "HANSA_HOOK_RPC_SOCKET": str(self.hook_rpc_socket),
+                    "HANSA_DESK": str(self.desk.root),
+                },
+            }
+        ]
+        if self.policy.get("memory", {}).get("enabled", True):
+            mem_mcp = repo_root / "hansa" / "project_memory" / "mcp_server.py"
+            servers.append(
+                {
+                    "name": "hansa_memory",
+                    "command": sys.executable,
+                    "args": [str(mem_mcp)],
+                    "env": {
+                        "PROJECT_MEMORY_DEFAULT_CWD": str(self.desk.root),
+                    },
+                }
+            )
+        return servers
+
+    def _build_classifier_backend(self) -> ClassifierBackend | None:
+        if self._custom_classifier_backend is not None:
+            return self._custom_classifier_backend
+        aa = self.policy.get("auto_approve") or {}
+        if not aa.get("enabled", True):
+            return None
+        backend_kind = str(aa.get("backend") or "agy_acp").strip().lower()
+        if backend_kind == "http":
+            http_cfg = aa.get("http") or {}
+            return HTTPClassifierBackend(
+                provider=str(http_cfg.get("provider") or "gemini"),
+                fast_model=str(http_cfg.get("fast_model") or "gemini-2.5-flash-lite"),
+                full_model=str(http_cfg.get("full_model") or "gemini-2.5-flash"),
+                base_url=str(http_cfg.get("base_url") or ""),
+                api_key_env=str(http_cfg.get("api_key_env") or ""),
+                timeout_sec=max(2.0, float(aa.get("timeout_ms", 15_000)) / 1000.0),
+            )
+        # Default: Zero-Key warm agy acp classifier (no extra API key required)
+        return AgyACPClassifierBackend(
+            agy_bin=self.agy_bin,
+            cwd=self.desk.root,
+            env=self.env,
+            fast_model=str(aa.get("fast_model") or "gemini-4-hydrogen"),
+            fast_thought_level=str(aa.get("fast_thought_level") or "low"),
+            full_model=str(aa.get("full_model") or "gemini-4-neon"),
+            full_thought_level=str(aa.get("full_thought_level") or "medium"),
+        )
+
+    def _record_antigravity_session(self, session_id: str) -> None:
+        if not session_id:
+            return
+        try:
+            self.desk.state_dir.mkdir(mode=0o700, exist_ok=True)
+            path = self.desk.state_dir / ANTIGRAVITY_SESSIONS_FILE
+            known = read_json(path, [])
+            if not isinstance(known, list):
+                known = []
+            if any(isinstance(x, dict) and x.get("id") == session_id for x in known):
+                return
+            known.append(
+                {
+                    "id": session_id,
+                    "provider": self.provider_name,
+                    "model": self.model,
+                    "home": self.env.get("HOME") or os.path.expanduser("~"),
+                    "at": time.time(),
+                }
+            )
+            write_json(path, known)
+        except OSError:
+            pass
+
+    def status_snapshot(self) -> dict[str, Any]:
+        drv = self.driver
+        aa = self.auto_approve
+        brk = self.helper_broker
+        lc = self.lifecycle
+        return {
+            "pid": os.getpid(),
+            "desk": str(self.desk.root),
+            "provider": self.provider_name,
+            "session_id": drv.session_id if drv else "",
+            "model": (drv.current_model if drv and drv.current_model else self.model),
+            "thought_level": (drv.current_thought_level if drv and drv.current_thought_level else self.thought_level),
+            "mode": drv.current_mode if drv else "default",
+            "busy": self._turn_lock.locked(),
+            "context_used": drv.context_used if drv else 0,
+            "context_size": drv.context_size if drv else 1_048_576,
+            "context_limits": lc.limits_dict() if lc else {},
+            "stall": {
+                "stalled": bool(drv.is_stalled) if drv else False,
+                "elapsed_sec": round(float(drv.stall_elapsed_sec), 1) if drv else 0.0,
+                "last_upstream_error": drv.last_upstream_error if drv else "",
+            },
+            "active_helpers": [
+                {"run_id": c.run_id, "role": c.role, "started_at": c.started_at}
+                for c in (brk.active_runs.values() if brk else [])
+            ],
+            "pending_permissions": self._pending_permissions_count,
+            "inbox_pending": self.inbox_bridge.pending_count if self.inbox_bridge else 0,
+            "auto_approve": aa.metrics.to_dict() if aa else {},
+            "challenges": [c.to_public_dict() for c in (aa.challenges.list_challenges() if aa else [])],
+            "clear_daily": self.clear_daily,
+            "updated_at": time.time(),
+        }
+
+    def _write_status_file(self) -> None:
+        try:
+            self.desk.state_dir.mkdir(mode=0o700, exist_ok=True)
+            write_json(self.desk.state_dir / COORDINATOR_STATUS_FILE, self.status_snapshot())
+        except OSError:
+            pass
+
+    async def _emit(self, event: dict[str, Any]) -> None:
+        if self._on_event is None:
+            return
+        res = self._on_event(event)
+        if asyncio.iscoroutine(res):
+            await res
+
+    async def _handle_permission(self, ev: PermissionPromptEvent) -> str | None:
+        self._pending_permissions_count += 1
+        if self.lifecycle is not None:
+            self.lifecycle.set_pending_permissions(self._pending_permissions_count)
+        self._write_status_file()
+        try:
+            if self._on_permission is not None:
+                return await self._on_permission(ev)
+            return None
+        finally:
+            self._pending_permissions_count = max(0, self._pending_permissions_count - 1)
+            if self.lifecycle is not None:
+                self.lifecycle.set_pending_permissions(self._pending_permissions_count)
+            self._write_status_file()
+
+    def _should_pause_coordinator_watchdog(self) -> bool:
+        if self._pending_permissions_count > 0:
+            return True
+        if self.helper_broker is not None and bool(self.helper_broker.active_runs):
+            return True
+        return False
+
+    def _watchdog_kwargs(self) -> dict[str, Any]:
+        wd = self.policy.get("watchdog") if isinstance(self.policy.get("watchdog"), dict) else {}
+        return {
+            "stall_warn_sec": float(wd.get("stall_warn_sec", 90) or 0),
+            "stall_repeat_sec": float(wd.get("stall_repeat_sec", 30) or 30),
+            "stall_abort_sec": float(wd.get("stall_abort_sec", 210) or 0),
+            "inspect_transcript_errors": bool(wd.get("inspect_transcript_errors", True)),
+        }
+
+    async def _handle_driver_event(self, event: dict[str, Any]) -> None:
+        etype = event.get("type")
+        if etype == "usage_update" and event.get("role") == "coordinator" and self.lifecycle is not None:
+            self.lifecycle.on_usage_update(int(event.get("used") or 0), int(event.get("size") or 0))
+        elif etype in ("stall_warning", "stall_timeout", "upstream_error"):
+            self._write_status_file()
+        await self._emit(event)
+
+    async def _handle_pre_tool_use_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
+        assert self.auto_approve is not None
+        payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
+        meta = req.get("meta") if isinstance(req.get("meta"), dict) else {}
+        tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        tool_name = str(tc.get("name") or "")
+        tool_call_id = str(tc.get("id") or "")
+        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+        session_id = str(payload.get("conversationId") or "")
+        cwd = Path(str(payload.get("cwd") or self.desk.root))
+
+        # Resolve whether this call came from a helper session or the main coordinator
+        helper_ctx = (
+            self.helper_broker.lookup_session(session_id, str(meta.get("helper_run_id") or ""))
+            if self.helper_broker is not None
+            else None
+        )
+        if helper_ctx is not None:
+            role = helper_ctx.role
+            transcript = helper_ctx.transcript
+            # Inherit coordinator's active turn_origin so an untrusted [hansa] turn can never launder
+            # authority through an operator helper.
+            turn_origin = self.driver.turn_origin if self.driver is not None else "hansa_untrusted"
+        elif self.driver is not None and session_id and session_id == self.driver.session_id:
+            role = "coordinator"
+            transcript = self.driver.transcript
+            turn_origin = self.driver.turn_origin
+        else:
+            # Unknown session_id: never trust client-claimed role; fall back to coordinator's turn_origin
+            # unless meta explicitly names a restricted helper role.
+            claimed = str(meta.get("role") or "").strip().lower()
+            if claimed.startswith("helper:"):
+                claimed = claimed.split(":", 1)[1]
+            role = claimed if claimed in ("scout", "reviewer", "operator") else "coordinator"
+            transcript = self.driver.transcript if self.driver is not None else None
+            if transcript is None:
+                from .session_driver import TranscriptBuffer
+                transcript = TranscriptBuffer()
+            turn_origin = self.driver.turn_origin if self.driver is not None else "hansa_untrusted"
+
+        decision = await self.auto_approve.evaluate_pre_tool_use(
+            session_id=session_id or (self.driver.session_id if self.driver else "coordinator"),
+            role=role,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            args=args,
+            cwd=cwd,
+            turn_origin=turn_origin,
+            transcript=transcript,
+        )
+        await self._emit(
+            {
+                "type": "auto_approve_decision",
+                "role": role,
+                "tool_name": tool_name,
+                "decision": decision.get("decision"),
+                "reason": decision.get("reason", ""),
+            }
+        )
+        self._write_status_file()
+        return decision
+
+    async def _handle_helper_call_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
+        assert self.helper_broker is not None
+        args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
+        parent_reqs = list(self.driver.transcript.principal_requests) if self.driver else []
+        return await self.helper_broker.run_helper(
+            role=str(args.get("role") or ""),
+            prompt=str(args.get("prompt") or ""),
+            cwd=args.get("cwd"),
+            model=str(args.get("model") or ""),
+            thought_level=str(args.get("thought_level") or ""),
+            max_turns=int(args["max_turns"]) if args.get("max_turns") is not None else None,
+            parent_requests=parent_reqs,
+        )
+
+    async def start(self) -> dict[str, Any]:
+        """Prepare desk, start RPC + inbox + classifier + warm helper pool + coordinator ACP session."""
+        assert_not_cross_account_root(self.desk)
+        self.desk.state_dir.mkdir(mode=0o700, exist_ok=True)
+        if self._agy_command_override is None:
+            self.agy_bin = resolve_antigravity_bin(self.provider)
+        else:
+            self.agy_bin = self._agy_command_override[0]
+
+        self.env = coordinator_antigravity_env(self.desk, self.provider)
+        self.env["HANSA_HOOK_RPC_SOCKET"] = str(self.hook_rpc_socket)
+        # Note: agy acp 1.5.19 ignores AGY_CLI_AUTO_COMPACT_OVERRIDE; the Host enforces
+        # policy["context"] thresholds (idle_compact_tokens / working_compact_tokens / hard_rotate_tokens)
+        # directly from live ACP usage_update telemetry instead.
+
+        prep = prepare_antigravity_desk(
+            self.desk,
+            hook_rpc_socket=str(self.hook_rpc_socket),
+            enable_memory=bool(self.policy.get("memory", {}).get("enabled", True)),
+        )
+        self.card_append_prompt = str(prep.get("card_append_prompt") or "")
+
+        # 1. Start Hook + Helper RPC server
+        self.rpc_server = HookRPCServer(self.hook_rpc_socket)
+        self.rpc_server.register("pre_tool_use", self._handle_pre_tool_use_rpc)
+        self.rpc_server.register("helper_call", self._handle_helper_call_rpc)
+        self.rpc_server.register("status", lambda _req: asyncio.sleep(0, result=self.status_snapshot()))
+        self.rpc_server.register(
+            "challenges",
+            lambda _req: asyncio.sleep(
+                0,
+                result={
+                    "challenges": [c.to_public_dict() for c in (self.auto_approve.challenges.list_challenges() if self.auto_approve else [])]
+                },
+            ),
+        )
+        self.rpc_server.register("approve_challenge", self._handle_approve_challenge_rpc)
+        await self.rpc_server.start()
+
+        # 2. Start Auto-Approval Engine
+        self.classifier_backend = self._build_classifier_backend()
+        self.auto_approve = AutoApprovalService(
+            desk_root=self.desk.root,
+            authorized_repos=self.repos,
+            no_read_roots=self.no_read_roots,
+            policy_config=self.policy.get("auto_approve") or {},
+            backend=self.classifier_backend,
+            on_challenge=self._on_challenge,
+        )
+
+        # 3. Start Pseudo-Subagent Helper Broker + background warm pool
+        self.helper_broker = HelperBroker(
+            desk=self.desk,
+            command_factory=lambda _role: self._build_acp_command(process_per_session=True),
+            base_env=self.env,
+            hook_rpc_socket=str(self.hook_rpc_socket),
+            authorized_repos=self.repos,
+            policy=self.policy,
+            coordinator_model=self.model,
+            on_event=self._handle_driver_event,
+            on_permission=self._handle_permission,
+            on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
+            warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
+        )
+        self.helper_broker.schedule_warm_up()
+
+        # 4. Start Context Lifecycle Manager
+        self.lifecycle = ContextLifecycleManager(
+            self.desk,
+            clear_daily=self.clear_daily,
+            context_policy=self.policy.get("context") if isinstance(self.policy.get("context"), dict) else None,
+            on_compact=self.compact_with_memory_flush,
+            on_clear=self.clear_session_with_memory_flush,
+            on_log=lambda msg: asyncio.create_task(self._emit({"type": "system_log", "text": msg})),
+        )
+
+        # 5. Start Inbox Bridge & Hansa notify follower
+        self.inbox_bridge = InboxBridge(self.inbox_socket)
+        await self.inbox_bridge.start()
+        if self._enable_notify_follower:
+            try:
+                sess = {"pid": os.getpid(), "start": notify.proc_start(os.getpid())}
+                notify.start(self.desk, sess, str(self.inbox_socket), wait=False)
+            except Exception as exc:  # noqa: BLE001
+                await self._emit({"type": "system_log", "text": f"hansa: inbox follower not started ({exc})"})
+
+        # 6. Start main Antigravity ACP coordinator session
+        self.driver = self._create_coordinator_driver()
+        await self.driver.start()
+        await self._open_coordinator_session()
+
+        # 7. Background loops for idle inbox delivery & lean status snapshots
+        self._inbox_task = asyncio.create_task(self._inbox_delivery_loop())
+        self._status_task = asyncio.create_task(self._status_heartbeat_loop())
+        self._write_status_file()
+        return self.status_snapshot()
+
+    async def _handle_approve_challenge_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
+        if self.auto_approve is None:
+            return {"ok": False, "error": "auto-approval not initialized"}
+        ident = str(req.get("id") or "")
+        grant = self.auto_approve.challenges.approve_once(ident)
+        if grant is None:
+            return {"ok": False, "error": f"No active denial challenge matching {ident!r}"}
+        self._write_status_file()
+        return {"ok": True, "challenge": grant.challenge, "tool_call_id": grant.tool_call_id}
+
+    def _create_coordinator_driver(self) -> ACPProcessDriver:
+        home_dir = Path(self.env.get("HOME") or os.path.expanduser("~"))
+        return ACPProcessDriver(
+            command=self._build_acp_command(process_per_session=False),
+            cwd=self.desk.root,
+            env=self.env,
+            role="coordinator",
+            client_name="hansa-acp-coordinator",
+            on_event=self._handle_driver_event,
+            on_permission=self._handle_permission,
+            transcript_home=home_dir,
+            pause_watchdog_fn=self._should_pause_coordinator_watchdog,
+        )
+
+    async def _respawn_coordinator_driver(self) -> None:
+        old = self.driver
+        self.driver = None
+        if old is not None:
+            try:
+                await old.close(terminate_timeout=1.5)
+            except Exception:
+                pass
+        self.driver = self._create_coordinator_driver()
+        await self.driver.start()
+        await self._open_coordinator_session()
+        if self.lifecycle is not None:
+            self.lifecycle.context_used = 0
+            self.lifecycle.tried_compact = False
+        if self.auto_approve is not None:
+            self.auto_approve.bump_mode_revision()
+
+    async def _open_coordinator_session(self) -> None:
+        assert self.driver is not None
+        sys_append = (
+            "[Hansa Coordinator — Antigravity ACP Runtime]\n"
+            "You are running inside the Hansa Python ACP Host.\n"
+            "- Use `hansa_helper` MCP tool for scout, reviewer, and operator helpers (never native invoke_subagent/swarm).\n"
+            "- Never edit lane repositories directly; dispatch workers via `hansa add`.\n\n"
+            + self.card_append_prompt
+        )
+        await self.driver.new_session(
+            cwd=self.desk.root,
+            additional_directories=[str(r) for r in self.repos] or None,
+            mcp_servers=self._coordinator_mcp_servers(),
+            system_prompt_append=sys_append,
+            model=self.model,
+            thought_level=self.thought_level,
+            lock_mode="default",
+        )
+        self._record_antigravity_session(self.driver.session_id)
+
+    async def send_prompt(self, text: str, *, origin: str = "principal") -> dict[str, Any]:
+        """Run one serialized turn against the coordinator ACP session with stall watchdog & active compaction."""
+        assert self.driver is not None
+        wd = self.policy.get("watchdog") if isinstance(self.policy.get("watchdog"), dict) else {}
+        max_retries = max(0, int(wd.get("stall_max_retries", 1) or 0))
+        wd_kwargs = self._watchdog_kwargs()
+
+        async with self._turn_lock:
+            if self.lifecycle is not None:
+                self.lifecycle.on_turn_start()
+            if self.policy.get("memory", {}).get("enabled", True):
+                set_turn_origin(self.driver.session_id, origin)
+            await self._emit({"type": "turn_start", "origin": origin, "text": text})
+            self._write_status_file()
+            try:
+                res: dict[str, Any] | None = None
+                for attempt in range(max_retries + 1):
+                    try:
+                        res = await self.driver.prompt(text, origin=origin, **wd_kwargs)
+                        break
+                    except ACPStallTimeoutError as exc:
+                        if exc.wedged:
+                            await self._emit(
+                                {
+                                    "type": "system_log",
+                                    "text": (
+                                        f"hansa: coordinator ACP process wedged after {exc.elapsed_sec:.0f}s "
+                                        "(did not respond to cancel); respawning clean ACP session..."
+                                    ),
+                                }
+                            )
+                            await self._respawn_coordinator_driver()
+                            raise
+                        if exc.tool_calls_started == 0 and attempt < max_retries:
+                            await self._emit(
+                                {
+                                    "type": "system_log",
+                                    "text": (
+                                        f"hansa: model stalled for {exc.elapsed_sec:.0f}s before any tool call "
+                                        f"(ctx {exc.context_used:,}); retrying once ({attempt + 1}/{max_retries})..."
+                                    ),
+                                }
+                            )
+                            continue
+                        raise
+                assert res is not None
+                await self._emit({"type": "turn_end", "origin": origin, "result": res})
+
+                # Host-driven active between-turn compaction (does not wait 60s for idle)
+                if self.lifecycle is not None and self.lifecycle.needs_working_compact(self.driver.context_used):
+                    await self._enforce_working_context_budget_unlocked()
+                return res
+            finally:
+                if self.lifecycle is not None:
+                    self.lifecycle.on_turn_end()
+                self._write_status_file()
+
+    async def _flush_memory_if_warranted(self) -> bool:
+        if not self.policy.get("memory", {}).get("enabled", True):
+            return False
+        if not self.policy.get("memory", {}).get("pre_compact_flush", True):
+            return False
+        if self.driver is None or not self.driver.session_id:
+            return False
+        min_score = float(self.policy.get("memory", {}).get("min_pre_compact_score", 1.0))
+        prompt = build_pre_compact_prompt(str(self.desk.root), self.driver.session_id, min_score=min_score)
+        if not prompt:
+            return False
+        await self._emit({"type": "system_log", "text": "hansa: flushing project-memory before compaction/clear..."})
+        await self.driver.prompt(prompt, origin="system", **self._watchdog_kwargs())
+        return True
+
+    async def _compact_only_unlocked(self) -> dict[str, Any]:
+        assert self.driver is not None
+        res = await self.driver.compact(**self._watchdog_kwargs())
+        if self.auto_approve is not None:
+            self.auto_approve.challenges.prune(
+                session_id=self.driver.session_id,
+                prefix_revision=self.driver.transcript.prefix_revision,
+                mode_revision=self.auto_approve._mode_revision,
+            )
+        await self._emit(
+            {
+                "type": "system_log",
+                "text": f"hansa: context compacted via /compact (now {self.driver.context_used:,} tokens)",
+            }
+        )
+        self._write_status_file()
+        return res
+
+    async def _compact_unlocked(self) -> dict[str, Any]:
+        await self._flush_memory_if_warranted()
+        return await self._compact_only_unlocked()
+
+    async def _enforce_working_context_budget_unlocked(self) -> None:
+        assert self.driver is not None and self.lifecycle is not None
+        before = self.driver.context_used
+        working_at = self.lifecycle.current_working_at()
+        hard_rotate = self.lifecycle.hard_rotate_tokens()
+        await self._emit(
+            {
+                "type": "system_log",
+                "text": (
+                    f"hansa: context reached {before:,} tokens (>= working limit {working_at:,}); "
+                    "running proactive memory flush + /compact..."
+                ),
+            }
+        )
+        flushed = False
+        try:
+            flushed = await self._flush_memory_if_warranted()
+        except Exception as exc:  # noqa: BLE001
+            await self._emit({"type": "system_log", "text": f"hansa: pre-compact memory flush skipped ({exc})"})
+
+        compact_failed = False
+        try:
+            await self._compact_only_unlocked()
+            self.lifecycle.tried_compact = True
+        except ACPStallTimeoutError as exc:
+            compact_failed = True
+            await self._emit({"type": "system_log", "text": f"hansa: proactive /compact stalled: {exc}"})
+            if exc.wedged:
+                await self._respawn_coordinator_driver()
+                return
+        except Exception as exc:  # noqa: BLE001
+            compact_failed = True
+            await self._emit({"type": "system_log", "text": f"hansa: proactive /compact failed: {exc}"})
+
+        after = self.driver.context_used
+        if hard_rotate > 0 and ((compact_failed and before >= hard_rotate) or (not compact_failed and after >= hard_rotate)):
+            await self._emit(
+                {
+                    "type": "system_log",
+                    "text": (
+                        f"hansa: context remains >= hard_rotate ({max(before, after):,} >= {hard_rotate:,}) "
+                        "after /compact; rotating to a fresh ACP session..."
+                    ),
+                }
+            )
+            await self._clear_session_unlocked(skip_memory_flush=flushed)
+
+    async def compact_with_memory_flush(self) -> dict[str, Any]:
+        """Flush vendored project-memory (if warranted), then run ACP /compact."""
+        assert self.driver is not None
+        async with self._turn_lock:
+            return await self._compact_unlocked()
+
+    def _hansa_status_snippet(self) -> str:
+        try:
+            hansa_bin = Path(__file__).resolve().parent.parent.parent / "bin" / "hansa"
+            r = subprocess.run(
+                [str(hansa_bin), "--desk", str(self.desk.root), "status"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=self.env,
+            )
+            return (r.stdout or "").strip()[:4000]
+        except Exception:
+            return ""
+
+    async def _clear_session_unlocked(self, *, skip_memory_flush: bool = False) -> None:
+        assert self.driver is not None
+        if not skip_memory_flush:
+            try:
+                await self._flush_memory_if_warranted()
+            except Exception as exc:  # noqa: BLE001
+                await self._emit({"type": "system_log", "text": f"hansa: pre-clear memory flush skipped ({exc})"})
+        await self.driver.close_session()
+        await self._open_coordinator_session()
+        if self.lifecycle is not None:
+            self.lifecycle.context_used = 0
+            self.lifecycle.tried_compact = False
+        if self.auto_approve is not None:
+            self.auto_approve.bump_mode_revision()
+        try:
+            plugin.record_clear(self.desk)
+        except Exception:
+            pass
+        snippet = self._hansa_status_snippet()
+        if snippet:
+            await self.driver.prompt(
+                f"[hansa] Fresh session after clear. Current desk status:\n\n{snippet}\n\nAcknowledge briefly and await instructions.",
+                origin="system",
+                **self._watchdog_kwargs(),
+            )
+        await self._emit({"type": "system_log", "text": "hansa: rotated to fresh ACP session and refreshed status"})
+        self._write_status_file()
+
+    async def clear_session_with_memory_flush(self) -> None:
+        """Flush vendored project-memory, rotate to fresh session/new, and inject hansa status."""
+        assert self.driver is not None
+        async with self._turn_lock:
+            await self._clear_session_unlocked()
+
+    async def switch_model(self, model: str) -> bool:
+        if self.driver is None:
+            return False
+        base, eff = split_antigravity_model_spec(model)
+        ok = await self.driver.set_config_if_supported("model", base)
+        if ok:
+            self.model = self.driver.current_model or base
+        if eff:
+            await self.driver.set_config_if_supported("thought_level", eff)
+            self.thought_level = self.driver.current_thought_level or eff
+        self._write_status_file()
+        return ok
+
+    async def switch_effort(self, effort: str) -> bool:
+        if self.driver is None:
+            return False
+        ok = await self.driver.set_config_if_supported("thought_level", effort)
+        if ok:
+            self.thought_level = self.driver.current_thought_level or effort
+        self._write_status_file()
+        return ok
+
+    def approve_challenge_once(self, identifier: str) -> bool:
+        if self.auto_approve is None:
+            return False
+        grant = self.auto_approve.challenges.approve_once(identifier)
+        self._write_status_file()
+        return grant is not None
+
+    async def cancel_turn(self) -> None:
+        if self.driver is not None:
+            await self.driver.cancel()
+
+    async def _inbox_delivery_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(0.5)
+                if self.inbox_bridge is None or self.inbox_bridge.empty():
+                    continue
+                if self._turn_lock.locked() or self._pending_permissions_count > 0:
+                    continue
+                if self.helper_broker is not None and self.helper_broker.active_runs:
+                    continue
+                batch: InboxMessage | None = self.inbox_bridge.coalesce_nowait()
+                if batch is None:
+                    continue
+                await self._emit({"type": "inbox_received", "text": batch.content})
+                try:
+                    await self.send_prompt(batch.content, origin="hansa_untrusted")
+                except Exception as exc:  # noqa: BLE001
+                    await self._emit({"type": "system_log", "text": f"hansa: inbox turn error: {exc}"})
+        except asyncio.CancelledError:
+            return
+
+    async def _status_heartbeat_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(15.0)
+                self._write_status_file()
+        except asyncio.CancelledError:
+            return
+
+    async def close(self) -> None:
+        self._closed = True
+        for task in (self._inbox_task, self._status_task):
+            if task is not None and not task.done():
+                task.cancel()
+        if self.lifecycle is not None:
+            self.lifecycle.close()
+        if self.driver is not None:
+            await self.driver.close()
+        if self.helper_broker is not None:
+            await self.helper_broker.close()
+        if self.classifier_backend is not None:
+            await self.classifier_backend.close()
+        if self.inbox_bridge is not None:
+            await self.inbox_bridge.close()
+        if self.rpc_server is not None:
+            await self.rpc_server.close()
+        try:
+            (self.desk.state_dir / COORDINATOR_STATUS_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+async def run_one_off(desk: Desk, prompt_text: str, *, provider_name: str = "", model: str = "", effort: str = "") -> int:
+    """Execute a single headless coordinator prompt (`hansa coordinator -p ...`) over Antigravity ACP."""
+    host = AntigravityCoordinatorHost(
+        desk,
+        provider_name=provider_name,
+        model_override=model,
+        effort_override=effort,
+        enable_notify_follower=False,
+    )
+    await host.start()
+    try:
+        res = await host.send_prompt(prompt_text, origin="principal")
+        sys.stdout.write(str(res.get("text") or "") + "\n")
+        sys.stdout.flush()
+        return 0
+    finally:
+        await host.close()

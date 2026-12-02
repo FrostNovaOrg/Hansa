@@ -1,0 +1,1018 @@
+"""Official agentclientprotocol/python-sdk (`acp`) driver for Antigravity (`agy acp`).
+
+Provides a reusable, strongly-typed `ACPProcessDriver` that works identically for:
+- The main Hansa Coordinator session (`mode="default"`, `mcp_servers`, `additional_directories`)
+- Isolated Pseudo-Subagent Helper sessions (`--process-per-session`, role systemPrompt append)
+- Zero-Key internal Auto-Approval Classifier sessions (tool-less, `HANSA_CLASSIFIER_BYPASS=1`)
+
+Maintains a live, reasoning-blind transcript ring buffer per session (principal requests,
+structured tool calls, complete Read results, and verification command outcomes — dropping
+assistant prose and thinking blocks) ready for AutoKimi-style approval evidence packaging.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from .. import __version__ as HANSA_VERSION
+
+try:
+    from acp import (
+        PROTOCOL_VERSION,
+        Client,
+        RequestError,
+        connect_to_agent,
+    )
+    from acp.schema import (
+        AgentMessageChunk,
+        AgentThoughtChunk,
+        AllowedOutcome,
+        AvailableCommandsUpdate,
+        ClientCapabilities,
+        ConfigOptionUpdate,
+        CreateElicitationResponse,
+        CurrentModeUpdate,
+        DeclineElicitationResponse,
+        DeniedOutcome,
+        EnvVariable,
+        Implementation,
+        McpServerStdio,
+        PermissionOption,
+        RequestPermissionResponse,
+        SessionInfoUpdate,
+        TextContentBlock,
+        ToolCallProgress,
+        ToolCallStart,
+        UsageUpdate,
+    )
+
+    _ACP_IMPORT_ERROR: Exception | None = None
+except Exception as _exc:  # noqa: BLE001
+    _ACP_IMPORT_ERROR = _exc
+    Client = object  # type: ignore[misc,assignment]
+
+
+@dataclass
+class PermissionPromptEvent:
+    session_id: str
+    role: str
+    tool_call_id: str
+    tool_name: str
+    args: dict[str, Any]
+    title: str
+    kind: str
+    options: list[dict[str, str]]
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class ToolCallRecord:
+    tool_call_id: str
+    name: str
+    args: dict[str, Any]
+    status: str = "in_progress"
+    output_text: str = ""
+    is_error: bool = False
+    complete_read: bool = False
+    timestamp: float = field(default_factory=time.time)
+
+
+@dataclass
+class TranscriptBuffer:
+    """Reasoning-blind session evidence buffer (never stores assistant prose or <thinking>)."""
+
+    principal_requests: list[str] = field(default_factory=list)
+    tool_calls: list[ToolCallRecord] = field(default_factory=list)
+    _by_id: dict[str, ToolCallRecord] = field(default_factory=dict)
+    prefix_revision: int = 0
+    max_requests: int = 32
+    max_tool_calls: int = 64
+
+    def record_principal_request(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        self.principal_requests.append(cleaned)
+        if len(self.principal_requests) > self.max_requests:
+            self.principal_requests = self.principal_requests[-self.max_requests :]
+
+    def bump_revision(self) -> int:
+        self.prefix_revision += 1
+        return self.prefix_revision
+
+    def record_tool_start(self, tool_call_id: str, name: str, args: dict[str, Any]) -> None:
+        if not tool_call_id:
+            return
+        low = (name or "").lower()
+        complete_read = (
+            low in ("read_file", "view_file", "read")
+            and "StartLine" not in args
+            and "EndLine" not in args
+            and "start_line" not in args
+            and "end_line" not in args
+            and "ByteOffset" not in args
+        )
+        rec = ToolCallRecord(
+            tool_call_id=tool_call_id,
+            name=name,
+            args=dict(args) if isinstance(args, dict) else {},
+            complete_read=complete_read,
+        )
+        self._by_id[tool_call_id] = rec
+        self.tool_calls.append(rec)
+        if len(self.tool_calls) > self.max_tool_calls:
+            dropped = self.tool_calls.pop(0)
+            self._by_id.pop(dropped.tool_call_id, None)
+
+    def record_tool_update(
+        self,
+        tool_call_id: str,
+        *,
+        status: str = "",
+        output_text: str = "",
+        is_error: bool = False,
+    ) -> None:
+        rec = self._by_id.get(tool_call_id)
+        if rec is None:
+            return
+        if status:
+            rec.status = status
+        if output_text:
+            rec.output_text = output_text[-16_000:]
+        if is_error or status == "failed":
+            rec.is_error = True
+
+
+def _extract_tool_output_text(raw_output: Any, content: Any) -> str:
+    if isinstance(raw_output, str):
+        return raw_output
+    if isinstance(raw_output, dict):
+        out = raw_output.get("output") or raw_output.get("text")
+        if isinstance(out, str):
+            return out
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                inner = item.get("content")
+                if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+                    parts.append(inner["text"])
+                elif isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+            else:
+                inner = getattr(item, "content", None)
+                txt = getattr(inner, "text", None) if inner is not None else getattr(item, "text", None)
+                if isinstance(txt, str):
+                    parts.append(txt)
+        if parts:
+            return "\n".join(parts)
+    return ""
+
+
+def _to_plain_dict(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump(by_alias=True, exclude_none=True)
+    return {}
+
+
+PermissionHandler = Callable[[PermissionPromptEvent], Awaitable[str | None]]
+EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+
+
+class ACPStallTimeoutError(TimeoutError):
+    """Raised when an ACP session stays silent waiting for the model past stall_abort_sec."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        elapsed_sec: float,
+        tool_calls_started: int,
+        context_used: int,
+        wedged: bool = False,
+        last_upstream_error: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.elapsed_sec = elapsed_sec
+        self.tool_calls_started = tool_calls_started
+        self.context_used = context_used
+        self.wedged = wedged
+        self.last_upstream_error = last_upstream_error
+
+
+class _TranscriptErrorTailer:
+    """Read-only incremental tailer surfacing hidden `agy acp` ERROR_MESSAGE entries."""
+
+    def __init__(self, home_dir: Path, session_id: str) -> None:
+        self.path = (
+            Path(home_dir)
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / session_id
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        self._offset: int = 0
+        try:
+            if self.path.is_file():
+                self._offset = self.path.stat().st_size
+        except OSError:
+            self._offset = 0
+
+    def poll_new_errors(self, max_bytes: int = 65_536) -> list[str]:
+        try:
+            if not self.path.is_file():
+                return []
+            size = self.path.stat().st_size
+            if size < self._offset:
+                self._offset = 0
+            if size <= self._offset:
+                return []
+            with open(self.path, "rb") as fh:
+                fh.seek(self._offset)
+                chunk = fh.read(max_bytes)
+        except OSError:
+            return []
+        if not chunk:
+            return []
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            return []
+        complete = chunk[: last_nl + 1]
+        self._offset += len(complete)
+        errors: list[str] = []
+        for raw_line in complete.decode("utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or "ERROR_MESSAGE" not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or rec.get("type") != "ERROR_MESSAGE":
+                continue
+            msg = (
+                rec.get("error")
+                or rec.get("message")
+                or rec.get("text")
+                or rec.get("content")
+                or ""
+            )
+            if isinstance(msg, dict):
+                msg = msg.get("message") or msg.get("text") or json.dumps(msg, ensure_ascii=False)
+            text = str(msg).strip()
+            if text:
+                errors.append(text[:300])
+        return errors
+
+
+class _HansaACPClient:
+    """ACP Client protocol implementation bridging SDK callbacks to ACPProcessDriver."""
+
+    def __init__(self, driver: "ACPProcessDriver") -> None:
+        self._driver = driver
+
+    async def request_permission(
+        self,
+        options: list[Any],
+        session_id: str,
+        tool_call: Any,
+        **kwargs: Any,
+    ) -> Any:
+        tc = _to_plain_dict(tool_call)
+        opts_plain: list[dict[str, str]] = []
+        for opt in options or []:
+            d = _to_plain_dict(opt)
+            opts_plain.append(
+                {
+                    "optionId": str(d.get("optionId") or d.get("option_id") or ""),
+                    "name": str(d.get("name") or ""),
+                    "kind": str(d.get("kind") or ""),
+                }
+            )
+        raw_input = tc.get("rawInput") or tc.get("args") or {}
+        if not isinstance(raw_input, dict):
+            raw_input = {}
+        tool_name = str(tc.get("name") or tc.get("title") or "")
+        # Also pull tool name from live buffer if tool_call update omitted it
+        tc_id = str(tc.get("toolCallId") or tc.get("tool_call_id") or "")
+        if not tool_name and tc_id in self._driver.transcript._by_id:
+            tool_name = self._driver.transcript._by_id[tc_id].name
+
+        ev = PermissionPromptEvent(
+            session_id=session_id,
+            role=self._driver.role,
+            tool_call_id=tc_id,
+            tool_name=tool_name,
+            args=raw_input,
+            title=str(tc.get("title") or tool_name),
+            kind=str(tc.get("kind") or "other"),
+            options=opts_plain,
+        )
+        chosen_option_id = await self._driver._handle_permission_request(ev)
+        if chosen_option_id:
+            return RequestPermissionResponse(outcome=AllowedOutcome(option_id=chosen_option_id))
+        # Prefer explicit reject option if advertised, else cancelled outcome
+        reject_id = next(
+            (o["optionId"] for o in opts_plain if "reject" in o["kind"] or o["optionId"] == "deny"),
+            "",
+        )
+        if reject_id:
+            return RequestPermissionResponse(outcome=AllowedOutcome(option_id=reject_id))
+        return RequestPermissionResponse(outcome=DeniedOutcome())
+
+    async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+        await self._driver._handle_session_update(session_id, update)
+
+    async def create_elicitation(self, message: str, mode: Any, **kwargs: Any) -> Any:
+        return DeclineElicitationResponse(action="decline")
+
+    async def complete_elicitation(self, elicitation_id: str, **kwargs: Any) -> None:
+        return None
+
+    async def read_text_file(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("fs/read_text_file")
+
+    async def write_text_file(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("fs/write_text_file")
+
+    async def create_terminal(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("terminal/create")
+
+    async def terminal_output(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("terminal/output")
+
+    async def release_terminal(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("terminal/release")
+
+    async def wait_for_terminal_exit(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("terminal/wait_for_exit")
+
+    async def kill_terminal(self, *args: Any, **kwargs: Any) -> Any:
+        raise RequestError.method_not_found("terminal/kill")
+
+
+class ACPProcessDriver:
+    """Manages one `agy acp` subprocess + ACP connection + active session state."""
+
+    def __init__(
+        self,
+        *,
+        command: list[str],
+        cwd: Path,
+        env: dict[str, str] | None = None,
+        role: str = "coordinator",
+        client_name: str = "hansa-acp-host",
+        on_event: EventCallback | None = None,
+        on_permission: PermissionHandler | None = None,
+        transcript_home: Path | None = None,
+        pause_watchdog_fn: Callable[[], bool] | None = None,
+    ) -> None:
+        if _ACP_IMPORT_ERROR is not None:
+            raise RuntimeError(
+                f"agent-client-protocol package is required for Antigravity ACP coordinator ({_ACP_IMPORT_ERROR}); "
+                "install with: pip install agent-client-protocol"
+            )
+        self.command = list(command)
+        self.cwd = Path(cwd)
+        self.env = env
+        self.role = role
+        self.client_name = client_name
+        self._on_event = on_event
+        self._on_permission = on_permission
+        self._transcript_home = Path(transcript_home) if transcript_home is not None else None
+        self._pause_watchdog_fn = pause_watchdog_fn
+
+        self._proc: asyncio.subprocess.Process | None = None
+        self._conn: Any = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self.stderr_tail: list[str] = []
+
+        self.initialized: bool = False
+        self.agent_info: dict[str, Any] = {}
+        self.agent_capabilities: dict[str, Any] = {}
+        self.session_id: str = ""
+        self.config_options: list[dict[str, Any]] = []
+        self.available_commands: list[dict[str, Any]] = []
+        self.current_model: str = ""
+        self.current_thought_level: str = ""
+        self.current_mode: str = "default"
+        self.context_used: int = 0
+        self.context_size: int = 1_048_576
+        self.turn_origin: str = "principal"
+        self.transcript = TranscriptBuffer()
+
+        self._text_chunks: list[str] = []
+        self._tool_calls_this_turn: int = 0
+        self._max_tool_calls_turn: int | None = None
+        self._cancelled_for_max_turns: bool = False
+        self._in_flight_tool_calls: set[str] = set()
+        self._waiting_permission: bool = False
+        self._model_wait_since_mono: float | None = None
+        self._error_tailer: _TranscriptErrorTailer | None = None
+        self.is_stalled: bool = False
+        self.stall_elapsed_sec: float = 0.0
+        self.last_upstream_error: str = ""
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    async def start(self) -> dict[str, Any]:
+        """Spawn the `agy acp` subprocess and perform ACP `initialize` handshake."""
+        self._proc = await asyncio.create_subprocess_exec(
+            *self.command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(self.cwd),
+            env=self.env,
+            limit=50 * 1024 * 1024,
+        )
+        assert self._proc.stdin is not None and self._proc.stdout is not None and self._proc.stderr is not None
+        try:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
+            client = _HansaACPClient(self)
+            self._conn = connect_to_agent(client, self._proc.stdin, self._proc.stdout)
+            init_resp = await self._conn.initialize(
+                protocol_version=PROTOCOL_VERSION,
+                client_capabilities=ClientCapabilities(),
+                client_info=Implementation(name=self.client_name, version=HANSA_VERSION),
+            )
+            self.initialized = True
+        except BaseException:
+            await self.close()
+            raise
+        dumped = _to_plain_dict(init_resp)
+        self.agent_info = dumped.get("agentInfo") or {}
+        self.agent_capabilities = dumped.get("agentCapabilities") or {}
+        return dumped
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    self.stderr_tail.append(text)
+                    if len(self.stderr_tail) > 50:
+                        self.stderr_tail = self.stderr_tail[-50:]
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    async def new_session(
+        self,
+        *,
+        cwd: Path | None = None,
+        additional_directories: list[str] | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        system_prompt_append: str = "",
+        model: str = "",
+        thought_level: str = "",
+        lock_mode: str = "default",
+    ) -> dict[str, Any]:
+        """Create a fresh ACP session, lock mode='default', and set model/thought_level."""
+        assert self._conn is not None
+        mcp_objs: list[Any] = []
+        for srv in mcp_servers or []:
+            env_vars = [
+                EnvVariable(name=str(k), value=str(v))
+                for k, v in (srv.get("env") or {}).items()
+            ] if isinstance(srv.get("env"), dict) else []
+            mcp_objs.append(
+                McpServerStdio(
+                    name=str(srv["name"]),
+                    command=str(srv["command"]),
+                    args=[str(a) for a in (srv.get("args") or [])],
+                    env=env_vars,
+                )
+            )
+        extra_meta: dict[str, Any] = {}
+        if system_prompt_append:
+            extra_meta["antigravity"] = {"systemPrompt": {"append": system_prompt_append}}
+
+        resp = await self._conn.new_session(
+            cwd=str(cwd or self.cwd),
+            additional_directories=additional_directories or None,
+            mcp_servers=mcp_objs,
+            **extra_meta,
+        )
+        dumped = _to_plain_dict(resp)
+        self.session_id = str(dumped.get("sessionId") or "")
+        self.transcript = TranscriptBuffer()
+        self.context_used = 0
+        self.is_stalled = False
+        self.stall_elapsed_sec = 0.0
+        self.last_upstream_error = ""
+        self._error_tailer = (
+            _TranscriptErrorTailer(self._transcript_home, self.session_id)
+            if self._transcript_home is not None and self.session_id
+            else None
+        )
+        self._ingest_config_options(dumped.get("configOptions") or [])
+
+        # Always lock execution mode to `default` unless explicitly overridden.
+        if lock_mode:
+            await self.set_config_if_supported("mode", lock_mode)
+        if model:
+            await self.set_config_if_supported("model", model)
+        if thought_level:
+            await self.set_config_if_supported("thought_level", thought_level)
+        return dumped
+
+    def _ingest_config_options(self, options: list[dict[str, Any]]) -> None:
+        if not options:
+            return
+        self.config_options = list(options)
+        for opt in options:
+            oid = str(opt.get("id") or "")
+            val = str(opt.get("currentValue") or "")
+            if oid == "model" and val:
+                self.current_model = val
+            elif oid in ("thought_level", "thinking_level") and val:
+                self.current_thought_level = val
+            elif oid == "mode" and val:
+                self.current_mode = val
+
+    def _allowed_values(self, config_id: str) -> list[str]:
+        for opt in self.config_options:
+            if str(opt.get("id") or "") == config_id or str(opt.get("category") or "") == config_id:
+                return [str(o.get("value") or "") for o in (opt.get("options") or []) if o.get("value")]
+        return []
+
+    async def set_config_if_supported(self, config_id: str, value: str) -> bool:
+        """Set an ACP config option if advertised; gracefully resolves exact option ID."""
+        if not self._conn or not self.session_id or not value:
+            return False
+        resolved_id = config_id
+        for opt in self.config_options:
+            oid = str(opt.get("id") or "")
+            cat = str(opt.get("category") or "")
+            if oid == config_id or cat == config_id:
+                resolved_id = oid
+                allowed = [str(o.get("value") or "") for o in (opt.get("options") or [])]
+                if allowed and value not in allowed:
+                    return False
+                break
+        try:
+            resp = await asyncio.wait_for(
+                self._conn.set_config_option(
+                    config_id=resolved_id,
+                    session_id=self.session_id,
+                    value=value,
+                ),
+                timeout=10.0,
+            )
+            dumped = _to_plain_dict(resp)
+            self._ingest_config_options(dumped.get("configOptions") or [])
+            return True
+        except Exception:
+            return False
+
+    def _touch_model_activity(self) -> None:
+        self.is_stalled = False
+        self.stall_elapsed_sec = 0.0
+        if not self._in_flight_tool_calls and not self._waiting_permission:
+            self._model_wait_since_mono = time.monotonic()
+
+    def _is_watchdog_paused(self) -> bool:
+        if self._waiting_permission or self._in_flight_tool_calls:
+            return True
+        if self._pause_watchdog_fn is not None:
+            try:
+                return bool(self._pause_watchdog_fn())
+            except Exception:
+                return False
+        return False
+
+    async def prompt(
+        self,
+        text: str,
+        *,
+        origin: str = "principal",
+        max_tool_calls: int | None = None,
+        stall_warn_sec: float = 0.0,
+        stall_repeat_sec: float = 30.0,
+        stall_abort_sec: float = 0.0,
+        inspect_transcript_errors: bool = False,
+        cancel_grace_sec: float = 10.0,
+        watchdog_poll_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Send one prompt turn and collect streamed reply text + usage summary.
+
+        When `stall_warn_sec` / `stall_abort_sec` / `inspect_transcript_errors` are enabled,
+        a background model-wait watchdog monitors silent gaps ONLY while waiting for the model
+        (pausing during active tool calls, helper runs, or human permission prompts).
+        """
+        assert self._conn is not None and self.session_id
+        self.turn_origin = origin
+        if origin == "principal":
+            self.transcript.record_principal_request(text)
+        self._text_chunks = []
+        self._tool_calls_this_turn = 0
+        self._max_tool_calls_turn = max_tool_calls
+        self._cancelled_for_max_turns = False
+        self._in_flight_tool_calls.clear()
+        self.is_stalled = False
+        self.stall_elapsed_sec = 0.0
+        self._model_wait_since_mono = time.monotonic()
+
+        prompt_task: asyncio.Task[Any] = asyncio.create_task(
+            self._conn.prompt(
+                session_id=self.session_id,
+                prompt=[TextContentBlock(text=text)],
+            )
+        )
+
+        use_watchdog = (
+            stall_warn_sec > 0.0
+            or stall_abort_sec > 0.0
+            or (inspect_transcript_errors and self._error_tailer is not None)
+        )
+        watchdog_task: asyncio.Task[dict[str, Any] | None] | None = None
+        if use_watchdog:
+            positive_bounds = [x for x in (stall_warn_sec, stall_abort_sec) if x > 0.0]
+            if watchdog_poll_sec is not None:
+                poll_interval = max(0.02, float(watchdog_poll_sec))
+            elif positive_bounds:
+                poll_interval = min(5.0, max(0.05, min(positive_bounds) / 4.0))
+            else:
+                poll_interval = 5.0
+            err_tail_delay = min(15.0, stall_warn_sec if stall_warn_sec > 0.0 else 15.0)
+            repeat_sec = max(0.1, float(stall_repeat_sec))
+
+            async def _run_watchdog() -> dict[str, Any] | None:
+                last_warn_mono = 0.0
+                while not prompt_task.done():
+                    await asyncio.sleep(poll_interval)
+                    if prompt_task.done():
+                        return None
+                    if self._is_watchdog_paused():
+                        self._model_wait_since_mono = None
+                        self.is_stalled = False
+                        self.stall_elapsed_sec = 0.0
+                        continue
+                    now = time.monotonic()
+                    if self._model_wait_since_mono is None:
+                        self._model_wait_since_mono = now
+                        continue
+                    elapsed = now - self._model_wait_since_mono
+                    if inspect_transcript_errors and self._error_tailer is not None and elapsed >= err_tail_delay:
+                        for err_msg in self._error_tailer.poll_new_errors():
+                            self.last_upstream_error = err_msg
+                            await self._emit(
+                                {
+                                    "type": "upstream_error",
+                                    "role": self.role,
+                                    "session_id": self.session_id,
+                                    "message": err_msg,
+                                    "elapsed_sec": round(elapsed, 1),
+                                    "context_used": self.context_used,
+                                }
+                            )
+                    if stall_abort_sec > 0.0 and elapsed >= stall_abort_sec:
+                        self.is_stalled = True
+                        self.stall_elapsed_sec = elapsed
+                        await self._emit(
+                            {
+                                "type": "stall_timeout",
+                                "role": self.role,
+                                "session_id": self.session_id,
+                                "elapsed_sec": round(elapsed, 1),
+                                "context_used": self.context_used,
+                                "tool_calls_started": self._tool_calls_this_turn,
+                                "last_upstream_error": self.last_upstream_error,
+                            }
+                        )
+                        await self.cancel()
+                        return {
+                            "elapsed_sec": elapsed,
+                            "tool_calls_started": self._tool_calls_this_turn,
+                            "context_used": self.context_used,
+                            "last_upstream_error": self.last_upstream_error,
+                        }
+                    if stall_warn_sec > 0.0 and elapsed >= stall_warn_sec:
+                        self.is_stalled = True
+                        self.stall_elapsed_sec = elapsed
+                        if last_warn_mono <= 0.0 or (now - last_warn_mono) >= repeat_sec:
+                            last_warn_mono = now
+                            await self._emit(
+                                {
+                                    "type": "stall_warning",
+                                    "role": self.role,
+                                    "session_id": self.session_id,
+                                    "elapsed_sec": round(elapsed, 1),
+                                    "context_used": self.context_used,
+                                    "phase": "waiting_for_model",
+                                    "last_upstream_error": self.last_upstream_error,
+                                }
+                            )
+                return None
+
+            watchdog_task = asyncio.create_task(_run_watchdog())
+
+        try:
+            if watchdog_task is None:
+                resp = await prompt_task
+            else:
+                done, _ = await asyncio.wait(
+                    {prompt_task, watchdog_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if prompt_task in done:
+                    resp = prompt_task.result()
+                else:
+                    abort_info = watchdog_task.result()
+                    if abort_info is None:
+                        resp = await prompt_task
+                    else:
+                        wedged = False
+                        try:
+                            await asyncio.wait_for(asyncio.shield(prompt_task), timeout=max(0.1, cancel_grace_sec))
+                        except asyncio.TimeoutError:
+                            wedged = True
+                            prompt_task.cancel()
+                            try:
+                                await prompt_task
+                            except BaseException:
+                                pass
+                        except BaseException:
+                            pass
+                        elapsed = float(abort_info["elapsed_sec"])
+                        tc_n = int(abort_info["tool_calls_started"])
+                        ctx_u = int(abort_info["context_used"])
+                        last_err = str(abort_info.get("last_upstream_error") or "")
+                        detail = f" (upstream: {last_err})" if last_err else ""
+                        raise ACPStallTimeoutError(
+                            f"Antigravity ACP {self.role} stalled waiting for model after {elapsed:.1f}s "
+                            f"(context={ctx_u:,} tokens, tool_calls={tc_n}){detail}",
+                            elapsed_sec=elapsed,
+                            tool_calls_started=tc_n,
+                            context_used=ctx_u,
+                            wedged=wedged,
+                            last_upstream_error=last_err,
+                        )
+        finally:
+            if watchdog_task is not None:
+                if not watchdog_task.done():
+                    watchdog_task.cancel()
+                try:
+                    await watchdog_task
+                except BaseException:
+                    pass
+            if not prompt_task.done():
+                prompt_task.cancel()
+                try:
+                    await prompt_task
+                except BaseException:
+                    pass
+            self._in_flight_tool_calls.clear()
+            self._model_wait_since_mono = None
+            self.is_stalled = False
+            self.stall_elapsed_sec = 0.0
+
+        dumped = _to_plain_dict(resp)
+        return {
+            "text": "".join(self._text_chunks),
+            "stop_reason": str(dumped.get("stopReason") or ""),
+            "usage": dumped.get("usage") or {},
+            "tool_calls_count": self._tool_calls_this_turn,
+            "hit_max_turns": self._cancelled_for_max_turns,
+            "session_id": self.session_id,
+            "model": self.current_model,
+            "thought_level": self.current_thought_level,
+        }
+
+    async def compact(
+        self,
+        *,
+        stall_warn_sec: float = 0.0,
+        stall_repeat_sec: float = 30.0,
+        stall_abort_sec: float = 0.0,
+        inspect_transcript_errors: bool = False,
+    ) -> dict[str, Any]:
+        """Trigger Antigravity's native /compact over ACP and bump transcript prefix revision."""
+        res = await self.prompt(
+            "/compact",
+            origin="system",
+            stall_warn_sec=stall_warn_sec,
+            stall_repeat_sec=stall_repeat_sec,
+            stall_abort_sec=stall_abort_sec,
+            inspect_transcript_errors=inspect_transcript_errors,
+        )
+        self.transcript.bump_revision()
+        return res
+
+    async def cancel(self) -> None:
+        if self._conn and self.session_id:
+            try:
+                await asyncio.wait_for(self._conn.cancel(session_id=self.session_id), timeout=3.0)
+            except Exception:
+                pass
+
+    async def close_session(self, *, timeout: float = 1.5) -> None:
+        if self._conn and self.session_id:
+            sid = self.session_id
+            self.session_id = ""
+            try:
+                await asyncio.wait_for(self._conn.close_session(session_id=sid), timeout=max(0.1, timeout))
+            except Exception:
+                pass
+
+    async def close(self, *, terminate_timeout: float = 5.0, skip_close_session: bool = False) -> None:
+        if not skip_close_session:
+            await self.close_session(timeout=min(1.5, max(0.2, terminate_timeout)))
+        else:
+            self.session_id = ""
+        if self._conn is not None:
+            try:
+                await asyncio.wait_for(self._conn.close(), timeout=min(1.5, max(0.2, terminate_timeout)))
+            except Exception:
+                pass
+            self._conn = None
+        if self._proc is not None:
+            if self._proc.stdin is not None and not self._proc.stdin.is_closing():
+                try:
+                    self._proc.stdin.close()
+                except Exception:
+                    pass
+            if self._proc.returncode is None:
+                self._proc.terminate()
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=max(0.2, terminate_timeout))
+                except asyncio.TimeoutError:
+                    self._proc.kill()
+                    await self._proc.wait()
+            transport = getattr(self._proc, "_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+            self._proc = None
+        if self._stderr_task is not None:
+            if not self._stderr_task.done():
+                self._stderr_task.cancel()
+            try:
+                await self._stderr_task
+            except BaseException:
+                pass
+            self._stderr_task = None
+
+    async def _emit(self, event: dict[str, Any]) -> None:
+        if self._on_event is None:
+            return
+        res = self._on_event(event)
+        if asyncio.iscoroutine(res):
+            await res
+
+    async def _handle_permission_request(self, ev: PermissionPromptEvent) -> str | None:
+        self._waiting_permission = True
+        self._model_wait_since_mono = None
+        self.is_stalled = False
+        self.stall_elapsed_sec = 0.0
+        try:
+            if self._on_permission is not None:
+                return await self._on_permission(ev)
+            # Default fail-safe: reject if no handler is registered
+            return None
+        finally:
+            self._waiting_permission = False
+            if not self._in_flight_tool_calls:
+                self._model_wait_since_mono = time.monotonic()
+
+    async def _handle_session_update(self, session_id: str, update: Any) -> None:
+        dumped = _to_plain_dict(update)
+        kind = str(dumped.get("sessionUpdate") or "")
+        if kind == "agent_message_chunk" or isinstance(update, AgentMessageChunk):
+            self._touch_model_activity()
+            content = dumped.get("content") or {}
+            txt = str(content.get("text") or "")
+            if txt:
+                self._text_chunks.append(txt)
+                await self._emit({"type": "text_chunk", "session_id": session_id, "role": self.role, "text": txt})
+            return
+
+        if kind == "agent_thought_chunk" or isinstance(update, AgentThoughtChunk):
+            self._touch_model_activity()
+            content = dumped.get("content") or {}
+            txt = str(content.get("text") or "")
+            if txt:
+                await self._emit({"type": "thought_chunk", "session_id": session_id, "role": self.role, "text": txt})
+            return
+
+        if kind == "usage_update" or isinstance(update, UsageUpdate):
+            self._touch_model_activity()
+            used = int(dumped.get("used") or 0)
+            size = int(dumped.get("size") or self.context_size)
+            self.context_used = used
+            if size > 0:
+                self.context_size = size
+            await self._emit(
+                {"type": "usage_update", "session_id": session_id, "role": self.role, "used": used, "size": size}
+            )
+            return
+
+        if kind == "config_option_update" or isinstance(update, ConfigOptionUpdate):
+            self._ingest_config_options(dumped.get("configOptions") or [])
+            await self._emit(
+                {
+                    "type": "config_update",
+                    "session_id": session_id,
+                    "role": self.role,
+                    "model": self.current_model,
+                    "thought_level": self.current_thought_level,
+                    "mode": self.current_mode,
+                }
+            )
+            return
+
+        if kind == "available_commands_update" or isinstance(update, AvailableCommandsUpdate):
+            self.available_commands = list(dumped.get("availableCommands") or [])
+            return
+
+        if kind == "tool_call" or isinstance(update, ToolCallStart):
+            tc_id = str(dumped.get("toolCallId") or "")
+            name = str(dumped.get("name") or dumped.get("title") or "")
+            args = dumped.get("rawInput") or dumped.get("args") or {}
+            if not isinstance(args, dict):
+                args = {}
+            status = str(dumped.get("status") or "in_progress")
+            self.transcript.record_tool_start(tc_id, name, args)
+            self._tool_calls_this_turn += 1
+            if status not in ("completed", "failed", "cancelled"):
+                self._in_flight_tool_calls.add(tc_id or f"anon-{self._tool_calls_this_turn}")
+                self._model_wait_since_mono = None
+                self.is_stalled = False
+                self.stall_elapsed_sec = 0.0
+            await self._emit(
+                {
+                    "type": "tool_call",
+                    "session_id": session_id,
+                    "role": self.role,
+                    "tool_call_id": tc_id,
+                    "name": name,
+                    "title": str(dumped.get("title") or name),
+                    "args": args,
+                    "status": status,
+                }
+            )
+            if (
+                self._max_tool_calls_turn is not None
+                and self._tool_calls_this_turn > self._max_tool_calls_turn
+                and not self._cancelled_for_max_turns
+            ):
+                self._cancelled_for_max_turns = True
+                asyncio.create_task(self.cancel())
+            return
+
+        if kind == "tool_call_update" or isinstance(update, ToolCallProgress):
+            tc_id = str(dumped.get("toolCallId") or "")
+            status = str(dumped.get("status") or "")
+            out_text = _extract_tool_output_text(dumped.get("rawOutput"), dumped.get("content"))
+            self.transcript.record_tool_update(
+                tc_id,
+                status=status,
+                output_text=out_text,
+                is_error=(status == "failed"),
+            )
+            if status in ("completed", "failed", "cancelled"):
+                self._in_flight_tool_calls.discard(tc_id)
+                if not self._in_flight_tool_calls and not self._waiting_permission:
+                    self._model_wait_since_mono = time.monotonic()
+            await self._emit(
+                {
+                    "type": "tool_call_update",
+                    "session_id": session_id,
+                    "role": self.role,
+                    "tool_call_id": tc_id,
+                    "name": str(dumped.get("name") or ""),
+                    "title": str(dumped.get("title") or ""),
+                    "status": status,
+                    "output_preview": out_text[:400],
+                }
+            )
+            return
+
+        if kind == "session_info_update" or isinstance(update, SessionInfoUpdate):
+            await self._emit(
+                {
+                    "type": "session_info",
+                    "session_id": session_id,
+                    "role": self.role,
+                    "title": str(dumped.get("title") or ""),
+                }
+            )

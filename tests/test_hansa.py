@@ -18952,6 +18952,12 @@ from tests.test_page import PageTest  # noqa: E402 - the page, split out of Desk
 from tests.test_page import ForwardedDeskRequestTest  # noqa: E402 - forwarding requests between desk pages
 from tests.test_page import PageChineseWordsTest  # noqa: E402 - the page's Chinese words, read from the file
 from tests.test_antigravity_page import AntigravityPageTest  # noqa: E402 - kind antigravity on the page and in messages
+from tests.test_project_memory import VendoredMemoryTest  # noqa: E402 - vendored project-memory with readonly/untrusted guards
+from tests.test_coord_antigravity import CoordAntigravityTest  # noqa: E402 - Antigravity ACP coordinator desk prep and policy
+from tests.test_acp_host import ACPHostCoreTest  # noqa: E402 - Python ACP Host core (hook_shim, hook_rpc, inbox, lifecycle, driver)
+from tests.test_auto_approve import AutoApproveDeterministicTest  # noqa: E402 - three-tier auto-approval deterministic & mock tests
+from tests.test_helper_broker import HelperBrokerTest  # noqa: E402 - pseudo-subagent HelperBroker and helper_mcp
+from tests.test_antigravity_e2e import AntigravityE2ETest  # noqa: E402 - Antigravity ACP coordinator end-to-end & cost attribution
 from tests.test_notify import NotifyTest  # noqa: E402 - the coordinator's session, notifying and posts, split out of DeskTest
 from tests.bench.test_1 import BenchChannelTest  # noqa: E402 - local bench queue, no VM
 from tests.bench.test_2 import BenchSnapshotTest  # noqa: E402 - local admission snapshots, no VM

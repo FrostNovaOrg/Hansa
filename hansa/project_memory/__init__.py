@@ -1,0 +1,43 @@
+"""Vendored project-memory engine for Hansa Antigravity coordinator and helpers.
+
+Pure Python stdlib, single-project isolated L1 (index.md) + L2 (episodes JSONL + SQLite FTS5)
+with hot-cache Stop checkpointing, readonly helper mode, and Pre-Compact / Pre-Clear flushing.
+"""
+from __future__ import annotations
+
+from .project import DEFAULT_CONFIG, ProjectContext, get_data_root, load_config, resolve_project
+from .prompts import build_checkpoint_reason, build_session_start_context
+from .store import apply_checkpoint, index_stats, read_index, redact_text, search_memory
+from .trigger import (
+    build_pre_compact_prompt,
+    evaluate_stop,
+    get_active_conversation,
+    load_runtime_state,
+    prune_stale_runtime,
+    record_active_conversation,
+    record_tool_use,
+    set_turn_origin,
+)
+
+__all__ = [
+    "DEFAULT_CONFIG",
+    "ProjectContext",
+    "apply_checkpoint",
+    "build_checkpoint_reason",
+    "build_pre_compact_prompt",
+    "build_session_start_context",
+    "evaluate_stop",
+    "get_active_conversation",
+    "get_data_root",
+    "index_stats",
+    "load_config",
+    "load_runtime_state",
+    "prune_stale_runtime",
+    "read_index",
+    "record_active_conversation",
+    "record_tool_use",
+    "redact_text",
+    "resolve_project",
+    "search_memory",
+    "set_turn_origin",
+]

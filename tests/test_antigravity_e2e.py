@@ -1,0 +1,409 @@
+"""End-to-end integration tests for AntigravityCoordinatorHost, cost attribution, CLI prep, and TUI slash commands."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import sys
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from hansa import cli, cost  # noqa: E402
+from hansa.acp_host import runtime, tui  # noqa: E402
+from hansa.desk import write_json  # noqa: E402
+from tests.desk_case import DeskCase  # noqa: E402
+from tests.kit import setUpModule  # noqa: E402,F401
+
+MOCK_COORD_ACP = """
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+sid_counter = 0
+model = "gemini-4-neon"
+thought = "high"
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "MockAgy", "version": "1.5.19"}}})
+    elif method == "session/new":
+        sid_counter += 1
+        send({
+            "jsonrpc": "2.0", "id": req_id,
+            "result": {
+                "sessionId": f"coord-sess-{sid_counter}",
+                "configOptions": [
+                    {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+                     "options": [{"value": "gemini-4-neon", "name": "Neon"}, {"value": "gemini-4-hydrogen", "name": "Hydrogen"}]},
+                    {"id": "thought_level", "name": "T", "category": "thought_level", "type": "select", "currentValue": thought,
+                     "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}]},
+                    {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+                     "options": [{"value": "default", "name": "Default"}]},
+                ],
+            },
+        })
+    elif method == "session/set_config_option":
+        cid = msg["params"]["configId"]
+        val = msg["params"]["value"]
+        if cid == "model":
+            model = val
+        elif cid == "thought_level":
+            thought = val
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [
+            {"id": cid, "name": cid, "category": cid, "type": "select", "currentValue": val, "options": [{"value": val, "name": val}]}
+        ]}})
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        txt = msg["params"]["prompt"][0]["text"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"ACK:{txt[:60]}"}}
+        }})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1000, "outputTokens": 100, "cachedReadTokens": 500, "thoughtTokens": 50, "totalTokens": 1650},
+        }})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
+"""
+
+
+class MockClassifier:
+    async def evaluate(self, stage: str, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
+        return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok"}), "mock-cls", 0.0002
+
+    async def close(self) -> None:
+        return None
+
+
+class AntigravityE2ETest(DeskCase):
+    def _configure_ag_coordinator(self) -> None:
+        s = self.desk.settings()
+        ag_bin = self.tmp / "tools" / "agy"
+        ag_bin.parent.mkdir(parents=True, exist_ok=True)
+        ag_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ag_bin.chmod(0o755)
+        ag_home = self.tmp / "ag-home"
+        ag_home.mkdir(exist_ok=True)
+        s["providers"]["ag"] = {
+            "kind": "antigravity",
+            "model": "gemini-4-neon-high",
+            "effort": "",
+            "antigravity_path": str(ag_bin),
+            "antigravity_home": str(ag_home),
+        }
+        s["coordinator"] = {"provider": "ag", "model": "gemini-4-neon", "effort": "high"}
+        s["prices"]["gemini-4-neon"] = {"in": 2.0, "out": 12.0}
+        s["prices"]["gemini-4-hydrogen"] = {"in": 0.5, "out": 2.0}
+        self.assertEqual(self.desk.save_settings(s), [])
+
+    def test_cli_coordinator_desk_allows_antigravity(self) -> None:
+        self._configure_ag_coordinator()
+        plan = cli.coordinator_desk(self.desk, os.getuid(), talk=False)
+        self.assertEqual(plan["coordinator_kind"], "antigravity")
+        self.assertEqual(plan["provider"], "ag")
+        self.assertEqual(plan["model"], "gemini-4-neon")
+
+    def test_full_runtime_inbox_slash_commands_and_cost_attribution(self) -> None:
+        self._configure_ag_coordinator()
+        mock_acp = self.tmp / "mock_coord_acp.py"
+        mock_acp.write_text(MOCK_COORD_ACP, encoding="utf-8")
+
+        async def run() -> None:
+            events: list[dict] = []
+            host = runtime.AntigravityCoordinatorHost(
+                self.desk,
+                on_event=lambda ev: events.append(ev),
+                classifier_backend=MockClassifier(),
+                agy_command_override=[sys.executable, str(mock_acp)],
+                enable_notify_follower=False,
+            )
+            snap = await host.start()
+            try:
+                self.assertEqual(snap["session_id"], "coord-sess-1")
+                self.assertEqual(snap["model"], "gemini-4-neon")
+                self.assertTrue((self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE).is_file())
+                self.assertTrue((self.desk.state_dir / runtime.ANTIGRAVITY_SESSIONS_FILE).is_file())
+
+                # 1. Principal turn
+                r1 = await host.send_prompt("Check desk status", origin="principal")
+                self.assertIn("ACK:Check desk status", r1["text"])
+
+                # 2. Deliver an automated [hansa] inbox notification over the Unix socket
+                line = json.dumps({"type": "user", "message": {"role": "user", "content": "[hansa] desk test: t0001 done"}}) + "\n"
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.connect(str(host.inbox_socket))
+                    sock.sendall(line.encode("utf-8"))
+                # Wait up to 3s for idle inbox loop to pick up and deliver
+                deadline = time.time() + 3.0
+                while time.time() < deadline and not any(e.get("type") == "inbox_received" for e in events):
+                    await asyncio.sleep(0.1)
+                self.assertTrue(any(e.get("type") == "inbox_received" for e in events))
+
+                # 3. TUI slash commands: /model, /effort, /compact, /clear, /status
+                logs: list[str] = []
+                await tui._handle_slash_command(host, "/model gemini-4-hydrogen", logs.append)
+                self.assertEqual(host.model, "gemini-4-hydrogen")
+                await tui._handle_slash_command(host, "/effort low", logs.append)
+                self.assertEqual(host.thought_level, "low")
+                await tui._handle_slash_command(host, "/compact", logs.append)
+                await tui._handle_slash_command(host, "/clear", logs.append)
+                self.assertEqual(host.driver.session_id, "coord-sess-2")
+                status_str = tui._format_status_line(self.desk, host.status_snapshot())
+                self.assertIn("hansa-acp", status_str)
+                self.assertIn("gemini-4-hydrogen", status_str)
+            finally:
+                await host.close()
+
+        asyncio.run(run())
+
+        # 4. Verify hansa/cost.py aggregates Antigravity transcript + helper + classifier spend
+        fake_home = self.tmp / "fake-home"
+        tdir = fake_home / ".gemini" / "antigravity-cli" / "brain" / "coord-sess-1" / ".system_generated" / "logs"
+        tdir.mkdir(parents=True)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        (tdir / "transcript.jsonl").write_text(
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "model": "gemini-4-neon",
+                "input_tokens": 10000,
+                "cache_read_tokens": 50000,
+                "output_tokens": 2000,
+                "thought_tokens": 500,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        write_json(
+            self.desk.state_dir / runtime.ANTIGRAVITY_SESSIONS_FILE,
+            [{"id": "coord-sess-1", "provider": "ag", "model": "gemini-4-neon", "home": str(fake_home), "at": time.time()}],
+        )
+        (self.desk.state_dir / "helper-usage.jsonl").write_text(
+            json.dumps({
+                "ts": time.time(),
+                "seat": "helper:scout",
+                "role": "scout",
+                "model": "gemini-4-hydrogen",
+                "turns": 3,
+                "usage": {"in": 4000, "out": 800, "cache_read": 0, "cache_write": 0},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (self.desk.state_dir / "approval-audit.jsonl").write_text(
+            json.dumps({"timestamp": now_iso, "model": "gemini-2.5-flash-lite", "cost_usd": 0.0005}) + "\n",
+            encoding="utf-8",
+        )
+
+        rep = cost.report(self.desk, days=1)
+        seats = rep["by"]["seat"]
+        self.assertIn("coordinator", seats)
+        self.assertIn("helper:scout", seats)
+        self.assertIn("classifier", seats)
+        self.assertGreater(seats["coordinator"]["usd"], 0)
+        self.assertGreater(seats["helper:scout"]["usd"], 0)
+        self.assertAlmostEqual(seats["classifier"]["usd"], 0.0005, places=6)
+
+    def test_helper_inherits_untrusted_turn_origin_from_coordinator(self) -> None:
+        self._configure_ag_coordinator()
+        mock_acp = self.tmp / "mock_coord_acp2.py"
+        mock_acp.write_text(MOCK_COORD_ACP, encoding="utf-8")
+
+        async def run() -> None:
+            host = runtime.AntigravityCoordinatorHost(
+                self.desk,
+                classifier_backend=MockClassifier(),
+                agy_command_override=[sys.executable, str(mock_acp)],
+                enable_notify_follower=False,
+            )
+            await host.start()
+            try:
+                assert host.driver is not None and host.helper_broker is not None
+                # Simulate coordinator currently processing an automated [hansa] untrusted turn
+                host.driver.turn_origin = "hansa_untrusted"
+                from hansa.acp_host.helper_broker import HelperSessionContext
+                from hansa.acp_host.session_driver import TranscriptBuffer
+                host.helper_broker.active_runs["hlp-untrusted"] = HelperSessionContext(
+                    run_id="r-u1",
+                    role="operator",
+                    session_id="hlp-untrusted",
+                    cwd=self.desk.root,
+                    transcript=TranscriptBuffer(),
+                )
+                # Operator attempting `hansa release` during an untrusted [hansa] turn MUST escalate to force_ask!
+                res = await host._handle_pre_tool_use_rpc({
+                    "event": "pre_tool_use",
+                    "payload": {
+                        "conversationId": "hlp-untrusted",
+                        "cwd": str(self.desk.root),
+                        "toolCall": {
+                            "id": "tc-rel",
+                            "name": "run_command",
+                            "args": {"CommandLine": "hansa release demo"},
+                        },
+                    },
+                    "meta": {"role": "operator", "helper_run_id": "r-u1"},
+                })
+                self.assertEqual(res["decision"], "force_ask")
+            finally:
+                await host.close()
+
+        asyncio.run(run())
+
+    def test_proactive_working_compact_hard_rotate_and_stall_retry(self) -> None:
+        self._configure_ag_coordinator()
+        from hansa import coord_antigravity
+
+        self.assertEqual(
+            coord_antigravity.save_policy(
+                self.desk,
+                {
+                    "context": {
+                        "idle_compact_tokens": 320_000,
+                        "working_compact_tokens": 380_000,
+                        "hard_rotate_tokens": 440_000,
+                        "warn_tokens": 340_000,
+                    },
+                    "watchdog": {
+                        "stall_warn_sec": 0.12,
+                        "stall_repeat_sec": 0.10,
+                        "stall_abort_sec": 0.25,
+                        "stall_max_retries": 1,
+                        "inspect_transcript_errors": False,
+                    },
+                },
+            ),
+            [],
+        )
+        smart_mock = self.tmp / "mock_smart_coord.py"
+        smart_mock.write_text(
+            """
+import json, sys, threading, time
+
+lock = threading.Lock()
+cancel_ev = threading.Event()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\\n")
+        sys.stdout.flush()
+
+sid_n = 0
+stall_once = True
+sticky_high = False
+
+def do_prompt(req_id, sid, txt):
+    global stall_once, sticky_high
+    cancel_ev.clear()
+    if txt == "STALL_ONCE" and stall_once:
+        stall_once = False
+        cancel_ev.wait(timeout=3.0)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+        return
+    if txt == "/compact":
+        used = 450000 if sticky_high else 32000
+    elif txt == "HIGH_SHRINK":
+        sticky_high = False
+        used = 390000
+    elif txt == "HIGH_STICKY":
+        sticky_high = True
+        used = 450000
+    else:
+        used = 10000
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": used, "size": 1048576}
+    }})
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"OK:{txt}"}}
+    }})
+    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "session/cancel":
+        cancel_ev.set()
+        continue
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "SmartMock", "version": "1"}}})
+    elif method == "session/new":
+        sid_n += 1
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": f"smart-sess-{sid_n}", "configOptions": []}})
+    elif method == "session/prompt":
+        threading.Thread(target=do_prompt, args=(req_id, msg["params"]["sessionId"], msg["params"]["prompt"][0]["text"]), daemon=True).start()
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
+""",
+            encoding="utf-8",
+        )
+
+        async def run() -> None:
+            events: list[dict] = []
+            host = runtime.AntigravityCoordinatorHost(
+                self.desk,
+                on_event=lambda ev: events.append(ev),
+                classifier_backend=MockClassifier(),
+                agy_command_override=[sys.executable, str(smart_mock)],
+                enable_notify_follower=False,
+            )
+            await host.start()
+            try:
+                assert host.driver is not None
+                # AGY_CLI_AUTO_COMPACT_OVERRIDE is no longer relied on
+                self.assertNotIn("AGY_CLI_AUTO_COMPACT_OVERRIDE", host.env)
+
+                # 1. Stall on first attempt (0 tool calls) -> automatic clean retry succeeds
+                r_retry = await host.send_prompt("STALL_ONCE", origin="principal")
+                self.assertEqual(r_retry["text"], "OK:STALL_ONCE")
+                self.assertTrue(any(e.get("type") == "stall_timeout" for e in events))
+
+                # 2. Exceeding working_compact_tokens (380k) triggers proactive between-turn /compact
+                await host.send_prompt("HIGH_SHRINK", origin="principal")
+                self.assertEqual(host.driver.context_used, 32_000)
+                self.assertEqual(host.driver.session_id, "smart-sess-1")
+
+                # 3. Exceeding hard_rotate_tokens (440k) when /compact fails to shrink triggers session rotation
+                await host.send_prompt("HIGH_STICKY", origin="principal")
+                self.assertEqual(host.driver.session_id, "smart-sess-2")
+                self.assertLess(host.driver.context_used, 440_000)
+
+                # 4. TUI status bar surfaces [HIGH CTX] and [STALL Ns] indicators
+                snap = host.status_snapshot()
+                snap["context_used"] = 350_000
+                snap["stall"] = {"stalled": True, "elapsed_sec": 95.4, "last_upstream_error": "EOF"}
+                bar = tui._format_status_line(self.desk, snap)
+                self.assertIn("[HIGH CTX]", bar)
+                self.assertIn("[STALL 95s]", bar)
+            finally:
+                await host.close()
+
+        asyncio.run(run())
+
+
+if __name__ == "__main__":
+    unittest.main()

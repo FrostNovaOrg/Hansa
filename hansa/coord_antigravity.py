@@ -1,0 +1,527 @@
+"""Antigravity (agy acp) coordinator desk preparation, rule splitting, and policy config.
+
+Prepares a Hansa desk for running the coordinator over Antigravity ACP:
+- Enforces Phase 1 security boundary (refuses root launching on another account's desk).
+- Splits hansa/card.md (~32 KB) into <24 KB .agents/rules/hansa-card-*.md files so Antigravity
+  never silently truncates rules past its 24,000-byte per-file cap.
+- Generates .agents/rules/hansa-project.md using Antigravity's @[label](path) import syntax.
+- Initializes <desk>/.agents/memory/ for vendored project-memory (in_repo isolated mode).
+- Generates <desk>/.agents/hooks.json wiring PreToolUse -> ACP Host Hook RPC shim and
+  SessionStart / PostToolUse / Stop -> vendored hansa.memory.agy_hook.
+- Loads and validates principal-owned <desk>/.hansa/antigravity-coordinator.json policy.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import account, without_session
+from .desk import EFFORTS, Desk, model_name_ok, program, read_json, write_json
+
+MAX_RULE_BYTES = 22_000  # Safety margin under Antigravity's 24,000-byte per-file rule cap
+POLICY_FILE = "antigravity-coordinator.json"
+HELPER_ROLES = ("scout", "reviewer", "operator")
+
+DEFAULT_POLICY: dict[str, Any] = {
+    "auto_approve": {
+        "enabled": True,
+        "two_stage": True,
+        "backend": "agy_acp",  # "agy_acp" (zero-key default) | "http"
+        "fast_model": "gemini-4-hydrogen",
+        "fast_thought_level": "low",
+        "full_model": "gemini-4-neon",
+        "full_thought_level": "medium",
+        "http": {
+            "provider": "gemini",  # "gemini" | "anthropic" | "openai_compatible"
+            "base_url": "",
+            "api_key_env": "",
+            "fast_model": "gemini-2.5-flash-lite",
+            "full_model": "gemini-2.5-flash",
+        },
+        "timeout_ms": 15_000,
+        "max_context_chars": 60_000,
+        "max_usd_per_day": 0.50,
+        "cache_ttl_sec": 900,
+        "consecutive_denials_stop": 3,
+        "window_denials_stop": 10,
+        "window_size": 50,
+        "extra_policy": "",
+        "always_ask_patterns": [],
+        "allow_command_prefixes": [],
+    },
+    "helpers": {
+        "warm_pool": True,
+        "default_max_turns": 24,
+        "scout": {"model": "", "thought_level": "low", "max_turns": 20},
+        "reviewer": {"model": "", "thought_level": "high", "max_turns": 24},
+        "operator": {"model": "", "thought_level": "medium", "max_turns": 24},
+    },
+    "memory": {
+        "enabled": True,
+        "pre_compact_flush": True,
+        "min_pre_compact_score": 1.0,
+    },
+    "context": {
+        "idle_compact_tokens": 320_000,     # Idle 60s -> memory flush + /compact (overrides Claude's 400k default)
+        "working_compact_tokens": 380_000,  # Active between-turn -> memory flush + /compact (agy acp ignores AGY_CLI_AUTO_COMPACT_OVERRIDE)
+        "hard_rotate_tokens": 440_000,      # Fallback /clear (flush + fresh session) ONLY if /compact fails or stays >= this; 0 disables
+        "warn_tokens": 340_000,             # TUI/status high-context warning indicator
+    },
+    "watchdog": {
+        "stall_warn_sec": 90,               # Model-wait silence warning threshold (0 disables)
+        "stall_repeat_sec": 30,             # Repeat warning interval while silent
+        "stall_abort_sec": 210,             # Abort model-wait silence before 420s EOF cliff & cache death (0 disables)
+        "helper_stall_abort_sec": 150,      # Abort helper silence before MCP ~180s drop (0 disables)
+        "stall_max_retries": 1,             # Max automatic retries ONLY when 0 tool calls ran in the turn (idempotent)
+        "inspect_transcript_errors": True,  # Read-only tail of agy transcript.jsonl for hidden ERROR_MESSAGE retries
+    },
+}
+
+# Mapping from Hansa/Claude effort names to agy acp thought_level config values
+EFFORT_TO_THOUGHT_LEVEL: dict[str, str] = {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+}
+
+
+def map_effort(effort: str) -> str:
+    """Convert Hansa effort level ('', 'low'..'max') to agy acp thought_level ('low'..'xhigh' or '')."""
+    return EFFORT_TO_THOUGHT_LEVEL.get((effort or "").strip().lower(), "")
+
+
+def split_antigravity_model_spec(model: str, effort: str = "") -> tuple[str, str]:
+    """Split legacy combined model IDs like 'gemini-4-neon-high' into ('gemini-4-neon', 'high').
+
+    Explicit effort always overrides a suffix on the model name.
+    """
+    m = (model or "").strip()
+    eff = map_effort(effort)
+    suffix_match = re.match(r"^(.+)-(low|medium|high|xhigh)$", m)
+    if suffix_match:
+        base, suffix_eff = suffix_match.group(1), suffix_match.group(2)
+        return base, eff or suffix_eff
+    return m, eff
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def policy_path(desk: Desk) -> Path:
+    return desk.state_dir / POLICY_FILE
+
+
+def load_policy(desk: Desk) -> dict[str, Any]:
+    """Load principal-owned Antigravity coordinator policy merged over DEFAULT_POLICY."""
+    raw = read_json(policy_path(desk), {})
+    if not isinstance(raw, dict):
+        return copy.deepcopy(DEFAULT_POLICY)
+    return _deep_merge(DEFAULT_POLICY, raw)
+
+
+def validate_policy(policy: dict[str, Any]) -> list[str]:
+    """Validate Antigravity coordinator policy dict; returns list of human-readable errors."""
+    problems: list[str] = []
+    if not isinstance(policy, dict):
+        return ["antigravity policy must be an object"]
+    aa = policy.get("auto_approve", {})
+    if not isinstance(aa, dict):
+        problems.append("auto_approve must be an object")
+    else:
+        if aa.get("backend", "agy_acp") not in ("agy_acp", "http"):
+            problems.append("auto_approve.backend must be 'agy_acp' or 'http'")
+        for field in ("timeout_ms", "max_context_chars", "cache_ttl_sec",
+                      "consecutive_denials_stop", "window_denials_stop", "window_size"):
+            val = aa.get(field)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0):
+                problems.append(f"auto_approve.{field} must be a positive integer")
+        budget = aa.get("max_usd_per_day")
+        if budget is not None and (isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget < 0):
+            problems.append("auto_approve.max_usd_per_day must be a non-negative number")
+        for mfield in ("fast_model", "full_model"):
+            val = aa.get(mfield)
+            if val and not model_name_ok(val):
+                problems.append(f"auto_approve.{mfield} is not a valid model name")
+        for lfield in ("fast_thought_level", "full_thought_level"):
+            val = aa.get(lfield, "")
+            if val not in ("", "low", "medium", "high", "xhigh"):
+                problems.append(f"auto_approve.{lfield} must be one of low, medium, high, xhigh")
+        http = aa.get("http", {})
+        if not isinstance(http, dict):
+            problems.append("auto_approve.http must be an object")
+        elif http.get("provider", "gemini") not in ("gemini", "anthropic", "openai_compatible"):
+            problems.append("auto_approve.http.provider must be gemini, anthropic, or openai_compatible")
+
+    helpers = policy.get("helpers", {})
+    if not isinstance(helpers, dict):
+        problems.append("helpers must be an object")
+    else:
+        for role in HELPER_ROLES:
+            rc = helpers.get(role)
+            if rc is None:
+                continue
+            if not isinstance(rc, dict):
+                problems.append(f"helpers.{role} must be an object")
+                continue
+            if rc.get("model") and not model_name_ok(rc["model"]):
+                problems.append(f"helpers.{role}.model is not a valid model name")
+            if rc.get("thought_level", "") not in ("", *EFFORTS[1:]):
+                problems.append(f"helpers.{role}.thought_level is not a known effort level")
+            mt = rc.get("max_turns")
+            if mt is not None and (isinstance(mt, bool) or not isinstance(mt, int) or mt < 1 or mt > 200):
+                problems.append(f"helpers.{role}.max_turns must be an integer between 1 and 200")
+
+    ctx = policy.get("context", {})
+    if not isinstance(ctx, dict):
+        problems.append("context must be an object")
+    else:
+        for cfield in ("idle_compact_tokens", "working_compact_tokens", "hard_rotate_tokens", "warn_tokens"):
+            val = ctx.get(cfield)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
+                problems.append(f"context.{cfield} must be a non-negative integer")
+        idle_tok = ctx.get("idle_compact_tokens")
+        work_tok = ctx.get("working_compact_tokens")
+        rot_tok = ctx.get("hard_rotate_tokens")
+        if (
+            isinstance(idle_tok, int) and not isinstance(idle_tok, bool) and idle_tok > 0
+            and isinstance(work_tok, int) and not isinstance(work_tok, bool) and work_tok > 0
+            and idle_tok >= work_tok
+        ):
+            problems.append("context.idle_compact_tokens must be smaller than context.working_compact_tokens")
+        if (
+            isinstance(rot_tok, int) and not isinstance(rot_tok, bool) and rot_tok > 0
+            and isinstance(work_tok, int) and not isinstance(work_tok, bool) and work_tok > 0
+            and rot_tok < work_tok
+        ):
+            problems.append("context.hard_rotate_tokens must be >= context.working_compact_tokens (or 0 to disable)")
+
+    wd = policy.get("watchdog", {})
+    if not isinstance(wd, dict):
+        problems.append("watchdog must be an object")
+    else:
+        for wfield in ("stall_warn_sec", "stall_abort_sec", "helper_stall_abort_sec"):
+            val = wd.get(wfield)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0):
+                problems.append(f"watchdog.{wfield} must be a non-negative number")
+        rep = wd.get("stall_repeat_sec")
+        if rep is not None and (isinstance(rep, bool) or not isinstance(rep, (int, float)) or rep <= 0):
+            problems.append("watchdog.stall_repeat_sec must be a positive number")
+        ret = wd.get("stall_max_retries")
+        if ret is not None and (isinstance(ret, bool) or not isinstance(ret, int) or ret < 0 or ret > 5):
+            problems.append("watchdog.stall_max_retries must be an integer between 0 and 5")
+        ins = wd.get("inspect_transcript_errors")
+        if ins is not None and not isinstance(ins, bool):
+            problems.append("watchdog.inspect_transcript_errors must be a boolean")
+    return problems
+
+
+def save_policy(desk: Desk, policy: dict[str, Any]) -> list[str]:
+    """Validate and atomically write <desk>/.hansa/antigravity-coordinator.json with 0600 permissions."""
+    merged = _deep_merge(DEFAULT_POLICY, policy)
+    problems = validate_policy(merged)
+    if problems:
+        return problems
+    desk.state_dir.mkdir(mode=0o700, exist_ok=True)
+    target = policy_path(desk)
+    write_json(target, merged)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    return []
+
+
+def assert_not_cross_account_root(desk: Desk) -> None:
+    """Phase 1 security floor: refuse root launching Antigravity coordinator on another account's desk.
+
+    Antigravity CLI has no --setting-sources user flag to ignore workspace .agents/hooks.json, so
+    running agy as root on a non-root desk would allow local privilege escalation.
+    """
+    theirs = account.desk_account(desk.root)
+    if theirs:
+        raise SystemExit(
+            f"hansa: Antigravity coordinator refuses to run as root on {theirs}'s desk ({desk.root}); "
+            f"run as {theirs} instead (Antigravity loads workspace .agents/hooks.json)."
+        )
+
+
+def _rule_header(title: str, part: int, total: int) -> str:
+    return (
+        "---\n"
+        "trigger: always_on\n"
+        "---\n\n"
+        f"<!-- hansa: coordinator card part {part}/{total} ({title}) -->\n\n"
+    )
+
+
+def split_card_rules(card_text: str, *, max_bytes: int = MAX_RULE_BYTES) -> list[tuple[str, str]]:
+    """Split hansa/card.md into <= max_bytes Antigravity always_on rule files along ## headings.
+
+    Returns a list of (filename, content) pairs where every encoded content is strictly <= max_bytes.
+    Also rewrites Claude-only `@notes/PROJECT.md` references to Antigravity's `@[label](path)` note.
+    """
+    cleaned = card_text.replace("@notes/PROJECT.md", "`notes/PROJECT.md` (loaded via `hansa-project.md`)")
+    # Split on level-2 headings while keeping each heading attached to its body
+    sections = re.split(r"(?m)(?=^## )", cleaned)
+    sections = [s for s in sections if s]
+    if not sections:
+        sections = [cleaned]
+
+    chunks: list[str] = []
+    current = ""
+    header_overhead = len(_rule_header("Hansa Coordinator Card", 9, 9).encode("utf-8")) + 64
+    budget = max(2048, max_bytes - header_overhead)
+
+    def flush() -> None:
+        nonlocal current
+        if current:
+            chunks.append(current)
+            current = ""
+
+    for sec in sections:
+        sec_bytes = len(sec.encode("utf-8"))
+        if sec_bytes > budget:
+            # Split oversized section cleanly on paragraph boundaries
+            flush()
+            paras = re.split(r"(\n\n+)", sec)
+            buf = ""
+            for piece in paras:
+                if len((buf + piece).encode("utf-8")) <= budget:
+                    buf += piece
+                else:
+                    if buf:
+                        chunks.append(buf)
+                    # If even a single piece exceeds budget, slice by UTF-8 bytes on line boundaries
+                    if len(piece.encode("utf-8")) > budget:
+                        line_buf = ""
+                        for line in piece.splitlines(keepends=True):
+                            if len((line_buf + line).encode("utf-8")) <= budget:
+                                line_buf += line
+                            else:
+                                if line_buf:
+                                    chunks.append(line_buf)
+                                line_buf = line
+                        buf = line_buf
+                    else:
+                        buf = piece
+            if buf:
+                chunks.append(buf)
+            continue
+
+        if current and len((current + sec).encode("utf-8")) > budget:
+            flush()
+        current += sec
+    flush()
+
+    total = len(chunks)
+    out: list[tuple[str, str]] = []
+    for idx, body in enumerate(chunks, start=1):
+        fname = f"hansa-card-part{idx}.md"
+        content = _rule_header("Hansa Coordinator Card", idx, total) + body.lstrip("\n")
+        out.append((fname, content))
+    return out
+
+
+def project_rule_text() -> str:
+    """Generate .agents/rules/hansa-project.md importing notes/PROJECT.md with Antigravity syntax."""
+    return (
+        "---\n"
+        "trigger: always_on\n"
+        "---\n\n"
+        "# Hansa Desk Project Rules\n\n"
+        "Follow the project rules and context maintained in the desk notes:\n\n"
+        "@[Project Rules](../../notes/PROJECT.md)\n"
+    )
+
+
+def render_hooks_json(
+    *,
+    desk_root: Path,
+    hook_rpc_socket: str = "",
+    python_exe: str | None = None,
+    enable_memory: bool = True,
+) -> dict[str, Any]:
+    """Build <desk>/.agents/hooks.json wiring PreToolUse RPC shim + vendored project-memory."""
+    py = python_exe or sys.executable
+    repo_root = Path(__file__).resolve().parent.parent
+    shim_script = repo_root / "hansa" / "acp_host" / "hook_shim.py"
+    memory_script = repo_root / "hansa" / "project_memory" / "agy_hook.py"
+
+    hooks: dict[str, Any] = {}
+
+    pre_cmd = shlex.join([py, str(shim_script), "pre-tool-use"])
+    if hook_rpc_socket:
+        pre_cmd = f"HANSA_HOOK_RPC_SOCKET={shlex.quote(hook_rpc_socket)} {pre_cmd}"
+    hooks["hansa-auto-approve"] = {
+        "PreToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": pre_cmd,
+                        "timeout": 25,
+                    }
+                ],
+            }
+        ]
+    }
+
+    if enable_memory:
+        hooks["hansa-project-memory"] = {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": shlex.join([py, str(memory_script), "session-start"]),
+                    "timeout": 10,
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": shlex.join([py, str(memory_script), "post-tool-use"]),
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": shlex.join([py, str(memory_script), "stop"]),
+                    "timeout": 10,
+                }
+            ],
+        }
+    return hooks
+
+
+def _write_if_changed(path: Path, text: str) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == text:
+                return False
+        except OSError:
+            pass
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return True
+
+
+def prepare_antigravity_desk(
+    desk: Desk,
+    *,
+    hook_rpc_socket: str = "",
+    python_exe: str | None = None,
+    enable_memory: bool = True,
+) -> dict[str, Any]:
+    """Prepare <desk>/.agents/{rules,memory,hooks.json} for an Antigravity ACP coordinator run."""
+    assert_not_cross_account_root(desk)
+
+    agents_dir = desk.root / ".agents"
+    rules_dir = agents_dir / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+
+    card_path = Path(__file__).with_name("card.md")
+    card_text = card_path.read_text(encoding="utf-8")
+    parts = split_card_rules(card_text)
+
+    written_names = set()
+    for fname, content in parts:
+        _write_if_changed(rules_dir / fname, content)
+        written_names.add(fname)
+
+    # Clean stale card part files if part count shrank
+    for existing in rules_dir.glob("hansa-card-part*.md"):
+        if existing.name not in written_names:
+            try:
+                existing.unlink()
+            except OSError:
+                pass
+
+    _write_if_changed(rules_dir / "hansa-project.md", project_rule_text())
+
+    if enable_memory:
+        (agents_dir / "memory").mkdir(parents=True, exist_ok=True)
+
+    hooks_data = render_hooks_json(
+        desk_root=desk.root,
+        hook_rpc_socket=hook_rpc_socket,
+        python_exe=python_exe,
+        enable_memory=enable_memory,
+    )
+    hooks_path = agents_dir / "hooks.json"
+    _write_if_changed(hooks_path, json.dumps(hooks_data, ensure_ascii=False, indent=2) + "\n")
+
+    if not desk.notes_dir.exists() and not desk.notes_dir.is_symlink():
+        desk.notes_dir.mkdir(parents=True, exist_ok=True)
+
+    return {
+        "rules_files": sorted(written_names | {"hansa-project.md"}),
+        "hooks_path": str(hooks_path),
+        "memory_dir": str(agents_dir / "memory") if enable_memory else "",
+        "card_append_prompt": card_text,
+    }
+
+
+def resolve_antigravity_bin(provider: dict[str, Any] | None = None, env: dict[str, str] | None = None) -> str:
+    """Resolve the agy binary path from provider config, HANSA_ANTIGRAVITY_BIN, or PATH."""
+    e = env if env is not None else without_session(os.environ)
+    candidates: list[str] = []
+    if isinstance(provider, dict) and isinstance(provider.get("antigravity_path"), str) and provider["antigravity_path"]:
+        candidates.append(provider["antigravity_path"])
+    if e.get("HANSA_ANTIGRAVITY_BIN"):
+        candidates.append(e["HANSA_ANTIGRAVITY_BIN"])
+    found = shutil.which("agy", path=e.get("PATH", os.defpath)) or program("agy", e) or ""
+    if found:
+        candidates.append(found)
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise RuntimeError("agy CLI not found; install Antigravity CLI or set provider antigravity_path / HANSA_ANTIGRAVITY_BIN")
+
+
+def coordinator_antigravity_env(
+    desk: Desk,
+    provider: dict[str, Any],
+    *,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Construct clean subprocess env for the Antigravity ACP coordinator (no leaked session tokens)."""
+    src = base_env if base_env is not None else os.environ
+    env = {
+        k: v
+        for k, v in without_session(src).items()
+        if not k.startswith("ANTHROPIC_")
+        and not k.startswith("HANSA_MOD_")
+        and k != "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+    }
+    env["PATH"] = str(Path(__file__).resolve().parent.parent / "bin") + os.pathsep + env.get("PATH", "")
+    env["HANSA_ROLE"] = "coordinator"
+    env["HANSA_DESK"] = str(desk.root)
+    # Note: for coordinator, reuse the account's signed-in HOME unless antigravity_home has its own .gemini login
+    ag_home = provider.get("antigravity_home") if isinstance(provider, dict) else None
+    if isinstance(ag_home, str) and ag_home and (Path(ag_home) / ".gemini").is_dir():
+        env["HOME"] = ag_home
+    return env

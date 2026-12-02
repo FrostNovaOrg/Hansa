@@ -60,8 +60,11 @@ class AntigravitySettingsTest(DeskCase):
         bad = self.ag_settings(base_url="https://example.test")
         self.assertEqual(self.said(bad, "ag"), ["provider ag: unknown field(s): base_url"])
         s["coordinator"]["provider"] = "ag"
-        self.assertEqual([str(p) for p in validate(s, self.desk.root)],
-                         ["coordinator: provider ag is antigravity; the coordinator's session is Claude Code"])
+        self.assertEqual(validate(s, self.desk.root), [])
+        sc = self.codex_settings()
+        sc["coordinator"]["provider"] = "codex"
+        self.assertEqual([str(p) for p in validate(sc, self.desk.root)],
+                         ["coordinator: provider codex is codex; the coordinator's session is Claude Code"])
 
     def test_a_missing_field_is_refused_by_its_name(self):
         for field in ("antigravity_path", "antigravity_home"):

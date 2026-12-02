@@ -638,6 +638,19 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                     return self._send(404, {"error": "note unavailable"})
             if url.path == "/api/status":
                 return self._send(200, views.status(desk), conditional=True)
+            if url.path == "/api/antigravity-status":
+                from . import coord_antigravity
+                live = read_json(desk.state_dir / "coordinator-status.json", None)
+                pol = coord_antigravity.load_policy(desk)
+                return self._send(200, {
+                    "running": isinstance(live, dict),
+                    "status": live if isinstance(live, dict) else {},
+                    "auto_approve": {
+                        "enabled": bool((pol.get("auto_approve") or {}).get("enabled", True)),
+                        "backend": str((pol.get("auto_approve") or {}).get("backend", "agy_acp")),
+                        "two_stage": bool((pol.get("auto_approve") or {}).get("two_stage", True)),
+                    },
+                })
             if url.path == "/api/desks":
                 if not self._account_authed(self.headers.get("Authorization", "").encode()):
                     return self._send(200, {"account": False, "desks": []}, conditional=True)

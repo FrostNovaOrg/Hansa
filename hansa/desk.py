@@ -216,8 +216,15 @@ ADAPTER_KINDS = {
                     "problems": lambda name, pv, s, root=None: antigravity_problems(name, pv, s, root),
                     "env_prefix": "HANSA_ANTIGRAVITY_", "home_field": "antigravity_home",
                     "home_label": "Antigravity home", "program": "agy", "program_env": "HANSA_ANTIGRAVITY_BIN",
+                    "coordinator": True,
                     "suggestion": lambda s, root=None: antigravity_suggestion(s, root)},
 }
+
+
+def coordinator_adapter_kind(p):
+    """The ADAPTER_KINDS entry when this provider kind supports running the coordinator (Antigravity ACP); else None."""
+    kind = adapter_kind(p)
+    return kind if kind and kind.get("coordinator") else None
 
 
 def provider_kinds() -> tuple:
@@ -1383,7 +1390,7 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
     else:
         if co.get("provider") not in provs:
             p.append(rule("coordinator: unknown provider", "provider", "provider", scope="coordinator"))
-        elif adapter_kind(provider_entry(s, co["provider"])):
+        elif adapter_kind(provider_entry(s, co["provider"])) and not coordinator_adapter_kind(provider_entry(s, co["provider"])):
             p.append(rule(f"coordinator: provider {co['provider']} is {provider_entry(s, co['provider'])['kind']}; "
                           "the coordinator's session is Claude Code",
                           "provider", "kind", scope="coordinator", provider=co["provider"]))

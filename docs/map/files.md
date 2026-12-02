@@ -131,6 +131,18 @@
 ## `hansa/account.py`
 - `hansa/account.py`
 
+## `hansa/acp_host`
+- `hansa/acp_host/__init__.py`
+- `hansa/acp_host/helper_broker.py`
+- `hansa/acp_host/helper_mcp.py`
+- `hansa/acp_host/hook_rpc.py`
+- `hansa/acp_host/hook_shim.py`
+- `hansa/acp_host/inbox_bridge.py`
+- `hansa/acp_host/lifecycle.py`
+- `hansa/acp_host/runtime.py`
+- `hansa/acp_host/session_driver.py`
+- `hansa/acp_host/tui.py`
+
 ## `hansa/aes.py`
 - `hansa/aes.py`
 
@@ -166,6 +178,17 @@
 ## `hansa/attach.py`
 - `hansa/attach.py`
 
+## `hansa/auto_approve`
+- `hansa/auto_approve/__init__.py`
+- `hansa/auto_approve/audit.py`
+- `hansa/auto_approve/backends.py`
+- `hansa/auto_approve/challenges.py`
+- `hansa/auto_approve/classifier.py`
+- `hansa/auto_approve/eval_harness.py`
+- `hansa/auto_approve/evidence.py`
+- `hansa/auto_approve/policy.py`
+- `hansa/auto_approve/service.py`
+
 ## `hansa/bench`
 - `hansa/bench/archive.py`
 - `hansa/bench/broker.py`
@@ -186,6 +209,9 @@
 
 ## `hansa/cli.py`
 - `hansa/cli.py`
+
+## `hansa/coord_antigravity.py`
+- `hansa/coord_antigravity.py`
 
 ## `hansa/cost.py`
 - `hansa/cost.py`
@@ -255,6 +281,15 @@
 
 ## `hansa/project_files.py`
 - `hansa/project_files.py`
+
+## `hansa/project_memory`
+- `hansa/project_memory/__init__.py`
+- `hansa/project_memory/agy_hook.py`
+- `hansa/project_memory/mcp_server.py`
+- `hansa/project_memory/project.py`
+- `hansa/project_memory/prompts.py`
+- `hansa/project_memory/store.py`
+- `hansa/project_memory/trigger.py`
 
 ## `hansa/release.py`
 - `hansa/release.py`
@@ -334,19 +369,24 @@
 - `tests/kit.py`
 - `tests/linux_sandbox_probe.sh`
 - `tests/run_parallel.py`
+- `tests/test_acp_host.py`
 - `tests/test_alerts.py`
 - `tests/test_antigravity.py`
 - `tests/test_antigravity_adapter.py`
+- `tests/test_antigravity_e2e.py`
 - `tests/test_antigravity_page.py`
 - `tests/test_attachments.py`
+- `tests/test_auto_approve.py`
 - `tests/test_changelog.py`
 - `tests/test_codex.py`
+- `tests/test_coord_antigravity.py`
 - `tests/test_cost.py`
 - `tests/test_docs.py`
 - `tests/test_doctor.py`
 - `tests/test_forbidden_words.py`
 - `tests/test_goals.py`
 - `tests/test_hansa.py`
+- `tests/test_helper_broker.py`
 - `tests/test_install.py`
 - `tests/test_lanes.py`
 - `tests/test_menu.py`
@@ -356,6 +396,7 @@
 - `tests/test_notify.py`
 - `tests/test_page.py`
 - `tests/test_pictures.py`
+- `tests/test_project_memory.py`
 - `tests/test_providers.py`
 - `tests/test_push_services.py`
 - `tests/test_release.py`

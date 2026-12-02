@@ -1,0 +1,429 @@
+"""Pseudo-Subagent Helper Broker driving isolated `agy acp --process-per-session` sessions.
+
+Replaces native Antigravity subagents for Hansa's three roles (`scout`, `reviewer`, `operator`):
+- Independently sets per-role `model`, `thought_level`, `max_turns`, and role systemPrompt
+  (via `_meta.antigravity.systemPrompt.append` from `hansa/agents/<role>.md`).
+- Maintains a warm standby `agy acp --process-per-session` process so helper dispatch avoids
+  the ~5.1s cold-start penalty measured in Phase 0.
+- Isolates helpers with `PROJECT_MEMORY_MODE=readonly` (no Stop-hook hijacking), `mcp_servers=[]`
+  (no recursive subagent spawning), and routes every tool call through the ACP Host's
+  `AutoApprovalService` (`scout`/`reviewer` hard read-only via `helper_bash.py`; `operator`
+  governed by the 3-tier classifier with permission bubbling to the main TUI).
+- Records per-run token usage to `<desk>/.hansa/helper-usage.jsonl` for exact `hansa cost` attribution.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from ..coord_antigravity import HELPER_ROLES, map_effort, split_antigravity_model_spec
+from ..desk import Desk
+from .session_driver import (
+    ACPProcessDriver,
+    ACPStallTimeoutError,
+    EventCallback,
+    PermissionHandler,
+    PermissionPromptEvent,
+    TranscriptBuffer,
+)
+
+AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents"
+FRONTMATTER_RE = re.compile(r"^---\s*\n([\s\S]*?)\n---\s*\n?", re.MULTILINE)
+HELPER_USAGE_FILE = "helper-usage.jsonl"
+
+
+@dataclass
+class HelperSessionContext:
+    run_id: str
+    role: str
+    session_id: str
+    cwd: Path
+    transcript: TranscriptBuffer
+    started_at: float = field(default_factory=time.time)
+
+
+def load_helper_definition(role: str) -> tuple[dict[str, str], str]:
+    """Read `hansa/agents/<role>.md`, returning (frontmatter_kv, markdown_body)."""
+    if role not in HELPER_ROLES:
+        raise ValueError(f"Unknown Hansa helper role: {role!r}; expected one of {', '.join(HELPER_ROLES)}")
+    path = AGENTS_DIR / f"{role}.md"
+    raw = path.read_text(encoding="utf-8")
+    meta: dict[str, str] = {}
+    body = raw
+    m = FRONTMATTER_RE.match(raw)
+    if m:
+        for line in m.group(1).splitlines():
+            if ":" in line and not line.startswith(" ") and not line.startswith("\t"):
+                k, _, v = line.partition(":")
+                meta[k.strip().lower()] = v.strip().strip("'\"")
+        body = raw[m.end() :].lstrip("\n")
+    return meta, body
+
+
+def resolve_helper_spec(
+    role: str,
+    *,
+    coordinator_model: str,
+    desk_settings: dict[str, Any],
+    policy: dict[str, Any],
+    call_model: str = "",
+    call_thought_level: str = "",
+    call_max_turns: int | None = None,
+) -> tuple[str, str, int, str]:
+    """Resolve (model, thought_level, max_turns, system_prompt_append) for a helper call."""
+    meta, body = load_helper_definition(role)
+    helpers_cfg = policy.get("helpers") if isinstance(policy.get("helpers"), dict) else {}
+    role_cfg = helpers_cfg.get(role) if isinstance(helpers_cfg.get(role), dict) else {}
+
+    raw_model = (
+        (call_model or "").strip()
+        or str(role_cfg.get("model") or "").strip()
+        or str(desk_settings.get("helpers_model") or "").strip()
+        or coordinator_model
+    )
+    raw_effort = (
+        (call_thought_level or "").strip()
+        or str(role_cfg.get("thought_level") or "").strip()
+        or str(desk_settings.get("helpers_effort") or "").strip()
+        or meta.get("effort", "")
+    )
+    model, thought = split_antigravity_model_spec(raw_model, raw_effort)
+    if not thought:
+        thought = map_effort(raw_effort)
+
+    default_max = int(helpers_cfg.get("default_max_turns") or 24)
+    role_max = int(role_cfg.get("max_turns") or default_max)
+    max_turns = int(call_max_turns) if call_max_turns is not None else role_max
+    max_turns = max(1, min(max_turns, 200))
+
+    role_banner = (
+        f"[Hansa Helper Role: {role}]\n"
+        f"You are running inside an isolated Hansa pseudo-subagent session.\n"
+        f"Do NOT attempt to spawn further subagents or modify `.hansa/` or `.agents/`.\n"
+        f"Return a concise, factual report to the coordinator.\n\n"
+    )
+    return model, thought, max_turns, role_banner + body
+
+
+class HelperBroker:
+    """Manages warm standby `agy acp --process-per-session` helpers and active helper runs."""
+
+    def __init__(
+        self,
+        *,
+        desk: Desk,
+        command_factory: Callable[[str], list[str]],
+        base_env: dict[str, str],
+        hook_rpc_socket: str,
+        authorized_repos: list[Path],
+        policy: dict[str, Any],
+        coordinator_model: str,
+        on_event: EventCallback | None = None,
+        on_permission: PermissionHandler | None = None,
+        on_active_count: Callable[[int], None] | None = None,
+        warm_pool: bool = True,
+    ) -> None:
+        self.desk = desk
+        self.command_factory = command_factory
+        self.base_env = dict(base_env)
+        self.hook_rpc_socket = hook_rpc_socket
+        self.authorized_repos = [Path(r).resolve() for r in authorized_repos]
+        self.policy = policy
+        self.coordinator_model = coordinator_model
+        self._on_event = on_event
+        self._on_permission = on_permission
+        self._on_active_count = on_active_count
+        self.warm_pool = warm_pool
+
+        self.active_runs: dict[str, HelperSessionContext] = {}  # keyed by session_id
+        self._by_run_id: dict[str, HelperSessionContext] = {}
+        self._standby: ACPProcessDriver | None = None
+        self._standby_lock = asyncio.Lock()
+        self._warm_task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    def lookup_session(self, session_id: str, run_id: str = "") -> HelperSessionContext | None:
+        if session_id and session_id in self.active_runs:
+            return self.active_runs[session_id]
+        if run_id and run_id in self._by_run_id:
+            return self._by_run_id[run_id]
+        return None
+
+    def _helper_env(self, role: str, run_id: str) -> dict[str, str]:
+        env = dict(self.base_env)
+        env["PROJECT_MEMORY_MODE"] = "readonly"
+        env["HANSA_HELPER_ROLE"] = role
+        env["HANSA_HELPER_RUN_ID"] = run_id
+        env["HANSA_ROLE"] = f"helper:{role}"
+        env["HANSA_HOOK_RPC_SOCKET"] = self.hook_rpc_socket
+        return env
+
+    async def _spawn_driver(self, role: str, run_id: str, cwd: Path) -> ACPProcessDriver:
+        home_dir = Path(self.base_env.get("HOME") or os.path.expanduser("~"))
+        drv = ACPProcessDriver(
+            command=self.command_factory(role),
+            cwd=cwd,
+            env=self._helper_env(role, run_id),
+            role=f"helper:{role}",
+            client_name=f"hansa-helper-{role}",
+            on_event=self._on_event,
+            on_permission=self._wrap_permission(role),
+            transcript_home=home_dir,
+        )
+        await drv.start()
+        return drv
+
+    def _wrap_permission(self, role: str) -> PermissionHandler:
+        async def _handle(ev: PermissionPromptEvent) -> str | None:
+            # Read-only helpers never prompt humans (any non-approved action is hard-denied)
+            if role in ("scout", "reviewer"):
+                return None
+            if self._on_permission is not None:
+                return await self._on_permission(ev)
+            return None
+
+        return _handle
+
+    async def warm_up(self) -> None:
+        """Pre-start one warm standby `agy acp --process-per-session` process in the background."""
+        if not self.warm_pool or self._closed:
+            return
+        async with self._standby_lock:
+            if self._standby is not None and self._standby.is_running:
+                return
+            try:
+                drv = await self._spawn_driver("standby", "standby", self.desk.root)
+                if self._closed:
+                    await drv.close()
+                else:
+                    self._standby = drv
+            except Exception:
+                self._standby = None
+
+    def schedule_warm_up(self) -> None:
+        if not self.warm_pool or self._closed:
+            return
+        if self._warm_task is None or self._warm_task.done():
+            try:
+                self._warm_task = asyncio.get_running_loop().create_task(self.warm_up())
+            except RuntimeError:
+                pass
+
+    def _validate_cwd(self, requested_cwd: str | None) -> Path:
+        if not requested_cwd:
+            return self.desk.root
+        cand = Path(requested_cwd).expanduser()
+        if not cand.is_absolute():
+            cand = self.desk.root / cand
+        cand_real = Path(os.path.realpath(str(cand)))
+        allowed_roots = [self.desk.root, *self.authorized_repos]
+        for root in allowed_roots:
+            root_real = Path(os.path.realpath(str(root)))
+            if cand_real == root_real or root_real in cand_real.parents:
+                return cand_real if cand_real.is_dir() else root_real
+        raise ValueError(
+            f"Helper cwd {requested_cwd!r} is outside the desk and configured lane repositories."
+        )
+
+    def _record_usage(
+        self,
+        *,
+        run_id: str,
+        role: str,
+        session_id: str,
+        model: str,
+        thought_level: str,
+        usage: dict[str, Any],
+        turns: int,
+        duration_ms: int,
+    ) -> None:
+        try:
+            self.desk.state_dir.mkdir(mode=0o700, exist_ok=True)
+            path = self.desk.state_dir / HELPER_USAGE_FILE
+            rec = {
+                "ts": time.time(),
+                "run_id": run_id,
+                "seat": f"helper:{role}",
+                "role": role,
+                "session_id": session_id,
+                "model": model,
+                "thought_level": thought_level,
+                "turns": turns,
+                "duration_ms": duration_ms,
+                "usage": {
+                    "in": int(usage.get("inputTokens") or 0),
+                    "out": int(usage.get("outputTokens") or 0) + int(usage.get("thoughtTokens") or 0),
+                    "cache_read": int(usage.get("cachedReadTokens") or 0),
+                    "cache_write": int(usage.get("cachedWriteTokens") or 0),
+                },
+            }
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except OSError:
+            pass
+
+    async def run_helper(
+        self,
+        *,
+        role: str,
+        prompt: str,
+        cwd: str | None = None,
+        model: str = "",
+        thought_level: str = "",
+        max_turns: int | None = None,
+        parent_requests: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch one isolated helper run and return its final text + usage summary."""
+        norm_role = (role or "").strip().lower()
+        if norm_role not in HELPER_ROLES:
+            return {
+                "ok": False,
+                "error": f"Invalid helper role {role!r}; must be one of {', '.join(HELPER_ROLES)}.",
+            }
+        if not (prompt or "").strip():
+            return {"ok": False, "error": "Helper prompt must not be empty."}
+
+        try:
+            run_cwd = self._validate_cwd(cwd)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        desk_settings = self.desk.settings()
+        res_model, res_thought, res_max_turns, sys_append = resolve_helper_spec(
+            norm_role,
+            coordinator_model=self.coordinator_model,
+            desk_settings=desk_settings,
+            policy=self.policy,
+            call_model=model,
+            call_thought_level=thought_level,
+            call_max_turns=max_turns,
+        )
+
+        run_id = uuid.uuid4().hex[:12]
+        started = time.time()
+        drv: ACPProcessDriver | None = None
+
+        # Use warm standby only when cwd matches desk_root (standby already initialized)
+        # Note: hook_shim reads sessionId -> HelperBroker.lookup_session(session_id) for exact role!
+        if self.warm_pool:
+            async with self._standby_lock:
+                if self._standby is not None and self._standby.is_running:
+                    drv = self._standby
+                    self._standby = None
+                    drv.role = f"helper:{norm_role}"
+                    drv._on_permission = self._wrap_permission(norm_role)
+
+        if drv is None:
+            drv = await self._spawn_driver(norm_role, run_id, run_cwd)
+
+        ctx: HelperSessionContext | None = None
+        try:
+            extra_dirs = [str(r) for r in self.authorized_repos if str(r) != str(run_cwd)]
+            await drv.new_session(
+                cwd=run_cwd,
+                additional_directories=extra_dirs or None,
+                mcp_servers=[],  # Helpers never receive hansa_helper (no recursive spawning)
+                system_prompt_append=sys_append,
+                model=res_model,
+                thought_level=res_thought,
+                lock_mode="default",
+            )
+            # Seed helper transcript with coordinator's verified principal requests + this brief
+            for req_text in (parent_requests or [])[-4:]:
+                drv.transcript.record_principal_request(req_text)
+            drv.transcript.record_principal_request(f"[Coordinator -> {norm_role}] {prompt.strip()}")
+
+            ctx = HelperSessionContext(
+                run_id=run_id,
+                role=norm_role,
+                session_id=drv.session_id,
+                cwd=run_cwd,
+                transcript=drv.transcript,
+                started_at=started,
+            )
+            self.active_runs[drv.session_id] = ctx
+            self._by_run_id[run_id] = ctx
+            if self._on_active_count is not None:
+                self._on_active_count(len(self.active_runs))
+
+            wd = self.policy.get("watchdog") if isinstance(self.policy.get("watchdog"), dict) else {}
+            result = await drv.prompt(
+                prompt.strip(),
+                origin="principal",
+                max_tool_calls=res_max_turns,
+                stall_warn_sec=float(wd.get("stall_warn_sec", 90) or 0),
+                stall_repeat_sec=float(wd.get("stall_repeat_sec", 30) or 30),
+                stall_abort_sec=float(wd.get("helper_stall_abort_sec", 150) or 0),
+                inspect_transcript_errors=bool(wd.get("inspect_transcript_errors", True)),
+            )
+            dur_ms = int((time.time() - started) * 1000)
+            self._record_usage(
+                run_id=run_id,
+                role=norm_role,
+                session_id=drv.session_id,
+                model=result.get("model") or res_model,
+                thought_level=result.get("thought_level") or res_thought,
+                usage=result.get("usage") or {},
+                turns=int(result.get("tool_calls_count") or 0),
+                duration_ms=dur_ms,
+            )
+            text = result.get("text") or ""
+            if result.get("hit_max_turns"):
+                text = (text + f"\n\n[hansa_helper: {norm_role} reached max_turns={res_max_turns} and was stopped.]").strip()
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "role": norm_role,
+                "model": result.get("model") or res_model,
+                "thought_level": result.get("thought_level") or res_thought,
+                "tool_calls": int(result.get("tool_calls_count") or 0),
+                "hit_max_turns": bool(result.get("hit_max_turns")),
+                "duration_ms": dur_ms,
+                "usage": result.get("usage") or {},
+                "output": text,
+            }
+        except ACPStallTimeoutError as exc:
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "role": norm_role,
+                "stalled": True,
+                "error": str(exc),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "role": norm_role,
+                "error": f"Helper {norm_role} failed ({type(exc).__name__}): {exc}",
+            }
+        finally:
+            if ctx is not None:
+                self.active_runs.pop(ctx.session_id, None)
+                self._by_run_id.pop(ctx.run_id, None)
+                if self._on_active_count is not None:
+                    self._on_active_count(len(self.active_runs))
+            await drv.close()
+            self.schedule_warm_up()
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._warm_task is not None:
+            if not self._warm_task.done():
+                self._warm_task.cancel()
+            try:
+                await self._warm_task
+            except BaseException:
+                pass
+            self._warm_task = None
+        async with self._standby_lock:
+            if self._standby is not None:
+                await self._standby.close()
+                self._standby = None

@@ -1,0 +1,595 @@
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from .project import ProjectContext, load_config
+
+SECTION_ORDER: Tuple[str, ...] = ("decisions", "gotchas", "preferences", "active_work")
+
+SECTION_META: Dict[str, Tuple[str, str]] = {
+    "decisions": ("Architecture & Decisions", "D"),
+    "gotchas": ("Gotchas & Bugfixes", "G"),
+    "preferences": ("User Preferences", "P"),
+    "active_work": ("Active Work / Open Loops", "W"),
+}
+
+HEADING_TO_SECTION: Dict[str, str] = {
+    meta[0].lower(): key for key, meta in SECTION_META.items()
+}
+
+ITEM_LINE_RE = re.compile(r"^- \[([A-Z]+-\d+)\]\s+(\d{4}-\d{2}-\d{2})\s+(.+)$")
+PRIVATE_BLOCK_RE = re.compile(r"<private\b[^>]*>[\s\S]*?</private>", re.IGNORECASE)
+
+SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b")),
+    ("google_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("sk_token", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
+    ("bearer", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}")),
+    ("kv_secret", re.compile(r"(?i)\b(api[_-]?key|secret|password|token)\s*[:=]\s*['\"]?([A-Za-z0-9._~+/=-]{16,})['\"]?")),
+)
+
+
+@dataclass
+class IndexItem:
+    item_id: str
+    date: str
+    text: str
+
+
+def redact_text(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = PRIVATE_BLOCK_RE.sub("[private-redacted]", text)
+    for label, pattern in SECRET_PATTERNS:
+        if label == "kv_secret":
+            cleaned = pattern.sub(lambda m: f"{m.group(1)}=<redacted>", cleaned)
+        else:
+            cleaned = pattern.sub(f"<redacted:{label}>", cleaned)
+    return cleaned
+
+
+def _normalize_item_text(text: str, max_chars: int = 220) -> str:
+    collapsed = re.sub(r"\s+", " ", redact_text(text)).strip()
+    if len(collapsed) > max_chars:
+        collapsed = collapsed[: max_chars - 1].rstrip() + "…"
+    return collapsed
+
+
+def _today_str() -> str:
+    return dt.datetime.now().strftime("%Y-%m-%d")
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+@contextlib.contextmanager
+def _project_lock(memory_dir: Path) -> Iterator[None]:
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = memory_dir / ".lock"
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def _load_meta(project: ProjectContext) -> Dict[str, Any]:
+    meta_path = project.memory_dir / "meta.json"
+    if meta_path.is_file():
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {
+        "name": project.name,
+        "key": project.key,
+        "canonical_root": str(project.canonical_root),
+        "storage_mode": project.storage_mode,
+        "created_at": _now_iso(),
+        "next_seq": {meta[1]: 1 for meta in SECTION_META.values()},
+    }
+
+
+def _save_meta(project: ProjectContext, meta: Dict[str, Any]) -> None:
+    meta["name"] = project.name
+    meta["key"] = project.key
+    meta["canonical_root"] = str(project.canonical_root)
+    meta["storage_mode"] = project.storage_mode
+    meta["updated_at"] = _now_iso()
+    _atomic_write_text(
+        project.memory_dir / "meta.json",
+        json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+def _parse_index(content: str) -> Dict[str, List[IndexItem]]:
+    sections: Dict[str, List[IndexItem]] = {k: [] for k in SECTION_ORDER}
+    current: Optional[str] = None
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if line.startswith("## "):
+            heading = line[3:].strip().lower()
+            current = HEADING_TO_SECTION.get(heading)
+            continue
+        if current and line.startswith("- ["):
+            m = ITEM_LINE_RE.match(line)
+            if m:
+                sections[current].append(IndexItem(m.group(1), m.group(2), m.group(3).strip()))
+    return sections
+
+
+def _render_index(project: ProjectContext, sections: Dict[str, List[IndexItem]]) -> str:
+    lines: List[str] = [f"# Project Memory: {project.name}", ""]
+    for key in SECTION_ORDER:
+        heading, _ = SECTION_META[key]
+        lines.append(f"## {heading}")
+        items = sections.get(key, [])
+        if not items:
+            lines.append("<!-- empty -->")
+        else:
+            for item in items:
+                lines.append(f"- [{item.item_id}] {item.date} {item.text}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _sync_next_seq(meta: Dict[str, Any], sections: Dict[str, List[IndexItem]]) -> Dict[str, int]:
+    seq: Dict[str, int] = dict(meta.get("next_seq") or {})
+    for key, (_, prefix) in SECTION_META.items():
+        cur = int(seq.get(prefix, 1))
+        for item in sections.get(key, []):
+            parts = item.item_id.split("-")
+            if len(parts) == 2 and parts[0] == prefix and parts[1].isdigit():
+                cur = max(cur, int(parts[1]) + 1)
+        seq[prefix] = cur
+    meta["next_seq"] = seq
+    return seq
+
+
+def _snapshot_index(project: ProjectContext, retain: int) -> None:
+    index_path = project.memory_dir / "index.md"
+    if not index_path.is_file():
+        return
+    snap_dir = project.memory_dir / "snapshots"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    shutil.copy2(index_path, snap_dir / f"index-{ts}.md")
+    snaps = sorted(snap_dir.glob("index-*.md"))
+    for old in snaps[: max(0, len(snaps) - max(1, retain))]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def read_index(project: ProjectContext) -> str:
+    index_path = project.memory_dir / "index.md"
+    if not index_path.is_file():
+        return ""
+    try:
+        return index_path.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+
+
+def index_stats(project: ProjectContext, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    cfg = config if config is not None else load_config()
+    text = read_index(project)
+    sections = _parse_index(text) if text else {k: [] for k in SECTION_ORDER}
+    item_count = sum(len(v) for v in sections.values())
+    byte_size = len(text.encode("utf-8"))
+    max_items = int(cfg.get("max_index_items", 60))
+    max_bytes = int(cfg.get("max_index_bytes", 6144))
+    warn_ratio = float(cfg.get("compact_warn_ratio", 0.85))
+    over_cap = item_count > max_items or byte_size > max_bytes
+    approaching_cap = (
+        not over_cap
+        and (item_count >= int(max_items * warn_ratio) or byte_size >= int(max_bytes * warn_ratio))
+    )
+    target_bytes = int(max_bytes * 0.70)
+    capacity_warning: Optional[str] = None
+    if over_cap:
+        capacity_warning = (
+            f"OVER CAPACITY: index.md is {byte_size} bytes / {item_count} items "
+            f"(limit {max_bytes} bytes / {max_items} items). Consolidate and prune below "
+            f"~{target_bytes} bytes on the next checkpoint: merge duplicates, drop stale/completed entries, "
+            "and keep each L1 line <= 180 chars."
+        )
+    elif approaching_cap:
+        capacity_warning = (
+            f"APPROACHING CAPACITY: index.md is {byte_size} bytes / {item_count} items "
+            f"(limit {max_bytes} bytes / {max_items} items). Prefer updating/pruning existing entries "
+            "and keeping L1 lines concise."
+        )
+    return {
+        "item_count": item_count,
+        "byte_size": byte_size,
+        "max_items": max_items,
+        "max_bytes": max_bytes,
+        "over_cap": over_cap,
+        "approaching_cap": approaching_cap,
+        "needs_compaction": over_cap or approaching_cap,
+        "capacity_warning": capacity_warning,
+        "per_section": {k: len(sections[k]) for k in SECTION_ORDER},
+    }
+
+
+def _open_db(project: ProjectContext) -> sqlite3.Connection:
+    db_path = project.memory_dir / "search.sqlite"
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS episodes (
+            id TEXT PRIMARY KEY,
+            ts TEXT NOT NULL,
+            conversation_id TEXT,
+            summary TEXT NOT NULL,
+            body TEXT NOT NULL,
+            files TEXT NOT NULL,
+            ops_json TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+            episode_id UNINDEXED,
+            summary,
+            body,
+            files,
+            tokenize='unicode61'
+        )
+        """
+    )
+    return conn
+
+
+def _append_episode(
+    project: ProjectContext,
+    *,
+    conversation_id: str,
+    episode_summary: str,
+    files: List[str],
+    ops_applied: List[Dict[str, Any]],
+) -> str:
+    ep_id = f"ep-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    ts = _now_iso()
+    clean_summary = redact_text(episode_summary).strip()
+    clean_files = [redact_text(str(f)).strip() for f in files if str(f).strip()]
+    record = {
+        "id": ep_id,
+        "ts": ts,
+        "project": project.name,
+        "project_key": project.key,
+        "conversation_id": conversation_id,
+        "episode_summary": clean_summary,
+        "files": clean_files,
+        "ops": ops_applied,
+    }
+    ep_dir = project.memory_dir / "episodes"
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    month_file = ep_dir / f"{dt.datetime.now().strftime('%Y-%m')}.jsonl"
+    with open(month_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
+
+    body_parts = [clean_summary]
+    for op in ops_applied:
+        if op.get("text"):
+            body_parts.append(str(op["text"]))
+    body_text = "\n".join(p for p in body_parts if p)
+    files_text = ", ".join(clean_files)
+
+    conn = _open_db(project)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO episodes(id, ts, conversation_id, summary, body, files, ops_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (ep_id, ts, conversation_id, clean_summary, body_text, files_text, json.dumps(ops_applied, ensure_ascii=False)),
+        )
+        conn.execute("DELETE FROM episodes_fts WHERE episode_id = ?", (ep_id,))
+        conn.execute(
+            "INSERT INTO episodes_fts(episode_id, summary, body, files) VALUES (?, ?, ?, ?)",
+            (ep_id, clean_summary, body_text, files_text),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return ep_id
+
+
+def apply_checkpoint(
+    project: ProjectContext,
+    *,
+    ops: Optional[List[Dict[str, Any]]] = None,
+    episode_summary: str = "",
+    files: Optional[List[str]] = None,
+    skip: bool = False,
+    conversation_id: str = "",
+    config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    if project.excluded:
+        return {
+            "status": "excluded",
+            "project": project.name,
+            "message": "Project path is excluded from memory persistence.",
+        }
+
+    cfg = config if config is not None else load_config()
+    raw_ops = ops or []
+    clean_files = files or []
+
+    if skip and not raw_ops:
+        stats = index_stats(project, cfg)
+        return {
+            "status": "skipped",
+            "project": project.name,
+            "memory_dir": str(project.memory_dir),
+            "stats": stats,
+        }
+
+    today = _today_str()
+    max_item_chars = int(cfg.get("max_item_chars", 220))
+    applied: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+
+    with _project_lock(project.memory_dir):
+        meta = _load_meta(project)
+        existing_text = read_index(project)
+        sections = _parse_index(existing_text) if existing_text else {k: [] for k in SECTION_ORDER}
+        seq = _sync_next_seq(meta, sections)
+
+        mutated_index = False
+
+        for raw in raw_ops:
+            if not isinstance(raw, dict):
+                continue
+            action = str(raw.get("action", "")).strip().lower()
+            section = str(raw.get("section", "")).strip().lower()
+            if section not in SECTION_META:
+                warnings.append(f"Unknown section ignored: {section!r}")
+                continue
+            _, prefix = SECTION_META[section]
+            items = sections[section]
+
+            if action == "add":
+                text = _normalize_item_text(str(raw.get("text", "")), max_chars=max_item_chars)
+                if not text:
+                    warnings.append("Empty text for add ignored")
+                    continue
+                norm = text.lower()
+                dup = next((it for it in items if it.text.lower() == norm), None)
+                if dup is not None:
+                    dup.date = today
+                    applied.append({"action": "dedup_touch", "section": section, "id": dup.item_id, "text": dup.text})
+                    mutated_index = True
+                    continue
+                next_num = seq[prefix]
+                seq[prefix] = next_num + 1
+                item_id = f"{prefix}-{next_num:02d}"
+                items.append(IndexItem(item_id=item_id, date=today, text=text))
+                applied.append({"action": "add", "section": section, "id": item_id, "text": text})
+                mutated_index = True
+
+            elif action == "update":
+                target_id = str(raw.get("id", "")).strip().upper()
+                text = _normalize_item_text(str(raw.get("text", "")), max_chars=max_item_chars)
+                if not target_id or not text:
+                    warnings.append(f"Invalid update op: {raw!r}")
+                    continue
+                found = None
+                for sec_key in SECTION_ORDER:
+                    for it in sections[sec_key]:
+                        if it.item_id.upper() == target_id:
+                            found = it
+                            break
+                    if found:
+                        break
+                if found is not None:
+                    found.date = today
+                    found.text = text
+                    applied.append({"action": "update", "section": section, "id": found.item_id, "text": text})
+                    mutated_index = True
+                else:
+                    # Graceful fallback: add as new item if ID wasn't found
+                    next_num = seq[prefix]
+                    seq[prefix] = next_num + 1
+                    item_id = f"{prefix}-{next_num:02d}"
+                    items.append(IndexItem(item_id=item_id, date=today, text=text))
+                    applied.append({"action": "add_fallback", "section": section, "id": item_id, "text": text})
+                    warnings.append(f"ID {target_id} not found; added as {item_id}")
+                    mutated_index = True
+
+            elif action == "delete":
+                target_id = str(raw.get("id", "")).strip().upper()
+                if not target_id:
+                    warnings.append("Missing id for delete ignored")
+                    continue
+                removed = False
+                for sec_key in SECTION_ORDER:
+                    before = len(sections[sec_key])
+                    sections[sec_key] = [it for it in sections[sec_key] if it.item_id.upper() != target_id]
+                    if len(sections[sec_key]) < before:
+                        removed = True
+                if removed:
+                    applied.append({"action": "delete", "section": section, "id": target_id})
+                    mutated_index = True
+                else:
+                    warnings.append(f"ID {target_id} not found for delete")
+            else:
+                warnings.append(f"Unknown action ignored: {action!r}")
+
+        if mutated_index or not (project.memory_dir / "index.md").is_file():
+            _snapshot_index(project, int(cfg.get("snapshot_retain", 10)))
+            rendered = _render_index(project, sections)
+            _atomic_write_text(project.memory_dir / "index.md", rendered)
+
+        _save_meta(project, meta)
+
+        episode_id: Optional[str] = None
+        if applied or episode_summary.strip():
+            episode_id = _append_episode(
+                project,
+                conversation_id=conversation_id,
+                episode_summary=episode_summary.strip() or f"{len(applied)} index operation(s)",
+                files=clean_files,
+                ops_applied=applied,
+            )
+
+    stats = index_stats(project, cfg)
+    if stats.get("capacity_warning"):
+        warnings.append(str(stats["capacity_warning"]))
+    return {
+        "status": "saved" if (applied or episode_id) else "no_changes",
+        "project": project.name,
+        "project_key": project.key,
+        "storage_mode": project.storage_mode,
+        "memory_dir": str(project.memory_dir),
+        "episode_id": episode_id,
+        "applied_count": len(applied),
+        "applied": applied,
+        "warnings": warnings,
+        "capacity_warning": stats.get("capacity_warning"),
+        "stats": stats,
+    }
+
+
+def _fts_query_string(query: str) -> Optional[str]:
+    tokens = re.findall(r"[A-Za-z0-9_]+", query)
+    if not tokens:
+        return None
+    return " OR ".join(f'"{t}"' for t in tokens[:12])
+
+
+def search_memory(
+    project: ProjectContext,
+    query: str,
+    *,
+    limit: int = 5,
+) -> Dict[str, Any]:
+    limit = max(1, min(int(limit), 30))
+    q = query.strip()
+
+    index_text = read_index(project)
+    sections = _parse_index(index_text) if index_text else {k: [] for k in SECTION_ORDER}
+
+    index_matches: List[Dict[str, str]] = []
+    q_lower = q.lower()
+    terms = [t for t in re.split(r"\s+", q_lower) if t]
+
+    for sec_key in SECTION_ORDER:
+        for item in sections[sec_key]:
+            hay = f"{item.item_id} {item.text}".lower()
+            if not q or q == "*" or q_lower in hay or (terms and all(t in hay for t in terms)):
+                index_matches.append(
+                    {"id": item.item_id, "section": sec_key, "date": item.date, "text": item.text}
+                )
+
+    episodes: List[Dict[str, Any]] = []
+    db_path = project.memory_dir / "search.sqlite"
+    if db_path.is_file():
+        conn = _open_db(project)
+        try:
+            seen_ids = set()
+            if not q or q == "*":
+                rows = conn.execute(
+                    "SELECT id, ts, summary, files, ops_json FROM episodes ORDER BY ts DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                for row in rows:
+                    seen_ids.add(row[0])
+                    episodes.append(_row_to_episode(row))
+            else:
+                fts_q = _fts_query_string(q)
+                if fts_q:
+                    try:
+                        rows = conn.execute(
+                            """
+                            SELECT e.id, e.ts, e.summary, e.files, e.ops_json
+                            FROM episodes_fts f
+                            JOIN episodes e ON e.id = f.episode_id
+                            WHERE episodes_fts MATCH ?
+                            ORDER BY bm25(episodes_fts)
+                            LIMIT ?
+                            """,
+                            (fts_q, limit),
+                        ).fetchall()
+                        for row in rows:
+                            seen_ids.add(row[0])
+                            episodes.append(_row_to_episode(row))
+                    except sqlite3.OperationalError:
+                        pass
+
+                # Substring LIKE fallback (essential for CJK phrases without spaces)
+                if len(episodes) < limit:
+                    like_pat = f"%{q}%"
+                    rows = conn.execute(
+                        """
+                        SELECT id, ts, summary, files, ops_json
+                        FROM episodes
+                        WHERE summary LIKE ? OR body LIKE ? OR files LIKE ?
+                        ORDER BY ts DESC
+                        LIMIT ?
+                        """,
+                        (like_pat, like_pat, like_pat, limit),
+                    ).fetchall()
+                    for row in rows:
+                        if row[0] not in seen_ids:
+                            seen_ids.add(row[0])
+                            episodes.append(_row_to_episode(row))
+                            if len(episodes) >= limit:
+                                break
+        finally:
+            conn.close()
+
+    return {
+        "project": project.name,
+        "project_key": project.key,
+        "storage_mode": project.storage_mode,
+        "memory_dir": str(project.memory_dir),
+        "query": q,
+        "index_matches": index_matches[:limit],
+        "episodes": episodes[:limit],
+        "stats": index_stats(project),
+    }
+
+
+def _row_to_episode(row: Tuple[Any, ...]) -> Dict[str, Any]:
+    try:
+        ops = json.loads(row[4]) if row[4] else []
+    except Exception:
+        ops = []
+    return {
+        "id": row[0],
+        "ts": row[1],
+        "summary": row[2],
+        "files": [f.strip() for f in str(row[3]).split(",") if f.strip()],
+        "ops": ops,
+    }

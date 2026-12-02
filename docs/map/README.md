@@ -35,7 +35,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | [bench](bench.md) | `hansa/bench`, `contrib/bench` | The optional Linux VM bench for workers' checks. |
 | [example](example.md) | `hansa/example` | `hansa example`: the sample project, desk and first task. |
 | [Codex adapter](codex.md) | `contrib/codex` | Workers on OpenAI's Codex command line. |
-| [Antigravity adapter](antigravity.md) | `contrib/antigravity` | Workers on Google's Antigravity command line. |
+| [Antigravity adapter](antigravity.md) | `contrib/antigravity`, `hansa/coord_antigravity.py`, `hansa/acp_host`, `hansa/auto_approve`, `hansa/project_memory` | Antigravity workers and Route 2A ACP coordinator (TUI, auto-approval classifier, helper broker, vendored memory). |
 | [project map kit](projectmap.md) | `contrib/projectmap` | The checker, lister and forms that keep this map true. |
 | [tests](tests.md) | `tests` | hansa's test suite, its runner and stand-ins. |
 
