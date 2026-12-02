@@ -2706,6 +2706,11 @@ def cmd_coordinator(a):
     # range counts. The mod reads the other, idle_at, in the desk's settings file at each decision
     given = plan.get("compact") if isinstance(plan.get("compact"), dict) else {}
     working_at = compact_settings({"coordinator_compact": given})["working_at"]
+    # what the session starts with: the provider the plan names (a provider's name, else none), and the model and
+    # effort, the caller's own --model and --effort after hansa's included, as Claude Code takes the last one given
+    provider = plan.get("provider") if isinstance(plan.get("provider"), str) else ""
+    began = {"provider": provider, "model": plugin.given_model(["--model", model, *rest]),
+             "effort": plugin.given_effort(["--effort", effort, *rest] if effort else rest)}
     # preparing the mod never stops the start: a step that fails leaves it off
     mod = plugin.plan(desk, claude)
     argv += ["--autocompact", str(working_at)] if mod["autocompact"] else []
@@ -2714,9 +2719,12 @@ def cmd_coordinator(a):
         env["HANSA_MOD_SETTINGS"] = str(desk.settings_path)
         if clear:  # the mod clears the session in this window; without the mod nothing does
             env["HANSA_MOD_CLEAR_DAILY"] = clear
-        # its status line, from what hansa serve writes (plugin.summary)
-        env.update(plugin.line_env(desk, plugin.given_effort(["--effort", effort, *rest] if effort else rest),
-                                   plan.get("language")))
+        # its status line, from what hansa serve writes (plugin.summary), with the effort the session starts with
+        env.update(plugin.line_env(desk, began["effort"], plan.get("language")))
+        # and the provider and model it starts with, and what the page held then (the plan's, before the caller's
+        # own words): the mod sends the page's model or effort once the page differs from that
+        env.update(plugin.started_env(began["provider"], began["model"],
+                                      {"provider": provider, "model": model, "effort": effort}))
     for line in [plugin.left_text(mod)] + plugin.start_lines(mod, clear):
         if line:
             print(f"hansa: {line}", file=sys.stderr)
@@ -2746,7 +2754,8 @@ def cmd_coordinator(a):
     cmd_coordinator_turn(argparse.Namespace(desk=str(desk.root), pid=os.getpid(), forget=True))
     # what hansa did at this start, kept in the desk by its owner (root's, by the account's hansa) for status and the
     # page, with the --autocompact options of the whole command line, the caller's too, as given, and the window
-    rec = plugin.start_record(mod, argv + rest, plan.get("started"), clear)
+    rec = plugin.start_record(mod, argv + rest, plan.get("started"), clear,
+                              {**began, "page_provider": provider, "page_model": model, "page_effort": effort})
     unrecorded = "" if not talk else _record_roots_mod(theirs, desk, rec) if theirs else plugin.record(desk, rec)
     if unrecorded:
         print(f"hansa: {unrecorded}", file=sys.stderr)
@@ -2864,7 +2873,7 @@ def _notified(desk: Desk, rest: list) -> list:
 def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
     """The coordinator's part in the desk, done as the desk's owner: the card, the helpers and the
     permissions brought up to date, who runs the coordinator recorded. Returns
-    what starting it needs from the desk: the lanes' checkouts, model, effort and the provider's environment.
+    what starting it needs from the desk: the lanes' checkouts, model, effort, the provider's name and environment.
     talk: an interactive session, refused while the desk's coordinator runs; a run that ends by itself (-p) is
     neither refused nor recorded as the coordinator's start."""
     if talk:
@@ -2906,7 +2915,8 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
     for line in unkept:
         desk.event("no_read_skipped", why=line)
     return {"repos": sorted({ln["repo"] for ln in s["lanes"].values()}), "model": co.get("model") or p["model"],
-            "effort": co.get("effort") or "", "env": provider_env(desk, co["provider"], p, run=False),
+            "effort": co.get("effort") or "", "provider": co["provider"],
+            "env": provider_env(desk, co["provider"], p, run=False),
             "account_state": account_state_paths(desk),
             "no_read": kept, "no_read_refused": unkept,
             "compact": {"working_at": compact_settings(s)["working_at"]}, "started": started,

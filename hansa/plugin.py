@@ -2,9 +2,13 @@
 
 `hansa coordinator` starts the session with `--plugin-dir <a copy of hansa/mod>` and `--autocompact <working_at>`,
 both for that start only; hansa sets no environment variable but HANSA_MOD_SETTINGS, the path of the desk's own
-settings file, HANSA_MOD_CLEAR_DAILY, the window of `--clear-daily HH-HH` when the start gives one, and those of the
-status line (line_env), and changes no settings file, so no worker or `claude` the session starts gets it from hansa. The mod compacts the context once a turn has ended and the session is idle, at idle_at tokens after a minute
-(hooks/register.js says when exactly): it reads idle_at in the desk's settings file, the one the page saves, at each
+settings file, HANSA_MOD_CLEAR_DAILY, the window of `--clear-daily HH-HH` when the start gives one, those of the
+status line (line_env) and those of what the session started with and what the page held then (started_env), and
+changes no settings file, so no worker or `claude` the session starts gets it from hansa. When the page's coordinator
+model or effort differs from what the page held when the session started (so not when only the person's own --model
+or --effort did), the mod sends the page's on the main loop's model requests from the next turn on
+(hooks/register.js says when exactly, and what it leaves as it is). The mod compacts the context once a turn has ended
+and the session is idle, at idle_at tokens after a minute (hooks/register.js says when exactly): it reads idle_at in the desk's settings file, the one the page saves, at each
 decision, so a change there needs nothing kept in step. While the session works, Claude Code's own auto-compact
 compacts it, at the window --autocompact gives (working_at, read when the session starts). Both are the principal's,
 on the page (desk.COMPACT_DEFAULTS). Below idle_at, Claude Code's own idle compaction (2.1.299 or later) may compact a
@@ -21,9 +25,10 @@ files, and the mod writes none.
 The status line: the mod pins one line of hansa's own under the prompt with Claude Code's $.ui.status (one per
 plugin, beside the engine's own pinned notices). Only the person at the terminal sees it, never the model; it does
 not touch the statusLine command of a person's own settings, which stays as it is (hansa gives no statusLine). It
-shows hansa and the desk's name (alert.desk_name); the session's model as /model shows it ($.session.model) and the
-effort of the main loop's latest model request (turn.step, observed and passed on unchanged; or a Stop's effort),
-before the first request the --effort the start gave (HANSA_MOD_EFFORT); then, each only when not zero, what is wrong,
+shows hansa and the desk's name (alert.desk_name); the session's model as /model shows it ($.session.model), or the
+model the mod sent on the main loop's latest model request when it sent another, and the effort of that request as it
+went out (turn.step; the effort also a Stop's), before the first request the --effort the start gave
+(HANSA_MOD_EFFORT); then, each only when not zero, what is wrong,
 what waits for the principal, the work and the workers' worth in the last 24 h; last the page's address without its
 key, which approves releases and which the coordinator could read off its own terminal (hansa web prints the link).
 Its figures come from summary(), which hansa serve writes at each round into SUMMARY in the desk's folder: counts and
@@ -45,9 +50,10 @@ Where things are kept:
                      nothing in the desk, so its copy is under root's home, in a folder of root's own
     start.json       in the desk's .hansa/coordinator-mod/, written by the desk's owner: what hansa did at this start
                      (whether it loaded the mod, and why not) and the --autocompact options of the command line, as
-                     given, and the daily clear's window handed over. Removed before the mod is prepared, and tied
-                     to this start (coordinator.json's at): an earlier start's is never shown. A run that is not
-                     interactive (hansa coordinator -p ...) neither removes nor writes it
+                     given, the daily clear's window handed over, and the provider, model and effort the session
+                     started with (STARTED_WITH) and what the page held then (PAGE_AT_START). Removed before the
+                     mod is prepared, and tied to this start (coordinator.json's at): an earlier start's is never
+                     shown. A run that is not interactive (hansa coordinator -p ...) neither removes nor writes it
     cleared.json     beside it, written by the desk's owner from the session's SessionStart hook for /clear: when the
                      session was last cleared (the daily clear or anyone's), tied to the start as start.json is, and
                      removed with it. Root's session on an account's desk records none
@@ -72,7 +78,7 @@ import time
 from pathlib import Path
 
 from . import account, up
-from .desk import Desk, compact_settings, mkdir_private, now, write_json
+from .desk import EFFORTS, NAME, Desk, compact_settings, mkdir_private, model_name_ok, now, write_json
 from .states import STARTED, awaiting_review
 
 MOD = Path(__file__).with_name("mod")
@@ -87,6 +93,13 @@ HELP = "More: hansa help inbox"
 WINDOW = re.compile(r"^([0-9]{1,2})-([0-9]{1,2})$")
 MISSED = 2  # this many windows ended without a clear: the clear's line is a warning
 SUMMARY = "statusline.json"  # in the desk's folder: what hansa serve writes for the line (summary)
+# What start.json keeps of what the coordinator's session started with (start_record): the coordinator provider's
+# name, the model and the effort, as hansa coordinator handed them to the mod (started_env, line_env)
+STARTED_WITH = ("provider", "model", "effort")
+# and what the page held for the coordinator when it started (the provider, the model, its provider's when the page
+# left it blank, and the effort), before the caller's own --model and --effort: the mod sends the page's model or effort
+# only once the page differs from these (started_env)
+PAGE_AT_START = ("page_provider", "page_model", "page_effort")
 # The thresholds' names, the same in hansa status, the page and the docs
 WORDS = {"idle_at": ("compact when idle at", "tokens"), "working_at": ("compact while working at", "tokens")}
 
@@ -264,12 +277,15 @@ def options(cmd: list, option: str) -> list:
     return out
 
 
-def start_record(p: dict, cmd: list, start, clear: str = "") -> dict:
+def start_record(p: dict, cmd: list, start, clear: str = "", started: dict | None = None) -> dict:
     """What the desk keeps of this start: whether hansa loaded the mod, and why not; the --autocompact options of
-    cmd, the whole command line Claude Code is started with; and the window of --clear-daily ('' for none), handed to
-    the mod when it loads. start: coordinator.json's at, which coordinator_desk wrote for this start."""
+    cmd, the whole command line Claude Code is started with; the window of --clear-daily ('' for none), handed to
+    the mod when it loads; and what the session started with (started_env's provider, model and effort) and what the
+    page held then (PAGE_AT_START). start: coordinator.json's at, which coordinator_desk wrote for this start."""
+    started = started or {}
     return {"start": start, "loaded": p["on"], "why": p.get("why", ""),
-            "autocompact_options": options(cmd, "--autocompact"), "version": p.get("version", ""), "clear_daily": clear}
+            "autocompact_options": options(cmd, "--autocompact"), "version": p.get("version", ""), "clear_daily": clear,
+            **{k: started.get(k, "") for k in (*STARTED_WITH, *PAGE_AT_START)}}
 
 
 def forget(desk: Desk) -> None:
@@ -296,9 +312,18 @@ def record_start(desk: Desk, rec: dict, root: bool = False) -> None:
              "why": _escaped(" ".join(why.split())[:300]) if isinstance(why, str) else "",
              "autocompact_options": opts if _words(opts) else None,
              "version": v if isinstance(v, str) and re.fullmatch(r"\d{1,6}\.\d{1,6}\.\d{1,6}", v) else "",
-             "clear_daily": _window(rec.get("clear_daily")), "root": root}
+             "clear_daily": _window(rec.get("clear_daily")), "root": root,
+             **{k: _started(k, rec.get(k)) for k in (*STARTED_WITH, *PAGE_AT_START)}}
     mkdir_private(desk.mod_dir)
     write_json(desk.mod_dir / "start.json", clean)
+
+
+def _started(field: str, x):
+    """A recorded provider, model or effort the session started with, or the page held then (page_...), as given; ''
+    for none; None when it is not one of its kind (a provider's name, a model's name, a level of EFFORTS)."""
+    ok = {"provider": lambda v: bool(NAME.match(v)), "model": model_name_ok,
+          "effort": lambda v: v in EFFORTS}[field.removeprefix("page_")]
+    return x if isinstance(x, str) and (x == "" or ok(x)) else None
 
 
 def unrecorded_text(where, e) -> str:
@@ -553,6 +578,36 @@ def given_effort(words: list) -> str:
         elif w.startswith("--effort="):
             out = w.partition("=")[2]
     return out
+
+
+def given_model(words: list) -> str:
+    """The model a command line gives claude (--model X, --model=X), the last one given; '' for none."""
+    out = ""
+    for i, w in enumerate(words):
+        if w == "--model" and i + 1 < len(words):
+            out = words[i + 1]
+        elif w.startswith("--model="):
+            out = w.partition("=")[2]
+    return out
+
+
+def started_env(provider: str, model: str, page: dict | None = None) -> dict:
+    """What hansa coordinator hands the mod, beside HANSA_MOD_SETTINGS, of what the session started with: the
+    coordinator provider's name and the model (the last --model of the command line; the effort it started with is
+    line_env's HANSA_MOD_EFFORT); and page, what the page held for the coordinator then (PAGE_AT_START: its provider,
+    model and effort, before the caller's own --model and --effort). The mod sends the page's coordinator model or
+    effort on the main loop's requests, from the next turn on, only once the page differs from what it held then
+    (hooks/register.js says when exactly), so the caller's own words hold until the page changes. What is not of its
+    kind is not handed over: without the provider, or without all of what the page held, the mod sends nothing."""
+    page = page or {}
+    held = {"HANSA_MOD_PAGE_PROVIDER": page.get("provider"), "HANSA_MOD_PAGE_MODEL": page.get("model"),
+            "HANSA_MOD_PAGE_EFFORT": page.get("effort")}
+    # a provider and a model (never blank: a blank model on the page is its provider's), and a level or '' for none
+    whole = _started("provider", page.get("provider")) not in (None, "") and \
+        _started("model", page.get("model")) not in (None, "") and _started("effort", page.get("effort")) is not None
+    return {**({"HANSA_MOD_PROVIDER": provider} if isinstance(provider, str) and NAME.match(provider) else {}),
+            **({"HANSA_MOD_MODEL": model} if model_name_ok(model) else {}),
+            **(held if whole else {})}
 
 
 def line_env(desk: Desk, effort: str, language, only: bool = False) -> dict:
