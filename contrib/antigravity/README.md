@@ -56,7 +56,9 @@ In a worker's run, `agy` and the commands it runs get the run's temporary folder
 sandbox lets them write it, and it is removed with the run. (The provider check and the quota call after a run
 start srt without `CLAUDE_CODE_TMPDIR`, so `agy` gets srt's default there.) srt sets its child's `TMPDIR` from its own `CLAUDE_CODE_TMPDIR`, or to
 `/tmp/claude` when that is unset, whatever `TMPDIR` it was given. So the adapter starts srt with
-`CLAUDE_CODE_TMPDIR` set to the run's folder and removes it again before `agy` starts.
+`CLAUDE_CODE_TMPDIR` set to the run's folder and removes it again before `agy` starts. The run's folders hansa
+names to a worker's commands (`HANSA_PICTURES_DIR`, and with the bench `HANSA_BENCH_DIR` and
+`HANSA_BENCH_EPOCH`) reach `agy` and its commands when hansa gives them.
 
 The run is stopped at hansa's turn ceiling and on a stop signal, with everything `agy` started; its stored
 conversation is deleted from the workers' home however it ended. Each tool step counts once toward `--max-turns`

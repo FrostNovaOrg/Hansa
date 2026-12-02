@@ -167,6 +167,7 @@ class BenchIntegrationTest(unittest.TestCase):
         self.desk._bench.register.assert_not_called()
 
     def test_both_workers_submit(self):
+        from contrib.antigravity.tests import agykit
         from contrib.codex.tests.codexkit import WRAPPER, FAKES, shim
         self.enable()
         fake = self.c.tmp / "submit-worker"
@@ -176,31 +177,57 @@ class BenchIntegrationTest(unittest.TestCase):
             "folder = Path(os.environ['HANSA_BENCH_DIR'])\nscript = folder / 'run.sh'\n" +
             "script.write_text('echo evidence')\n" +
             "with contextlib.redirect_stdout(io.StringIO()): main(['bench', 'run', '--script', str(script)])\n" +
-            "print(json.dumps({'type': 'turn.completed'} if 'exec' in sys.argv else {'result': 'done'}))\n")
+            "if 'stream-json' in sys.argv:\n" +
+            "    assert 'HANSA_BENCH_DIR' in sys.stdin.read()\n" +
+            "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'done'}}))\n" +
+            "else:\n" +
+            "    print(json.dumps({'type': 'turn.completed'} if 'exec' in sys.argv else {'result': 'done'}))\n")
         fake.chmod(0o755)
-        for kind in ("claude", "codex"):
+        agy_runs = self.c.tmp / "agy-runs"
+        agy_runs.mkdir(exist_ok=True)
+        (self.c.tmp / "fake.json").write_text("{}")
+        for kind in ("claude", "codex", "antigravity"):
             with self.subTest(worker=kind):
                 if kind == "codex" and sys.platform != "darwin":
                     self.skipTest("Codex adapter workers require macOS; its sandbox guard is unchanged")
+                if kind == "antigravity":
+                    settings = self.desk.settings()
+                    lane_net = settings["lanes"]["a"].setdefault("network", [])
+                    if "localhost" not in lane_net:
+                        lane_net.append("localhost")
+                    write_json(self.desk.settings_path, settings)
                 tid = self.desk.new_task("submit evidence", lane="a")
                 env = run.provider_env(self.desk, "claude", self.desk.settings()["providers"]["claude"])
+                program = fake
                 if kind == "codex":
+                    program = WRAPPER
                     env.update(ANTHROPIC_BASE_URL=shim.PLACEHOLDER, HANSA_CODEX_BIN=str(fake),
                                HANSA_CODEX_HOME=str(self.c.tmp / "codex-home"),
                                HANSA_CODEX_LOGS=str(self.c.tmp / "logs"), HANSA_CODEX_SRT=str(FAKES / "srt"))
-                with patch.object(run, "claude_bin", return_value=str(WRAPPER if kind == "codex" else fake)), \
-                        patch.object(run, "provider_env", return_value=env):
+                elif kind == "antigravity":
+                    program = agykit.WRAPPER
+                    env.update(HANSA_ANTIGRAVITY_RUN="1", HANSA_ANTIGRAVITY_BIN=str(fake),
+                               HANSA_ANTIGRAVITY_HOME=str(self.c.tmp / "agy-home"),
+                               HANSA_ANTIGRAVITY_SRT=str(agykit.FAKES / "srt"),
+                               HANSA_ANTIGRAVITY_READ_POLICY=run.antigravity_read_policy(self.desk))
+                with contextlib.ExitStack() as stack:
+                    if kind == "antigravity":
+                        stack.enter_context(patch.object(run, "WORKER_TMP_ROOT", str(agy_runs)))
+                    stack.enter_context(patch.object(run, "claude_bin", return_value=str(program)))
+                    stack.enter_context(patch.object(run, "provider_env", return_value=env))
                     proc = run.start(self.desk, tid, "a", "claude")
                     self.assertEqual(proc.wait(timeout=30), 0, (self.desk.raw_dir(tid) / "run.err").read_text())
                 worker, deadline = self.bench.workers[tid]
                 request = next(worker.directories[0][0].glob("*.request"))
                 self.bench.poll(True, True)  # a resource hold still queues, without starting a VM.
                 self.bench.pending.result(timeout=10)
-                self.assertEqual(self.bench.broker.waiting[0].request["script"], "echo evidence")
+                self.assertEqual(self.bench.broker.waiting[-1].request["script"], "echo evidence")
                 self.assertIn(request.stem, worker.claimed)
                 self.bench.broker.vm.start.assert_not_called()
                 self.assertLessEqual(deadline - run.time.monotonic(), 60 * 240)
-                self.assertIn("/out", (self.desk.raw_dir(tid) / run.RESUME_ARGV).read_text())
+                resume_argv = (self.desk.raw_dir(tid) / run.RESUME_ARGV).read_text()
+                self.assertIn("/out", resume_argv)
+                self.assertIn("HANSA_BENCH_DIR", resume_argv)
                 run.remove_sandbox_tmp(self.desk, tid)
                 self.desk.update(tid, state="done", pid=None)
 

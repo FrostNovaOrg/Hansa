@@ -337,8 +337,8 @@ or ask `scout` when reading is enough; say what you need back.
   who-changes-what`.
 
 ## Facts you can rely on
-- The optional Linux VM bench is off by default. When enabled, newly started Claude Code and Codex
-  workers can submit offline server, browser and terminal checks. More: `hansa help test-bench`.
+- The optional Linux VM bench is off by default. When enabled, newly started workers can submit
+  offline server, browser and terminal checks. More: `hansa help test-bench`.
 - A provider at its usage limit rests (until the reset time the error gives, else the desk's
   `cool_minutes`), and the task moves to the lane's next provider without using a try (5 times).
   Credit rests until the principal confirms a top-up on the page or saves a new key.
