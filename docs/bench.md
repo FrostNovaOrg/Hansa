@@ -78,11 +78,14 @@ When the guest's installation (`contrib/bench/provision.sh`) fails, `hansa bench
 and `hansa bench status` say so in one sentence: whether it exited with a status or ran out
 of hansa's time (in minutes), and which of its steps was running. provision.sh prints a plain
 marker before each step (`step: update package lists`, `step: install packages (chromium,
-fonts and tools)`, `step: make the slots disk`, ...). Below that sentence come the last 20
+fonts and tools)`, `step: check Python and Node.js, then clean the package cache`,
+`step: make the slots disk`, ...). Below that sentence come the last 20
 lines that step printed, stdout and stderr together, each cut to 200 characters, with stored
 keys replaced. A run killed with status 137 says the guest ran out of memory only when the
 kernel's own out-of-memory line is among what the step printed; otherwise it gives no reason.
 The output is held in memory only; the build's record keeps the sentence and those lines.
+The runtime check stops the build if the Python version differs from 3.13 or
+Node.js fails to start.
 `/work`, `/out`, `/tmp` and `/dev/shm` share a 4 GiB disk limit, including the
 snapshot and filesystem overhead. Further writes fail with "No space left on device".
 A separate fixed-size ext4 image bounds peak disk growth while leaving the VM root
@@ -144,9 +147,10 @@ the whole tree atomic. The mutation test advances mtime explicitly and also runs
 with a simulated clock that never ticks, so it tests the metadata guard without
 depending on the host clock advancing. Keep that fixture while seals use timestamps.
 
-The guest has Debian 13, Python 3.13, git, headless Chromium, tmux, DejaVu and
-WenQuanYi Micro Hei. WenQuanYi Micro Hei supplies Simplified and Traditional Chinese,
-Japanese and Korean glyphs. Pages can render with different fonts than on a Mac.
+The guest has Debian 13, Python 3.13, Node.js, git, headless Chromium, tmux,
+DejaVu and WenQuanYi Micro Hei. WenQuanYi Micro Hei supplies Simplified and
+Traditional Chinese, Japanese and Korean glyphs. Pages can render with different
+fonts than on a Mac.
 The copy has no git data; make a fresh repository if a command needs one.
 
 Each poll scans up to 4,096 entries in each worker's temporary folder and reads

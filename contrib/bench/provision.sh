@@ -13,13 +13,14 @@ if [ ! -s submission.pub ]; then
     exit 1
 fi
 export DEBIAN_FRONTEND=noninteractive
-packages='bubblewrap nftables tmux chromium fontconfig fonts-dejavu-core fonts-wqy-microhei git python3 openssh-server e2fsprogs'
+packages='bubblewrap nftables tmux chromium fontconfig fonts-dejavu-core fonts-wqy-microhei git python3 nodejs openssh-server e2fsprogs'
 echo 'step: update package lists'
 apt-get update
 echo 'step: install packages (chromium, fonts and tools)'
 apt-get install -y --no-install-recommends $packages
-echo 'step: check Python and clean the package cache'
+echo 'step: check Python and Node.js, then clean the package cache'
 python3 -I -c 'import sys; sys.exit(sys.version_info[:2] != (3, 13))'
+node -e ''
 apt-get clean
 
 echo 'step: set up the bench account'
