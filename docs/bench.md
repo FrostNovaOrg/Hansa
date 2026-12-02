@@ -19,9 +19,9 @@ give its path with the global `--desk` option:
    Keep `hansa serve` running to handle hand-ins.
 
 Its fixed Debian 13 VM uses Apple's Virtualization framework (VZ), without host
-shares or application forwarding. Claude Code and Codex workers receive access
+shares or application forwarding. Claude Code, Codex and Antigravity workers receive access
 and instructions when started while it is enabled. A worker started while it is off gets the bench folder
-and epoch if resumed after it is turned on, but its pinned system prompt still has
+and epoch if resumed after it is turned on (the Antigravity adapter refuses `--resume`), but its pinned system prompt still has
 no bench instructions. The Codex adapter's sandbox checks still apply.
 
 Coordinator commands accept global `--desk`: `hansa bench build`, `rebuild`,

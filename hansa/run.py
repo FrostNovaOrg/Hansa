@@ -8443,8 +8443,8 @@ that starts everything, waits for readiness, exercises it and saves evidence in 
 Run `hansa bench run --script FILE --timeout 300`. Wait without editing source;
 copying happens when admitted. Each hand-in starts fresh with only its own loopback.
 Downloads and host dependencies are unavailable. Read the result, exit status and
-truncation notices. Artifacts appear automatically under broker-chosen names in your
-temporary folder. Edit source on the Mac and report Linux-specific limits. Guest
+truncation notices. Artifacts appear automatically under broker-chosen names in
+HANSA_BENCH_DIR. Edit source on the Mac and report Linux-specific limits. Guest
 state is deleted after every run. The command prints a request ID; wait for its
 ID.reply in HANSA_BENCH_DIR, then read the report it names there.
 Copy a screenshot the bench returns into `HANSA_PICTURES_DIR` to keep it with the task.
