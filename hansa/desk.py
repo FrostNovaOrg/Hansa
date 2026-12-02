@@ -4131,6 +4131,9 @@ class Desk:
                     self._clear_key(name, by)
             if changed:
                 self.event("settings_saved", by=by, changed=changed)
+            if {"helpers_model", "helpers_effort"} & set(changed):  # the running coordinator's next helper uses them
+                from .cli import refresh_helpers
+                refresh_helpers(self)
         self.ready_news()
         return []
 

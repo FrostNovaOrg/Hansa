@@ -2885,18 +2885,9 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
     p = provider_entry(s, co["provider"])
     if adapter_kind(p):  # also refuse a hand-edited file before preparing a Claude Code session
         raise SystemExit(f"hansa: coordinator provider {co['provider']} is {p['kind']}; the coordinator's session is Claude Code")
-    helpers_model = s.get("helpers_model") or ""
-    if helpers_model and not model_name_ok(helpers_model):
-        raise SystemExit(f"hansa: the helpers' model {helpers_model!r} is not a model name (letters, digits and "
-                         "._:-/[], not starting with -); the principal changes it on the page (Settings, Coordinator)")
-    helpers_effort = s.get("helpers_effort", "")
-    if not isinstance(helpers_effort, str) or helpers_effort not in EFFORTS:
-        raise SystemExit(f"hansa: the helpers' effort {helpers_effort!r} must be one of {', '.join(EFFORTS[1:])}, "
-                         "or empty for each helper's own effort; the principal changes it on the page (Settings, Coordinator)")
+    helpers_model, helpers_effort = helper_choices(s)
     card_said = bring_card(desk, starting=True)
-    for f in sorted(HELPERS.glob("*.md")):
-        _bring(desk, helper_text(f.read_text(encoding="utf-8"), helpers_model, helpers_effort),
-               desk.root / ".claude" / "agents" / f.name, "helper_refreshed")
+    bring_helpers(desk, helpers_model, helpers_effort)
     mine = desk.root / ".claude" / "settings.json"  # hansa keeps its rules current there; the rest is left as it is
     cs = read_json(mine, {})
     cs = {**cs, "permissions": permissions(desk)} if isinstance(cs, dict) else {"permissions": permissions(desk)}
@@ -2922,6 +2913,45 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
             "compact": {"working_at": compact_settings(s)["working_at"]}, "started": started,
             "language": s.get("alert_language"),  # the status line's, until hansa serve's summary gives it
             "card_said": card_said}  # what became of the copy of the card hansa notify on wrote (up.refresh_copy)
+
+
+def helper_choices(s: dict) -> tuple:
+    """The helpers' model and effort in the settings s, as (model, effort); SystemExit for a value a start refuses."""
+    helpers_model = s.get("helpers_model") or ""
+    if helpers_model and not model_name_ok(helpers_model):
+        raise SystemExit(f"hansa: the helpers' model {helpers_model!r} is not a model name (letters, digits and "
+                         "._:-/[], not starting with -); the principal changes it on the page (Settings, Coordinator)")
+    helpers_effort = s.get("helpers_effort", "")
+    if not isinstance(helpers_effort, str) or helpers_effort not in EFFORTS:
+        raise SystemExit(f"hansa: the helpers' effort {helpers_effort!r} must be one of {', '.join(EFFORTS[1:])}, "
+                         "or empty for each helper's own effort; the principal changes it on the page (Settings, Coordinator)")
+    return helpers_model, helpers_effort
+
+
+def bring_helpers(desk: Desk, model: str, effort: str) -> None:
+    """The shipped helper definitions (hansa/agents) into <desk>/.claude/agents/ with the helpers' model and effort,
+    each one that differs recorded as helper_refreshed: at a coordinator's start and after a save (refresh_helpers)."""
+    for f in sorted(HELPERS.glob("*.md")):
+        _bring(desk, helper_text(f.read_text(encoding="utf-8"), model, effort),
+               desk.root / ".claude" / "agents" / f.name, "helper_refreshed")
+
+
+def refresh_helpers(desk: Desk) -> None:
+    """After a save that changed helpers_model or helpers_effort (Desk.save_settings): the helper definitions written
+    again as a coordinator's start would write them now, so that the next helper a running coordinator session
+    starts uses them (Claude Code watches .claude/agents/). Only where a start put them: with none of hansa's in
+    <desk>/.claude/agents/ nothing is written. Never raises: the settings are saved already; a failure is recorded
+    as helpers_unrefreshed, and the next start writes them."""
+    agents = desk.root / ".claude" / "agents"
+    if not any((agents / f.name).is_file() for f in HELPERS.glob("*.md")):
+        return
+    try:
+        bring_helpers(desk, *helper_choices(desk.settings()))
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - SystemExit: a value a start refuses writes nothing
+        try:
+            desk.event("helpers_unrefreshed", error=str(e).removeprefix("hansa: ")[:300])
+        except Exception:  # noqa: BLE001, S110 - a full disk: the next start writes them
+            pass
 
 
 def helper_text(text: str, model: str, effort: str = "") -> str:
