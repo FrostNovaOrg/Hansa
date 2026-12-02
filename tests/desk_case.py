@@ -158,7 +158,7 @@ class DeskCase(unittest.TestCase):
         self.addCleanup(usage.stop)
         self.memory_reading()  # available memory too is the test's, never the machine's
         if not tmp_writable():  # inside a sandbox that keeps /tmp closed: the workers' folders go in the test's own
-            root = unittest.mock.patch("hansa.run.WORKER_TMP_ROOT", str(self.tmp))
+            root = unittest.mock.patch("hansa.run_sandbox.WORKER_TMP_ROOT", str(self.tmp))
             root.start()
             self.addCleanup(root.stop)
 
@@ -818,7 +818,7 @@ class DeskCase(unittest.TestCase):
                         "the process's child is still running")
 
     def unrecordable_start(self, kind, recovering, persistent, restart=False):
-        from hansa import release, run, run_processes, run_records, run_worktrees
+        from hansa import release, run, run_processes, run_records, run_sandbox, run_worktrees
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
         folder.mkdir()
@@ -893,9 +893,9 @@ class DeskCase(unittest.TestCase):
                 self.assertEqual(e.errno, errno.ENOSPC)
         with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch):
             with contextlib.ExitStack() as faults:
-                for module in (hansa.desk, run, run_processes, run_worktrees, release):
+                for module in (hansa.desk, run, run_processes, run_sandbox, run_worktrees, release):
                     faults.enter_context(unittest.mock.patch.object(module, "write_json", side_effect=save))
-                for module in (hansa.desk, run, run_processes, run_records, run_worktrees, release):
+                for module in (hansa.desk, run, run_processes, run_records, run_sandbox, run_worktrees, release):
                     for name in ("write_bytes", "write_text"):
                         if hasattr(module, name):
                             original = getattr(module, name)
@@ -1029,9 +1029,9 @@ class DeskCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def serve_full_disk(self):
-        from hansa import desk, disk, release, run, run_processes, run_records, run_worktrees
+        from hansa import desk, disk, release, run, run_processes, run_records, run_sandbox, run_worktrees
         with contextlib.ExitStack() as full:
-            for obj in (desk, disk, release, run, run_processes, run_records, run_worktrees):
+            for obj in (desk, disk, release, run, run_processes, run_records, run_sandbox, run_worktrees):
                 for name in ("write_json", "write_bytes", "write_text"):
                     if hasattr(obj, name):
                         full.enter_context(unittest.mock.patch.object(obj, name, side_effect=OSError(errno.ENOSPC, "disk full")))
@@ -2848,11 +2848,11 @@ class DeskCase(unittest.TestCase):
         """A desk with a finished task on lane a, lane b's worktree and other runs' temporary folders, and the
         sandbox each kind of run on lane a gets: (what none may read, {kind: (its filesystem settings, what it
         reads)})."""
-        from hansa import run
+        from hansa import run, run_sandbox
         from contrib.codex.tests.codexkit import shim
         for name, value in (("WORKER_TMP_ROOT", self.tmp / "runs"), ("tempdir", self.tmp / "system-tmp")):
             value.mkdir()
-            patch = unittest.mock.patch.object(run if name == "WORKER_TMP_ROOT" else tempfile, name, str(value))
+            patch = unittest.mock.patch.object(run_sandbox if name == "WORKER_TMP_ROOT" else tempfile, name, str(value))
             patch.start()
             self.addCleanup(patch.stop)
         tid = self.desk.new_task("Add hello.txt")
@@ -2862,7 +2862,7 @@ class DeskCase(unittest.TestCase):
         wt = self.desk.worktrees_dir / "a"
         (self.desk.worktrees_dir / "b").mkdir()
         (self.desk.worktrees_dir / "b" / "x.txt").write_text("lane b's")
-        others = [tempfile.mkdtemp(prefix="hansa-t0999-", dir=run.WORKER_TMP_ROOT),  # another worker's (make_worker_tmp)
+        others = [tempfile.mkdtemp(prefix="hansa-t0999-", dir=run_sandbox.WORKER_TMP_ROOT),  # another worker's (make_worker_tmp)
                   tempfile.mkdtemp(prefix="hansa-check-")]  # another lane command's (run_tmp)
         closed = [self.desk.settings_path, self.desk.tasks_dir / tid / "task.md", self.desk.tasks_dir / tid / "result.md",
                   self.desk.lanes_dir / "a" / "brief.md", self.desk.events_path, self.desk.asks_path,
@@ -2874,7 +2874,7 @@ class DeskCase(unittest.TestCase):
         s["providers"]["compat"] = {"kind": "compatible", "model": "m", "effort": "", "base_url": "https://llm.example"}
         self.assertEqual(self.desk.save_settings(s), [])
         lane, p = s["lanes"]["a"], s["providers"]["claude"]
-        mine, tried = (tempfile.mkdtemp(prefix=f"hansa-{tid}-", dir=run.WORKER_TMP_ROOT),
+        mine, tried = (tempfile.mkdtemp(prefix=f"hansa-{tid}-", dir=run_sandbox.WORKER_TMP_ROOT),
                        tempfile.mkdtemp(prefix="hansa-try-"))
         worker = run.sandbox_settings(self.desk, lane, "claude", p, wt, mine)
         both = [wt / "README.md", self.desk.given / "worktrees" / "a" / "README.md", self.repo / ".git" / "HEAD"]

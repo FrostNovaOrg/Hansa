@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-In `hansa serve`: workers, verifiers, sandboxes, checks, tries, queued merges, provider rests and probes. Immediate merges: [CLI](cli.md). See [run records](run-records.md) for progress, verdicts and log publication, [run processes](run-processes.md) for process cleanup and server health, and [run worktrees](run-worktrees.md) for Git guards, commits and change scans.
+In `hansa serve`: workers, verifiers, checks, tries, queued merges, provider rests and probes. Immediate merges: [CLI](cli.md). See [run sandbox](run-sandbox.md) for sandbox settings, probes, tools and lane-command scripts, [run records](run-records.md) for progress, verdicts and log publication, [run processes](run-processes.md) for process cleanup and server health, and [run worktrees](run-worktrees.md) for Git guards, commits and change scans.
 
 ## Data
 
@@ -10,15 +10,12 @@ Task records, redacted logs, raw and blocked runs, worktrees, merge journals, tr
 
 ## Dependencies
 
-Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goals` via `release` and `bench.broker` via `snapshot`. Those of `disk`, `memory`, `gaps`, `page_messages` and `worker_agent` never lead back at load.
+Local imports avoid cycles with `cli`, `release`, `plugin` via `up`, `goals` via `release` and `bench.broker` via `snapshot`. Those of `disk`, `memory`, `gaps` and `page_messages` never lead back at load.
 
 ## Where a change starts
 
 - To change dispatch, restart recovery or queue reasons: `hansa/run.py::Dispatcher._tick`, `hansa/run.py::waiting_detail`
-- To change sandbox read, write or network lists: `hansa/run.py::lane_sandbox`, `hansa/views.py::explain_text`
-- To change allowed tools, commands, subagents or monitors: `hansa/run.py::worker_tool_args`, `hansa/run.py::worker_hooks`
-- To change lane env, temp folders, pictures or attachments: `hansa/run.py::worker_env`, `hansa/run.py::make_worker_tmp`
-- To change sandbox probes or held-lane messages: `hansa/run.py::sandbox_guard`, `hansa/run.py::sandbox_held_text`
+- To change the environment passed at launch: `hansa/run.py::worker_env`
 - To change provider programs, connections or keys at launch: `hansa/run.py::provider_program`, `hansa/run.py::provider_env`
 - To change quota resets, credit, login or model rests, or Ping: `hansa/run.py::rest_provider`, `hansa/run.py::check_provider`
 - To change automatic provider checks or their advice: `hansa/run.py::Dispatcher.probe_providers`, `hansa/run.py::quota_probe_text`
@@ -35,15 +32,11 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 
 ## Parts of the file
 
-- `hansa/run.py::SRT_OUTPUT` to `hansa/run.py::PROVIDER_VARS`: output relay, provider errors and env.
-- `hansa/run.py::SCRIPT_GIT` to `hansa/run.py::TRY_SCRIPT`: lane command scripts.
-- `hansa/run.py::KEY_REST_MINUTES` to `hansa/run.py::LATE_NOTE`: retry limits, reset and refusal patterns, prompts and tools.
-- `hansa/run.py::START_RETRY` to `hansa/run.py::srt_problem`: sandbox probes and start holds.
-- `hansa/run.py::rule` to `hansa/run.py::no_read_rules`: Read rules.
+- `hansa/run.py::CREDIT` to `hansa/run.py::PROVIDER_VARS`: provider errors and env.
+- `hansa/run.py::KEY_REST_MINUTES` to `hansa/run.py::LATE_NOTE`: retry limits, reset and refusal patterns and prompts.
 - `hansa/run.py::_zone` to `hansa/run.py::unreachable_text`: rests, notices, try counts and provider order.
 - `hansa/run.py::CODEX_ADAPTER` to `hansa/run.py::provider_problem`: programs, login and readiness.
 - `hansa/run.py::codex_read_policy` to `hansa/run.py::resumed_worker_argv`: launch env and isolation.
-- `hansa/run.py::is_local` to `hansa/run.py::worker_hooks`: sandbox env, lists, temp folders and tools.
 - `hansa/run.py::with_setup` to `hansa/run.py::wrap_up`: setup, launch, continuations.
 - `hansa/run.py::run_diagnostic` to `hansa/run.py::interrupted_restart`: failure diagnostics, retry work.
 - `hansa/run.py::BLOCKED_DIR` to `hansa/run.py::blocked_line`: blocked output, event cleanup and review.
@@ -53,7 +46,7 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 - `hansa/run.py::close_verification` to `hansa/run.py::rethink_text`: standing verdicts, release files and retry advice.
 - `hansa/run.py::merge_result_lane` to `hansa/run.py::land_merge`: merge checks, batching and landing.
 - `hansa/run.py::TRY_STEPS` to `hansa/run.py::keep_try_log`: lane tries, occupancy and logs.
-- `hansa/run.py::END_RECOVERY_BYTES` to `hansa/run.py::bench_revoke`: recovery log bound and bench access.
+- `hansa/run.py::END_RECOVERY_BYTES` to `hansa/run.py::WorkerBench`: recovery log bound and bench access.
 - `hansa/run.py::Dispatcher` to `hansa/run.py::Dispatcher.verify_after`: dispatch, recovery and release calls.
 - `hansa/run.py::record_serve_code` to `hansa/run.py::waiting_reason`: server version, locale and queue reasons.
 - `hansa/run.py::key_stamp` to `hansa/run.py::check_provider`: provider checks and stale results.

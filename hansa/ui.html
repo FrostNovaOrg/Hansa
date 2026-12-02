@@ -2113,7 +2113,7 @@ const DESK_ROUTE_CODES = ["self", "no_such_desk", "not_running", "port_held", "n
   "same_id", "too_large", "not_reached", "no_reply", "key_refused"];
 const deskRouteText = reply => DESK_ROUTE_CODES.includes(reply?.code) && typeof reply.problems?.[0] === "string"
   ? messageText({code:reply.code, text:reply.problems[0], values:{}}) : "";
-// Where srt was looked for (hansa/run.py, srt_problem); an unknown form is shown as the server wrote it.
+// Where srt was looked for (hansa/run_sandbox.py, srt_problem); an unknown form is shown as the server wrote it.
 function srtWhere(where = "") {
   if (where === "on the PATH of this command; hansa serve has not tried srt yet, and its PATH may differ")
     return "在本命令的 PATH 上找的；hansa serve 还没试过 srt，它的 PATH 可能不同";

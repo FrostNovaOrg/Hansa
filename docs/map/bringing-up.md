@@ -14,7 +14,7 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 
 ## Dependencies
 
-`up` imports `desk`, `run`, `notify` and `account` at load, and `cli`, `plugin` and `views` inside functions; `cli`, `cost`, `menu`, `views`, `plugin` and `example` import `up` at load, `run`, `notify`, `alert`, `desk` and `rests` inside functions. `plugin` reaches most reporting modules inside `summary`. The package itself imports nothing of hansa, and `account` only the package, so both load first. `bin/hansa` runs this checkout's package, not one in the current folder.
+`up` imports `desk`, `run`, `notify` and `account` at load and `cli`, `plugin` and `views` in functions; `cli`, `cost`, `menu`, `views`, `plugin` and `example` import `up` at load, `run_sandbox`, `notify`, `alert`, `desk` and `rests` inside functions. `plugin` reaches most reporting modules inside `summary`. The package imports no hansa modules. `account` imports only the package, so both load first. `bin/hansa` runs this checkout's package, not one in the current folder.
 
 ## Traps
 

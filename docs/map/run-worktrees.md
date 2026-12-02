@@ -6,7 +6,7 @@ Prepare the checkout for a worker, verifier, merge check or lane try. Guard Git'
 
 ## Worktree preparation and Git state
 
-- `hansa/run_worktrees.py::prepare` chooses the starting commit and task branch. `hansa/run_worktrees.py::ready_worktree` creates or checks the linked worktree and sets aside earlier work. `hansa/run_worktrees.py::LaneCannotStart` carries the reason a lane must wait.
+- `hansa/run_worktrees.py::prepare` chooses the starting commit and task branch. For `retry --update`, `hansa/run_worktrees.py::update_branch` merges the current base into the task branch. `hansa/run_worktrees.py::ready_worktree` creates or checks the linked worktree and sets aside earlier work. `hansa/run_worktrees.py::LaneCannotStart` carries the reason a lane must wait.
 - `hansa/run_worktrees.py::git_write_deny` and `hansa/run_worktrees.py::make_git_write_deny` build the sandbox's Git write denials. `hansa/run_worktrees.py::git_folders_kept` shares folder lookups within one start.
 - `hansa/run_worktrees.py::NO_SUBMODULES` and `hansa/run_worktrees.py::worktree_git_settings` govern Git in the checkout. `hansa/run_worktrees.py::no_hooks` creates the empty hooks folder on first use and keeps it in `hansa/run_worktrees.py::_NO_HOOKS`.
 - `hansa/run_worktrees.py::check_git_file` and `hansa/run_worktrees.py::check_git_folder` check the linked worktree's pointers. `hansa/run_worktrees.py::check_head`, `hansa/run_worktrees.py::check_branch_ref` and `hansa/run_worktrees.py::check_no_operation` guard the branch and pending Git operations.
