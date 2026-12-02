@@ -2157,7 +2157,7 @@ class PageTest(DeskCase):
             req = urllib.request.Request(f"{base}/api/settings", method="POST", headers={**headers, "X-Hansa": "1"},
                                          data=json.dumps({"settings": page, "rev": loaded["rev"]}).encode())
             with urllib.request.urlopen(req) as r:
-                self.assertEqual(json.load(r), {"ok": True, "problems": []})
+                self.assertEqual(json.load(r), self.saved())
         finally:
             httpd.shutdown()
             httpd.server_close()
