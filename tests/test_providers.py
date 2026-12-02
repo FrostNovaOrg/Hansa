@@ -4573,10 +4573,11 @@ class ProviderTest(DeskCase):
                 self.assertEqual(tuple(json.loads(table[1])), expected)
 
     def test_the_coordinators_model_is_checked_on_save_by_the_helpers_models_rule(self):
+        # no coordinator started here: the answer says so; the model moves from opus but for "" (the provider's, opus)
         for good in ("", "haiku", "claude-sonnet-5-5", "opus[1m]", "vendor/model.v2"):
             with self.subTest(good=good):
                 self.assertEqual(self.page_save(lambda s: s["coordinator"].update(model=good)),
-                                 {"ok": True, "problems": []})
+                                 self.saved(moved=good != ""))
         for bad in ("-x", "two words", "a\nb", 5, ["haiku"], "x" * 201, 'q"uote'):  # null: not set (see null test)
             with self.subTest(bad=bad):
                 for field, change in (("model", lambda s: s["coordinator"].update(model=bad)),
@@ -4605,15 +4606,17 @@ class ProviderTest(DeskCase):
                 s["lanes"]["a"]["env"] = {"NULL_MODEL_TEST": field}
                 self.assertEqual(self.desk.save_settings(s), [])  # an unrelated change, as a command saves it
                 self.assertEqual(self.desk.settings()["lanes"]["a"]["env"], {"NULL_MODEL_TEST": field})
+                # and as the page saves it: the first round changes the helpers' effort, so the answer says when it
+                # applies (no coordinator started here); the second leaves it as it is, and the answer is the plain one
                 self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="medium")),
-                                 {"ok": True, "problems": []})  # and as the page saves it
+                                 self.saved() if field == "model" else {"ok": True, "problems": []})
                 self.assertEqual(self.desk.settings()["helpers_effort"], "medium")
                 for bad in (5, 0, ["haiku"]):  # anything else still is refused
                     said = self.page_save(lambda s: put(s, bad))
                     self.assertFalse(said["ok"], said)
                     self.assertEqual(len(said["problems"]), 1, said)
                     self.assertEqual(said["problem_details"][0]["values"]["field"], field)
-                self.assertEqual(self.page_save(lambda s: put(s, "")), {"ok": True, "problems": []})
+                self.assertEqual(self.page_save(lambda s: put(s, "")), self.saved())
 
     def test_add_model_without_a_lane_names_the_lane_commands(self):
         said = self.hansa("add", "Work", "--model", "sonnet")
