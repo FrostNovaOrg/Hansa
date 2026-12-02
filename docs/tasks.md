@@ -541,7 +541,7 @@ Limits: 20 files, 20 MB total, distinct names, including inherited files.
 ## Pictures a run keeps
 
 Every worker and verifier run gets a folder for pictures to show the principal, named to its
-commands in `HANSA_PICTURES_DIR` (for Claude Code workers and, through the adapter, Codex workers).
+commands in `HANSA_PICTURES_DIR` (for Claude Code workers and for workers using the Codex or Antigravity adapter).
 It is in the run's temporary folder, in the per-user folder that is its commands' `TMPDIR`. When the
 run ends, however it ends (done, failed, stopped at a ceiling, cancelled), hansa takes what passes out
 of it before the temporary folder is removed, and keeps it in the task's folder,
