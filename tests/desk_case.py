@@ -818,7 +818,7 @@ class DeskCase(unittest.TestCase):
                         "the process's child is still running")
 
     def unrecordable_start(self, kind, recovering, persistent, restart=False):
-        from hansa import release, run
+        from hansa import release, run, run_records
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
         folder.mkdir()
@@ -895,6 +895,7 @@ class DeskCase(unittest.TestCase):
             with contextlib.ExitStack() as faults:
                 for module in (hansa.desk, run, release):
                     faults.enter_context(unittest.mock.patch.object(module, "write_json", side_effect=save))
+                for module in (hansa.desk, run, run_records, release):
                     for name in ("write_bytes", "write_text"):
                         if hasattr(module, name):
                             original = getattr(module, name)
@@ -1028,9 +1029,9 @@ class DeskCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def serve_full_disk(self):
-        from hansa import desk, disk, release, run
+        from hansa import desk, disk, release, run, run_records
         with contextlib.ExitStack() as full:
-            for obj in (desk, disk, release, run):
+            for obj in (desk, disk, release, run, run_records):
                 for name in ("write_json", "write_bytes", "write_text"):
                     if hasattr(obj, name):
                         full.enter_context(unittest.mock.patch.object(obj, name, side_effect=OSError(errno.ENOSPC, "disk full")))

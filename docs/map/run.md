@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-In `hansa serve`: workers, verifiers, sandboxes, checks, tries, queued merges, provider rests and probes. Immediate merges: [CLI](cli.md).
+In `hansa serve`: workers, verifiers, sandboxes, checks, tries, queued merges, provider rests and probes. Immediate merges: [CLI](cli.md). See [run records](run-records.md) for progress, verdicts and log publication.
 
 ## Data
 
@@ -25,11 +25,10 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 - To change automatic provider checks or their advice: `hansa/run.py::Dispatcher.probe_providers`, `hansa/run.py::quota_probe_text`
 - Launch prompts, limits, model, effort, `retry --update`: `hansa/run.py::start`, `hansa/run.py::prepare`, `hansa/run.py::total_time_note`
 - To change results, usage, commits, retries or their conversations: `hansa/run.py::finish`, `hansa/run.py::continuation`
-- To change saved logs, key redaction or check hints: `hansa/run.py::publish`, `hansa/run.py::output_hints`
 - Leftover work and Claude Code reports after a ceiling: `hansa/run.py::Dispatcher.ended`, `hansa/run.py::sweep`, `hansa/run.py::wrap_up`
 - To change blocked results or to-dos: `hansa/run.py::block`, `hansa/run.py::open_blocked_todo`
 - To change lane setup, task checks or their retries: `hansa/run.py::with_setup`, `hansa/run.py::finish_check`
-- To change automatic `--verify` or how verdicts are read: `hansa/run.py::Dispatcher.verify_after`, `hansa/run.py::verdict_of_answer`
+- To change automatic `--verify`: `hansa/run.py::Dispatcher.verify_after`
 - To change `--recheck`, `--despite-check` or when to check: `hansa/run.py::merge_needs_check`, `hansa/cli.py::cmd_merge`
 - To change merge setup, batching or refusals: `hansa/run.py::start_merge_check`, `hansa/run.py::landing_problem`
 - To change `lane try`'s `--at`, `--merge-check` or `--log`: `hansa/run.py::start_try`, `hansa/cli.py::_lane_try`
@@ -39,17 +38,15 @@ Local imports avoid cycles with `cli`, `release`, `up`, `plugin` via `up`, `goal
 
 - `hansa/run.py::SRT_OUTPUT` to `hansa/run.py::PROVIDER_VARS`: output relay, Linux memory kills, provider errors and env.
 - `hansa/run.py::NO_SUBMODULES` to `hansa/run.py::TRY_SCRIPT`: Git settings and lane command scripts.
-- `hansa/run.py::KEY_REST_MINUTES` to `hansa/run.py::LATE_NOTE`: retry limits, reset and refusal patterns, prompts, verdicts, tools.
+- `hansa/run.py::KEY_REST_MINUTES` to `hansa/run.py::LATE_NOTE`: retry limits, reset and refusal patterns, prompts and tools.
 - `hansa/run.py::LaneCannotStart` to `hansa/run.py::srt_problem`: sandbox probes and start holds.
 - `hansa/run.py::_NO_HOOKS` to `hansa/run.py::no_read_rules`: temp cleanup, Git and Read rules.
 - `hansa/run.py::_zone` to `hansa/run.py::unreachable_text`: rests, notices, try counts and provider order.
-- `hansa/run.py::CODEX_ADAPTER` to `hansa/run.py::config_home`: programs, login and readiness.
-- `hansa/run.py::progress_of` reads live progress through [run records](run-records.md).
+- `hansa/run.py::CODEX_ADAPTER` to `hansa/run.py::provider_problem`: programs, login and readiness.
 - `hansa/run.py::codex_read_policy` to `hansa/run.py::resumed_worker_argv`: launch env and isolation.
 - `hansa/run.py::full_paths` to `hansa/run.py::commit_work`: Git and project settings guards and commits.
 - `hansa/run.py::is_local` to `hansa/run.py::worker_hooks`: sandbox env, lists, temp folders and tools.
 - `hansa/run.py::words_in_merge` to `hansa/run.py::markers_text`: forbidden words, keys and conflict markers.
-- `hansa/run.py::OUTPUT_MARGIN` to `hansa/run.py::publish`: log bounds, redaction and check hints.
 - `hansa/run.py::_CTL_KERN` to `hansa/run.py::sweep`: process lookup and cleanup.
 - `hansa/run.py::ready_worktree` to `hansa/run.py::wrap_up`: checkout, conflicts, setup, launch, continuations.
 - `hansa/run.py::run_diagnostic` to `hansa/run.py::interrupted_restart`: failure diagnostics, retry work.
