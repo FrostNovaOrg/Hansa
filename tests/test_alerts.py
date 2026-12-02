@@ -1303,7 +1303,7 @@ else:
         self.assertEqual(len(self.events("alert_sent")), count)
 
     def test_sandbox_alert_repeats_after_a_passing_try(self):
-        from hansa import alert, run
+        from hansa import alert, run, run_sandbox
         self.alert_fake()
         tid = self.desk.new_task("Add hello.txt")
         why = "the sandbox could not start: sandbox_apply: Invalid argument"
@@ -1320,7 +1320,7 @@ else:
         self.assertTrue(run._hold_lane(self.desk, "b", {"why": why}))
         self.assertTrue(run._hold_lane(self.desk, "a", {"why": "repository gone"}, "start"))
         run.sandbox_clear(self.desk, "a", "start")
-        with unittest.mock.patch.object(run, "try_sandbox", return_value={"ok": True}):
+        with unittest.mock.patch.object(run_sandbox, "try_sandbox", return_value={"ok": True}):
             run.sandbox_guard(self.desk, "a", "worker", {}, self.repo)
         self.assertFalse(run._hold_lane(self.desk, "b", {"why": why}))
         self.assertFalse(run._hold_lane(self.desk, "a", {"why": "repository gone"}, "start"))
@@ -1360,7 +1360,7 @@ else:
         self.assertIsNone(alert.send_due(self.desk, gather=0))
 
     def test_sandbox_alert_has_one_passive_recovery_for_each_lane(self):
-        from hansa import alert, run
+        from hansa import alert, run, run_sandbox
         out = self.alert_fake()
         at = 1700000000.0
         tid = self.desk.new_task("Add hello.txt")
@@ -1372,7 +1372,7 @@ else:
         with clock(at + 300):
             run.hold(self.desk, tid, "a", "another sandbox refusal", kind="worker")
         self.assertTrue(alert.send_due(self.desk, gather=0)["ok"])
-        with clock(at + 600), unittest.mock.patch.object(run, "try_sandbox", return_value={"ok": True}):
+        with clock(at + 600), unittest.mock.patch.object(run_sandbox, "try_sandbox", return_value={"ok": True}):
             run.sandbox_guard(Desk(self.desk.root), "a", "worker", {}, self.repo)
             run.sandbox_clear(self.desk, "a", "work")
         [item] = alert.queued(self.desk)

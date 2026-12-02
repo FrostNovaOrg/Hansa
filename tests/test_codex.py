@@ -1536,7 +1536,7 @@ class CodexTest(DeskCase):
         startup.write_text("export EXAMPLE=value\n")
         s = self.codex_settings()
         self.assertEqual(self.desk.save_settings(s), [])
-        with unittest.mock.patch("hansa.run.account_home", return_value=str(home)):
+        with unittest.mock.patch("hansa.run_sandbox.account_home", return_value=str(home)):
             box = run.sandbox_settings(self.desk, s["lanes"]["a"], "claude", s["providers"]["claude"], self.repo)
         for path in run.full_paths([s["providers"]["codex"]["codex_home"], startup]):
             self.assertIn(path, box["sandbox"]["filesystem"]["denyRead"])

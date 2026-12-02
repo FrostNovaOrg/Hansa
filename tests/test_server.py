@@ -169,7 +169,7 @@ class ServerTest(DeskCase):
         self.assertEqual(self.settle(d, cancelled)["state"], "cancelled")
 
     def test_serve_round_write_failure_table(self):
-        from hansa import disk, release, run, run_processes, run_records, run_worktrees
+        from hansa import disk, release, run, run_processes, run_records, run_sandbox, run_worktrees
         steps = ("heartbeat", "finishing worker", "recovering", "check", "merge check", "time limits",
                  "cancels", "tries", "releases", "starting new work")
         s = self.desk.settings()
@@ -320,7 +320,7 @@ class ServerTest(DeskCase):
                         refuse(step == "merge check" and name == "merge_checked" and fields.get("task") == merges[0])
                         return event(name, **fields)
                     with contextlib.ExitStack() as full:
-                        for obj in (sys.modules["hansa.desk"], run, run_processes, run_records, run_worktrees, release, disk):
+                        for obj in (sys.modules["hansa.desk"], run, run_processes, run_records, run_sandbox, run_worktrees, release, disk):
                             for name in ("write_json", "write_bytes", "write_text"):
                                 if hasattr(obj, name):
                                     full.enter_context(unittest.mock.patch.object(obj, name, side_effect=failing_write(getattr(obj, name))))
