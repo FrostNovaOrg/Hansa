@@ -717,13 +717,13 @@ const T = ZH ? {
   savedProviders:"服务商设置用于工作智能体、核验者的新运行。协调员的会话保留启动时的地址、密钥和登录，到下次启动为止。",
   savedRest:"休息分钟数用于下次开始的休息，已有休息的结束时间不变。",
   savedSecurity:"禁读规则用于工作智能体、核验者和协调员的下次启动；正在运行的进程保留原有访问权限。",
-  savedCoordinator:"协调员的设置在协调员下次启动时生效；如果会话是用 hansa coordinator 启动的，有的从下一轮或下一个助手起就生效：hansa status 会说明是哪种。",
-  savedCoordRecorded:"协调员的会话不是用 hansa coordinator 启动的，而是按记录的命令启动；hansa up 照原样运行那条命令，重启后也一样：协调员的模型、服务商、思考强度和工作中压缩阈值都到不了它。用 hansa coordinator 启动后才生效。",
+  savedCoordinator:"协调员的设置在协调员下次启动时生效；如果会话是用 hansa coordinator 启动的，有的从下一轮或下一个助手起就生效：hansa status 会说明是哪些。",
+  savedCoordRecorded:"协调员的会话不是用 hansa coordinator 启动的，而是按记录的命令启动；hansa up 照原样运行那条命令，重启后也一样：协调员的模型、服务商、思考强度和工作中压缩阈值对它不起作用。用 hansa coordinator 启动后才生效。",
   savedCoordNone:"还没有记录过协调员的启动：协调员的模型、服务商和思考强度在你用 hansa coordinator 启动它时生效。",
   savedCoordNoMod:"协调员的模型、服务商和思考强度在协调员下次启动时生效：正在运行的会话启动时没有加载 hansa 的 mod，或者没有记下当时网页上的设置。",
   savedModelTurn:"协调员的模型从会话的下一轮起生效。",
   savedModelSame:"协调员的模型又回到会话启动时网页上的设置：从下一轮起，会话用它启动时的模型。",
-  savedModelLogin:"协调员的新服务商和会话用的不是同一个地址或登录：服务商和模型在协调员下次启动时生效。",
+  savedModelLogin:"协调员新服务商的地址或登录和会话用的不一样：服务商和模型在协调员下次启动时生效。",
   savedModelValue:"协调员的服务商和模型在协调员下次启动时生效。",
   savedEffortTurn:"协调员的思考强度从会话的下一轮起生效。",
   savedEffortSame:"协调员的思考强度又回到会话启动时网页上的设置：从下一轮起，会话用它启动时的思考强度。",
@@ -731,7 +731,7 @@ const T = ZH ? {
   savedStatusLine:"会话输入框下方的状态行显示每次请求实际用的模型和思考强度。",
   savedWorking:"工作中压缩阈值在协调员下次启动时生效。",
   savedHelpersCurrent:"助手的模型和思考强度用于协调员启动的下一个助手。",
-  savedHelpersRecorded:"助手的模型和思考强度已写进本桌 .claude/agents/ 里的助手定义；那个会话只有在使用这些定义时，下一个助手才会用上。",
+  savedHelpersRecorded:"助手的模型和思考强度对这个会话不起作用，要等你用 hansa coordinator 启动协调员后才生效；hansa up 重启时照原样运行记录的命令。",
   savedHelpersAbsent:"助手的模型和思考强度从协调员下次启动起生效。",
   savedHelpersBehind:why => `助手的模型和思考强度要等协调员下次启动才生效：hansa 没能改写助手的定义${why ? `（${why}）` : ""}。设置本身已保存。`,
   savedIdle:"空闲压缩阈值在协调员的 mod 下次判断时读取。",
@@ -972,7 +972,7 @@ const T = ZH ? {
   savedStatusLine:"The status line under the session's prompt shows the model and effort each request goes out with.",
   savedWorking:"The working compaction threshold applies at the coordinator's next start.",
   savedHelpersCurrent:"The helpers' model and effort apply to the next helper the coordinator starts.",
-  savedHelpersRecorded:"The helpers' model and effort are written into the helper definitions in the desk's .claude/agents/; that session uses them for its next helper only if it uses those definitions.",
+  savedHelpersRecorded:"The helpers' model and effort reach the coordinator's session only once you start it with hansa coordinator: a restart by hansa up runs the recorded command as it is.",
   savedHelpersAbsent:"The helpers' model and effort apply from the coordinator's next start.",
   savedHelpersBehind:why => `The helpers' model and effort wait for the coordinator's next start: hansa could not rewrite the helpers' definitions${why ? ` (${why})` : ""}. The settings themselves are saved.`,
   savedIdle:"Idle compaction reads its threshold at the coordinator mod's next decision.",
@@ -3070,8 +3070,9 @@ function coordinatorSavedNotes(c, r) {
     if ((model && r.model !== "start") || (c.effort && r.effort !== "start")) out.push(T.savedStatusLine);
   }
   if (c.working && r.session !== "recorded") out.push(T.savedWorking);
-  if (c.helpers) out.push(r.helpers === "behind" ? T.savedHelpersBehind(r.why || "") : r.helpers === "absent" ? T.savedHelpersAbsent
-    : r.session === "recorded" ? T.savedHelpersRecorded : T.savedHelpersCurrent);
+  // a session from a recorded command: a restart by hansa up reruns that command, so the helpers wait for hansa coordinator
+  if (c.helpers) out.push(r.session === "recorded" ? T.savedHelpersRecorded : r.helpers === "behind" ? T.savedHelpersBehind(r.why || "")
+    : r.helpers === "absent" ? T.savedHelpersAbsent : T.savedHelpersCurrent);
   return out;
 }
 // What a save says, worked out before it from what it changes; the answer gives when the coordinator's settings apply

@@ -7035,15 +7035,21 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
         ['S.coordinator.model = "m-turn"', mod, zh ? ["模型从会话的下一轮起生效", "状态行"] : ["model applies from the session's next turn", "status line"],
           zh ? ["下次启动"] : ["next start"]],
         ['S.coordinator.model = "m-login"', {...mod, model:"start", model_why:"login"},
-          zh ? ["不是同一个地址或登录", "下次启动"] : ["another address or login", "next start"], zh ? ["状态行"] : ["status line"]],
+          zh ? ["地址或登录和会话用的不一样", "下次启动"] : ["another address or login", "next start"], zh ? ["状态行"] : ["status line"]],
         ['S.coordinator.effort = "high"', {...mod, effort:"turn"}, zh ? ["思考强度从会话的下一轮起生效"] : ["effort applies from the session's next turn"],
           zh ? ["模型从"] : ["model applies"]],
         ['S.coordinator.effort = ""', {...mod, effort:"start"}, zh ? ["清空的思考强度", "下次启动"] : ["cleared effort", "next start"], []],
         ['S.coordinator.model = "m-rec"; S.coordinator_compact.working_at = 610000', {...mod, session:"recorded", model:null, effort:null},
-          zh ? ["hansa up", "到不了它", "hansa coordinator"] : ["hansa up", "do not reach it", "hansa coordinator"], zh ? ["下一轮"] : ["next turn"]],
+          zh ? ["hansa up", "对它不起作用", "hansa coordinator"] : ["hansa up", "do not reach it", "hansa coordinator"], zh ? ["下一轮"] : ["next turn"]],
         ['S.helpers_model = "sonnet"', {...mod, helpers:"current"}, zh ? ["下一个助手"] : ["next helper"], zh ? ["下次启动"] : ["next start"]],
         ['S.helpers_effort = "low"', {...mod, helpers:"behind", why:"disk full"},
           zh ? ["下次启动", "disk full", "已保存"] : ["wait for the coordinator's next start", "disk full", "saved"], []],
+        // a session started from a recorded command: the helpers reach it only once it is started with hansa
+        // coordinator, whether or not a start put their definitions in the desk, or the rewrite failed
+        ['S.helpers_model = "haiku"', {...mod, session:"recorded", model:null, effort:null, helpers:"absent"},
+          zh ? ["用 hansa coordinator 启动"] : ["only once you start it with hansa coordinator"], zh ? ["从协调员下次启动起生效"] : ["apply from the coordinator's next start"]],
+        ['S.helpers_effort = "high"', {...mod, session:"recorded", model:null, effort:null, helpers:"behind", why:"disk full"},
+          zh ? ["用 hansa coordinator 启动"] : ["only once you start it with hansa coordinator"], zh ? ["要等协调员下次启动"] : ["wait for the coordinator's next start"]],
       ];
       for (const [edit, reach, parts, absent] of cases) {
         run(edit); settingsPostReply = {ok:true, coordinator_reach:reach}; await run("saveSettings()");

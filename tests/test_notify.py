@@ -2492,6 +2492,37 @@ class NotifyTest(DeskCase):
                       "recorded command, which hansa up runs as it is, after a restart too", line)
         self.assertIn(line, " ".join(" ".join(self.status_lines()).split()))
 
+    def test_a_coordinator_provider_the_session_cannot_run_on_waits_for_the_next_start(self):
+        # a Codex provider is not one a Claude Code session runs on: the mod sends nothing, so its model waits, even
+        # when the session started on a provider of that name (plugin.reach: the provider's kind)
+        self.start_with_mod()
+        s = self.desk.settings()
+        s["providers"]["cx"] = {"kind": "codex", "model": "gpt-example", "effort": ""}
+        s["coordinator"] = {"provider": "cx", "model": "", "effort": "max"}
+        for session in ("claude", "cx"):
+            with self.subTest(session=session):
+                st = {**plugin.status(self.desk), "provider": session}
+                r = plugin.reach(s, st)
+                self.assertEqual((r["session"], r["model"], r["model_why"], r["effort"]), ("mod", "start", "value", "same"))
+                line = plugin.page_line(s, st)
+                self.assertIn("its provider and model wait for the coordinator's next start (the mod would not send them)",
+                              line)
+                self.assertNotIn("next turn", line)
+
+    def test_without_the_mod_the_pages_coordinator_settings_wait_for_the_next_start(self):
+        # the start recorded what the page held, but hansa did not load the mod: nothing is sent (plugin.reach)
+        self.start_with_mod()
+        self.assertEqual(self.page_save(lambda s: s["coordinator"].update(model="sonnet", effort="high")),
+                         self.saved("mod", "current", "turn", "turn", moved=True))
+        rec = self.mod_record()
+        (self.desk.mod_dir / "start.json").write_text(json.dumps({**rec, "loaded": False, "why": "it was too old"}))
+        r = plugin.reach(self.desk.settings(), plugin.status(self.desk))
+        self.assertEqual((r["session"], r["model"], r["effort"]), ("start", None, None))
+        self.assertEqual(self.page_line(), "the page's coordinator settings (sonnet on claude, effort high) apply at the "
+                                           "coordinator's next start: hansa did not load the coordinator's mod at its "
+                                           "start.")
+        self.assertIn(self.page_line(), " ".join(self.hansa("explain").split()))
+
     def test_status_and_explain_say_the_helpers_wait_when_a_save_could_not_rewrite_their_definitions(self):
         self.assertIn("Both apply from the coordinator's next start with hansa coordinator", self.hansa("explain"))
         code, _, err = self.start_coordinator()
