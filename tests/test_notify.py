@@ -2065,11 +2065,13 @@ class NotifyTest(DeskCase):
             self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o700 if f.is_dir() else 0o600, f)
             self.assertEqual(os.stat(f).st_uid, os.getuid())
         # what the mod is given in the session's environment: the desk's own settings file, the one the page saves,
-        # and what its status line reads (plugin.line_env), and nothing else of hansa's; no plugin folders in the environment (a claude the session starts would
+        # what its status line reads (plugin.line_env) and what the session started with (plugin.started_env), and
+        # nothing else of hansa's; no plugin folders in the environment (a claude the session starts would
         # inherit them), nothing in a settings file, no second copy of the thresholds
         self.assertEqual(env["HANSA_MOD_SETTINGS"], str(self.desk.settings_path))
         self.assertEqual(sorted(k for k in env if k.startswith("HANSA_MOD")), ["HANSA_MOD_DESK", "HANSA_MOD_EFFORT",
-                         "HANSA_MOD_LANGUAGE", "HANSA_MOD_SETTINGS", "HANSA_MOD_SUMMARY"])
+                         "HANSA_MOD_LANGUAGE", "HANSA_MOD_MODEL", "HANSA_MOD_PROVIDER", "HANSA_MOD_SETTINGS",
+                         "HANSA_MOD_SUMMARY"])
         self.assertEqual(sorted(p.name for p in self.desk.mod_dir.iterdir()), sorted([copy.name, "start.json"]))
         self.assertNotIn("CLAUDE_CODE_PLUGIN_DIRS", env)
         self.assertFalse({"enabledPlugins", "env", "autoCompactWindow"} & set(json.loads(argv[argv.index("--settings") + 1])))
@@ -2403,11 +2405,58 @@ class NotifyTest(DeskCase):
 
     # -- the daily clear: hansa hands the window to the mod, and records each clear ---------------------------------
 
+    def test_the_start_hands_the_mod_and_records_the_provider_model_and_effort_the_session_started_with(self):
+        # the page's: the provider, its model or the coordinator's own, the effort
+        argv, env, said = self.start_with_mod()
+        began = {"HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "opus", "HANSA_MOD_EFFORT": "max"}
+        self.assertEqual({k: env.get(k) for k in began}, began)
+        self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
+                         {"provider": "claude", "model": "opus", "effort": "max"})
+        s = self.desk.settings()
+        s["providers"]["claude"]["model"] = "claude-sonnet-5-5[1m]"
+        s["coordinator"].update(model="", effort="")
+        self.desk.save_settings(s)
+        argv, env, said = self.start_with_mod()
+        self.assertEqual((env["HANSA_MOD_MODEL"], env["HANSA_MOD_EFFORT"]), ("claude-sonnet-5-5[1m]", ""))
+        self.assertEqual((self.mod_record()["model"], self.mod_record()["effort"]), ("claude-sonnet-5-5[1m]", ""))
+        # the caller's own --model and --effort come after hansa's, and Claude Code takes the last: those
+        argv, env, said = self.start_with_mod("--model", "haiku", "--effort=low")
+        self.assertEqual((argv[-3:], env["HANSA_MOD_MODEL"], env["HANSA_MOD_EFFORT"]),
+                         (["--model", "haiku", "--effort=low"], "haiku", "low"))
+        self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
+                         {"provider": "claude", "model": "haiku", "effort": "low"})
+        # no mod: nothing handed over, and the record keeps what the session started with all the same
+        argv, env, said = self.start_with_mod(version="2.1.200")
+        self.assertFalse({"HANSA_MOD_PROVIDER", "HANSA_MOD_MODEL", "HANSA_MOD_EFFORT"} & set(env))
+        self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
+                         {"provider": "claude", "model": "claude-sonnet-5-5[1m]", "effort": ""})
+        # what is not a provider's or a model's name is not handed over (the plan may be the account's to write)
+        self.assertEqual(plugin.started_env("Claude Code", "-x"), {})
+        self.assertEqual(plugin.started_env("claude", "opus"), {"HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "opus"})
+        # what root gives the account to record is checked: each of its kind, else not known
+        for bad in ({"provider": "../x", "model": "-x", "effort": "extreme"}, {"provider": 5, "model": None, "effort": []},
+                    {}):
+            plugin.record_start(self.desk, {**self.mod_record(), **{k: None for k in plugin.STARTED_WITH}, **bad},
+                                root=True)
+            self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
+                             {"provider": None, "model": None, "effort": None}, bad)
+        plugin.record_start(self.desk, {**self.mod_record(), "provider": "zhipu", "model": "glm-5", "effort": ""},
+                            root=True)
+        self.assertEqual({k: self.mod_record()[k] for k in plugin.STARTED_WITH},
+                         {"provider": "zhipu", "model": "glm-5", "effort": ""})
+
+    def test_given_model_is_the_last_model_a_command_line_gives(self):
+        self.assertEqual(plugin.given_model([]), "")
+        self.assertEqual(plugin.given_model(["--model", "opus", "--name", "x", "--model=haiku"]), "haiku")
+        self.assertEqual(plugin.given_model(["--model=haiku", "--model", "sonnet"]), "sonnet")
+        self.assertEqual(plugin.given_model(["--model"]), "")
+
     def test_the_start_record_holds_the_daily_clears_window_and_the_mod_gets_it(self):
         argv, env, said = self.start_with_mod("--clear-daily", "22-03", "--permission-mode", "dontAsk")
         self.assertEqual(env["HANSA_MOD_CLEAR_DAILY"], "22-03")
         self.assertEqual(sorted(k for k in env if k.startswith("HANSA_MOD")),
-                         sorted(["HANSA_MOD_CLEAR_DAILY", "HANSA_MOD_SETTINGS", *plugin.line_env(self.desk, "", "en")]))
+                         sorted(["HANSA_MOD_CLEAR_DAILY", "HANSA_MOD_SETTINGS", *plugin.line_env(self.desk, "", "en"),
+                                 *plugin.started_env("claude", "opus")]))
         self.assertFalse({"--clear-daily", "22-03"} & set(argv))
         self.assertIn("dontAsk", argv)
         self.assertNotIn("did not", said)

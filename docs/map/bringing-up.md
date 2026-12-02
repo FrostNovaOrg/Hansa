@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Installing and bringing a desk up: the installer and the launcher, the package's identity (build, shipped files, dropped session variables), the installation check, the account's list of desks, the saved starts of server and coordinator and their restart (`hansa up`: the server in tmux or the background, the coordinator in tmux or by hand), the menu, the mod (status line, idle compaction, daily clear), and, on Linux, commands as the desk's account. The coordinator's start itself is [cli](cli.md)'s (`cmd_coordinator`); hearing is [notify](notify.md)'s.
+Installing and bringing a desk up: the installer and the launcher, the package's identity (build, shipped files, dropped session variables), the installation check, the account's list of desks, the saved starts of server and coordinator and their restart (`hansa up`: the server in tmux or the background, the coordinator in tmux or by hand), the menu, the mod (status line, idle compaction, daily clear, model and effort), and, on Linux, commands as the desk's account. The coordinator's start itself is [cli](cli.md)'s (`cmd_coordinator`); hearing is [notify](notify.md)'s.
 
 ## Where to enter
 

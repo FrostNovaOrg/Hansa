@@ -53,7 +53,8 @@ function setup(on, tokens: { value: number }, thresholds: Record<string, unknown
     clears: [] as { command: string, args?: string, at: number }[], clearFails: 0,
     during: null as null | (($) => Promise<unknown>), usage: null as null | (() => Promise<unknown>),
     env: null as null | ((name: string) => Promise<unknown>),
-    lines: [] as (string | undefined)[], model: 'Opus 5.5', steps: [] as Record<string, unknown>[] }
+    lines: [] as (string | undefined)[], model: 'Opus 5.5', steps: [] as Record<string, unknown>[],
+    unanswered: new Set<string>() } // the models a request on comes back with no response
   on('env.get', async ($, e) => { // as mock.env answers, with a moment for what comes while the mod waits for a variable
     calls.envReads += 1 // any variable: what the mod asks of its environment
     if (calls.env) await calls.env(e.name)
@@ -102,6 +103,9 @@ function setup(on, tokens: { value: number }, thresholds: Record<string, unknown
   on('session.model', async () => ({ value: calls.model }))
   on('turn.step', async function* ($, e) { // the request as it went out
     calls.steps.push(e)
+    if (calls.unanswered.has(e.model)) {
+      return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
+    }
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
   })
   on('ui.log', async ($, e) => {
@@ -993,7 +997,7 @@ test('/model changed during the session: the new model after the next refresh', 
   expect(last()).toContain('· Sonnet 5.5 max ·')
 })
 
-test('the effort: the start\'s before the first request, then the latest request\'s, passed on unchanged', async ($, on) => {
+test('the model and effort: the start\'s before the first request, then the latest request\'s as it went out', async ($, on) => {
   const { last, clock, calls } = await lined($, on, {})
   expect(last()).toContain('Opus 5.5 max ·')
   const step = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', effort: 'high', messageCount: 1 })
@@ -1001,11 +1005,11 @@ test('the effort: the start\'s before the first request, then the latest request
   await step.result
   expect(calls.steps.map(e => e.effort)).toEqual(['high']) // unchanged on its way down
   await clock.advance(15_000)
-  expect(last()).toContain('Opus 5.5 high ·')
+  expect(last()).toContain('· claude-opus-5-5 high ·')
   const sub = $.turn.step({ turnId: 't1', index: 1, model: 'haiku', effort: 'low', messageCount: 1, agentId: 'a1' })
   for await (const _ of sub) { /* a subagent's request: not the session's */ }
   await clock.advance(15_000)
-  expect(last()).toContain('Opus 5.5 high ·')
+  expect(last()).toContain('· claude-opus-5-5 high ·')
 })
 
 test('the effort a Stop carries is the turn\'s', async ($, on) => {
@@ -1132,4 +1136,283 @@ test('no summary handed over (hansa serve has written none yet): no line, and no
   await clock.advance(61_000)
   expect(calls.lines).toEqual([])
   expect(calls.compact).toBe(1)
+})
+
+// -- the coordinator's model and effort: the page's, sent on the main loop's requests from the next turn ------------
+
+// What hansa coordinator hands the mod of what the session started with (plugin.py: started_env, line_env)
+const BEGAN = { HANSA_MOD_PROVIDER: 'claude', HANSA_MOD_MODEL: 'opus', HANSA_MOD_EFFORT: 'max' }
+// The providers as the page saves them: the subscription the session started on, another on the same login, one on
+// another login, and an API endpoint
+const PROVIDERS = {
+  claude: { kind: 'subscription', model: 'opus', effort: '', config_dir: '' },
+  'claude-sonnet': { kind: 'subscription', model: 'sonnet', effort: '', config_dir: '' },
+  work: { kind: 'subscription', model: 'opus', effort: '', config_dir: '/Users/x/.claude-work' },
+  zhipu: { kind: 'compatible', model: 'glm-5', effort: '', base_url: 'https://open.example.com/api/anthropic' },
+  sonnet2: { connection: 'claude', model: 'sonnet' }, // the same login, through its connection
+}
+
+// The desk's settings file as the page saves it, with the coordinator's section as given
+const page = (coordinator: Record<string, unknown>, extra: Record<string, unknown> = {}) => JSON.stringify({
+  version: 1, concurrency: 2, coordinator, coordinator_compact: THRESHOLDS, providers: PROVIDERS, ...extra })
+
+// A session started on claude, opus, max, with the page's coordinator section as given
+function began(on, coordinator: Record<string, unknown> | null, env: Record<string, string> = {}) {
+  const s = setup(on, { value: 150_000 }, {}, { env: { ...BEGAN, ...env } })
+  const write = (co: Record<string, unknown> | null, extra: Record<string, unknown> = {}) => {
+    if (co === null) delete s.files[SETTINGS]
+    else s.files[SETTINGS] = page(co, extra)
+  }
+  write(coordinator)
+  return { ...s, write }
+}
+
+// One model request of the main loop (a subagent's with agentId), as the engine makes it: the model it resolved and
+// the effort in force; read to its end
+async function request($, turnId: string, index: number, extra: Record<string, unknown> = {}) {
+  const s = $.turn.step({ turnId, index, model: 'claude-opus-5-5', effort: 'max', messageCount: 1 + index, ...extra })
+  for (;;) { // the response, then what it returns
+    const x = await s.next()
+    if (x.done) return x.value
+  }
+}
+
+// What went out: the model and effort of each request, as the engine beneath received it
+const out = calls => calls.steps.map(e => [e.model, e.effort])
+
+const AS_MADE = ['claude-opus-5-5', 'max']
+
+test('the page as the session started: each request goes out as the engine made it', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'opus', effort: 'max' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  await request($, 't1', 1, { model: 'claude-sonnet-5-5', effort: 'low' }) // the person's /model and /effort
+  await request($, 't1', 2, { model: 'claude-sonnet-4-5', effort: undefined }) // the engine's fallback, no effort
+  expect(out(calls)).toEqual([AS_MADE, ['claude-sonnet-5-5', 'low'], ['claude-sonnet-4-5', undefined]])
+  expect(calls.steps[0]).toEqual({ turnId: 't1', index: 0, model: 'claude-opus-5-5', effort: 'max', messageCount: 1 })
+  expect(calls.logs).toEqual([])
+})
+
+test('a blank model on the page: the provider\'s, which the session started with: nothing sent', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: '', effort: 'max' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  expect(out(calls)).toEqual([AS_MADE])
+})
+
+test('another effort on the page: it goes out on every request of the main loop, the model as made', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'opus', effort: 'high' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  await request($, 't1', 1, { effort: 'low' })
+  await request($, 't1', 2, { effort: undefined }) // none in force: the page's all the same
+  expect(out(calls)).toEqual([['claude-opus-5-5', 'high'], ['claude-opus-5-5', 'high'], ['claude-opus-5-5', 'high']])
+})
+
+test('the effort blank on the page, set at the start: nothing sent, it waits for the next start', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'opus', effort: '' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  await request($, 't1', 1, { effort: 'low' })
+  expect(out(calls)).toEqual([AS_MADE, ['claude-opus-5-5', 'low']])
+})
+
+test('started with no effort, one set on the page: it goes out', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'opus', effort: 'xhigh' }, { HANSA_MOD_EFFORT: '' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0, { effort: undefined })
+  expect(out(calls)).toEqual([['claude-opus-5-5', 'xhigh']])
+})
+
+test('another model on the page, the provider the same: it goes out, the effort as made', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'sonnet', effort: 'max' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  await request($, 't1', 1, { effort: 'low' })
+  expect(out(calls)).toEqual([['sonnet', 'max'], ['sonnet', 'low']])
+})
+
+test('another model and effort on the page: both go out', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'claude-sonnet-5-5[1m]', effort: 'medium' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  expect(out(calls)).toEqual([['claude-sonnet-5-5[1m]', 'medium']])
+})
+
+test('another provider on the page: no model goes out, whatever its model; the effort does', async ($, on) => {
+  const { calls, write } = began(on, { provider: 'zhipu', model: '', effort: 'max' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  write({ provider: 'work', model: 'sonnet', effort: 'high' }) // a subscription on another login
+  await $.turn.start({ text: 'work', turnId: 't2' })
+  await request($, 't2', 0)
+  expect(out(calls)).toEqual([AS_MADE, ['claude-opus-5-5', 'high']])
+})
+
+test('another subscription on the same login: only the model differs, so it goes out', async ($, on) => {
+  const { calls, write } = began(on, { provider: 'claude-sonnet', model: '', effort: 'max' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  write({ provider: 'sonnet2', model: 'haiku', effort: 'max' }) // the same login through its connection, its own model
+  await $.turn.start({ text: 'work', turnId: 't2' })
+  await request($, 't2', 0)
+  write({ provider: 'claude-sonnet', model: 'opus', effort: 'max' }) // as started, but for the provider's name
+  await $.turn.start({ text: 'work', turnId: 't3' })
+  await request($, 't3', 0)
+  expect(out(calls)).toEqual([['sonnet', 'max'], ['haiku', 'max'], AS_MADE])
+})
+
+test('the settings file absent, unreadable or not JSON: nothing sent, and nothing it said repeated', async ($, on) => {
+  const { calls, files, write } = began(on, null)
+  await $.turn.start({ text: 'work', turnId: 't1' }) // absent
+  await request($, 't1', 0)
+  for (const text of ['not json {"coordinator": {"model": "sonnet"}}', '[]', 'null', '{"coordinator": "sonnet"}']) {
+    files[SETTINGS] = text
+    await $.turn.start({ text: 'work', turnId: 't2' })
+    await request($, 't2', 0)
+  }
+  write({ provider: 'claude', model: 'sonnet', effort: 'high' })
+  await $.turn.start({ text: 'work', turnId: 't3' })
+  await request($, 't3', 0)
+  write(null) // then a read that fails: nothing of the last turn's read is kept
+  await $.turn.start({ text: 'work', turnId: 't4' })
+  await request($, 't4', 0)
+  expect(out(calls)).toEqual([AS_MADE, AS_MADE, AS_MADE, AS_MADE, AS_MADE, ['sonnet', 'high'], AS_MADE])
+  expect(calls.logs).toEqual([])
+})
+
+test('a value hansa would refuse: that one is not sent, a good one beside it is', async ($, on) => {
+  const { calls, write } = began(on, { provider: 'claude', model: '-sonnet', effort: 'high' })
+  const bad: Record<string, unknown>[] = [
+    { provider: 'claude', model: '-sonnet', effort: 'max' }, // not a model's name
+    { provider: 'claude', model: 'sonnet x', effort: 'max' },
+    { provider: 'claude', model: 'x'.repeat(201), effort: 'max' },
+    { provider: 'claude', model: 7, effort: 'max' },
+    { provider: 'claude', model: 'opus', effort: 'extreme' }, // not a level
+    { provider: 'claude', model: 'opus', effort: 3 },
+    { provider: 'claude', model: 'opus', effort: null },
+    { provider: 'Claude', model: 'sonnet', effort: 'max' }, // not a provider's name
+    { provider: 'nowhere', model: '', effort: 'max' }, // no such provider
+    { provider: 'claude', model: '', effort: 'max', providers: { claude: { kind: 'codex', model: 'gpt' } } },
+  ]
+  await $.turn.start({ text: 'work', turnId: 't0' })
+  await request($, 't0', 0)
+  for (const [i, co] of bad.entries()) {
+    const { providers, ...rest } = co
+    write(rest, providers ? { providers } : {})
+    await $.turn.start({ text: 'work', turnId: `t${i + 1}` })
+    await request($, `t${i + 1}`, 0)
+  }
+  expect(out(calls)).toEqual([['claude-opus-5-5', 'high'], ...bad.map(() => AS_MADE)])
+  expect(calls.logs).toEqual([])
+})
+
+test('a session the launcher started: nothing sent, whatever the page says', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'sonnet', effort: 'high' }, LAUNCHED)
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  expect(out(calls)).toEqual([AS_MADE])
+})
+
+test('a start that handed over no provider or model (an older hansa): no model sent, the effort is', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'sonnet', effort: 'high' },
+    { HANSA_MOD_PROVIDER: undefined as unknown as string, HANSA_MOD_MODEL: undefined as unknown as string })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  expect(out(calls)).toEqual([['claude-opus-5-5', 'high']])
+})
+
+test('a subagent\'s request: as it is', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'sonnet', effort: 'high' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await $.turn.start({ text: 'look', turnId: 's1', agentId: 'a1' })
+  await request($, 's1', 0, { model: 'haiku', effort: 'low', agentId: 'a1' })
+  await request($, 't1', 0)
+  expect(out(calls)).toEqual([['haiku', 'low'], ['sonnet', 'high']])
+})
+
+test('a change saved in the middle of a turn: from the next turn, read once when it starts', async ($, on) => {
+  const { calls, write } = began(on, { provider: 'claude', model: 'opus', effort: 'max' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  write({ provider: 'claude', model: 'sonnet', effort: 'low' })
+  const reads = calls.reads
+  await request($, 't1', 1)
+  await request($, 't1', 2)
+  expect(calls.reads).toBe(reads) // no read in the turn
+  await $.turn.complete(done('t1'))
+  await $.turn.start({ text: 'work', turnId: 't2' })
+  expect(calls.reads).toBe(reads + 1)
+  await request($, 't2', 0)
+  await request($, 't2', 1)
+  write({ provider: 'claude', model: 'opus', effort: 'max' }) // back as started, in the middle of t2
+  await request($, 't2', 2)
+  await $.turn.start({ text: 'work', turnId: 't3' })
+  await request($, 't3', 0)
+  expect(out(calls)).toEqual([AS_MADE, AS_MADE, AS_MADE, ['sonnet', 'low'], ['sonnet', 'low'], ['sonnet', 'low'],
+    AS_MADE])
+})
+
+test('a model the endpoint refuses: the request goes again as made, it says so once, and sends it no more until the page changes', async ($, on) => {
+  const { calls, write } = began(on, { provider: 'claude', model: 'opus-typo', effort: 'high' })
+  calls.unanswered.add('opus-typo')
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  const r = await request($, 't1', 0)
+  expect(r.stopReason).toBe('end_turn') // the answer of the request sent again
+  await request($, 't1', 1)
+  // the second request of the turn: the session's own model; the effort the page's all along
+  expect(out(calls)).toEqual([['opus-typo', 'high'], ['claude-opus-5-5', 'high'], ['claude-opus-5-5', 'high']])
+  expect(calls.logs.length).toBe(1)
+  expect(calls.logs[0]).toContain('hansa: ')
+  expect(calls.logs[0]).toContain('opus-typo')
+  expect(calls.logs[0]).toContain('claude-opus-5-5')
+  calls.steps.length = 0
+  await $.turn.start({ text: 'work', turnId: 't2' }) // the page unchanged: not sent
+  await request($, 't2', 0)
+  write(null) // a turn the file cannot be read in changes nothing
+  await $.turn.start({ text: 'work', turnId: 't3' })
+  await request($, 't3', 0)
+  write({ provider: 'claude', model: 'opus-typo', effort: 'high' })
+  await $.turn.start({ text: 'work', turnId: 't4' })
+  await request($, 't4', 0)
+  expect(out(calls)).toEqual([['claude-opus-5-5', 'high'], AS_MADE, ['claude-opus-5-5', 'high']])
+  write({ provider: 'claude', model: 'sonnet', effort: 'high' }) // changed on the page: sent
+  await $.turn.start({ text: 'work', turnId: 't5' })
+  await request($, 't5', 0)
+  write({ provider: 'claude', model: 'opus-typo', effort: 'high' }) // and back: tried again
+  await $.turn.start({ text: 'work', turnId: 't6' })
+  await request($, 't6', 0)
+  expect(out(calls).slice(3)).toEqual([['sonnet', 'high'], ['opus-typo', 'high'], ['claude-opus-5-5', 'high']])
+  expect(calls.logs.length).toBe(2)
+})
+
+test('a model that has answered and then gets no response: not taken as refused, nothing sent again', async ($, on) => {
+  const { calls } = began(on, { provider: 'claude', model: 'sonnet', effort: 'max' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  calls.unanswered.add('sonnet') // the network, say: the engine's own retries are spent
+  const r = await request($, 't1', 1)
+  expect(r.stopReason).toBe(null)
+  calls.unanswered.clear()
+  await request($, 't1', 2)
+  expect(out(calls)).toEqual([['sonnet', 'max'], ['sonnet', 'max'], ['sonnet', 'max']])
+  expect(calls.logs).toEqual([])
+})
+
+test('the line shows the model and effort of the latest request of the main loop as it went out', async ($, on) => {
+  const { last, clock, files } = await lined($, on, {}, { env: BEGAN })
+  files[SETTINGS] = page({ provider: 'claude', model: 'sonnet', effort: 'high' })
+  expect(last()).toContain('· Opus 5.5 max ·') // before the first request: the session's model, the start's effort
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  await clock.advance(15_000)
+  expect(last()).toContain('· sonnet high ·')
+  await request($, 't1', 1, { agentId: 'a1', model: 'haiku', effort: 'low' }) // a subagent's: not the session's
+  await clock.advance(15_000)
+  expect(last()).toContain('· sonnet high ·')
+  files[SETTINGS] = page({ provider: 'claude', model: 'opus', effort: 'max' }) // as started
+  await $.turn.start({ text: 'work', turnId: 't2' })
+  await request($, 't2', 0)
+  await clock.advance(15_000)
+  expect(last()).toContain('· claude-opus-5-5 max ·')
 })
