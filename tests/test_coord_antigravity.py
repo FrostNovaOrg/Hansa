@@ -104,6 +104,45 @@ class CoordAntigravityTest(DeskCase):
         )
         self.assertEqual(coord_antigravity.split_antigravity_model_spec("gemini-4-hydrogen", "max"), ("gemini-4-hydrogen", "xhigh"))
 
+    def test_doctor_antigravity_mode_checks_sdk_policy_and_optional_claude(self) -> None:
+        from hansa import acp_host, doctor
+
+        # Configure an Antigravity-only desk (coordinator + lane both use antigravity)
+        ag_bin = self.tmp / "fake-agy"
+        ag_bin.write_text("#!/bin/sh\necho 1.5.22\n", encoding="utf-8")
+        ag_bin.chmod(0o755)
+        ag_home = self.tmp / "ag-home"
+        ag_home.mkdir()
+        s = self.desk.settings()
+        s["providers"]["ag"] = {
+            "kind": "antigravity",
+            "model": "gemini-4-neon",
+            "effort": "high",
+            "antigravity_path": str(ag_bin),
+            "antigravity_home": str(ag_home),
+        }
+        s["coordinator"] = {"provider": "ag", "model": "gemini-4-neon", "effort": "high"}
+        s["lanes"]["a"]["providers"] = ["ag"]
+        self.assertEqual(self.desk.save_settings(s), [])
+
+        with mock.patch.object(acp_host, "acp_available", return_value=True), \
+                mock.patch.object(acp_host, "textual_available", return_value=False):
+            res = doctor.check("en", desk=self.desk)
+        by_name = {r["name"]: r for r in res["rows"]}
+        self.assertEqual(by_name["Antigravity (agy)"]["state"], "ok")
+        self.assertIn("1.5.22", by_name["Antigravity (agy)"]["found"])
+        self.assertEqual(by_name["Antigravity ACP SDK"]["state"], "ok")
+        self.assertEqual(by_name["Antigravity TUI"]["state"], "note")
+        self.assertEqual(by_name["Antigravity policy"]["state"], "ok")
+        self.assertIn("320k/380k/440k", by_name["Antigravity policy"]["found"])
+
+        # Missing ACP SDK fails doctor cleanly
+        with mock.patch.object(acp_host, "acp_available", return_value=False):
+            res_no_acp = doctor.check("zh", antigravity=True)
+        by_name2 = {r["name"]: r for r in res_no_acp["rows"]}
+        self.assertEqual(by_name2["Antigravity ACP SDK"]["state"], "fails")
+        self.assertFalse(res_no_acp["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

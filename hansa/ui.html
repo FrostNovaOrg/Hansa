@@ -2501,6 +2501,41 @@ function pingAnswer(check) {
   const word = check.ok ? "OK" : "✗", detail = fieldText(check, "detail");
   return check.ok && /^\s*ok[.!]?\s*$/i.test(detail || "") ? word : `${word} ${detail}`;
 }
+let agStatusData = null, agStatusFlight = null;
+function buildAntigravityCard(ag) {
+  const agLive = ag && ag.running && ag.status ? ag.status : null;
+  if (!agLive) return null;
+  const used = Number(agLive.context_used || 0), size = Math.max(1, Number(agLive.context_size || 1048576));
+  const pct = ((used / size) * 100).toFixed(1);
+  const lim = agLive.context_limits || {};
+  const highCtx = Number(lim.warn_tokens || 340000) > 0 && used >= Number(lim.warn_tokens || 340000);
+  const stall = agLive.stall || {};
+  const aa = agLive.auto_approve || {};
+  const allowN = Number(aa.tier0_allow || 0) + Number(aa.tier1_cache_hit || 0) + Number(aa.tier2_allow || 0);
+  const denyN = Number(aa.tier0_deny || 0) + Number(aa.tier2_deny || 0);
+  const askN = Number(aa.tier0_ask || 0) + Number(aa.circuit_breaker_trips || 0);
+  const chN = Array.isArray(agLive.challenges) ? agLive.challenges.length : 0;
+  const helpers = Array.isArray(agLive.active_helpers) ? agLive.active_helpers : [];
+  const title = ZH ? "Antigravity ACP 协调席（只读）" : "Antigravity ACP coordinator (read-only)";
+  const ctxText = `${fmt(used)} / ${fmt(size)} (${pct}%)` + (highCtx ? " · HIGH CTX" : "");
+  const stallText = stall.stalled
+    ? (ZH ? `停滞 ${Math.round(Number(stall.elapsed_sec || 0))}s` : `STALL ${Math.round(Number(stall.elapsed_sec || 0))}s`)
+      + (stall.last_upstream_error ? ` · ${stall.last_upstream_error}` : "")
+    : (agLive.busy ? (ZH ? "运行中" : "busy") : (ZH ? "空闲" : "idle"));
+  const aaText = `A:${allowN} D:${denyN} Q:${askN}` + (chN ? ` · ch:${chN}` : "")
+    + (ag.auto_approve && ag.auto_approve.backend ? ` (${ag.auto_approve.backend})` : "");
+  return h("div", {id:"status-antigravity"}, dashboardPanel(title, "status", helpers.length,
+    h("div", {class:"metric-grid"},
+      summaryCard(ZH ? "模型" : "Model", `${agLive.model || "?"} (${agLive.thought_level || "default"})`, agLive.provider || "antigravity", "status"),
+      summaryCard(ZH ? "上下文" : "Context", ctxText,
+        lim.working_compact_tokens ? `${ZH ? "阈值" : "Limits"} ${Math.round(lim.idle_compact_tokens / 1000)}k/${Math.round(lim.working_compact_tokens / 1000)}k` : "",
+        highCtx ? "error" : "status"),
+      summaryCard(ZH ? "自动审批" : "Auto-approval", aaText,
+        aa.estimated_usd ? money(aa.estimated_usd) : "$0.00", denyN || askN ? "security" : "check"),
+      summaryCard(ZH ? "运行状态" : "State", stallText,
+        helpers.length ? `${ZH ? "活跃助手" : "Helpers"}: ${helpers.map(x => x.role).join(", ")}` : (ZH ? "通过终端 TUI 交互" : "Interact via terminal TUI"),
+        stall.stalled ? "error" : "check"))));
+}
 async function renderStatus(force) {
   // Status offers Ping and top-ups before Settings is opened. Read the existing settings reply for the rule,
   // without holding up reading or replacing the settings form's drafts. Until it arrives, both stay disabled.
@@ -2578,9 +2613,21 @@ async function renderStatus(force) {
         h("div", {class:"principal-actions"}, h("button", {disabled:SETTINGS_LOCKED, "data-outside-action":"", "data-status-focus":`top-up:${p.name}`,
           onclick:() => topUpProvider(p.name)}, T.toppedUp))))) : null) : null;
   statusPicture = h("div", {id:"status-picture"}, pipelineStrip(st), laneTracks(st), atWorkSection(st.at_work));
+  if (Array.isArray(st.providers) && st.providers.some(p => p && p.kind === "antigravity") && !agStatusFlight) {
+    agStatusFlight = api("/api/antigravity-status").then(reply => {
+      agStatusData = reply && reply.running ? reply : null;
+      const slot = $("#status-antigravity"), pic = $("#status-picture");
+      const fresh = buildAntigravityCard(agStatusData);
+      if (slot && fresh) slot.replaceWith(fresh);
+      else if (slot && !fresh) slot.remove();
+      else if (!slot && fresh && pic && pic.parentNode) pic.parentNode.insertBefore(fresh, pic);
+    }).catch(() => {}).finally(() => { agStatusFlight = null; });
+  }
+  const agCard = buildAntigravityCard(agStatusData);
   $("#tab-status").replaceChildren(...shown([
     pageHeading(T.status, T.statusIntro, h("div", {}, statusPill(T.autoUpdates, "", "reload"), h("p", {class:"field-note"}, T.refreshNote))),
     principal,
+    agCard,
     statusPicture,
     h("div", {class:"metric-caption"}, T.last24h),
     h("div", {class:"metric-grid", "aria-label":T.last24h},

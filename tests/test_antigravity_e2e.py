@@ -404,6 +404,11 @@ for line in sys.stdin:
 
         asyncio.run(run())
 
+    def test_web_ui_includes_lean_readonly_antigravity_status_card(self) -> None:
+        ui_html = (REPO_ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
+        self.assertIn("/api/antigravity-status", ui_html)
+        self.assertIn("status-antigravity", ui_html)
+
 
 if __name__ == "__main__":
     unittest.main()

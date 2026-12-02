@@ -1,0 +1,8 @@
+# Optional dependencies for running Hansa's coordinator seat over Google Antigravity (`agy acp`).
+# Pure Claude Code Hansa desks remain zero-dependency and do not need this file.
+
+# Required for Antigravity ACP Host (Apache-2.0):
+agent-client-protocol>=1.1.0
+
+# Optional for rich terminal TUI (MIT). Without it, `hansa coordinator` falls back to `--plain` ANSI CLI:
+textual>=8.0.0

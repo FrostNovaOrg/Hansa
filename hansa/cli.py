@@ -2570,7 +2570,8 @@ def cmd_menu(a):
 
 def cmd_doctor(a):
     from . import doctor
-    result = doctor.check(a.lang)
+    desk = Desk.find(a.desk) if getattr(a, "desk", None) else None
+    result = doctor.check(a.lang, desk=desk, antigravity=bool(getattr(a, "antigravity", False)))
     print(json.dumps(result, ensure_ascii=False) if a.json else doctor.text(result, a.lang))
     if not result["ok"]:
         raise SystemExit(1)
@@ -4601,6 +4602,8 @@ def main(argv=None):
             "or after installing; needs no desk and installs nothing")
     p.add_argument("--json", action="store_true", help="machine-readable rows and overall ok status")
     p.add_argument("--lang", choices=("zh", "en"), help="output language (default: the shell's locale)")
+    p.add_argument("--antigravity", action="store_true",
+                   help="also check Antigravity ACP coordinator prerequisites (agy, agent-client-protocol, textual)")
     from .doctor import guide_path
     p.formatter_class = argparse.RawDescriptionHelpFormatter
     p.epilog = ("Each command has a 15-second limit. Exit 1 if any row fails;\n"

@@ -52,11 +52,58 @@ def package_version(executable):
     return ""
 
 
-def check(lang=None):
+def _desk_uses_claude(desk) -> bool:
+    """Return True if the desk's coordinator or any lane uses a Claude-based provider."""
+    try:
+        from .desk import coordinator_adapter_kind, provider_entry
+        s = desk.settings()
+        coord_p = provider_entry(s, (s.get("coordinator") or {}).get("provider", ""))
+        if not coordinator_adapter_kind(coord_p):
+            return True
+        providers = s.get("providers") or {}
+        for lane in (s.get("lanes") or {}).values():
+            if not isinstance(lane, dict):
+                continue
+            raw_provs = lane.get("providers") or []
+            for item in raw_provs:
+                pname = item if isinstance(item, str) else (item.get("provider") if isinstance(item, dict) else "")
+                if not pname:
+                    continue
+                try:
+                    p = provider_entry(s, pname)
+                except Exception:
+                    continue
+                if p.get("kind") in (None, "", "subscription", "compatible"):
+                    return True
+        if not (s.get("lanes") or {}):
+            return any(
+                isinstance(p, dict) and p.get("kind") in (None, "", "subscription", "compatible")
+                for p in providers.values()
+            )
+        return False
+    except Exception:
+        return True
+
+
+def check(lang=None, *, desk=None, antigravity=False):
     lang = language(lang)
     guide = guide_path(lang)
     env = without_session(os.environ)
     rows = []
+
+    ag_mode = bool(antigravity)
+    ag_provider = None
+    if desk is not None:
+        try:
+            from .desk import coordinator_adapter_kind, provider_entry
+            s = desk.settings()
+            coord_p = provider_entry(s, (s.get("coordinator") or {}).get("provider", ""))
+            if coordinator_adapter_kind(coord_p) and coord_p.get("kind") == "antigravity":
+                ag_mode = True
+                ag_provider = coord_p
+        except Exception:
+            pass
+    claude_needed = True if desk is None else _desk_uses_claude(desk)
 
     def tr(en, zh):
         return zh if lang == "zh" else en
@@ -263,8 +310,74 @@ def check(lang=None):
         except OSError as e:
             row("Sandbox", "fails", str(e), need, repair)
 
+    # When checking an Antigravity-only desk (no Claude coordinator or Claude/compatible lanes),
+    # downgrade missing Claude Code / login from failing to informational notes.
+    if ag_mode and not claude_needed:
+        for r in rows:
+            if r["name"] in ("Claude Code", "Claude login") and r["state"] == "fails":
+                r["state"] = "note"
+                r["need"] = tr("only needed if you add Claude or Anthropic-compatible workers",
+                               "仅在配置 Claude 或 Anthropic 兼容工作智能体时需要")
+
+    if ag_mode:
+        from . import acp_host, coord_antigravity
+
+        ag_fix = tr("Install Antigravity CLI (`agy`) or set provider antigravity_path / HANSA_ANTIGRAVITY_BIN",
+                    "安装 Antigravity CLI（agy）或配置服务商 antigravity_path / HANSA_ANTIGRAVITY_BIN")
+        ag_need = tr("present (`agy acp` coordinator)", "已安装（用于 `agy acp` 协调席）")
+        try:
+            ag_bin = coord_antigravity.resolve_antigravity_bin(ag_provider, env=env)
+        except RuntimeError:
+            ag_bin = ""
+        if not ag_bin:
+            row("Antigravity (agy)", "fails", tr("missing", "未找到"), ag_need, ag_fix)
+        else:
+            ok, error, output = run([ag_bin, "--version"])
+            found = f"{output} ({ag_bin})" if ok else f"{ag_bin}: {error}"
+            row("Antigravity (agy)", "ok" if ok else "fails", found, ag_need, ag_fix)
+
+        req_fix = "pip install -r requirements-antigravity.txt"
+        acp_ok = acp_host.acp_available()
+        row("Antigravity ACP SDK",
+            "ok" if acp_ok else "fails",
+            tr("agent-client-protocol installed", "已安装 agent-client-protocol") if acp_ok
+            else tr("missing agent-client-protocol", "缺少 agent-client-protocol"),
+            tr("required for Antigravity ACP coordinator", "Antigravity ACP 协调席必需"),
+            req_fix)
+
+        tui_ok = acp_host.textual_available()
+        row("Antigravity TUI",
+            "ok" if tui_ok else "note",
+            tr("textual installed", "已安装 textual") if tui_ok
+            else tr("textual not installed (will fall back to --plain CLI)", "未安装 textual（将自动回退到 --plain 纯终端模式）"),
+            tr("recommended for rich terminal TUI", "建议安装，用于交互式终端 TUI"),
+            req_fix)
+
+        if desk is not None:
+            pol = coord_antigravity.load_policy(desk)
+            probs = coord_antigravity.validate_policy(pol)
+            ctx = pol.get("context") or {}
+            aa = pol.get("auto_approve") or {}
+            if probs:
+                row("Antigravity policy", "fails", "; ".join(probs),
+                    tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"),
+                    tr(f"Fix {coord_antigravity.policy_path(desk)}", f"请修正 {coord_antigravity.policy_path(desk)}"))
+            else:
+                summary = (
+                    f"backend={aa.get('backend', 'agy_acp')}, "
+                    f"ctx={int(ctx.get('idle_compact_tokens', 320_000)) // 1000}k/"
+                    f"{int(ctx.get('working_compact_tokens', 380_000)) // 1000}k/"
+                    f"{int(ctx.get('hard_rotate_tokens', 440_000)) // 1000}k"
+                )
+                row("Antigravity policy", "ok", summary,
+                    tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"))
+
     # Keep installation order stable for both people and agents.
-    order = ["hansa PATH", "Python", "Git", "Node", "Claude Code", "Claude login", "srt", "tmux", "bubblewrap", "socat", "rg", "Sandbox"]
+    order = [
+        "hansa PATH", "Python", "Git", "Node", "Claude Code", "Claude login",
+        "srt", "tmux", "bubblewrap", "socat", "rg", "Sandbox",
+        "Antigravity (agy)", "Antigravity ACP SDK", "Antigravity TUI", "Antigravity policy",
+    ]
     rows.sort(key=lambda r: order.index(r["name"]))
     return {"ok": not any(r["state"] == "fails" for r in rows), "rows": rows}
 
