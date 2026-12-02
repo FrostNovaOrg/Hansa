@@ -1594,7 +1594,9 @@ class NotifyTest(DeskCase):
         self.assertEqual(installed(), shipped)
         history_start = len(self.history_entries())
         self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), {"ok": True, "problems": []})
-        self.assertEqual(installed(), shipped)
+        # the start put them in the desk: the save writes them again at once (cli.refresh_helpers)
+        self.assertEqual(installed(), {name: text.replace("\neffort: medium\n", "\neffort: high\n", 1)
+                                       for name, text in shipped.items()})
         for model in ("", "sonnet"):
             with self.subTest(model=model):
                 if model:
@@ -1612,6 +1614,138 @@ class NotifyTest(DeskCase):
         self.assertEqual([(e["old"], e["new"], e["by"]) for e in self.history_entries()[history_start:]
                           if e["path"] == "helpers_effort"],
                          [("", "high", "principal"), ("high", "", "principal")])
+
+    # A page save that changes the helpers' model or effort writes the definitions a start put in the desk again,
+    # as a start would write them now (cli.refresh_helpers, called from Desk.save_settings).
+    def helpers_in_desk(self):
+        agents = self.desk.root / ".claude" / "agents"
+        return {f.name: (agents / f.name).read_text() if (agents / f.name).is_file() else None
+                for f in sorted(Path(cli.__file__).with_name("agents").glob("*.md"))}
+
+    def helpers_as_a_start_writes(self, model, effort):
+        return {f.name: cli.helper_text(f.read_text(), model, effort)
+                for f in sorted(Path(cli.__file__).with_name("agents").glob("*.md"))}
+
+    def started_with_helpers(self):
+        code, _, err = self.start_coordinator()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.helpers_in_desk(), self.helpers_as_a_start_writes("", ""))
+
+    def test_a_page_save_of_the_helpers_model_or_effort_writes_the_definitions_as_a_start_would(self):
+        self.started_with_helpers()
+        names = sorted(self.helpers_in_desk())
+        # Table: (row, the change on the page, the settings after it); the definitions are then as a start writes them
+        rows = [("model blank to sonnet", {"helpers_model": "sonnet"}, ("sonnet", "")),
+                ("model sonnet to blank", {"helpers_model": ""}, ("", "")),
+                ("effort blank to high", {"helpers_effort": "high"}, ("", "high")),
+                ("effort high to blank", {"helpers_effort": ""}, ("", ""))]
+        for row, change, (model, effort) in rows:
+            with self.subTest(row=row):
+                before, was = len(self.events("helper_refreshed")), self.helpers_in_desk()
+                self.assertEqual(self.page_save(lambda s: s.update(change)), {"ok": True, "problems": []})
+                self.assertEqual((self.desk.settings()["helpers_model"], self.desk.settings()["helpers_effort"]),
+                                 (model, effort))
+                self.assertEqual(self.helpers_in_desk(), self.helpers_as_a_start_writes(model, effort))
+                # recorded as a start records it: one helper_refreshed for each file that changed
+                changed = [name for name, text in self.helpers_in_desk().items() if text != was[name]]
+                self.assertTrue(changed)
+                self.assertEqual(sorted(e["file"] for e in self.events("helper_refreshed")[before:]), changed)
+        effort_lines = {name: [x for x in text.partition("\n---\n")[0].splitlines() if x.startswith("effort:")]
+                        for name, text in self.helpers_in_desk().items()}
+        self.assertEqual(effort_lines, {"operator.md": ["effort: medium"], "reviewer.md": ["effort: high"],
+                                        "scout.md": ["effort: medium"]})  # each helper's own shipped level
+        self.assertEqual(self.events("helpers_unrefreshed"), [])
+        # and a start after those saves finds nothing to change
+        before = len(self.events("helper_refreshed"))
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet", helpers_effort="low")),
+                         {"ok": True, "problems": []})
+        written = self.helpers_in_desk()
+        self.assertEqual(written, self.helpers_as_a_start_writes("sonnet", "low"))
+        self.assertEqual(len(self.events("helper_refreshed")), before + len(names))
+        code, _, err = self.start_coordinator()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.helpers_in_desk(), written)
+        self.assertEqual(len(self.events("helper_refreshed")), before + len(names))
+
+    def test_a_save_that_changes_neither_helper_setting_leaves_the_definitions_alone(self):
+        self.started_with_helpers()
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet")), {"ok": True, "problems": []})
+        scout = self.desk.root / ".claude" / "agents" / "scout.md"
+        scout.write_text(scout.read_text() + "a line the save must leave\n")  # would be undone by a write
+        kept = self.helpers_in_desk()
+        before = len(self.events("helper_refreshed"))
+        self.assertEqual(self.page_save(lambda s: s.update(cool_minutes=s["cool_minutes"] + 1)),
+                         {"ok": True, "problems": []})
+        self.assertIn("cool_minutes", self.events("settings_saved")[-1]["changed"])
+        self.assertEqual(self.helpers_in_desk(), kept)
+        self.assertEqual(len(self.events("helper_refreshed")), before)
+
+    def test_a_save_writes_no_helpers_on_a_desk_where_no_start_put_them(self):
+        # no session was ever started here with hansa coordinator (one hansa up starts from a recorded command)
+        self.assertEqual(self.helpers_in_desk(), {name: None for name in self.helpers_in_desk()})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet")), {"ok": True, "problems": []})
+        self.assertEqual(self.desk.settings()["helpers_model"], "sonnet")
+        self.assertEqual(self.helpers_in_desk(), {name: None for name in self.helpers_in_desk()})
+        self.assertEqual((self.events("helper_refreshed"), self.events("helpers_unrefreshed")), ([], []))
+        # a folder holding only someone else's agent is not one a start filled
+        other = self.desk.root / ".claude" / "agents" / "theirs.md"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("---\nname: theirs\ndescription: x\n---\n")
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), {"ok": True, "problems": []})
+        self.assertEqual(sorted(p.name for p in other.parent.iterdir()), ["theirs.md"])
+
+    def test_helper_values_a_start_refuses_write_nothing(self):
+        self.started_with_helpers()
+        kept, refreshed = self.helpers_in_desk(), len(self.events("helper_refreshed"))
+        for field, value in (("helpers_model", "-bad"), ("helpers_effort", "ultra")):
+            with self.subTest(field=field):
+                reply = self.page_save(lambda s: s.update({field: value}))
+                self.assertFalse(reply["ok"])
+                self.assertIn(field, reply["problems"][0])
+                self.assertEqual(self.helpers_in_desk(), kept)
+                # past the save's own checks (a hand-edited file): the same checks as coordinator_desk
+                with self.assertRaises(SystemExit) as refused:
+                    cli.helper_choices({field: value})
+                with unittest.mock.patch.object(self.desk, "settings", return_value={**self.desk.settings(), field: value}):
+                    cli.refresh_helpers(self.desk)
+                self.assertEqual(self.helpers_in_desk(), kept)
+                said = self.events("helpers_unrefreshed")[-1]["error"]
+                self.assertEqual("hansa: " + said, str(refused.exception.code))
+        self.assertEqual(len(self.events("helper_refreshed")), refreshed)
+
+    def test_a_helper_write_that_fails_keeps_the_save_and_the_next_start_writes_them(self):
+        import errno
+        self.started_with_helpers()
+        kept = self.helpers_in_desk()
+        agents = self.desk.root / ".claude" / "agents"
+        cases = [("disk full", unittest.mock.patch.object(cli, "write_text",
+                                                          side_effect=OSError(errno.ENOSPC, "No space left on device")),
+                  "No space left on device")]
+        if os.geteuid() != 0:  # root writes into a folder without write permission all the same
+            @contextlib.contextmanager
+            def unwritable():
+                modes = {p: stat.S_IMODE(p.stat().st_mode) for p in [agents, *agents.iterdir()]}
+                for p in modes:
+                    p.chmod(0o500 if p.is_dir() else 0o400)
+                try:
+                    yield
+                finally:
+                    for p, mode in modes.items():
+                        p.chmod(mode)
+            cases.append(("folder that cannot be written", unwritable(), "Permission denied"))
+        for model, (label, failing, words) in zip(("sonnet", "haiku"), cases):
+            with self.subTest(case=label):
+                with failing:
+                    self.assertEqual(self.page_save(lambda s: s.update(helpers_model=model)), {"ok": True, "problems": []})
+                self.assertEqual(self.desk.settings()["helpers_model"], model)  # the settings are saved
+                self.assertIn("helpers_model", self.events("settings_saved")[-1]["changed"])
+                self.assertIn(words, self.events("helpers_unrefreshed")[-1]["error"])
+                self.assertEqual(self.helpers_in_desk(), kept)
+                self.assertEqual(sorted(p.name for p in agents.iterdir()), sorted(kept))  # no partial file left
+        model = ("sonnet", "haiku")[len(cases) - 1]  # the last one saved
+        code, _, err = self.start_coordinator()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.helpers_in_desk(), self.helpers_as_a_start_writes(model, ""))
 
     def test_a_saved_deny_entry_that_cannot_be_followed_later_is_still_denied_to_runs_and_the_coordinator(self):
         from hansa import run

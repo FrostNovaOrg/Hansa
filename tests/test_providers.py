@@ -3560,26 +3560,31 @@ class ProviderTest(DeskCase):
         self.assertEqual(self.start_coordinator()[0], 0)
         self.assertEqual({n: helper_as_shipped((agents / n).read_text()) for n in shipped}, shipped)
         self.assertFalse(any(x.startswith("model:") for t in shipped.values() for x in t.splitlines()))
-        # the principal's value, on the page: the definitions get it at the coordinator's next start, not before
+        # the principal's value, on the page: the definitions the start put there get it at once (cli.refresh_helpers),
+        # and the coordinator's next start writes them the same
+        def with_the_helpers_model():
+            for name, text in shipped.items():
+                with self.subTest(helper=name):
+                    given = helper_as_shipped((agents / name).read_text())
+                    head = given.split("\n---\n", 1)[0].splitlines()
+                    self.assertIn('model: "sonnet"', head)  # in the definition's frontmatter
+                    # the rest, efforts, tools and limits among it, as hansa ships it
+                    self.assertEqual("\n".join(x for x in given.splitlines() if x != 'model: "sonnet"'),
+                                     "\n".join(text.splitlines()))
+            self.assertIn("effort: medium", (agents / "scout.md").read_text())
+            self.assertIn("effort: high", (agents / "reviewer.md").read_text())
+            self.assertIn("effort: medium", (agents / "operator.md").read_text())
+
         self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet")), {"ok": True, "problems": []})
         self.assertEqual(self.desk.settings()["helpers_model"], "sonnet")
-        self.assertEqual({n: helper_as_shipped((agents / n).read_text()) for n in shipped}, shipped)
+        with_the_helpers_model()
         exit_code, out, err = self.start_coordinator()
         self.assertEqual(exit_code, 0, err)
         self.assertIn("--model opus", out)  # the coordinator's own model is its own
-        for name, text in shipped.items():
-            with self.subTest(helper=name):
-                given = helper_as_shipped((agents / name).read_text())
-                head = given.split("\n---\n", 1)[0].splitlines()
-                self.assertIn('model: "sonnet"', head)  # in the definition's frontmatter
-                # the rest, efforts, tools and limits among it, as hansa ships it
-                self.assertEqual("\n".join(x for x in given.splitlines() if x != 'model: "sonnet"'),
-                                 "\n".join(text.splitlines()))
-        self.assertIn("effort: medium", (agents / "scout.md").read_text())
-        self.assertIn("effort: high", (agents / "reviewer.md").read_text())
-        self.assertIn("effort: medium", (agents / "operator.md").read_text())
-        # emptied again: back to the coordinator's model
+        with_the_helpers_model()
+        # emptied again: back to the coordinator's model, at once and at the next start
         self.assertEqual(self.page_save(lambda s: s.update(helpers_model="")), {"ok": True, "problems": []})
+        self.assertEqual({n: helper_as_shipped((agents / n).read_text()) for n in shipped}, shipped)
         self.assertEqual(self.start_coordinator()[0], 0)
         self.assertEqual({n: helper_as_shipped((agents / n).read_text()) for n in shipped}, shipped)
 

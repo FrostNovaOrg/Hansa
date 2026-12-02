@@ -80,7 +80,7 @@ from tests.desk_case import DeskCase  # noqa: E402 - DeskTest's setUp, helpers a
 # | Initial `lanes/<lane>/brief.md`, `CLAUDE.md`, `notes/PROJECT.md`, `cli.init_desk` | In place; keep link | Whole writes; other-sites matrix, three rows |
 # | Follow-up `tasks/<id>/note.md`, `cli._retry` | In place; keep link | Whole write; other-sites matrix |
 # | `.hansa/web-port` and `web-host`, `cli.cmd_serve` | In place; keep link | Whole writes; other-sites matrix, two rows |
-# | Refreshed card, helpers and their timestamped `.hansa/` backups, `cli._bring` | In place; keep link | Whole writes; other-sites matrix covers both destination and backup expressions |
+# | Refreshed card, helpers (at a start and after a save of their model or effort, `cli.refresh_helpers`) and their timestamped `.hansa/` backups, `cli._bring` | In place; keep link | Whole writes; other-sites matrix covers both destination and backup expressions |
 # | Copied, new and edited lane briefs, and `brief-before-*.md`, `cli.cmd_lane` | In place; keep link | Whole writes; other-sites matrix, three rows |
 # | `.hansa/runs/<id>/lane-env.sh`, `run.env_file` | In place; keep link | Whole replacement at `0600`; private-files matrix |
 # | `.hansa/runs/<id>/worker-argv.json`, `run.start` | In place; keep link | Whole replacement with the existing JSON format; other-sites matrix |
