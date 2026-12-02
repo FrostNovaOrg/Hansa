@@ -12,17 +12,30 @@ provider's program, home, certificate file and web settings, an Antigravity
 provider's program and home, effort
 defaults, the coordinator's model and effort (a new desk starts it on `opus` at
 effort `max`), the model of the coordinator's helpers (`scout`, `reviewer` and
-`operator`; empty, as on a new desk, is the coordinator's model, and a change
-takes effect at the coordinator's next start; the coordinator may still name
-another model for one call), the helpers' shared effort, when the
+`operator`; empty, as on a new desk, is the coordinator's model; the
+coordinator may still name another model for one call), the helpers' shared effort, when the
 coordinator's session compacts ([Compaction](desk.md#compaction)), prices,
 the folders and files workers may not read (the coordinator may add to them, below), the
 release targets that go out without asking (each ticked on its own), the words
 no release may send out, the mailbox rule and its address/domain allowlist
 ([Releases](releases.md#forbidden-words-before-a-release)), and the alert command
 ([Alerts](releases.md#alerts)).
-The helpers' effort takes effect at the coordinator's next start. Leave it blank
-to keep each helper's shipped effort.
+Leave the helpers' effort blank to keep each helper's shipped effort.
+
+When these take effect, in a session `hansa coordinator` started: the
+coordinator's model and effort from the session's next turn, when the page's
+provider is the session's own or a subscription on the same login (another
+provider, which is another endpoint or login, and a cleared effort wait for the
+next start); the helpers' model and effort from the next helper it starts, once
+a save has rewritten their definitions in the desk's `.claude/agents/` (when it
+could not, `hansa status` says why, and they wait for the next start); the
+compaction threshold while working at the next start, and the idle one at the
+mod's next decision. A session started outside `hansa coordinator`, from a
+command `hansa up` runs as recorded, gets none of the coordinator's model,
+provider, effort or working threshold, after a restart either; only the idle
+threshold reaches it, when `hansa up` gave it the mod. `hansa status` and
+`hansa explain` say which applies to the desk's session now
+([Compaction](desk.md#compaction), [Models](models.md)).
 The page also shows what goes on, and asks the principal about each release
 ([Releases](releases.md)).
 

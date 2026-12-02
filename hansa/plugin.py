@@ -60,7 +60,11 @@ Where things are kept:
     statusline.json  in the desk's folder, written by hansa serve at each round: the status line's summary
 
 Of a running session, status and the page say only what those records hold, and nothing of what Claude Code or the
-mod make of it; the thresholds, as the desk's settings.
+mod make of it; the thresholds, as the desk's settings. When the page's coordinator settings reach the session
+(reach, page_line; the page's note after a save) is worked out from start.json as the mod would decide it: from the
+next turn, at the next start, or, for a session hansa up starts from a recorded command, never (only idle_at reaches
+that one); the working threshold always waits for the next start. hansa cannot see what the mod sent: the status line
+shows the model and effort each request went out with.
 """
 from __future__ import annotations
 
@@ -78,7 +82,7 @@ import time
 from pathlib import Path
 
 from . import account, up
-from .desk import EFFORTS, NAME, Desk, compact_settings, mkdir_private, model_name_ok, now, write_json
+from .desk import EFFORTS, NAME, Desk, compact_settings, mkdir_private, model_name_ok, now, provider_entry, write_json
 from .states import STARTED, awaiting_review
 
 MOD = Path(__file__).with_name("mod")
@@ -394,8 +398,8 @@ def _quoted(words: list) -> str:
 
 def status(desk: Desk) -> dict | None:
     """The coordinator's session as hansa status and the page show it: when it started; whether hansa loaded the mod
-    at that start (loaded), and why not; the --autocompact options of its command line, quoted ('' when none); and its
-    daily clear (_clear). None for what that start's record does not tell (none, an earlier start's, or one that does
+    at that start (loaded), and why not; the --autocompact options of its command line, quoted ('' when none); its
+    daily clear (_clear); and what it started with (STARTED_WITH) and what the page held then (PAGE_AT_START). None for what that start's record does not tell (none, an earlier start's, or one that does
     not hold it); None in all before a coordinator was started. A notify record names another session: only its
     kind is returned, and whether hansa up's launcher gave it the mod (mod), so neither the earlier coordinator's start
     nor its clears describe it."""
@@ -416,7 +420,9 @@ def status(desk: Desk) -> dict | None:
     why = r.get("why") if loaded is False and isinstance(r.get("why"), str) else ""
     opts = r.get("autocompact_options")
     return {"started": started, "loaded": loaded, "why": _escaped(" ".join(why.split())[:300]) or None,
-            "autocompact": _quoted(opts) if _words(opts) else None, "clear": _clear(desk, r, start, loaded)}
+            "autocompact": _quoted(opts) if _words(opts) else None, "clear": _clear(desk, r, start, loaded),
+            # what the session started with and what the page held then (reach): each None when not recorded
+            **{k: _started(k, r.get(k)) if k in r else None for k in (*STARTED_WITH, *PAGE_AT_START)}}
 
 
 def _clear(desk: Desk, r: dict, start: float, loaded) -> dict:
@@ -491,7 +497,9 @@ def clear_line(st: dict) -> str:
 
 
 def settings_line(s: dict, st: dict | None) -> str:
-    """hansa status's line on the desk's compaction settings for this session, in their words."""
+    """hansa status's line on the desk's compaction settings for this session, in their words: idle_at, which the mod
+    reads at each decision; working_at, passed as --autocompact at a start (none for a session hansa up starts from
+    a recorded command)."""
     if not st:
         return ""
     notify_session = st.get("kind") == "notify"
@@ -502,7 +510,114 @@ def settings_line(s: dict, st: dict | None) -> str:
     line = f"coordinator's compaction, the desk's settings: {idle} (the mod reads it)"
     if notify_session:
         return line
-    return f"{line}; {working} (hansa passes it as --autocompact at a start)"
+    return f"{line}; {working} (hansa passes it as --autocompact at a start: a change waits for the next start)"
+
+
+def _login(p: dict):
+    """A subscription's login, as the mod tells it (register.js: oneLogin): its config_dir, '' for the default one;
+    None when it is not one of its kind."""
+    c = p.get("config_dir", "")
+    return c if isinstance(c, str) else None
+
+
+def reach(s: dict, st: dict | None) -> dict:
+    """When the page's coordinator settings in s reach the coordinator's session st (status()), as the mod decides it
+    at each turn (hooks/register.js: wanted), from what start.json recorded: hansa cannot see what the mod sent.
+    session: 'mod' (hansa coordinator started it with the mod and recorded what the page held then), 'start' (hansa
+    coordinator started it without the mod, or its record does not hold what the page held), 'recorded' (hansa up
+    started it from its recorded command: the page's coordinator model, provider, effort and working threshold never
+    reach it) or 'none' (no start recorded). For 'mod', model and effort: 'turn' (the mod sends the page's from the
+    session's next turn), 'same' (the page holds what it held at the start: the mod sends nothing, so the session is on
+    what it started with) or 'start' (a provider on another endpoint or login, a cleared effort, or a value the mod
+    would not send: it waits for the next start); else None. provider, model (its provider's when the page left it
+    blank) and effort: the page's now; at_start: what the page held at the start, started: what the session started
+    with, each {provider, model, effort} or None."""
+    co = s.get("coordinator") if isinstance(s.get("coordinator"), dict) else {}
+    provider, effort = co.get("provider"), co.get("effort") or ""
+    own = provider_entry(s, provider) if isinstance(provider, str) else None
+    own = own if isinstance(own, dict) else {}
+    model = co.get("model") or own.get("model") or ""
+    out = {"session": "none", "model": None, "effort": None, "provider": provider, "page_model": model,
+           "page_effort": effort, "at_start": None, "started": None}
+    if not st:
+        return out
+    if st.get("kind") == "notify":
+        return {**out, "session": "recorded"}
+    at = {k: st.get(f"page_{k}") for k in STARTED_WITH}
+    started = {k: st.get(k) for k in STARTED_WITH}
+    out["started"] = started if all(isinstance(v, str) for v in started.values()) else None
+    if st.get("loaded") is not True or not at["provider"] or not at["model"] or at["effort"] is None:
+        return {**out, "session": "start"}  # without what the page held, the mod sends nothing
+    out.update(session="mod", at_start=at)
+    out["effort"] = "same" if effort == at["effort"] else "turn" if effort in EFFORTS[1:] else "start"
+    session = started["provider"]
+    sendable = (isinstance(provider, str) and bool(NAME.match(provider)) and own.get("kind") in ("subscription", "compatible")
+                and model_name_ok(model) and (not co.get("model") or model_name_ok(co["model"])))
+    if (provider, model) == (at["provider"], at["model"]):
+        out["model"] = "same"
+    elif sendable and isinstance(session, str) and session and (provider == session or _one_login(s, session, provider)):
+        out["model"] = "turn"
+    else:
+        out["model"] = "start"
+        out["model_why"] = "login" if sendable else "value"
+    return out
+
+
+def _one_login(s: dict, a: str, b: str) -> bool:
+    """Whether two providers are subscriptions on the same login (register.js: oneLogin)."""
+    p, q = provider_entry(s, a), provider_entry(s, b)
+    return (isinstance(p, dict) and isinstance(q, dict) and p.get("kind") == q.get("kind") == "subscription"
+            and _login(p) is not None and _login(p) == _login(q))
+
+
+def _said(provider, model, effort) -> str:
+    return f"{model or 'its default model'} on {provider or 'no provider'}, effort {effort or 'none'}"
+
+
+def page_line(s: dict, st: dict | None) -> str:
+    """hansa status's and hansa explain's line on when the page's coordinator model and effort reach the coordinator's
+    session (reach), and whether they differ from what the page held at its start; never what the mod sent."""
+    r = reach(s, st)
+    if r["session"] == "none":
+        return ("the page's coordinator model, provider and effort: no start of the coordinator's session is "
+                "recorded, so they apply when it is started with hansa coordinator.")
+    if r["session"] == "recorded":
+        return ("the page's coordinator model, provider and effort and its compaction while working do not reach the "
+                "coordinator's session: it was started outside hansa coordinator, from a recorded command, which hansa "
+                "up runs as it is, after a restart too. They apply once it is started with hansa coordinator.")
+    now_ = _said(r["provider"], r["page_model"], r["page_effort"])
+    if r["session"] == "start":
+        why = ("hansa did not load the coordinator's mod at its start" if st.get("loaded") is not True
+               else "the start's record does not hold what the page held then")
+        return f"the page's coordinator settings ({now_}) apply at the coordinator's next start: {why}."
+    at, started = r["at_start"], r["started"] or {}
+    was = _said(at["provider"], at["model"], at["effort"])
+    on = (f"; the session started on {_said(started.get('provider'), started.get('model'), started.get('effort'))}"
+          if r["started"] and (started.get("model"), started.get("effort")) != (at["model"], at["effort"]) else "")
+    if r["model"] == r["effort"] == "same":
+        return (f"the page's coordinator settings are as at the session's start ({was}): the mod sends nothing"
+                f"{on}.")
+    parts = []
+    if r["model"] == "turn":
+        parts.append(f"its model {r['page_model']} applies from the session's next turn")
+    elif r["model"] == "start" and r.get("model_why") == "login":
+        parts.append(f"its provider {r['provider']} and model {r['page_model']} wait for the coordinator's next start "
+                     f"({r['provider']} is another endpoint or login than {started.get('provider') or 'the session'}'s, "
+                     "which the session got at its start)")
+    elif r["model"] == "start":
+        parts.append("its provider and model wait for the coordinator's next start (the mod would not send them)")
+    if r["effort"] == "turn":
+        parts.append(f"its effort {r['page_effort']} applies from the session's next turn")
+    elif r["effort"] == "start":
+        parts.append("its effort, cleared, waits for the coordinator's next start")
+    if r["model"] == "same":
+        parts.append("its model is as at the start")
+    if r["effort"] == "same":
+        parts.append("its effort is as at the start")
+    line = ("The status line under the session's prompt shows the model and effort each request went out with."
+            if "turn" in (r["model"], r["effort"]) else "")
+    return (f"the page's coordinator settings changed since the session's start (then {was}; now {now_}): "
+            f"{'; '.join(parts)}{on}. {line}").rstrip()
 
 
 # -- the status line: the summary hansa serve keeps, and what a start hands the mod ------------------------------------

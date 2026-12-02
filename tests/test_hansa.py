@@ -9289,7 +9289,7 @@ class DeskTest(DeskCase):
         scout.write_text(scout.read_text().replace("\neffort: medium\n", "\neffort: low\n", 1))
         with unittest.mock.patch.object(views, "HELPERS", shipped):
             self.assertIn("effort: each helper's own (scout low, reviewer high, operator medium)", self.hansa("explain"))
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), self.saved())
         self.assertIn("effort: high, the principal's setting (web page)", self.hansa("explain"))
         s = self.desk.settings()
         s["helpers_effort"] = "low"

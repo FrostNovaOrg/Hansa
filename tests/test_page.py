@@ -577,7 +577,7 @@ class PageTest(DeskCase):
         probe = plugin.version
 
         def saving(claude):
-            self.assertEqual(self.page_save(lambda s: s.update(coordinator_compact=changed)), {"ok": True, "problems": []})
+            self.assertEqual(self.page_save(lambda s: s.update(coordinator_compact=changed)), self.saved("start", "current"))
             return probe(claude)
         with unittest.mock.patch.object(plugin, "version", saving):
             argv, env, _ = self.start_with_mod()
@@ -1515,7 +1515,7 @@ class PageTest(DeskCase):
                 self.assertNotEqual(headers["ETag"], tag)
 
     def test_the_outside_page_shows_helpers_effort_and_cannot_save_it(self):
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="high")), self.saved())
         headers = {"Host": "desk.example"}
         auth = {"Authorization": "Bearer " + self.desk.web_token()}
         code, reply, _ = self.web_request("/api/settings", headers={**auth, **headers})

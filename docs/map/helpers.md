@@ -14,7 +14,7 @@ The coordinator's own helpers: the definitions of the scout and the reviewer (re
 
 ## Data
 
-None of their own. The copies live in the desk's `.claude` folder, under `agents`, rewritten at each coordinator start.
+None of their own. The copies live in the desk's `.claude` folder, under `agents`, rewritten at each coordinator start and after a save of the helpers' model or effort, so the next helper a running session starts uses them; `hansa/cli.py::helpers_state` tells whether they hold the page's values.
 
 ## Dependencies
 

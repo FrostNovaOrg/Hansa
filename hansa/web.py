@@ -270,8 +270,35 @@ def _save_settings(desk: Desk, body: dict) -> dict:
     warnings = lane_warnings(new)
     # A minutes box of the coordinator alert emptied on the page leaves its key out: say which default applies now
     emptied = _emptied_minutes(on_disk, new)
+    reach = _coordinator_reach(desk, on_disk)
     return {"ok": True, "problems": [], **({"lane_warnings": warnings} if warnings else {}),
-            **({"coordinator_alert_defaults": emptied} if emptied else {})}
+            **({"coordinator_alert_defaults": emptied} if emptied else {}),
+            **({"coordinator_reach": reach} if reach else {})}
+
+
+def _coordinator_reach(desk: Desk, before: dict) -> dict:
+    """For the page's note after a save that changed the coordinator's or the helpers' settings, its provider's or the
+    working threshold: when they reach the
+    desk's coordinator session (plugin.reach: session, model, effort), whether the page's coordinator model (its
+    provider's when left blank) moved with this save (moved), and whether the helper definitions hold the helpers'
+    new values (cli.helpers_state: helpers, why). {} when no such setting changed; never raises (the save is made)."""
+    from . import plugin
+    from .cli import helpers_state
+    try:
+        s = desk.settings()
+        keys = ("coordinator", "helpers_model", "helpers_effort", "providers")
+        from .desk import compact_settings
+        working = [compact_settings(x)["working_at"] for x in (s, before)]
+        if all(s.get(k) == before.get(k) for k in keys) and working[0] == working[1]:
+            return {}  # the idle threshold alone: read at the mod's next decision, as the page says
+        r, was = plugin.reach(s, plugin.status(desk)), plugin.reach(before, None)
+        h = helpers_state(desk, s)
+        return {"session": r["session"], "model": r["model"], "effort": r["effort"],
+                "model_why": r.get("model_why", ""),
+                "moved": (r["provider"], r["page_model"]) != (was["provider"], was["page_model"]),
+                "helpers": h["state"], "why": h["why"]}
+    except Exception:  # noqa: BLE001 - the page says what is true in every case
+        return {}
 
 
 def _emptied_minutes(before: dict, after: dict) -> dict:

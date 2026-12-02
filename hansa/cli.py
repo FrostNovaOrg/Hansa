@@ -2954,6 +2954,43 @@ def refresh_helpers(desk: Desk) -> None:
             pass
 
 
+def _choice_lines(text: str) -> list:
+    """The model and effort lines of a helper definition's head: what helper_text sets from the page."""
+    head = text.partition("\n---\n")[0]
+    return [line for line in head.splitlines() if line.startswith(("model:", "effort:"))]
+
+
+def helpers_state(desk: Desk, s: dict | None = None) -> dict:
+    """Whether the helper definitions in <desk>/.claude/agents/ hold the page's helpers' model and effort, so the next
+    helper a running coordinator session starts uses them (refresh_helpers): state 'current'; 'absent' when none of
+    hansa's is there (a coordinator's start puts them there); 'behind' when one differs, with why, the reason of the
+    latest helpers_unrefreshed ('' when none is recorded): they wait for the next start. Never raises."""
+    agents = desk.root / ".claude" / "agents"
+    try:
+        s = desk.settings() if s is None else s
+        files = [f for f in sorted(HELPERS.glob("*.md")) if (agents / f.name).is_file()]
+        if not files:
+            return {"state": "absent", "why": ""}
+        model, effort = helper_choices(s)
+        if all(_choice_lines((agents / f.name).read_text(encoding="utf-8"))
+               == _choice_lines(helper_text(f.read_text(encoding="utf-8"), model, effort)) for f in files):
+            return {"state": "current", "why": ""}
+    except (Exception, SystemExit):  # noqa: BLE001 - a file it cannot read: as one that differs
+        pass
+    why = ""
+    try:
+        from .desk import event_record
+        from .web import _last_lines
+        for line in reversed(_last_lines(desk.events_path, 2000) if desk.events_path.exists() else []):
+            e = event_record(line)
+            if e and e.get("event") == "helpers_unrefreshed":
+                why = str(e.get("error") or "")[:300]
+                break
+    except Exception:  # noqa: BLE001, S110 - the reason is not known: the state is said without it
+        pass
+    return {"state": "behind", "why": why}
+
+
 def helper_text(text: str, model: str, effort: str = "") -> str:
     """Set the Bash hook command and apply the principal's model and effort choices to the helper's definition.
 

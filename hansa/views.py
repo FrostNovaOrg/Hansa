@@ -1261,6 +1261,7 @@ def status(desk: Desk) -> dict:
     hearing = notify.names(desk)
     session = next((seen for r in followers if (seen := up.coordinator_session(desk, r))), None)
     from . import page_messages
+    from .cli import helpers_state
     return page_messages.status(desk, s, {
         "desk": str(desk.root),
         "desk_name": alert.desk_name(desk),
@@ -1293,6 +1294,9 @@ def status(desk: Desk) -> dict:
         "mod_line": plugin.status_line(mod) if mod else "",
         "clear_line": plugin.clear_line(mod) if mod else "",  # its daily clear: the window, and the clears recorded
         "compact_line": plugin.settings_line(s, mod),
+        "page_line": plugin.page_line(s, mod),  # when the page's coordinator model and effort reach the session
+        "helpers": (helpers := helpers_state(desk, s)),  # whether the helpers' definitions hold the page's choices
+        "helpers_line": helpers_when(helpers) if helpers["state"] == "behind" else "",
         "project": project_file(desk),  # notes/PROJECT.md, which the card imports
         "verification_notes": sum(not n.get("mark") for n in gaps.all_notes(desk, tasks)),
         "goals": goals.summaries(desk, tasks),
@@ -1533,8 +1537,9 @@ def status_text(st: dict) -> str:
     out += [st["old_rules"]] if st.get("old_rules") else []
     out += st.get("turns") or []
     out += st.get("unreached") or []
-    out += [x for x in (f"{st['mod_line']} {plugin.HELP}", st.get("clear_line"), st["compact_line"]) if x] \
-        if st.get("mod_line") else []
+    out += [x for x in (f"{st['mod_line']} {plugin.HELP}", st.get("clear_line"), st["compact_line"],
+                        st.get("page_line")) if x] if st.get("mod_line") else []
+    out += [f"helpers' model and effort: {st['helpers_line']}"] if st.get("helpers_line") else []
     out += [project_text(st["project"])] if st.get("project") else []
     if st.get("verification_notes"):
         out.append(f"verification notes: {st['verification_notes']} not marked (hansa gaps)")
@@ -2986,7 +2991,8 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
         "What you can look up: hansa explain lane <name> | provider <name> | server | notify | history",
         f"lanes: {', '.join(sorted(s['lanes'])) or 'none'} · providers: {', '.join(sorted(s['providers']))}",
         f"coordinator: {s['coordinator']['provider']} ({s['coordinator']['model']})",
-        helpers_model_line(s),
+        plugin.page_line(s, plugin.status(desk)),
+        helpers_model_line(s, desk),
         "Providers, models, endpoints, keys, effort defaults and prices belong to the principal (web page). "
         "You change tasks, lanes (hansa lane), how many run at once (hansa concurrency), the floor of free space under "
         "which nothing new starts (hansa disk-floor), the available memory floor (hansa memory-floor), "
@@ -2996,8 +3002,22 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
         alert.explain_line(s, desk)])
 
 
-def helpers_model_line(s: dict) -> str:
-    """Show the coordinator's helpers' model and effort with their sources."""
+def helpers_when(state: dict) -> str:
+    """When the page's helpers' model and effort reach the coordinator's helpers (cli.helpers_state)."""
+    if state["state"] == "current":
+        return ("Both apply to the next helper the coordinator starts: a save on the page rewrites the helper "
+                "definitions in the desk's .claude/agents/, which Claude Code reads for each helper.")
+    if state["state"] == "absent":
+        return ("Both apply from the coordinator's next start with hansa coordinator, which puts the helper "
+                "definitions in the desk's .claude/agents/.")
+    why = f" ({state['why']})" if state["why"] else ""
+    return (f"Both wait for the coordinator's next start: hansa could not rewrite the helper definitions in the "
+            f"desk's .claude/agents/ after the last save{why}.")
+
+
+def helpers_model_line(s: dict, desk: Desk | None = None) -> str:
+    """Show the coordinator's helpers' model and effort with their sources, and when they apply (helpers_when; from
+    the next start without a desk)."""
     names = ("scout", "reviewer", "operator")
     hm = s.get("helpers_model") or ""
     where = (f"{hm}, the principal's setting (web page)" if hm else
@@ -3012,8 +3032,9 @@ def helpers_model_line(s: dict) -> str:
             head = (HELPERS / f"{name}.md").read_text(encoding="utf-8").partition("\n---\n")[0]
             shipped.append(f"{name} {HELPER_EFFORT_LINE.search(head)[1]}")
         effort = f"each helper's own ({', '.join(shipped)})"
-    return (f"helpers ({', '.join(names)}): {where}; effort: {effort}. Both settings apply from the coordinator's next "
-            "start. One call may name another model (the Agent tool's model: an alias such as sonnet or haiku). "
+    from .cli import helpers_state
+    when = helpers_when(helpers_state(desk, s) if desk else {"state": "absent", "why": ""})
+    return (f"helpers ({', '.join(names)}): {where}; effort: {effort}. {when} One call may name another model (the Agent tool's model: an alias such as sonnet or haiku). "
             "Both settings are the principal's. You cannot change them (hansa ask).")
 
 

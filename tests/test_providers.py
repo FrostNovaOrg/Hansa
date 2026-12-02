@@ -3575,7 +3575,7 @@ class ProviderTest(DeskCase):
             self.assertIn("effort: high", (agents / "reviewer.md").read_text())
             self.assertIn("effort: medium", (agents / "operator.md").read_text())
 
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="sonnet")), self.saved("start", "current"))
         self.assertEqual(self.desk.settings()["helpers_model"], "sonnet")
         with_the_helpers_model()
         exit_code, out, err = self.start_coordinator()
@@ -3583,7 +3583,7 @@ class ProviderTest(DeskCase):
         self.assertIn("--model opus", out)  # the coordinator's own model is its own
         with_the_helpers_model()
         # emptied again: back to the coordinator's model, at once and at the next start
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="")), self.saved("start", "current"))
         self.assertEqual({n: helper_as_shipped((agents / n).read_text()) for n in shipped}, shipped)
         self.assertEqual(self.start_coordinator()[0], 0)
         self.assertEqual({n: helper_as_shipped((agents / n).read_text()) for n in shipped}, shipped)
@@ -3591,7 +3591,7 @@ class ProviderTest(DeskCase):
     def test_the_helpers_model_is_checked_as_the_coordinators_model_is(self):
         for good in ("haiku", "claude-sonnet-5-5", "opus[1m]", "kimi-k2:latest", "vendor/model.v2"):
             with self.subTest(good=good):
-                self.assertEqual(self.page_save(lambda s: s.update(helpers_model=good)), {"ok": True, "problems": []})
+                self.assertEqual(self.page_save(lambda s: s.update(helpers_model=good)), self.saved())
         for bad in ("-x", "two words", "a\nb", 5, ["haiku"], "x" * 201, 'q"uote'):  # null: not set (see null test)
             with self.subTest(bad=bad):
                 said = self.page_save(lambda s: s.update(helpers_model=bad))
@@ -3613,7 +3613,7 @@ class ProviderTest(DeskCase):
         self.assertIn("helpers (scout, reviewer, operator): the coordinator's model (opus)", line)
         self.assertIn("Both settings are the principal's", line)
         self.assertIn("You cannot change them (hansa ask)", line)
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), self.saved())
         said = self.hansa("explain")
         self.assertIn("helpers (scout, reviewer, operator): haiku, the principal's setting (web page)", said)
         self.assertIn("One call may name another model", said)
@@ -3624,7 +3624,7 @@ class ProviderTest(DeskCase):
         self.assertEqual(self.desk.settings()["helpers_model"], "haiku")
 
     def test_nothing_in_the_coordinators_session_refuses_a_model_named_for_one_helper_call(self):
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), self.saved())
         # a switch from the shell that would ignore the definitions' model and refuse one a call names stays out
         exit_code, out, err = self.start_coordinator(CLAUDE_CODE_SUBAGENT_MODEL_FORCE="1")
         self.assertEqual(exit_code, 0, err)
@@ -4470,7 +4470,7 @@ class ProviderTest(DeskCase):
                 self.assertIn("lanes.a.[key]", output)
 
     def test_the_outside_page_shows_the_helpers_model_and_cannot_save_it(self):
-        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), {"ok": True, "problems": []})
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), self.saved())
         auth = {"Authorization": "Bearer " + self.desk.web_token()}
         s = self.desk.settings()
         for headers in self.outside_cases():
