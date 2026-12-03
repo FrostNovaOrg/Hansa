@@ -27,13 +27,13 @@
 
 ## Data
 
-Reads desk, task and lane files, `notes/PROJECT.md`, `hansa/agents`, `events.jsonl`, page and server records, the desk list and Git. Only `hansa/views.py::ready_news` writes, setting `told_ready` in `asks.json` under lock and logging `ask_ready` (`hansa/desk.py::Desk.ready_news`). For listing and forwarding, `hansa/views.py::desk_page` checks records and `page_prefix_version` (`hansa/views.py::supports_page_prefix`). `hansa/desk.py::Desk.read_web_token` rejects links and invalid keys without writes. Collisions use only `hansa/views.py::listed_desk_ids` paths. `hansa/views.py::timeline_events` caches starts in `_TIMELINE_BOUNDARIES`.
+Reads desk, task and lane files, `notes/PROJECT.md`, `hansa/agents`, `events.jsonl`, page and server records, the desk list and Git. Only `hansa/views.py::ready_news` writes, setting `told_ready` in `asks.json` under lock and logging `ask_ready` (`hansa/desk.py::Desk.ready_news`). For listing and forwarding, `hansa/views.py::desk_page` checks records and `page_prefix_version` (`hansa/views.py::supports_page_prefix`). `hansa/desk.py::Desk.read_web_token` rejects links and bad keys without writes. Collisions use only `hansa/views.py::listed_desk_ids` paths. `hansa/views.py::timeline_events` caches starts in `_TIMELINE_BOUNDARIES`.
 
 ## Dependencies
 
 `views` loads `desk`, `run`, `states` and package imports (`SESSION_NAMES`, `SESSION_PREFIXES`, `account`, `alert`, `alert_push`, `build`, `cost`, `disk`, `gaps`, `goals`, `history`, `installed`, `installed_text`, `memory`, `notify`, `pictures`, `plugin`, `release`, `up`). `cli`, `menu` and `web` load it. `alert`, `desk`, `notify`, `plugin` and `up` import it in functions.
 
-`page_messages` loads only the standard library. Its function imports are `alert`, `desk`, `disk`, `memory`, `rests` and `run`. Functions in `views`, `desk`, `run` and `release` import it.
+`page_messages` loads only the standard library. Its functions import `alert`, `desk`, `disk`, `memory`, `rests` and `run`. Functions in `views`, `desk`, `run_providers` and `release` import it.
 
 ## Traps
 

@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-The machine's free space and memory. `hansa/disk.py` measures the free space of each volume hansa and its runs write on, holds new starts while any is under its floor (runs already going finish), and trims what old tasks and releases kept, once a day. `hansa/memory.py` does the same hold for available memory, with a higher mark for resuming. Starting and stopping runs is [run](run.md)'s; telling the coordinator is [notify](notify.md)'s, and a low disk also alerts the principal ([alerts](alerts.md)); the coordinator sets the floors through [cli](cli.md).
+The machine's free space and memory. `hansa/disk.py` measures the free space of each volume hansa and its runs write on, holds new starts while any is under its floor (runs already going finish), and trims what old tasks and releases kept, once a day. `hansa/memory.py` does the same hold for available memory, with a higher mark for resuming. Starting and stopping runs is [run](run.md)'s (with [run workers](run-workers.md)); telling the coordinator is [notify](notify.md)'s, and a low disk also alerts the principal ([alerts](alerts.md)); the coordinator sets the floors through [cli](cli.md).
 
 ## Where to enter
 
@@ -18,7 +18,7 @@ The machine's free space and memory. `hansa/disk.py` measures the free space of 
 
 ## Dependencies
 
-`disk` imports `desk`, `states` and `account` at load, and `run` and `release` inside functions; `memory` imports `disk` and `desk`. `notify`, `views` and `web` import `disk` at load and `views` imports `memory`; `run`, `release`, `pictures`, `page_messages`, `plugin` and `cli` reach them inside functions. Both import `run` and `release` only inside functions, if at all.
+`disk` imports `desk`, `states` and `account` at load, and `run` and `release` inside functions; `memory` imports `disk` and `desk`. `notify`, `views` and `web` import `disk` at load and `views` imports `memory`; `run`, `run_providers`, `run_records`, `release`, `pictures`, `page_messages`, `plugin` and `cli` reach them inside functions. Both import `run` and `release` only inside functions, if at all.
 
 ## Traps
 

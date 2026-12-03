@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-The small pieces used by [run](run.md) and [run sandbox](run-sandbox.md). `hansa/worker_agent.py` and `hansa/worker_monitor.py` are hooks Claude Code runs inside a worker: only a plain local subagent may start, and a Monitor call must give a non-empty shell command with no fields beyond the command, its description, time limit and persistence. `hansa/project_files.py` puts the project's agent settings (`.claude`, `.codex`, `.agents`, `.mcp.json`, at any depth) back to the start commit's before a run. `hansa/srt_output.py` gives a command inside the sandbox runtime blocking output pipes of its own. `hansa/pictures.py` keeps the pictures a worker or verifier left for the principal. `hansa/attach.py` checks and copies a task's attachments before it is queued. [Run sandbox](run-sandbox.md) sets the sandbox lists and worker hooks. The coordinator's helpers' hooks are [helpers](helpers.md)'.
+The small pieces used by [run](run.md), [run sandbox](run-sandbox.md), [run workers](run-workers.md) and [run results](run-results.md). `hansa/worker_agent.py` and `hansa/worker_monitor.py` are hooks Claude Code runs inside a worker: only a plain local subagent may start, and a Monitor call must give a non-empty shell command with no fields beyond the command, its description, time limit and persistence. `hansa/project_files.py` puts the project's agent settings (`.claude`, `.codex`, `.agents`, `.mcp.json`, at any depth) back to the start commit's before a run. `hansa/srt_output.py` gives a command inside the sandbox runtime blocking output pipes of its own. `hansa/pictures.py` keeps the pictures a worker or verifier left for the principal. `hansa/attach.py` checks and copies a task's attachments before it is queued. [Run sandbox](run-sandbox.md) sets the sandbox lists and worker hooks. The coordinator's helpers' hooks are [helpers](helpers.md)'.
 
 ## Where to enter
 
@@ -19,7 +19,7 @@ A task's kept pictures (`tasks/<id>/pictures/` and the record's lists of kept, l
 
 ## Dependencies
 
-The hooks, `project_files` and `srt_output` import nothing of hansa, because each also runs as a program of its own: the hooks under Claude Code, `project_files` under `python3 -I` before a run, `srt_output` inside the sandbox before the lane's environment is applied. Keep them so; `run_worktrees` uses `project_files` to restore settings and `run_sandbox` uses `srt_output` to build commands. `pictures` reaches `disk` inside a function; `attach` imports `desk` and `pictures`, and `run` inside a function. `run` imports `pictures`, `project_files` and `srt_output` at load.
+The hooks, `project_files` and `srt_output` import nothing of hansa, because each also runs as a program of its own: the hooks under Claude Code, `project_files` under `python3 -I` before a run, `srt_output` inside the sandbox before the lane's environment is applied. Keep them so; `run_worktrees` uses `project_files` to restore settings and `run_sandbox` uses `srt_output` to build commands. `pictures` reaches `disk` inside a function; `attach` imports `desk` and `pictures`, and `run` inside a function. `run` imports `pictures`, `project_files` and `srt_output` at load; `run_results`, `run_sandbox` and `run_workers` import `pictures`, and `run_workers` `project_files`.
 
 ## Traps
 

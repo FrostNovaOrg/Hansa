@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Parsers, argument checks, who may run each subcommand, and each `cmd_*`. Many delegate. `init`, `merge`, `retry`, `verify`, `lane`, `git`, the server loop and coordinator startup work here. Also the card, help topics and `hansa/no-signature`, the gpg stand-in that skips signature checks for `hansa git` (`hansa/cli.py::NO_SIGNATURE`). See [run](run.md) for runs and queued merges, [release](release.md) for releases, [views](views.md) for status, show, diff and explain text, and [bringing up](bringing-up.md) for saved starts.
+Parsers, argument checks, who may run each subcommand, and each `cmd_*`. `init`, `merge`, `retry`, `verify`, `lane`, `git`, the server loop and coordinator start work here. Also the card, help topics and `hansa/no-signature`, a gpg stand-in skipping signature checks for `hansa git` (`hansa/cli.py::NO_SIGNATURE`). See [run](run.md) for runs, [run checks](run-checks.md) for queued merges, [release](release.md) for releases, [views](views.md) for status, show, diff and explain text, and [bringing up](bringing-up.md) for saved starts.
 
 ## Data
 
@@ -10,7 +10,7 @@ Writes a new desk's folders, first settings, `CLAUDE.md` and `PROJECT.md`, the c
 
 ## Dependencies
 
-At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `cost`, `goals`, `gaps`, `notes`, `after`, `history`, `plugin`, `account`. In functions: `web`, `menu`, `doctor`, `disk`, `memory`, `changelog`, `attach`, `example`, the bench. Only `__main__` imports `cli` at load; `run`, `up` and the example in functions.
+At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `cost`, `goals`, `gaps`, `notes`, `after`, `history`, `plugin`, `account`. In functions: `web`, `menu`, `doctor`, `disk`, `memory`, `changelog`, `attach`, `example`, the bench. Only `__main__` imports `cli` at load; `run`, `run_sandbox`, `up` and others in functions.
 
 ## Where a change starts
 
@@ -42,7 +42,7 @@ At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `
 - Tests cap the card's size (`test_the_card_is_no_larger_than_its_limit`) and require every topic there. Details go in `docs/` behind `More: hansa help TOPIC`.
 - Topics cannot match or prefix a command, lane subcommand, explain target or their plurals.
 - Only hooks (`hansa/cli.py::HOOK_COMMANDS`) are allowed among hidden commands from Claude Code shells. Add new hidden commands and callers to `HIDDEN_COMMANDS`.
-- As root on a Linux desk owned by an ordinary account, a command reruns as that account (`hansa/cli.py::_as_desk_account`), root reading a `--file` and passing its text; except `hansa bench run` and those `main` lists before that call.
+- As root on a Linux desk owned by an ordinary account, a command reruns as the owner (`hansa/cli.py::_as_desk_account`), root passing a `--file`'s text; except `hansa bench run` and those `main` lists before that call.
 
 ## Parts of the file
 
