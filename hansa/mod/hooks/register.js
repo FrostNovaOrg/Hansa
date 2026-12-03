@@ -17,7 +17,8 @@
 // (HANSA_MOD_EFFORT, '' for none,
 // which the line shows), and what the page held for the coordinator then, before the person's own --model and
 // --effort: the provider (HANSA_MOD_PAGE_PROVIDER), the model (HANSA_MOD_PAGE_MODEL, its provider's when the page left
-// it blank) and the effort (HANSA_MOD_PAGE_EFFORT, '' for none). When a turn of the main conversation starts it reads
+// it blank) and the effort (HANSA_MOD_PAGE_EFFORT, '' for none), and the session's home folder (HANSA_MOD_HOME), for
+// the ~ of a login it compares (loginKey). When a turn of the main conversation starts it reads
 // the same file once, for that whole turn: under "coordinator" the provider, model and effort the page holds now (a
 // blank model: the provider's, under "providers"), each only as hansa would take it (desk.py: model_name_ok, EFFORTS).
 // It sends only what the page changed after the start, so a --model or --effort the person gave holds until then. On
@@ -25,7 +26,8 @@
 // - the page's effort, when it is a level and not the one the page held at the start (a blank one waits for the next
 //   start: Claude Code's own default cannot be sent);
 // - the page's model, when the page's provider or model is not the one it held at the start, and its provider is the
-//   session's own, or both are subscriptions on the same login (the same config_dir), which differ only in the model.
+//   session's own, or both are subscriptions on the same login (the same folder, by hansa's rule: loginKey), which
+//   differ only in the model.
 //   Another provider is another endpoint, key or login, which the process got at its start: that waits for the next
 //   start.
 // Otherwise the request goes on as the engine made it, so the person's own /model and /effort and the engine's
@@ -155,13 +157,29 @@ function entry(providers, name) {
   return out
 }
 
-// Whether two providers reach the model on one login: both subscriptions with the same config_dir, so that a session
-// started on one runs as the other but for the model
-function oneLogin(providers, a, b) {
+// A login's folder as hansa tells two logins apart (plugin.py: login_key, which does the same): config_dir, or
+// ~/.claude for '' (the default login), with a leading ~ put as home (HANSA_MOD_HOME, the session's home folder hansa
+// hands over; none: left as ~), and ., .. and repeated or trailing /s taken out by the words alone. The mod has no
+// file system of its own to ask, so a symbolic link is another folder, in hansa's comparisons too
+function loginKey(dir, home) {
+  let c = dir || '~/.claude'
+  if (home && (c === '~' || c.startsWith('~/'))) c = home + '/' + c.slice(1)
+  const parts = []
+  for (const x of c.split('/')) {
+    if (x === '' || x === '.') continue
+    if (x === '..' && parts.length && parts[parts.length - 1] !== '..') parts.pop()
+    else if (x !== '..' || !c.startsWith('/')) parts.push(x) // above / is / itself
+  }
+  return (c.startsWith('/') ? '/' : '') + parts.join('/')
+}
+
+// Whether two providers reach the model on one login: both subscriptions on the same login folder (loginKey), so that
+// a session started on one runs as the other but for the model
+function oneLogin(providers, a, b, home) {
   const [p, q] = [entry(providers, a), entry(providers, b)]
   const login = x => typeof x.config_dir === 'string' ? x.config_dir : x.config_dir === undefined ? '' : null
   return !!p && !!q && p.kind === 'subscription' && q.kind === 'subscription' && login(p) !== null &&
-    login(p) === login(q)
+    login(q) !== null && loginKey(login(p), home) === loginKey(login(q), home)
 }
 
 // What the main loop's requests of the turn starting now are to carry, from the desk's settings file as it is now and
@@ -201,7 +219,10 @@ async function wanted($) {
   if (!modelOk(model)) return out
   out.page = model
   if (typeof session !== 'string' || !PROVIDER_NAME.test(session)) return out
-  if (provider !== session && !oneLogin(providers, session, provider)) return out
+  if (provider !== session) { // the session's home, for a login's ~ (hansa hands it over: plugin.py started_env)
+    const home = await $.env.get('HANSA_MOD_HOME')
+    if (!oneLogin(providers, session, provider, typeof home === 'string' ? home : '')) return out
+  }
   if (provider !== at.provider || model !== at.model) out.model = model
   return out
 }

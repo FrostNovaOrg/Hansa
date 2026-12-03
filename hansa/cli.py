@@ -2270,7 +2270,7 @@ def cmd_notify_launch(a):
     # effort from the next turn once the page differs from that (plugin.started_env), with or without the line
     page = plugin.launch_plan(desk, a.rest[1:], os.environ.get("CLAUDE_CONFIG_DIR") or "")
     began = page["started"]
-    handed = plugin.started_env(began["provider"], began["model"], page["page"]) if shown else {}
+    handed = plugin.started_env(began["provider"], began["model"], page["page"], plugin.login_home()) if shown else {}
     # the record says the mod was given, so hansa status says what this session has; the words hansa put ahead of
     # the recorded ones, which hansa notify on leaves out again; and what the mod was handed, for reach
     unrecorded = up.record_session(desk, {"pid": os.getpid(), "start": proc_start(os.getpid())}, a.rest, os.getcwd(),
@@ -2736,7 +2736,7 @@ def cmd_coordinator(a):
         # and the provider and model it starts with, and what the page held then (the plan's, before the caller's
         # own words): the mod sends the page's model or effort once the page differs from that
         env.update(plugin.started_env(began["provider"], began["model"],
-                                      {"provider": provider, "model": model, "effort": effort}))
+                                      {"provider": provider, "model": model, "effort": effort}, home))
     for line in [plugin.left_text(mod)] + plugin.start_lines(mod, clear):
         if line:
             print(f"hansa: {line}", file=sys.stderr)
