@@ -2233,7 +2233,8 @@ def same_program(named: str, claude: str) -> bool:
 def cmd_notify_launch(a):
     """hansa up's start of a session hansa notify on recorded: the follower for this process, which becomes the
     session as it execs claude (as hansa coordinator does), the start recorded again, then claude with the inbox
-    the follower posts to, so the session hears from hansa without hansa notify on."""
+    the follower posts to, so the session hears from hansa without hansa notify on. The page's coordinator --effort,
+    and its --model on the session's own login, go ahead of the recorded words that name none (plugin.launch_plan)."""
     desk = Desk.find(a.desk)
     if not a.rest:
         raise SystemExit("hansa: notify-launch starts claude's command given after it; none was given")
@@ -2258,13 +2259,24 @@ def cmd_notify_launch(a):
     # the Stop and StopFailure hooks that record how its turns end; none when its words give a --settings of their
     # own (not merged), and left out of what hansa notify on records, as the rules are
     settings = None if up.has_settings(a.rest[1:]) else json.dumps({"hooks": turn_hooks(desk, os.getpid())})
-    # hansa's status line and idle compaction at the desk's idle_at, and nothing else of the mod (no daily clear),
-    # for this start only; preparing it never stops the session, and what it did not do is said in one line
+    # hansa's status line, idle compaction at the desk's idle_at and the page's coordinator model and effort, and
+    # nothing else of the mod (no daily clear, no helper guard), for this start only; preparing it never stops the
+    # session, and what it did not do is said in one line
     mod = plugin.plan(desk, claude)  # a copy only on a Claude Code new enough for the mod (plugin.MOD_NEEDS)
     shown = mod["on"]
-    # the record says the mod was given, so hansa status says what this session has
+    # the page's coordinator model and effort, by hansa coordinator's rule: its --effort, and its --model when its
+    # provider is a subscription on this session's login, ahead of the recorded words, where they name none of their
+    # own; and what the session starts with and what the page holds now, for the mod, which sends the page's model or
+    # effort from the next turn once the page differs from that (plugin.started_env), with or without the line
+    page = plugin.launch_plan(desk, a.rest[1:], os.environ.get("CLAUDE_CONFIG_DIR") or "")
+    began = page["started"]
+    handed = plugin.started_env(began["provider"], began["model"], page["page"]) if shown else {}
+    # the record says the mod was given, so hansa status says what this session has; the words hansa put ahead of
+    # the recorded ones, which hansa notify on leaves out again; and what the mod was handed, for reach
     unrecorded = up.record_session(desk, {"pid": os.getpid(), "start": proc_start(os.getpid())}, a.rest, os.getcwd(),
-                                   rules, settings, mod=shown)
+                                   rules, settings, mod=shown, inserted=page["inserted"],
+                                   began={**began, **{f"page_{k}": v for k, v in page["page"].items()}}
+                                   if "HANSA_MOD_PAGE_PROVIDER" in handed else None)
     if unrecorded:
         print(f"hansa: hansa up will not start this session again after a restart: {unrecorded}; nothing was "
               "recorded", file=sys.stderr)
@@ -2272,15 +2284,15 @@ def cmd_notify_launch(a):
     env = {k: v for k, v in os.environ.items() if not k.startswith("HANSA_MOD_")}
     if shown:
         env["HANSA_MOD_SETTINGS"] = str(desk.settings_path)  # idle_at, read at each decision, as hansa coordinator's
-        env.update(plugin.line_env(desk, plugin.given_effort(a.rest[1:]), desk.settings().get("alert_language"),
-                                   only=True))
+        env.update(plugin.line_env(desk, began["effort"], desk.settings().get("alert_language"), only=True))
+        env.update(handed)
     for line in [plugin.left_text(mod)] + plugin.mod_lines(mod):
         if line:
             print(f"hansa: {line}", file=sys.stderr)
     # the desk's claude runs, under the name the words give it (what the session's process shows, and notify on
     # records again)
     argv = [a.rest[0], *(["--plugin-dir", mod["copy"]] if shown else []), *_notified(desk, a.rest),
-            *(up.with_settings(words, settings) if settings else words)]
+            *page["inserted"], *(up.with_settings(words, settings) if settings else words)]
     up.forget_turns(desk, os.getpid())  # a dead session's record, whose pid this one got, is not this one's
     try:
         os.execvpe(claude, argv, env)

@@ -7049,6 +7049,26 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
       for (const word of (process.argv[4] === "zh" ? ["已设置", "已清除", "密钥不显示"] : ["set (values withheld)", "cleared (values withheld)"]))
         check(run('historyBody.textContent').includes(word), "key history action missing: " + word);
       check(run('historyBody.textContent').includes("changed (values withheld)"), "old history action was invented");
+    } else if (ask === "settings-fix-saved-launched-no-page") {
+      // the save's answers, as hansa made them, for a session hansa up's launcher started with the mod but without the
+      // page's values: it has the mod, and the mod sends none of the page's changes until hansa up starts it again
+      const zh = process.argv[4] === "zh";
+      const parts = zh ? ["hansa up 的启动器按记录的命令带着 Hansa 的 mod 启动的", "没有把网页上协调员的任何设置交给 mod",
+        "对正在运行的它不起作用", "hansa up 再次启动它（Claude Code 2.1.306 或更新）"]
+        : ["started by hansa up's launcher from a recorded command, with hansa's mod",
+           "handed the mod none of the page's coordinator values", "do not reach it while it runs",
+           "once hansa up starts it again while the page holds values hansa accepts (Claude Code 2.1.306 or later)"];
+      const absent = zh ? ["没有带着 Hansa 的 mod", "下一轮"] : ["did not start it with hansa's mod", "next turn"];
+      for (const [i, reach] of given.launchedNoPage.entries()) {
+        run(`S.coordinator.model = "m-np${i}"; S.coordinator.effort = "low"; S.coordinator_compact.working_at = ${611000 + i}; S.helpers_model = "h${i}"`);
+        settingsPostReply = {ok:true, coordinator_reach:reach}; await run("saveSettings()");
+        const message = run("settingsSaveState.textContent");
+        check(run("settingsFailure") === "", "the save looks failed: " + message);
+        // the working threshold and the helpers: as for any session from a recorded command
+        for (const part of [...parts, run("T.savedWorkingRecorded"), run("T.savedHelpersRecorded")])
+          check(message.includes(part), "missing: " + part + ": " + message);
+        for (const part of absent) check(!message.includes(part), "says: " + part + ": " + message);
+      }
     } else if (ask === "settings-fix-saved-reach") {
       // the save's answer says when the coordinator's settings reach its session (hansa/web.py: coordinator_reach)
       const zh = process.argv[4] === "zh";
@@ -7061,8 +7081,30 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
         ['S.coordinator.effort = "high"', {...mod, effort:"turn"}, zh ? ["思考强度从会话的下一轮起生效"] : ["effort applies from the session's next turn"],
           zh ? ["模型从"] : ["model applies"]],
         ['S.coordinator.effort = ""', {...mod, effort:"start"}, zh ? ["清空的思考强度", "下次启动"] : ["cleared effort", "next start"], []],
+        // a session recorded with hansa notify on that hansa up's launcher did not start with the mod: the model and
+        // effort reach it once hansa up starts it again; the working threshold, once hansa coordinator does
         ['S.coordinator.model = "m-rec"; S.coordinator_compact.working_at = 610000', {...mod, session:"recorded", model:null, effort:null},
-          zh ? ["hansa up", "对它不起作用", "hansa coordinator"] : ["hansa up", "do not reach it", "hansa coordinator"], zh ? ["下一轮"] : ["next turn"]],
+          zh ? ["对正在运行的它不起作用", "hansa up 再次启动它（Claude Code 2.1.306 或更新）", "工作中压缩阈值对按记录的命令启动的会话不起作用", "用 hansa coordinator 启动后才生效"]
+            : ["do not reach it while it runs", "once hansa up starts it again (Claude Code 2.1.306 or later)",
+               "working compaction threshold does not reach a session started from a recorded command", "once you start the session with hansa coordinator"],
+          zh ? ["下一轮", "照原样运行那条命令"] : ["next turn", "runs as it is"]],
+        // a session hansa up's launcher started with the mod: the model and effort as in hansa coordinator's session,
+        // the working threshold and the helpers as for any session from a recorded command
+        ['S.coordinator.model = "m-l1"; S.coordinator.effort = "low"; S.coordinator_compact.working_at = 620000',
+          {...mod, session:"launched", effort:"turn"},
+          zh ? ["模型从会话的下一轮起生效", "思考强度从会话的下一轮起生效", "状态行", "工作中压缩阈值对按记录的命令启动的会话不起作用"]
+            : ["model applies from the session's next turn", "effort applies from the session's next turn", "status line",
+               "working compaction threshold does not reach a session started from a recorded command"],
+          zh ? ["下次启动", "对正在运行的它不起作用"] : ["next start", "do not reach it while it runs"]],
+        ['S.coordinator.model = "m-l2"', {...mod, session:"launched", model:"start", model_why:"login"},
+          zh ? ["地址或登录和会话用的不一样", "hansa up 的启动器不会把它们交给这个会话", "用 hansa coordinator 在这个服务商上启动会话"]
+            : ["another address or login", "hansa up's launcher does not give it to this session", "start the session with hansa coordinator on that provider"],
+          zh ? ["下次启动", "状态行"] : ["next start", "status line"]],
+        ['S.coordinator.model = "m-l3"', {...mod, session:"launched", model:"start", model_why:"value"},
+          zh ? ["不会发送", "用 hansa coordinator 启动会话后才生效"] : ["would not send", "start the session with hansa coordinator"],
+          zh ? ["下次启动"] : ["next start"]],
+        ['S.helpers_model = "opus"', {...mod, session:"launched", helpers:"current"},
+          zh ? ["用 hansa coordinator 启动"] : ["only once you start it with hansa coordinator"], zh ? ["下一个助手"] : ["next helper"]],
         ['S.helpers_model = "sonnet"', {...mod, helpers:"current"}, zh ? ["下一个助手"] : ["next helper"], zh ? ["下次启动"] : ["next start"]],
         ['S.helpers_effort = "low"', {...mod, helpers:"behind", why:"disk full"},
           zh ? ["下次启动", "disk full", "已保存"] : ["wait for the coordinator's next start", "disk full", "saved"], []],
@@ -8476,7 +8518,8 @@ else if (ask === "task-steps")'''))
         ("disk_ok", {"floor": 5, "volumes": ["/ has 9 GB free"]}, ("Disk space back", "磁盘空间已回到")),
     ]
 
-    def run_settings_fix_scenario(self, scenario):
+    def run_settings_fix_scenario(self, scenario, extra=None):
+        """The page's script for scenario, in English and Chinese; extra: more replies the script reads (given)."""
         if not shutil.which("node"):
             self.skipTest("needs node to run the page's script")
         if scenario == "old-codex":
@@ -8590,6 +8633,7 @@ else if (ask === "task-steps")'''))
             replies["connectionRemoved"] = {"ok": False, "problems": problems, "problem_details": [p.detail for p in problems]}
         if scenario == "models-broken-connection":
             replies["brokenConnection"] = save_from_page(self.desk, {"settings": self.desk.settings(), "rev": public["rev"]})
+        replies.update(extra or {})
         harness = self.tmp / "settings-fixes-page.js"
         harness.write_text(self.PAGE_HARNESS)
         page = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
