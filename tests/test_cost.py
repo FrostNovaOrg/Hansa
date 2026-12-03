@@ -1457,7 +1457,7 @@ class CostTest(DeskCase):
 
     @probe_minutes(0)
     def test_cost_counts_a_resumed_run_and_the_tries_around_it_once(self):
-        from hansa import run
+        from hansa import run, run_results
         # resumed, and the resumed run ends without its totals: its part of the session record, after the resume
         m = self.resumed_tries(FAKE_RESUME_NO_TOTALS="1")
         self.assertTrue(m["resumed"])
@@ -1480,7 +1480,7 @@ class CostTest(DeskCase):
         sid = "s-same"
         m = {**m, "state": "running", "phase": "starting", "launch": sid, "session_id": sid, "resumed": None,
              "attempts": [{**a, "session_id": sid, "launch": "s-earlier"}], "earlier_runs": []}
-        with unittest.mock.patch.object(run, "usage_from_record", lambda home, s_, after=0: {"mimo-x": {"in": 1}}):
+        with unittest.mock.patch.object(run_results, "usage_from_record", lambda home, s_, after=0: {"mimo-x": {"in": 1}}):
             self.assertEqual(run.keep_lost_run(self.desk, m)["earlier_runs"][0]["launch"], sid)
             m["attempts"][0]["launch"] = sid
             self.assertEqual(run.keep_lost_run(self.desk, m), {})

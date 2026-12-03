@@ -21,7 +21,7 @@ It loads only `states`, `outside` and the package, so any module may import it. 
 
 ## Traps
 
-- `Desk.change`, `update` and `transition` lock the desk. Followers resume reading the append-only log. `hansa/run.py::_quiet_left_running_events` preserves line lengths during blocked-run cleanup.
+- `Desk.change`, `update` and `transition` lock the desk. Followers resume reading the append-only log. `hansa/run_results.py::_quiet_left_running_events` preserves line lengths during blocked-run cleanup.
 - A new setting needs an entry in `SETTING_SPECS`, a check in `validate` and, if the principal saves it, a page field ([page](page.md)); tests compare whole lists of settings.
 - Compare paths with `hansa/desk.py::_seen`, `hansa/desk.py::stored` or `hansa/desk.py::resolved` to cover aliases.
 - `hansa/desk.py::Desk.keys` supplies page keys for redaction, merge refusal, desk names and settings history, including the account key from the desk server's recorded state folder. `Desk.redact` removes known keys from new output. `Desk.scrub` removes a new key from old files except the event log.

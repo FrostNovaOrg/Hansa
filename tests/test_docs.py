@@ -988,7 +988,7 @@ class VocabularyTest(unittest.TestCase):
 
     def test_task_states_in_chinese_alerts_are_the_task_states(self):
         from hansa import alert, views
-        # checking: a phase of running, which run.py's task_finished event names as the state it ended in
+        # checking: a phase of running, which run_results.py's task_finished event names as the state it ended in
         # replaced: a replaced task never waits for the coordinator (alert._task_waits), so no alert names its state
         extra, lacking = {"checking"}, {"replaced"}
         self.assertLessEqual(lacking, set(views.STATES))

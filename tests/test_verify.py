@@ -85,7 +85,7 @@ class VerifyTest(DeskCase):
         self.assertIn(f"\n     {first}\n     next line\\x08\n", self.hansa("show", tid, "--check"))
 
     def test_a_failed_resume_pid_record_stops_worker_and_verification_groups(self):
-        from hansa import run
+        from hansa import run, run_results
         for kind in ("work", "verify"):
             with self.subTest(kind=kind):
                 tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a")
@@ -109,7 +109,7 @@ class VerifyTest(DeskCase):
                     return ["the original background command"] if what == "background work left" else detail(desk, task, what, *args)
                 with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch), \
                         unittest.mock.patch("hansa.run_workers.read_detail", side_effect=background) as reading, \
-                        unittest.mock.patch.object(run, "read_detail", reading):
+                        unittest.mock.patch.object(run_results, "read_detail", reading):
                     with unittest.mock.patch("hansa.desk.write_json", side_effect=save):
                         Dispatcher(self.desk).ended(tid, first.returncode)
                     self.assertEqual(len(procs), 1)
@@ -119,6 +119,7 @@ class VerifyTest(DeskCase):
                         d.tick()
                     self.assertEqual(len(procs), 1)
                 self.assertEqual(self.desk.meta(tid)["state"], "failed")
+                self.assertEqual(self.desk.meta(tid)["background_left"], ["the original background command"])
                 self.assertIn("resume record disk full", self.events("resume_failed")[-1]["error"])
 
     def test_a_full_disk_refuses_the_ceiling_notes_before_a_wrap_up_starts(self):
@@ -155,12 +156,14 @@ class VerifyTest(DeskCase):
                 self.assertNotIn(tid, d.procs)
 
     def test_a_verification_keeps_its_success_and_verdict_after_a_failed_end_write(self):
+        from hansa import run_results
         d = Dispatcher(self.desk)
         tid, proc = self.serve_process(d, code=0, kind="verify")
         write_json(self.desk.raw_dir(tid) / "run.json", {"subtype": "success", "result": "VERDICT: holds",
                                                        "num_turns": 2, "session_id": "fixture"})
-        with self.serve_full_disk():
+        with self.serve_full_disk(only=(run_results, "write_text")) as attempted:
             self.failed_round(d)
+            self.assertEqual(attempted, [(run_results, "write_text", self.desk.tasks_dir / tid / "result.md")])
             self.assertIs(d.procs.get(tid), proc)
         m = self.settle(d, tid)
         self.assertEqual((m["state"], m["exit"], m["verdict"], m["turns"]), ("done", 0, "holds", 2))
@@ -544,7 +547,7 @@ class VerifyTest(DeskCase):
                 self.assertTrue(m["leaked"] if what == "key" else m["markers"])  # merge guards still cover the whole task
 
     def test_claude_workers_and_verifiers_are_told_both_limits_and_claim_time(self):
-        from hansa import run
+        from hansa import run, run_results
         seen = self.tmp / "time-argv.jsonl"
         s = self.desk.settings()
         s["lanes"]["a"].update(max_turns=47, timeout_min=83, merge_timeout_min=11, setup="true", check="true",
@@ -562,7 +565,7 @@ class VerifyTest(DeskCase):
             with self.subTest(kind=kind):
                 began = clock[0]
                 tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a", max_turns=13 if kind == "task" else 0)
-                with unittest.mock.patch.object(run, "now", side_effect=lambda: clock[0]) as now_on_clock, \
+                with unittest.mock.patch.object(run_results, "now", side_effect=lambda: clock[0]) as now_on_clock, \
                         unittest.mock.patch("hansa.run_workers.now", now_on_clock), \
                         unittest.mock.patch("hansa.run_checks.now", now_on_clock), \
                         unittest.mock.patch("hansa.run_processes.now", now_on_clock), \
@@ -571,6 +574,7 @@ class VerifyTest(DeskCase):
                     m = self.settle(Dispatcher(self.desk), tid)
                 self.assertEqual(m["state"], "done", m)
                 self.assertEqual(m["started"], began)
+                self.assertEqual(m["finished"], clock[0])
                 if kind == "task":
                     self.assertEqual(m["check_started"], clock[0])
                 argv = json.loads(seen.read_text().splitlines()[-1])

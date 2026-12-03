@@ -2,31 +2,26 @@
 
 ## Responsibility
 
-Dispatch workers and verifiers and record their outcomes. Worker launch, continuation and instructions belong to [run workers](run-workers.md). Provider environments, failure diagnostics, rests, probes and waiting reasons belong to [run providers](run-providers.md). The dispatcher schedules [checks, tries and queued merges](run-checks.md). See [run sandbox](run-sandbox.md) for sandbox settings, probes, tools and lane-command scripts, [run records](run-records.md) for progress, verdicts and log publication, [run processes](run-processes.md) for process cleanup and server health, and [run worktrees](run-worktrees.md) for Git guards, commits and change scans.
+Run the server round, recover interrupted dispatch, manage bench access and record the server's own settings. The dispatcher starts and continues [workers and verifiers](run-workers.md), calls [run results](run-results.md) when they end, schedules [checks, tries and queued merges](run-checks.md) and [provider probes](run-providers.md), and advances releases. This module re-exports the other run modules' names for existing callers.
 
 ## Data
 
-Task records, redacted logs, raw and blocked runs, worktrees and holds. [Provider records](records.md).
+The dispatcher tracks processes, pending stops, probes and bench hand-ins across rounds. It reads the desk's task records and event log to recover earlier starts and ends. Server records keep the running code, locale and session environment.
 
 ## Dependencies
 
-Local imports avoid cycles with `cli`, `release`, `goals` via `release` and `bench.broker` via `snapshot`. The dispatcher imports `plugin` locally for the coordinator summary. Resource checks import `disk` and `memory` locally. Outcome handling imports `gaps` locally.
+Local imports avoid cycles with `cli`, `release` and `bench.broker` via `snapshot`. The dispatcher imports `plugin` locally for the coordinator summary and `disk` and `memory` for resource checks. [Run processes](run-processes.md) supplies process identity, cleanup and server health.
 
 ## Where a change starts
 
 - To change dispatch or restart recovery: `hansa/run.py::Dispatcher._tick`
 - To change when the dispatcher starts a provider check: `hansa/run.py::Dispatcher.probe_providers`
-- To change results, usage, commits or retries: `hansa/run.py::finish`
 - Claude Code reports after a ceiling: `hansa/run.py::Dispatcher.ended`
-- To change blocked results or to-dos: `hansa/run.py::block`, `hansa/run.py::open_blocked_todo`
 - To change automatic `--verify`: `hansa/run.py::Dispatcher.verify_after`
 - To change bench access or hand-in polling: `hansa/run.py::WorkerBench`, `hansa/bench/broker.py::Broker`
 
 ## Parts of the file
 
-- `hansa/run.py::interrupted_restart`: preserve interrupted work for a retry.
-- `hansa/run.py::BLOCKED_DIR` to `hansa/run.py::blocked_line`: blocked output, event cleanup and review.
-- `hansa/run.py::finish` to `hansa/run.py::keep_lost_run`: worker outcomes and lost-run records.
 - `hansa/run.py::END_RECOVERY_BYTES` to `hansa/run.py::WorkerBench`: recovery log bound and bench access.
 - `hansa/run.py::Dispatcher` to `hansa/run.py::Dispatcher.verify_after`: dispatch, recovery and release calls.
 - `hansa/run.py::record_serve_code` to `hansa/run.py::serve_code`: server version, locale and session records.

@@ -10,7 +10,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 
 | Card | Modules | Responsible for |
 |---|---|---|
-| [run](run.md) | `hansa/run.py` | The server's round: dispatch, results and probe scheduling. |
+| [run](run.md) | `hansa/run.py` | Dispatch and recovery, bench access, probe scheduling and the server's records. The dispatcher sends finished runs to [run results](run-results.md). |
 | [run records](run-records.md) | `hansa/run_records.py` | Worker sessions, usage, progress and verifier verdicts. Bounded log reads, key redaction and publication. |
 | [run processes](run-processes.md) | `hansa/run_processes.py` | Process identity, restart recovery, process groups and cleanup, memory kills and server liveness. |
 | [run worktrees](run-worktrees.md) | `hansa/run_worktrees.py` | Worktree preparation, Git write boundaries, staging, commits and change scans before landing. |
@@ -18,6 +18,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | [run checks](run-checks.md) | `hansa/run_checks.py` | Task checks, lane tries, verification and merge requirements, queued merge checks and landing. |
 | [run providers](run-providers.md) | `hansa/run_providers.py` | Provider environments, failure diagnostics, rests, probes and queue waiting reasons. |
 | [run workers](run-workers.md) | `hansa/run_workers.py` | Worker and verifier instructions, launch, continued conversations, background resumes and ceiling reports. |
+| [run results](run-results.md) | `hansa/run_results.py` | Worker outcomes, interrupted and lost runs, blocked output and its review. |
 | [cli](cli.md) | `hansa/cli.py`, `hansa/card.md`, `hansa/__main__.py`, `hansa/no-signature` | The `hansa` command, who may run each subcommand, the coordinator's card and help topics, and its start. |
 | [helpers](helpers.md) | `hansa/agents`, `hansa/helper_bash.py`, `hansa/helper_spawn.py` | The coordinator's scout, reviewer and operator, and the hooks that hold them. |
 | [desk](desk.md) | `hansa/desk.py`, `hansa/states.py`, `hansa/outside.py`, `hansa/history.py` | The desk's files: settings and their owners, keys, task records, events, locks and path rules. |
@@ -40,12 +41,12 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 
 ## Main flows
 
-- **A task, from `hansa add` to a merge:** `cli` → `desk` (with `after`, `attach`) → `run` (round) → `run_workers` (start; `run_worktrees` prepares the checkout, `run_providers` builds the environment, `run_sandbox` sets permissions and installs the worker hooks) → `run` (finish; `run_checks` runs the task check, `run_worktrees` commits the work, `run_processes` stops leftovers, `run_records` reads verdicts and publishes output, `pictures`) → `desk` → `notify` → `views` (`hansa show`) → `cli` (`hansa merge`: merges at once, or queues a merge check or a wait) → `run_checks` (merge check, land; `run_worktrees` scans the change) → `desk` → `notify`.
+- **A task, from `hansa add` to a merge:** `cli` → `desk` (with `after`, `attach`) → `run` (round) → `run_workers` (start; `run_worktrees` prepares the checkout, `run_providers` builds the environment, `run_sandbox` sets permissions and installs the worker hooks) → `run_results` (finish; `run_checks` runs the task check, `run_worktrees` commits the work, `run_processes` stops leftovers, `run_records` reads verdicts and publishes output, `pictures`) → `desk` → `notify` → `views` (`hansa show`) → `cli` (`hansa merge`: merges at once, or queues a merge check or a wait) → `run_checks` (merge check, land; `run_worktrees` scans the change) → `desk` → `notify`.
 - **A release:** `cli` (`hansa release`), or `run` (round) → `release` (tick, after merges) → `release` (ask, scan) → `desk` → `alert` → the answer, from `ui.html` and `web` (alert or not) or `cli` (the one-time code) → `release` (answer; a ticked target goes out without one) → `run` (round) → `release` (start, finish, watch) → `desk` → `notify` and `alert`.
 - **An alert from an event** (others start in `alert`'s own thread or in `notify`): `desk` (event) → `alert` (from event, queue) → `alert` (the server's thread, gathering) → the principal's command, and `alert_push` → `alert_services` → `alert_http`.
 - **The coordinator's session starting and hearing from hansa:** `bin` → `cli` (card, helpers, rules) → `plugin` → `up` (record) → `notify` (follower; or `hansa notify on` from a session already running) → `notify` (read the log, message, post to the inbox); turn hooks → `up` → `notify` (repost or alert).
 - **A page request:** `ui.html` (`api`) → `web` (token, outside rule) → `views`, `desk`, `cost`, `goals`, `notes`, `gaps` (verification notes), `history` (settings history), `pictures` or `release` (with `page_messages` where hansa's own sentences are shown) → `ui.html` (render, Chinese text).
-- **A provider's rest:** `run` (finish) → `run_providers` (reads a limit and decides the rest) → `rests` → `desk` (provider state) → `notify`, `views` (waiting reasons) and, for a credit or model rest, `alert` → `run` (schedules the probe) → `run_providers` (checks the provider) → `rests` (rest ends; or `desk` and `web`, on a new key or a confirmed top-up); a timed rest also ends by itself when its time is up.
+- **A provider's rest:** `run_results` (finish) → `run_providers` (reads a limit and decides the rest) → `rests` → `desk` (provider state) → `notify`, `views` (waiting reasons) and, for a credit or model rest, `alert` → `run` (schedules the probe) → `run_providers` (checks the provider) → `rests` (rest ends; or `desk` and `web`, on a new key or a confirmed top-up); a timed rest also ends by itself when its time is up.
 
 ## To change this, go there
 

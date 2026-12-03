@@ -826,7 +826,7 @@ class DeskCase(unittest.TestCase):
                         "the process's child is still running")
 
     def unrecordable_start(self, kind, recovering, persistent, restart=False):
-        from hansa import release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees
+        from hansa import release, rests, run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
         folder.mkdir()
@@ -902,9 +902,9 @@ class DeskCase(unittest.TestCase):
         saved_worker_commands = []
         with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch):
             with contextlib.ExitStack() as faults:
-                for module in (hansa.desk, run, run_checks, run_processes, run_sandbox, run_workers, run_worktrees, release, rests):
+                for module in (hansa.desk, run, run_checks, run_processes, run_results, run_sandbox, run_workers, run_worktrees, release, rests):
                     faults.enter_context(unittest.mock.patch.object(module, "write_json", side_effect=save))
-                for module in (hansa.desk, run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees, release):
+                for module in (hansa.desk, run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees, release):
                     for name in ("write_bytes", "write_text"):
                         if hasattr(module, name):
                             original = getattr(module, name)
@@ -1041,8 +1041,8 @@ class DeskCase(unittest.TestCase):
         return tid, proc, exit_file
 
     @contextlib.contextmanager
-    def serve_full_disk(self):
-        from hansa import desk, disk, release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees
+    def serve_full_disk(self, *, only=None):
+        from hansa import desk, disk, release, rests, run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees
         attempted = []
 
         def refuse(module, writer):
@@ -1052,11 +1052,12 @@ class DeskCase(unittest.TestCase):
             return full_disk
 
         with contextlib.ExitStack() as full:
-            for obj in (desk, disk, release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees):
+            for obj in (desk, disk, release, rests, run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees):
                 for name in ("write_json", "write_bytes", "write_text"):
-                    if hasattr(obj, name):
+                    if hasattr(obj, name) and (only is None or only == (obj, name)):
                         full.enter_context(unittest.mock.patch.object(obj, name, side_effect=refuse(obj, name)))
-            full.enter_context(unittest.mock.patch.object(self.desk, "event", side_effect=OSError(errno.ENOSPC, "disk full")))
+            if only is None:
+                full.enter_context(unittest.mock.patch.object(self.desk, "event", side_effect=OSError(errno.ENOSPC, "disk full")))
             yield attempted
 
     def serve_other_run(self, d, kind, *, cancelled=False, overdue=True):
@@ -1188,7 +1189,7 @@ class DeskCase(unittest.TestCase):
 
     def finish_with_unobserved_worktree_process(self, restart=False):
         """A worker ends between observations, leaving an unmarked writer; observe the commit and the check."""
-        from hansa import run
+        from hansa import run, run_results
         pidfile = self.tmp / "worktree-child.pid"
         s = self.desk.settings()
         s["lanes"]["a"].update(env={"FAKE_LEAVE_WORKTREE": str(pidfile)}, check="test -f hello.txt")
@@ -1219,7 +1220,7 @@ class DeskCase(unittest.TestCase):
                 return call(*args, **kw)
             if restart:
                 d = Dispatcher(Desk(self.desk.root))  # no Popen or observations survive the server
-            with unittest.mock.patch.object(run, "commit_work", lambda *a, **k: before("commit", commit, *a, **k)), \
+            with unittest.mock.patch.object(run_results, "commit_work", lambda *a, **k: before("commit", commit, *a, **k)), \
                     unittest.mock.patch.object(run, "start_check", lambda *a, **k: before("check", check, *a, **k)):
                 m = self.settle(d, tid, timeout=30)
         self.assertEqual(observed, [("commit", False, True), ("check", False, True)])

@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Construct the command, environment and instructions for a worker or verifier. The [dispatcher](run.md) calls the launch functions, handles failures and decides the outcome when the process ends.
+Construct the command, environment and instructions for a worker or verifier. The [dispatcher](run.md) calls the launch functions and handles launch failures. [Run results](run-results.md) decides the outcome when the process ends.
 
 ## Launch
 

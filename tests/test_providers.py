@@ -964,7 +964,7 @@ class ProviderTest(DeskCase):
             self.assertFalse(run.check_killed({"exit": -9, "ok": False}, False))
 
     def test_unreachable_providers_follow_the_rule_table(self):
-        from hansa import run
+        from hansa import run, run_results
 
         def setup(row, other=False):
             desk, repo, root = self.kill_desk(f"unreachable-{row}")
@@ -1153,7 +1153,7 @@ class ProviderTest(DeskCase):
                                   '"OAuth token has expired. Please obtain a new token or refresh your existing '
                                   'token."}} · Please run /login' if kind == "lost" else "API Error"}
                         write_json(desk.state_dir / "runs" / tid / "run.json", result)
-                    with unittest.mock.patch.object(run, "report_after_notices", return_value=("Finished work", [])
+                    with unittest.mock.patch.object(run_results, "report_after_notices", return_value=("Finished work", [])
                                                     if kind == "report" else None):
                         m = run.finish(desk, tid, rc)
                     self.assertEqual(m["state"], "failed" if kind == "report" else "queued")
@@ -5802,7 +5802,7 @@ class AdapterRunTableTest(DeskCase):
         self.assertIn("codex", run.ADAPTERS)
 
     def test_stopped_adapter_keeps_its_original_answer_and_posts_what_is_kept(self):
-        from hansa import notify, run, views
+        from hansa import notify, run, run_results, views
         self.fake_kind()
         self.save_fake()
         dispatcher = run.Dispatcher(self.desk)
@@ -5821,7 +5821,7 @@ class AdapterRunTableTest(DeskCase):
 
                 tid = self.desk.new_task("Report the result", lane="a", max_turns=7)
                 with unittest.mock.patch.object(run.subprocess, "Popen", start), \
-                        unittest.mock.patch.object(run, "notes_of", return_value="A Claude Code session note.") as notes, \
+                        unittest.mock.patch.object(run_results, "notes_of", return_value="A Claude Code session note.") as notes, \
                         unittest.mock.patch("hansa.run_workers.notes_of", notes):
                     m = self.settle(dispatcher, tid)
                 notes.assert_not_called()

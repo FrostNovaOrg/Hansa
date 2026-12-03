@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from hansa import cli, run, run_sandbox, run_workers
+from hansa import cli, run, run_results, run_sandbox, run_workers
 from hansa.desk import write_json
 
 
@@ -251,7 +251,7 @@ class BenchIntegrationTest(unittest.TestCase):
             self.assertTrue(folder.exists())
         self.addCleanup(released.set)
         with patch.object(self.bench.broker, "revoke", side_effect=revoke), \
-                patch.object(run, "commit_work", wraps=run.commit_work) as commit:
+                patch.object(run_results, "commit_work", wraps=run.commit_work) as commit:
             self.desk.update(tid, cancel=True)
             with patch.object(run, "has_ended", return_value=False), \
                     patch.object(run, "run_running", return_value=True), patch.object(run, "stop") as stop:
