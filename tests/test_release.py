@@ -413,7 +413,7 @@ class ReleaseTest(DeskCase):
         s["lanes"]["a"]["base"] = "other"
         self.desk.save_settings(s)
         self.assertIn("dependency repository and base", self.hansa("show", tid))
-        with unittest.mock.patch("hansa.run.prepare") as prepare:
+        with unittest.mock.patch("hansa.run_workers.prepare") as prepare:
             self.assertIsNone(run.start(self.desk, tid, "a", "claude"))
             prepare.assert_not_called()
         self.hansa("cancel", tid)

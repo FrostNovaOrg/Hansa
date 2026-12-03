@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from hansa import cli, run, run_sandbox
+from hansa import cli, run, run_sandbox, run_workers
 from hansa.desk import write_json
 
 
@@ -214,7 +214,7 @@ class BenchIntegrationTest(unittest.TestCase):
                     if kind == "antigravity":
                         stack.enter_context(patch.object(run_sandbox, "WORKER_TMP_ROOT", str(agy_runs)))
                     stack.enter_context(patch("hansa.run_providers.claude_bin", return_value=str(program)))
-                    stack.enter_context(patch.object(run, "provider_env", return_value=env))
+                    stack.enter_context(patch.object(run_workers, "provider_env", return_value=env))
                     proc = run.start(self.desk, tid, "a", "claude")
                     self.assertEqual(proc.wait(timeout=30), 0, (self.desk.raw_dir(tid) / "run.err").read_text())
                 worker, deadline = self.bench.workers[tid]
@@ -376,7 +376,7 @@ class BenchIntegrationTest(unittest.TestCase):
             return real_revoke(desk, task, wait=wait)
         with patch.object(self.bench.broker, "revoke", side_effect=revoke), \
                 patch.object(run_sandbox, "bench_revoke", side_effect=nonblocking), \
-                patch.object(run, "with_setup", side_effect=cancel):
+                patch.object(run_workers, "with_setup", side_effect=cancel):
             self.dispatch.tick()
             self.assertTrue(entered.wait(10))
             folder = Path(self.desk.meta(tid)["worker_tmp"])

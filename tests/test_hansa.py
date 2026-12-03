@@ -168,7 +168,7 @@ class FailedWriteTest(unittest.TestCase):
         Extracting the call from its function keeps this table on the production write path; copying the
         expression into the test would still pass if a caller reverted to an in-place write.
         """
-        from hansa import release, run, run_sandbox, run_worktrees
+        from hansa import release, run, run_sandbox, run_workers, run_worktrees
         task, raw = self.desk.tasks_dir / "t0001", self.desk.raw_dir("t0001")
         task.mkdir()
         brief = self.desk.lanes_dir / "a" / "brief.md"
@@ -186,9 +186,10 @@ class FailedWriteTest(unittest.TestCase):
         # Each call below is a row; ENOSPC part way is the column. All rows start at 0600.
         scopes = [(cli, cli.init_desk, 3), (cli, cli._retry, 1), (cli, cli.cmd_serve, 2),
                   (cli, cli._bring, 2), (cli, cli.cmd_lane, 3), (run_worktrees, run_worktrees.git_file_changed, 2),
-                  (run, run.start, 2), (run, run.finish, 1),
-                  (run, run.around_note, 1), (run_sandbox, run_sandbox._srt_writes, 1),
+                  (run_workers, run_workers.start, 2), (run, run.finish, 1),
+                  (run_workers, run_workers.around_note, 1), (run_sandbox, run_sandbox._srt_writes, 1),
                   (release, release.finish, 1)]
+        worker_files = []
         with unittest.mock.patch("time.time", return_value=1700000000):
             for module, function, count in scopes:
                 self.assertIs(inspect.getmodule(inspect.unwrap(function)), module, function.__name__)
@@ -207,6 +208,9 @@ class FailedWriteTest(unittest.TestCase):
                     expression = compile(ast.Expression(call), "<production write>", "eval")
                     with self.subTest(writer=function.__name__, site=i + 1, file=str(path.relative_to(self.root))):
                         self.assert_failed_replacement(path, lambda: eval(expression, module.__dict__, common))
+                        if module is run_workers:
+                            worker_files.append(path)
+        self.assertEqual(worker_files, [raw / "worker-argv.json", raw / "first-message.md", common["f"]])
 
     def test_private_files_and_scrubbing_matrix(self):
         from hansa import disk, notes, run
@@ -8096,7 +8100,7 @@ class DeskTest(DeskCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 main(["--desk", str(desk.root), "cancel", tid])
             return real(desk, *args, **kwargs)
-        with unittest.mock.patch.object(run, "prepare", cancelled_meanwhile):
+        with unittest.mock.patch("hansa.run_workers.prepare", cancelled_meanwhile):
             Dispatcher(self.desk).tick()
         self.assertEqual(self.desk.meta(tid)["state"], "cancelled")
         self.assertFalse(seen.exists())  # no worker was started
@@ -8962,7 +8966,7 @@ class DeskTest(DeskCase):
                         settings = self.desk.settings()
                         settings["lanes"]["a"]["timeout_min"] = 97
                         self.assertEqual(self.desk.save_settings(settings), [])
-                    with unittest.mock.patch.object(run, "now", return_value=began):
+                    with unittest.mock.patch("hansa.run_workers.now", return_value=began):
                         proc = start(*args)
                     starts.append(self.desk.meta(args[1])["started"])
                     return proc
@@ -10211,7 +10215,7 @@ class DeskTest(DeskCase):
         s["lanes"]["a"]["setup"] = "true"
         self.assertEqual(self.desk.save_settings(s), [])
         t3 = self.desk.new_task("Add hello.txt once more")
-        with self.without_srt(), unittest.mock.patch.object(run, "make_worker_tmp", making):
+        with self.without_srt(), unittest.mock.patch("hansa.run_workers.make_worker_tmp", making):
             m = self.settle(d, t3)
         self.assertEqual(m["state"], "failed", m)
         self.assertIn("could not start", m["error"])
@@ -10694,7 +10698,7 @@ class DeskTest(DeskCase):
     def test_a_task_that_cannot_start_for_its_own_reason_fails_and_says_what_to_do(self):
         from hansa import run
         tid = self.desk.new_task("Add hello.txt")
-        with unittest.mock.patch.object(run, "prepare", side_effect=RuntimeError("its attachment notes.txt is gone")):
+        with unittest.mock.patch("hansa.run_workers.prepare", side_effect=RuntimeError("its attachment notes.txt is gone")):
             m = self.settle(Dispatcher(self.desk), tid)
         self.assertEqual(m["state"], "failed", m)
         self.assertEqual(m["error"], "could not start: its attachment notes.txt is gone")
@@ -11775,7 +11779,7 @@ class DeskTest(DeskCase):
             return write(path, contents, *args, **kwargs)
 
         for kind, web_rule in (("resume", "WebSearch"), ("wrap-up", "WebFetch(domain:docs.python.org)")):
-            with self.subTest(kind=kind), unittest.mock.patch.object(run, "write_text", save_old_command):
+            with self.subTest(kind=kind), unittest.mock.patch("hansa.run_workers.write_text", save_old_command):
                 if kind == "resume":
                     seen = self.tmp / "resumed.jsonl"
                     self.transcript_run("bg-cmd", env={"FAKE_RESUMED": str(seen)})
@@ -11864,7 +11868,7 @@ class DeskTest(DeskCase):
 
                 def continue_run(desk, tid):
                     began = desk.meta(tid)["started"]
-                    with unittest.mock.patch.object(run, "now", return_value=began + elapsed):
+                    with unittest.mock.patch("hansa.run_workers.now", return_value=began + elapsed):
                         return resume(desk, tid)
 
                 with unittest.mock.patch.object(run, "resume", side_effect=continue_run):
@@ -16862,7 +16866,8 @@ class PageLanguageTest(unittest.TestCase):
         # These modules supply release/page summaries and the principal's alerts.
         # Read literals (including f-string parts), without treating English copy or commands as prose.
         for name in ("release.py", "alert.py", "run.py", "run_records.py", "run_processes.py",
-                     "run_worktrees.py", "run_sandbox.py", "run_checks.py", "run_providers.py", "desk.py", "alert_push.py"):
+                     "run_worktrees.py", "run_sandbox.py", "run_checks.py", "run_providers.py", "run_workers.py",
+                     "desk.py", "alert_push.py"):
             path = Path(hansa.__file__).with_name(name)
             for node in ast.walk(ast.parse(path.read_text())):
                 if not isinstance(node, ast.Constant) or not isinstance(node.value, str):

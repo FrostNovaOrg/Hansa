@@ -112,7 +112,7 @@ class Scratch(unittest.TestCase):
         return env
 
     def worker_argv(self, max_turns=300, effort="", box=None, model=shim.DEFAULT_MODEL):
-        """A worker's command line as hansa's start builds it (run.py), after the program; `model`, the provider's
+        """A worker's command line as hansa's start builds it (run_workers.py), after the program; `model`, the provider's
         (None: no --model)."""
         argv = ["-p", "--output-format", "json", "--session-id", self.sid, "--permission-mode", "acceptEdits",
                 "--max-turns", str(max_turns), *(("--model", model) if model is not None else ()),

@@ -103,7 +103,7 @@ def save():'''))
                            FAKE_CODEX_FIXTURE=str(FIXTURES / "success.jsonl"))
         self.hansa("add", "Read attachments", *args)
         given = run.provider_env
-        with unittest.mock.patch.object(run, "provider_env", lambda *a: {**given(*a), **adapter_env}):
+        with unittest.mock.patch("hansa.run_workers.provider_env", lambda *a: {**given(*a), **adapter_env}):
             proc = run.start(self.desk, "t0001", "a", "codex")
         self.addCleanup(run.remove_sandbox_tmp, self.desk, "t0001")
         self.addCleanup(proc.wait, timeout=15)

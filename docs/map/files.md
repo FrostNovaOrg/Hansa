@@ -280,6 +280,9 @@
 ## `hansa/run_sandbox.py`
 - `hansa/run_sandbox.py`
 
+## `hansa/run_workers.py`
+- `hansa/run_workers.py`
+
 ## `hansa/run_worktrees.py`
 - `hansa/run_worktrees.py`
 

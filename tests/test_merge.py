@@ -2786,7 +2786,7 @@ class MergeTest(DeskCase):
             desk.update(task, cancel=True)
             cancelled.append(task)
             return real_sweep(desk, task)
-        with unittest.mock.patch.object(run, "sweep", side_effect=cancelled_meanwhile):
+        with unittest.mock.patch("hansa.run_workers.sweep", side_effect=cancelled_meanwhile):
             m = self.settle(Dispatcher(self.desk), tid)
         self.assertIn(tid, cancelled)
         self.assertEqual(m["state"], "cancelled", m)
