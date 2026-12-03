@@ -169,7 +169,7 @@ class ServerTest(DeskCase):
         self.assertEqual(self.settle(d, cancelled)["state"], "cancelled")
 
     def test_serve_round_write_failure_table(self):
-        from hansa import disk, release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees
+        from hansa import disk, release, rests, run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees
         steps = ("heartbeat", "finishing worker", "recovering", "check", "merge check", "time limits",
                  "cancels", "tries", "releases", "starting new work")
         s = self.desk.settings()
@@ -291,9 +291,13 @@ class ServerTest(DeskCase):
                             fired.append(True)
                             raise OSError(errno.ENOSPC, "disk full")
 
-                    def failing_write(fn):
+                    reports = []
+
+                    def failing_write(obj, fn):
                         def write(path, data, *args, **kwargs):
                             path = Path(path)
+                            if obj is run_results and path == self.desk.tasks_dir / worker / "result.md":
+                                reports.append(path)
                             selected = (step in ("heartbeat", "cancels") and path.name == "heartbeat"
                                         and isinstance(data, dict) or
                                         step == "finishing worker" and path == self.desk.tasks_dir / worker / "meta.json"
@@ -320,10 +324,10 @@ class ServerTest(DeskCase):
                         refuse(step == "merge check" and name == "merge_checked" and fields.get("task") == merges[0])
                         return event(name, **fields)
                     with contextlib.ExitStack() as full:
-                        for obj in (sys.modules["hansa.desk"], run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees, release, rests, disk):
+                        for obj in (sys.modules["hansa.desk"], run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees, release, rests, disk):
                             for name in ("write_json", "write_bytes", "write_text"):
                                 if hasattr(obj, name):
-                                    full.enter_context(unittest.mock.patch.object(obj, name, side_effect=failing_write(getattr(obj, name))))
+                                    full.enter_context(unittest.mock.patch.object(obj, name, side_effect=failing_write(obj, getattr(obj, name))))
                         full.enter_context(unittest.mock.patch.object(self.desk, "event", side_effect=failing_event))
                         self.failed_round(d)
                         if sustained is None:
@@ -341,6 +345,8 @@ class ServerTest(DeskCase):
                                                 "merge_check_ended"])
                         else:
                             self.assertTrue(fired, "the selected write was never attempted")
+                        if step == "finishing worker":
+                            self.assertEqual(reports, [self.desk.tasks_dir / worker / "result.md"])
                         # Actual base order, including releases before merge checks.
                         expected = ["heartbeat", "finishing worker", "recovering", "check", "time limits", "cancels",
                                     "tries", "releases", "merge check", "starting new work"]

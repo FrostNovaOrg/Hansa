@@ -1832,11 +1832,11 @@ class SandboxTest(DeskCase):
         self.assertAlmostEqual(until, t0 + 31 * 86400, delta=5)
 
     def test_a_detail_reader_that_raises_does_not_keep_a_run_from_ending(self):
-        from hansa import run, run_providers, run_records
+        from hansa import run_providers, run_records, run_results
 
         def broken(*_):
             raise RuntimeError("a reader broke")
-        for owner, name in ((run_records, "usage_of"), (run_providers, "reset_time"), (run, "background_left")):
+        for owner, name in ((run_records, "usage_of"), (run_providers, "reset_time"), (run_results, "background_left")):
             patch = unittest.mock.patch.object(owner, name, broken)
             patch.start()
             self.addCleanup(patch.stop)
@@ -1854,12 +1854,12 @@ class SandboxTest(DeskCase):
         self.assertTrue(all("a reader broke" in e["error"] for e in events if e["event"] == "detail_unread"))
 
     def test_a_run_whose_readers_at_its_end_all_break_still_ends(self):
-        from hansa import run, run_records, run_workers
+        from hansa import run_records, run_results, run_workers
 
         def broken(*_, **__):
             raise RuntimeError("a reader broke")
         for owner, name in ((run_records, "usage_of"), (run_records, "usage_from_record"),
-                            (run, "report_after_notices"), (run, "background_left"), (run_workers, "background_left")):
+                            (run_results, "report_after_notices"), (run_results, "background_left"), (run_workers, "background_left")):
             patch = unittest.mock.patch.object(owner, name, broken)
             patch.start()
             self.addCleanup(patch.stop)
@@ -1899,6 +1899,7 @@ class SandboxTest(DeskCase):
             opened.return_value = tail = unittest.mock.MagicMock(wraps=source)
             Dispatcher(self.desk).recover_ends()
         self.assertEqual(tail.read.call_args_list, [unittest.mock.call(run.END_RECOVERY_BYTES)])
+        read.assert_any_call(json.dumps({"ts": at, "event": "note"}).encode())
         self.assertLess(read.call_count, 20)  # the large old history was neither read nor parsed
         self.assertEqual({e["task"]: e["ts"] for e in notify.read_log(self.desk, 0, 10 ** 7)[0]
                           if e.get("event") == "task_finished"},
@@ -4022,7 +4023,7 @@ class SandboxTest(DeskCase):
     def test_hansas_commit_refuses_a_branch_ref_made_a_link_while_it_commits(self):
         # checked it: read through the link, the base's tip would pass for the branch's, and hansa's commit would
         # rewrite the branch as one commit on the base, dropping its own history
-        from hansa import run
+        from hansa import run, run_results
         first = self.settle(Dispatcher(self.desk), self.desk.new_task("Add hello.txt"))
         self.assertEqual(first["state"], "done", first)
         tid = self.desk.new_task("Make the badge bigger", lane="a")
@@ -4050,8 +4051,8 @@ class SandboxTest(DeskCase):
             return out
         sweep, commit_work = run.sweep, run.commit_work
         with unittest.mock.patch("hansa.run_worktrees.wgit", linked_in_the_window), \
-                unittest.mock.patch.object(run, "sweep", lambda d, t: order.append("sweep") or sweep(d, t)), \
-                unittest.mock.patch.object(run, "commit_work",
+                unittest.mock.patch.object(run_results, "sweep", lambda d, t: order.append("sweep") or sweep(d, t)), \
+                unittest.mock.patch.object(run_results, "commit_work",
                                            lambda *a, **k: order.append("commit") or commit_work(*a, **k)):
             m = run.finish(self.desk, tid, 0)
         self.assertEqual(self.git_out("rev-parse", "main"), base)

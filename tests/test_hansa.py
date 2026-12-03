@@ -168,7 +168,7 @@ class FailedWriteTest(unittest.TestCase):
         Extracting the call from its function keeps this table on the production write path; copying the
         expression into the test would still pass if a caller reverted to an in-place write.
         """
-        from hansa import release, run, run_sandbox, run_workers, run_worktrees
+        from hansa import release, run_results, run_sandbox, run_workers, run_worktrees
         task, raw = self.desk.tasks_dir / "t0001", self.desk.raw_dir("t0001")
         task.mkdir()
         brief = self.desk.lanes_dir / "a" / "brief.md"
@@ -186,10 +186,11 @@ class FailedWriteTest(unittest.TestCase):
         # Each call below is a row; ENOSPC part way is the column. All rows start at 0600.
         scopes = [(cli, cli.init_desk, 3), (cli, cli._retry, 1), (cli, cli.cmd_serve, 2),
                   (cli, cli._bring, 2), (cli, cli.cmd_lane, 3), (run_worktrees, run_worktrees.git_file_changed, 2),
-                  (run_workers, run_workers.start, 2), (run, run.finish, 1),
+                  (run_workers, run_workers.start, 2), (run_results, run_results.finish, 1),
                   (run_workers, run_workers.around_note, 1), (run_sandbox, run_sandbox._srt_writes, 1),
                   (release, release.finish, 1)]
         worker_files = []
+        result_files = []
         with unittest.mock.patch("time.time", return_value=1700000000):
             for module, function, count in scopes:
                 self.assertIs(inspect.getmodule(inspect.unwrap(function)), module, function.__name__)
@@ -210,6 +211,9 @@ class FailedWriteTest(unittest.TestCase):
                         self.assert_failed_replacement(path, lambda: eval(expression, module.__dict__, common))
                         if module is run_workers:
                             worker_files.append(path)
+                        if module is run_results:
+                            result_files.append(path)
+        self.assertEqual(result_files, [task / "result.md"])
         self.assertEqual(worker_files, [raw / "worker-argv.json", raw / "first-message.md", common["f"]])
 
     def test_private_files_and_scrubbing_matrix(self):
@@ -11134,7 +11138,7 @@ class DeskTest(DeskCase):
         # may make the branch's ref a link to the base after hansa committed: read through it, the task would end
         # done with nothing to merge, its work silently dropped. hansa records the commit it made instead, checks the
         # ref once more as a plain file, and from then on uses only that commit
-        from hansa import run
+        from hansa import run, run_results
         first = self.settle(Dispatcher(self.desk), self.desk.new_task("Add hello.txt"))
         self.assertEqual(first["state"], "done", first)
         s = self.desk.settings()
@@ -11172,10 +11176,10 @@ class DeskTest(DeskCase):
                 if when == "last step":
                     link()
                 return markers(*a, **k)
-            with unittest.mock.patch.object(run, "wgit", after_the_commit), \
+            with unittest.mock.patch.object(run_results, "wgit", after_the_commit), \
                     unittest.mock.patch("hansa.run_worktrees.wgit", after_the_commit), \
-                    unittest.mock.patch.object(run, "commit_work", committed), \
-                    unittest.mock.patch.object(run, "markers_in_change", at_the_end):
+                    unittest.mock.patch.object(run_results, "commit_work", committed), \
+                    unittest.mock.patch.object(run_results, "markers_in_change", at_the_end):
                 m = run.finish(self.desk, tid, 0)
             self.assertEqual(self.git_out("rev-parse", "main"), base, when)  # the base did not move
             self.assertEqual(m["state"], "failed", (when, m))  # not done with nothing to merge
@@ -16962,7 +16966,7 @@ class PageLanguageTest(unittest.TestCase):
         # Read literals (including f-string parts), without treating English copy or commands as prose.
         for name in ("release.py", "alert.py", "run.py", "run_records.py", "run_processes.py",
                      "run_worktrees.py", "run_sandbox.py", "run_checks.py", "run_providers.py", "run_workers.py",
-                     "desk.py", "alert_push.py"):
+                     "run_results.py", "desk.py", "alert_push.py"):
             path = Path(hansa.__file__).with_name(name)
             for node in ast.walk(ast.parse(path.read_text())):
                 if not isinstance(node, ast.Constant) or not isinstance(node.value, str):

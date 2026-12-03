@@ -28,18 +28,18 @@ from tests.desk_case import DeskCase  # noqa: E402
 class CodexTest(DeskCase):
     # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
     def test_both_limits_reach_codex_workers_and_verifiers(self):
-        from hansa import run
+        from hansa import run_results
         s = self.codex_runtime_settings()
         s["lanes"]["a"].update(timeout_min=83, max_turns=47)
         self.assertEqual(self.desk.save_settings(s), [])
         for kind in ("task", "verify"):
             with self.subTest(kind=kind):
                 with self.codex_runtime() as (calls, record), \
-                        unittest.mock.patch.object(run, "now", return_value=1900000000) as clock, \
+                        unittest.mock.patch.object(run_results, "now", return_value=1900000000) as clock, \
                         unittest.mock.patch("hansa.run_workers.now", clock):
                     m = self.codex_attempt(kind=kind, max_turns=13 if kind == "verify" else 0)
                 self.assertEqual(m["exit"], 0, m)
-                self.assertEqual(m["started"], 1900000000)
+                self.assertEqual((m["started"], m["finished"]), (1900000000, 1900000000))
                 [call] = calls
                 worker_argv = call["argv"]
                 ceiling = worker_argv[worker_argv.index("--max-turns") + 1]
