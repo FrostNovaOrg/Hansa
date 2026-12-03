@@ -310,7 +310,7 @@ class DeskCase(unittest.TestCase):
                             self.assertIsNotNone(run.start(desk, tid, "a", "claude"))
                             if kind == "resume":
                                 write_json(desk.raw_dir(tid) / "run.json", {"subtype": "success"})
-                                with unittest.mock.patch.object(run, "read_detail", return_value=["leftover command"]):
+                                with unittest.mock.patch("hansa.run_workers.read_detail", return_value=["leftover command"]):
                                     self.assertIsNotNone(run.resume(desk, tid))
                                 calls.pop(0)  # check the resumed launch independently of the first start
                 self.assertEqual(len(calls), 1)
@@ -826,7 +826,7 @@ class DeskCase(unittest.TestCase):
                         "the process's child is still running")
 
     def unrecordable_start(self, kind, recovering, persistent, restart=False):
-        from hansa import release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees
+        from hansa import release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
         folder.mkdir()
@@ -899,16 +899,19 @@ class DeskCase(unittest.TestCase):
                 d.tick()
             except OSError as e:
                 self.assertEqual(e.errno, errno.ENOSPC)
+        saved_worker_commands = []
         with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch):
             with contextlib.ExitStack() as faults:
-                for module in (hansa.desk, run, run_checks, run_processes, run_sandbox, run_worktrees, release, rests):
+                for module in (hansa.desk, run, run_checks, run_processes, run_sandbox, run_workers, run_worktrees, release, rests):
                     faults.enter_context(unittest.mock.patch.object(module, "write_json", side_effect=save))
-                for module in (hansa.desk, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees, release):
+                for module in (hansa.desk, run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees, release):
                     for name in ("write_bytes", "write_text"):
                         if hasattr(module, name):
                             original = getattr(module, name)
 
-                            def other_write(*args, _write=original, **kwargs):
+                            def other_write(*args, _write=original, _module=module, **kwargs):
+                                if _module is run_workers and Path(args[0]).name == run.RESUME_ARGV:
+                                    saved_worker_commands.append(args[0])
                                 if persistent and full:
                                     raise OSError(errno.ENOSPC, "disk still full")
                                 return _write(*args, **kwargs)
@@ -925,6 +928,8 @@ class DeskCase(unittest.TestCase):
                     skip_where_processes_refused(self, self.desk)
                 self.assertTrue(full, ("did not reach the pid record", self.desk.meta(tid) if tid else
                                        release.get(self.desk, rid) if rid else run.read_try(self.desk, "a")))
+                if kind in ("worker", "verification") and not recovering:
+                    self.assertEqual(saved_worker_commands, [self.desk.raw_dir(tid) / run.RESUME_ARGV])
                 self.assertEqual(len(procs), 1)
                 proc = procs[0]
                 self.assert_start_record_group_stopped(proc)
@@ -1037,7 +1042,7 @@ class DeskCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def serve_full_disk(self):
-        from hansa import desk, disk, release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees
+        from hansa import desk, disk, release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees
         attempted = []
 
         def refuse(module, writer):
@@ -1047,7 +1052,7 @@ class DeskCase(unittest.TestCase):
             return full_disk
 
         with contextlib.ExitStack() as full:
-            for obj in (desk, disk, release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_worktrees):
+            for obj in (desk, disk, release, rests, run, run_checks, run_processes, run_records, run_sandbox, run_workers, run_worktrees):
                 for name in ("write_json", "write_bytes", "write_text"):
                     if hasattr(obj, name):
                         full.enter_context(unittest.mock.patch.object(obj, name, side_effect=refuse(obj, name)))
@@ -2295,7 +2300,7 @@ class DeskCase(unittest.TestCase):
                 calls.append({"argv": list(argv), "env": dict(kwargs["env"])})
             return popen(argv, *args, **kwargs)
 
-        with unittest.mock.patch.object(run, "provider_env", env), \
+        with unittest.mock.patch("hansa.run_workers.provider_env", env), \
                 unittest.mock.patch("hansa.run_providers.provider_env", env), \
                 unittest.mock.patch.object(run.subprocess, "Popen", started):
             yield calls, record

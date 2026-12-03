@@ -1854,12 +1854,12 @@ class SandboxTest(DeskCase):
         self.assertTrue(all("a reader broke" in e["error"] for e in events if e["event"] == "detail_unread"))
 
     def test_a_run_whose_readers_at_its_end_all_break_still_ends(self):
-        from hansa import run, run_records
+        from hansa import run, run_records, run_workers
 
         def broken(*_, **__):
             raise RuntimeError("a reader broke")
         for owner, name in ((run_records, "usage_of"), (run_records, "usage_from_record"),
-                            (run, "report_after_notices"), (run, "background_left")):
+                            (run, "report_after_notices"), (run, "background_left"), (run_workers, "background_left")):
             patch = unittest.mock.patch.object(owner, name, broken)
             patch.start()
             self.addCleanup(patch.stop)
@@ -1867,6 +1867,7 @@ class SandboxTest(DeskCase):
         self.assertEqual(m["state"], "done", m)  # on the plainest reading: its own result
         unread = [e["what"] for e in self.events("detail_unread") if e.get("task") == m["id"]]
         self.assertEqual(sorted(set(unread)), ["background work left", "report after notices", "usage"])
+        self.assertEqual(unread.count("background work left"), 2)  # resume and finish both read it
         self.assertEqual(unread.count("usage"), 2)  # from its result, then from its session's record
 
     def test_an_old_network_error_does_not_mark_a_replacement_endpoint_unreachable(self):

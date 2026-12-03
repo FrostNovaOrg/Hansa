@@ -543,7 +543,7 @@ class AntigravityRunTest(DeskCase):
                     self.stub.with_name("elsewhere").rename(self.stub)
                     shim.unlink()
                     said = f"Antigravity adapter is missing: {shim}"
-                with unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")) as no_start, \
+                with unittest.mock.patch("hansa.run_workers.provider_env", side_effect=AssertionError("started adapter")) as no_start, \
                         unittest.mock.patch("hansa.run_providers.provider_env", no_start):
                     self.assertEqual(provider_problem(self.desk, s, "ag"), said)
                     self.assertEqual(run.check_provider(self.desk, "ag")["detail"], said)

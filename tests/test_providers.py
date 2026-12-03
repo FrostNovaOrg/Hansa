@@ -2776,7 +2776,7 @@ class ProviderTest(DeskCase):
                             saved.write_text(json.dumps(argv))
                         if kind.startswith("resume"):
                             write_json(self.desk.raw_dir(tid) / "run.json", {"subtype": "success"})
-                            with unittest.mock.patch.object(run, "read_detail", return_value=["leftover command"]):
+                            with unittest.mock.patch("hansa.run_workers.read_detail", return_value=["leftover command"]):
                                 self.assertIsNotNone(run.resume(self.desk, tid))
                         elif kind == "wrap_up":
                             write_json(self.desk.raw_dir(tid) / "run.json", {"subtype": "error_max_turns"})
@@ -5821,7 +5821,8 @@ class AdapterRunTableTest(DeskCase):
 
                 tid = self.desk.new_task("Report the result", lane="a", max_turns=7)
                 with unittest.mock.patch.object(run.subprocess, "Popen", start), \
-                        unittest.mock.patch.object(run, "notes_of", return_value="A Claude Code session note.") as notes:
+                        unittest.mock.patch.object(run, "notes_of", return_value="A Claude Code session note.") as notes, \
+                        unittest.mock.patch("hansa.run_workers.notes_of", notes):
                     m = self.settle(dispatcher, tid)
                 notes.assert_not_called()
                 self.assertEqual(len(started), 1)
@@ -5960,7 +5961,7 @@ class AdapterRunTableTest(DeskCase):
                     self.stub.write_text("#!/bin/sh\n")
                     self.stub.chmod(0o644)
                 said = f"Fake adapter cannot be run: {self.stub} (missing or not an executable file)"
-                with unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")) as no_start, \
+                with unittest.mock.patch("hansa.run_workers.provider_env", side_effect=AssertionError("started adapter")) as no_start, \
                         unittest.mock.patch("hansa.run_providers.provider_env", no_start):
                     self.assertEqual(provider_problem(self.desk, s, "fx"), said)
                     self.assertEqual(run.check_provider(self.desk, "fx")["detail"], said)

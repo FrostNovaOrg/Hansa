@@ -108,7 +108,8 @@ class VerifyTest(DeskCase):
                 def background(desk, task, what, *args):
                     return ["the original background command"] if what == "background work left" else detail(desk, task, what, *args)
                 with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch), \
-                        unittest.mock.patch.object(run, "read_detail", side_effect=background):
+                        unittest.mock.patch("hansa.run_workers.read_detail", side_effect=background) as reading, \
+                        unittest.mock.patch.object(run, "read_detail", reading):
                     with unittest.mock.patch("hansa.desk.write_json", side_effect=save):
                         Dispatcher(self.desk).ended(tid, first.returncode)
                     self.assertEqual(len(procs), 1)
@@ -119,6 +120,19 @@ class VerifyTest(DeskCase):
                     self.assertEqual(len(procs), 1)
                 self.assertEqual(self.desk.meta(tid)["state"], "failed")
                 self.assertIn("resume record disk full", self.events("resume_failed")[-1]["error"])
+
+    def test_a_full_disk_refuses_the_ceiling_notes_before_a_wrap_up_starts(self):
+        from hansa import run, run_workers
+        tid = self.desk.new_task("Write a report", lane="a")
+        first = run.start(self.desk, tid, "a", "claude")
+        self.addCleanup(run.remove_sandbox_tmp, self.desk, tid)
+        self.assertEqual(first.wait(timeout=20), 0)
+        self.desk.update(tid, timed_out=True)
+        with self.serve_full_disk() as attempted, self.assertRaises(OSError) as full:
+            run.wrap_up(self.desk, tid)
+        self.assertEqual(full.exception.errno, errno.ENOSPC)
+        self.assertEqual(attempted, [(run_workers, "write_text", self.desk.raw_dir(tid) / run.CEILING_NOTES)])
+        self.assertIsNone(self.desk.meta(tid)["wrap_up"])
 
     def test_a_worker_or_verifier_keeps_its_exit_until_its_end_is_recorded(self):
         for kind in ("work", "verify"):
@@ -549,10 +563,11 @@ class VerifyTest(DeskCase):
                 began = clock[0]
                 tid = self.desk.new_task("Add hello.txt", kind=kind, lane="a", max_turns=13 if kind == "task" else 0)
                 with unittest.mock.patch.object(run, "now", side_effect=lambda: clock[0]) as now_on_clock, \
+                        unittest.mock.patch("hansa.run_workers.now", now_on_clock), \
                         unittest.mock.patch("hansa.run_checks.now", now_on_clock), \
                         unittest.mock.patch("hansa.run_processes.now", now_on_clock), \
                         unittest.mock.patch("hansa.run_sandbox.now", now_on_clock), \
-                        unittest.mock.patch.object(run, "prepare", side_effect=prepared):
+                        unittest.mock.patch("hansa.run_workers.prepare", side_effect=prepared):
                     m = self.settle(Dispatcher(self.desk), tid)
                 self.assertEqual(m["state"], "done", m)
                 self.assertEqual(m["started"], began)
@@ -1337,7 +1352,7 @@ class VerifyTest(DeskCase):
         follow = self.hansa("retry", first, "Add second.txt").split()[0]
         self.assertIn("was replaced", self.desk.meta(vid)["closed"])
         # A real dispatch reaches not_started, before a worktree or head exists.
-        with unittest.mock.patch.object(run, "prepare", side_effect=run.SrtCannotRun("sandbox unavailable")):
+        with unittest.mock.patch("hansa.run_workers.prepare", side_effect=run.SrtCannotRun("sandbox unavailable")):
             failed = self.settle(d, follow)
         self.assertEqual(failed["state"], "failed")
         self.assertTrue(failed["machine_problem"])
@@ -1370,7 +1385,7 @@ class VerifyTest(DeskCase):
         latest = self.ended(first, "done", "Earlier report", "unsure", "The later attempt could not tell.")
         follow = self.hansa("retry", first, "Fix the file").split()[0]
         self.assertIn("was replaced", self.desk.meta(latest)["closed"])
-        with unittest.mock.patch.object(run, "prepare", side_effect=run.SrtCannotRun("sandbox unavailable")):
+        with unittest.mock.patch("hansa.run_workers.prepare", side_effect=run.SrtCannotRun("sandbox unavailable")):
             failed = self.settle(d, follow)
         self.assertFalse(failed.get("head"))
         last = self.hansa("retry", follow).split()[0]
@@ -3031,7 +3046,7 @@ class VerifyTest(DeskCase):
             self.desk.update(first, merge_base="elsewhere")
             return real_start(desk, task, lane, provider)
         with unittest.mock.patch("hansa.run.start", side_effect=start), \
-                unittest.mock.patch("hansa.run.prepare") as prepare:
+                unittest.mock.patch("hansa.run_workers.prepare") as prepare:
             Dispatcher(self.desk).tick()
             prepare.assert_not_called()
         self.assertEqual(self.desk.meta(tid)["state"], "queued")

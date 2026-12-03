@@ -35,9 +35,11 @@ class CodexTest(DeskCase):
         for kind in ("task", "verify"):
             with self.subTest(kind=kind):
                 with self.codex_runtime() as (calls, record), \
-                        unittest.mock.patch.object(run, "now", return_value=1900000000):
+                        unittest.mock.patch.object(run, "now", return_value=1900000000) as clock, \
+                        unittest.mock.patch("hansa.run_workers.now", clock):
                     m = self.codex_attempt(kind=kind, max_turns=13 if kind == "verify" else 0)
                 self.assertEqual(m["exit"], 0, m)
+                self.assertEqual(m["started"], 1900000000)
                 [call] = calls
                 worker_argv = call["argv"]
                 ceiling = worker_argv[worker_argv.index("--max-turns") + 1]
@@ -1405,7 +1407,7 @@ class CodexTest(DeskCase):
                     self.assertEqual(self.desk.save_settings(s), [])
                 with self.subTest(which=which, state=state), \
                         unittest.mock.patch("hansa.run_providers.CODEX_ADAPTER", path if which == "adapter" else run.CODEX_ADAPTER), \
-                        unittest.mock.patch.object(run, "provider_env", side_effect=AssertionError("started adapter")) as no_start, \
+                        unittest.mock.patch("hansa.run_workers.provider_env", side_effect=AssertionError("started adapter")) as no_start, \
                         unittest.mock.patch("hansa.run_providers.provider_env", no_start):
                     problem = provider_problem(self.desk, self.desk.settings(), "codex")
                     self.assertIn(str(path), problem)
@@ -1662,7 +1664,7 @@ class CodexTest(DeskCase):
                            HANSA_REAL_CLAUDE=str(FAKES / "claude"), FAKE_CODEX_RECORD=str(record),
                            FAKE_CODEX_FIXTURE=str(FIXTURES / "success.jsonl"))
         given = run.provider_env
-        with unittest.mock.patch.object(run, "provider_env", lambda *a: {**given(*a), **adapter_env}):
+        with unittest.mock.patch("hansa.run_workers.provider_env", lambda *a: {**given(*a), **adapter_env}):
             proc = run.start(self.desk, vid, "a", "codex")
         self.addCleanup(run.remove_sandbox_tmp, self.desk, vid)
         self.addCleanup(proc.wait, timeout=15)
