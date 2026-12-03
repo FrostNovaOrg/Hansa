@@ -2483,18 +2483,116 @@ class NotifyTest(DeskCase):
         (self.desk.mod_dir / "start.json").write_text(json.dumps({**rec, "page_model": None}))
         self.assertIn("apply at the coordinator's next start: the start's record does not hold what the page held "
                       "then", self.page_line())
-        # a session started from a recorded command: they do not reach it at all
+        # a session recorded with hansa notify on that hansa up's launcher did not start (no mod): out of reach
         from hansa import up
         self.assertEqual(up.record_session(self.desk, {"pid": 12345, "start": "x"}, ["claude"], str(self.desk.root),
-                                           [], mod=True), "")
+                                           []), "")
         line = self.page_line()
         self.assertIn("do not reach the coordinator's session: it was started outside hansa coordinator, from a "
                       "recorded command, and hansa up's launcher did not start it with the coordinator's mod", line)
-        # an older launcher's session (the mod, but no record of what the page held): out of reach until a start
         self.assertIn("The model and effort reach it once hansa up starts it again (Claude Code 2.1.306 or later) or "
                       "hansa coordinator starts it; the compaction while working, once hansa coordinator starts it.", line)
         self.assertNotIn("runs as it is, after a restart too", line)
         self.assertIn(line, " ".join(" ".join(self.status_lines()).split()))
+
+    # What hansa status, hansa explain and the page say of a session hansa up's launcher started with the mod but
+    # without handing the mod the page's values (plugin.reach: launched_no_page): it has the mod
+    NO_PAGE = ("do not reach the coordinator's session while it runs: hansa up's launcher started it from a recorded "
+               "command with the coordinator's mod, but handed the mod none of the page's coordinator values (an older "
+               "hansa's launcher, or the page then held a coordinator model or effort hansa does not accept), so the "
+               "mod sends none of the page's changes. The model and effort reach it once hansa up starts it again while "
+               "the page holds values hansa accepts (Claude Code 2.1.306 or later) or hansa coordinator starts it")
+
+    def says_the_launcher_handed_none(self):
+        """hansa status and hansa explain, on the session as now recorded: the launcher gave it the mod, and the mod
+        sends nothing; never that the launcher did not start it with the mod."""
+        status = " ".join(" ".join(self.status_lines()).split())
+        explained = " ".join(self.hansa("explain").split())
+        for said in (status, explained):
+            self.assertIn(self.NO_PAGE, said)
+            self.assertNotIn("did not start it with the coordinator's mod", said)
+        self.assertIn("through hansa up's launcher, which gave it hansa's status line, the coordinator's mod's "
+                      "compaction when idle", status)
+        self.assertNotIn("the page's coordinator effort", status)  # status_line: no page values handed over
+
+    def saved_and_shown(self, answers: list) -> None:
+        """The page's note after each save answer, in English and Chinese (the page's script)."""
+        self.run_settings_fix_scenario("saved-launched-no-page", extra={"launchedNoPage": answers})
+
+    def older_launchers_session(self) -> None:
+        """A session an older hansa's launcher started: its record has the mod, and none of what the page held (no
+        launch_start)."""
+        from hansa import up
+        folder = str(self.tmp / "own")
+        os.mkdir(folder)
+        self.assertEqual(up.record_session(self.desk, {"pid": 12345, "start": "x"}, ["claude", "--name", "desk b"],
+                                           folder, [], mod=True), "")
+
+    def refused_effort_session(self) -> None:
+        """A session this launcher started while the page's coordinator effort, written into the settings file by hand,
+        was one hansa does not accept: the mod, without the page's values."""
+        s = json.loads(self.desk.settings_path.read_text())
+        s["coordinator"]["effort"] = "extreme"
+        self.desk.settings_path.write_text(json.dumps(s))
+        argv, env = self.launch_with_mod("--name", "desk b")
+        # the launcher put neither the refused effort ahead nor the model (the page's provider, claude, is not on the
+        # session's login), and handed the mod no page values: it sends none of the page's changes (register.js: wanted)
+        self.assertNotIn("--effort", argv)
+        self.assertNotIn("--model", argv)
+        self.assertFalse([k for k in env if k.startswith("HANSA_MOD_PAGE_")])
+        self.assertEqual((env["HANSA_MOD_LINE_ONLY"], env["HANSA_MOD_EFFORT"]), ("1", ""))
+
+    def no_page_values_said_and_handed_at_the_next_start(self) -> None:
+        """What status and explain say of the session, before and after a change on the page; then hansa up starts it
+        again through the launcher while the page holds accepted values: they are handed over."""
+        self.says_the_launcher_handed_none()
+        r = plugin.reach(self.desk.settings(), plugin.status(self.desk))
+        self.assertEqual((r["session"], r["model"], r["effort"]), ("launched_no_page", None, None))
+        self.assertEqual(self.page_save(lambda s: s["coordinator"].update(model="sonnet", effort="high")),
+                         self.saved("launched_no_page", "absent", moved=True))
+        self.says_the_launcher_handed_none()
+        argv, env = self.launch_with_mod("--name", "desk b")
+        self.assertEqual((env["HANSA_MOD_PAGE_MODEL"], env["HANSA_MOD_PAGE_EFFORT"]), ("sonnet", "high"))
+        self.assertEqual(plugin.reach(self.desk.settings(), plugin.status(self.desk))["session"], "launched")
+
+    def no_page_values_noted(self) -> None:
+        """The page's note after a save of the coordinator's model and effort, in English and Chinese, from the save's
+        answer as hansa makes it for the session."""
+        answer = self.page_save(lambda s: s["coordinator"].update(model="sonnet", effort="high"))
+        self.saved_and_shown([answer["coordinator_reach"]])
+
+    def test_status_and_explain_say_an_older_launchers_session_has_the_mod_and_gets_the_pages_values_at_its_next_start(self):
+        self.older_launchers_session()
+        self.no_page_values_said_and_handed_at_the_next_start()
+
+    def test_the_pages_note_says_an_older_launchers_session_has_the_mod_and_gets_the_pages_values_at_its_next_start(self):
+        self.older_launchers_session()
+        self.no_page_values_noted()
+
+    def test_status_and_explain_say_a_session_started_on_a_refused_page_effort_has_the_mod_but_no_page_values(self):
+        self.refused_effort_session()
+        self.no_page_values_said_and_handed_at_the_next_start()
+
+    def test_the_pages_note_says_a_session_started_on_a_refused_page_effort_has_the_mod_but_no_page_values(self):
+        self.refused_effort_session()
+        self.no_page_values_noted()
+
+    def test_the_launcher_tells_the_mod_the_subscription_on_the_sessions_login_when_the_pages_provider_is_elsewhere(self):
+        # the session's login is own-claude, where the subscriptions own and own-b are; the page's provider is on
+        # another login (claude, on ~/.claude) or an API endpoint at the start, then switched to own
+        s = self.desk.settings()
+        s["providers"]["api"] = {"kind": "compatible", "model": "glm-5", "effort": "", "base_url": "https://example.org"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        for elsewhere in ("claude", "api"):
+            with self.subTest(provider=elsewhere):
+                self.own_login({"provider": elsewhere, "model": "", "effort": "max"})
+                argv, env = self.launch_with_mod("--name", "desk b")
+                self.assertNotIn("--model", argv)
+                self.assertEqual((env.get("HANSA_MOD_PROVIDER"), env["HANSA_MOD_PAGE_PROVIDER"]), ("own", elsewhere))
+                answer = self.page_save(lambda s: s["coordinator"].update(provider="own", model="sonnet"))
+                self.assertEqual({k: answer["coordinator_reach"][k] for k in ("session", "model", "effort")},
+                                 {"session": "launched", "model": "turn", "effort": "same"})
+                self.assertIn("its model sonnet applies from the session's next turn", self.page_line())
 
     def launch_with_mod(self, *words, login="own-claude"):
         """hansa up's launcher (hansa notify-launch) in this process, on a Claude Code new enough for the mod, for a

@@ -2417,10 +2417,18 @@ session holds until the page changes, as in `hansa coordinator`'s session. The w
 (the launcher gives no `--autocompact`); the helper definitions reach it only if it uses the desk's
 `.claude/agents/`.
 
-A session recorded with `hansa notify on` but started some other way has no mod, nor has one an older launcher
-started without handing over what the page held: the page's coordinator model, provider and effort and the working
-threshold do not reach it while it runs. The model and effort reach it once `hansa up` starts it again (Claude Code
-2.1.306 or later, for the mod) or `hansa coordinator` starts it; the working threshold, once `hansa coordinator` does.
+A session recorded with `hansa notify on` but started some other way has no mod: the page's coordinator model,
+provider and effort and the working threshold do not reach it while it runs. The model and effort reach it once
+`hansa up` starts it again (Claude Code 2.1.306 or later, for the mod) or `hansa coordinator` starts it; the working
+threshold, once `hansa coordinator` does.
+
+A session the launcher started with the mod but without handing the mod any of the page's coordinator values has the
+mod (its status line and idle compaction) but the mod sends none of the page's changes: the launcher of an older
+hansa handed over none, and this one hands over none when the page's coordinator model or effort, at the start, is
+one hansa does not accept (written into the settings file by hand). The page's coordinator model, provider and effort
+reach it once `hansa up` starts it again while the page holds values hansa accepts (Claude Code 2.1.306 or later), or
+`hansa coordinator` starts it; the working threshold, once `hansa coordinator` does. `hansa status`, `hansa explain`
+and the page's note after a save say so.
 
 `hansa status` says, for the desk's session, whether the page's coordinator settings are as at its start, which
 change applies from the next turn and which waits for the next start (for the launcher's session, for `hansa

@@ -7044,6 +7044,26 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
       for (const word of (process.argv[4] === "zh" ? ["已设置", "已清除", "密钥不显示"] : ["set (values withheld)", "cleared (values withheld)"]))
         check(run('historyBody.textContent').includes(word), "key history action missing: " + word);
       check(run('historyBody.textContent').includes("changed (values withheld)"), "old history action was invented");
+    } else if (ask === "settings-fix-saved-launched-no-page") {
+      // the save's answers, as hansa made them, for a session hansa up's launcher started with the mod but without the
+      // page's values: it has the mod, and the mod sends none of the page's changes until hansa up starts it again
+      const zh = process.argv[4] === "zh";
+      const parts = zh ? ["hansa up 的启动器按记录的命令带着 Hansa 的 mod 启动的", "没有把网页上协调员的任何设置交给 mod",
+        "对正在运行的它不起作用", "hansa up 再次启动它（Claude Code 2.1.306 或更新）"]
+        : ["started by hansa up's launcher from a recorded command, with hansa's mod",
+           "handed the mod none of the page's coordinator values", "do not reach it while it runs",
+           "once hansa up starts it again while the page holds values hansa accepts (Claude Code 2.1.306 or later)"];
+      const absent = zh ? ["没有带着 Hansa 的 mod", "下一轮"] : ["did not start it with hansa's mod", "next turn"];
+      for (const [i, reach] of given.launchedNoPage.entries()) {
+        run(`S.coordinator.model = "m-np${i}"; S.coordinator.effort = "low"; S.coordinator_compact.working_at = ${611000 + i}; S.helpers_model = "h${i}"`);
+        settingsPostReply = {ok:true, coordinator_reach:reach}; await run("saveSettings()");
+        const message = run("settingsSaveState.textContent");
+        check(run("settingsFailure") === "", "the save looks failed: " + message);
+        // the working threshold and the helpers: as for any session from a recorded command
+        for (const part of [...parts, run("T.savedWorkingRecorded"), run("T.savedHelpersRecorded")])
+          check(message.includes(part), "missing: " + part + ": " + message);
+        for (const part of absent) check(!message.includes(part), "says: " + part + ": " + message);
+      }
     } else if (ask === "settings-fix-saved-reach") {
       // the save's answer says when the coordinator's settings reach its session (hansa/web.py: coordinator_reach)
       const zh = process.argv[4] === "zh";
@@ -8493,7 +8513,8 @@ else if (ask === "task-steps")'''))
         ("disk_ok", {"floor": 5, "volumes": ["/ has 9 GB free"]}, ("Disk space back", "磁盘空间已回到")),
     ]
 
-    def run_settings_fix_scenario(self, scenario):
+    def run_settings_fix_scenario(self, scenario, extra=None):
+        """The page's script for scenario, in English and Chinese; extra: more replies the script reads (given)."""
         if not shutil.which("node"):
             self.skipTest("needs node to run the page's script")
         if scenario == "old-codex":
@@ -8607,6 +8628,7 @@ else if (ask === "task-steps")'''))
             replies["connectionRemoved"] = {"ok": False, "problems": problems, "problem_details": [p.detail for p in problems]}
         if scenario == "models-broken-connection":
             replies["brokenConnection"] = save_from_page(self.desk, {"settings": self.desk.settings(), "rev": public["rev"]})
+        replies.update(extra or {})
         harness = self.tmp / "settings-fixes-page.js"
         harness.write_text(self.PAGE_HARNESS)
         page = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"

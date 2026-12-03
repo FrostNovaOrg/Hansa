@@ -597,9 +597,11 @@ def reach(s: dict, st: dict | None) -> dict:
     coordinator started it without the mod, or its record does not hold what the page held), 'launched' (hansa up's
     launcher started it from its recorded command with the mod and recorded what the page held then: as 'mod', but
     the working threshold does not reach it, and a provider on another endpoint or login reaches it only once hansa
-    coordinator starts it), 'recorded' (a session recorded with hansa notify on that hansa up's launcher did not start
-    with the mod, or an older launcher did: the page's coordinator model, provider, effort and working threshold do not
-    reach it while it runs) or 'none' (no start recorded). For 'mod' and 'launched', model and effort: 'turn' (the mod
+    coordinator starts it), 'launched_no_page' (hansa up's launcher started it with the mod but handed the mod none of
+    the page's values: an older launcher, or the page then held a coordinator model or effort hansa does not accept;
+    the mod sends nothing until hansa up starts it again with values hansa accepts), 'recorded' (a session recorded
+    with hansa notify on that hansa up's launcher did not start with the mod: the page's coordinator model, provider,
+    effort and working threshold do not reach it while it runs) or 'none' (no start recorded). For 'mod' and 'launched', model and effort: 'turn' (the mod
     sends the page's from the session's next turn), 'same' (the page holds what it held at the start: the mod sends
     nothing, so the session is on what it started with) or 'start' (a provider on another endpoint or login, a cleared
     effort, or a value the mod would not send: it waits for the next start); else None. provider, model (its provider's when the page left it
@@ -615,8 +617,10 @@ def reach(s: dict, st: dict | None) -> dict:
     whole = bool(at["provider"]) and bool(at["model"]) and at["effort"] is not None
     if st.get("kind") == "notify":
         # hansa up's launcher started it with the mod and handed over what the page held then: as hansa coordinator's
-        if not st.get("mod") or not whole:
-            return {**out, "session": "recorded"}  # without the mod, or from an older launcher: the mod sends nothing
+        if not st.get("mod"):
+            return {**out, "session": "recorded"}  # without the mod: nothing is sent
+        if not whole:  # the mod, but none of the page's values from its launcher: the mod sends nothing
+            return {**out, "session": "launched_no_page"}
     started = {k: st.get(k) for k in STARTED_WITH}
     out["started"] = started if all(isinstance(v, str) for v in started.values()) else None
     if st.get("kind") != "notify" and (st.get("loaded") is not True or not whole):
@@ -660,6 +664,14 @@ def page_line(s: dict, st: dict | None) -> str:
                 "up's launcher did not start it with the coordinator's mod. The model and effort reach it once hansa up "
                 f"starts it again (Claude Code {'.'.join(map(str, MOD_NEEDS))} or later) or hansa coordinator starts "
                 "it; the compaction while working, once hansa coordinator starts it.")
+    if r["session"] == "launched_no_page":
+        return ("the page's coordinator model, provider and effort and its compaction while working do not reach the "
+                "coordinator's session while it runs: hansa up's launcher started it from a recorded command with the "
+                "coordinator's mod, but handed the mod none of the page's coordinator values (an older hansa's "
+                "launcher, or the page then held a coordinator model or effort hansa does not accept), so the mod "
+                "sends none of the page's changes. The model and effort reach it once hansa up starts it again while "
+                f"the page holds values hansa accepts (Claude Code {'.'.join(map(str, MOD_NEEDS))} or later) or hansa "
+                "coordinator starts it; the compaction while working, once hansa coordinator starts it.")
     now_ = _said(r["provider"], r["page_model"], r["page_effort"])
     if r["session"] == "start":
         why = ("hansa did not load the coordinator's mod at its start" if st.get("loaded") is not True

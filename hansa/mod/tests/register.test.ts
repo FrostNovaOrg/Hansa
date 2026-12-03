@@ -1347,6 +1347,19 @@ test('a session the launcher started on no provider of the page\'s login: the ef
     expect(out(calls)).toEqual([['claude-opus-5-5', 'low'], ['claude-opus-5-5', 'low']])
   })
 
+test('a session the launcher started while the page held a refused effort: no page values, nothing sent', async ($, on) => {
+  // what plugin.py's launch_plan and started_env hand over then: the provider and model, no effort, none of the page's
+  const { calls, write } = began(on, { provider: 'claude', model: 'opus', effort: 'extreme' },
+    { ...LAUNCHED, HANSA_MOD_EFFORT: '', HANSA_MOD_PAGE_PROVIDER: NONE, HANSA_MOD_PAGE_MODEL: NONE,
+      HANSA_MOD_PAGE_EFFORT: NONE })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  write({ provider: 'claude', model: 'sonnet', effort: 'high' }) // the page saved with accepted values
+  await $.turn.start({ text: 'work', turnId: 't2' })
+  await request($, 't2', 0)
+  expect(out(calls)).toEqual([AS_MADE, AS_MADE])
+})
+
 test('a session an older launcher started (no "page at the start" handed over): nothing sent', async ($, on) => {
   const { calls, write } = began(on, { provider: 'claude', model: 'opus', effort: 'max' },
     { ...LAUNCHED, HANSA_MOD_PROVIDER: NONE, HANSA_MOD_MODEL: NONE, HANSA_MOD_PAGE_PROVIDER: NONE,

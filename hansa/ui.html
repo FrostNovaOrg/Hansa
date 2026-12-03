@@ -719,6 +719,7 @@ const T = ZH ? {
   savedRest:"休息分钟数用于下次开始的休息，已有休息的结束时间不变。",
   savedSecurity:"禁读规则用于工作智能体、核验者和协调员的下次启动；正在运行的进程保留原有访问权限。",
   savedCoordinator:"协调员的设置在协调员下次启动时生效；如果会话是用 hansa coordinator 或 hansa up 启动的，有的从下一轮或下一个助手起就生效：hansa status 会说明是哪些。",
+  savedCoordLaunchedNoPage:"协调员的会话是 hansa up 的启动器按记录的命令带着 Hansa 的 mod 启动的，但启动器没有把网页上协调员的任何设置交给 mod（旧版 hansa 的启动器，或者当时网页上协调员的模型或思考强度是 hansa 不接受的值）：协调员的模型、服务商和思考强度对正在运行的它不起作用。等网页上是 hansa 接受的值时 hansa up 再次启动它（Claude Code 2.1.306 或更新），或用 hansa coordinator 启动它后才生效。",
   savedCoordRecorded:"协调员的会话不是用 hansa coordinator 启动的，而是按记录的命令启动，hansa up 的启动器也没有带着 Hansa 的 mod 启动它：协调员的模型、服务商和思考强度对正在运行的它不起作用。等 hansa up 再次启动它（Claude Code 2.1.306 或更新），或用 hansa coordinator 启动它后才生效。",
   savedWorkingRecorded:"工作中压缩阈值对按记录的命令启动的会话不起作用（hansa up 的启动器不传它）：用 hansa coordinator 启动后才生效。",
   savedCoordNone:"还没有记录过协调员的启动：协调员的模型、服务商和思考强度在你用 hansa coordinator 启动它时生效。",
@@ -963,6 +964,7 @@ const T = ZH ? {
   savedRest:"Rest minutes apply when the next rest begins; existing rest end times stay the same.",
   savedSecurity:"Not-read rules apply at the next worker, verifier or coordinator start; running processes keep their existing access.",
   savedCoordinator:"Coordinator settings apply at the coordinator's next start, and some sooner (from its next turn or next helper) in a session hansa coordinator or hansa up started: hansa status says which.",
+  savedCoordLaunchedNoPage:"The coordinator's session was started by hansa up's launcher from a recorded command, with hansa's mod, but the launcher handed the mod none of the page's coordinator values (an older hansa's launcher, or the page then held a coordinator model or effort hansa does not accept): the coordinator's model, provider and effort do not reach it while it runs. They reach it once hansa up starts it again while the page holds values hansa accepts (Claude Code 2.1.306 or later), or you start it with hansa coordinator.",
   savedCoordRecorded:"The coordinator's session was started outside hansa coordinator, from a recorded command, and hansa up's launcher did not start it with hansa's mod: the coordinator's model, provider and effort do not reach it while it runs. They reach it once hansa up starts it again (Claude Code 2.1.306 or later) or you start it with hansa coordinator.",
   savedWorkingRecorded:"The working compaction threshold does not reach a session started from a recorded command (hansa up's launcher does not pass it): it applies once you start the session with hansa coordinator.",
   savedCoordNone:"No start of the coordinator is recorded: its model, provider and effort apply when you start it with hansa coordinator.",
@@ -3069,9 +3071,10 @@ function coordinatorSavedNotes(c, r) {
   const model = c.model || (c.providers && r.moved), out = [];
   // a session hansa up's launcher started from a recorded command with hansa's mod: its model and effort as a session
   // hansa coordinator started; its working threshold and helpers as any session from a recorded command
-  const launched = r.session === "launched", recorded = launched || r.session === "recorded";
-  if (r.session === "recorded") {
-    if (model || c.effort) out.push(T.savedCoordRecorded);
+  // launched_no_page: the launcher gave it the mod but none of the page's values, so the mod sends nothing
+  const launched = r.session === "launched", recorded = launched || ["recorded", "launched_no_page"].includes(r.session);
+  if (r.session === "recorded" || r.session === "launched_no_page") {
+    if (model || c.effort) out.push(r.session === "recorded" ? T.savedCoordRecorded : T.savedCoordLaunchedNoPage);
   } else if (r.session !== "mod" && !launched) {
     if (model || c.effort) out.push(r.session === "none" ? T.savedCoordNone : T.savedCoordNoMod);
   } else {
