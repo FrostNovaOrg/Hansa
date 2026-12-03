@@ -1082,8 +1082,10 @@ const LAUNCHED = { HANSA_MOD_LINE_ONLY: '1' }
 
 test('a session the launcher started: the line, and idle compaction at idle_at, but no daily clear', async ($, on) => {
   const tokens = { value: 400_000 } // idle_at itself
-  // a window in its environment all the same: the launcher's session never clears
-  const { clock, calls, last } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3), env: LAUNCHED })
+  // a window in its environment all the same, and what the page held at the start (which the launcher hands over
+  // for the page's model and effort): the launcher's session never clears
+  const { clock, calls, last } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3),
+    env: { ...LAUNCHED, ...BEGAN } })
   expect(last()).toContain('idle')
   await until(clock, 0, 4, 10)
   await turn($, 't1')
@@ -1315,8 +1317,41 @@ test('a value hansa would refuse: that one is not sent, a good one beside it is'
   expect(calls.logs).toEqual([])
 })
 
-test('a session the launcher started: nothing sent, whatever the page says', async ($, on) => {
-  const { calls } = began(on, { provider: 'claude', model: 'sonnet', effort: 'high' }, LAUNCHED)
+test('a session the launcher started with what the page held then: the page\'s changes go out from the next turn',
+  async ($, on) => {
+    // hansa up's launcher hands over what hansa coordinator does (plugin.py: launch_plan, started_env)
+    const { calls, write } = began(on, { provider: 'claude', model: 'opus', effort: 'max' }, LAUNCHED)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    await request($, 't1', 0) // the page as at the start: nothing sent
+    await request($, 't1', 1, { model: 'claude-sonnet-5-5', effort: 'low' }) // the person's /model and /effort hold
+    write({ provider: 'claude', model: 'sonnet', effort: 'high' })
+    await $.turn.start({ text: 'work', turnId: 't2' })
+    await request($, 't2', 0)
+    write({ provider: 'claude-sonnet', model: '', effort: 'high' }) // another subscription on the same login
+    await $.turn.start({ text: 'work', turnId: 't3' })
+    await request($, 't3', 0)
+    expect(out(calls)).toEqual([AS_MADE, ['claude-sonnet-5-5', 'low'], ['sonnet', 'high'], ['sonnet', 'high']])
+  })
+
+test('a session the launcher started on no provider of the page\'s login: the effort goes out, never the model',
+  async ($, on) => {
+    // no subscription on the page is the session's login: the launcher hands over no provider
+    const { calls, write } = began(on, { provider: 'zhipu', model: '', effort: 'max' },
+      { ...LAUNCHED, HANSA_MOD_PROVIDER: NONE, HANSA_MOD_PAGE_PROVIDER: 'zhipu', HANSA_MOD_PAGE_MODEL: 'glm-5' })
+    write({ provider: 'zhipu', model: 'glm-5.1', effort: 'low' })
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    await request($, 't1', 0)
+    write({ provider: 'claude', model: 'sonnet', effort: 'low' })
+    await $.turn.start({ text: 'work', turnId: 't2' })
+    await request($, 't2', 0)
+    expect(out(calls)).toEqual([['claude-opus-5-5', 'low'], ['claude-opus-5-5', 'low']])
+  })
+
+test('a session an older launcher started (no "page at the start" handed over): nothing sent', async ($, on) => {
+  const { calls, write } = began(on, { provider: 'claude', model: 'opus', effort: 'max' },
+    { ...LAUNCHED, HANSA_MOD_PROVIDER: NONE, HANSA_MOD_MODEL: NONE, HANSA_MOD_PAGE_PROVIDER: NONE,
+      HANSA_MOD_PAGE_MODEL: NONE, HANSA_MOD_PAGE_EFFORT: NONE })
+  write({ provider: 'claude', model: 'sonnet', effort: 'high' })
   await $.turn.start({ text: 'work', turnId: 't1' })
   await request($, 't1', 0)
   expect(out(calls)).toEqual([AS_MADE])

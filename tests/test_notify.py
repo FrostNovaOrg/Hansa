@@ -2489,8 +2489,97 @@ class NotifyTest(DeskCase):
                                            [], mod=True), "")
         line = self.page_line()
         self.assertIn("do not reach the coordinator's session: it was started outside hansa coordinator, from a "
-                      "recorded command, which hansa up runs as it is, after a restart too", line)
+                      "recorded command, and hansa up's launcher did not start it with the coordinator's mod", line)
+        # an older launcher's session (the mod, but no record of what the page held): out of reach until a start
+        self.assertIn("The model and effort reach it once hansa up starts it again (Claude Code 2.1.306 or later) or "
+                      "hansa coordinator starts it; the compaction while working, once hansa coordinator starts it.", line)
+        self.assertNotIn("runs as it is, after a restart too", line)
         self.assertIn(line, " ".join(" ".join(self.status_lines()).split()))
+
+    def launch_with_mod(self, *words, login="own-claude"):
+        """hansa up's launcher (hansa notify-launch) in this process, on a Claude Code new enough for the mod, for a
+        session on the login in the test's folder `login`, catching the claude it would become: (argv, env)."""
+        started = {}
+        with root_above(self.tmp), \
+                unittest.mock.patch("os.execvpe", lambda prog, argv, e: started.update(argv=argv, env=e)), \
+                unittest.mock.patch.dict(os.environ, {"HANSA_CLAUDE": str(self.versioned_claude("2.1.306")),
+                                                      "CLAUDE_CONFIG_DIR": str(self.tmp / login)}), \
+                unittest.mock.patch("hansa.notify.start", lambda *x, **k: None), \
+                contextlib.redirect_stderr(io.StringIO()):
+            main(["--desk", str(self.desk.root), "notify-launch", "claude", *words])
+        return started["argv"], started["env"]
+
+    def own_login(self, coordinator: dict) -> None:
+        """Providers on the session's login (own-claude in the test's folder), as the page saves them: own and own-b,
+        two subscriptions on it, beside the desk's claude, on ~/.claude; and the coordinator's settings as given."""
+        s = self.desk.settings()
+        login = str(self.tmp / "own-claude")
+        s["providers"]["own"] = {"kind": "subscription", "model": "opus", "effort": "", "config_dir": login}
+        s["providers"]["own-b"] = {"kind": "subscription", "model": "sonnet", "effort": "", "config_dir": login}
+        s["coordinator"] = coordinator
+        self.assertEqual(self.desk.save_settings(s), [])
+
+    def test_a_session_hansa_up_started_gets_the_pages_coordinator_model_and_effort_from_its_next_turn(self):
+        self.own_login({"provider": "own", "model": "", "effort": "max"})
+        argv, env = self.launch_with_mod("--name", "desk b")
+        # the page's model (its provider is the session's login) and effort, ahead of the recorded words
+        self.assertEqual(argv[argv.index("--name") - 4:argv.index("--name")], ["--model", "opus", "--effort", "max"])
+        self.assertEqual((env["HANSA_MOD_PROVIDER"], env["HANSA_MOD_PAGE_PROVIDER"], env["HANSA_MOD_PAGE_MODEL"],
+                          env["HANSA_MOD_PAGE_EFFORT"], env["HANSA_MOD_LINE_ONLY"]), ("own", "own", "opus", "max", "1"))
+        # the page not changed since: nothing is sent
+        r = plugin.reach(self.desk.settings(), plugin.status(self.desk))
+        self.assertEqual((r["session"], r["model"], r["effort"]), ("launched", "same", "same"))
+        self.assertEqual(self.page_line(), "the page's coordinator settings are as at the session's start (opus on "
+                                           "own, effort max): the mod sends nothing.")
+        self.assertIn("compaction when idle, at the desk's idle_at, and the page's coordinator effort (and its model, on "
+                      "the session's own login) from the next turn after the page changes them", " ".join(self.status_lines()))
+        # model and effort changed on the page: from the next turn, as in hansa coordinator's session
+        answer = self.page_save(lambda s: s["coordinator"].update(model="sonnet", effort="high"))
+        self.assertEqual({k: answer["coordinator_reach"][k] for k in ("session", "model", "effort", "moved")},
+                         {"session": "launched", "model": "turn", "effort": "turn", "moved": True})
+        line = self.page_line()
+        self.assertIn("its model sonnet applies from the session's next turn", line)
+        self.assertIn("its effort high applies from the session's next turn", line)
+        self.assertIn(line, " ".join(self.hansa("explain").split()))
+        # another subscription on the session's login: the model from the next turn too
+        answer = self.page_save(lambda s: s["coordinator"].update(provider="own-b", model="", effort="high"))
+        self.assertEqual((answer["coordinator_reach"]["session"], answer["coordinator_reach"]["model"]),
+                         ("launched", "turn"))
+        # a subscription on another login: its model waits for hansa coordinator, the effort still goes out
+        answer = self.page_save(lambda s: s["coordinator"].update(provider="claude", model="", effort="low"))
+        self.assertEqual({k: answer["coordinator_reach"][k] for k in ("session", "model", "model_why", "effort")},
+                         {"session": "launched", "model": "start", "model_why": "login", "effort": "turn"})
+        line = self.page_line()
+        self.assertIn("its provider claude and model opus apply once hansa coordinator starts the session on claude "
+                      "(claude is another endpoint or login than the session's own, which it got at its start)", line)
+        self.assertIn("its effort low applies from the session's next turn", line)
+        self.assertNotIn("wait for the coordinator's next start", line)
+        # a page model that is not a name hansa accepts: not sent (as hansa coordinator's session)
+        s = self.desk.settings()
+        s["coordinator"] = {"provider": "own", "model": "-x", "effort": "max"}
+        r = plugin.reach(s, plugin.status(self.desk))
+        self.assertEqual((r["session"], r["model"], r["model_why"]), ("launched", "start", "value"))
+        self.assertIn("its provider and model apply once hansa coordinator starts the session (the mod would not send "
+                      "them)", plugin.page_line(s, plugin.status(self.desk)))
+
+    def test_a_session_hansa_up_started_on_another_login_than_the_pages_provider_gets_the_effort_only(self):
+        # the page's provider (claude, on ~/.claude) is not on the session's login, and no subscription on it is
+        argv, env = self.launch_with_mod("--name", "desk b", login="elsewhere")
+        self.assertNotIn("--model", argv)
+        self.assertEqual(argv[argv.index("--name") - 2:argv.index("--name")], ["--effort", "max"])
+        self.assertNotIn("HANSA_MOD_PROVIDER", env)  # so the mod never sends a model
+        self.assertEqual((env["HANSA_MOD_PAGE_PROVIDER"], env["HANSA_MOD_PAGE_MODEL"]), ("claude", "opus"))
+        r = plugin.reach(self.desk.settings(), plugin.status(self.desk))
+        self.assertEqual((r["session"], r["model"], r["effort"], r["started"]),
+                         ("launched", "same", "same", {"provider": "", "model": "", "effort": "max"}))
+        self.assertIn("the session started on its default model on its own login, effort max", self.page_line())
+        answer = self.page_save(lambda s: s["coordinator"].update(model="sonnet", effort="high"))
+        self.assertEqual({k: answer["coordinator_reach"][k] for k in ("session", "model", "model_why", "effort")},
+                         {"session": "launched", "model": "start", "model_why": "login", "effort": "turn"})
+        line = self.page_line()
+        self.assertIn("its provider claude and model sonnet apply once hansa coordinator starts the session on claude",
+                      line)
+        self.assertIn("its effort high applies from the session's next turn", line)
 
     def test_a_coordinator_provider_the_session_cannot_run_on_waits_for_the_next_start(self):
         # a Codex provider is not one a Claude Code session runs on: the mod sends nothing, so its model waits, even

@@ -3769,8 +3769,10 @@ class CoordinatorUpTest(unittest.TestCase):
         for words in ("hansa notify off", "edits to it are lost", "not started by `hansa coordinator`",
                       "scout, reviewer, operator", "the coordinator's mod", "make a task"):
             self.assertIn(words, header)
-        # the line is the one part of the mod a session hansa up starts has (the launcher's copy)
-        self.assertIn("but for hansa's status line when `hansa up` started it", " ".join(header.split()))
+        # the parts of the mod a session hansa up starts has (the launcher's copy): the line, idle compaction and the
+        # page's coordinator model and effort
+        self.assertIn("but for hansa's status line, compaction when idle and the page's coordinator model and effort "
+                      "when `hansa up` started it", " ".join(header.split()))
         self.assertTrue(header.endswith(
             "\n>\n> This card is for the session that coordinates that desk: the one hansa posts its notices to. "
             "Any other session started in this folder or below it, such as a worker a script starts or a session "
@@ -4743,14 +4745,19 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertEqual(ran, [(me, sock, {"wait": False})])
         rules = cli.launch_rules(self.desk, str(self.tmp))
         settings = json.dumps({"hooks": cli.turn_hooks(self.desk, os.getpid())})
-        # the claude this desk uses (HANSA_CLAUDE's), under the name the words give it
-        self.assertEqual(started, {"prog": os.environ["HANSA_CLAUDE"], "argv": ["claude", "--messaging-socket-path", sock, "--name",
+        # the claude this desk uses (HANSA_CLAUDE's), under the name the words give it; the page's coordinator model
+        # (its provider is the subscription on this session's login, ~/.claude) and effort ahead of the recorded words,
+        # which name neither
+        self.assertEqual(started, {"prog": os.environ["HANSA_CLAUDE"], "argv": ["claude", "--messaging-socket-path", sock,
+                                                              "--model", "opus", "--effort", "max", "--name",
                                                               "desk b", "--continue", "--disallowedTools", *rules,
                                                               "--settings", settings]})
         rec = up.read_coordinator(self.desk)
         self.assertEqual((rec["kind"], rec["argv"], rec["folder"], rec["session"], rec["launch_rules"],
-                          rec["launch_settings"]),
-                         ("notify", ["claude", "--name", "desk b"], os.getcwd(), me, rules, settings))
+                          rec["launch_settings"], rec["launch_words"]),
+                         ("notify", ["claude", "--name", "desk b"], os.getcwd(), me, rules, settings,
+                          ["--model", "opus", "--effort", "max"]))
+        self.assertNotIn("launch_start", rec)  # no mod (no version said): nothing was handed to one
         self.assertNotIn("notify-launch", self.say("help"))  # not listed
 
     def test_the_launchers_stop_and_stopfailure_hooks_record_how_each_turn_ends(self):
@@ -4795,10 +4802,15 @@ class CoordinatorUpTest(unittest.TestCase):
         env = {k: v for k, v in self.launched["env"].items() if k.startswith("HANSA_MOD")}
         # the line, and the desk's own settings file, where the mod reads idle_at, as hansa coordinator gives it (not
         # an outer session's); no window for the daily clear, not even an outer session's
+        # and, as hansa coordinator hands it, what the session started with (the words' own --effort, the page's
+        # --model on the session's login) and what the page held then, for the page's model and effort
         self.assertEqual(env, {"HANSA_MOD_SUMMARY": str(self.desk.root / "statusline.json"),
                                "HANSA_MOD_DESK": "/".join(self.desk.root.parts[-2:]), "HANSA_MOD_LANGUAGE": "en",
                                "HANSA_MOD_EFFORT": "high", "HANSA_MOD_LINE_ONLY": "1",
-                               "HANSA_MOD_SETTINGS": str(self.desk.settings_path)})
+                               "HANSA_MOD_SETTINGS": str(self.desk.settings_path),
+                               "HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "opus",
+                               "HANSA_MOD_PAGE_PROVIDER": "claude", "HANSA_MOD_PAGE_MODEL": "opus",
+                               "HANSA_MOD_PAGE_EFFORT": "max"})
         self.assertNotIn("did not", self.launched["said"])
         # the record says the mod was given, and hansa status says what the session has
         self.assertIs(up.read_coordinator(self.desk)["mod"], True)
@@ -4845,6 +4857,80 @@ class CoordinatorUpTest(unittest.TestCase):
         said, rec, _ = self.notify_on(["claude"], folder)  # in another session: no mod
         self.assertNotIn("mod", rec)
         self.assertIn("recorded with hansa notify on", plugin.status_line(plugin.status(self.desk)))
+
+    def test_the_launcher_puts_the_pages_model_and_effort_only_where_the_recorded_words_name_none(self):
+        from hansa import up
+        mod = (unittest.mock.patch.object(plugin, "home", return_value=self.tmp / "mod"),
+               unittest.mock.patch.object(plugin, "folder_problem", return_value=""))
+        with mod[0], mod[1]:
+            # the recorded words' own --model and --effort: hansa puts neither ahead, so the session starts on them
+            words = self.launch("claude", "--model", "sonnet", "--effort=low", "--name", "desk b", version="2.1.306")
+        self.assertEqual(words[words.index("--plugin-dir") + 2:][:5],
+                         ["--messaging-socket-path", str(self.tmp / "c.sock"), "--model", "sonnet", "--effort=low"])
+        self.assertEqual(words.count("--model"), 1)
+        env = self.launched["env"]
+        self.assertEqual((env["HANSA_MOD_MODEL"], env["HANSA_MOD_EFFORT"], env["HANSA_MOD_PAGE_MODEL"],
+                          env["HANSA_MOD_PAGE_EFFORT"]), ("sonnet", "low", "opus", "max"))
+        rec = up.read_coordinator(self.desk)
+        self.assertNotIn("launch_words", rec)
+        self.assertEqual(rec["launch_start"], {"provider": "claude", "model": "sonnet", "effort": "low",
+                                               "page_provider": "claude", "page_model": "opus", "page_effort": "max"})
+        # the page as at the start: the session keeps what it started with; a later change from the next turn
+        r = plugin.reach(self.desk.settings(), plugin.status(self.desk))
+        self.assertEqual((r["session"], r["model"], r["effort"]), ("launched", "same", "same"))
+        s = self.desk.settings()
+        s["coordinator"]["effort"] = "high"
+        r = plugin.reach(s, plugin.status(self.desk))
+        self.assertEqual((r["session"], r["model"], r["effort"]), ("launched", "same", "turn"))
+        # the model alone named: the page's effort goes ahead; a blank page effort adds nothing
+        with mod[0], mod[1]:
+            words = self.launch("claude", "--model=sonnet", "--name", "desk b", version="2.1.306")
+        self.assertEqual(up.read_coordinator(self.desk)["launch_words"], ["--effort", "max"])
+        s = self.desk.settings()
+        s["coordinator"]["effort"] = ""
+        self.assertEqual(self.desk.save_settings(s), [])
+        with mod[0], mod[1]:
+            words = self.launch("claude", "--name", "desk b", version="2.1.306")
+        self.assertNotIn("--effort", words)
+        self.assertEqual(up.read_coordinator(self.desk)["launch_words"], ["--model", "opus"])
+        self.assertEqual(self.launched["env"]["HANSA_MOD_EFFORT"], "")
+        # words after -- are not the command's options
+        with mod[0], mod[1]:
+            words = self.launch("claude", "--name", "desk b", "--", "--model x", version="2.1.306")
+        self.assertEqual(up.read_coordinator(self.desk)["launch_words"], ["--model", "opus"])
+
+    def test_notify_on_in_a_launched_session_leaves_out_the_pages_words_and_keeps_what_it_started_with(self):
+        from hansa import up
+        folder = str(self.own_folder())
+        me = {"pid": os.getpid(), "start": hansa.run.proc_start(os.getpid())}
+        # the mod's copies in a folder of the test's own, for the launch and for hansa notify on, which leaves the copy
+        # out of what it records
+        for patch in (unittest.mock.patch.object(plugin, "home", return_value=self.tmp / "mod"),
+                      unittest.mock.patch.object(plugin, "folder_problem", return_value="")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        first = self.launch("claude", "--name", "desk b", "--model", "opus", version="2.1.306")
+        self.assertEqual(first[first.index("--name") - 2:first.index("--name")], ["--effort", "max"])
+        began = up.read_coordinator(self.desk)["launch_start"]
+        # hansa notify on in that session reads its live command line, which holds the words hansa put ahead
+        said, rec, _ = self.notify_on(first, folder, me)
+        self.assertEqual(rec["argv"], ["claude", "--name", "desk b", "--model", "opus"])  # the recorded command's own
+        self.assertEqual((rec["launch_words"], rec["launch_start"], rec["mod"]), (["--effort", "max"], began, True))
+        plan = up.restart_plan(self.desk, rec)
+        self.assertNotIn("--effort", plan["cmd"])
+        # once more, after the page changed: still the recorded command, never the page's value of that day
+        s = self.desk.settings()
+        s["coordinator"]["effort"] = "low"
+        self.assertEqual(self.desk.save_settings(s), [])
+        said, rec, _ = self.notify_on(first, folder, me)
+        self.assertEqual(rec["argv"], ["claude", "--name", "desk b", "--model", "opus"])
+        self.assertEqual(plugin.reach(self.desk.settings(), plugin.status(self.desk))["effort"], "turn")
+        # in another session: none of it
+        said, rec, _ = self.notify_on(["claude", "--effort", "max"], folder)
+        self.assertEqual(rec["argv"], ["claude", "--effort", "max"])
+        self.assertNotIn("launch_words", rec)
+        self.assertNotIn("launch_start", rec)
+        self.assertEqual(plugin.reach(self.desk.settings(), plugin.status(self.desk))["session"], "recorded")
 
     def test_a_session_started_recorded_again_and_started_again_carries_one_copy_of_the_hooks(self):
         from hansa import up
@@ -16814,7 +16900,9 @@ class PageLanguageTest(unittest.TestCase):
     const run = code => vm.runInContext(code, ctx);
     await run('show("cost")');
     console.log(JSON.stringify({ahead:run('T.mcQueuedAhead({id:"t123", lane:"b"})'), soon:run("T.mcQueuedSoon"),
-      outside:run("T.modOutside"), launched:run("T.modLaunched"), cost:ids["#tab-cost"].textContent,
+      outside:run("T.modOutside"), launched:run("T.modLaunched"), launchedPage:run("T.modLaunchedPage"),
+      launchedShown:run('modLine({kind:"notify", mod:true, page_provider:"claude", page_model:"opus", page_effort:"max"}, "")'),
+      olderShown:run('modLine({kind:"notify", mod:true}, "")'), cost:ids["#tab-cost"].textContent,
       texts:run(`Object.values(T).filter(v => typeof v === "string").concat([
         T.releaseChecked(2, 1), T.waitReasons.after_lane({lane:"a", base:"main", repo:"repo"}),
         T.waitReasons.after({dependencies:[{task:"t1", latest:"t1", held:true, state:"elsewhere"}]}),
@@ -16844,6 +16932,13 @@ class PageLanguageTest(unittest.TestCase):
         with self.subTest(key="modLaunched"):
             for word in ("hansa up", "状态行", "空闲压缩阈值", "没有每日清空"):
                 self.assertIn(word, shown["launched"])
+            self.assertEqual(shown["olderShown"], shown["launched"])  # an older launcher handed the mod no page values
+        with self.subTest(key="modLaunchedPage"):
+            # as plugin.status_line: the page's effort, and its model on the session's own login, from the next turn
+            for word in ("hansa up", "状态行", "空闲压缩阈值", "思考强度和模型", "会话自己登录下的服务商", "从下一轮起生效",
+                         "没有每日清空"):
+                self.assertIn(word, shown["launchedPage"])
+            self.assertEqual(shown["launchedShown"], shown["launchedPage"])
         with self.subTest(key="coordinatorUncounted"):
             self.assertIn("另一用户", shown["cost"])
             self.assertNotIn("以  身份", shown["cost"])

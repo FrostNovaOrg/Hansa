@@ -456,6 +456,19 @@ def without_settings(words: list, settings) -> list:
     return out
 
 
+def without_inserted(words: list, inserted) -> list:
+    """claude's words without the page's --model and --effort hansa up's launcher put ahead of the recorded words
+    (cli.cmd_notify_launch: plugin.launch_plan's, recorded as launch_words): the first run of exactly those words,
+    before --. What a session the launcher started is recorded with when it runs hansa notify on, as
+    without_settings: else the page's value of that day would become the recorded command's own for good."""
+    if not isinstance(inserted, list) or not inserted or not all(isinstance(w, str) for w in inserted):
+        return words
+    end = words.index("--") if "--" in words else len(words)
+    n = len(inserted)
+    at = next((i for i in range(end - n + 1) if words[i:i + n] == inserted), None)
+    return words if at is None else words[:at] + words[at + n:]
+
+
 def notify_replay_words(desk: Desk, words: list, folder: str) -> list:
     """Keep a notify start stable across launches: the launcher makes a fresh mod copy, and repeated
     single-value allow pairs of the same spelling grant the same permission."""
@@ -979,7 +992,8 @@ def record_coordinator(desk: Desk, clear: str, words: list) -> str:
 
 
 def record_session(desk: Desk, sess: dict, argv: list = None, folder: str = None, rules: list = None,
-                   settings: str = None, sid: str = "", entrypoint: str = "", mod: bool = False) -> str:
+                   settings: str = None, sid: str = "", entrypoint: str = "", mod: bool = False,
+                   inserted: list = None, began: dict = None) -> str:
     """How a session hansa did not start began, for hansa up: its claude's replay arguments and folder, read from
     its process unless given (notify-launch gives its own), tmux, and the launch settings of this command's
     environment, which it has from the session. rules: the deny rules notify-launch starts it with (launch_rules),
@@ -988,11 +1002,15 @@ def record_session(desk: Desk, sess: dict, argv: list = None, folder: str = None
     session's id, as Claude Code gives it to a command run in the session (hansa notify on); else the conversation
     is the one its words pick. entrypoint: the session's CLAUDE_CODE_ENTRYPOINT (hansa notify on), kept when given:
     "claude-desktop" for the Claude desktop app (in_desktop). mod: notify-launch gave it the coordinator's mod (its
-    line and idle compaction: plugin.status_line), kept as "mod": true. '' when recorded, else why not."""
+    line and idle compaction: plugin.status_line), kept as "mod": true. inserted: the page's --model and --effort
+    notify-launch put ahead of the recorded words (plugin.launch_plan), kept as launch_words and left out of its
+    arguments (without_inserted); began: what the session started with and what the page held then, which
+    notify-launch handed the mod (plugin.STARTED_WITH, PAGE_AT_START), kept as launch_start for plugin.status.
+    '' when recorded, else why not."""
     argv = proc_args(sess["pid"]) if argv is None else argv
     folder = proc_cwd(sess["pid"]) if folder is None else folder
     words = notify_replay_words(desk, argv[1:], folder) if argv and folder else []
-    words = without_settings(without_rules(unpicked(words), rules or []), settings)
+    words = without_inserted(without_settings(without_rules(unpicked(words), rules or []), settings), inserted)
     env = start_env(desk, os.environ)
     conv = conversation_of(desk, sid, transcript_of(os.environ, sid)) if CONVERSATION_ID.fullmatch(sid or "") else \
         conversation_of(desk, picked(argv[1:]) if argv else UNKNOWN)
@@ -1000,7 +1018,9 @@ def record_session(desk: Desk, sess: dict, argv: list = None, folder: str = None
            "folder": folder, "tmux": record_tmux(), "env": env, "session": sess,
            **({"launch_rules": rules} if rules is not None else {}),
            **({"launch_settings": settings, "turn_hooks": True} if isinstance(settings, str) else {}),
-           **({"entrypoint": entrypoint} if entrypoint else {}), **({"mod": True} if mod else {}), **conv}
+           **({"entrypoint": entrypoint} if entrypoint else {}), **({"mod": True} if mod else {}),
+           **({"launch_words": inserted} if inserted else {}),
+           **({"launch_start": began} if isinstance(began, dict) and began else {}), **conv}
     if not argv:
         return _keep(desk, rec, "the arguments of its claude process cannot be read", unread=True)
     if not folder or not os.path.isdir(folder):
@@ -1127,9 +1147,14 @@ def notify_on_line(desk: Desk, card: bool | None = None) -> str:
     rules = rec.get("launch_rules") if rec.get("kind") == "notify" and notify.same(rec.get("session"), sess) \
         and isinstance(rec.get("launch_rules"), list) else None
     settings = rec.get("launch_settings") if rules is not None and isinstance(rec.get("launch_settings"), str) else None
+    # the page's --model and --effort it put ahead of the recorded words, left out again, and what the session
+    # started with and what the page held then, which it handed the mod
+    inserted = rec.get("launch_words") if rules is not None and isinstance(rec.get("launch_words"), list) else None
+    began = rec.get("launch_start") if rules is not None and isinstance(rec.get("launch_start"), dict) else None
     why = record_session(desk, sess, rules=rules, settings=settings, sid=session_value("CLAUDE_CODE_SESSION_ID"),
                          entrypoint=session_value("CLAUDE_CODE_ENTRYPOINT"),
-                         mod=rules is not None and rec.get("mod") is True)  # and the mod it gave it
+                         mod=rules is not None and rec.get("mod") is True,  # and the mod it gave it
+                         inserted=inserted, began=began)
     rec = read_coordinator(desk)
     kept = rec.get("kind") == "notify" and notify.same(rec.get("session"), sess)
     desktop = in_desktop(rec) and notify.same(rec.get("session"), sess)
@@ -1343,9 +1368,9 @@ def copy_text(desk: Desk, path: Path) -> str:
               f"> hansa wrote this file for the desk at {desk.root}. It rewrites it when the card changes and removes "
               "it with `hansa notify off`, so edits to it are lost.\n>\n"
               "> This session was not started by `hansa coordinator`, so the helpers the card names (scout, "
-              "reviewer, operator) and the coordinator's mod are not in it, but for hansa's status line when `hansa up` "
-              "started it: where the card says to ask a helper, "
-              "make a task.\n>\n"
+              "reviewer, operator) and the coordinator's mod are not in it, but for hansa's status line, compaction "
+              "when idle and the page's coordinator model and effort when `hansa up` started it: where the card says "
+              "to ask a helper, make a task.\n>\n"
               + copy_rules(desk) +
               "> This card is for the session that coordinates that desk: the one hansa posts its notices to. "
               "Any other session started in this folder or below it, such as a worker a script starts or a session "

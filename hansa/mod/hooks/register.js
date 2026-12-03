@@ -12,8 +12,9 @@
 // change on the page holds from the next decision; absent, or out of the page's range, it is its default. It writes no
 // file of its own, keeps nothing in $.store, and never repeats what a read of the file said.
 //
-// The coordinator's model and effort: hansa coordinator also gives it what the session started with, the coordinator
-// provider's name (HANSA_MOD_PROVIDER), the model (HANSA_MOD_MODEL) and the effort (HANSA_MOD_EFFORT, '' for none,
+// The coordinator's model and effort: hansa coordinator (and hansa up's launcher, below) also gives it what the session
+// started with, the coordinator provider's name (HANSA_MOD_PROVIDER), the model (HANSA_MOD_MODEL) and the effort
+// (HANSA_MOD_EFFORT, '' for none,
 // which the line shows), and what the page held for the coordinator then, before the person's own --model and
 // --effort: the provider (HANSA_MOD_PAGE_PROVIDER), the model (HANSA_MOD_PAGE_MODEL, its provider's when the page left
 // it blank) and the effort (HANSA_MOD_PAGE_EFFORT, '' for none). When a turn of the main conversation starts it reads
@@ -55,8 +56,9 @@
 //
 // The launcher's session: with HANSA_MOD_LINE_ONLY=1 (a session hansa up starts through hansa notify-launch, which
 // gives it HANSA_MOD_SETTINGS as hansa coordinator does) it pins the line and compacts when idle at idle_at, as above,
-// and never clears daily, even with a window in its environment; nor does it hold the desk's helpers to subagents, nor
-// send the page's model or effort (the page's coordinator settings did not start that session).
+// and never clears daily, even with a window in its environment; nor does it hold the desk's helpers to subagents. It
+// sends the page's model and effort as above, from what the launcher handed over: HANSA_MOD_PROVIDER is a subscription
+// on the session's own login, none when no provider on the page is one (then it sends the effort and never a model).
 
 const IDLE_MS = 60_000 // shorter than the prompt cache's lifetime
 const MINUTE_MS = 60_000
@@ -164,10 +166,9 @@ function oneLogin(providers, a, b) {
 
 // What the main loop's requests of the turn starting now are to carry, from the desk's settings file as it is now and
 // what the page held when the session started: { model, effort } each only when the page's differs from that and can be
-// sent, and page, the page's model as hansa would take it; {} when the file cannot be read, in the launcher's session,
-// or when the start did not hand over what the page held
+// sent, and page, the page's model as hansa would take it; {} when the file cannot be read, or when the start did not
+// hand over what the page held (the launcher's session as hansa coordinator's: an older launcher handed over none)
 async function wanted($) {
-  if (await $.env.get('HANSA_MOD_LINE_ONLY') === '1') return {}
   let x
   try {
     const path = await $.env.get('HANSA_MOD_SETTINGS')

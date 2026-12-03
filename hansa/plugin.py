@@ -39,9 +39,14 @@ a turn ends; missing or older than two minutes, the line says hansa serve is not
 line comes with the mod whenever it loads (MOD_NEEDS is the line's floor too). A session hansa up starts through its
 launcher (`hansa notify-launch`) gets a copy of the mod with HANSA_MOD_LINE_ONLY=1 and HANSA_MOD_SETTINGS, prepared
 only on a Claude Code of MOD_NEEDS or later: the line, and idle compaction at idle_at read as above; no daily clear
-(the mod gives none with HANSA_MOD_LINE_ONLY) and no --autocompact (hansa up starts the recorded command as it was);
-its deny rules and turn hooks are as before. Its record keeps "mod": true, so status_line says what it has. Below it,
-the launcher's start says it did not load the mod, as hansa coordinator's does (mod_lines).
+(the mod gives none with HANSA_MOD_LINE_ONLY), no helper guard and no --autocompact; its deny rules and turn hooks are as
+before. The page's coordinator model and effort reach it by hansa coordinator's rule (launch_plan): at the start the
+launcher puts the page's --effort, and its --model when the page's provider is a subscription on the session's own
+login, ahead of the recorded words that name none (with or without the mod), and hands the mod started_env, with that
+login's subscription as the provider, so the mod sends the page's changes from the next turn (the model only on that
+login). Its record keeps "mod": true, so status_line says what it has, the words hansa put ahead (launch_words, which
+hansa notify on leaves out of what it records again) and what the mod was handed (launch_start, for reach). Below
+MOD_NEEDS, the launcher's start says it did not load the mod, as hansa coordinator's does (mod_lines).
 
 Where things are kept:
     plugin-XXXXXX/   the copy --plugin-dir loads (home), made new at each start in a folder hansa creates, readable and
@@ -61,10 +66,11 @@ Where things are kept:
 
 Of a running session, status and the page say only what those records hold, and nothing of what Claude Code or the
 mod make of it; the thresholds, as the desk's settings. When the page's coordinator settings reach the session
-(reach, page_line; the page's note after a save) is worked out from start.json as the mod would decide it: from the
-next turn, at the next start, or, for a session hansa up starts from a recorded command, never (only idle_at reaches
-that one); the working threshold always waits for the next start. hansa cannot see what the mod sent: the status line
-shows the model and effort each request went out with.
+(reach, page_line; the page's note after a save) is worked out from start.json, or for a session hansa up's launcher
+started from what its record keeps (launch_start), as the mod would decide it: from the next turn, or at the next
+start; for a session recorded with hansa notify on that the launcher did not start with the mod, or an older launcher
+did, not while it runs. The working threshold always waits for the next start by hansa coordinator. hansa cannot see what
+the mod sent: the status line shows the model and effort each request went out with.
 """
 from __future__ import annotations
 
@@ -401,11 +407,16 @@ def status(desk: Desk) -> dict | None:
     at that start (loaded), and why not; the --autocompact options of its command line, quoted ('' when none); its
     daily clear (_clear); and what it started with (STARTED_WITH) and what the page held then (PAGE_AT_START). None for what that start's record does not tell (none, an earlier start's, or one that does
     not hold it); None in all before a coordinator was started. A notify record names another session: only its
-    kind is returned, and whether hansa up's launcher gave it the mod (mod), so neither the earlier coordinator's start
-    nor its clears describe it."""
+    kind is returned, whether hansa up's launcher gave it the mod (mod), and, when it did, what the session started
+    with and what the page held then, as the launcher recorded them (launch_start: none from an older launcher), so
+    neither the earlier coordinator's start nor its clears describe it."""
     rec = up.read_coordinator(desk)
     if rec.get("kind") == "notify":
-        return {"kind": "notify", "mod": rec.get("mod") is True}
+        out = {"kind": "notify", "mod": rec.get("mod") is True}
+        began = rec.get("launch_start") if isinstance(rec.get("launch_start"), dict) else {}
+        if out["mod"] and began:
+            out.update({k: _started(k, began.get(k)) if k in began else None for k in (*STARTED_WITH, *PAGE_AT_START)})
+        return out
     who = _read(desk.state_dir / "coordinator.json")
     start = who.get("at") if isinstance(who, dict) else None
     if not _number(start):
@@ -453,10 +464,14 @@ def status_line(st: dict) -> str:
     """The line on the coordinator's session, in hansa status and on the page: what hansa did at its start, and
     nothing else."""
     if st.get("kind") == "notify" and st.get("mod"):
-        # hansa up started it through its launcher, with the mod's line and idle compaction
+        # hansa up started it through its launcher, with the mod's line and idle compaction, and, from a launcher
+        # that recorded what the page held then, the page's coordinator model and effort (reach)
+        page = (", and the page's coordinator effort (and its model, on the session's own login) from the next turn "
+                "after the page changes them"
+                if st.get("page_provider") and st.get("page_model") and st.get("page_effort") is not None else "")
         return ("the coordinator's session, which hansa up started, works as it is; nothing needs doing. It was "
-                "started outside hansa coordinator, through hansa up's launcher, which gave it hansa's status line "
-                "and the coordinator's mod's compaction when idle, at the desk's idle_at; it has no daily clear. To "
+                "started outside hansa coordinator, through hansa up's launcher, which gave it hansa's status line, "
+                f"the coordinator's mod's compaction when idle, at the desk's idle_at{page}; it has no daily clear. To "
                 "have one, start the session with hansa coordinator --clear-daily.")
     if st.get("kind") == "notify":
         # A plain fact, not a fault: it reads first that nothing needs doing (a principal took it for one).
@@ -520,39 +535,97 @@ def _login(p: dict):
     return c if isinstance(c, str) else None
 
 
+def page_coordinator(s: dict) -> dict:
+    """The page's coordinator provider (None when it is not a string), model (its provider's when the page left it
+    blank; '' for none) and effort ('' for none), in the settings s, as reach and launch_plan read them; own: the
+    provider's entry ({} for none); given: the page's own model, before its provider's fills a blank one."""
+    co = s.get("coordinator") if isinstance(s.get("coordinator"), dict) else {}
+    provider = co.get("provider") if isinstance(co.get("provider"), str) else None
+    own = provider_entry(s, provider) if provider is not None else None
+    own = own if isinstance(own, dict) else {}
+    return {"provider": provider, "model": co.get("model") or own.get("model") or "", "effort": co.get("effort") or "",
+            "own": own, "given": co.get("model")}
+
+
+def _login_path(config_dir: str) -> str:
+    """The folder of a Claude Code login: config_dir, or ~/.claude for '' (desk.claude_home), resolved."""
+    return os.path.realpath(os.path.expanduser(config_dir or "~/.claude"))
+
+
+def launch_plan(desk: Desk, words: list, config_dir: str = "") -> dict:
+    """What hansa up's launcher (cli.cmd_notify_launch) takes from the page's coordinator settings for a session it
+    starts from a recorded command, by hansa coordinator's rule: hansa's words (words: inserted), put ahead of the
+    recorded words, so a --model or --effort of their own still wins (Claude Code takes the last one given): the
+    page's --effort when it holds a level, and its --model only when its provider is a subscription on the session's
+    own login (config_dir: the session's CLAUDE_CONFIG_DIR, '' for the default ~/.claude), each only where the
+    recorded words (before --) name none; provider: the subscription on that login the mod is told the session runs
+    on (the page's when it is one, else the first such; '' for none: then the mod sends no model); started: the
+    provider, model and effort the session starts with ('' each for none); page: what the page holds now
+    (PAGE_AT_START's provider, model and effort). Never raises: settings it cannot read add nothing."""
+    out = {"inserted": [], "provider": "", "page": {},
+           "started": {"provider": "", "model": given_model(words), "effort": given_effort(words)}}
+    try:
+        s = desk.settings()
+        page = page_coordinator(s)
+        own_words = words[:words.index("--")] if "--" in words else words
+        login = _login_path(config_dir)
+
+        def on_login(name) -> bool:
+            p = provider_entry(s, name) if isinstance(name, str) and NAME.match(name) else None
+            return (isinstance(p, dict) and p.get("kind") == "subscription" and _login(p) is not None
+                    and _login_path(_login(p)) == login)
+        names = [n for n in (s.get("providers") if isinstance(s.get("providers"), dict) else {}) if isinstance(n, str)]
+        provider = page["provider"] if on_login(page["provider"]) else next((n for n in names if on_login(n)), "")
+        inserted = []
+        if provider and provider == page["provider"] and model_name_ok(page["model"]) and \
+                (not page["given"] or model_name_ok(page["given"])) and not given_model(own_words):
+            inserted += ["--model", page["model"]]
+        if page["effort"] in EFFORTS[1:] and not given_effort(own_words):
+            inserted += ["--effort", page["effort"]]
+        return {"inserted": inserted, "provider": provider,
+                "page": {"provider": page["provider"], "model": page["model"], "effort": page["effort"]},
+                "started": {"provider": provider, "model": given_model(inserted + own_words),
+                            "effort": given_effort(inserted + own_words)}}
+    except Exception:  # noqa: BLE001 - the session starts on its recorded words alone
+        return out
+
+
 def reach(s: dict, st: dict | None) -> dict:
     """When the page's coordinator settings in s reach the coordinator's session st (status()), as the mod decides it
     at each turn (hooks/register.js: wanted), from what start.json recorded: hansa cannot see what the mod sent.
     session: 'mod' (hansa coordinator started it with the mod and recorded what the page held then), 'start' (hansa
-    coordinator started it without the mod, or its record does not hold what the page held), 'recorded' (hansa up
-    started it from its recorded command: the page's coordinator model, provider, effort and working threshold never
-    reach it) or 'none' (no start recorded). For 'mod', model and effort: 'turn' (the mod sends the page's from the
-    session's next turn), 'same' (the page holds what it held at the start: the mod sends nothing, so the session is on
-    what it started with) or 'start' (a provider on another endpoint or login, a cleared effort, or a value the mod
-    would not send: it waits for the next start); else None. provider, model (its provider's when the page left it
+    coordinator started it without the mod, or its record does not hold what the page held), 'launched' (hansa up's
+    launcher started it from its recorded command with the mod and recorded what the page held then: as 'mod', but
+    the working threshold does not reach it, and a provider on another endpoint or login reaches it only once hansa
+    coordinator starts it), 'recorded' (a session recorded with hansa notify on that hansa up's launcher did not start
+    with the mod, or an older launcher did: the page's coordinator model, provider, effort and working threshold do not
+    reach it while it runs) or 'none' (no start recorded). For 'mod' and 'launched', model and effort: 'turn' (the mod
+    sends the page's from the session's next turn), 'same' (the page holds what it held at the start: the mod sends
+    nothing, so the session is on what it started with) or 'start' (a provider on another endpoint or login, a cleared
+    effort, or a value the mod would not send: it waits for the next start); else None. provider, model (its provider's when the page left it
     blank) and effort: the page's now; at_start: what the page held at the start, started: what the session started
     with, each {provider, model, effort} or None."""
-    co = s.get("coordinator") if isinstance(s.get("coordinator"), dict) else {}
-    provider, effort = co.get("provider"), co.get("effort") or ""
-    own = provider_entry(s, provider) if isinstance(provider, str) else None
-    own = own if isinstance(own, dict) else {}
-    model = co.get("model") or own.get("model") or ""
+    page = page_coordinator(s)
+    provider, model, effort, own = page["provider"], page["model"], page["effort"], page["own"]
     out = {"session": "none", "model": None, "effort": None, "provider": provider, "page_model": model,
            "page_effort": effort, "at_start": None, "started": None}
     if not st:
         return out
-    if st.get("kind") == "notify":
-        return {**out, "session": "recorded"}
     at = {k: st.get(f"page_{k}") for k in STARTED_WITH}
+    whole = bool(at["provider"]) and bool(at["model"]) and at["effort"] is not None
+    if st.get("kind") == "notify":
+        # hansa up's launcher started it with the mod and handed over what the page held then: as hansa coordinator's
+        if not st.get("mod") or not whole:
+            return {**out, "session": "recorded"}  # without the mod, or from an older launcher: the mod sends nothing
     started = {k: st.get(k) for k in STARTED_WITH}
     out["started"] = started if all(isinstance(v, str) for v in started.values()) else None
-    if st.get("loaded") is not True or not at["provider"] or not at["model"] or at["effort"] is None:
+    if st.get("kind") != "notify" and (st.get("loaded") is not True or not whole):
         return {**out, "session": "start"}  # without what the page held, the mod sends nothing
-    out.update(session="mod", at_start=at)
+    out.update(session="launched" if st.get("kind") == "notify" else "mod", at_start=at)
     out["effort"] = "same" if effort == at["effort"] else "turn" if effort in EFFORTS[1:] else "start"
     session = started["provider"]
     sendable = (isinstance(provider, str) and bool(NAME.match(provider)) and own.get("kind") in ("subscription", "compatible")
-                and model_name_ok(model) and (not co.get("model") or model_name_ok(co["model"])))
+                and model_name_ok(model) and (not page["given"] or model_name_ok(page["given"])))
     if (provider, model) == (at["provider"], at["model"]):
         out["model"] = "same"
     elif sendable and isinstance(session, str) and session and (provider == session or _one_login(s, session, provider)):
@@ -583,16 +656,20 @@ def page_line(s: dict, st: dict | None) -> str:
                 "recorded, so they apply when it is started with hansa coordinator.")
     if r["session"] == "recorded":
         return ("the page's coordinator model, provider and effort and its compaction while working do not reach the "
-                "coordinator's session: it was started outside hansa coordinator, from a recorded command, which hansa "
-                "up runs as it is, after a restart too. They apply once it is started with hansa coordinator.")
+                "coordinator's session: it was started outside hansa coordinator, from a recorded command, and hansa "
+                "up's launcher did not start it with the coordinator's mod. The model and effort reach it once hansa up "
+                f"starts it again (Claude Code {'.'.join(map(str, MOD_NEEDS))} or later) or hansa coordinator starts "
+                "it; the compaction while working, once hansa coordinator starts it.")
     now_ = _said(r["provider"], r["page_model"], r["page_effort"])
     if r["session"] == "start":
         why = ("hansa did not load the coordinator's mod at its start" if st.get("loaded") is not True
                else "the start's record does not hold what the page held then")
         return f"the page's coordinator settings ({now_}) apply at the coordinator's next start: {why}."
     at, started = r["at_start"], r["started"] or {}
+    launched = r["session"] == "launched"  # hansa up's launcher started it: its provider is a subscription on its login
     was = _said(at["provider"], at["model"], at["effort"])
-    on = (f"; the session started on {_said(started.get('provider'), started.get('model'), started.get('effort'))}"
+    began = started.get("provider") or ("its own login" if launched else "")
+    on = (f"; the session started on {_said(began, started.get('model'), started.get('effort'))}"
           if r["started"] and (started.get("model"), started.get("effort")) != (at["model"], at["effort"]) else "")
     if r["model"] == r["effort"] == "same":
         return (f"the page's coordinator settings are as at the session's start ({was}): the mod sends nothing"
@@ -600,10 +677,18 @@ def page_line(s: dict, st: dict | None) -> str:
     parts = []
     if r["model"] == "turn":
         parts.append(f"its model {r['page_model']} applies from the session's next turn")
+    elif r["model"] == "start" and r.get("model_why") == "login" and launched:
+        # hansa up's launcher gives the page's model only on the session's own login, at a restart too
+        parts.append(f"its provider {r['provider']} and model {r['page_model']} apply once hansa coordinator starts "
+                     f"the session on {r['provider']} ({r['provider']} is another endpoint or login than the "
+                     "session's own, which it got at its start)")
     elif r["model"] == "start" and r.get("model_why") == "login":
         parts.append(f"its provider {r['provider']} and model {r['page_model']} wait for the coordinator's next start "
                      f"({r['provider']} is another endpoint or login than {started.get('provider') or 'the session'}'s, "
                      "which the session got at its start)")
+    elif r["model"] == "start" and launched:
+        parts.append("its provider and model apply once hansa coordinator starts the session (the mod would not send "
+                     "them)")
     elif r["model"] == "start":
         parts.append("its provider and model wait for the coordinator's next start (the mod would not send them)")
     if r["effort"] == "turn":
@@ -707,8 +792,9 @@ def given_model(words: list) -> str:
 
 
 def started_env(provider: str, model: str, page: dict | None = None) -> dict:
-    """What hansa coordinator hands the mod, beside HANSA_MOD_SETTINGS, of what the session started with: the
-    coordinator provider's name and the model (the last --model of the command line; the effort it started with is
+    """What hansa coordinator (and hansa up's launcher, from launch_plan) hands the mod, beside HANSA_MOD_SETTINGS, of
+    what the session started with: the coordinator provider's name (the launcher's: a subscription on the session's
+    login) and the model (the last --model of the command line; the effort it started with is
     line_env's HANSA_MOD_EFFORT); and page, what the page held for the coordinator then (PAGE_AT_START: its provider,
     model and effort, before the caller's own --model and --effort). The mod sends the page's coordinator model or
     effort on the main loop's requests, from the next turn on, only once the page differs from what it held then
@@ -728,8 +814,8 @@ def started_env(provider: str, model: str, page: dict | None = None) -> dict:
 def line_env(desk: Desk, effort: str, language, only: bool = False) -> dict:
     """What a start hands the mod for its line, in the environment: the summary's path, the desk's name and the
     alert language (the desk's settings', read by the desk's owner) until the summary has them, the effort the start
-    gave; only, the launcher's start: the line and idle compaction, nothing else of the mod (its caller hands the
-    settings file)."""
+    gave; only, the launcher's start: no daily clear and no helper guard (its caller hands the settings file, and
+    started_env for the page's model and effort)."""
     from . import alert
     return {"HANSA_MOD_SUMMARY": str(summary_path(desk)), "HANSA_MOD_DESK": alert.desk_name(desk),
             "HANSA_MOD_LANGUAGE": "zh" if language == "zh" else "en", "HANSA_MOD_EFFORT": effort,

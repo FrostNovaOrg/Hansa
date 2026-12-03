@@ -50,7 +50,7 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 - to change the coordinator's status line: `hansa/plugin.py::summary`, `hansa/mod/hooks/register.js::lineText`
 - to change idle compaction or the daily clear: `hansa/mod/hooks/register.js::decide`, `hansa/plugin.py::parse_window`
 - to change what `hansa status` and the page say of the mod and clear: `hansa/plugin.py::status_line`, `hansa/plugin.py::clear_line`
-- to change when the page's coordinator model and effort reach a running session, or what hansa says of it: `hansa/mod/hooks/register.js::wanted`, `hansa/plugin.py::started_env`, `hansa/plugin.py::reach`
+- to change when the page's model and effort reach the coordinator, what hansa says: `hansa/mod/hooks/register.js::wanted`, `hansa/plugin.py::started_env`, `hansa/plugin.py::reach`, `hansa/plugin.py::launch_plan`
 - to change the card copy a session outside the desk reads: `hansa/up.py::place_card`, `hansa/up.py::card_check`
 - to change the menu's words: `hansa/menu.py::run`, `hansa/menu.py::WORDS`
 - to change what `hansa doctor` checks: `hansa/doctor.py::check`, `hansa/doctor.py::text`

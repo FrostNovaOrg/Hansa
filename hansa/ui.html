@@ -683,6 +683,7 @@ const T = ZH ? {
   modUnknown:"Hansa 是否加载了协调员的 mod：不知道", modOptions:"命令行里的 --autocompact 选项：", notKnown:"不知道",
   modOutside:"用 hansa notify on 记录的协调员会话照常工作，无需处理。它不是用 hansa coordinator 启动的，所以没有协调员的 mod（会话空闲时由它压缩上下文）和每日清空，页面上的压缩设置也管不到它。想要这些，就用 hansa coordinator 启动协调员会话。",
   modLaunched:"由 hansa up 启动的协调员会话照常工作，无需处理。它不是用 hansa coordinator 启动的，而是经 hansa up 的启动器启动；启动器给了它 Hansa 的状态行，以及协调员 mod 的空闲压缩（按工作台的空闲压缩阈值），但没有每日清空。想要每日清空，就用 hansa coordinator --clear-daily 启动协调员会话。",
+  modLaunchedPage:"由 hansa up 启动的协调员会话照常工作，无需处理。它不是用 hansa coordinator 启动的，而是经 hansa up 的启动器启动；启动器给了它 Hansa 的状态行、协调员 mod 的空闲压缩（按工作台的空闲压缩阈值），以及网页上协调员的思考强度和模型（模型只限会话自己登录下的服务商）：网页改了以后，从下一轮起生效；但没有每日清空。想要每日清空，就用 hansa coordinator --clear-daily 启动协调员会话。",
   clearUnknown:"每日清空：不知道", clearNone:"没有每日清空，因为协调员启动时没带 --clear-daily",
   clearNoMod:(w, why) => `没有每日清空 ${w}，因为 Hansa 没有加载协调员的 mod（${why}）`,
   clearRoot:w => `每日清空 ${w}：上次清空不知道（root 在这个工作台上的会话，Hansa 不记录它的清空）`,
@@ -717,14 +718,17 @@ const T = ZH ? {
   savedProviders:"服务商设置用于工作智能体、核验者的新运行。协调员的会话保留启动时的地址、密钥和登录，到下次启动为止。",
   savedRest:"休息分钟数用于下次开始的休息，已有休息的结束时间不变。",
   savedSecurity:"禁读规则用于工作智能体、核验者和协调员的下次启动；正在运行的进程保留原有访问权限。",
-  savedCoordinator:"协调员的设置在协调员下次启动时生效；如果会话是用 hansa coordinator 启动的，有的从下一轮或下一个助手起就生效：hansa status 会说明是哪些。",
-  savedCoordRecorded:"协调员的会话不是用 hansa coordinator 启动的，而是按记录的命令启动；hansa up 照原样运行那条命令，重启后也一样：协调员的模型、服务商、思考强度和工作中压缩阈值对它不起作用。用 hansa coordinator 启动后才生效。",
+  savedCoordinator:"协调员的设置在协调员下次启动时生效；如果会话是用 hansa coordinator 或 hansa up 启动的，有的从下一轮或下一个助手起就生效：hansa status 会说明是哪些。",
+  savedCoordRecorded:"协调员的会话不是用 hansa coordinator 启动的，而是按记录的命令启动，hansa up 的启动器也没有带着 Hansa 的 mod 启动它：协调员的模型、服务商和思考强度对正在运行的它不起作用。等 hansa up 再次启动它（Claude Code 2.1.306 或更新），或用 hansa coordinator 启动它后才生效。",
+  savedWorkingRecorded:"工作中压缩阈值对按记录的命令启动的会话不起作用（hansa up 的启动器不传它）：用 hansa coordinator 启动后才生效。",
   savedCoordNone:"还没有记录过协调员的启动：协调员的模型、服务商和思考强度在你用 hansa coordinator 启动它时生效。",
   savedCoordNoMod:"协调员的模型、服务商和思考强度在协调员下次启动时生效：正在运行的会话启动时没有加载 hansa 的 mod，或者没有记下当时网页上的设置。",
   savedModelTurn:"协调员的模型从会话的下一轮起生效。",
   savedModelSame:"协调员的模型又回到会话启动时网页上的设置：从下一轮起，会话用它启动时的模型。",
   savedModelLogin:"协调员新服务商的地址或登录和会话用的不一样：服务商和模型在协调员下次启动时生效。",
   savedModelValue:"协调员的服务商和模型在协调员下次启动时生效。",
+  savedModelLoginLaunched:"协调员新服务商的地址或登录和会话用的不一样：hansa up 的启动器不会把它们交给这个会话，重启后也一样。服务商和模型要等你用 hansa coordinator 在这个服务商上启动会话后才生效。",
+  savedModelValueLaunched:"Hansa 的 mod 不会发送协调员的这个服务商和模型：用 hansa coordinator 启动会话后才生效。",
   savedEffortTurn:"协调员的思考强度从会话的下一轮起生效。",
   savedEffortSame:"协调员的思考强度又回到会话启动时网页上的设置：从下一轮起，会话用它启动时的思考强度。",
   savedEffortCleared:"清空的思考强度在协调员下次启动时生效。",
@@ -958,14 +962,17 @@ const T = ZH ? {
   savedProviders:"Provider settings apply to new runs of workers and verifiers. The coordinator's session keeps the address, key and login it started with until its next start.",
   savedRest:"Rest minutes apply when the next rest begins; existing rest end times stay the same.",
   savedSecurity:"Not-read rules apply at the next worker, verifier or coordinator start; running processes keep their existing access.",
-  savedCoordinator:"Coordinator settings apply at the coordinator's next start, and some sooner (from its next turn or next helper) in a session hansa coordinator started: hansa status says which.",
-  savedCoordRecorded:"The coordinator's session was started outside hansa coordinator, from a recorded command that hansa up runs as it is, after a restart too: the coordinator's model, provider and effort and the working compaction threshold do not reach it. They apply once you start it with hansa coordinator.",
+  savedCoordinator:"Coordinator settings apply at the coordinator's next start, and some sooner (from its next turn or next helper) in a session hansa coordinator or hansa up started: hansa status says which.",
+  savedCoordRecorded:"The coordinator's session was started outside hansa coordinator, from a recorded command, and hansa up's launcher did not start it with hansa's mod: the coordinator's model, provider and effort do not reach it while it runs. They reach it once hansa up starts it again (Claude Code 2.1.306 or later) or you start it with hansa coordinator.",
+  savedWorkingRecorded:"The working compaction threshold does not reach a session started from a recorded command (hansa up's launcher does not pass it): it applies once you start the session with hansa coordinator.",
   savedCoordNone:"No start of the coordinator is recorded: its model, provider and effort apply when you start it with hansa coordinator.",
   savedCoordNoMod:"The coordinator's model, provider and effort apply at its next start: the running session was started without hansa's mod, or without a record of what the page held then.",
   savedModelTurn:"The coordinator's model applies from the session's next turn.",
   savedModelSame:"The coordinator's model is back to what the page held at the session's start: from its next turn the session is on the model it started with.",
   savedModelLogin:"The coordinator's new provider is another address or login than the session's: the provider and model apply at the coordinator's next start.",
   savedModelValue:"The coordinator's provider and model apply at its next start.",
+  savedModelLoginLaunched:"The coordinator's new provider is another address or login than the session's: hansa up's launcher does not give it to this session, after a restart either. The provider and model apply once you start the session with hansa coordinator on that provider.",
+  savedModelValueLaunched:"hansa's mod would not send the coordinator's provider and model: they apply once you start the session with hansa coordinator.",
   savedEffortTurn:"The coordinator's effort applies from the session's next turn.",
   savedEffortSame:"The coordinator's effort is back to what the page held at the session's start: from its next turn the session is on the effort it started with.",
   savedEffortCleared:"A cleared effort applies at the coordinator's next start.",
@@ -2193,7 +2200,7 @@ function eventRow(e) {
 function modLine(m, line) {
   if (!m) return "";
   if (!ZH) return line;
-  if (m.kind === "notify") return m.mod ? T.modLaunched : T.modOutside;
+  if (m.kind === "notify") return !m.mod ? T.modOutside : m.page_provider && m.page_model && m.page_effort != null ? T.modLaunchedPage : T.modLaunched;
   return T.modStarted(m.started) + (m.loaded === null ? T.modUnknown : m.loaded ? T.modOn : T.modOff(fieldText(m, "why") || T.notKnown))
     + "；" + T.modOptions + (m.autocompact === null ? T.notKnown : m.autocompact || T.none);
 }
@@ -3060,18 +3067,22 @@ function coordinatorSavedNotes(c, r) {
   if (!r) return [c.model || c.effort ? T.savedCoordinator : null, c.working ? T.savedWorking : null,
     c.helpers ? T.savedHelpersAbsent : null];
   const model = c.model || (c.providers && r.moved), out = [];
+  // a session hansa up's launcher started from a recorded command with hansa's mod: its model and effort as a session
+  // hansa coordinator started; its working threshold and helpers as any session from a recorded command
+  const launched = r.session === "launched", recorded = launched || r.session === "recorded";
   if (r.session === "recorded") {
-    if (model || c.effort || c.working) out.push(T.savedCoordRecorded);
-  } else if (r.session !== "mod") {
+    if (model || c.effort) out.push(T.savedCoordRecorded);
+  } else if (r.session !== "mod" && !launched) {
     if (model || c.effort) out.push(r.session === "none" ? T.savedCoordNone : T.savedCoordNoMod);
   } else {
-    if (model) out.push({turn:T.savedModelTurn, same:T.savedModelSame}[r.model] || (r.model_why === "login" ? T.savedModelLogin : T.savedModelValue));
+    if (model) out.push({turn:T.savedModelTurn, same:T.savedModelSame}[r.model] || (r.model_why === "login"
+      ? (launched ? T.savedModelLoginLaunched : T.savedModelLogin) : launched ? T.savedModelValueLaunched : T.savedModelValue));
     if (c.effort) out.push({turn:T.savedEffortTurn, same:T.savedEffortSame}[r.effort] || T.savedEffortCleared);
     if ((model && r.model !== "start") || (c.effort && r.effort !== "start")) out.push(T.savedStatusLine);
   }
-  if (c.working && r.session !== "recorded") out.push(T.savedWorking);
+  if (c.working) out.push(recorded ? T.savedWorkingRecorded : T.savedWorking);
   // a session from a recorded command: a restart by hansa up reruns that command, so the helpers wait for hansa coordinator
-  if (c.helpers) out.push(r.session === "recorded" ? T.savedHelpersRecorded : r.helpers === "behind" ? T.savedHelpersBehind(r.why || "")
+  if (c.helpers) out.push(recorded ? T.savedHelpersRecorded : r.helpers === "behind" ? T.savedHelpersBehind(r.why || "")
     : r.helpers === "absent" ? T.savedHelpersAbsent : T.savedHelpersCurrent);
   return out;
 }
