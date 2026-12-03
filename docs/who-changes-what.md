@@ -30,10 +30,14 @@ next start); the helpers' model and effort from the next helper it starts, once
 a save has rewritten their definitions in the desk's `.claude/agents/` (when it
 could not, `hansa status` says why, and they wait for the next start); the
 compaction threshold while working at the next start, and the idle one at the
-mod's next decision. A session started outside `hansa coordinator`, from a
-command `hansa up` runs as recorded, gets none of the coordinator's model,
-provider, effort or working threshold, after a restart either; only the idle
-threshold reaches it, when `hansa up` gave it the mod. `hansa status` and
+mod's next decision. A session `hansa up` starts from a recorded command
+starts with the page's effort, and its model when the page's provider is a
+subscription on the session's own login, wherever the command names none of its
+own, and gets their changes from the next turn as above; when `hansa up` gave
+it the mod, the idle threshold reaches it too. The working threshold, and a
+provider on another login or endpoint, never reach it. A session recorded
+with `hansa notify on` but started some other way gets none of these until
+`hansa up` or `hansa coordinator` starts it. `hansa status` and
 `hansa explain` say which applies to the desk's session now
 ([Compaction](desk.md#compaction), [Models](models.md)).
 The page also shows what goes on, and asks the principal about each release
