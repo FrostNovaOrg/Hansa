@@ -971,18 +971,15 @@ class SrtOutputTest(unittest.TestCase):
                         tmp.mkdir()
                         own.mkdir()
                         return str(self.srt), "unused", str(tmp), str(own)
-                    env = {**self.env, "OUTPUT_READY": str(folder / "ready")}
                     with unittest.mock.patch.object(run_checks, "branch_holds", return_value=""), \
                             unittest.mock.patch.object(run_checks, "ready_worktree"), \
                             unittest.mock.patch.object(run_checks, "git", return_value="a" * 40) as git, \
                             unittest.mock.patch("hansa.run_worktrees.git", git), \
                             unittest.mock.patch.object(run_checks, "wgit", return_value="b" * 40), \
-                            unittest.mock.patch.object(run_checks, "merge_lane", return_value="a"), \
                             unittest.mock.patch.object(run_checks, "in_srt", sandbox), \
                             unittest.mock.patch.object(run_checks, "in_sandbox", side_effect=lambda d, ln, cmd: cmd), \
                             unittest.mock.patch.object(run_checks, "expected_git_line", return_value=(wt / ".git").read_text().strip()), \
-                            unittest.mock.patch.object(run_checks, "run_mark", return_value="burst"), \
-                            unittest.mock.patch.object(run_checks, "base_env", return_value=env):
+                            unittest.mock.patch.object(run_checks, "run_mark", return_value="burst"):
                         # The call site names the worktree after its lane.
                         desk.worktrees_dir = folder / "worktrees"
                         desk.worktrees_dir.mkdir()

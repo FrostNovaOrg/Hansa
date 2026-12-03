@@ -825,8 +825,29 @@ class DeskCase(unittest.TestCase):
         self.assertTrue(not run.alive(proc.child_pid) or run._state(proc.child_pid) == "Z",
                         "the process's child is still running")
 
+    @contextlib.contextmanager
+    def serve_write_faults(self, before_write):
+        """Intercept the writers where serve looks them up. Each table chooses which writes run out of space."""
+        from hansa import (desk, disk, release, rests, run, run_checks, run_processes, run_records,
+                           run_results, run_sandbox, run_workers, run_worktrees)
+
+        def watched(module, name, write):
+            def attempt(path, data, *args, **kwargs):
+                before_write(module, name, Path(path), data)
+                return write(path, data, *args, **kwargs)
+            return attempt
+
+        with contextlib.ExitStack() as faults:
+            for module in (desk, disk, release, rests, run, run_checks, run_processes, run_records,
+                           run_results, run_sandbox, run_workers, run_worktrees):
+                for name in ("write_json", "write_bytes", "write_text"):
+                    if hasattr(module, name):
+                        writer = watched(module, name, getattr(module, name))
+                        faults.enter_context(unittest.mock.patch.object(module, name, writer))
+            yield
+
     def unrecordable_start(self, kind, recovering, persistent, restart=False):
-        from hansa import release, rests, run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees
+        from hansa import release, run, run_checks, run_processes, run_workers
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
         folder.mkdir()
@@ -835,6 +856,8 @@ class DeskCase(unittest.TestCase):
         self.desk = init_desk(folder / "desk", str(repo), "a")
         s = self.desk.settings()
         s["lanes"]["a"].update(check="sleep 60", merge_check="sleep 60", release="sleep 60")
+        if kind == "follow-up":
+            s["providers"]["claude"]["config_dir"] = str(folder / "login")
         if kind == "release fixed":
             s["lanes"]["a"]["release"] = ""
             s["lanes"]["a"]["targets"] = {"cut": {"command": "sleep 60", "fixed": True}}
@@ -851,6 +874,16 @@ class DeskCase(unittest.TestCase):
             run.write_try(self.desk, "a", {"phase": "queued"})
         else:
             tid = self.desk.new_task("A start-record fixture", lane="a", kind="verify" if kind == "verification" else "work")
+            if kind == "follow-up":
+                session = str(uuid.uuid4())
+                p = s["providers"]["claude"]
+                parent = self.desk.new_task("Earlier conversation", state="done", lane="a", provider="claude",
+                                            session_id=session, model_asked=p["model"])
+                home = run.config_home(self.desk, "claude", p)
+                record = home / "projects" / "fixture" / f"{session}.jsonl"
+                record.parent.mkdir(parents=True, exist_ok=True)
+                record.write_text(json.dumps({"uuid": "earlier-row"}) + "\n")
+                self.desk.update(tid, parent=parent, start_from=sh_out("git", "rev-parse", "HEAD", cwd=repo))
             if kind == "merge check":
                 head = sh_out("git", "rev-parse", "HEAD", cwd=repo)
                 sh("git", "branch", f"task/{tid}", head, cwd=repo)
@@ -863,7 +896,7 @@ class DeskCase(unittest.TestCase):
                                  provider="claude", pid=None, launch=token, started=now(), check_started=now(),
                                  check_command="sleep 60", worktree=str(wt))
         marker, procs = folder / "child.pid", []
-        popen, write = subprocess.Popen, write_json
+        popen = subprocess.Popen
         if recovering:
             procs.append(self.start_record_group(token, marker, popen))
         launches = []
@@ -883,46 +916,35 @@ class DeskCase(unittest.TestCase):
             procs.append(p)
             return p
         full = []
+        saved_worker_commands = []
 
-        def save(path, data):
+        def before_write(module, name, path, data):
+            if module is run_workers and name == "write_text" and path.name == run.RESUME_ARGV:
+                saved_worker_commands.append(path)
+            if kind == "follow-up" and module is run_workers and name == "write_json" and path.name == run.FORKED_ROWS:
+                raise OSError(errno.ENOSPC, "forked rows disk full")
             rows = data if isinstance(data, list) else [data]
-            records_pid = procs and any(isinstance(x, dict) and
-                                       (x.get("pid") == procs[0].pid or
-                                        (x.get("merge_check") or {}).get("pid") == procs[0].pid) for x in rows)
+            records_pid = name == "write_json" and procs and any(
+                isinstance(x, dict) and (x.get("pid") == procs[0].pid or
+                                         (x.get("merge_check") or {}).get("pid") == procs[0].pid) for x in rows)
             if records_pid or (persistent and full):
-                full.append(str(path))
-                raise OSError(errno.ENOSPC, "start record disk full")
-            return write(path, data)
+                full.append((module, name, path))
+                raise OSError(errno.ENOSPC, "start record disk full" if name == "write_json" else "disk still full")
 
         def tick():
             try:
                 d.tick()
             except OSError as e:
                 self.assertEqual(e.errno, errno.ENOSPC)
-        saved_worker_commands = []
+        event = self.desk.event
+
+        def record_event(*args, **kwargs):
+            if persistent and full:
+                raise OSError(errno.ENOSPC, "disk still full")
+            return event(*args, **kwargs)
+
         with unittest.mock.patch.object(subprocess, "Popen", side_effect=launch):
-            with contextlib.ExitStack() as faults:
-                for module in (hansa.desk, run, run_checks, run_processes, run_results, run_sandbox, run_workers, run_worktrees, release, rests):
-                    faults.enter_context(unittest.mock.patch.object(module, "write_json", side_effect=save))
-                for module in (hansa.desk, run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees, release):
-                    for name in ("write_bytes", "write_text"):
-                        if hasattr(module, name):
-                            original = getattr(module, name)
-
-                            def other_write(*args, _write=original, _module=module, **kwargs):
-                                if _module is run_workers and Path(args[0]).name == run.RESUME_ARGV:
-                                    saved_worker_commands.append(args[0])
-                                if persistent and full:
-                                    raise OSError(errno.ENOSPC, "disk still full")
-                                return _write(*args, **kwargs)
-                            faults.enter_context(unittest.mock.patch.object(module, name, side_effect=other_write))
-                event = self.desk.event
-
-                def record_event(*args, **kwargs):
-                    if persistent and full:
-                        raise OSError(errno.ENOSPC, "disk still full")
-                    return event(*args, **kwargs)
-                faults.enter_context(unittest.mock.patch.object(self.desk, "event", side_effect=record_event))
+            with self.serve_write_faults(before_write), unittest.mock.patch.object(self.desk, "event", record_event):
                 tick()
                 if not full:  # the tick looked for what an earlier start left (lookup_failing) before it recorded one
                     skip_where_processes_refused(self, self.desk)
@@ -930,11 +952,22 @@ class DeskCase(unittest.TestCase):
                                        release.get(self.desk, rid) if rid else run.read_try(self.desk, "a")))
                 if kind in ("worker", "verification") and not recovering:
                     self.assertEqual(saved_worker_commands, [self.desk.raw_dir(tid) / run.RESUME_ARGV])
+                if kind == "follow-up":
+                    self.assertFalse((self.desk.tasks_dir / tid / run.FORKED_ROWS).exists())
+                    self.assertIn("forked rows disk full", self.desk.meta(tid)["conversation"]["new"])
+                    self.assertNotIn("--resume", launches[0])
+                    self.assertNotIn("--fork-session", launches[0])
+                if kind == "try":
+                    self.assertEqual(full[0], (run_checks, "write_json", run.try_file(self.desk, "a")))
                 self.assertEqual(len(procs), 1)
                 proc = procs[0]
                 self.assert_start_record_group_stopped(proc)
                 if persistent:
+                    heartbeat = self.desk.state_dir / "heartbeat"
+                    before = heartbeat.read_bytes()
                     tick()  # another full-disk round cannot start it again either
+                    self.assertIn((run_processes, "write_json", heartbeat), full)
+                    self.assertEqual(heartbeat.read_bytes(), before)
                 if restart:
                     self.desk = Desk(self.desk.root)  # serve restarted while the failure was still only in memory
                     d = Dispatcher(self.desk)
@@ -1042,20 +1075,14 @@ class DeskCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def serve_full_disk(self, *, only=None):
-        from hansa import desk, disk, release, rests, run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees
         attempted = []
 
-        def refuse(module, writer):
-            def full_disk(path, *args, **kwargs):
+        def refuse(module, writer, path, data):
+            if only is None or only == (module, writer):
                 attempted.append((module, writer, path))
                 raise OSError(errno.ENOSPC, "disk full")
-            return full_disk
 
-        with contextlib.ExitStack() as full:
-            for obj in (desk, disk, release, rests, run, run_checks, run_processes, run_records, run_results, run_sandbox, run_workers, run_worktrees):
-                for name in ("write_json", "write_bytes", "write_text"):
-                    if hasattr(obj, name) and (only is None or only == (obj, name)):
-                        full.enter_context(unittest.mock.patch.object(obj, name, side_effect=refuse(obj, name)))
+        with self.serve_write_faults(refuse), contextlib.ExitStack() as full:
             if only is None:
                 full.enter_context(unittest.mock.patch.object(self.desk, "event", side_effect=OSError(errno.ENOSPC, "disk full")))
             yield attempted

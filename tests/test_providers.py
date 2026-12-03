@@ -491,6 +491,9 @@ class ProviderTest(DeskCase):
                 with self.subTest(kind=kind, persistent=persistent):
                     self.unrecordable_start(kind, False, persistent)
 
+    def test_a_follow_up_with_unrecordable_rows_starts_fresh_before_its_pid_record_fails(self):
+        self.unrecordable_start("follow-up", False, False)
+
     def test_a_failed_recovery_record_stops_each_process_group_and_never_restarts_it(self):
         for kind in ("worker", "verification", "check", "merge check", "release", "release fixed"):
             for persistent in (False, True):
