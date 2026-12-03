@@ -23,6 +23,13 @@ Upgrading needs a few things done:
   ([Codex](docs/codex.md#desks-set-up-the-old-way), [the desk guide](docs/desk.md#starting-the-server-and-the-coordinator-again)).
 - A coordinator's session started before the upgrade keeps its old permission rules until `hansa coordinator`
   starts it again.
+- A recorded command (one recorded with `hansa notify on`) that names no `--model` or `--effort` of its own now
+  starts, when `hansa up` starts it, on the page's coordinator effort, and its model when the page's provider is a
+  subscription on the session's own login, instead of Claude Code's default. To keep the old start, name `--model`
+  and `--effort` in the command the session is started with and record it again with `hansa notify on`
+  ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
+- A session `hansa up` started before the upgrade gets none of the page's coordinator model and effort until
+  `hansa up` starts it again.
 - Each start of `hansa coordinator` rewrites the allow rules in the desk's `.claude/settings.json` to hansa's own,
   keeping the earlier file in `.hansa/`; keep your own rules in `.claude/settings.local.json`.
 - A lane whose setup writes or deletes a folder named `.claude`, `.codex` or `.agents` in the worktree is now
@@ -162,6 +169,9 @@ Upgrading needs a few things done:
   Tasks tie to goals.
   `hansa goal show` lists each goal's checks, verdicts, merges, releases and what is missing.
   `hansa cost --by goal` shows each goal's cost. See [goals and decisions](docs/tasks.md#goals-and-product-decisions).
+- The code that runs workers, until now one file, `hansa/run.py`, is split by purpose into modules beside it, with
+  no change of behaviour; `hansa.run` still offers every name it did. The [project map](docs/map/README.md) has a
+  card for each.
 
 ### The sandbox
 
@@ -480,6 +490,17 @@ Upgrading needs a few things done:
 - Saving settings refuses a bad coordinator model and an idle compaction threshold at or above the working one.
 - A desk whose settings.json holds `null` for the coordinator's model or the helpers' model can save settings
   again: `null` counts as not set, like an empty value.
+- **The coordinator's model and effort, changed on the page, reach the running session from its next turn**,
+  without a restart: the effort always (a cleared effort waits for the next start), the model when the page's
+  provider is the session's own or a subscription on the same login. A `--model` or `--effort` given at the start
+  holds until the page changes. A provider on another endpoint or login, and **Compact while working at**, still
+  wait for the next start
+  ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
+- The page's note after a save, `hansa status` and `hansa explain` say, for the coordinator's model, provider and
+  effort, the helpers' model and effort and **Compact while working at**, when each reaches the desk's coordinator
+  session: from its next turn, at its next helper, at its next start, or only once `hansa up` or
+  `hansa coordinator` starts it again. The three agree for each kind of session
+  ([Settings on the web page](docs/desk.md#settings-on-the-web-page)).
 - Settings save errors use the page's field labels and selected language.
 - Push addresses show the recognized service while typing. Bare Bark keys need at least eight characters;
   Bark and ntfy refuse each other's official addresses and name the service to choose.
@@ -563,7 +584,10 @@ Upgrading needs a few things done:
   Checks remove known keys before cutting text to 200 characters.
 - On the page (**Settings, Coordinator**) the coordinator's helpers (scout, reviewer, operator) can have a model
   of their own, such as a cheaper one; left empty, they run on the coordinator's model as before.
-  Beside it, the principal can set the helpers' effort; empty keeps each helper's own.
+  Beside it, the principal can set the helpers' effort; empty keeps each helper's own. A change applies to the
+  next helper the running coordinator starts; when the save cannot rewrite the helper definitions, the note after
+  it, `hansa status` and `hansa explain` say that the new values wait for the next start, and why
+  ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
 - Usage limits requeue work and rest the provider until its reported reset, or a configured rest.
   Desks sharing a login share usage and credit rests; confirming a top-up clears shared credit rests.
 - Connection failures hold the provider until a check answers, then resume tasks from safe saved
@@ -629,6 +653,14 @@ Upgrading needs a few things done:
 - `hansa up` starts a coordinator on a desk that never had one, including with tasks added from a shell.
   It resumes the coordinator's own conversation by session id, or starts a new one when none remains, and says which;
   older records still continue the folder's latest conversation until its id is recorded.
+- A session `hansa up` starts from a recorded command (one recorded with `hansa notify on`) gets the page's
+  coordinator model and effort by the rule `hansa coordinator`'s session follows. At its start, the page's
+  `--effort`, and its `--model` when the page's provider is a subscription on the session's own login, go ahead of
+  the recorded words that name none of their own, so a recorded `--model` or `--effort` still wins at the start;
+  from then on the page's changes apply from the next turn. A provider on another login or an API endpoint is not
+  sent: it applies once `hansa coordinator` starts the session on it. `hansa notify on` run inside such a session
+  leaves the words the start added out of the record
+  ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
 - For a coordinator session in the Claude desktop app, `hansa up` replaces the tmux restart attempt with a message
   naming the app and telling you to reopen the session there.
 - When the coordinator fails to start, `hansa up` reports its last output and the command to run by hand;
