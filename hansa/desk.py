@@ -3907,6 +3907,7 @@ class Desk:
         # may be out of date (hansa serve reads the tasks and the releases once a round, and again only after this)
         self.writes = 0
         self.failed_starts = {}  # stopped launches whose failed-start record may still need disk space
+        self.blocked_write_errors = set()  # (task, event) already reported while a blocked write is pending
 
     @classmethod
     def find(cls, explicit: str | None = None, *, optional: bool = False) -> Desk | None:

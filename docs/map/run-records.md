@@ -6,7 +6,7 @@ Read worker sessions, live progress and verifier verdicts. Publish task output w
 
 ## Where to enter
 
-- `hansa/run_records.py::config_home` locates the provider’s session records. `hansa/run_records.py::progress_of` reads reply counts, idle time and the latest note.
+- `hansa/run_records.py::config_home` locates the provider’s session records. `hansa/run_records.py::progress_of` checks `hansa/run_providers.py::run_output_hidden` before reading reply counts, idle time or the latest note.
 - `hansa/run_records.py::own_session` uses `hansa/run_records.py::ForkedSession` to exclude rows copied from a parent's session.
 - `hansa/run_records.py::background_left` finds unfinished background work. `hansa/run_records.py::report_after_notices` finds the report and subsequent replies.
 - `hansa/run_records.py::run_usage` reads the answer's totals or the session record. `hansa/run_records.py::continued_usage` and `hansa/run_records.py::holds_usage` account for the part before a continuation.

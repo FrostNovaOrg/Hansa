@@ -3375,7 +3375,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         tid = m["id"]
         self.assertEqual((m["state"], m["error"], m["provider"]), ("blocked", run.BLOCKED_ERROR, "mimo"), m)
         b = m["blocked"]
-        self.assertEqual(set(b), {"reason", "action", "provider", "model", "at", "todo"}, b)
+        self.assertEqual(set(b), {"reason", "action", "provider", "model", "at", "todo", "pending"}, b)
+        self.assertEqual(b["pending"], {})
         self.assertEqual((b["reason"], b["action"], b["provider"], b["model"]),
                          ("safety", "human_review", "mimo", "mimo-x"))
         # no try queued, no other provider asked, nothing resumed or continued after it; the provider does not rest

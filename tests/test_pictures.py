@@ -18,7 +18,7 @@ import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git 
 git_env.apply()
 
 from hansa import views  # noqa: E402
-from hansa.desk import now  # noqa: E402
+from hansa.desk import now, write_json  # noqa: E402
 from hansa.web import start_web  # noqa: E402
 from tests.kit import setUpModule  # noqa: E402,F401 - unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
@@ -287,6 +287,19 @@ class PictureTest(DeskCase):
         with unittest.mock.patch.object(pictures, "gather", side_effect=RuntimeError("boom")):
             m = self.end_picture_run()
         self.assertEqual(m.get("worker_tmp"), "")
+
+    def test_picture_readers_hide_kept_names_and_bytes_as_soon_as_the_provider_stops(self):
+        from hansa import pictures
+        tid = self.desk.new_task("Show the page", state="running", lane="a")
+        _, folder = self.picture_run(tid)
+        (folder / "sample.png").write_bytes(self.PNG)
+        m = self.end_picture_run(tid)
+        self.assertIn("sample.png", "\n".join(pictures.own_lines(self.desk, m)))
+        self.assertEqual(pictures.kept_bytes(self.desk, tid, 0), (self.PNG, "png", "sample.png"))
+
+        write_json(self.desk.raw_dir(tid) / "run.json", self.SAFETY_SHAPES[0][1])
+        self.assertEqual(pictures.own_lines(self.desk, m), [])
+        self.assertIsNone(pictures.kept_bytes(self.desk, tid, 0))
 
     def test_a_blocked_runs_pictures_are_set_aside_as_files_of_its_own(self):
         def fill(folder):

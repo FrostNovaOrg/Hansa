@@ -289,8 +289,12 @@ def kept_bytes(desk, tid: str, n: int):
     task's pictures folder (a link, a hard link, a folder, put there since), of another size, or first bytes of
     another kind. The folder and the file are opened without following a link, and nothing is read before fstat
     says the file is the one recorded; then at most its recorded size and one byte."""
+    from .run_providers import run_output_hidden
     try:
-        recs = desk.meta(tid).get("pictures") or []
+        m = desk.meta(tid)
+        recs = m.get("pictures") or []
+        if recs and run_output_hidden(desk, m):
+            return None
     except (SystemExit, OSError, ValueError, AttributeError):
         return None
     if not isinstance(recs, list) or not 0 <= n < len(recs) or not isinstance(recs[n], dict):
@@ -334,6 +338,9 @@ def _plural(n: int, word: str) -> str:
 
 def own_lines(desk, m: dict, label: str = "pictures") -> list:
     """A task's or a verification's kept pictures, with the folder, what was left out and copies that failed."""
+    from .run_providers import run_output_hidden
+    if run_output_hidden(desk, m):
+        return []
     kept = m.get("pictures") or []
     out = []
     if kept:

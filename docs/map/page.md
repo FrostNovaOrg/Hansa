@@ -10,7 +10,7 @@ Saves use [desk](desk.md), `alert_push`, `rests` and [release](release.md). Aler
 
 ## Dependencies
 
-`web` loads `desk`, `run`, `views`, `alert`, `cost`, `goals`, `gaps`, `notes`, `history`, `pictures`, `release` and `disk`. Handlers import `alert_push`, `alert_services` and `rests`. `cli` and `views` import `web` in functions. GET `/` rereads `hansa/ui.html`.
+`web` loads `desk`, `run`, `views`, `alert`, `cost`, `goals`, `gaps`, `notes`, `history`, `pictures`, `release` and `disk`. It imports `hansa/run_providers.py::run_output_hidden` and `hansa/run_results.py::quiet_process_event` to hide command text in event replies after a safety stop. Handlers import `alert_push`, `alert_services` and `rests`. `cli` and `views` import `web` in functions. GET `/` rereads `hansa/ui.html`.
 
 ## Where a change starts
 

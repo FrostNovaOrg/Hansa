@@ -14,7 +14,7 @@ from pathlib import Path
 from . import account, after
 from .desk import (
     DEFAULT_COOL_MINUTES, Desk, _above, account_home, claude_bin, desks_list_problem, key_name,
-    now, old_codex_provider, provider_entry, work_lane_problem,
+    now, old_codex_provider, provider_entry, read_json, work_lane_problem,
 )
 from .rests import rest_kind
 from .run_checks import busy_lanes, slots_taken
@@ -769,6 +769,20 @@ def safety_stopped(run) -> bool:
     if SAFETY_NOTICE.match(said.strip()):
         return True
     return str(run.get("api_error_status")) == "400" and bool(SAFETY_400.match(said.strip()))
+
+
+def run_output_hidden(desk: Desk, m: dict) -> bool:
+    """A safety stop hides the run from readers as soon as the provider records it. The task record takes
+    over when block moves the result aside, including for a blocked task that was later replaced."""
+    if m.get("blocked") or m.get("state") == "blocked" or m.get("phase") == "blocking":
+        return True
+    try:
+        result = read_json(desk.state_dir / "runs" / m["id"] / "run.json")
+    except UnicodeDecodeError:  # a partial write can end inside a UTF-8 character as well as inside the JSON
+        result = None
+    if result is None and m.get("state") == "running":  # block may have moved it since the reader loaded m
+        return bool(desk.meta(m["id"]).get("blocked"))
+    return safety_stopped(result)
 
 
 def model_error(text: str, status=None) -> tuple:

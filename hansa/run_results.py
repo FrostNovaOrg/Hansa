@@ -103,15 +103,21 @@ def blocked_folder(desk: Desk, tid: str) -> Path:
     return desk.state_dir / BLOCKED_DIR / tid
 
 
-def _set_aside(desk: Desk, src: Path, dst, problems: list) -> None:
+def _file_error(exc: OSError) -> str:
+    return os.strerror(exc.errno) if exc.errno else "filesystem error"
+
+
+def _set_aside(desk: Desk, src: Path, dst, label: str, record_problem) -> None:
     """Move src (a file or a folder) to dst. When it cannot be moved there (dst None: there is no folder for it), or
     the copy a move to another disk makes would take the desk under its floor, it is removed instead; what happened
-    goes in problems, in one line each."""
+    is recorded before the original is removed. Only hansa's label for the file goes on the record."""
     if not os.path.lexists(src):
         return
+    why = ""
     try:
         if dst is None:
-            raise OSError(errno.ENOENT, "hansa has no folder to set it aside in")
+            why = "hansa has no folder to set it aside in"
+            raise OSError(errno.ENOENT, why)
         dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             os.rename(src, dst)
@@ -122,17 +128,18 @@ def _set_aside(desk: Desk, src: Path, dst, problems: list) -> None:
         size = sum(f.stat().st_size for f in ([src] if src.is_file() else src.rglob("*")) if f.is_file()) \
             if not src.is_symlink() else 0
         if pictures.under_floor(desk, size):
-            raise OSError(errno.ENOSPC, "the desk's disk is under its floor of free space")
+            why = "the desk's disk is under its floor of free space"
+            raise OSError(errno.ENOSPC, why)
         shutil.move(str(src), str(dst))
     except OSError as e:
-        problems.append(f"{src.name} could not be set aside ({e.strerror or e}), so hansa removed it")
+        record_problem(f"{label} could not be set aside ({why or _file_error(e)}), so hansa removes it instead")
         try:
             if src.is_dir() and not src.is_symlink():
                 shutil.rmtree(src)
             else:
                 src.unlink()
-        except OSError as e2:
-            problems.append(f"{src.name} could not be removed either ({e2.strerror or e2})")
+        except OSError:
+            record_problem(f"{label} could not be removed either")
 
 
 def _set_aside_pictures(desk: Desk, tmp: str, folder, problems: list) -> None:
@@ -156,7 +163,7 @@ def _set_aside_pictures(desk: Desk, tmp: str, folder, problems: list) -> None:
             else:
                 pictures.store(desk, "", found, 0, dest=folder / pictures.KEPT)
         except Exception as e:  # noqa: BLE001 - the run is blocked all the same
-            problems.append(f"its {n} could not be kept ({getattr(e, 'strerror', None) or type(e).__name__})")
+            problems.append(f"its {n} could not be kept ({_file_error(e) if isinstance(e, OSError) else type(e).__name__})")
     if left:
         problems.append("pictures left out: " + ", ".join(
             f"{why}: {left[why]} file{'' if left[why] == 1 else 's'}" for why in pictures.REASONS if why in left))
@@ -272,36 +279,121 @@ def _head_back(desk: Desk, wt: Path, branch: str) -> bool:
     return True
 
 
+def quiet_process_event(e: dict) -> dict:
+    """What can be shown of a blocked run's background work, even while its log rewrite is pending."""
+    if e.get("event") not in ("task_resumed", "left_running_stopped"):
+        return e
+    key = "left" if e["event"] == "task_resumed" else "processes"
+    values = e.get(key)
+    if not values:
+        return e
+    if not isinstance(values, list):
+        return {**e, key: []}
+    kept = []
+    if key == "processes":
+        for process in values:
+            pid = str(process).partition(" ")[0]
+            if re.fullmatch(r"[0-9]+", pid):
+                kept.append(pid)
+    return e if kept == values else {**e, key: kept, "count": len(values)}
+
+
 def _quiet_left_running_events(desk: Desk, tid: str) -> None:
-    """The task's left_running_stopped events written with command lines (sweep, at a ceiling before the stop): each
-    rewritten in place, under the log's lock (append_event), to its process ids and their count, padded with spaces
-    to its own length so that no reader's place in the log moves."""
+    """Remove commands and descriptions from this task's stop and resume events under the log lock.
+    Pad each replacement to its original length so that no reader's place in the log moves."""
     try:
-        fh = open(desk.events_path, "r+b")
-    except OSError:
+        log = open(desk.events_path, "r+b")
+    except FileNotFoundError:
         return
-    with fh, event_log_lock(desk.events_path, fh):
+    with log as fh, event_log_lock(desk.events_path, fh):
         found, at = [], 0
         for line in iter(fh.readline, b""):
-            if b'"left_running_stopped"' in line and tid.encode() in line:
+            if (b'"left_running_stopped"' in line or b'"task_resumed"' in line) and tid.encode() in line:
                 found.append((at, line.rstrip(b"\n")))
             at += len(line)
         for at, line in found:
             e = event_record(line)
-            if not e or e.get("event") != "left_running_stopped" or e.get("task") != tid \
-                    or not isinstance(e.get("processes"), list):
+            if not e or e.get("task") != tid or (quiet := quiet_process_event(e)) is e:
                 continue
-            pids = [str(p).split(" ", 1)[0] for p in e["processes"]]
-            if pids == e["processes"]:
-                continue
-            for new in ({**e, "processes": pids, "count": len(pids)}, {**e, "processes": [], "count": len(pids)},
-                        {"ts": e.get("ts"), "event": e["event"], "task": tid}):
-                data = json.dumps(new, ensure_ascii=False).encode()
+            basic = {k: e[k] for k in ("ts", "event", "task") if k in e}
+            key = "left" if e["event"] == "task_resumed" else "processes"
+            for new in (quiet, {**basic, key: [], "count": quiet.get("count", 0)}, basic):
+                data = json.dumps(new, ensure_ascii=False, separators=(",", ":")).encode()
                 if len(data) <= len(line):
                     fh.seek(at)
                     fh.write(data + b" " * (len(line) - len(data)))
                     break
         fh.flush()
+
+
+def _event_repair_pending(desk: Desk, tid: str) -> bool:
+    try:
+        _quiet_left_running_events(desk, tid)
+    except OSError:
+        return True
+    return False
+
+
+def _blocked_files(desk: Desk, tid: str, *, report: bool, events_pending: bool, set_aside_note: str) -> dict:
+    """Write the fixed report if requested. Keep each unfinished write and the original set-aside note."""
+    pending, notes = {}, []
+    if events_pending:
+        pending["events"] = True
+        notes.append("the event log still holds the stopped processes' command lines")
+    if report:
+        path = desk.tasks_dir / tid / "result.md"
+        try:
+            write_text(path, BLOCKED_REPORT, follow_symlinks=False)
+        except OSError:
+            pending["report"] = True
+            notes.append("hansa could not write result.md yet")
+            try:
+                path.unlink(missing_ok=True)  # the earlier try's rendered report may still be there
+            except OSError:
+                notes.append("hansa could not remove the previous report yet")
+    if set_aside_note:
+        notes.append(set_aside_note)
+        if pending:
+            pending["set_aside_note"] = set_aside_note
+    return {"pending": pending, **({"note": "; ".join(notes)[:600]} if notes else {})}
+
+
+def blocked_write_status(desk: Desk, tid: str, event: str, error: str = "") -> None:
+    """Report a blocked write failure once while it persists. A successful write clears its warning."""
+    key = (tid, event)
+    if not error:
+        desk.blocked_write_errors.discard(key)
+    elif key not in desk.blocked_write_errors:
+        try:
+            desk.event(event, task=tid, error=error)
+        except OSError:
+            return  # report it on a later attempt when the log can be written
+        desk.blocked_write_errors.add(key)
+
+
+def repair_blocked_files(desk: Desk, m: dict) -> None:
+    """Retry pending writes, also checking older blocks which recorded neither kind of failure."""
+    b, tid = m.get("blocked") or {}, m["id"]
+    pending = b.get("pending")
+    # Older blocks checked only process-stop events. A later try may have cleared resumed from the task.
+    checked_events = m.get("process_events_checked")
+    if pending == {} and checked_events:
+        return
+    report = m.get("phase") != "blocking" if pending is None else pending.get("report")
+    note = pending.get("set_aside_note", "") if pending else b.get("note", "")
+    check_events = not checked_events or (pending or {}).get("events")
+    events_pending = check_events and _event_repair_pending(desk, tid)
+    files = _blocked_files(desk, tid, report=report, events_pending=events_pending, set_aside_note=note)
+    if checked_events and files == {k: b[k] for k in ("pending", "note") if k in b}:
+        return
+
+    def repaired(x):
+        blocked = dict(x.get("blocked") or {})
+        blocked.pop("pending", None)
+        blocked.pop("note", None)
+        return {"blocked": {**blocked, **files}, "process_events_checked": True}
+
+    desk.change(tid, repaired)
 
 
 def _tries_of(desk: Desk, wt: Path, tid: str) -> list:
@@ -373,6 +465,36 @@ def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=
     return problems
 
 
+def _save_blocked_patches(desk: Desk, wt: Path, tid: str, branch: str, keep: str, start: str, origin: str,
+                          at_start, made: set, folder) -> list:
+    """Keep the run's changes before clearing its worktree, including commits it left on other refs."""
+    off = _head_back(desk, wt, branch)
+    check_head(desk, wt, branch)
+    if folder is None:
+        return []
+    problems = []
+    patches = [("changes.patch", start, None)] + [
+        (f"earlier-{r.rsplit('/', 1)[-1]}.patch", origin, r) for r in _tries_of(desk, wt, tid)
+        if r != f"refs/heads/task/{tid}"] + ([("earlier-tries.patch", origin, start)] if origin != start else [])
+    if off and f"refs/heads/{branch}" in _tries_of(desk, wt, tid):  # its commits HEAD was not on
+        patches.append(("branch.patch", start, f"refs/heads/{branch}"))
+    patches += [(f"other-ref-{i}.patch", origin, r) for i, r in
+                enumerate(_refs_made(desk, wt, tid, keep, at_start, made), 1)]
+    for name, since, upto in patches:
+        try:
+            if upto is None:
+                _save_changes(desk, wt, since, folder / name)
+            else:
+                write_bytes(folder / name, wgit(desk, wt, "diff", "--binary", "--no-ext-diff",
+                                                "--no-textconv", since, upto).encode() + b"\n")
+                os.chmod(folder / name, 0o600)
+        except (RuntimeError, OSError):  # git's words may quote the run's: hansa's own only
+            (folder / name).unlink(missing_ok=True)
+            label = "an earlier try's patch" if name.startswith(f"earlier-{tid}-try") else name
+            problems.append(f"{label} could not be kept, so hansa removed what it held")
+    return problems
+
+
 def block(desk: Desk, tid: str, returncode) -> dict:
     """End a task's or a verification's run that its provider's safety check stopped (safety_stopped), as blocked:
     its processes stopped; what it wrote, its changes (as a patch) and its conversation record set aside in
@@ -380,6 +502,11 @@ def block(desk: Desk, tid: str, returncode) -> dict:
     own words only on the record; a to-do for the principal (open_blocked_todo). Whatever cannot be set aside is
     removed, and the run is blocked all the same."""
     meta = desk.meta(tid)
+    if meta.get("phase") == "blocking":
+        repair_blocked_files(desk, meta)
+        return finish_block(desk, desk.meta(tid))
+    events_pending = _event_repair_pending(desk, tid)
+    sweep(desk, tid, quiet=True)
     folder = blocked_folder(desk, tid)
     raw = desk.state_dir / "runs" / tid
     problems = []
@@ -387,34 +514,19 @@ def block(desk: Desk, tid: str, returncode) -> dict:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(folder.parent, 0o700)
     except OSError as e:
-        problems.append(f"the folder {folder} could not be made ({e.strerror or e}); what the run wrote was removed")
+        problems.append(f"the blocked folder could not be made ({_file_error(e)}); what the run wrote was removed")
         folder = None
 
-    def aside(src, name: str) -> None:
-        _set_aside(desk, Path(src), folder / name if folder is not None else None, problems)
     # what it left running, then its own folders: the pictures before the temporary folder goes (remove_sandbox_tmp)
-    sweep(desk, tid, quiet=True)
     left = desk.meta(tid).get("left_running") or []  # what was stopped, as recorded before the stop: its own words
-    if any(isinstance(x, dict) and x.get("command") for x in left):  # and in the log then (a ceiling's sweep)
-        _quiet_left_running_events(desk, tid)
-    at_start = read_json(raw / GIT_AT_START, None)  # before remove_sandbox_tmp removes it
     if left and folder is not None:
         try:
             write_json(folder / "left-running.json", left)
         except OSError as e:
-            problems.append(f"left-running.json could not be written ({e.strerror or e}); hansa removed it")
-    if meta.get("worker_tmp"):  # its pictures that pass, copied; the rest goes with the temporary folder
-        _set_aside_pictures(desk, meta["worker_tmp"], folder, problems)
+            problems.append(f"left-running.json could not be written ({_file_error(e)}); hansa removed it")
     p = provider_entry(desk.settings(), meta.get("provider") or "")
     home = config_home(desk, meta["provider"], p) if p else None
     run = read_json(raw / "run.json", {}) or {}
-    for name in ("run.json", "run.err", CEILING_NOTES, "first-message.md"):
-        aside(raw / name, name)
-    for name in ("run.json", "run.err"):  # an earlier try's, published: this run went on from it
-        aside(desk.tasks_dir / tid / name, f"earlier-{name}")
-    (raw / "setup.log.done").unlink(missing_ok=True)
-    (raw / RESUME_ARGV).unlink(missing_ok=True)
-    remove_sandbox_tmp(desk, tid, take_pictures=False)
     publish(desk, tid, "setup.log")  # the lane's setup's, from before the provider was asked
     # its usage, for hansa cost, read before its record goes
     sid = own_session(desk, meta)
@@ -429,6 +541,47 @@ def block(desk: Desk, tid: str, returncode) -> dict:
             usage = run_usage(desk, tid, meta, run, home, sid)
     except Exception:  # noqa: BLE001 - its usage is detail; the run is blocked all the same
         usage = {}
+    # Keep the original refusal in place until the desk can remember the decision without it.
+    # The running task holds its lane until its worktree and private files have been cleared.
+    resumed = {k: v for k, v in (meta.get("resumed") or {}).items() if k != "left"}
+    files = _blocked_files(desk, tid, report=False, events_pending=events_pending,
+                           set_aside_note=desk.redact("; ".join(problems))[:600])
+    meta = desk.update(tid, phase="blocking", pid=None, pid_start="", exit=returncode, usage=usage,
+                       left_running=[], left_running_count=len(left), head="", commits=0, files=[], stat="",
+                       resumed=resumed or None, process_events_checked=True,
+                       blocked={"reason": "safety", "action": "human_review", "provider": meta.get("provider", ""),
+                                "model": meta.get("model_asked", ""), "at": now(), "todo": None,
+                                "folder": folder is not None, **files},
+                       **({"verdict": ""} if meta.get("kind") == "verify" else {}))
+    return finish_block(desk, meta)
+
+
+def finish_block(desk: Desk, meta: dict) -> dict:
+    """Finish a prepared block, without remaking snapshots from a worktree or conversation already cleared."""
+    tid = meta["id"]
+    b = dict(meta["blocked"])
+    folder = blocked_folder(desk, tid) if b.pop("folder") else None
+    b.pop("events", None)  # a block prepared before stop and resume events were quieted at the start
+    pending = b.pop("pending")
+    note = b.pop("note", "")
+    set_aside_note = pending.get("set_aside_note", "") if pending else note
+    events_pending = pending.get("events", False)
+    raw = desk.state_dir / "runs" / tid
+
+    def record_problem(problem: str) -> None:
+        nonlocal set_aside_note
+        if problem not in set_aside_note:
+            set_aside_note = desk.redact("; ".join(filter(None, [set_aside_note, problem])))[:600]
+            files = _blocked_files(desk, tid, report=False, events_pending=events_pending, set_aside_note=set_aside_note)
+            desk.change(tid, lambda x: {"blocked": {**x["blocked"], **files}})
+
+    def aside(src, name: str) -> None:
+        label = "a conversation record" if name.startswith("conversation/") else Path(src).name
+        _set_aside(desk, Path(src), folder / name if folder is not None else None, label, record_problem)
+
+    p = provider_entry(desk.settings(), meta.get("provider") or "")
+    home = config_home(desk, meta["provider"], p) if p else None
+    run = read_json(raw / "run.json", {}) or {}
     # the conversation record of each session the run used, so that nothing can resume or fork it
     if home is not None:
         for s in dict.fromkeys(x for x in (meta.get("session_id"), meta.get("launch"), run.get("session_id"))
@@ -439,59 +592,55 @@ def block(desk: Desk, tid: str, returncode) -> dict:
     # its changes, and its earlier tries' (restarted): kept as patches; then nothing of them left in git
     wt = Path(meta["worktree"]) if meta.get("worktree") else None
     start = (meta.get("run_start") or {}).get("commit") or meta.get("start_from") or meta.get("base") or ""
-    first = next((a.get("run_start") for a in meta.get("attempts") or [] if isinstance(a, dict)
+    first = next((a["run_start"] for a in meta.get("attempts") or [] if isinstance(a, dict)
                   and isinstance(a.get("run_start"), dict)), None) or meta.get("run_start") or {}
     origin = first.get("commit") or start
     if wt is not None and start:
+        problems = []
         try:
             lane = desk.settings()["lanes"].get(meta.get("lane"), {})
             check_git_file(desk, wt, lane.get("repo"))
             branch, keep = meta.get("branch") or f"task/{tid}", f"refs/heads/{lane.get('base') or 'main'}"
+            at_start = read_json(raw / GIT_AT_START, None)
             made = _made_by_run(desk, wt, origin, keep, at_start)  # before HEAD moves
-            off = _head_back(desk, wt, branch)
-            check_head(desk, wt, branch)
-            if folder is not None:
-                patches = [("changes.patch", start, None)] + [
-                    (f"earlier-{r.rsplit('/', 1)[-1]}.patch", origin, r) for r in _tries_of(desk, wt, tid)
-                    if r != f"refs/heads/task/{tid}"] + ([("earlier-tries.patch", origin, start)] if origin != start else [])
-                if off and f"refs/heads/{branch}" in _tries_of(desk, wt, tid):  # its commits HEAD was not on
-                    patches.append(("branch.patch", start, f"refs/heads/{branch}"))
-                patches += [(f"other-ref-{i}.patch", origin, r) for i, r in
-                            enumerate(_refs_made(desk, wt, tid, keep, at_start, made), 1)]
-                for name, since, upto in patches:
-                    try:
-                        if upto is None:
-                            _save_changes(desk, wt, since, folder / name)
-                        else:
-                            write_bytes(folder / name, wgit(desk, wt, "diff", "--binary", "--no-ext-diff",
-                                                            "--no-textconv", since, upto).encode() + b"\n")
-                            os.chmod(folder / name, 0o600)
-                    except (RuntimeError, OSError):  # git's words may quote the run's: hansa's own only
-                        (folder / name).unlink(missing_ok=True)
-                        problems.append(f"{name} could not be kept, so hansa removed what it held")
-            problems += _clear_run_git(desk, wt, tid, origin, keep, made)
+            if not b.get("patches_ready"):
+                problems = _save_blocked_patches(desk, wt, tid, branch, keep, start, origin, at_start, made, folder)
         except (RuntimeError, OSError):  # git's words, and a changed git file's, may quote the run's: hansa's own only
-            problems.append("its worktree could not be cleared; the lane's next task removes what is left there")
-    note = "; ".join(problems)
-    fields = {"state": "blocked", "phase": "", "error": BLOCKED_ERROR, "finished": now(), "exit": returncode,
-              "pid": None, "pid_start": "", "usage": usage, "session_id": meta.get("session_id", ""),
-              "head": "", "commits": 0, "files": [], "stat": "", "left_running": [], "left_running_count": len(left),
-              "resumed": {k: v for k, v in (meta.get("resumed") or {}).items() if k != "left"} or None,
-              "blocked": {"reason": "safety", "action": "human_review", "provider": meta.get("provider", ""),
-                          "model": meta.get("model_asked", ""), "at": now(), "todo": None,
-                          **({"note": desk.redact(note)[:600]} if note else {})},
-              **({"verdict": ""} if meta.get("kind") == "verify" else {})}
-    try:
-        write_text(desk.tasks_dir / tid / "result.md", BLOCKED_REPORT)
-    except OSError:
-        pass
-    meta = desk.change(tid, lambda x: fields)
+            record_problem("its worktree could not be cleared; the lane's next task removes what is left there")
+        else:
+            for problem in problems:
+                record_problem(problem)
+            if not b.get("patches_ready"):
+                # Once the worktree is cleared, remaking these patches would overwrite the run's changes.
+                desk.change(tid, lambda x: {"blocked": {**x["blocked"], "patches_ready": True}})
+            try:
+                problems = _clear_run_git(desk, wt, tid, origin, keep, made)
+            except (RuntimeError, OSError):
+                problems = ["its worktree could not be cleared; the lane's next task removes what is left there"]
+            for problem in problems:
+                record_problem(problem)
+    b.pop("patches_ready", None)
+    (raw / "setup.log.done").unlink(missing_ok=True)
+    (raw / RESUME_ARGV).unlink(missing_ok=True)
+    if meta.get("worker_tmp"):  # its pictures that pass, copied; the rest goes with the temporary folder
+        problems = []
+        _set_aside_pictures(desk, meta["worker_tmp"], folder, problems)
+        for problem in problems:
+            record_problem(problem)
+    remove_sandbox_tmp(desk, tid, take_pictures=False)
+    for name in ("run.json", "run.err", CEILING_NOTES, "first-message.md"):
+        aside(raw / name, name)
+    for name in ("run.json", "run.err"):  # an earlier try's, published: this run went on from it
+        aside(desk.tasks_dir / tid / name, f"earlier-{name}")
+    files = _blocked_files(desk, tid, report=True, events_pending=events_pending, set_aside_note=set_aside_note)
+    meta = desk.update(tid, state="blocked", phase="", error=BLOCKED_ERROR, finished=now(),
+                       pid=None, pid_start="", session_id=meta.get("session_id", ""), blocked={**b, **files})
     if meta.get("kind") == "verify" and meta.get("parent"):  # the task it verifies keeps its state, with no verdict
         desk.change(meta["parent"], lambda x: {"verification_blocked": tid} if x.get("verify") == tid else None)
     desk.event("task_finished", task=tid, state="blocked", provider=meta.get("provider"), error=BLOCKED_ERROR,
                reason="safety", action="human_review")
-    if note:
-        desk.event("blocked_set_aside", task=tid, note=desk.redact(note)[:600])
+    if files.get("note"):
+        desk.event("blocked_set_aside", task=tid, note=files["note"])
     open_blocked_todo(desk, tid)
     return desk.meta(tid)
 
@@ -527,7 +676,10 @@ def open_blocked_todo(desk: Desk, tid: str) -> None:
                                task=tid)
         desk.change(tid, lambda x: {"blocked": {**(x.get("blocked") or {}), "todo": was}})
     except (Exception, SystemExit) as e:  # noqa: BLE001 - opened at a later round
-        desk.event("blocked_todo_not_opened", task=tid, error=desk.redact(f"{type(e).__name__}: {e}")[:300])
+        reason = _file_error(e) if isinstance(e, OSError) else type(e).__name__
+        blocked_write_status(desk, tid, "blocked_todo_not_opened", f"hansa could not open or record the to-do ({reason})")
+    else:
+        blocked_write_status(desk, tid, "blocked_todo_not_opened")
 
 
 def blocked_todo(desk: Desk, m: dict) -> dict:
@@ -568,7 +720,7 @@ def blocked_line(desk: Desk, m: dict) -> str:
     tid, todo = m["id"], (m.get("blocked") or {}).get("todo")
     who = f"{tid}, the verification of {m.get('parent')}," if m.get("kind") == "verify" else tid
     head = f"{who} blocked: its provider's safety check stopped it"
-    if blocked_held(desk, m):
+    if not todo or blocked_held(desk, m):
         return head + (f" · to-do #{todo} is open for the principal: tell them" if todo else
                        " · a to-do for the principal opens at hansa serve's next round: tell them") \
             + " · do not retry it or look for its output"
@@ -579,9 +731,9 @@ def blocked_line(desk: Desk, m: dict) -> str:
 
 
 def finish(desk: Desk, tid: str, returncode) -> dict:
-    if safety_stopped(read_json(desk.state_dir / "runs" / tid / "run.json", {}) or {}):
-        return block(desk, tid, returncode)  # before anything else reads the result
     meta = desk.meta(tid)
+    if meta.get("phase") == "blocking" or safety_stopped(read_json(desk.state_dir / "runs" / tid / "run.json", {}) or {}):
+        return block(desk, tid, returncode)  # before anything else reads the result
     memory = oom_result(meta.get("oom_start"))
     d = desk.tasks_dir / tid
     done = desk.state_dir / "runs" / tid / "setup.log.done"

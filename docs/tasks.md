@@ -407,6 +407,15 @@ on a verify lane, that lane's order. Neither inherits the parent's provider; rea
 
 The task or verification ends `blocked`. hansa tries nothing else and changes neither model nor provider.
 It sets the run's output aside in `.hansa/blocked/<id>/` and opens a to-do for the principal.
+hansa keeps the safety decision through a full disk. Once writes succeed, `hansa serve` finishes the block
+and opens the to-do once. As soon as the provider records the stop, the CLI and page hide the run's
+progress and output. At the start of the block, hansa removes commands and descriptions from the task's
+earlier process-stop and resume events. If it still needs to rewrite the log or write its fixed `result.md`,
+`blocked.note` says which write is pending. Later rounds retry those writes, including after a server restart.
+While hansa finishes the block, cancel is refused and closing or retrying a parent leaves its verification
+for the principal. The lane stays occupied until cleanup finishes. Once a verification has ended `blocked`,
+closing, retrying or merging its parent records a `closed` note on the verification. Its entry leaves
+`hansa status` once the principal's to-do is also closed.
 hansa tells the coordinator that the run stopped and a to-do is open, keeping the output out of their session.
 The coordinator tells the principal in the conversation what happened and what the task was for.
 The principal tells the coordinator what to do with the task (try it again, give it to another lane, drop it, or wait).

@@ -89,7 +89,7 @@ from .run_providers import (
     ANTIGRAVITY_MAC_ONLY, antigravity_login, antigravity_problem, provider_program, adapter_of,
     worker_adapter, adapter_label, adapter_problem, provider_problem, codex_read_policy, codex_env,
     antigravity_read_policy, antigravity_env, ADAPTERS, provider_env, isolated, run_diagnostic,
-    safety_stopped, model_error, unusable_reason, network_reason, disk_short, waiting_looks,
+    safety_stopped, run_output_hidden, model_error, unusable_reason, network_reason, disk_short, waiting_looks,
     WAITING_CODES, WAITING_LANE_CODES, WAITING_PROVIDER_CODES, waiting_detail, waiting_reason,
     key_stamp, provider_stamp, provider_unchanged, CHECK_PROVIDER_TIMEOUT, check_provider,
 )
@@ -107,8 +107,8 @@ from .run_results import (
     interrupted_restart, BLOCKED_DIR, BLOCKED_ERROR, BLOCKED_REPORT, BLOCKED_TODO, blocked_folder,
     _set_aside, _set_aside_pictures, _save_changes, RUN_GIT_FILES, RUN_GIT_FOLDERS, MOVED_ONLY,
     _made_by_run, _refs_made, _head_back, _quiet_left_running_events, _tries_of, _clear_run_git,
-    block, open_blocked_todo, blocked_todo, blocked_held, blocked_outcome, blocked_next, blocked_line,
-    finish, run_numbers, keep_lost_run,
+    block, blocked_write_status, repair_blocked_files, open_blocked_todo, blocked_todo, blocked_held, blocked_outcome,
+    blocked_next, blocked_line, finish, run_numbers, keep_lost_run,
 )
 from .run_sandbox import (
     SRT_OUTPUT, KEY_VARS, SCRIPT_GIT, SETUP_FAILED, SETUP_SCRIPT, UPDATE_SCRIPT, CHECK_SCRIPT,
@@ -381,7 +381,7 @@ class Dispatcher:
             with serve_step():
                 sid = m.get("session_id") or ""
                 if m["state"] != "running" or m.get("phase") or not m.get("pid") or m.get("sandbox_failed") \
-                        or not sid or sid in self.sandbox_seen or m.get("cancel"):
+                        or not sid or sid in self.sandbox_seen or m.get("cancel") or run_output_hidden(self.desk, m):
                     continue
                 p = provider_entry(s, m.get("provider") or "")
                 if not p:
@@ -399,9 +399,11 @@ class Dispatcher:
     def ended(self, tid: str, returncode) -> None:
         save_stopped(self.pending_stops, ("task", tid), self.desk.meta(tid),
                      lambda fields: self.desk.update(tid, **fields))
-        if self.desk.meta(tid).get("phase") == "checking":
+        m = self.desk.meta(tid)
+        if m.get("phase") == "checking":
             finish_check(self.desk, tid)
-        else:
+            return
+        if m.get("phase") != "blocking":
             proc = None
             for go_on, failed in ((resume, "resume_failed"), (wrap_up, "wrap_up_failed")):
                 try:
@@ -413,7 +415,7 @@ class Dispatcher:
             if proc:
                 self.procs[tid] = proc
                 return
-            finish(self.desk, tid, returncode)
+        finish(self.desk, tid, returncode)
 
     def look(self, tid: str, launch: str, launched, since, what: str):
         """The process an earlier server started with this launch word, made at the time `launched`:
@@ -825,11 +827,25 @@ class Dispatcher:
     def record(self, tasks: list) -> None:
         """Record what each running worker, verifier and check runs below it (record_run), once
         each round: what it starts that leaves every marker sweep finds is still stopped at its end."""
-        running = [m for m in tasks if m["state"] == "running" and m.get("pid") and m.get("phase") != "starting"]
+        running = [m for m in tasks if m["state"] == "running" and m.get("pid")
+                   and m.get("phase") not in ("starting", "blocking")]
         table = process_table() if running else {}
         for m in running:
             with serve_step():
                 record_run(self.desk, m, table)
+
+    def repair_block(self, m: dict) -> None:
+        """Finish cleanup or repair a blocked record. If its write keeps failing, report it once per outage."""
+        tid = m["id"]
+        try:
+            if m.get("phase") == "blocking":
+                block(self.desk, tid, m.get("exit"))
+            else:
+                repair_blocked_files(self.desk, m)
+        except OSError:
+            blocked_write_status(self.desk, tid, "blocked_repair_failed", "hansa could not finish the block's repairs yet")
+        else:
+            blocked_write_status(self.desk, tid, "blocked_repair_failed")
 
     def tick(self) -> None:
         errors = []
@@ -851,7 +867,11 @@ class Dispatcher:
         with serve_step():
             if not self.ends_recovered:
                 self.recover_ends()
-        for m in self.tasks():  # a blocked run's to-do that could not be opened when it ended (open_blocked_todo)
+        for m in self.tasks():
+            if m["state"] != "blocked" and m.get("ended_as") != "blocked":
+                continue
+            with serve_step():
+                self.repair_block(m)
             with serve_step():
                 if m["state"] == "blocked" and not (m.get("blocked") or {}).get("todo"):
                     open_blocked_todo(desk, m["id"])
@@ -914,7 +934,9 @@ class Dispatcher:
             with serve_step():
                 if m["state"] != "running" or m["id"] in self.procs:
                     continue
-                if m.get("phase") == "starting":  # an earlier server stopped while it prepared this task
+                if m.get("phase") == "blocking":  # its worker ended, even if an older record still names a pid
+                    self.repair_block(m)
+                elif m.get("phase") == "starting":  # an earlier server stopped while it prepared this task
                     self.recover(m)
                 elif m.get("phase") == "checking" and not m.get("pid"):
                     self.check(m, s)
@@ -932,7 +954,7 @@ class Dispatcher:
                     after.announce(desk, m["id"])
         for m in self.tasks():
             with serve_step():
-                if m["state"] != "running":
+                if m["state"] != "running" or m.get("phase") == "blocking":
                     continue
                 limit = 60 * s["lanes"].get(m.get("lane"), {}).get("timeout_min", LANE_TIMEOUT_MIN)
                 began = ((m.get("check_started") or time.time()) if m.get("phase") == "checking" and m.get("check_retry")
