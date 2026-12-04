@@ -1216,10 +1216,14 @@ def _refuse_blocked(desk: Desk, m: dict, what: str = "") -> None:
         return
     if what in ("merge", "verify", "cancel"):
         nxt = blocked_next(desk, m) or f"hansa show {m['id']}"
-        said = (f"{m['id']} has ended, blocked (its provider's safety check stopped it), and cancel stops queued, "
-                "running or merging work" if what == "cancel" else
-                f"only a finished task can be {'merged' if what == 'merge' else 'verified'}; {m['id']} is blocked, "
-                "not done (its provider's safety check stopped it)")
+        if what == "cancel" and m.get("state") != "blocked":
+            said = f"its provider's safety check stopped the run and hansa is ending {m['id']} as blocked"
+        elif what == "cancel":
+            said = (f"{m['id']} has ended, blocked (its provider's safety check stopped it), and cancel stops queued, "
+                    "running or merging work")
+        else:
+            said = (f"only a finished task can be {'merged' if what == 'merge' else 'verified'}; {m['id']} is blocked, "
+                    "not done (its provider's safety check stopped it)")
         raise SystemExit(f"hansa: {said}; instead: {nxt}; nothing was changed")
     if blocked_held(desk, m):
         raise SystemExit("hansa: " + _blocked_held_text(desk, m))

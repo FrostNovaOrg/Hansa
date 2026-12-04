@@ -1175,6 +1175,31 @@ class VerifyTest(DeskCase):
         self.assertNotIn(mark, text)
         self.assertNotIn(f"The report of {vid}", text)
 
+    def test_a_blocked_verification_leaves_status_after_its_parent_and_todo_close(self):
+        from hansa.run import open_blocked_todo
+        for action, todo_first in (("close", False), ("close", True), ("merge", True)):
+            with self.subTest(parent=action, todo_first=todo_first):
+                tid = self.done_with() if action == "merge" else self.desk.new_task("Parent", state="done", lane="a")
+                vid = self.desk.new_task("Verification", kind="verify", lane="a", parent=tid, state="blocked",
+                                         blocked={"reason": "safety"})
+                self.desk.update(tid, verify=vid, verification_blocked=vid)
+                open_blocked_todo(self.desk, vid)
+                todo = str(self.desk.meta(vid)["blocked"]["todo"])
+                if todo_first:
+                    self.hansa("ask", "--close", todo, "Proceed")
+                    self.assertIn(f"next: hansa verify {tid}", self.hansa("status"))
+
+                asks = self.desk.asks()
+                self.hansa(action, tid)
+                self.assertEqual(self.desk.asks(), asks)
+                if not todo_first:
+                    self.assertIn(vid, self.hansa("status"))
+                    self.hansa("ask", "--close", todo, "Proceed")
+                self.assertNotIn(vid, self.hansa("status"))
+                v = self.desk.meta(vid)
+                ending = "merged" if action == "merge" else "cancelled"
+                self.assertEqual((v["state"], v.get("closed")), ("blocked", f"closed: {tid} was {ending}"))
+
     def test_a_blocked_verifications_conversation_is_never_gone_on_in(self):
         from hansa import run
         d = Dispatcher(self.desk)

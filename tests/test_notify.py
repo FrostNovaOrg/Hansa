@@ -3768,6 +3768,15 @@ class NotifyTest(DeskCase):
                 self.assertEqual((n["state"], n.get("leftovers"), n["files"]), ("done", None, ["hello.txt"]), n)
                 self.assert_no_git_trace(mark, m["id"])
 
+    def test_task_line_hides_background_work_as_soon_as_the_provider_stops(self):
+        tid = self.desk.new_task("Check the report", lane="a", state="running", background_left=["MARK background work"])
+        m = self.desk.meta(tid)
+        self.assertIn("MARK background work", notify.task_line(self.desk, m))
+        write_json(self.desk.raw_dir(tid) / "run.json", self.SAFETY_SHAPES[0][1])
+        line = notify.task_line(self.desk, m)
+        self.assertNotIn("MARK", line)
+        self.assertIn("provider's safety check stopped it", line)
+
     def test_a_blocked_task_held_for_the_principal_then_as_the_coordinator_recorded(self):
         from hansa import gaps, run
         self.hansa("goal", "add", "Export reports")

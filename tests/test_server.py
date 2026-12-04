@@ -654,7 +654,7 @@ class ServerTest(DeskCase):
         self.assertNotIn("MARK", self.desk.events_path.read_text())
 
     def test_a_blocking_verification_is_held_through_cancel_and_parent_close(self):
-        for stage, action in (("blocking", "close"), ("blocking", "retry"), ("blocked", "close")):
+        for stage, action in (("blocking", "close"), ("blocking", "retry"), ("blocked", "close"), ("blocked", "retry")):
             with self.subTest(stage=stage, action=action):
                 tid = self.desk.new_task("Parent", state="done")
                 vid = self.desk.new_task("Verification", kind="verify", parent=tid, lane="a",
@@ -664,14 +664,17 @@ class ServerTest(DeskCase):
                 self.desk.update(tid, verify=vid)
                 before = self.desk.meta(vid)
                 with self.subTest(command="cancel"):
-                    self.assertIn("has ended, blocked", self.refused("cancel", vid))
+                    words = f"is ending {vid} as blocked" if stage == "blocking" else "has ended, blocked"
+                    self.assertIn(words, self.refused("cancel", vid))
                     self.assertFalse([e for e in self.events("task_cancel") if e["task"] == vid])
                 if action == "close":
                     self.hansa("close", tid)
+                    why = f"closed: {tid} was cancelled"
                 else:
                     notice = self.hansa("retry", tid, "--fresh", "Check again")
                     self.assertNotIn("was stopped", notice)
-                self.assertEqual(self.desk.meta(vid), before)
+                    why = f"closed: {tid} was replaced by {self.desk.meta(tid)['replaced_by']}"
+                self.assertEqual(self.desk.meta(vid), before if stage == "blocking" else {**before, "closed": why})
 
     def test_a_blocking_run_releases_its_pid_and_recovers_without_signalling_it(self):
         from hansa import run

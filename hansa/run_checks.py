@@ -326,15 +326,15 @@ def merge_check_ahead(s: dict, m: dict, tasks: list):
 
 def close_verification(desk: Desk, m: dict, why: str, by=None) -> dict | None:
     """A verification belongs to the task it checks: one still queued or running is stopped with it. One that has
-    ended keeps its state and verdict, with why as a plain note (closed), not an error. A safety stop belongs
-    to the principal, including while hansa finishes the block. Return the queued or running verification
-    this stopped, for the retry notice. by: the session whose hansa cancel closed it, which hears nothing of it."""
+    ended keeps its state and verdict, with why as a plain note (closed), not an error. Skip a verification
+    while hansa finishes its safety block. Once blocked, it keeps the principal's to-do. Return the verification
+    stopped here, for the retry notice. by: the session whose hansa cancel closed it, which hears nothing of it."""
     if not m.get("verify"):
         return
 
     with desk.lock():
         v = desk.meta(m["verify"])
-        if v["state"] == "blocked" or v.get("phase") == "blocking":
+        if v.get("phase") == "blocking":
             return None
         if v["state"] == "queued":
             desk.update(v["id"], state="cancelled", error=why, cancel_by=by)
