@@ -781,6 +781,37 @@ class ProviderTest(DeskCase):
         self.assertEqual([m["state"] for m in self.batch_finish(resumed, tasks, gates)], ["merged"] * 3)
         self.assertEqual([line.split()[0] for line in runs.read_text().splitlines()], [blocker, tasks[0], *tasks])
 
+    def test_merge_batch_restart_waits_when_process_lookup_fails(self):
+        from hansa import run
+        d, tasks, _, _, _ = self.batch_queue()
+        leader = tasks[0]
+        proc = d.merge_procs[leader]
+        run.stop(proc.pid, "", proc)
+        proc.wait(timeout=20)
+        mc = self.desk.meta(leader)["merge_check"]
+        (self.desk.raw_dir(leader) / "merge-check.exit").unlink(missing_ok=True)
+        launch = f"hansa-merge-{leader}-never-started"
+        self.desk.update(leader, merge_check={**mc, "phase": "starting", "pid": None, "pid_start": "",
+                                             "launch": launch})
+        resumed = Dispatcher(self.desk)
+        settings = self.desk.settings()
+
+        with unittest.mock.patch.object(run, "pids_with_arg",
+                                        side_effect=run.CannotLook("process arguments could not be read")) as lookup:
+            resumed.merge_checks(settings, starting=False)
+        lookup.assert_called_once_with(launch, mc["started"])
+        checks = [self.desk.meta(t)["merge_check"] for t in tasks]
+        self.assertEqual([check["phase"] for check in checks], ["starting"] + ["batched"] * (len(tasks) - 1))
+        self.assertFalse(any(check.get("alone") for check in checks))
+        self.assertGreater(checks[0]["lookup_failing_since"], 0)
+
+        with unittest.mock.patch.object(run, "pids_with_arg", return_value=[]) as lookup:
+            resumed.merge_checks(settings, starting=False)
+        lookup.assert_called_once_with(launch, mc["started"])
+        checks = [self.desk.meta(t)["merge_check"] for t in tasks]
+        self.assertEqual([(check["phase"], check.get("alone")) for check in checks], [("queued", True)] * len(tasks))
+        self.assertIsNone(checks[0].get("lookup_failing_since"))
+
     def test_merge_batch_restart_before_the_base_moves_checks_alone(self):
         self.batch_interrupted_landing(after_move=False)
 
