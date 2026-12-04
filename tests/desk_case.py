@@ -846,7 +846,7 @@ class DeskCase(unittest.TestCase):
                         faults.enter_context(unittest.mock.patch.object(module, name, writer))
             yield
 
-    def unrecordable_start(self, kind, recovering, persistent, restart=False):
+    def unrecordable_start(self, kind, recovering, persistent, restart=False, *, also_refuse=None):
         from hansa import release, run, run_checks, run_processes, run_workers
         # Each table cell has its own repository and desk, including when a base failure leaves a claim.
         folder = self.tmp / f"start-{kind.replace(' ', '-')}-{recovering}-{persistent}-{restart}"
@@ -907,6 +907,8 @@ class DeskCase(unittest.TestCase):
             for previous in procs:
                 self.assert_start_record_group_stopped(previous)
             launches.append(argv)
+            if kind == "check" and also_refuse:
+                kwargs["stdout"].write(b"check output before the pid was saved\n")
             if tid:
                 m = self.desk.meta(tid)
                 word = (m.get("merge_check") or {}).get("launch") if kind == "merge check" else m.get("launch")
@@ -916,9 +918,13 @@ class DeskCase(unittest.TestCase):
             procs.append(p)
             return p
         full = []
+        refused = []
         saved_worker_commands = []
 
         def before_write(module, name, path, data):
+            if also_refuse == (module, name, path.name):
+                refused.append(path)
+                raise OSError(errno.ENOSPC, f"cannot write {path.name}")
             if module is run_workers and name == "write_text" and path.name == run.RESUME_ARGV:
                 saved_worker_commands.append(path)
             if kind == "follow-up" and module is run_workers and name == "write_json" and path.name == run.FORKED_ROWS:
@@ -962,6 +968,9 @@ class DeskCase(unittest.TestCase):
                 self.assertEqual(len(procs), 1)
                 proc = procs[0]
                 self.assert_start_record_group_stopped(proc)
+                if also_refuse:
+                    self.assertEqual(len(refused), 1, also_refuse)
+                    self.assertFalse(refused[0].exists(), refused[0])
                 if persistent:
                     heartbeat = self.desk.state_dir / "heartbeat"
                     before = heartbeat.read_bytes()
@@ -1029,6 +1038,7 @@ class DeskCase(unittest.TestCase):
                 self.assertEqual((m["state"], m["phase"], m.get("pid")), ("failed", "", None), m)
                 prefix = "the lane's check could not run" if kind == "check" else "could not start"
                 self.assertIn(prefix + ": [Errno 28] start record disk full", m["error"])
+        return tid
 
     def serve_process(self, d, *, code=None, phase="", cancel=False, overdue=False, kind="work"):
         """A real short worker/check, or a sleeper that only serve should stop; no git changes to make."""

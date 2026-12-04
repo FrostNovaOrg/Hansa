@@ -169,9 +169,10 @@ class ServerTest(DeskCase):
         self.assertEqual(self.settle(d, cancelled)["state"], "cancelled")
 
     def test_serve_round_write_failure_table(self):
-        from hansa import release, run, run_records, run_results, run_sandbox, run_workers
+        from hansa import release, rests, run, run_records, run_results, run_sandbox, run_workers, run_worktrees
+        start_files = ("worker command", "sandbox probe", "project files manifest")
         steps = ("heartbeat", "finishing worker", "recovering", "check", "merge check", "time limits",
-                 "cancels", "tries", "releases", "starting new work", "publish", "worker command", "sandbox probe")
+                 "cancels", "tries", "releases", "starting new work", "publish", *start_files, "shared rest")
         s = self.desk.settings()
         s["concurrency"] = 8
         s["lanes"]["c"] = {**s["lanes"]["a"]}
@@ -179,7 +180,7 @@ class ServerTest(DeskCase):
         pending_recovery = None
         for step in steps:
             # The real worker-start rows fail before launch. The claim row also covers a persistent start failure.
-            modes = (False,) if step in ("worker command", "sandbox probe") else (None, False, True)
+            modes = (False,) if step in (*start_files, "shared rest") else (None, False, True)
             for sustained in modes:  # None: room on disk, including the base's record order
                 with self.subTest(step=step, sustained=sustained), contextlib.ExitStack() as patches:
                     d = Dispatcher(self.desk)
@@ -188,6 +189,15 @@ class ServerTest(DeskCase):
                     published_log = self.desk.tasks_dir / worker / "run.err"
                     if step == "publish":
                         pending_log.write_text("worker diagnostic\n")
+                    if step == "shared rest":
+                        # New work on c can still start when this worker's provider rests.
+                        s["providers"]["limited"] = {**s["providers"]["claude"], "config_dir": str(self.tmp / "limited")}
+                        s["lanes"]["limited"] = {**s["lanes"]["a"], "providers": ["limited"]}
+                        self.assertEqual(self.desk.save_settings(s), [])
+                        self.desk.update(worker, provider="limited", lane="limited")
+                        wt, base = run.prepare(self.desk, "limited", s["lanes"]["limited"], self.desk.meta(worker))
+                        self.desk.update(worker, worktree=str(wt), base=base)
+                        write_json(self.desk.raw_dir(worker) / "run.json", {"is_error": True, "api_error_status": 429})
                     other_worker, _ = self.serve_process(d, code=8)
                     recoveries = [self.desk.new_task("Recover a cancelled claim", lane="a")]
                     for tid in recoveries:
@@ -255,7 +265,7 @@ class ServerTest(DeskCase):
 
                     def starting(desk, tid, ln, pname):
                         trace.append("starting new work")
-                        if step in ("worker command", "sandbox probe"):
+                        if step in start_files:
                             return run_workers.start(desk, tid, ln, pname)
                         # Fail the claim before a process starts: unrecorded starts are another task.
                         desk.update(tid, state="running", phase="starting", provider=pname, started=time.time(),
@@ -313,6 +323,10 @@ class ServerTest(DeskCase):
                                     and path == command_file or
                                     step == "sandbox probe" and (obj, name) == (run_sandbox, "write_json")
                                     and path.name == "try-settings.json" or
+                                    step == "project files manifest" and (obj, name) == (run_worktrees, "write_json")
+                                    and path == command_file.parent / run_worktrees.PROJECT_FILES_MANIFEST or
+                                    step == "shared rest" and (obj, name) == (rests, "write_json")
+                                    and path == rests.rests_file() or
                                     step in ("heartbeat", "cancels") and path.name == "heartbeat"
                                     and isinstance(data, dict) or
                                     step == "finishing worker" and path == self.desk.tasks_dir / worker / "meta.json"
@@ -395,7 +409,12 @@ class ServerTest(DeskCase):
                     if step == "publish":
                         self.assertFalse(pending_log.exists())
                         self.assertEqual(published_log.read_text(), "worker diagnostic\n")
-                    if step in ("worker command", "sandbox probe"):
+                    if step == "shared rest":
+                        self.assertFalse(rests.rests_file().exists())
+                        self.assertGreater(self.desk.provider_state()["limited"]["cool_until"], time.time())
+                        m = self.desk.meta(worker)
+                        self.assertEqual((m["state"], m["attempts"][-1]["kind"]), ("queued", "limit"))
+                    if step in start_files:
                         self.assertFalse(any(e["task"] == new for e in self.events("task_started")))
                         self.assertEqual(self.desk.meta(new)["state"], "failed")
                         self.assertIn("could not start: [Errno 28] disk full", self.desk.meta(new)["error"])
@@ -450,6 +469,42 @@ class ServerTest(DeskCase):
         self.assertEqual((m["state"], m["exit"]), ("failed", 7))
         self.assertIn(".git file was changed", m["error"])
         self.assertEqual([e["task"] for e in self.events("worktree_git_changed")], [tid])
+
+    def test_a_finished_check_keeps_its_log_until_it_can_publish_it(self):
+        from hansa import run_records
+        d = Dispatcher(self.desk)
+        tid, proc, exit_file = self.serve_check_exit(d, code=9)
+        pending = exit_file.parent / "check.log"
+        public = self.desk.tasks_dir / tid / "check.log"
+        pending.write_text("check diagnostic\n")
+        with self.serve_full_disk(only=(run_records, "write_bytes")) as attempted:
+            self.failed_round(d)
+            self.assertEqual(attempted, [(run_records, "write_bytes", public)])
+            self.assertEqual(pending.read_text(), "check diagnostic\n")
+            self.assertFalse(public.exists())
+            self.assertIs(d.procs.get(tid), proc)
+        d.tick()
+        self.assertFalse(pending.exists())
+        self.assertEqual(public.read_text(), "check diagnostic\n")
+        check = self.desk.meta(tid)["check"]
+        self.assertEqual((check["exit"], check["ok"]), (9, False))
+
+    def test_a_lane_stays_held_until_serve_can_record_that_its_repo_is_back(self):
+        from hansa import run_sandbox, run_worktrees
+        d = Dispatcher(self.desk)
+        tid = self.desk.new_task("Wait for the repository", lane="a")
+        run_sandbox.start_hold(self.desk, tid, "a", run_worktrees.LaneCannotStart("repository was gone", "repo"))
+        held = self.desk.state_dir / run_sandbox.SANDBOX_HELD
+        before = held.read_bytes()
+        with self.serve_full_disk() as attempted:
+            self.failed_round(d)
+            self.assertIn((run_sandbox, "write_json", held), attempted)
+            self.assertEqual(held.read_bytes(), before)
+            self.assertEqual(self.desk.meta(tid)["state"], "queued")
+            self.assertEqual(self.events("task_started"), [])
+        self.assertEqual(self.settle(d, tid)["state"], "done")
+        self.assertNotIn("a", run_sandbox.sandbox_held(self.desk))
+        self.assertEqual([e["task"] for e in self.events("task_started")], [tid])
 
     def test_a_shared_rest_write_failure_keeps_the_local_rest(self):
         from hansa import rests, run
