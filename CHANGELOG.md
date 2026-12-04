@@ -30,6 +30,14 @@ Upgrading needs a few things done:
   ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
 - A session `hansa up` started before the upgrade gets none of the page's coordinator model and effort until
   `hansa up` starts it again.
+- A coordinator's session started before the upgrade runs the earlier mod until `hansa up` or `hansa coordinator`
+  starts it again. Until then the page's helpers' settings reach only the three helper definitions, and logins are
+  compared as before ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
+- The helpers' effort on the page now overrides an effort the Agent call names
+  ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
+- On its first round after the upgrade, `hansa serve` repairs each older blocked task once: it writes hansa's fixed
+  report again and checks the event log for its stopped processes' command lines and resume events
+  ([When a provider's safety check stops a run](docs/tasks.md#when-a-providers-safety-check-stops-a-run)).
 - Each start of `hansa coordinator` rewrites the allow rules in the desk's `.claude/settings.json` to hansa's own,
   keeping the earlier file in `.hansa/`; keep your own rules in `.claude/settings.local.json`.
 - A lane whose setup writes or deletes a folder named `.claude`, `.codex` or `.agents` in the worktree is now
@@ -496,10 +504,16 @@ Upgrading needs a few things done:
   holds until the page changes. A provider on another endpoint or login, and **Compact while working at**, still
   wait for the next start
   ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
+- **One rule for when two logins are the same.** When the page's coordinator provider is a subscription, `hansa up`'s
+  launcher, the coordinator's mod, `hansa status`, `hansa explain` and the page's note after a save all count its
+  login as the session's own even when written differently: blank, `~/.claude` and the home folder's `.claude` in
+  full (ignoring `.`, `..` and extra `/`s) count as one login, while a symbolic link to it does not. All of them
+  agree whether a model change reaches the running session
+  ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
 - The page's note after a save, `hansa status` and `hansa explain` say, for the coordinator's model, provider and
   effort, the helpers' model and effort and **Compact while working at**, when each reaches the desk's coordinator
-  session: from its next turn, at its next helper, at its next start, or only once `hansa up` or
-  `hansa coordinator` starts it again. The three agree for each kind of session
+  session: from its next turn, on each subagent's next request or next start, at its next start, or only once
+  `hansa up` or `hansa coordinator` starts it again. The three agree for each kind of session
   ([Settings on the web page](docs/desk.md#settings-on-the-web-page)).
 - Settings save errors use the page's field labels and selected language.
 - Push addresses show the recognized service while typing. Bare Bark keys need at least eight characters;
@@ -574,6 +588,15 @@ Upgrading needs a few things done:
   This covers Claude Code, Kimi's and DeepSeek's addresses and Codex. A Codex run the provider moves to another
   model stops the same way. Such a run keeps only checked pictures, in `.hansa/blocked/<id>/pictures/` (at most
   8 PNG, JPEG or WebP files of up to 2 MiB each, none holding a key), and its note counts what was left out.
+- For a run stopped by its provider's safety check, its output and progress are hidden from `hansa status`,
+  `hansa wait`, `hansa show`, `hansa diff`, `hansa git` and the page as soon as its result shows the stop, and while
+  hansa sets it aside; while hansa finishes the block, `hansa cancel` refuses it, closing or retrying its parent
+  leaves a verification for the principal, and the lane stays occupied. When writes fail at its end (a full disk,
+  say), the run still ends `blocked`, with one to-do for the principal and hansa's fixed report; later rounds write
+  what could not be written and quiet the stopped processes' command lines and resume events in the event log, while
+  the task's note says what is still pending. Once a verification has ended `blocked`, closing, retrying or merging
+  the task it checked records the verification as closed, and it leaves `hansa status` once its to-do is closed
+  ([When a provider's safety check stops a run](docs/tasks.md#when-a-providers-safety-check-stops-a-run)).
 - When a timed rest holds tasks, the coordinator hears once with the provider, reason, end time and waiting tasks; `hansa wait` shows the reason.
 - Use Claude's login or compatible providers, with per-provider models, effort and ordered lane
   selection. Known keys are redacted from published text and logs.
@@ -582,12 +605,17 @@ Upgrading needs a few things done:
   Saving a key with a backslash or double quote also removes it from stored checks, task records and to-dos.
   Checks and rests remove keys saved while the check or run was in progress before storing their text.
   Checks remove known keys before cutting text to 200 characters.
-- On the page (**Settings, Coordinator**) the coordinator's helpers (scout, reviewer, operator) can have a model
-  of their own, such as a cheaper one; left empty, they run on the coordinator's model as before.
-  Beside it, the principal can set the helpers' effort; empty keeps each helper's own. A change applies to the
-  next helper the running coordinator starts; when the save cannot rewrite the helper definitions, the note after
-  it, `hansa status` and `hansa explain` say that the new values wait for the next start, and why
-  ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
+- **The helpers' model and effort on the page hold for every subagent of the coordinator's session** (under
+  Settings, Coordinator): scout, reviewer and operator, and also general-purpose, Explore and forked subagents, in a
+  session started by `hansa coordinator` or by `hansa up` from a recorded command. The effort applies from each
+  subagent's next request after a save, even when the Agent call names another. The model applies when the Agent call
+  names none (a model the call names stands, and a resumed subagent keeps its own; left blank, they use the
+  coordinator's model). A blank helpers' effort keeps each helper's own shipped level (via its definition in
+  `.claude/agents/`) and leaves other subagents as Claude Code starts them. When a save cannot rewrite the helper
+  definitions in `.claude/agents/`, the note after it, `hansa status` and `hansa explain` say that the definitions
+  wait for the next start, and why
+  ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply),
+  [Choosing models](docs/models.md#coordinator)).
 - Usage limits requeue work and rest the provider until its reported reset, or a configured rest.
   Desks sharing a login share usage and credit rests; confirming a top-up clears shared credit rests.
 - Connection failures hold the provider until a check answers, then resume tasks from safe saved
