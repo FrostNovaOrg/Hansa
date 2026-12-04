@@ -9,3 +9,5 @@ hansa/mod/tsconfig.json
 contrib/codex/codex.env
 contrib/codex/trial.env
 contrib/codex/logs/
+# optional MIT @earendil-works/pi-tui frontend dependencies for Antigravity coordinator
+hansa/acp_host/pi_tui/node_modules/

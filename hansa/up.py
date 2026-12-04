@@ -1767,8 +1767,11 @@ def coordinator_up(desk: Desk) -> bool:
               f"In a terminal of your own: {by_hand(plan)}")
         return True
     if not plan["kind"]:
-        print("No recorded coordinator start, and a new desk; starting hansa coordinator in the desk. The first start "
-              "in a folder asks whether to trust it: attach and answer.")
+        if plan.get("coordinator_kind") == "antigravity":
+            print("No recorded coordinator start, and a new desk; starting Antigravity ACP coordinator in the desk.")
+        else:
+            print("No recorded coordinator start, and a new desk; starting hansa coordinator in the desk. The first start "
+                  "in a folder asks whether to trust it: attach and answer.")
     saved = rec.get("tmux") if isinstance(rec.get("tmux"), dict) else {}
     serve = (read_json(desk.state_dir / "serve-start.json", {}) or {}).get("tmux") or {}
     server = saved.get("server") or (serve.get("server") if isinstance(serve, dict) else None) or desk_server(desk)

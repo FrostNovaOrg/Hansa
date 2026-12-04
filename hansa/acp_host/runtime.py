@@ -482,9 +482,15 @@ class AntigravityCoordinatorHost:
                 on_log=lambda msg: asyncio.create_task(self._emit({"type": "system_log", "text": msg})),
             )
 
-            # 5. Start Inbox Bridge & Hansa notify follower
+            # 5. Start Inbox Bridge (notify follower registers after session opens so active model is exact)
             self.inbox_bridge = InboxBridge(self.inbox_socket)
             await self.inbox_bridge.start()
+
+            # 6. Start main Antigravity ACP coordinator session
+            self.driver = self._create_coordinator_driver()
+            await self.driver.start()
+            await self._open_coordinator_session()
+
             if self._enable_notify_follower:
                 try:
                     sess = {"pid": os.getpid(), "start": notify.proc_start(os.getpid())}
@@ -499,11 +505,6 @@ class AntigravityCoordinatorHost:
                     )
                 except Exception as exc:  # noqa: BLE001
                     await self._emit({"type": "system_log", "text": f"hansa: inbox follower not started ({exc})"})
-
-            # 6. Start main Antigravity ACP coordinator session
-            self.driver = self._create_coordinator_driver()
-            await self.driver.start()
-            await self._open_coordinator_session()
 
             # 7. Background loops for idle inbox delivery & lean status snapshots
             self._inbox_task = asyncio.create_task(self._inbox_delivery_loop())
@@ -575,7 +576,47 @@ class AntigravityCoordinatorHost:
             thought_level=self.thought_level,
             lock_mode="default",
         )
+        # Sync effective model & thought level back from agy acp (e.g. when requested model fell back).
+        if self.driver.current_model:
+            self.model = self.driver.current_model
+            if self.helper_broker is not None:
+                self.helper_broker.coordinator_model = self.model
+        if self.driver.current_thought_level:
+            self.thought_level = self.driver.current_thought_level
         self._record_antigravity_session(self.driver.session_id)
+
+    def _config_option_choices(self, *keys: str) -> list[dict[str, str]]:
+        drv = self.driver
+        if drv is None:
+            return []
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for opt in drv.config_options:
+            oid = str(opt.get("id") or "")
+            cat = str(opt.get("category") or "")
+            if oid not in keys and cat not in keys:
+                continue
+            for item in opt.get("options") or []:
+                if not isinstance(item, dict):
+                    continue
+                val = str(item.get("value") or "")
+                if not val or val in seen:
+                    continue
+                seen.add(val)
+                out.append({
+                    "value": val,
+                    "label": str(item.get("name") or item.get("label") or val),
+                    "description": str(item.get("description") or ""),
+                })
+        return out
+
+    def available_models(self) -> list[dict[str, str]]:
+        """Return models advertised by the active `agy acp` session."""
+        return self._config_option_choices("model")
+
+    def available_efforts(self) -> list[dict[str, str]]:
+        """Return thought/reasoning levels advertised by the active `agy acp` session."""
+        return self._config_option_choices("thought_level", "thinking_level")
 
     async def send_prompt(self, text: str, *, origin: str = "principal") -> dict[str, Any]:
         """Run one serialized turn against the coordinator ACP session with stall watchdog & active compaction."""

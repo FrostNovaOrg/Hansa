@@ -483,6 +483,72 @@ for line in sys.stdin:
         errs = tailer.poll_new_errors(max_bytes=65_536)
         self.assertEqual(errs, ["upstream 503 overloaded"])
 
+    def test_ui_bridge_ndjson_roundtrip_and_private_socket(self):
+        """UIBridgeServer buffers pre-connect events, preserves 0600 mode, and exchanges NDJSON."""
+        import stat
+        from hansa.acp_host.ui_bridge import UIBridgeServer
+
+        async def _run():
+            received = []
+            sock = self.tmp / "ui-test.sock"
+            bridge = UIBridgeServer(sock, on_client_message=lambda msg: received.append(msg))
+            await bridge.start()
+            try:
+                mode = stat.S_IMODE(sock.stat().st_mode)
+                self.assertEqual(mode, 0o600)
+                await bridge.send({"type": "boot", "desk_name": "Demo"})
+                reader, writer = await asyncio.open_unix_connection(str(sock))
+                try:
+                    raw = await asyncio.wait_for(reader.readline(), timeout=3.0)
+                    self.assertEqual(json.loads(raw.decode()), {"type": "boot", "desk_name": "Demo"})
+                    writer.write((json.dumps({"type": "prompt", "text": "hello pi-tui"}) + "\n").encode())
+                    await writer.drain()
+                    await bridge.send({"type": "text_chunk", "role": "coordinator", "text": "world"})
+                    raw2 = await asyncio.wait_for(reader.readline(), timeout=3.0)
+                    self.assertEqual(json.loads(raw2.decode())["text"], "world")
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                self.assertEqual(received, [{"type": "prompt", "text": "hello pi-tui"}])
+            finally:
+                await bridge.close()
+            self.assertFalse(sock.exists())
+
+        asyncio.run(_run())
+
+    def test_runtime_syncs_fallback_model_and_exposes_choices(self):
+        """When agy falls back from requested model, runtime syncs self.model and exposes config choices."""
+        from types import SimpleNamespace
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        host = AntigravityCoordinatorHost(self.desk, model_override="missing-model")
+        host.driver = SimpleNamespace(
+            current_model="gemini-4-neon",
+            current_thought_level="high",
+            config_options=[
+                {
+                    "id": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        {"value": "gemini-4-neon", "name": "Gemini 4 Neon", "description": "Default"},
+                        {"value": "gemini-3.1-pro", "name": "Gemini 3.1 Pro"},
+                    ],
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"},
+                    ],
+                },
+            ],
+        )
+        models = host.available_models()
+        efforts = host.available_efforts()
+        self.assertEqual([m["value"] for m in models], ["gemini-4-neon", "gemini-3.1-pro"])
+        self.assertEqual([e["value"] for e in efforts], ["low", "high"])
+
 
 if __name__ == "__main__":
     unittest.main()

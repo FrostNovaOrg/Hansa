@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -24,7 +25,7 @@ from typing import Any
 
 from .. import plugin
 from ..desk import Desk, read_json
-from . import textual_available
+from . import pi_tui_available, textual_available
 from .runtime import AntigravityCoordinatorHost
 from .session_driver import PermissionPromptEvent
 
@@ -95,7 +96,9 @@ async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emi
         return False
     if cmd == "/model":
         if not arg:
-            emit_fn(f"[system] Current model: {host.model} (usage: /model <model-id>)")
+            avail = host.available_models()
+            avail_str = f" | available: {', '.join(m['value'] for m in avail)}" if avail else ""
+            emit_fn(f"[system] Current model: {host.model}{avail_str} (usage: /model <model-id>)")
         else:
             ok = await host.switch_model(arg)
             emit_fn(f"[system] Model -> {host.model}" if ok else f"[system] Model {arg!r} not advertised by agy acp.")
@@ -613,8 +616,30 @@ def launch_tui(
     clear_daily: str = "",
     plain: bool = False,
 ) -> int:
-    """Launch the TUI-first Antigravity coordinator (Textual when available, else plain CLI)."""
-    if not plain and textual_available() and sys.stdin.isatty() and sys.stdout.isatty():
+    """Launch the Antigravity coordinator TUI (`@earendil-works/pi-tui` preferred, else Textual, else plain CLI)."""
+    pref = os.environ.get("HANSA_ANTIGRAVITY_UI", "").strip().lower()
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    if plain or pref == "plain" or not is_tty:
+        return asyncio.run(
+            run_plain_cli(
+                desk,
+                provider_name=provider_name,
+                model=model,
+                effort=effort,
+                clear_daily=clear_daily,
+            )
+        )
+    if pref in ("", "pi", "pi-tui") and pi_tui_available():
+        from .ui_bridge import run_pi_tui
+
+        return run_pi_tui(
+            desk,
+            provider_name=provider_name,
+            model=model,
+            effort=effort,
+            clear_daily=clear_daily,
+        )
+    if pref in ("", "textual") and textual_available():
         return run_textual_tui(
             desk,
             provider_name=provider_name,

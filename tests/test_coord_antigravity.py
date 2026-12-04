@@ -278,6 +278,7 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(self.desk.save_settings(s), [])
 
         with mock.patch.object(acp_host, "acp_available", return_value=True), \
+                mock.patch.object(acp_host, "pi_tui_available", return_value=False), \
                 mock.patch.object(acp_host, "textual_available", return_value=False):
             res = doctor.check("en", desk=self.desk)
         by_name = {r["name"]: r for r in res["rows"]}
@@ -287,6 +288,14 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(by_name["Antigravity TUI"]["state"], "note")
         self.assertEqual(by_name["Antigravity policy"]["state"], "ok")
         self.assertIn("320k/380k/440k", by_name["Antigravity policy"]["found"])
+
+        with mock.patch.object(acp_host, "acp_available", return_value=True), \
+                mock.patch.object(acp_host, "pi_tui_available", return_value=True), \
+                mock.patch.object(acp_host, "textual_available", return_value=False):
+            res_pi = doctor.check("en", desk=self.desk)
+        by_name_pi = {r["name"]: r for r in res_pi["rows"]}
+        self.assertEqual(by_name_pi["Antigravity TUI"]["state"], "ok")
+        self.assertIn("pi-tui", by_name_pi["Antigravity TUI"]["found"])
 
         # Missing ACP SDK fails doctor cleanly
         with mock.patch.object(acp_host, "acp_available", return_value=False):

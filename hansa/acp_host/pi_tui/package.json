@@ -1,0 +1,10 @@
+{
+  "name": "hansa-pi-tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MIT pi-tui terminal frontend for Hansa Antigravity ACP Coordinator",
+  "dependencies": {
+    "@earendil-works/pi-tui": "^1.8.0"
+  }
+}

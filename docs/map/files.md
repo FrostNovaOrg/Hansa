@@ -139,9 +139,13 @@
 - `hansa/acp_host/hook_shim.py`
 - `hansa/acp_host/inbox_bridge.py`
 - `hansa/acp_host/lifecycle.py`
+- `hansa/acp_host/pi_tui/main.mjs`
+- `hansa/acp_host/pi_tui/package-lock.json`
+- `hansa/acp_host/pi_tui/package.json`
 - `hansa/acp_host/runtime.py`
 - `hansa/acp_host/session_driver.py`
 - `hansa/acp_host/tui.py`
+- `hansa/acp_host/ui_bridge.py`
 
 ## `hansa/aes.py`
 - `hansa/aes.py`

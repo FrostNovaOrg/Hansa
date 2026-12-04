@@ -348,13 +348,30 @@ def check(lang=None, *, desk=None, antigravity=False):
             tr("required for Antigravity ACP coordinator", "Antigravity ACP 协调席必需"),
             req_fix)
 
-        tui_ok = acp_host.textual_available()
+        pi_ok = acp_host.pi_tui_available()
+        textual_ok = acp_host.textual_available()
+        tui_ok = pi_ok or textual_ok
+        pi_fix = tr(
+            "npm --prefix hansa/acp_host/pi_tui install",
+            "安装推荐的 MIT pi-tui 前端：npm --prefix hansa/acp_host/pi_tui install（或保留 Textual）",
+        )
+        if pi_ok:
+            tui_found = tr("@earendil-works/pi-tui (MIT) installed", "已安装 @earendil-works/pi-tui (MIT)")
+        elif textual_ok:
+            tui_found = tr(
+                "textual installed (optional: install pi-tui for native scroll/IME)",
+                "已安装 textual（可选安装 pi-tui 以获得原生滚动和中文输入法体验）",
+            )
+        else:
+            tui_found = tr(
+                "no TUI frontend installed (will fall back to --plain CLI)",
+                "未安装 TUI 前端（将自动回退到 --plain 纯终端模式）",
+            )
         row("Antigravity TUI",
             "ok" if tui_ok else "note",
-            tr("textual installed", "已安装 textual") if tui_ok
-            else tr("textual not installed (will fall back to --plain CLI)", "未安装 textual（将自动回退到 --plain 纯终端模式）"),
+            tui_found,
             tr("recommended for rich terminal TUI", "建议安装，用于交互式终端 TUI"),
-            req_fix)
+            pi_fix if not pi_ok else req_fix)
 
         if desk is not None:
             load_err = coord_antigravity.policy_load_problem(desk)
