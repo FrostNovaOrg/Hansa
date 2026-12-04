@@ -1,10 +1,12 @@
-"""Workers: start one Claude Code run per task, record what came back, and
-keep the queue moving.
+"""Workers: keep the queue moving, one Claude Code run per task. The server's
+round (Dispatcher) is here; starting a run is hansa/run_workers.py's, and
+recording what came back hansa/run_results.py's. This module also offers the
+other hansa/run_*.py modules' names to existing callers.
 
 A worker is `claude -p` in the lane's git worktree, on a branch of its own
 (task/<id>). The prompt goes in on stdin; the JSON result lands in
 .hansa/runs/<id>/run.json, and hansa publishes it into tasks/<id>/ without keys when the
-worker ends. Nothing here needs the worker to know about hansa.
+worker ends (hansa/run_results.py). Nothing in these modules needs the worker to know about hansa.
 """
 from __future__ import annotations
 
@@ -237,7 +239,8 @@ class WorkerBench:
 
 
 class Dispatcher:
-    """Starts queued tasks while lanes are free, and finishes the ones that ended."""
+    """Starts queued tasks while lanes are free, and finishes the ones that ended: it decides when; starting a
+    worker is hansa/run_workers.py's (start), and finishing one hansa/run_results.py's (finish)."""
 
     def __init__(self, desk: Desk) -> None:
         self.desk = desk
@@ -485,7 +488,8 @@ class Dispatcher:
 
     def check(self, m: dict, s: dict) -> None:
         """Run the lane's check on a task whose worker is done: or take over the one an earlier
-        server started, or finish the one it left finished."""
+        server started, or finish the one it left finished. Starting and finishing a check is
+        hansa/run_checks.py's (start_check, finish_check)."""
         desk, tid = self.desk, m["id"]
         ended = {"worktree": m.get("worktree"), "started": m.get("check_started")}
         key = ("check", tid, m.get("launch"))
@@ -542,7 +546,7 @@ class Dispatcher:
         """Finish merge checks that ended, stop those cancelled or over the lane's time, take over or finish
         those an earlier server left, and start queued ones on free lanes (also while dispatch is paused:
         they use no provider; neither they nor a merge without a check while starting is False, with free space
-        under the floor)."""
+        under the floor). Starting, finishing and landing a merge check is hansa/run_checks.py's."""
         desk = self.desk
         recover_merge_batches(desk, self.tasks())
         for tid, proc in list(self.merge_procs.items()):
@@ -670,7 +674,7 @@ class Dispatcher:
     def tries(self, s: dict, starting: bool = True) -> None:
         """Finish tries that ended, stop those over the lane's time, finish those an earlier server left, and
         start queued ones (also while dispatch is paused: they use no provider; not while starting is False, with
-        free space under the floor)."""
+        free space under the floor). Starting and finishing a try is hansa/run_checks.py's (start_try, finish_try)."""
         desk = self.desk
         for ln, proc in list(self.try_procs.items()):
             with serve_step():
@@ -734,7 +738,8 @@ class Dispatcher:
 
     def probe_providers(self, s: dict, *, quota_allowed: bool = True) -> None:
         """Check unreachable providers and long usage rests without holding up a round.
-        The last start is kept with provider state so restarting serve does not shorten the interval."""
+        The last start is kept with provider state so restarting serve does not shorten the interval.
+        The check itself is hansa/run_providers.py's (check_provider)."""
         waiting = None
         for name in s["providers"]:
             worker = self.probes.get(name)

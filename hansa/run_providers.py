@@ -664,17 +664,18 @@ def antigravity_env(p: dict) -> dict:
             "HANSA_ANTIGRAVITY_HOME": p["antigravity_home"], "HANSA_ANTIGRAVITY_SRT": srt_bin()}
 
 
-# What hansa/run.py does for a provider of an adapter kind, whose program runs in place of `claude`, by kind. Its keys
-# are those of hansa/desk.py's ADAPTER_KINDS, which holds the kind's settings (its sign-in folder's field among them,
-# home_field). An entry: "program", the adapter hansa starts in place of claude (a function, read at each start);
-# "problem", its installation check ('' when it can run); "read_env", the variables of what the adapter keeps from a
-# run, given before the rest (desk, check: for a provider check); "env", the kind's other variables for one run
-# (the provider's entry); "login", the sign-in command a lost login's remedy names. Its runs get the Read rules of
-# adapter runs (start) and not NO_SHARED_CHECKLIST_ENV; a missing claude holds no lane whose providers are all of
-# adapter kinds. A run of such a kind never goes on in an earlier conversation (continuation, restarted); its 401 or
-# 403 is a lost sign-in, in a run and a provider check alike (unusable_reason's codex). MODEL_CHANGES needs an entry
-# for each kind here. "label", the adapter's name in a sentence (adapter_label); "turn_unit", what its ceiling
-# counts (total_time_note).
+# What hansa does for a provider of an adapter kind, whose program runs in place of `claude`, by kind: read here, in
+# hansa/run_providers.py, for the run's program, environment and failures, and hansa/run_workers.py starts and goes on
+# with its runs. Its keys are those of hansa/desk.py's ADAPTER_KINDS, which holds the kind's settings (its sign-in
+# folder's field among them, home_field). An entry: "program", the adapter hansa starts in place of claude (a
+# function, read at each start); "problem", its installation check ('' when it can run); "read_env", the variables of
+# what the adapter keeps from a run, given before the rest (desk, check: for a provider check); "env", the kind's
+# other variables for one run (the provider's entry); "login", the sign-in command a lost login's remedy names. Its
+# runs get the Read rules of adapter runs (start) and not NO_SHARED_CHECKLIST_ENV; a missing claude holds no lane
+# whose providers are all of adapter kinds (hansa/run.py's Dispatcher). A run of such a kind never goes on in an
+# earlier conversation (continuation, restarted); its 401 or 403 is a lost sign-in, in a run and a provider check
+# alike (unusable_reason's codex). MODEL_CHANGES needs an entry for each kind here. "label", the adapter's name in a
+# sentence (adapter_label); "turn_unit", what its ceiling counts (total_time_note).
 ADAPTERS = {
     "codex": {"program": lambda: CODEX_ADAPTER, "problem": lambda p: codex_problem(p),
               "read_env": lambda desk, check=False: {"HANSA_CODEX_READ_POLICY": codex_read_policy(desk, check=check)},
