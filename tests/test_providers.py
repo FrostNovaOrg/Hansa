@@ -768,11 +768,16 @@ class ProviderTest(DeskCase):
         proc.wait(timeout=20)
         mc = self.desk.meta(tasks[0])["merge_check"]
         (self.desk.raw_dir(tasks[0]) / "merge-check.exit").unlink(missing_ok=True)
+        launch = f"hansa-merge-{tasks[0]}-never-started"
         self.desk.update(tasks[0], merge_check={**mc, "phase": "starting", "pid": None,
-                                               "launch": f"hansa-merge-{tasks[0]}-never-started"})
+                                               "launch": launch})
         resumed = Dispatcher(self.desk)
-        resumed.merge_checks(self.desk.settings(), starting=False)
-        self.assertTrue(all(self.desk.meta(t)["merge_check"]["alone"] for t in tasks))
+        # This launch word was never used. An unreadable unrelated process can defer a real lookup.
+        with unittest.mock.patch.object(run, "pids_with_arg", return_value=[]) as lookup:
+            resumed.merge_checks(self.desk.settings(), starting=False)
+        lookup.assert_called_once_with(launch, mc["started"])
+        checks = [self.desk.meta(t)["merge_check"] for t in tasks]
+        self.assertEqual([(check["phase"], check.get("alone")) for check in checks], [("queued", True)] * len(tasks))
         self.assertEqual([m["state"] for m in self.batch_finish(resumed, tasks, gates)], ["merged"] * 3)
         self.assertEqual([line.split()[0] for line in runs.read_text().splitlines()], [blocker, tasks[0], *tasks])
 
