@@ -279,27 +279,46 @@ def _head_back(desk: Desk, wt: Path, branch: str) -> bool:
     return True
 
 
+def quiet_process_event(e: dict) -> dict:
+    """What can be shown of a blocked run's background work, even while its log rewrite is pending."""
+    if e.get("event") not in ("task_resumed", "left_running_stopped"):
+        return e
+    key = "left" if e["event"] == "task_resumed" else "processes"
+    values = e.get(key)
+    if not values:
+        return e
+    if not isinstance(values, list):
+        return {**e, key: []}
+    kept = []
+    if key == "processes":
+        for process in values:
+            pid = str(process).partition(" ")[0]
+            if re.fullmatch(r"[0-9]+", pid):
+                kept.append(pid)
+    return e if kept == values else {**e, key: kept, "count": len(values)}
+
+
 def _quiet_left_running_events(desk: Desk, tid: str) -> None:
-    """The task's left_running_stopped events written with command lines (sweep, at a ceiling before the stop): each
-    rewritten in place, under the log's lock (append_event), to its process ids and their count, padded with spaces
-    to its own length so that no reader's place in the log moves."""
-    with open(desk.events_path, "r+b") as fh, event_log_lock(desk.events_path, fh):
+    """Remove commands and descriptions from this task's stop and resume events under the log lock.
+    Pad each replacement to its original length so that no reader's place in the log moves."""
+    try:
+        log = open(desk.events_path, "r+b")
+    except FileNotFoundError:
+        return
+    with log as fh, event_log_lock(desk.events_path, fh):
         found, at = [], 0
         for line in iter(fh.readline, b""):
-            if b'"left_running_stopped"' in line and tid.encode() in line:
+            if (b'"left_running_stopped"' in line or b'"task_resumed"' in line) and tid.encode() in line:
                 found.append((at, line.rstrip(b"\n")))
             at += len(line)
         for at, line in found:
             e = event_record(line)
-            if not e or e.get("event") != "left_running_stopped" or e.get("task") != tid \
-                    or not isinstance(e.get("processes"), list):
+            if not e or e.get("task") != tid or (quiet := quiet_process_event(e)) is e:
                 continue
-            pids = [str(p).split(" ", 1)[0] for p in e["processes"]]
-            if pids == e["processes"]:
-                continue
-            for new in ({**e, "processes": pids, "count": len(pids)}, {**e, "processes": [], "count": len(pids)},
-                        {"ts": e.get("ts"), "event": e["event"], "task": tid}):
-                data = json.dumps(new, ensure_ascii=False).encode()
+            basic = {k: e[k] for k in ("ts", "event", "task") if k in e}
+            key = "left" if e["event"] == "task_resumed" else "processes"
+            for new in (quiet, {**basic, key: [], "count": quiet.get("count", 0)}, basic):
+                data = json.dumps(new, ensure_ascii=False, separators=(",", ":")).encode()
                 if len(data) <= len(line):
                     fh.seek(at)
                     fh.write(data + b" " * (len(line) - len(data)))
@@ -307,15 +326,20 @@ def _quiet_left_running_events(desk: Desk, tid: str) -> None:
         fh.flush()
 
 
-def _blocked_files(desk: Desk, tid: str, *, report: bool, events: bool, set_aside_note: str) -> dict:
-    """Write the public records. Keep each unfinished write and the original set-aside note across rounds."""
+def _event_repair_pending(desk: Desk, tid: str) -> bool:
+    try:
+        _quiet_left_running_events(desk, tid)
+    except OSError:
+        return True
+    return False
+
+
+def _blocked_files(desk: Desk, tid: str, *, report: bool, events_pending: bool, set_aside_note: str) -> dict:
+    """Write the fixed report if requested. Keep each unfinished write and the original set-aside note."""
     pending, notes = {}, []
-    if events:
-        try:
-            _quiet_left_running_events(desk, tid)
-        except OSError:
-            pending["events"] = True
-            notes.append("the event log still holds the stopped processes' command lines")
+    if events_pending:
+        pending["events"] = True
+        notes.append("the event log still holds the stopped processes' command lines")
     if report:
         path = desk.tasks_dir / tid / "result.md"
         try:
@@ -334,28 +358,40 @@ def _blocked_files(desk: Desk, tid: str, *, report: bool, events: bool, set_asid
     return {"pending": pending, **({"note": "; ".join(notes)[:600]} if notes else {})}
 
 
+def blocked_write_status(desk: Desk, tid: str, event: str, error: str = "") -> None:
+    """Report a blocked write failure once while it persists. A successful write clears its warning."""
+    key = (tid, event)
+    if not error:
+        desk.blocked_write_errors.discard(key)
+    elif key not in desk.blocked_write_errors:
+        try:
+            desk.event(event, task=tid, error=error)
+        except OSError:
+            return  # report it on a later attempt when the log can be written
+        desk.blocked_write_errors.add(key)
+
+
 def repair_blocked_files(desk: Desk, m: dict) -> None:
     """Retry pending writes, also checking older blocks which recorded neither kind of failure."""
     b, tid = m.get("blocked") or {}, m["id"]
     pending = b.get("pending")
-    if pending == {}:
+    # Older blocks checked only process-stop events. A later try may have cleared resumed from the task.
+    checked_events = m.get("process_events_checked")
+    if pending == {} and checked_events:
         return
-    if pending is None:  # written before block recorded either failure
-        report = True  # even a present report may still hold an earlier try's words
-        events = bool(m.get("left_running_count"))
-        note = b.get("note", "")
-    else:
-        report, events = pending.get("report"), pending.get("events")
-        note = pending.get("set_aside_note", "")
-    files = _blocked_files(desk, tid, report=report, events=events, set_aside_note=note)
-    if files == {k: b[k] for k in ("pending", "note") if k in b}:
+    report = m.get("phase") != "blocking" if pending is None else pending.get("report")
+    note = pending.get("set_aside_note", "") if pending else b.get("note", "")
+    check_events = not checked_events or (pending or {}).get("events")
+    events_pending = check_events and _event_repair_pending(desk, tid)
+    files = _blocked_files(desk, tid, report=report, events_pending=events_pending, set_aside_note=note)
+    if checked_events and files == {k: b[k] for k in ("pending", "note") if k in b}:
         return
 
     def repaired(x):
         blocked = dict(x.get("blocked") or {})
         blocked.pop("pending", None)
         blocked.pop("note", None)
-        return {"blocked": {**blocked, **files}}
+        return {"blocked": {**blocked, **files}, "process_events_checked": True}
 
     desk.change(tid, repaired)
 
@@ -467,7 +503,9 @@ def block(desk: Desk, tid: str, returncode) -> dict:
     removed, and the run is blocked all the same."""
     meta = desk.meta(tid)
     if meta.get("phase") == "blocking":
-        return finish_block(desk, meta)
+        repair_blocked_files(desk, meta)
+        return finish_block(desk, desk.meta(tid))
+    events_pending = _event_repair_pending(desk, tid)
     sweep(desk, tid, quiet=True)
     folder = blocked_folder(desk, tid)
     raw = desk.state_dir / "runs" / tid
@@ -505,14 +543,15 @@ def block(desk: Desk, tid: str, returncode) -> dict:
         usage = {}
     # Keep the original refusal in place until the desk can remember the decision without it.
     # The running task holds its lane until its worktree and private files have been cleared.
-    events = any(isinstance(x, dict) and x.get("command") for x in left)
-    meta = desk.update(tid, phase="blocking", exit=returncode, usage=usage, left_running=[], left_running_count=len(left),
-                       head="", commits=0, files=[], stat="",
-                       resumed={k: v for k, v in (meta.get("resumed") or {}).items() if k != "left"} or None,
+    resumed = {k: v for k, v in (meta.get("resumed") or {}).items() if k != "left"}
+    files = _blocked_files(desk, tid, report=False, events_pending=events_pending,
+                           set_aside_note=desk.redact("; ".join(problems))[:600])
+    meta = desk.update(tid, phase="blocking", pid=None, pid_start="", exit=returncode, usage=usage,
+                       left_running=[], left_running_count=len(left), head="", commits=0, files=[], stat="",
+                       resumed=resumed or None, process_events_checked=True,
                        blocked={"reason": "safety", "action": "human_review", "provider": meta.get("provider", ""),
                                 "model": meta.get("model_asked", ""), "at": now(), "todo": None,
-                                "events": events, "folder": folder is not None,
-                                **({"note": desk.redact("; ".join(problems))[:600]} if problems else {})},
+                                "folder": folder is not None, **files},
                        **({"verdict": ""} if meta.get("kind") == "verify" else {}))
     return finish_block(desk, meta)
 
@@ -522,14 +561,19 @@ def finish_block(desk: Desk, meta: dict) -> dict:
     tid = meta["id"]
     b = dict(meta["blocked"])
     folder = blocked_folder(desk, tid) if b.pop("folder") else None
+    b.pop("events", None)  # a block prepared before stop and resume events were quieted at the start
+    pending = b.pop("pending")
+    note = b.pop("note", "")
+    set_aside_note = pending.get("set_aside_note", "") if pending else note
+    events_pending = pending.get("events", False)
     raw = desk.state_dir / "runs" / tid
 
     def record_problem(problem: str) -> None:
-        previous = b.get("note", "")
-        if problem not in previous:
-            note = desk.redact("; ".join(filter(None, [previous, problem])))[:600]
-            desk.change(tid, lambda x: {"blocked": {**x["blocked"], "note": note}})
-            b["note"] = note
+        nonlocal set_aside_note
+        if problem not in set_aside_note:
+            set_aside_note = desk.redact("; ".join(filter(None, [set_aside_note, problem])))[:600]
+            files = _blocked_files(desk, tid, report=False, events_pending=events_pending, set_aside_note=set_aside_note)
+            desk.change(tid, lambda x: {"blocked": {**x["blocked"], **files}})
 
     def aside(src, name: str) -> None:
         label = "a conversation record" if name.startswith("conversation/") else Path(src).name
@@ -588,7 +632,7 @@ def finish_block(desk: Desk, meta: dict) -> dict:
         aside(raw / name, name)
     for name in ("run.json", "run.err"):  # an earlier try's, published: this run went on from it
         aside(desk.tasks_dir / tid / name, f"earlier-{name}")
-    files = _blocked_files(desk, tid, report=True, events=b.pop("events"), set_aside_note=b.pop("note", ""))
+    files = _blocked_files(desk, tid, report=True, events_pending=events_pending, set_aside_note=set_aside_note)
     meta = desk.update(tid, state="blocked", phase="", error=BLOCKED_ERROR, finished=now(),
                        pid=None, pid_start="", session_id=meta.get("session_id", ""), blocked={**b, **files})
     if meta.get("kind") == "verify" and meta.get("parent"):  # the task it verifies keeps its state, with no verdict
@@ -632,7 +676,10 @@ def open_blocked_todo(desk: Desk, tid: str) -> None:
                                task=tid)
         desk.change(tid, lambda x: {"blocked": {**(x.get("blocked") or {}), "todo": was}})
     except (Exception, SystemExit) as e:  # noqa: BLE001 - opened at a later round
-        desk.event("blocked_todo_not_opened", task=tid, error=desk.redact(f"{type(e).__name__}: {e}")[:300])
+        reason = _file_error(e) if isinstance(e, OSError) else type(e).__name__
+        blocked_write_status(desk, tid, "blocked_todo_not_opened", f"hansa could not open or record the to-do ({reason})")
+    else:
+        blocked_write_status(desk, tid, "blocked_todo_not_opened")
 
 
 def blocked_todo(desk: Desk, m: dict) -> dict:
@@ -673,7 +720,7 @@ def blocked_line(desk: Desk, m: dict) -> str:
     tid, todo = m["id"], (m.get("blocked") or {}).get("todo")
     who = f"{tid}, the verification of {m.get('parent')}," if m.get("kind") == "verify" else tid
     head = f"{who} blocked: its provider's safety check stopped it"
-    if blocked_held(desk, m):
+    if not todo or blocked_held(desk, m):
         return head + (f" · to-do #{todo} is open for the principal: tell them" if todo else
                        " · a to-do for the principal opens at hansa serve's next round: tell them") \
             + " · do not retry it or look for its output"

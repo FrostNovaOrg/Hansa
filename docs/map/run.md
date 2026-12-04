@@ -16,7 +16,7 @@ Local imports avoid cycles with `cli`, `release` and `bench.broker` via `snapsho
 
 - To change dispatch or restart recovery: `hansa/run.py::Dispatcher._tick`
 - To change when the dispatcher starts a provider check: `hansa/run.py::Dispatcher.probe_providers`
-- Claude Code reports after a ceiling: `hansa/run.py::Dispatcher.ended` calls `hansa/run_workers.py::wrap_up`
+- After a ceiling, `hansa/run.py::Dispatcher.ended` can call `hansa/run_workers.py::wrap_up`. A prepared safety block goes directly to cleanup, including after a restart. The dispatcher skips its process lookup and lane timeout.
 - To change automatic `--verify`: `hansa/run.py::Dispatcher.verify_after`
 - To change bench access or hand-in polling: `hansa/run.py::WorkerBench`, `hansa/bench/broker.py::Broker`
 

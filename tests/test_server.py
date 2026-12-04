@@ -564,6 +564,197 @@ class ServerTest(DeskCase):
             self.assertNotIn("MARK", path.read_text())
         return m["blocked"].get("note", "")
 
+    def test_a_safety_stop_hides_progress_and_output_before_during_and_after_block(self):
+        from hansa import pictures, run, run_records
+        tid, progress = self.running_task_progress_file()
+        progress.write_text(json.dumps({"note": "MARK progress", "replies": 1, "last": now()}))
+        self.plant_marks(tid, "MARK output")
+        raw = self.desk.raw_dir(tid) / "run.json"
+        raw.write_bytes(b'{"result":"\xc3')  # the provider is still writing its ordinary result
+        self.assertIn("MARK progress", self.hansa("show", tid))
+        self.desk.update(tid, setup_ran=True, pid=987654, error="MARK earlier error",
+                         background_left=["MARK background description"],
+                         pictures=[{"name": "MARK.png", "kind": "png", "bytes": len(self.PNG), "run": 1}])
+        folder = pictures.kept_dir(self.desk, tid)
+        folder.mkdir()
+        (folder / "MARK.png").write_bytes(self.PNG)
+        (raw.parent / "setup.log.done").touch()
+        with unittest.mock.patch.object(cli, "server_state", return_value={"state": "running"}):
+            for stage in ("provider result", "blocking", "blocked"):
+                if stage == "provider result":
+                    write_json(raw, self.SAFETY_SHAPES[6][1])  # notice only, no stop_reason
+                else:
+                    raw.unlink(missing_ok=True)
+                    self.desk.update(tid, phase=stage if stage == "blocking" else "",
+                                     state="running" if stage == "blocking" else "blocked",
+                                     error=run.BLOCKED_ERROR if stage == "blocked" else "MARK earlier error")
+                with self.subTest(stage=stage), unittest.mock.patch.object(
+                        run_records, "_record", wraps=run_records._record) as conversation:
+                    m = self.desk.meta(tid)
+                    calls = [("show", tid, flag) for flag in
+                             ("--full", "--report", "--check", "--check-log", "--merge-check-log")]
+                    shown = self.outputs(("status",), ("wait", tid, "--timeout", "0"), ("diff", tid),
+                                         ("git", "a", "log", f"task/{tid}"), *calls)
+                    shown.update(progress=run.progress_of(self.desk, m), status=views.status(self.desk),
+                                 page=views.task_page(self.desk, tid), report=views.report_of(self.desk, tid),
+                                 post=notify.task_line(self.desk, m), pictures=pictures.own_lines(self.desk, m))
+                    for reader, value in shown.items():
+                        self.assertNotIn("MARK", str(value), reader)
+                    self.assertIn("safety check", shown[calls[0]])
+                    self.assertIn("safety check", shown[("diff", tid)])
+                    self.assertIn("safety check", shown[("git", "a", "log", f"task/{tid}")])
+                    self.assertIsNone(pictures.kept_bytes(self.desk, tid, 0))
+                    conversation.assert_not_called()
+                    if stage != "blocked":
+                        self.assertIn("safety check", self.refused("git", "a", "--worktree", "diff"))
+                        self.assertIsNone(shown["status"]["running"][0]["progress"])
+                        self.assertIn("safety check", shown[("wait", tid, "--timeout", "0")])
+                    with unittest.mock.patch.object(run, "sandbox_start_failure") as watch:
+                        Dispatcher(self.desk).sandbox_watch(self.desk.settings())
+                        watch.assert_not_called()
+
+    def test_block_quiets_process_and_resume_events_before_setting_output_aside(self):
+        from hansa import run_results, web
+        d = Dispatcher(self.desk)
+        tid = self.safety_stop(d, "verify")
+        other = self.desk.new_task("Unrelated task", state="done")
+        self.desk.event("task_resumed", task=other, left=["other command"])
+        self.desk.update(tid, resumed={"left": ["MARK background description"]},
+                         left_running=[{"pid": 123, "command": "MARK process"}])
+        self.desk.event("left_running_stopped", task=tid, processes=["123 MARK process"])
+        self.desk.event("task_resumed", task=tid, lane="a", left=["MARK background description"])
+        offset = self.desk.events_path.stat().st_size
+        self.desk.event("after_resume", task=tid)
+        suffix = self.desk.events_path.read_bytes()[offset:]
+        with self.subTest(stage="before the first round"):
+            self.assertNotIn("MARK", str(web._events(self.desk)))
+        with unittest.mock.patch.object(run_results, "finish_block", side_effect=OSError(errno.ENOSPC, "full")):
+            self.failed_round(d)
+        self.assertEqual(self.desk.meta(tid)["phase"], "blocking")
+        self.assertNotIn("MARK", self.desk.events_path.read_text())
+        [stopped] = self.events("left_running_stopped")
+        self.assertEqual((stopped["processes"], stopped["count"]), (["123"], 1))
+        other_event, resumed = self.events("task_resumed")
+        self.assertEqual(other_event["left"], ["other command"])
+        self.assertEqual((resumed["left"], resumed["count"]), ([], 1))
+        self.assertTrue(self.desk.events_path.read_bytes()[offset:].startswith(suffix))
+        # An older block finished its process-stop rewrite. A later try cleared its resume metadata.
+        note = "its pictures could not be kept"
+        old = self.desk.new_task("Older block", state="blocked",
+                                 blocked={"reason": "safety", "pending": {}, "note": note})
+        self.desk.event("task_resumed", task=old, left=["MARK older command"])
+        self.desk.event("left_running_stopped", task=old, processes="MARK damaged process list")
+        d = Dispatcher(self.desk)
+        with unittest.mock.patch.object(run_results, "open", side_effect=OSError(errno.EACCES, "MARK"), create=True):
+            d.tick()
+            self.assertIn("command lines", self.desk.meta(old)["blocked"]["note"])
+            self.assertNotIn("MARK", str(web._events(self.desk, kind="task_resumed")))
+        d.tick()
+        self.assertEqual(self.desk.meta(old)["blocked"]["note"], note)
+        self.assertNotIn("MARK", self.desk.events_path.read_text())
+
+    def test_a_blocking_verification_is_held_through_cancel_and_parent_close(self):
+        for stage, action in (("blocking", "close"), ("blocking", "retry"), ("blocked", "close")):
+            with self.subTest(stage=stage, action=action):
+                tid = self.desk.new_task("Parent", state="done")
+                vid = self.desk.new_task("Verification", kind="verify", parent=tid, lane="a",
+                                         state="running" if stage == "blocking" else "blocked",
+                                         phase="blocking" if stage == "blocking" else "",
+                                         blocked={"reason": "safety", "todo": None})
+                self.desk.update(tid, verify=vid)
+                before = self.desk.meta(vid)
+                with self.subTest(command="cancel"):
+                    self.assertIn("has ended, blocked", self.refused("cancel", vid))
+                    self.assertFalse([e for e in self.events("task_cancel") if e["task"] == vid])
+                if action == "close":
+                    self.hansa("close", tid)
+                else:
+                    notice = self.hansa("retry", tid, "--fresh", "Check again")
+                    self.assertNotIn("was stopped", notice)
+                self.assertEqual(self.desk.meta(vid), before)
+
+    def test_a_blocking_run_releases_its_pid_and_recovers_without_signalling_it(self):
+        from hansa import run
+        d = Dispatcher(self.desk)
+        tid = self.safety_stop(d, "work")
+
+        def refuse(module, writer, path, data):
+            if writer == "write_json" and path == self.desk.tasks_dir / tid / "meta.json" and data["state"] == "blocked":
+                raise OSError(errno.ENOSPC, "full")
+
+        with self.serve_write_faults(refuse):
+            self.failed_round(d)
+            m = self.desk.meta(tid)
+            self.assertEqual(m["phase"], "blocking")
+            with self.subTest(stage="prepared"):
+                self.assertEqual((m.get("pid"), m.get("pid_start")), (None, ""))
+            # A blocking record written by the earlier server can still name a process, even past its time limit.
+            self.desk.update(tid, pid=987654, pid_start="", started=now() - 86400)
+            d = Dispatcher(self.desk)
+            with unittest.mock.patch.object(run, "alive", return_value=True) as alive, \
+                    unittest.mock.patch.object(run, "run_running", return_value=True) as running, \
+                    unittest.mock.patch.object(run, "record_run") as record, \
+                    unittest.mock.patch.object(run, "stop") as stop:
+                self.failed_round(d)
+                alive.assert_not_called()
+                running.assert_not_called()
+                record.assert_not_called()
+                stop.assert_not_called()
+        with unittest.mock.patch.object(run, "alive", return_value=True):
+            d.tick()
+        self.assert_safety_stop_finished(tid)
+        self.assertFalse(self.desk.meta(tid).get("timed_out"))
+
+    def test_a_missing_event_log_completes_the_block_without_a_rewrite_retry(self):
+        from hansa import run, run_results
+        d = Dispatcher(self.desk)
+        tid = self.safety_stop(d, "work")
+        self.desk.update(tid, left_running=[{"pid": 123, "command": "MARK process"}])
+        self.desk.events_path.unlink()
+        m = run.block(self.desk, tid, 1)
+        self.assertNotIn("command lines", m["blocked"].get("note", ""))
+        self.assertEqual(m["blocked"]["pending"], {})
+        with unittest.mock.patch.object(run_results, "_quiet_left_running_events") as rewrite:
+            d.tick()
+            rewrite.assert_not_called()
+        self.assert_safety_stop_finished(tid)
+
+    def test_a_blocked_file_repair_reports_an_unwritable_task_record_once(self):
+        d = Dispatcher(self.desk)
+        tid = self.safety_stop(d, "verify")
+        folder = self.desk.tasks_dir / tid
+
+        def leave_pending(module, writer, path, data):
+            if path == folder / "result.md" or (writer == "write_json" and path == folder / "meta.json"
+                                                and (data.get("blocked") or {}).get("todo")):
+                raise OSError(errno.ENOSPC, "MARK from the error")
+
+        with self.serve_write_faults(leave_pending):
+            d.tick()
+        self.assertIsNone(self.desk.meta(tid)["blocked"]["todo"])
+        self.assertEqual(len(self.desk.asks()), 1)
+        attempted = []
+
+        def refuse(module, writer, path, data):
+            if writer == "write_json" and path == folder / "meta.json":
+                attempted.append("to-do" if data["blocked"]["todo"] else "repair")
+                raise OSError(errno.ENOSPC, "MARK from the error")
+
+        errors = []
+        with self.serve_write_faults(refuse):
+            for _ in range(3):
+                try:
+                    d.tick()
+                except OSError as e:
+                    errors.append(e.errno)  # serve would record server_error for each
+        self.assertEqual(attempted, ["repair", "to-do"] * 3)
+        self.assertEqual(errors, [])
+        self.assertEqual([e["task"] for e in self.events("blocked_repair_failed")], [tid])
+        self.assertEqual([e["task"] for e in self.events("blocked_todo_not_opened")], [tid])
+        d.tick()
+        self.assertEqual(self.assert_safety_stop_finished(tid), "")
+        self.assertEqual(self.desk.meta(tid)["blocked"]["pending"], {})
+
     def test_a_full_disk_preserves_the_safety_stop_for_the_next_round(self):
         from hansa import run
         for kind in ("work", "verify"):

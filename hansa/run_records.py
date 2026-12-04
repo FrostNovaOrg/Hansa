@@ -290,9 +290,12 @@ def report_after_notices(home: Path, sid: str):
     return report, [x for x in later if x]
 
 
-def progress_of(desk: Desk, m: dict) -> dict:
+def progress_of(desk: Desk, m: dict) -> dict | None:
     """How far a running worker has got: model replies so far, minutes since it last did
-    anything, and the last thing it wrote. hansa records turns and tokens only at the end."""
+    anything, and the last thing it wrote. A safety stop hides even a still-present conversation record."""
+    from .run_providers import run_output_hidden
+    if run_output_hidden(desk, m):
+        return None
     if (m.get("state") == "running" and m.get("phase") not in ("starting", "checking")
             and m.get("setup_ran") and not (desk.state_dir / "runs" / m["id"] / "setup.log.done").exists()):
         return {"replies": 0, "idle_min": None, "note": "",

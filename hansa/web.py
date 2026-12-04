@@ -31,6 +31,8 @@ from pathlib import Path
 from . import alert, cost, disk, gaps, goals, history, notes, pictures, release, views
 from .desk import Desk, KeyScrubError, SettingsError, account_web_token, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
 from .run import CHECK_PROVIDER_TIMEOUT, check_provider
+from .run_providers import run_output_hidden
+from .run_results import quiet_process_event
 
 UI = Path(__file__).with_name("ui.html")
 
@@ -87,12 +89,22 @@ def _events(desk: Desk, n: int = 60, kind: str = "") -> list:
     kinds = {k for k in kind.split(",") if k}
     lines = desk.events_path.read_text(encoding="utf-8", errors="surrogateescape").splitlines() \
         if kinds else _last_lines(desk.events_path, n)
-    out = []
+    out, hidden = [], {}
     for line in reversed(lines if kinds else lines[-n:]):
         e = event_record(line)
         if e is None:
             continue
         if not kinds or (isinstance(e, dict) and e.get("event") in kinds):
+            quiet = quiet_process_event(e)
+            if quiet is not e:  # a safety stop may be waiting for its first round or its log rewrite
+                tid = str(e.get("task") or "")
+                if tid not in hidden:
+                    try:
+                        hidden[tid] = run_output_hidden(desk, desk.meta(tid))
+                    except (SystemExit, OSError, ValueError):
+                        hidden[tid] = True
+                if hidden[tid]:
+                    e = quiet
             out.append(e)
             if len(out) >= n:
                 break

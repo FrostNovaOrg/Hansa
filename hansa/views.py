@@ -21,7 +21,7 @@ from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS
                    DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
 from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
-                  files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, standing_verification,
+                  files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, run_output_hidden, standing_verification,
                   credit_text, ADAPTERS, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
                   lane_env, read_task_log, server_text, slots_taken, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
 from .states import REVIEW, STATES, UNFINISHED, awaiting_review, lane_occupied, occupied_lane
@@ -332,7 +332,9 @@ def _verification_next(task: dict, v: dict, *, release_held: bool) -> str:
     return f"{step} · hansa merge {tid}" + (" --despite-check" if unheld else "")
 
 
-def _progress_line(p: dict) -> str:
+def _progress_line(p: dict | None) -> str:
+    if p is None:
+        return "its provider's safety check stopped the run"
     if "setup_min" in p:
         return f"the lane's setup is running ({p['setup_min']} min)"
     note = f"; last note: {Desk.display_text(p['note'], width=160)}" if p.get("note") else ""
@@ -1769,9 +1771,9 @@ def read_report(f: Path, *, keep_cr: bool = False) -> str:
 
 
 def report_of(desk: Desk, tid: str) -> str:
-    """The worker's report (tasks/ID/result.md), keys removed as it was kept; empty if there is none yet."""
+    """The worker's saved report, or an empty string when it is missing or a safety stop hides it."""
     f = desk.tasks_dir / tid / "result.md"
-    return read_report(f).strip() if f.exists() else ""
+    return read_report(f).strip() if f.exists() and not run_output_hidden(desk, desk.meta(tid)) else ""
 
 
 def read_text(f: Path) -> str:
@@ -1842,7 +1844,7 @@ def check_output_text(desk: Desk, tid: str) -> str:
     ended, the file with its saved output and that file's size, and its last CHECK_LOG_TAIL lines, keys removed.
     The first line says what follows and how to print either log."""
     m = desk.meta(tid)
-    if m.get("blocked"):  # the same short text as hansa show (run.block)
+    if run_output_hidden(desk, m):
         return blocked_show_text(desk, m)
     logs = _check_logs(desk, m, note_text=_error_text)
     if not logs:
@@ -1876,7 +1878,7 @@ def check_log_text(desk: Desk, tid: str, merge: bool = False) -> str:
     """hansa show ID --check-log / --merge-check-log: the saved output of the task's last check, or of its last
     merge check, keys removed, under a first line that says which it is and how long."""
     m = desk.meta(tid)
-    if m.get("blocked"):  # the same short text as hansa show (run.block)
+    if run_output_hidden(desk, m):
         return blocked_show_text(desk, m)
     what = "merge check" if merge else "check"
     logs = [x for x in _check_logs(desk, m) if x[0] == what]
@@ -1895,7 +1897,7 @@ def check_log_text(desk: Desk, tid: str, merge: bool = False) -> str:
 def report_text(desk: Desk, tid: str) -> str:
     """hansa show ID --report: the report alone, whole; for a verification, its verdict first."""
     m = desk.meta(tid)
-    if m.get("blocked"):  # the same short text as hansa show (run.block)
+    if run_output_hidden(desk, m):
         return blocked_show_text(desk, m)
     report = report_of(desk, tid)
     out = []
@@ -1940,12 +1942,18 @@ def blocked_record(m: dict) -> dict:
     """A blocked record with hansa's own fields only (BLOCKED_FIELDS), and of its blocked part what, who and the
     to-do."""
     b = m.get("blocked") or {}
-    return {**{k: m[k] for k in BLOCKED_FIELDS if k in m},
+    fields = {k: m[k] for k in BLOCKED_FIELDS if k in m}
+    if m["state"] == "running":  # finish_block has not replaced these with hansa's ending yet
+        fields.pop("error", None)
+        fields.pop("verdict", None)
+    return {**fields,
             "blocked": {k: b[k] for k in ("reason", "action", "provider", "model", "at", "todo") if k in b}}
 
 
 def blocked_no_commit(m: dict) -> str:
     """hansa diff, and hansa git naming its branch, for a blocked task or verification: run.block kept no commit."""
+    if m["state"] == "running":
+        return f"{m['id']} has no changes to show: its provider's safety check stopped its run (hansa show {m['id']})"
     return (f"{m['id']} has no commit to show: its provider's safety check stopped its run, and hansa kept nothing of "
             f"that run in git (hansa show {m['id']})")
 
@@ -1964,11 +1972,12 @@ def blocked_show_text(desk: Desk, m: dict, page_messages=None, *, next_step=None
     if m.get("kind") == "verify":
         out.append(f"verification of: {m.get('parent')}")
     out += task_text_lines(desk, m, full=True)
-    out.append(f"meaning: {BLOCKED_SENTENCE}")
+    out.append("meaning: Its provider's safety check stopped the run. hansa is setting its output aside."
+               if m["state"] == "running" else f"meaning: {BLOCKED_SENTENCE}")
     if m.get("left_running_count"):  # how many only (run.block)
         out.append(f"left running, stopped by hansa when the task ended: {m['left_running_count']} process(es)")
     todo = b.get("todo")
-    if blocked_held(desk, m):
+    if not todo or blocked_held(desk, m):
         out.append(f"to-do: #{todo}, open for the principal" if todo else
                    "to-do: not opened yet; hansa opens one for the principal at its next round")
     else:
@@ -2001,10 +2010,11 @@ def verification_blocked_line(desk: Desk, m: dict) -> str:
 
 def task_page(desk: Desk, tid: str) -> dict:
     from . import page_messages
-    if desk.meta(tid).get("blocked"):  # hansa's own fields and words only (run.block)
+    m = desk.meta(tid)
+    if run_output_hidden(desk, m):
         messages = {}
-        text = blocked_show_text(desk, desk.meta(tid), page_messages=messages)
-        return {"meta": {**blocked_record(desk.meta(tid)), "attempts": [], "earlier_runs": []}, "text": text,
+        text = blocked_show_text(desk, m, page_messages=messages)
+        return {"meta": {**blocked_record(m), "attempts": [], "earlier_runs": []}, "text": text,
                 "text_parts": messages["parts"]}
 
     def page_run(record):
@@ -2025,7 +2035,7 @@ def task_page(desk: Desk, tid: str) -> dict:
                 shown[key] = page_check(shown[key])
         return shown
 
-    meta = page_run(desk.meta(tid))
+    meta = page_run(m)
     for key in ("attempts", "earlier_runs"):
         meta[key] = [page_run(r) for r in meta.get(key, [])]
     for key in ("check", "merge_check_result"):
@@ -2055,7 +2065,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     from .page_messages import describe, message
     from .views import next_step as task_next_step  # keep the next_step output argument
     m = desk.meta(tid)
-    if m.get("blocked"):  # run.block: hansa's own words only, nothing of the run
+    if run_output_hidden(desk, m):
         return blocked_show_text(desk, m, page_messages, next_step=next_step)
     m = as_closed_now(m)
     m["markers"] = markers_of(desk, m)
@@ -2091,7 +2101,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                     + (f", not {m['parent']}'s own lane {own}" if own and own != m.get("lane") else ""))
     elif waiting.get("waiting_code") == "after":
         meaning = waiting["waiting"]
-    if m["state"] == "running" and m.get("setup_ran") and "setup_min" in (progress := progress_of(desk, m)):
+    if m["state"] == "running" and m.get("setup_ran") and (progress := progress_of(desk, m)) and "setup_min" in progress:
         meaning = _progress_line(progress)
     if cancelling:
         meaning = "cancel requested; hansa serve will end it as cancelled within seconds"
@@ -2352,7 +2362,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     elif m["state"] == "running" and m.get("phase") != "checking":
         progress = progress_of(desk, m)
         shown = f"so far: {_progress_line(progress)} (turns and tokens are recorded when it ends)"
-        if page_messages is not None and progress.get("wrap_up"):  # the page's own words for it (run.wrap_up)
+        if page_messages is not None and progress and progress.get("wrap_up"):
             page_messages[str(len(out))] = message(
                 "task_writing_report", shown, **progress["wrap_up"], note=Desk.display_text(progress["note"], width=160))
         out.append(shown)
@@ -3214,7 +3224,7 @@ def diff_text(desk: Desk, tid: str, stat_only: bool = False, paths=(), new: bool
     # Reject absolute paths and traversal before git so these mistakes get the same useful explanation.
     if any(Path(p).is_absolute() or ".." in Path(p).parts for p in paths):
         return "hansa: diff paths are given relative to the repository, without '..'"
-    if m.get("blocked"):  # run.block left no commit of it anywhere in git
+    if run_output_hidden(desk, m):
         return blocked_no_commit(m)
     if not m.get("head") or not m.get("worktree"):
         return f"{tid} has no changes recorded yet (state: {m['state']})"

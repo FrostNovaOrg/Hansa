@@ -324,19 +324,27 @@ def merge_check_ahead(s: dict, m: dict, tasks: list):
     return (running or earlier or [None])[0]
 
 
-def close_verification(desk: Desk, m: dict, why: str, by=None) -> None:
+def close_verification(desk: Desk, m: dict, why: str, by=None) -> dict | None:
     """A verification belongs to the task it checks: one still queued or running is stopped with it. One that has
-    ended keeps its state and verdict, with why as a plain note (closed), not an error. by: the session whose
-    hansa cancel closed it, which hears nothing of it."""
+    ended keeps its state and verdict, with why as a plain note (closed), not an error. A safety stop belongs
+    to the principal, including while hansa finishes the block. Return the queued or running verification
+    this stopped, for the retry notice. by: the session whose hansa cancel closed it, which hears nothing of it."""
     if not m.get("verify"):
         return
-    v = desk.meta(m["verify"])
-    if v["state"] == "queued":
-        desk.update(v["id"], state="cancelled", error=why, cancel_by=by)
-    elif v["state"] == "running":  # hansa serve stops it within seconds
-        desk.update(v["id"], cancel=True, cancel_by=by, closed=v.get("closed") or why)
-    elif not v.get("closed"):  # closed already (hansa cancel of the verification itself): the first note stays
-        desk.update(v["id"], closed=why)
+
+    with desk.lock():
+        v = desk.meta(m["verify"])
+        if v["state"] == "blocked" or v.get("phase") == "blocking":
+            return None
+        if v["state"] == "queued":
+            desk.update(v["id"], state="cancelled", error=why, cancel_by=by)
+            return v
+        if v["state"] == "running":  # hansa serve stops it within seconds
+            desk.update(v["id"], cancel=True, cancel_by=by, closed=v.get("closed") or why)
+            return v
+        if not v.get("closed"):
+            desk.update(v["id"], closed=why)
+    return None
 
 
 def standing_verification(desk: Desk, m: dict, records: dict | None = None) -> dict | None:

@@ -33,7 +33,7 @@ from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model
 from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO_SUBMODULES,
                   HOLDING_VERDICTS, repo_gone_text, VERIFY_END, VERIFY_TASK, Dispatcher, blocked_held, blocked_line, blocked_next, branch_holds, busy_lanes, check_provider, close_verification, conflict_advice,
                   conflict_places, conflicted_files, finish_merge_check, rounds_of, git, identity_env, keys_in_change, lane_holder,
-                  lane_identity, merge_lane, merge_check_lane,
+                  lane_identity, merge_lane, merge_check_lane, run_output_hidden,
                   MARKERS_ON_PURPOSE, beat, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, merge_needs_check, merge_target,
                   not_looking, own_merge_check, proc_start, provider_env, pulse,
                   quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_text, write_try,
@@ -997,10 +997,13 @@ def cmd_git(a):
             named = desk.meta(tid)
         except SystemExit:
             continue
-        if named.get("blocked"):  # run.block kept no commit of it: hansa's sentence, not git's error
+        if run_output_hidden(desk, named):
             raise SystemExit(f"hansa git: {views.blocked_no_commit(named)}; nothing was run")
     cwd = Path(ln["repo"])
     if where:
+        holder = lane_holder(desk, a.lane)
+        if holder and run_output_hidden(desk, holder):
+            raise SystemExit(f"hansa git: {views.blocked_no_commit(holder)}; nothing was run")
         cwd = desk.worktrees_dir / a.lane
         if not cwd.is_dir():
             raise SystemExit(f"hansa: lane {a.lane} has no worktree yet ({cwd}); its first task makes it")
@@ -1209,7 +1212,7 @@ def _blocked_held_text(desk: Desk, m: dict) -> str:
 def _refuse_blocked(desk: Desk, m: dict, what: str = "") -> None:
     """A blocked task or verification (run.block) is never merged, verified or cancelled; while it is held for the
     principal, nothing acts on it; once the coordinator has closed its to-do, it may be retried or closed."""
-    if m.get("state") != "blocked":
+    if m.get("state") != "blocked" and m.get("phase") != "blocking":
         return
     if what in ("merge", "verify", "cancel"):
         nxt = blocked_next(desk, m) or f"hansa show {m['id']}"
@@ -1427,9 +1430,7 @@ def _retry(desk: Desk, a) -> None:
             verification = standing_verification(desk, earlier)
         vid = verification["id"] if verification else None
         # a blocked verification's report is hansa's own lines only, and no text of a blocked run goes on (run.block)
-        vreport = (desk.tasks_dir / vid / "result.md" if vid and verification.get("state") != "blocked"
-                   and not verification.get("blocked") else None)
-        if vreport and vreport.exists() and (verification_report := views.read_report(vreport).strip()):
+        if vid and (verification_report := views.report_of(desk, vid)):
             verdict = desk.meta(vid).get("verdict") or "none"
             text += (f"\n\nThe report of {vid}, the verification of the earlier task (a worker who ran the change "
                      f"to see whether it holds; its verdict: {verdict}):\n"
@@ -1453,11 +1454,10 @@ def _retry(desk: Desk, a) -> None:
         opts["fresh"] = True
     tid = desk.new_task(text, attach=a.attach, attachments_from=a.id, **opts)
     write_text(desk.tasks_dir / tid / NOTE_FILE, desk.redact(note) + "\n")  # later rounds quote it
-    last_verification = None
+    stopped_verification = None
     if m["state"] in REPLACEABLE:  # one replacement carries unmerged work on
         desk.update(a.id, state="replaced", replaced_by=tid, ended_as=m["state"])
-        last_verification = desk.meta(m["verify"]) if m.get("verify") else None
-        close_verification(desk, m, f"closed: {a.id} was replaced by {tid}")
+        stopped_verification = close_verification(desk, m, f"closed: {a.id} was replaced by {tid}")
     if a.model:
         _model_note(lane)
     print(f"{tid} queued as a follow-up to {a.id}" + (f" on lane {lane}" if lane != m.get("lane", "") else "")
@@ -1466,8 +1466,8 @@ def _retry(desk: Desk, a) -> None:
                                                       f", with the current {base} merged into its branch when it starts "
                                                       f"(a conflict is left for the worker to settle)" if a.update else "")
           + (f". {_queued_wait(desk, tid, opts)}" if notify.hears_of(desk, tid) else "") + _waits(desk, tid))
-    if last_verification and last_verification["state"] in UNFINISHED:
-        vid, verify_lane = last_verification["id"], last_verification["lane"]
+    if stopped_verification:
+        vid, verify_lane = stopped_verification["id"], stopped_verification["lane"]
         default = _selected_verify_lane(desk, lanes, lane, excluding=vid) or lane
         flag = f" --lane {verify_lane}" if verify_lane != default else ""
         print(f"Verification {vid} on lane {verify_lane} was stopped because it was checking work the follow-up "
