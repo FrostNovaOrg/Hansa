@@ -4818,7 +4818,7 @@ class CoordinatorUpTest(unittest.TestCase):
                                "HANSA_MOD_SETTINGS": str(self.desk.settings_path),
                                "HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "opus",
                                "HANSA_MOD_PAGE_PROVIDER": "claude", "HANSA_MOD_PAGE_MODEL": "opus",
-                               "HANSA_MOD_PAGE_EFFORT": "max"})
+                               "HANSA_MOD_PAGE_EFFORT": "max", "HANSA_MOD_HOME": os.path.expanduser("~")})
         self.assertNotIn("did not", self.launched["said"])
         # the record says the mod was given, and hansa status says what the session has
         self.assertIs(up.read_coordinator(self.desk)["mod"], True)

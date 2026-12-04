@@ -1781,8 +1781,9 @@ variables, and runs in the recorded folder:
   words give a `--settings` of their own (then it adds nothing: the two are
   not merged). It puts the page's coordinator `--effort`, and its `--model`
   when the page's coordinator provider is a subscription on the session's own
-  login (its `config_dir` is the session's `CLAUDE_CONFIG_DIR`, or both are
-  the default `~/.claude`), ahead of the recorded words, each only where the
+  login (its `config_dir` names the same folder as the session's
+  `CLAUDE_CONFIG_DIR`, a blank one standing for `~/.claude`), ahead of the
+  recorded words, each only where the
   recorded words name none of their own (a blank page effort adds nothing), as
   `hansa coordinator` does ([When the coordinator's settings
   apply](#when-the-coordinators-settings-apply)). A recorded command that names
@@ -2396,8 +2397,17 @@ changed since the start, so a `--model` or `--effort` the person gave holds unti
 - the page's effort, from the next turn; a cleared effort waits for the next start (Claude Code's own default cannot
   be sent);
 - the page's model (its provider's, when the page leaves it blank), from the next turn, when the page's provider is
-  the session's own or a subscription on the same login (the same `config_dir`); another provider is another
-  endpoint, key or login, which the process got at its start, so that waits for the next start.
+  the session's own or a subscription on the same login; another provider is another endpoint, key or login, which
+  the process got at its start, so that waits for the next start.
+
+Two subscriptions are on the same login when their `config_dir`s name the same folder, by the words alone: a blank
+one is `~/.claude`, a leading `~` is the session's home folder, and `.`, `..` and repeated or trailing `/`s do not
+count, so `''`, `~/.claude` and the home folder's `.claude` written out in full, with or without a trailing `/`, are
+one login, and so is a session whose `CLAUDE_CONFIG_DIR` is any of them. A folder that is a symbolic link to another
+is another login: the mod has no file system of its own to resolve it with, so hansa does not resolve it either. The
+launcher, the mod, `hansa status`, `hansa explain` and the note after a save all compare logins this way (the mod
+gets the session's home folder from the start, as `HANSA_MOD_HOME`), so they agree on whether a change of model is
+sent.
 
 The helpers' model and effort: a save rewrites the helper definitions in the desk's `.claude/agents/` (where a start
 put them), and Claude Code uses them for the next helper it starts. When the save could not rewrite them (the event

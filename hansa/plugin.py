@@ -3,7 +3,8 @@
 `hansa coordinator` starts the session with `--plugin-dir <a copy of hansa/mod>` and `--autocompact <working_at>`,
 both for that start only; hansa sets no environment variable but HANSA_MOD_SETTINGS, the path of the desk's own
 settings file, HANSA_MOD_CLEAR_DAILY, the window of `--clear-daily HH-HH` when the start gives one, those of the
-status line (line_env) and those of what the session started with and what the page held then (started_env), and
+status line (line_env) and those of what the session started with, what the page held then and the session's home
+folder, for the ~ of a login (started_env), and
 changes no settings file, so no worker or `claude` the session starts gets it from hansa. When the page's coordinator
 model or effort differs from what the page held when the session started (so not when only the person's own --model
 or --effort did), the mod sends the page's on the main loop's model requests from the next turn on
@@ -529,8 +530,8 @@ def settings_line(s: dict, st: dict | None) -> str:
 
 
 def _login(p: dict):
-    """A subscription's login, as the mod tells it (register.js: oneLogin): its config_dir, '' for the default one;
-    None when it is not one of its kind."""
+    """A subscription's login as written (register.js: oneLogin): its config_dir, '' for the default one; None when it
+    is not one of its kind. Two are compared by login_key."""
     c = p.get("config_dir", "")
     return c if isinstance(c, str) else None
 
@@ -547,9 +548,29 @@ def page_coordinator(s: dict) -> dict:
             "own": own, "given": co.get("model")}
 
 
-def _login_path(config_dir: str) -> str:
-    """The folder of a Claude Code login: config_dir, or ~/.claude for '' (desk.claude_home), resolved."""
-    return os.path.realpath(os.path.expanduser(config_dir or "~/.claude"))
+def login_key(config_dir: str, home: str | None) -> str:
+    """The folder of a Claude Code login, as hansa tells two logins apart (launch_plan, reach; register.js: loginKey,
+    which does the same): config_dir, or ~/.claude for '' (desk.claude_home), with a leading ~ put as home (None: left
+    as ~), and ., .. and repeated or trailing /s taken out by the words alone. Never the file system's answer: the mod
+    has none of its own, so a symbolic link is another folder in all of them."""
+    c = config_dir or "~/.claude"
+    if home and (c == "~" or c.startswith("~/")):
+        c = home + "/" + c[1:]
+    parts = []
+    for x in c.split("/"):
+        if x in ("", "."):
+            continue
+        if x == ".." and parts and parts[-1] != "..":
+            parts.pop()
+        elif x != ".." or not c.startswith("/"):  # above / is / itself
+            parts.append(x)
+    return ("/" if c.startswith("/") else "") + "/".join(parts)
+
+
+def login_home() -> str:
+    """The home folder a leading ~ in a login stands for: this process's, as Claude Code's (HOME, else the account's);
+    the one hansa hands the mod (started_env's home)."""
+    return os.path.expanduser("~")
 
 
 def launch_plan(desk: Desk, words: list, config_dir: str = "") -> dict:
@@ -568,12 +589,13 @@ def launch_plan(desk: Desk, words: list, config_dir: str = "") -> dict:
         s = desk.settings()
         page = page_coordinator(s)
         own_words = words[:words.index("--")] if "--" in words else words
-        login = _login_path(config_dir)
+        home = login_home()
+        login = login_key(config_dir, home)
 
         def on_login(name) -> bool:
             p = provider_entry(s, name) if isinstance(name, str) and NAME.match(name) else None
             return (isinstance(p, dict) and p.get("kind") == "subscription" and _login(p) is not None
-                    and _login_path(_login(p)) == login)
+                    and login_key(_login(p), home) == login)
         names = [n for n in (s.get("providers") if isinstance(s.get("providers"), dict) else {}) if isinstance(n, str)]
         provider = page["provider"] if on_login(page["provider"]) else next((n for n in names if on_login(n)), "")
         inserted = []
@@ -641,10 +663,13 @@ def reach(s: dict, st: dict | None) -> dict:
 
 
 def _one_login(s: dict, a: str, b: str) -> bool:
-    """Whether two providers are subscriptions on the same login (register.js: oneLogin)."""
+    """Whether two providers are subscriptions on the same login (register.js: oneLogin): the same login_key, with
+    this process's home."""
     p, q = provider_entry(s, a), provider_entry(s, b)
+    home = login_home()
     return (isinstance(p, dict) and isinstance(q, dict) and p.get("kind") == q.get("kind") == "subscription"
-            and _login(p) is not None and _login(p) == _login(q))
+            and _login(p) is not None and _login(q) is not None
+            and login_key(_login(p), home) == login_key(_login(q), home))
 
 
 def _said(provider, model, effort) -> str:
@@ -803,7 +828,7 @@ def given_model(words: list) -> str:
     return out
 
 
-def started_env(provider: str, model: str, page: dict | None = None) -> dict:
+def started_env(provider: str, model: str, page: dict | None = None, home: str | None = None) -> dict:
     """What hansa coordinator (and hansa up's launcher, from launch_plan) hands the mod, beside HANSA_MOD_SETTINGS, of
     what the session started with: the coordinator provider's name (the launcher's: a subscription on the session's
     login) and the model (the last --model of the command line; the effort it started with is
@@ -811,7 +836,9 @@ def started_env(provider: str, model: str, page: dict | None = None) -> dict:
     model and effort, before the caller's own --model and --effort). The mod sends the page's coordinator model or
     effort on the main loop's requests, from the next turn on, only once the page differs from what it held then
     (hooks/register.js says when exactly), so the caller's own words hold until the page changes. What is not of its
-    kind is not handed over: without the provider, or without all of what the page held, the mod sends nothing."""
+    kind is not handed over: without the provider, or without all of what the page held, the mod sends nothing.
+    home: the session's home folder (login_home), which a leading ~ in a login stands for, so that the mod tells two
+    logins apart as hansa does (login_key: it has no file system of its own to ask); a full path, else none."""
     page = page or {}
     held = {"HANSA_MOD_PAGE_PROVIDER": page.get("provider"), "HANSA_MOD_PAGE_MODEL": page.get("model"),
             "HANSA_MOD_PAGE_EFFORT": page.get("effort")}
@@ -820,7 +847,8 @@ def started_env(provider: str, model: str, page: dict | None = None) -> dict:
         _started("model", page.get("model")) not in (None, "") and _started("effort", page.get("effort")) is not None
     return {**({"HANSA_MOD_PROVIDER": provider} if isinstance(provider, str) and NAME.match(provider) else {}),
             **({"HANSA_MOD_MODEL": model} if model_name_ok(model) else {}),
-            **(held if whole else {})}
+            **(held if whole else {}),
+            **({"HANSA_MOD_HOME": home} if isinstance(home, str) and home.startswith("/") else {})}
 
 
 def line_env(desk: Desk, effort: str, language, only: bool = False) -> dict:

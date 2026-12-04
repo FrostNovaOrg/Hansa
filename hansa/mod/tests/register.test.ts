@@ -1272,6 +1272,44 @@ test('another subscription on the same login: only the model differs, so it goes
   expect(out(calls)).toEqual([['sonnet', 'max'], ['haiku', 'max'], ['opus', 'max'], AS_MADE])
 })
 
+test('the session\'s login written in other words is the same login, by hansa\'s rule; another folder is not', async ($, on) => {
+  // the session started on claude (config_dir '', the default login: ~/.claude, in the home hansa hands over)
+  const { calls, write } = began(on, { provider: 'claude', model: '', effort: 'max' }, { HANSA_MOD_HOME: '/Users/x' })
+  const providers = {
+    ...PROVIDERS, // as hand-written: the page saves only a full path
+    tilde: { kind: 'subscription', model: 'opus', config_dir: '~/.claude' },
+    full: { kind: 'subscription', model: 'opus', config_dir: '/Users/x/.claude' },
+    slash: { kind: 'subscription', model: 'opus', config_dir: '/Users/x/.claude/' },
+    dots: { kind: 'subscription', model: 'opus', config_dir: '/Users/x//work/../.claude/.' },
+    beside: { kind: 'subscription', model: 'opus', config_dir: '/Users/x/.claude-b' },
+    above: { kind: 'subscription', model: 'opus', config_dir: '/Users/.claude' },
+  }
+  const sent: Record<string, unknown> = {}
+  for (const [i, name] of ['tilde', 'full', 'slash', 'dots', 'beside', 'above'].entries()) {
+    write({ provider: name, model: `m${i}`, effort: 'high' }, { providers })
+    await $.turn.start({ text: 'work', turnId: `t${i}` })
+    await request($, `t${i}`, 0)
+    sent[name] = out(calls)[i]
+  }
+  expect(sent).toEqual({ tilde: ['m0', 'high'], full: ['m1', 'high'], slash: ['m2', 'high'], dots: ['m3', 'high'],
+    beside: ['claude-opus-5-5', 'high'], above: ['claude-opus-5-5', 'high'] })
+})
+
+test('no home handed over (an older start): a login\'s ~ is left as written, so only a ~ matches the default', async ($, on) => {
+  const { calls, write } = began(on, { provider: 'claude', model: '', effort: 'max' })
+  const providers = {
+    ...PROVIDERS,
+    tilde: { kind: 'subscription', model: 'opus', config_dir: '~/.claude/' },
+    full: { kind: 'subscription', model: 'opus', config_dir: '/Users/x/.claude' },
+  }
+  for (const [i, name] of ['tilde', 'full'].entries()) {
+    write({ provider: name, model: `m${i}`, effort: 'max' }, { providers })
+    await $.turn.start({ text: 'work', turnId: `t${i}` })
+    await request($, `t${i}`, 0)
+  }
+  expect(out(calls)).toEqual([['m0', 'max'], AS_MADE])
+})
+
 test('the settings file absent, unreadable or not JSON: nothing sent, and nothing it said repeated', async ($, on) => {
   const { calls, files, write } = began(on, null)
   await $.turn.start({ text: 'work', turnId: 't1' }) // absent

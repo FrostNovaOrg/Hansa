@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import textwrap
 import time
 import types
 import unittest
@@ -2205,8 +2206,9 @@ class NotifyTest(DeskCase):
         # inherit them), nothing in a settings file, no second copy of the thresholds
         self.assertEqual(env["HANSA_MOD_SETTINGS"], str(self.desk.settings_path))
         self.assertEqual(sorted(k for k in env if k.startswith("HANSA_MOD")), ["HANSA_MOD_DESK", "HANSA_MOD_EFFORT",
-                         "HANSA_MOD_LANGUAGE", "HANSA_MOD_MODEL", "HANSA_MOD_PAGE_EFFORT", "HANSA_MOD_PAGE_MODEL",
+                         "HANSA_MOD_HOME", "HANSA_MOD_LANGUAGE", "HANSA_MOD_MODEL", "HANSA_MOD_PAGE_EFFORT", "HANSA_MOD_PAGE_MODEL",
                          "HANSA_MOD_PAGE_PROVIDER", "HANSA_MOD_PROVIDER", "HANSA_MOD_SETTINGS", "HANSA_MOD_SUMMARY"])
+        self.assertEqual(env["HANSA_MOD_HOME"], env.get("HOME") or os.path.expanduser("~"))  # the session's, for a ~
         self.assertEqual(sorted(p.name for p in self.desk.mod_dir.iterdir()), sorted([copy.name, "start.json"]))
         self.assertNotIn("CLAUDE_CODE_PLUGIN_DIRS", env)
         self.assertFalse({"enabledPlugins", "env", "autoCompactWindow"} & set(json.loads(argv[argv.index("--settings") + 1])))
@@ -2561,6 +2563,33 @@ class NotifyTest(DeskCase):
         answer = self.page_save(lambda s: s["coordinator"].update(model="sonnet", effort="high"))
         self.saved_and_shown([answer["coordinator_reach"]])
 
+    def refused_model_session(self) -> None:
+        """A session this launcher started while the page's coordinator model, written into the settings file by hand,
+        was one hansa does not accept, on a provider on the session's own login (so an accepted one would go ahead) and
+        with no effort: the mod, without the page's values."""
+        self.own_login({"provider": "own", "model": "", "effort": ""})
+        s = json.loads(self.desk.settings_path.read_text())
+        s["coordinator"]["model"] = "-bad"
+        self.desk.settings_path.write_text(json.dumps(s))
+        argv, env = self.launch_with_mod("--name", "desk b")
+        # the launcher put the refused model not ahead (nor an effort: the page holds none), and handed the mod the
+        # session's subscription but no page values: it sends none of the page's changes (register.js: wanted)
+        self.assertNotIn("--model", argv)
+        self.assertNotIn("-bad", argv)
+        self.assertNotIn("--effort", argv)
+        self.assertFalse([k for k in env if k.startswith("HANSA_MOD_PAGE_")])
+        self.assertNotIn("HANSA_MOD_MODEL", env)
+        self.assertEqual((env["HANSA_MOD_PROVIDER"], env["HANSA_MOD_LINE_ONLY"], env["HANSA_MOD_EFFORT"]),
+                         ("own", "1", ""))
+
+    def test_status_and_explain_say_a_session_started_on_a_refused_page_model_has_the_mod_but_no_page_values(self):
+        self.refused_model_session()
+        self.no_page_values_said_and_handed_at_the_next_start()
+
+    def test_the_pages_note_says_a_session_started_on_a_refused_page_model_has_the_mod_but_no_page_values(self):
+        self.refused_model_session()
+        self.no_page_values_noted()
+
     def test_status_and_explain_say_an_older_launchers_session_has_the_mod_and_gets_the_pages_values_at_its_next_start(self):
         self.older_launchers_session()
         self.no_page_values_said_and_handed_at_the_next_start()
@@ -2594,9 +2623,142 @@ class NotifyTest(DeskCase):
                                  {"session": "launched", "model": "turn", "effort": "same"})
                 self.assertIn("its model sonnet applies from the session's next turn", self.page_line())
 
-    def launch_with_mod(self, *words, login="own-claude"):
+    # The mod's turn as Claude Code's engine runs it, in node: its hooks for a turn of the main conversation and one
+    # model request in it, with the environment the launcher handed over and the desk's settings file as it is now;
+    # it prints the model and effort the request went out with ('as-made', 'max': as the engine made it)
+    MOD_TURN = textwrap.dedent("""\
+        import { readFileSync } from 'node:fs'
+        import { register } from './register.mjs'
+        const env = JSON.parse(process.argv[2])
+        const on = {}
+        register((name, fn) => { on[name] = fn; return { catch: () => undefined } })
+        const $ = {
+          env: { get: async name => typeof env[name] === 'string' ? env[name] : undefined },
+          fs: { read: async path => readFileSync(path, 'utf8') },
+          clock: { now: async () => Date.now(), every: () => ({ cancel () {} }), after: () => ({ cancel () {} }) },
+          ui: { status: async () => undefined, log: async () => undefined },
+          session: { model: async () => 'as-made' },
+        }
+        await on['turn.start']($, { text: 'work', turnId: 't1' }, async e => ({ turnId: e.turnId }))
+        let went = null
+        const step = on['turn.step']($, { turnId: 't1', index: 0, model: 'as-made', effort: 'max' }, async function * (e) {
+          went = e
+          return { turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn', usage: { input_tokens: 1 } }
+        })
+        for (;;) if ((await step.next()).done) break
+        console.log(JSON.stringify({ model: went.model, effort: went.effort }))
+        """)
+
+    def mod_turn(self, env: dict) -> dict:
+        """What the mod sends on the main loop's next request (register.js: wanted), in the environment env as the
+        launcher handed it over: {model, effort}."""
+        if not shutil.which("node"):
+            self.skipTest("needs node to run the coordinator's mod")
+        folder = self.tmp / "mod-turn"
+        folder.mkdir(exist_ok=True)
+        shutil.copyfile(Path(plugin.__file__).with_name("mod") / "hooks" / "register.js", folder / "register.mjs")
+        (folder / "turn.mjs").write_text(self.MOD_TURN)
+        given = {k: v for k, v in env.items() if k.startswith("HANSA_MOD_")}
+        r = subprocess.run(["node", str(folder / "turn.mjs"), json.dumps(given)], cwd=folder, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def login_answers(self, page_dir: str, session_dir: str) -> dict:
+        """Whether the launcher, the mod, hansa status and hansa explain take the page's coordinator provider, a
+        subscription whose config_dir is page_dir as written by hand, to be on the session's own login, whose
+        CLAUDE_CONFIG_DIR is session_dir ('' for none): {place: True for the same login}. Each sends or names the
+        page's effort, whatever the answer."""
+        s = json.loads(self.desk.settings_path.read_text())
+        s["providers"]["session"] = {"kind": "subscription", "model": "opus", "effort": "", "config_dir": session_dir}
+        s["providers"]["page"] = {"kind": "subscription", "model": "haiku", "effort": "", "config_dir": page_dir}
+
+        def coordinator(provider, model, effort):
+            s["coordinator"] = {"provider": provider, "model": model, "effort": effort}
+            self.desk.settings_path.write_text(json.dumps(s))
+        # the launcher, with the page on the page's provider: its --model goes ahead only on the session's login
+        coordinator("page", "sonnet", "high")
+        argv, _ = self.launch_with_mod("--name", "desk b", config_dir=session_dir)
+        ahead = argv[argv.index("--name") - 4:argv.index("--name")]
+        self.assertEqual(ahead[-2:], ["--effort", "high"])
+        answers = {"launcher": ahead[:2] == ["--model", "sonnet"]}
+        # a session the launcher started on the session's own provider; the page then switched to the page's
+        coordinator("session", "opus", "max")
+        _, env = self.launch_with_mod("--name", "desk b", config_dir=session_dir)
+        self.assertEqual((env["HANSA_MOD_PROVIDER"], env["HANSA_MOD_PAGE_PROVIDER"]), ("session", "session"))
+        coordinator("page", "sonnet", "high")
+        went = self.mod_turn(env)
+        self.assertEqual(went["effort"], "high")
+        answers["mod"] = went["model"] == "sonnet"
+        self.assertIn(went["model"], ("sonnet", "as-made"))
+        r = plugin.reach(self.desk.settings(), plugin.status(self.desk))
+        self.assertEqual((r["session"], r["effort"]), ("launched", "turn"))
+        answers["status"] = r["model"] == "turn"
+        self.assertIn(r["model"], ("turn", "start"))
+        said = {"status": " ".join(" ".join(self.status_lines()).split()),
+                "explain": " ".join(self.hansa("explain").split())}
+        for place, text in said.items():
+            self.assertIn("its effort high applies from the session's next turn", text)
+            turn = "its model sonnet applies from the session's next turn" in text
+            elsewhere = "its provider page and model sonnet apply once hansa coordinator starts the session on page" in text
+            self.assertNotEqual(turn, elsewhere, text)
+            answers[f"{place} says"] = turn
+        return answers
+
+    def same_answer(self, page_dir: str, session_dir: str, same: bool) -> None:
+        answers = self.login_answers(page_dir, session_dir)
+        self.assertEqual(answers, dict.fromkeys(answers, same))
+
+    def test_a_blank_login_on_the_page_and_none_for_the_session_are_one_login_everywhere(self):
+        self.same_answer("", "", True)
+
+    def test_a_tilde_claude_login_on_the_page_is_the_default_login_everywhere(self):
+        self.same_answer("~/.claude", "", True)
+
+    def test_the_home_folders_claude_written_in_full_is_the_default_login_everywhere(self):
+        for written in (os.path.expanduser("~/.claude"), os.path.expanduser("~/.claude") + "/"):
+            with self.subTest(config_dir=written):
+                self.same_answer(written, "", True)
+
+    def test_a_blank_login_on_the_page_is_a_session_on_the_home_folders_claude_in_full_everywhere(self):
+        self.same_answer("", os.path.expanduser("~/.claude"), True)
+
+    def test_another_folder_on_the_page_is_another_login_everywhere_the_effort_still_sent(self):
+        self.same_answer(str(self.tmp / "other-claude"), "", False)
+
+    def test_a_symbolic_link_to_the_sessions_login_is_another_login_everywhere(self):
+        # the mod has no file system of its own to resolve it with: by the words alone, in all four places
+        link = self.tmp / "linked-claude"
+        link.symlink_to(os.path.expanduser("~/.claude"))
+        self.same_answer(str(link), "", False)
+
+    def test_hansa_and_the_mod_put_a_login_in_the_same_words(self):
+        # plugin.login_key and register.js's loginKey, on what a hand-written config_dir may hold
+        if not shutil.which("node"):
+            self.skipTest("needs node to run the coordinator's mod")
+        written = ["", "~", "~/", "~/.claude", "~/.claude/", "~user/x", "/h/.claude", "/h//.claude/.", "/h/a/../.claude",
+                   "/../h/.claude", "/", "//", "rel/../../x", "./x/", "..", "/h/.claude-b"]
+        folder = self.tmp / "login-key"
+        folder.mkdir()
+        source = (Path(plugin.__file__).with_name("mod") / "hooks" / "register.js").read_text()
+        (folder / "register.mjs").write_text(source + "\nexport { loginKey }\n")
+        (folder / "keys.mjs").write_text("import { loginKey } from './register.mjs'\n"
+                                         "const [written, home] = JSON.parse(process.argv[2])\n"
+                                         "console.log(JSON.stringify(written.map(w => loginKey(w, home))))\n")
+        for home in ("/h", "/h/", "/", ""):
+            with self.subTest(home=home):
+                r = subprocess.run(["node", str(folder / "keys.mjs"), json.dumps([written, home])], cwd=folder,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(json.loads(r.stdout), [plugin.login_key(w, home) for w in written])
+        self.assertEqual([plugin.login_key(w, "/h") for w in ("", "~/.claude/", "/h//x/../.claude/.", "/../h/.claude")],
+                         ["/h/.claude"] * 4)
+        self.assertEqual(plugin.login_key("~/.claude", None), "~/.claude")
+
+    def launch_with_mod(self, *words, login="own-claude", config_dir=None):
         """hansa up's launcher (hansa notify-launch) in this process, on a Claude Code new enough for the mod, for a
-        session on the login in the test's folder `login`, catching the claude it would become: (argv, env)."""
+        session on the login in the test's folder `login` (config_dir: CLAUDE_CONFIG_DIR as written instead, '' for
+        none: the default login), catching the claude it would become: (argv, env)."""
         started = {}
         with root_above(self.tmp), \
                 unittest.mock.patch("os.execvpe", lambda prog, argv, e: started.update(argv=argv, env=e)), \
@@ -2604,6 +2766,10 @@ class NotifyTest(DeskCase):
                                                       "CLAUDE_CONFIG_DIR": str(self.tmp / login)}), \
                 unittest.mock.patch("hansa.notify.start", lambda *x, **k: None), \
                 contextlib.redirect_stderr(io.StringIO()):
+            if config_dir is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = config_dir
+                if not config_dir:
+                    del os.environ["CLAUDE_CONFIG_DIR"]
             main(["--desk", str(self.desk.root), "notify-launch", "claude", *words])
         return started["argv"], started["env"]
 
@@ -2880,6 +3046,11 @@ class NotifyTest(DeskCase):
         page = {"provider": "claude", "model": "opus", "effort": ""}
         self.assertEqual(plugin.started_env("Claude Code", "-x"), {})
         self.assertEqual(plugin.started_env("claude", "opus"), {"HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "opus"})
+        # the session's home, for the ~ of a login the mod compares: a full path, else none
+        self.assertEqual(plugin.started_env("claude", "opus", None, "/home/x"),
+                         {"HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "opus", "HANSA_MOD_HOME": "/home/x"})
+        for home in ("", "~", "home/x", None, 5):
+            self.assertNotIn("HANSA_MOD_HOME", plugin.started_env("claude", "opus", None, home))
         self.assertEqual(plugin.started_env("claude", "haiku", page), {
             "HANSA_MOD_PROVIDER": "claude", "HANSA_MOD_MODEL": "haiku", "HANSA_MOD_PAGE_PROVIDER": "claude",
             "HANSA_MOD_PAGE_MODEL": "opus", "HANSA_MOD_PAGE_EFFORT": ""})
@@ -2911,7 +3082,7 @@ class NotifyTest(DeskCase):
         self.assertEqual(sorted(k for k in env if k.startswith("HANSA_MOD")),
                          sorted(["HANSA_MOD_CLEAR_DAILY", "HANSA_MOD_SETTINGS", *plugin.line_env(self.desk, "", "en"),
                                  *plugin.started_env("claude", "opus",
-                                                     {"provider": "claude", "model": "opus", "effort": "max"})]))
+                                                     {"provider": "claude", "model": "opus", "effort": "max"}, "/h")]))
         self.assertFalse({"--clear-daily", "22-03"} & set(argv))
         self.assertIn("dontAsk", argv)
         self.assertNotIn("did not", said)
