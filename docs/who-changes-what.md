@@ -12,8 +12,10 @@ provider's program, home, certificate file and web settings, an Antigravity
 provider's program and home, effort
 defaults, the coordinator's model and effort (a new desk starts it on `opus` at
 effort `max`), the model of the coordinator's helpers (`scout`, `reviewer` and
-`operator`; empty, as on a new desk, is the coordinator's model; the
-coordinator may still name another model for one call), the helpers' shared effort, when the
+`operator`, and every other subagent of its session whose call names no model;
+empty, as on a new desk, is the coordinator's model; the coordinator may still
+name another model for one call), the helpers' shared effort (for every
+subagent of the session, also one whose call names another), when the
 coordinator's session compacts ([Compaction](desk.md#compaction)), prices,
 the folders and files workers may not read (the coordinator may add to them, below), the
 release targets that go out without asking (each ticked on its own), the words
@@ -26,15 +28,18 @@ When these take effect, in a session `hansa coordinator` started: the
 coordinator's model and effort from the session's next turn, when the page's
 provider is the session's own or a subscription on the same login (another
 provider, which is another endpoint or login, and a cleared effort wait for the
-next start); the helpers' model and effort from the next helper it starts, once
-a save has rewritten their definitions in the desk's `.claude/agents/` (when it
-could not, `hansa status` says why, and they wait for the next start); the
-compaction threshold while working at the next start, and the idle one at the
-mod's next decision. A session `hansa up` starts from a recorded command
-starts with the page's effort, and its model when the page's provider is a
-subscription on the session's own login, wherever the command names none of its
-own, and gets their changes from the next turn as above; when `hansa up` gave
-it the mod, the idle threshold reaches it too. The working threshold, and a
+next start); the helpers' effort on every subagent's next request and the
+helpers' model on the next subagent started without a model of its call's own,
+through hansa's mod (a blank one leaves subagents as Claude Code starts them:
+the three helpers by their definitions in the desk's `.claude/agents/`, which a
+save rewrites; when it could not, `hansa status` says why, and those wait for
+the next start); the compaction threshold while working at the next start, and
+the idle one at the mod's next decision. A session `hansa up` starts from a
+recorded command starts with the page's effort, and its model when the page's
+provider is a subscription on the session's own login, wherever the command
+names none of its own, and gets their changes from the next turn as above; when
+`hansa up` gave it the mod, the idle threshold and the helpers' model and effort
+reach it too. The working threshold, and a
 provider on another login or endpoint, never reach it. A session recorded
 with `hansa notify on` but started some other way gets none of these until
 `hansa up` or `hansa coordinator` starts it. `hansa status` and

@@ -1662,3 +1662,141 @@ test('a level on the page that differs from the start\'s: passed to next, and no
 })
 
 const HAIKU_STEP = { ...ENGINE, ...HAIKU }
+
+// -- the helpers' model and effort: the page's, on every subagent of the session -------------------------------------
+
+// The coordinator's section as the session started: the main loop's requests go out as the engine made them
+const AS_STARTED = { provider: 'claude', model: 'opus', effort: 'max' }
+
+// Claude Code beneath the mod for a spawn: what reached it, each spawn; it starts the subagent on the model it got
+function spawner(on) {
+  const spawns: Record<string, unknown>[] = []
+  on('agent.spawn', async ($, e) => {
+    spawns.push(e)
+    return { agentId: `a${spawns.length}`, model: e.model ?? 'claude-opus-5-5' }
+  })
+  return spawns
+}
+
+// An Agent call as Claude Code hands it to agent.spawn: no model of its own unless extra names one
+const call = (subagentType: string, extra: Record<string, unknown> = {}) => ({ tool_use_id: 'toolu_1', prompt: 'look',
+  description: 'look', subagentType, provider: 'built-in', parentModel: 'claude-opus-5-5', permissionMode: 'default',
+  background: false, fork: false, ...extra })
+
+// One model request of a subagent, as the engine makes it
+const sub = ($, agentId: string, index: number, extra: Record<string, unknown> = {}) =>
+  request($, `s-${agentId}`, index, { agentId, ...extra })
+
+test('the helpers\' effort on the page: every subagent\'s request goes out at it, from the next request, whatever the call named',
+  async ($, on) => {
+    const { calls, write } = began(on, AS_STARTED)
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    await $.turn.start({ text: 'look', turnId: 's-a1', agentId: 'a1' })
+    await sub($, 'a1', 0) // no helpers' effort on the page yet: as made
+    write(AS_STARTED, { helpers_effort: 'low' }) // saved while the subagent's turn runs
+    await sub($, 'a1', 1) // the scout's next request
+    await sub($, 'a2', 0, { effort: 'xhigh' }) // a general-purpose one whose Agent call named xhigh
+    await sub($, 'a3', 0, { model: 'claude-haiku-4-5', effort: undefined }) // Explore, none in force
+    await sub($, 'a4', 0, { effort: 'low' }) // a fork, already at it
+    write(AS_STARTED, { helpers_effort: 'high' })
+    await sub($, 'a1', 2)
+    expect(out(calls)).toEqual([AS_MADE, ['claude-opus-5-5', 'low'], ['claude-opus-5-5', 'low'],
+      ['claude-haiku-4-5', 'low'], ['claude-opus-5-5', 'low'], ['claude-opus-5-5', 'high']])
+    expect(calls.steps.map(e => e.agentId)).toEqual(['a1', 'a1', 'a2', 'a3', 'a4', 'a1'])
+    expect(calls.logs).toEqual([])
+  })
+
+test('the helpers\' effort and model hold in the session the launcher started too', async ($, on) => {
+  const { calls, write } = began(on, AS_STARTED, LAUNCHED)
+  const spawns = spawner(on)
+  write(AS_STARTED, { helpers_effort: 'medium', helpers_model: 'sonnet' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await $.agent.spawn(call('general-purpose'))
+  await sub($, 'a1', 0)
+  expect(spawns.map(e => e.model)).toEqual(['sonnet'])
+  expect(out(calls)).toEqual([['claude-opus-5-5', 'medium']])
+})
+
+test('the helpers\' model on the page and no model in the Agent call: the subagent starts on the page\'s', async ($, on) => {
+  const { write } = began(on, AS_STARTED)
+  const spawns = spawner(on)
+  write(AS_STARTED, { helpers_model: 'sonnet' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  for (const [type, extra] of [['scout', {}], ['general-purpose', {}], ['Explore', {}],
+    ['general-purpose', { fork: true }], ['general-purpose', { isTeammate: true, name: 'mate' }]] as const) {
+    const started = await $.agent.spawn(call(type, extra))
+    expect(started.model).toBe('sonnet')
+  }
+  write(AS_STARTED, { helpers_model: 'claude-haiku-4-5' }) // read again at each spawn
+  await $.agent.spawn(call('reviewer'))
+  expect(spawns.map(e => [e.subagentType, e.model])).toEqual([['scout', 'sonnet'], ['general-purpose', 'sonnet'],
+    ['Explore', 'sonnet'], ['general-purpose', 'sonnet'], ['general-purpose', 'sonnet'],
+    ['reviewer', 'claude-haiku-4-5']])
+  expect(spawns[0]).toEqual({ ...call('scout'), model: 'sonnet' }) // nothing else of the call changed
+})
+
+test('the Agent call names a model: that model stands, the page\'s goes to a call that names none', async ($, on) => {
+  const { write } = began(on, AS_STARTED)
+  const spawns = spawner(on)
+  write(AS_STARTED, { helpers_model: 'sonnet', helpers_effort: 'low' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await $.agent.spawn(call('scout', { model: 'opus' }))
+  await $.agent.spawn(call('general-purpose', { model: 'haiku' }))
+  await $.agent.spawn(call('scout'))
+  // a resumed agent keeps the model it ran on: Claude Code ignores one a hook gives it
+  await $.agent.spawn(call('scout', { resume: { agentId: 'a1' } }))
+  expect(spawns.map(e => e.model)).toEqual(['opus', 'haiku', 'sonnet', undefined])
+})
+
+test('the helpers\' effort blank on the page: subagents\' requests go out as Claude Code makes them', async ($, on) => {
+  const { calls, write } = began(on, AS_STARTED)
+  write(AS_STARTED, { helpers_effort: 'low' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await sub($, 'a1', 0)
+  for (const [i, helpers] of [{ helpers_effort: '' }, {}, { helpers_effort: null }, { helpers_effort: 'extreme' },
+    { helpers_effort: 'MAX' }, { helpers_effort: 3 }].entries()) {
+    write(AS_STARTED, helpers) // blank, absent, or a value hansa would refuse: nothing sent
+    await sub($, 'a1', i + 1, { effort: i % 2 ? undefined : 'high' })
+  }
+  write(null) // a file it cannot read
+  await sub($, 'a1', 7, { effort: 'xhigh' })
+  expect(out(calls)).toEqual([['claude-opus-5-5', 'low'], ['claude-opus-5-5', 'high'], ['claude-opus-5-5', undefined],
+    ['claude-opus-5-5', 'high'], ['claude-opus-5-5', undefined], ['claude-opus-5-5', 'high'],
+    ['claude-opus-5-5', undefined], ['claude-opus-5-5', 'xhigh']])
+  expect(calls.logs).toEqual([])
+})
+
+test('a level the model does not take, or a model that takes no effort: as the coordinator\'s effort, the same request and no message',
+  async ($, on) => {
+    // the coordinator's effort on the page changed since the start, and the helpers' the same level
+    const { calls, write } = began(on, { ...AS_STARTED, effort: 'xhigh' })
+    write({ ...AS_STARTED, effort: 'xhigh' }, { helpers_effort: 'xhigh' })
+    await $.turn.start({ text: 'work', turnId: 't1' })
+    const cases = [
+      { model: 'claude-haiku-4-5', effort: undefined }, // a model that takes no effort: the engine carries none
+      { model: 'claude-sonnet-4-6', effort: 'high' }, // one that does not take xhigh
+    ]
+    for (const [i, made] of cases.entries()) {
+      await request($, 't1', i, made) // the main loop's
+      await sub($, 'a1', i, made) // a subagent's
+    }
+    const [main, subagents] = [0, 1].map(k => calls.steps.filter((_, i) => i % 2 === k).map(e => [e.model, e.effort]))
+    expect(subagents).toEqual(main) // what the mod passes on is the same; the engine does the same with it
+    expect(subagents).toEqual([['claude-haiku-4-5', 'xhigh'], ['claude-sonnet-4-6', 'xhigh']])
+    expect(calls.logs).toEqual([])
+  })
+
+test('the main conversation: the helpers\' settings change none of its requests, nor the line', async ($, on) => {
+  const spawns = spawner(on) // beneath the mod, before the test first calls $
+  const { last, clock, files, calls } = await lined($, on, {}, { env: BEGAN })
+  files[SETTINGS] = page(AS_STARTED, { helpers_effort: 'low', helpers_model: 'haiku' })
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await request($, 't1', 0)
+  await $.agent.spawn(call('scout'))
+  await sub($, 'a1', 0)
+  await request($, 't1', 1, { effort: 'high' }) // the person's /effort
+  await clock.advance(15_000)
+  expect(out(calls)).toEqual([AS_MADE, ['claude-opus-5-5', 'low'], ['claude-opus-5-5', 'high']])
+  expect(spawns.map(e => e.model)).toEqual(['haiku'])
+  expect(last()).toContain('· Opus 5.5 high ·') // the main loop's latest request, not the subagent's
+})

@@ -3674,6 +3674,24 @@ class ProviderTest(DeskCase):
                          ["helpers_model is the principal's, set only on the web page (Settings); ask with hansa ask"])
         self.assertEqual(self.desk.settings()["helpers_model"], "haiku")
 
+    def test_explain_says_the_mod_holds_the_helpers_settings_for_every_subagent(self):
+        def line():
+            said = " ".join(self.hansa("explain").split())
+            return said[said.index("helpers (scout, reviewer, operator): "):]
+        blank = line()
+        self.assertIn("effort: each helper's own (scout medium, reviewer high, operator medium); other subagents as "
+                      "Claude Code starts them.", blank)
+        self.assertIn("In a session hansa coordinator or hansa up started, hansa's mod holds both for every subagent "
+                      "(these three, general-purpose, Explore, a fork): the effort from the next request after a save, "
+                      "the model from the next subagent started.", blank)
+        self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku", helpers_effort="low")), self.saved())
+        both = line()
+        self.assertIn("helpers (scout, reviewer, operator): haiku, the principal's setting (web page), for every "
+                      "subagent whose Agent call names no model; effort: low, the principal's setting (web page), on "
+                      "every subagent's requests, also when its Agent call names another effort.", both)
+        self.assertNotIn("other subagents as Claude Code starts them", both)
+        self.assertIn("One call may name another model", both)
+
     def test_nothing_in_the_coordinators_session_refuses_a_model_named_for_one_helper_call(self):
         self.assertEqual(self.page_save(lambda s: s.update(helpers_model="haiku")), self.saved())
         # a switch from the shell that would ignore the definitions' model and refuse one a call names stays out

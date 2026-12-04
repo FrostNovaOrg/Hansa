@@ -4870,6 +4870,24 @@ class PageChineseWordsTest(unittest.TestCase):
         for said in ('releaseForbiddenExcept:"按工作线豁免禁词', 'forbiddenLanes:"豁免的工作线"', "项工作线豁免也会移除"):
             self.assertIn(said, page)
 
+    def test_the_helpers_settings_say_they_hold_for_every_subagent(self):
+        page = self.PAGE.read_text(encoding="utf-8")
+        hints = {key: re.findall(rf'{key}:"([^"]*)"', page) for key in ("helpersModelHint", "helpersEffortHint")}
+        (zh_model, en_model), (zh_effort, en_effort) = hints["helpersModelHint"], hints["helpersEffortHint"]
+        for said in ("every subagent of the coordinator's session whose Agent call names no model",
+                     "general-purpose, Explore or a fork", "from the next one started"):
+            self.assertIn(said, en_model)
+        for said in ("every subagent of the coordinator's session", "on each of its requests from the next one",
+                     "also when the Agent call names another"):
+            self.assertIn(said, en_effort)
+        for said in ("Agent 调用没有指定模型的每个子智能体", "general-purpose、Explore", "从下一个启动的子智能体起生效"):
+            self.assertIn(said, zh_model)
+        for said in ("协调员会话的每个子智能体", "从它的下一次请求起生效", "Agent 调用另指定了思考强度也一样"):
+            self.assertIn(said, zh_effort)
+        for hint in (en_model, en_effort, zh_model, zh_effort):
+            self.assertNotIn("next helper", hint)
+            self.assertNotIn("下一个助手", hint)
+
     def test_chinese_names_the_three_helpers_one_way(self):
         page = self.PAGE.read_text(encoding="utf-8")
         for other in ("侦察员", "审阅员", "操作员"):

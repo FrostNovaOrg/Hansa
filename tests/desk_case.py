@@ -7025,8 +7025,10 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
       check(label.textContent === (zh ? "助手的思考强度" : "Helpers' effort"), "wrong effort label");
       check(options[0].textContent === (zh ? "各助手原有的思考强度" : "Each helper's own"), "blank choice is unclear");
       const hint = ids["#" + select.attrs["aria-describedby"]]?.textContent;
-      check(hint?.includes(zh ? "下次启动" : "next start"), "the hint omits when effort takes effect");
-      if (zh) check(hint.includes("助手统一设置思考强度"), "wrong wording for the helpers' effort in the hint");
+      check(hint?.includes(zh ? "从它的下一次请求起生效" : "on each of its requests from the next one"),
+        "the hint omits when effort takes effect");
+      check(hint.includes(zh ? "每个子智能体" : "every subagent"), "the hint omits whom the effort reaches");
+      if (zh) check(hint.includes("统一设置思考强度"), "wrong wording for the helpers' effort in the hint");
       if (ask.endsWith("-outside")) {
         check(run("SETTINGS_LOCKED") && selected() === "high" && select.disabled, "outside effort is not read-only");
         await run("saveSettings()");
@@ -7102,8 +7104,8 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
         settingsPostReply = {ok:true, coordinator_reach:reach}; await run("saveSettings()");
         const message = run("settingsSaveState.textContent");
         check(run("settingsFailure") === "", "the save looks failed: " + message);
-        // the working threshold and the helpers: as for any session from a recorded command
-        for (const part of [...parts, run("T.savedWorkingRecorded"), run("T.savedHelpersRecorded")])
+        // the working threshold as for any session from a recorded command; the helpers: the mod gives them
+        for (const part of [...parts, run("T.savedWorkingRecorded"), run("T.savedHelpersMod")])
           check(message.includes(part), "missing: " + part + ": " + message);
         for (const part of absent) check(!message.includes(part), "says: " + part + ": " + message);
       }
@@ -7126,8 +7128,8 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
             : ["do not reach it while it runs", "once hansa up starts it again (Claude Code 2.1.306 or later)",
                "working compaction threshold does not reach a session started from a recorded command", "once you start the session with hansa coordinator"],
           zh ? ["下一轮", "照原样运行那条命令"] : ["next turn", "runs as it is"]],
-        // a session hansa up's launcher started with the mod: the model and effort as in hansa coordinator's session,
-        // the working threshold and the helpers as for any session from a recorded command
+        // a session hansa up's launcher started with the mod: the model, effort and helpers as in hansa coordinator's
+        // session, the working threshold as for any session from a recorded command
         ['S.coordinator.model = "m-l1"; S.coordinator.effort = "low"; S.coordinator_compact.working_at = 620000',
           {...mod, session:"launched", effort:"turn"},
           zh ? ["模型从会话的下一轮起生效", "思考强度从会话的下一轮起生效", "状态行", "工作中压缩阈值对按记录的命令启动的会话不起作用"]
@@ -7141,17 +7143,28 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
         ['S.coordinator.model = "m-l3"', {...mod, session:"launched", model:"start", model_why:"value"},
           zh ? ["不会发送", "用 hansa coordinator 启动会话后才生效"] : ["would not send", "start the session with hansa coordinator"],
           zh ? ["下次启动"] : ["next start"]],
+        // a session with hansa's mod (hansa coordinator's, or the launcher's): the mod gives every subagent the
+        // helpers' values, from the next request or spawn, whatever became of the helper definitions
         ['S.helpers_model = "opus"', {...mod, session:"launched", helpers:"current"},
-          zh ? ["用 hansa coordinator 启动"] : ["only once you start it with hansa coordinator"], zh ? ["下一个助手"] : ["next helper"]],
-        ['S.helpers_model = "sonnet"', {...mod, helpers:"current"}, zh ? ["下一个助手"] : ["next helper"], zh ? ["下次启动"] : ["next start"]],
+          zh ? ["每个子智能体的下一次请求", "没有指定模型的子智能体"] : ["next request of every subagent", "whose Agent call names no model"],
+          zh ? ["下一个助手", "用 hansa coordinator 启动"] : ["next helper", "start it with hansa coordinator"]],
+        ['S.helpers_model = "sonnet"', {...mod, helpers:"current"},
+          zh ? ["每个子智能体的下一次请求", "没有指定模型的子智能体"] : ["next request of every subagent", "whose Agent call names no model"],
+          zh ? ["下一个助手", "下次启动"] : ["next helper", "next start"]],
         ['S.helpers_effort = "low"', {...mod, helpers:"behind", why:"disk full"},
-          zh ? ["下次启动", "disk full", "已保存"] : ["wait for the coordinator's next start", "disk full", "saved"], []],
-        // a session started from a recorded command: the helpers reach it only once it is started with hansa
-        // coordinator, whether or not a start put their definitions in the desk, or the rewrite failed
+          zh ? ["每个子智能体的下一次请求", "disk full", "留空的值要等协调员下次启动", "已保存"]
+            : ["next request of every subagent", "disk full", "a blank value reaches the three helpers at the coordinator's next start", "saved"],
+          zh ? ["助手的模型和思考强度要等协调员下次启动"] : ["wait for the coordinator's next start"]],
+        // a session started from a recorded command without the mod: the helpers do not reach it while it runs,
+        // whether or not a start put their definitions in the desk, or the rewrite failed
         ['S.helpers_model = "haiku"', {...mod, session:"recorded", model:null, effort:null, helpers:"absent"},
-          zh ? ["用 hansa coordinator 启动"] : ["only once you start it with hansa coordinator"], zh ? ["从协调员下次启动起生效"] : ["apply from the coordinator's next start"]],
+          zh ? ["助手的模型和思考强度对正在运行的这个会话不起作用", "用 hansa coordinator 启动"]
+            : ["helpers' model and effort do not reach this session while it runs", "you start it with hansa coordinator"],
+          zh ? ["从协调员下次启动起生效", "每个子智能体"] : ["apply from the coordinator's next start", "every subagent"]],
         ['S.helpers_effort = "high"', {...mod, session:"recorded", model:null, effort:null, helpers:"behind", why:"disk full"},
-          zh ? ["用 hansa coordinator 启动"] : ["only once you start it with hansa coordinator"], zh ? ["要等协调员下次启动"] : ["wait for the coordinator's next start"]],
+          zh ? ["助手的模型和思考强度对正在运行的这个会话不起作用", "用 hansa coordinator 启动"]
+            : ["helpers' model and effort do not reach this session while it runs", "you start it with hansa coordinator"],
+          zh ? ["要等协调员下次启动"] : ["wait for the coordinator's next start"]],
       ];
       for (const [edit, reach, parts, absent] of cases) {
         run(edit); settingsPostReply = {ok:true, coordinator_reach:reach}; await run("saveSettings()");

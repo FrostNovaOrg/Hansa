@@ -1369,7 +1369,8 @@ def copy_text(desk: Desk, path: Path) -> str:
               "it with `hansa notify off`, so edits to it are lost.\n>\n"
               "> This session was not started by `hansa coordinator`, so the helpers the card names (scout, "
               "reviewer, operator) and the coordinator's mod are not in it, but for hansa's status line, compaction "
-              "when idle and the page's coordinator model and effort when `hansa up` started it: where the card says "
+              "when idle, the page's coordinator model and effort, and the helpers' model and effort for each "
+              "subagent, when `hansa up` started it: where the card says "
               "to ask a helper, make a task.\n>\n"
               + copy_rules(desk) +
               "> This card is for the session that coordinates that desk: the one hansa posts its notices to. "

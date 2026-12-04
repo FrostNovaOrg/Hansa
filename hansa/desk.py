@@ -383,11 +383,13 @@ SETTING_SPECS = {
                                          "acceptance": None, "failure": ""}, restriction_order=5),
     "cool_minutes": SettingSpec("either", DEFAULT_COOL_MINUTES, limits=(1, 1440)),
     "coordinator": SettingSpec("either", {"provider": "claude", "model": "opus", "effort": "max"}),
-    # hansa coordinator writes this model into the scout, reviewer and operator definitions at its start.
+    # hansa coordinator writes this model into the scout, reviewer and operator definitions at its start, and the
+    # coordinator's mod (hansa/mod) starts on it every subagent whose Agent call names no model, from the next one.
     # An empty value uses the coordinator's model.
     "helpers_model": SettingSpec("principal", "", restriction_order=14),
-    # Empty keeps each helper's shipped effort. A choice applies to all three from the next helper a running
-    # coordinator starts, once a save rewrote their definitions (cli.refresh_helpers), else at its next start.
+    # Empty keeps each helper's shipped effort. A choice goes out on every subagent's requests from the next one, in
+    # a session with the coordinator's mod; the three helpers' definitions carry it too, from the next helper a
+    # running coordinator starts once a save rewrote them (cli.refresh_helpers), else at its next start.
     "helpers_effort": SettingSpec("principal", "", restriction_order=15),
     "coordinator_compact": SettingSpec("principal", COMPACT_DEFAULTS, restriction_order=10),
     "coordinator_alert": SettingSpec("principal", COORDINATOR_ALERT, restriction_order=11),

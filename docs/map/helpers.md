@@ -11,6 +11,7 @@ The coordinator's own helpers: the definitions of the scout and the reviewer (re
 - `hansa/helper_spawn.py::main`: the refused Agent call.
 - `hansa/cli.py::helper_text`, `hansa/cli.py::bring_helpers` and `hansa/cli.py::coordinator_desk`: where the definitions are copied and their hook command filled in; `hansa/cli.py::refresh_helpers` copies them again after a save that changes the helpers' model or effort.
 - `hansa/desk.py::HELPERS`: where hansa finds the definitions.
+- `hansa/mod/hooks/register.js::helpers`: the page's helpers' model and effort, which the coordinator's mod gives every subagent of its session; `hansa/views.py::helpers_model_line` says so in `hansa explain`.
 
 ## Data
 
@@ -24,7 +25,7 @@ The hooks import nothing of hansa and run under `python3 -I` as files, so they s
 
 - `hansa/__init__.py::shipped` decides what ships; of this folder, the `.md` files directly in it. A new helper is one more definition here, and the spawn hook names the three it guards, so a new one joins that list.
 - Claude Code resolves role names loosely (case, spaces, dashes, underscores); the spawn hook normalises names the same way.
-- A helper runs on the coordinator's model and its own definition's effort, unless the principal set the helpers' model or effort on the page; a model named in one Agent call wins over both.
+- A helper runs on the coordinator's model and its own definition's effort, unless the principal set the helpers' model or effort on the page. Those hold for every subagent of a session with the coordinator's mod, not only these three ([bringing up](bringing-up.md)): a model named in one Agent call wins over the page's model, but the page's effort wins over one the call names. Without the mod, only these definitions carry them.
 
 ## Documentation
 

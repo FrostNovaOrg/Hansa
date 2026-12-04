@@ -2877,17 +2877,20 @@ class NotifyTest(DeskCase):
         self.assertIn(self.page_line(), " ".join(self.hansa("explain").split()))
 
     def test_status_and_explain_say_the_helpers_wait_when_a_save_could_not_rewrite_their_definitions(self):
-        self.assertIn("Both apply from the coordinator's next start with hansa coordinator", self.hansa("explain"))
+        self.assertIn("Without the mod, and for a blank value, the helper definitions carry them from the coordinator's "
+                      "next start with hansa coordinator", " ".join(self.hansa("explain").split()))
         code, _, err = self.start_coordinator()
         self.assertEqual(code, 0, err)
         explained = " ".join(self.hansa("explain").split())
-        self.assertIn("Both apply to the next helper the coordinator starts", explained)
+        self.assertIn("Without the mod, and for a blank value, the helper definitions in the desk's .claude/agents/ "
+                      "carry them: a save rewrites them, and Claude Code reads them for the next helper the coordinator "
+                      "starts.", explained)
         self.assertFalse([x for x in self.status_lines() if x.startswith("helpers' model and effort")])
         with unittest.mock.patch("hansa.cli.write_text", side_effect=OSError(28, "No space left on device")):
             self.assertEqual(self.page_save(lambda s: s.update(helpers_effort="low")), self.saved(
                 "start", "behind", why=self.events("helpers_unrefreshed")[-1]["error"]))
-        why = "Both wait for the coordinator's next start: hansa could not rewrite the helper definitions in the desk's " \
-              ".claude/agents/ after the last save ("
+        why = "Without the mod, and for a blank value, they wait for the coordinator's next start: hansa could not " \
+              "rewrite the helper definitions in the desk's .claude/agents/ after the last save ("
         self.assertIn(why, " ".join(self.hansa("explain").split()))
         [line] = [x for x in self.status_lines() if x.startswith("helpers' model and effort")]
         self.assertIn(why, line)
