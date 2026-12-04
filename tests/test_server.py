@@ -539,6 +539,182 @@ class ServerTest(DeskCase):
         self.assertIn("left-running.json could not be written", m["blocked"]["note"])
         self.assertEqual(run_results.blocked_todo(self.desk, m)["task"], tid)
 
+    def safety_stop(self, d, kind):
+        settings = self.desk.settings()
+        settings["providers"]["claude"]["config_dir"] = str(self.tmp / "fixture-login")
+        self.assertEqual(self.desk.save_settings(settings), [])
+        tid, _ = self.serve_process(d, kind=kind, code=1)
+        if kind == "verify":
+            parent = self.desk.new_task("Task under verification", state="done", verify=tid)
+            self.desk.update(tid, parent=parent)
+        write_json(self.desk.raw_dir(tid) / "run.json", self.SAFETY_SHAPES[0][1])
+        return tid
+
+    def assert_safety_stop_finished(self, tid):
+        from hansa import run_results
+        m = self.desk.meta(tid)
+        self.assertEqual(m["state"], "blocked")
+        self.assertEqual([e["state"] for e in self.events("task_finished") if e["task"] == tid], ["blocked"])
+        self.assertEqual([a["id"] for a in self.desk.asks() if a.get("task") == tid], [m["blocked"]["todo"]])
+        self.assertEqual((self.desk.tasks_dir / tid / "result.md").read_text(), run_results.BLOCKED_REPORT)
+        if m["kind"] == "verify":
+            self.assertEqual(self.desk.meta(m["parent"])["verification_blocked"], tid)
+            self.assertEqual(m["verdict"], "")
+        for path in (self.desk.tasks_dir / tid / "meta.json", self.desk.events_path, self.desk.asks_path):
+            self.assertNotIn("MARK", path.read_text())
+        return m["blocked"].get("note", "")
+
+    def test_a_full_disk_preserves_the_safety_stop_for_the_next_round(self):
+        from hansa import run
+        for kind in ("work", "verify"):
+            with self.subTest(kind=kind):
+                d = Dispatcher(self.desk)
+                tid = self.safety_stop(d, kind)
+                wt, base = run.prepare(self.desk, "a", self.desk.settings()["lanes"]["a"], self.desk.meta(tid))
+                self.desk.update(tid, worktree=str(wt), base=base)
+                (wt / "fixture.txt").write_text("MARK from the worktree\n")
+                raw = self.desk.raw_dir(tid)
+                (raw / "run.err").write_text("MARK from the run")
+                folder = run.blocked_folder(self.desk, tid)
+                (folder / "run.err").mkdir(parents=True)  # this file cannot be kept even after space returns
+                with self.serve_full_disk():
+                    self.failed_round(d)
+                if kind == "verify":
+                    d = Dispatcher(self.desk)
+                d.tick()
+                d.tick()
+                note = self.assert_safety_stop_finished(tid)
+                self.assertIn("run.err could not be set aside", note)
+                self.assertFalse((raw / "run.err").exists())
+                self.assertFalse((raw / "run.json").exists())
+                self.assertEqual(json.loads((folder / "run.json").read_text()), self.SAFETY_SHAPES[0][1])
+                self.assertIn("MARK from the worktree", (folder / "changes.patch").read_text())
+                self.assertFalse((wt / "fixture.txt").exists())
+
+    def test_a_prepared_block_keeps_its_patch_and_exit_if_the_end_write_fails(self):
+        from hansa import run
+        d = Dispatcher(self.desk)
+        tid = self.safety_stop(d, "work")
+        wt, base = run.prepare(self.desk, "a", self.desk.settings()["lanes"]["a"], self.desk.meta(tid))
+        self.desk.update(tid, worktree=str(wt), base=base, resumed={"left": ["MARK from the earlier process"]})
+        (wt / "fixture.txt").write_text("MARK from the worktree\n")
+        folder = run.blocked_folder(self.desk, tid)
+        (folder / "run.err").mkdir(parents=True)
+        (self.desk.raw_dir(tid) / "run.err").write_text("MARK from the run")
+        sh("git", "branch", f"task/{tid}-tryMARK", base, cwd=wt)
+
+        def refuse(module, writer, path, data):
+            if writer == "write_json" and path == self.desk.tasks_dir / tid / "meta.json" and data["state"] == "blocked":
+                raise OSError(errno.ENOSPC, "disk full")
+            if writer == "write_bytes" and path.name.endswith("tryMARK.patch"):
+                raise OSError(errno.ENOSPC, "MARK from the error")
+
+        with self.serve_write_faults(refuse):
+            self.failed_round(d)
+            self.assertFalse((self.desk.raw_dir(tid) / "run.json").exists())
+            self.assertNotIn("MARK", json.dumps(self.desk.meta(tid)))
+        Dispatcher(self.desk).tick()
+        note = self.assert_safety_stop_finished(tid)
+        self.assertIn("run.err could not be set aside", note)
+        self.assertIn("patch could not be kept", note)
+        self.assertEqual(self.desk.meta(tid)["exit"], 1)
+        self.assertIn("MARK from the worktree", (run.blocked_folder(self.desk, tid) / "changes.patch").read_text())
+        self.assertFalse((wt / "fixture.txt").exists())
+
+    def test_a_blocked_report_is_written_when_space_returns(self):
+        for kind in ("work", "verify"):
+            with self.subTest(kind=kind):
+                d = Dispatcher(self.desk)
+                tid = self.safety_stop(d, kind)
+                report = self.desk.tasks_dir / tid / "result.md"
+                report.write_text("MARK from an earlier try")
+                attempts = []
+
+                def refuse(module, writer, path, data):
+                    if path == report:
+                        attempts.append(path)
+                        raise OSError(errno.ENOSPC, "disk full")
+
+                with self.serve_write_faults(refuse):
+                    d.tick()
+                    d.tick()
+                    m = self.desk.meta(tid)
+                    self.assertEqual(m["state"], "blocked")
+                    self.assertTrue(m["blocked"]["todo"])
+                    self.assertIn("result.md", m["blocked"].get("note", ""))
+                    self.assertFalse(report.exists())
+                    self.assertEqual(attempts, [report, report])
+                if kind == "verify":
+                    d = Dispatcher(self.desk)
+                d.tick()
+                d.tick()
+                self.assertEqual(self.assert_safety_stop_finished(tid), "")
+
+    def test_a_blocked_event_log_is_quieted_when_it_can_be_rewritten(self):
+        from hansa import run_results
+        for kind in ("work", "verify"):
+            with self.subTest(kind=kind):
+                d = Dispatcher(self.desk)
+                tid = self.safety_stop(d, kind)
+                self.desk.update(tid, left_running=[{"pid": 123, "command": "MARK command"}])
+                self.desk.event("left_running_stopped", task=tid, processes=["123 MARK command"])
+                offset = self.desk.events_path.stat().st_size
+                self.desk.event("after_sweep", task=tid)
+                suffix = self.desk.events_path.read_bytes()[offset:]
+                attempts = []
+
+                def refuse(path, mode, *args, **kwargs):
+                    if path == self.desk.events_path and mode == "r+b":
+                        attempts.append(path)
+                        raise OSError(errno.EACCES, "MARK from the error")
+                    return open(path, mode, *args, **kwargs)
+
+                with unittest.mock.patch.object(run_results, "open", refuse, create=True):
+                    d.tick()
+                    d.tick()
+                    m = self.desk.meta(tid)
+                    self.assertTrue(m["blocked"]["todo"])
+                    self.assertIn("command lines", m["blocked"].get("note", ""))
+                    self.assertNotIn("MARK", json.dumps(m))
+                    self.assertIn("123 MARK command", self.desk.events_path.read_text())
+                    self.assertEqual(attempts, [self.desk.events_path] * 2)
+                if kind == "verify":
+                    d = Dispatcher(self.desk)
+                d.tick()
+                d.tick()
+                self.assertEqual(self.assert_safety_stop_finished(tid), "")
+                [e] = [e for e in self.events("left_running_stopped") if e["task"] == tid]
+                self.assertEqual((e["processes"], e["count"]), (["123"], 1))
+                self.assertTrue(self.desk.events_path.read_bytes()[offset:].startswith(suffix))
+
+    def test_serve_repairs_an_older_block_with_no_record_of_its_failed_writes(self):
+        from hansa import run, run_results
+        note = "its pictures could not be kept"
+        tid = self.desk.new_task("An older block", state="blocked", left_running_count=1,
+                                 blocked={"reason": "safety", "note": note})
+        report = self.desk.tasks_dir / tid / "result.md"
+        report.write_text("MARK from an earlier try")
+        self.desk.event("left_running_stopped", task=tid, processes=["123 MARK command"])
+        d = Dispatcher(self.desk)
+        with unittest.mock.patch.object(run_results, "open", side_effect=OSError(errno.EACCES, "MARK"), create=True):
+            with self.serve_full_disk(only=(run_results, "write_text")):
+                d.tick()
+            pending = self.desk.meta(tid)["blocked"]["note"]
+            for words in (note, "command lines", "result.md"):
+                self.assertIn(words, pending)
+            self.assertNotIn("MARK", pending)
+            self.assertFalse(report.exists())
+            d.tick()
+            pending = self.desk.meta(tid)["blocked"]["note"]
+            self.assertIn("command lines", pending)
+            self.assertNotIn("result.md", pending)
+        self.desk.update(tid, state="replaced", ended_as="blocked")  # the old task's log still needs its repair
+        d.tick()
+        self.assertEqual(self.desk.meta(tid)["blocked"]["note"], note)
+        self.assertEqual((self.desk.tasks_dir / tid / "result.md").read_text(), run.BLOCKED_REPORT)
+        [e] = self.events("left_running_stopped")
+        self.assertEqual((e["processes"], e["count"]), (["123"], 1))
+
     def test_a_full_disk_still_stops_every_kind_at_its_limit_and_records_it_later(self):
         from hansa import release, run, run_checks, run_processes
         for kind in ("worker", "verification", "check", "merge check", "try", "release"):

@@ -8,7 +8,7 @@ Decide how a worker or verifier ends. The [dispatcher](run.md) calls these funct
 
 - `hansa/run_results.py::finish` reads the report and usage, sweeps the worker's processes, records its Git changes and decides its state, check, provider rest and retry. Verification findings come from the local import of `gaps`.
 - `hansa/run_results.py::interrupted_restart` chooses the commit for a retry. `hansa/run_results.py::run_numbers` records an attempt's figures. `hansa/run_results.py::keep_lost_run` recovers usage for an earlier launch.
-- `hansa/run_results.py::block` moves output, conversation, pictures and patches into the blocked folder, cleans Git refs and files, and records hansa's own report. `hansa/run_results.py::_quiet_left_running_events` removes command lines from earlier events. `hansa/run_results.py::open_blocked_todo` opens the principal's to-do and looks up its goal locally.
+- `hansa/run_results.py::block` records the safety stop before its private result moves. `hansa/run_results.py::finish_block` sets the run's output and changes aside, clears the worktree and records the blocked end. `hansa/run_results.py::repair_blocked_files` retries the fixed report and the in-place removal of command lines from earlier events. `hansa/run_results.py::open_blocked_todo` opens the principal's to-do and looks up its goal locally.
 - `hansa/run_results.py::BLOCKED_DIR` through `hansa/run_results.py::blocked_line` also supply the blocked texts, the hold and its outcome for views and notices.
 
 ## Dependencies

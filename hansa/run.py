@@ -107,8 +107,8 @@ from .run_results import (
     interrupted_restart, BLOCKED_DIR, BLOCKED_ERROR, BLOCKED_REPORT, BLOCKED_TODO, blocked_folder,
     _set_aside, _set_aside_pictures, _save_changes, RUN_GIT_FILES, RUN_GIT_FOLDERS, MOVED_ONLY,
     _made_by_run, _refs_made, _head_back, _quiet_left_running_events, _tries_of, _clear_run_git,
-    block, open_blocked_todo, blocked_todo, blocked_held, blocked_outcome, blocked_next, blocked_line,
-    finish, run_numbers, keep_lost_run,
+    block, repair_blocked_files, open_blocked_todo, blocked_todo, blocked_held, blocked_outcome,
+    blocked_next, blocked_line, finish, run_numbers, keep_lost_run,
 )
 from .run_sandbox import (
     SRT_OUTPUT, KEY_VARS, SCRIPT_GIT, SETUP_FAILED, SETUP_SCRIPT, UPDATE_SCRIPT, CHECK_SCRIPT,
@@ -399,9 +399,11 @@ class Dispatcher:
     def ended(self, tid: str, returncode) -> None:
         save_stopped(self.pending_stops, ("task", tid), self.desk.meta(tid),
                      lambda fields: self.desk.update(tid, **fields))
-        if self.desk.meta(tid).get("phase") == "checking":
+        m = self.desk.meta(tid)
+        if m.get("phase") == "checking":
             finish_check(self.desk, tid)
-        else:
+            return
+        if m.get("phase") != "blocking":
             proc = None
             for go_on, failed in ((resume, "resume_failed"), (wrap_up, "wrap_up_failed")):
                 try:
@@ -413,7 +415,7 @@ class Dispatcher:
             if proc:
                 self.procs[tid] = proc
                 return
-            finish(self.desk, tid, returncode)
+        finish(self.desk, tid, returncode)
 
     def look(self, tid: str, launch: str, launched, since, what: str):
         """The process an earlier server started with this launch word, made at the time `launched`:
@@ -851,7 +853,11 @@ class Dispatcher:
         with serve_step():
             if not self.ends_recovered:
                 self.recover_ends()
-        for m in self.tasks():  # a blocked run's to-do that could not be opened when it ended (open_blocked_todo)
+        for m in self.tasks():
+            if m["state"] != "blocked" and m.get("ended_as") != "blocked":
+                continue
+            with serve_step():
+                repair_blocked_files(desk, m)
             with serve_step():
                 if m["state"] == "blocked" and not (m.get("blocked") or {}).get("todo"):
                     open_blocked_todo(desk, m["id"])
