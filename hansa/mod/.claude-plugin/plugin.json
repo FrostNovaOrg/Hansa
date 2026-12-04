@@ -1,7 +1,7 @@
 {
   "name": "hansa-coordinator",
   "version": "1.0.0",
-  "description": "hansa's mod for the coordinator's session: it compacts the context once the session is idle at hansa's thresholds, clears the session once a day in the window hansa gives, pins hansa's status line under the prompt, and, in a session hansa coordinator started, sends from the next turn the coordinator's model and effort the page changed since that start (a provider on another endpoint or login, and a cleared effort, wait for the next start)",
+  "description": "hansa's mod for the coordinator's session: it compacts the context once the session is idle at hansa's thresholds, clears the session once a day in the window hansa gives, pins hansa's status line under the prompt, and, in a session hansa coordinator started, sends from the next turn the coordinator's model and effort the page changed since that start (a provider on another endpoint or login, and a cleared effort, wait for the next start), and gives every subagent of the session the helpers' effort the page holds, and the helpers' model when its Agent call names none",
   "author": {
     "name": "hansa"
   }

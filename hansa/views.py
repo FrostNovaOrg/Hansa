@@ -3003,16 +3003,17 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
 
 
 def helpers_when(state: dict) -> str:
-    """When the page's helpers' model and effort reach the coordinator's helpers (cli.helpers_state)."""
+    """When the page's helpers' model and effort reach the three helpers through their definitions (cli.helpers_state),
+    for a session without hansa's mod, and a blank value in one with it."""
     if state["state"] == "current":
-        return ("Both apply to the next helper the coordinator starts: a save on the page rewrites the helper "
-                "definitions in the desk's .claude/agents/, which Claude Code reads for each helper.")
+        return ("Without the mod, and for a blank value, the helper definitions in the desk's .claude/agents/ carry "
+                "them: a save rewrites them, and Claude Code reads them for the next helper the coordinator starts.")
     if state["state"] == "absent":
-        return ("Both apply from the coordinator's next start with hansa coordinator, which puts the helper "
-                "definitions in the desk's .claude/agents/.")
+        return ("Without the mod, and for a blank value, the helper definitions carry them from the coordinator's next "
+                "start with hansa coordinator, which puts them in the desk's .claude/agents/.")
     why = f" ({state['why']})" if state["why"] else ""
-    return (f"Both wait for the coordinator's next start: hansa could not rewrite the helper definitions in the "
-            f"desk's .claude/agents/ after the last save{why}.")
+    return (f"Without the mod, and for a blank value, they wait for the coordinator's next start: hansa could not "
+            f"rewrite the helper definitions in the desk's .claude/agents/ after the last save{why}.")
 
 
 def helpers_model_line(s: dict, desk: Desk | None = None) -> str:
@@ -3020,21 +3021,25 @@ def helpers_model_line(s: dict, desk: Desk | None = None) -> str:
     the next start without a desk)."""
     names = ("scout", "reviewer", "operator")
     hm = s.get("helpers_model") or ""
-    where = (f"{hm}, the principal's setting (web page)" if hm else
-             f"the coordinator's model ({s['coordinator'].get('model') or 'its provider default'}), as the principal "
-             "set none of their own (web page)")
+    where = (f"{hm}, the principal's setting (web page), for every subagent whose Agent call names no model" if hm
+             else f"the coordinator's model ({s['coordinator'].get('model') or 'its provider default'}), as the "
+             "principal set none of their own (web page)")
     he = s.get("helpers_effort")
     if he:
-        effort = f"{he}, the principal's setting (web page)"
+        effort = (f"{he}, the principal's setting (web page), on every subagent's requests, also when its Agent call "
+                  "names another effort")
     else:
         shipped = []
         for name in names:
             head = (HELPERS / f"{name}.md").read_text(encoding="utf-8").partition("\n---\n")[0]
             shipped.append(f"{name} {HELPER_EFFORT_LINE.search(head)[1]}")
-        effort = f"each helper's own ({', '.join(shipped)})"
+        effort = f"each helper's own ({', '.join(shipped)}); other subagents as Claude Code starts them"
     from .cli import helpers_state
     when = helpers_when(helpers_state(desk, s) if desk else {"state": "absent", "why": ""})
-    return (f"helpers ({', '.join(names)}): {where}; effort: {effort}. {when} One call may name another model (the Agent tool's model: an alias such as sonnet or haiku). "
+    return (f"helpers ({', '.join(names)}): {where}; effort: {effort}. In a session hansa coordinator or hansa up "
+            "started, hansa's mod holds both for every subagent (these three, general-purpose, Explore, a fork): the "
+            "effort from the next request after a save, the model from the next subagent started. "
+            f"{when} One call may name another model (the Agent tool's model: an alias such as sonnet or haiku). "
             "Both settings are the principal's. You cannot change them (hansa ask).")
 
 

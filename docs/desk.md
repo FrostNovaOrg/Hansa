@@ -1688,7 +1688,8 @@ the card the copy has hansa's header: hansa wrote it for this desk, rewrites
 it, and removes it, so edits to it are lost; and the session was not started
 by `hansa coordinator`, so the helpers (scout, reviewer, operator) and the
 coordinator's mod are not in it, but for hansa's status line, compaction when
-idle and the page's coordinator model and effort when `hansa up` started it,
+idle, the page's coordinator model and effort, and the helpers' model and effort
+for each subagent, when `hansa up` started it,
 and where the card says to ask a helper it
 makes a task. The header also says the card is for the session that coordinates
 that desk, the one hansa posts its notices to, and any other session started
@@ -2409,10 +2410,21 @@ launcher, the mod, `hansa status`, `hansa explain` and the note after a save all
 gets the session's home folder from the start, as `HANSA_MOD_HOME`), so they agree on whether a change of model is
 sent.
 
-The helpers' model and effort: a save rewrites the helper definitions in the desk's `.claude/agents/` (where a start
-put them), and Claude Code uses them for the next helper it starts. When the save could not rewrite them (the event
-`helpers_unrefreshed`), the save still stands, and the note after it, `hansa status` and `hansa explain` say that
-the helpers' new values wait for the next start, and why. **Compact while working at** waits for the next start; the
+The helpers' model and effort hold for every subagent of the session the mod is in, `hansa coordinator`'s or one
+`hansa up` started from a recorded command: the three helpers, and any other, such as a general-purpose one, Explore
+or a fork. On each model request of a subagent the mod reads the settings file and sends the page's **Helpers'
+effort** as it is then, whatever effort the request carries, also one the Agent call named, so a change holds from
+the next request. A level the model does not take, or a model that takes no effort, is left to Claude Code exactly
+as the coordinator's effort is: the mod sends the level and adds no limit or message of its own. When a subagent is
+started and its Agent call names no model, the mod starts it on the page's **Helpers' model**; a model the call names
+stands, and a resumed agent keeps its own. A blank effort or model leaves the subagent as Claude Code starts it, the
+main conversation's requests are not touched, and the status line shows only the main conversation's. A session
+started before this hansa runs the mod it started with, which gives subagents nothing, until its next start.
+
+The helper definitions in the desk's `.claude/agents/` carry the helpers' values too, for a session without the mod
+and for a blank value: a save rewrites them (where a start put them), and Claude Code uses them for the next helper
+it starts. When the save could not rewrite them (the event `helpers_unrefreshed`), the save still stands, and the note
+after it, `hansa status` and `hansa explain` say that the definitions wait for the next start, and why. **Compact while working at** waits for the next start; the
 idle threshold is read at each decision.
 
 A session `hansa up` starts from a command recorded with `hansa notify on` goes through its launcher, which applies
@@ -2424,8 +2436,8 @@ effort always (a cleared one waits for the next start), the model only while the
 the session's own login. A provider on another login or an API endpoint is not sent, at a restart by `hansa up`
 either: it applies once `hansa coordinator` starts the session on that provider. `/model` or `/effort` typed in the
 session holds until the page changes, as in `hansa coordinator`'s session. The working threshold does not reach it
-(the launcher gives no `--autocompact`); the helper definitions reach it only if it uses the desk's
-`.claude/agents/`.
+(the launcher gives no `--autocompact`). The helpers' model and effort reach its subagents through the mod, as
+above; the helper definitions reach it only if it uses the desk's `.claude/agents/`.
 
 A session recorded with `hansa notify on` but started some other way has no mod: the page's coordinator model,
 provider and effort and the working threshold do not reach it while it runs. The model and effort reach it once
@@ -2448,6 +2460,12 @@ session's prompt shows the model and effort each request went out with, so the p
 whether a change took. That the requests honour what the mod sends was checked in Claude Code's test kit on versions
 2.1.332 to 2.1.334; no older version could be tried. Typing `/model` or `/effort` with a value in the session, or
 `/autocompact` with one, saves the account's default for later sessions too: change these on the page.
+
+A subagent's request carries, before the mod changes it, the effort Claude Code works out for that subagent's model
+(as Claude Code 2.1.336's code reads, not seen on a live request): none when the model takes no effort; otherwise
+the effort in force (the session's, the Agent call's or the agent definition's), else the model's default, lowered
+to `high` when the model does not take `max` or `xhigh`. The mod sends the page's level over it, and Claude Code applies the same rule to
+that level.
 
 The mod's copy is under `.hansa/coordinator-mod/` in the desk, or
 `~/.hansa/coordinator-mod/<hash>/` for root on another account's desk.
@@ -2514,8 +2532,9 @@ written nothing yet, with no minutes. The words are in the principal's alert lan
 
 A session `hansa up` starts through its launcher (one recorded with `hansa notify on`) gets the line too,
 [idle compaction](#compaction) at the desk's **compact when idle at**, and the page's coordinator model and effort
-([When the coordinator's settings apply](#when-the-coordinators-settings-apply)); the daily clear and the guard that
-keeps the desk's helpers to subagents stay with sessions `hansa coordinator` starts. Its deny rules and turn hooks are
+([When the coordinator's settings apply](#when-the-coordinators-settings-apply)), and the helpers' model and effort for
+each of its subagents; the daily clear and the guard that keeps the desk's helpers to subagents stay with sessions
+`hansa coordinator` starts. Its deny rules and turn hooks are
 as before.
 
 The line comes with the mod: both need Claude Code 2.1.306 or later, the oldest release checked to have what the

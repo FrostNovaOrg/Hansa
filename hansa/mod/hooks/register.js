@@ -36,7 +36,18 @@
 // A request on the page's model that came back with no response (no stop reason, no usage, not interrupted, nothing of
 // it shown) before any on that model came back whole: that model is refused; it is sent once more, at once, on the
 // model the engine had, says so once, and sends that model no more until the page's model changes. It never changes
-// the settings, and sends nothing a subagent asks.
+// the settings. None of this reaches a subagent's request: the helpers' settings do (below).
+//
+// The helpers' model and effort, for every subagent of the session (a request with an agentId: scout, reviewer,
+// operator, general-purpose, Explore, a fork, a teammate), in hansa coordinator's session and the launcher's alike. On
+// each model request of a subagent it reads the same file once, and sends under "helpers_effort" the level the page
+// holds now, whatever effort the request carries (also one the Agent call named): a page change holds from the next
+// request. A blank one, a value hansa would refuse (desk.py: EFFORTS) or a file it cannot read: the request goes on as
+// the engine made it. The level goes out as the coordinator's does, with no check of its own: the engine does with a
+// level the model does not take, or a model that takes no effort, what it does with the coordinator's. When a subagent
+// is spawned with no model of the Agent call's own, it reads the file once and starts it on "helpers_model", when the
+// page holds one hansa would take (desk.py: model_name_ok); a model the call named stands, as the card says, and so
+// does the model of a resumed agent, which Claude Code keeps. Nothing of a subagent's goes on the line.
 //
 // The daily clear: with `hansa coordinator --clear-daily HH-HH`, hansa also gives it HANSA_MOD_CLEAR_DAILY, a window of
 // hours in local time (22-03 runs past midnight), for that start only. Once in each window it clears the session
@@ -58,9 +69,10 @@
 //
 // The launcher's session: with HANSA_MOD_LINE_ONLY=1 (a session hansa up starts through hansa notify-launch, which
 // gives it HANSA_MOD_SETTINGS as hansa coordinator does) it pins the line and compacts when idle at idle_at, as above,
-// and never clears daily, even with a window in its environment; nor does it hold the desk's helpers to subagents. It
+// and never clears daily, even with a window in its environment; nor does it refuse a helper started as a teammate. It
 // sends the page's model and effort as above, from what the launcher handed over: HANSA_MOD_PROVIDER is a subscription
-// on the session's own login, none when no provider on the page is one (then it sends the effort and never a model).
+// on the session's own login, none when no provider on the page is one (then it sends the effort and never a model);
+// and the helpers' model and effort to its subagents, as above.
 
 const IDLE_MS = 60_000 // shorter than the prompt cache's lifetime
 const MINUTE_MS = 60_000
@@ -224,6 +236,26 @@ async function wanted($) {
     if (!oneLogin(providers, session, provider, typeof home === 'string' ? home : '')) return out
   }
   if (provider !== at.provider || model !== at.model) out.model = model
+  return out
+}
+
+// The helpers' model and effort in the desk's settings file as it is now: { model, effort }, each only when the page
+// holds one hansa would take (a blank one is none); {} when the file cannot be read
+async function helpers($) {
+  let x
+  try {
+    const path = await $.env.get('HANSA_MOD_SETTINGS')
+    if (!path) return {}
+    x = objectOf(JSON.parse(await $.fs.read(path)))
+  } catch {
+    return {} // what the read or the parse said is not repeated: it may quote the file
+  }
+  if (!x) return {}
+  const out = {}
+  if (typeof x.helpers_effort === 'string' && x.helpers_effort !== '' && EFFORTS.includes(x.helpers_effort)) {
+    out.effort = x.helpers_effort
+  }
+  if (x.helpers_model !== '' && modelOk(x.helpers_model)) out.model = x.helpers_model
   return out
 }
 
@@ -502,6 +534,17 @@ export function register(on) {
         await $.env.get('HANSA_MOD_LINE_ONLY') !== '1') {
       return { deny: `Start ${e.subagentType} as a subagent. A teammate receives the team's messaging tools.` }
     }
+    // the page's helpers' model, when the Agent call named none; a resumed agent keeps its own (Claude Code ignores a
+    // model a hook gives it)
+    if (e.model === undefined && e.resume === undefined) {
+      let model
+      try {
+        model = (await helpers($)).model
+      } catch {
+        model = undefined
+      }
+      if (model !== undefined) return next({ ...e, model })
+    }
     return next(e)
   })
 
@@ -513,9 +556,18 @@ export function register(on) {
   })
 
   // A model request of the main loop: the page's model and effort when this turn is to send them (wanted), else as
-  // the engine made it; and what went out, for the line. A subagent's: as it is
+  // the engine made it; and what went out, for the line. A subagent's: the page's helpers' effort as it is now, when
+  // there is one, else as the engine made it
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId) return yield* next(e)
+    if (e.agentId) {
+      let effort
+      try {
+        effort = (await helpers($)).effort
+      } catch {
+        effort = undefined
+      }
+      return yield* next(effort === undefined || effort === e.effort ? e : { ...e, effort })
+    }
     const w = st.wanted
     const out = { ...e }
     if (w.effort !== undefined && w.effort !== e.effort) out.effort = w.effort
