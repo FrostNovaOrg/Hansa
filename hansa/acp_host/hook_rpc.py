@@ -61,7 +61,9 @@ class HookRPCServer:
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            raw = await asyncio.wait_for(reader.read(MAX_RPC_LINE_BYTES), timeout=10.0)
+            # readline() loops over socket chunks until '\n' or EOF (respecting server limit=MAX_RPC_LINE_BYTES),
+            # avoiding macOS AF_UNIX 8 KB partial-read truncation on large payloads.
+            raw = await asyncio.wait_for(reader.readline(), timeout=10.0)
             text = raw.decode("utf-8", errors="replace").strip()
             if not text:
                 resp: dict[str, Any] = {"error": "empty request"}

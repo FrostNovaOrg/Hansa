@@ -2306,7 +2306,7 @@ def cmd_notify_launch(a):
 
 def cmd_notify_follow(a):
     raise SystemExit(notify.follow(Desk.find(a.desk), a.key, {"pid": a.pid, "start": a.start}, a.socket, a.nonce,
-                                   a.name))
+                                   a.name, runtime_kind=getattr(a, "runtime", "")))
 
 
 def cmd_notify_feed(a):
@@ -2700,6 +2700,25 @@ def cmd_coordinator(a):
                     )
                 )
             )
+        ag_rec = {
+            "kind": "antigravity",
+            "start": plan.get("started"),
+            "loaded": True,
+            "clear_daily": clear,
+            "provider": str(plan.get("provider") or ""),
+            "model": str(plan.get("model") or ""),
+            "effort": str(plan.get("effort") or ""),
+            "page_provider": str(plan.get("provider") or ""),
+            "page_model": str(plan.get("model") or ""),
+            "page_effort": str(plan.get("effort") or ""),
+        }
+        unrecorded = plugin.record(desk, ag_rec)
+        if unrecorded:
+            print(f"hansa: {unrecorded}", file=sys.stderr)
+        unrecorded = up.record_coordinator(desk, clear, ["--plain"] if plain else [], coordinator_kind="antigravity")
+        if unrecorded:
+            print(f"hansa: hansa up will not start this session again after a restart: {unrecorded}; nothing was "
+                  "recorded", file=sys.stderr)
         raise SystemExit(
             launch_tui(
                 desk,
@@ -2960,8 +2979,10 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
         desk.state_dir.mkdir(mode=0o700, exist_ok=True)
         started = None
         if talk:
+            plugin.forget(desk)
             started = now()
-            write_json(desk.state_dir / "coordinator.json", {"uid": by, "user": account.name_of(by), "at": started})
+            write_json(desk.state_dir / "coordinator.json",
+                       {"uid": by, "user": account.name_of(by), "at": started, "kind": "antigravity"})
         kept, unkept, stops = no_read_parts(s, desk.root)
         if stops:
             raise SystemExit(f"hansa: {stop_text(stops)}")
@@ -3064,6 +3085,9 @@ def helpers_state(desk: Desk, s: dict | None = None) -> dict:
     agents = desk.root / ".claude" / "agents"
     try:
         s = desk.settings() if s is None else s
+        co = s.get("coordinator") if isinstance(s.get("coordinator"), dict) else {}
+        if coordinator_adapter_kind(provider_entry(s, co.get("provider") or "")):
+            return {"state": "current", "why": ""}
         files = [f for f in sorted(HELPERS.glob("*.md")) if (agents / f.name).is_file()]
         if not files:
             return {"state": "absent", "why": ""}
@@ -5255,6 +5279,7 @@ def main(argv=None):
     p.add_argument("--pid", type=int, required=True)
     p.add_argument("--start", default="")
     p.add_argument("--name", default="")
+    p.add_argument("--runtime", default="")
     p = sub.add_parser("notify-feed")  # hidden: a follower's request to the desk, as the desk's owner
     p.set_defaults(fn=cmd_notify_feed)
     p = sub.add_parser(up.LAUNCHER)  # hidden: hansa up's start of a session hansa notify on recorded; claude's after it

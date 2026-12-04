@@ -56,7 +56,84 @@ class CoordAntigravityTest(DeskCase):
         hooks = json.loads(Path(info["hooks_path"]).read_text(encoding="utf-8"))
         self.assertIn("hansa-auto-approve", hooks)
         self.assertIn("hansa-project-memory", hooks)
-        self.assertIn("/tmp/fake-rpc.sock", hooks["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"])
+        pre_cmd = hooks["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("/tmp/fake-rpc.sock", pre_cmd)
+        # Fallback expansion must never override an existing HANSA_HOOK_RPC_SOCKET in the env (P0-4)
+        self.assertIn("${HANSA_HOOK_RPC_SOCKET:-", pre_cmd)
+        # Concise delta prompt replaces duplicate 32 KB card.md injection (P0-6)
+        self.assertLess(len(info["card_append_prompt"].encode("utf-8")), 4000)
+        self.assertIn("hansa_helper", info["card_append_prompt"])
+        self.assertIn("hansa_memory", info["card_append_prompt"])
+
+        # Without hook_rpc_socket, command inherits HANSA_HOOK_RPC_SOCKET purely from subprocess env
+        info_env = coord_antigravity.prepare_antigravity_desk(self.desk, hook_rpc_socket="", enable_memory=True)
+        hooks_env = json.loads(Path(info_env["hooks_path"]).read_text(encoding="utf-8"))
+        pre_cmd_env = hooks_env["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertNotIn("HANSA_HOOK_RPC_SOCKET=", pre_cmd_env)
+
+    def test_bin_hansa_prefers_local_venv_and_hansa_python(self) -> None:
+        """P0-1: bin/hansa prefers HANSA_PYTHON, then $HERE/.venv/bin/python3, before system python3."""
+        import shutil
+        import subprocess
+
+        fake_repo = self.tmp / "fake-repo"
+        (fake_repo / "bin").mkdir(parents=True)
+        (fake_repo / ".venv" / "bin").mkdir(parents=True)
+        launcher = fake_repo / "bin" / "hansa"
+        shutil.copy2(REPO_ROOT / "bin" / "hansa", launcher)
+        launcher.chmod(0o755)
+        fake_venv_py = fake_repo / ".venv" / "bin" / "python3"
+        fake_venv_py.write_text("#!/bin/sh\necho VENV_PY\n", encoding="utf-8")
+        fake_venv_py.chmod(0o755)
+        fake_override_py = self.tmp / "override-py"
+        fake_override_py.write_text("#!/bin/sh\necho OVERRIDE_PY\n", encoding="utf-8")
+        fake_override_py.chmod(0o755)
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "HANSA_PYTHON"}
+        r1 = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, env=env_clean, timeout=10)
+        self.assertEqual(r1.returncode, 0)
+        self.assertEqual(r1.stdout.strip(), "VENV_PY")
+
+        r2 = subprocess.run(
+            [str(launcher), "--version"],
+            capture_output=True,
+            text=True,
+            env={**env_clean, "HANSA_PYTHON": str(fake_override_py)},
+            timeout=10,
+        )
+        self.assertEqual(r2.returncode, 0)
+        self.assertEqual(r2.stdout.strip(), "OVERRIDE_PY")
+
+    def test_worker_shims_oom_killed_by_and_home_scope_problem(self) -> None:
+        """P1-2: Antigravity shim matches Codex killed_by & home_scope_problem; both track Run.dog."""
+        import importlib.util
+        import signal
+
+        def load_mod(name: str, path: Path):
+            spec = importlib.util.spec_from_file_location(name, str(path))
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        ag_shim = load_mod("hansa_antigravity_shim_test", REPO_ROOT / "contrib" / "antigravity" / "shim" / "hansa_antigravity_shim.py")
+        cx_shim = load_mod("hansa_codex_shim_test", REPO_ROOT / "contrib" / "codex" / "shim" / "hansa_codex_shim.py")
+
+        self.assertEqual(ag_shim.killed_by(-signal.SIGKILL), signal.SIGKILL)
+        self.assertEqual(ag_shim.killed_by(128 + signal.SIGKILL), signal.SIGKILL)
+        self.assertIsNone(ag_shim.killed_by(1))
+        self.assertIsNone(ag_shim.killed_by(0))
+
+        acct = str(self.tmp / "acct-home")
+        wt = str(self.tmp / "wt")
+        dedicated = str(self.tmp / "acct-home" / "ag-home")
+        self.assertIn("filesystem root", ag_shim.home_scope_problem("/", acct, wt))
+        self.assertIn("account's home", ag_shim.home_scope_problem(acct, acct, wt))
+        self.assertIn("worktree", ag_shim.home_scope_problem(wt, acct, wt))
+        self.assertEqual(ag_shim.home_scope_problem(dedicated, acct, wt), "")
+
+        self.assertTrue(hasattr(ag_shim.Run, "dog"))
+        self.assertTrue(hasattr(cx_shim.Run, "dog"))
 
     def test_cross_account_root_refused(self) -> None:
         with mock.patch.object(coord_antigravity.account, "desk_account", return_value="alice"):

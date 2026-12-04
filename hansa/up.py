@@ -20,8 +20,8 @@ from .desk import Desk, _desks_entries, desks_file, desks_list_problem, listed_d
 from .run import alive, proc_args, proc_cwd, proc_start, process_table, server_state
 
 DEFAULTS = {"host": "127.0.0.1", "port": 8765, "every": 3.0}
-START_ENV = ("PATH", "LANG", "HANSA_CLAUDE", "HANSA_TMUX", "CLAUDE_CONFIG_DIR", "TMPDIR",
-             "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMUX_TMPDIR")
+START_ENV = ("PATH", "LANG", "HANSA_CLAUDE", "HANSA_TMUX", "HANSA_PYTHON", "HANSA_ANTIGRAVITY_BIN",
+             "CLAUDE_CONFIG_DIR", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMUX_TMPDIR")
 LOG_LIMIT = 20 * 1024 * 1024
 START_WAIT = 8.0
 COORDINATOR_START = "coordinator-start.json"
@@ -634,6 +634,8 @@ def turn_line(desk: Desk, sess: dict, name: str) -> str:
     head = f"turns of {name}: "
     if mine and in_desktop(rec):
         return head + "not recorded: it runs in the Claude desktop app, where hansa cannot give it Stop and StopFailure hooks"
+    if mine and rec.get("kind") == "coordinator" and rec.get("coordinator_kind") == "antigravity":
+        return ""
     if mine and rec.get("kind") == "coordinator":
         words = [x for x in rec.get("words") or [] if isinstance(x, str)]
         if has_settings(words):
@@ -868,6 +870,11 @@ def running_coordinator(desk: Desk) -> dict:
     sess = rec.get("session") if still_runs(rec) not in (None, os.getpid()) else None
     if sess is None:
         sess = next((r["session"] for r in lives if r["session"].get("pid") != os.getpid()), None)
+    if sess is None:
+        ag_st = read_json(desk.state_dir / "coordinator-status.json", None)
+        ag_pid = ag_st.get("pid") if isinstance(ag_st, dict) else None
+        if isinstance(ag_pid, int) and ag_pid > 0 and ag_pid != os.getpid() and alive(ag_pid, ""):
+            sess = {"pid": ag_pid, "start": proc_start(ag_pid)}
     if not sess:
         return {}
     name = next((r.get("name") or "" for r in lives if notify.same(r.get("session"), sess)), "")
@@ -977,16 +984,18 @@ def notify_off(desk: Desk, sess: dict) -> None:
             pass
 
 
-def record_coordinator(desk: Desk, clear: str, words: list) -> str:
+def record_coordinator(desk: Desk, clear: str, words: list, *, coordinator_kind: str = "claude") -> str:
     """How hansa coordinator started this session (this process, which becomes it), for hansa up: '' when
-    recorded, else why not. Its own option, the words it gave claude, the desk, tmux and the launch settings."""
-    rec = {"kind": "coordinator", "hansa": hansa_command(), "clear_daily": clear, "words": unpicked(words),
+    recorded, else why not. Its own option, the words it gave claude (or Antigravity flags), the desk, tmux and
+    the launch settings."""
+    is_ag = coordinator_kind == "antigravity"
+    kept_words = list(words) if is_ag else unpicked(words)
+    rec = {"kind": "coordinator", "hansa": hansa_command(), "clear_daily": clear, "words": kept_words,
            "folder": str(desk.root), "tmux": record_tmux(), "env": start_env(desk, os.environ),
            "session": {"pid": os.getpid(), "start": proc_start(os.getpid())},
-           "turn_hooks": True,  # hansa coordinator gives every session it starts the Stop and StopFailure hooks
-           # the conversation it starts with (--resume <its id>, as hansa up gives it), or a new one; its hooks keep
-           # it up to date (record_conversation)
-           **conversation_of(desk, picked(words))}
+           "turn_hooks": not is_ag,
+           **({"coordinator_kind": "antigravity", "conversation": None} if is_ag
+              else conversation_of(desk, picked(words)))}
     # the words kept: those that pick a conversation (as --resume <its id>) are not, so they refuse nothing
     return _keep(desk, rec, unsafe(desk, [clear, *rec["words"], str(desk.root)]))
 
@@ -1041,6 +1050,11 @@ def restart_plan(desk: Desk, rec: dict, conv: dict = None) -> dict:
     if rec.get("kind") == "coordinator":
         clear = ["--clear-daily", rec["clear_daily"]] if isinstance(rec.get("clear_daily"), str) and \
             rec.get("clear_daily") else []
+        if rec.get("coordinator_kind") == "antigravity":
+            ag_conv = {"how": "new"}
+            cmd = [hansa, *desk_words, "coordinator", *clear, *words]
+            return {"cmd": cmd, "hand": cmd, "folder": str(desk.root), "words": words, "kind": "coordinator",
+                    "coordinator_kind": "antigravity", "conversation": ag_conv}
         cmd = [hansa, *desk_words, "coordinator", *clear, *resumed(words, pick_words(conv))]
         return {"cmd": cmd, "hand": cmd, "folder": str(desk.root), "words": words, "kind": "coordinator",
                 "conversation": conv}
@@ -1665,6 +1679,8 @@ def coordinator_line(desk: Desk) -> str:
     rec = read_coordinator(desk)
     pid = still_runs(rec)
     if pid:
+        if rec.get("coordinator_kind") == "antigravity":
+            return f"the Antigravity coordinator's session pid {pid} still runs (hansa up starts no second one)"
         return (f"the coordinator's session pid {pid} still runs and does not hear from hansa: hansa notify on in it "
                 "(hansa up starts no second one)")
     if rec.get("kind") not in ("coordinator", "notify", "unrecorded"):

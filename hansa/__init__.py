@@ -25,7 +25,7 @@ _handed = os.environ.pop("HANSA_BUILD", "")  # root's answer to build(), read on
 # (account.py). By name, and by rule: every CLAUDE_CODE_MESSAGING_*, CLAUDE_CODE_SESSION_* and CLAUDE_CODE_CHILD_*.
 # Not CLAUDE_ENV_FILE: hansa gives its workers one of its own, the lane's env (run_sandbox.py), through hansa's own process.
 SESSION_NAMES = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_EFFORT",
-                 "CLAUDE_AGENT_SDK_VERSION", "AI_AGENT")
+                 "CLAUDE_AGENT_SDK_VERSION", "AI_AGENT", "HANSA_COORDINATOR_PID")
 SESSION_PREFIXES = ("CLAUDE_CODE_MESSAGING_", "CLAUDE_CODE_SESSION_", "CLAUDE_CODE_CHILD_", "ANTIGRAVITY_")
 
 

@@ -19,7 +19,7 @@ from pathlib import Path
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
                    DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH,
-                   release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
+                   release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind, coordinator_adapter_kind)
 from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, run_output_hidden, standing_verification,
                   credit_text, ADAPTERS, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
@@ -1283,9 +1283,10 @@ def status(desk: Desk) -> dict:
         "notifying": hearing,  # the sessions hansa posts to (hansa notify)
         **({"coordinator_session": session} if session else {}),
         # whether their turns' ends are recorded (hansa coordinator-turn), by the record of how each started
-        "turns": [up.turn_line(desk, r.get("session") or {}, notify.who((r.get("session") or {}).get("pid"),
-                                                                        r.get("name") or ""))
-                  for r in followers] if hearing else [],
+        "turns": [line for r in followers
+                  if (line := up.turn_line(desk, r.get("session") or {},
+                                           notify.who((r.get("session") or {}).get("pid"), r.get("name") or "")))]
+        if hearing else [],
         "coordinator_start": "" if hearing else up.coordinator_line(desk),  # what hansa up does about the session
         "old_rules": up.old_rules_line(desk),  # the desk's settings differ from this hansa's, and a coordinator start refreshes them
         "start_words": up.unasked_line(desk),  # the recorded start switches permission questions off
@@ -1539,8 +1540,10 @@ def status_text(st: dict) -> str:
     out += [st["old_rules"]] if st.get("old_rules") else []
     out += st.get("turns") or []
     out += st.get("unreached") or []
-    out += [x for x in (f"{st['mod_line']} {plugin.HELP}", st.get("clear_line"), st["compact_line"],
-                        st.get("page_line")) if x] if st.get("mod_line") else []
+    mod_head = (st["mod_line"] if (st.get("mod") or {}).get("kind") == "antigravity"
+                else f"{st['mod_line']} {plugin.HELP}") if st.get("mod_line") else ""
+    out += [x for x in (mod_head, st.get("clear_line"), st["compact_line"],
+                        st.get("page_line")) if x] if mod_head else []
     out += [f"helpers' model and effort: {st['helpers_line']}"] if st.get("helpers_line") else []
     out += [project_text(st["project"])] if st.get("project") else []
     if st.get("verification_notes"):
@@ -3030,6 +3033,17 @@ def helpers_model_line(s: dict, desk: Desk | None = None) -> str:
     """Show the coordinator's helpers' model and effort with their sources, and when they apply (helpers_when; from
     the next start without a desk)."""
     names = ("scout", "reviewer", "operator")
+    co_prov = provider_entry(s, (s.get("coordinator") or {}).get("provider") or "")
+    if coordinator_adapter_kind(co_prov):
+        hm = s.get("helpers_model") or ""
+        he = s.get("helpers_effort") or ""
+        model_desc = (f"{hm} (web page)" if hm
+                      else f"per-role Antigravity policy defaults in .hansa/antigravity-coordinator.json "
+                           f"(fallback: coordinator model {s['coordinator'].get('model') or 'provider default'})")
+        effort_desc = f"{he} (web page)" if he else "per-role Antigravity policy thought_level defaults"
+        return (f"helpers ({', '.join(names)}): invoked via the `hansa_helper` MCP tool as isolated Antigravity ACP "
+                f"sessions (not .claude/agents/ or Claude's Agent tool); model: {model_desc}; effort: {effort_desc}. "
+                "Both web settings and .hansa/antigravity-coordinator.json belong to the principal (hansa ask).")
     hm = s.get("helpers_model") or ""
     where = (f"{hm}, the principal's setting (web page), for every subagent whose Agent call names no model" if hm
              else f"the coordinator's model ({s['coordinator'].get('model') or 'its provider default'}), as the "

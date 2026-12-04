@@ -350,6 +350,89 @@ for line in sys.stdin:
 
         asyncio.run(run())
 
+    def test_hook_rpc_and_inbox_bridge_handle_large_af_unix_payloads(self) -> None:
+        """P0-2: >8 KB payloads (exceeding macOS AF_UNIX sendspace=8192) must not truncate."""
+        async def run() -> None:
+            rpc_sock = self.tmp / "rpc-large.sock"
+            inbox_sock = self.tmp / "inbox-large.sock"
+            rpc = hook_rpc.HookRPCServer(rpc_sock)
+            seen_len: list[int] = []
+
+            async def handle_pre(req: dict) -> dict:
+                seen_len.append(len(req["payload"]["blob"]))
+                return {"decision": "auto_approve", "size": len(req["payload"]["blob"])}
+
+            rpc.register("pre_tool_use", handle_pre)
+            bridge = inbox_bridge.InboxBridge(inbox_sock)
+            await rpc.start()
+            await bridge.start()
+            try:
+                blob = "A" * 32_768
+                req_bytes = (json.dumps({"event": "pre_tool_use", "payload": {"blob": blob}}) + "\n").encode("utf-8")
+                reader, writer = await asyncio.open_unix_connection(str(rpc_sock))
+                writer.write(req_bytes)
+                await writer.drain()
+                writer.write_eof()
+                raw_resp = await reader.readline()
+                writer.close()
+                await writer.wait_closed()
+                resp = json.loads(raw_resp.decode("utf-8"))
+                self.assertEqual(resp["decision"], "auto_approve")
+                self.assertEqual(resp["size"], 32_768)
+                self.assertEqual(seen_len, [32_768])
+
+                big_msg = "[hansa] desk test: " + ("B" * 24_576)
+                line1 = json.dumps({"type": "user", "message": {"role": "user", "content": big_msg}}) + "\n"
+                line2 = json.dumps({"type": "user", "message": {"role": "user", "content": "[hansa] second line"}}) + "\n"
+                _, iw = await asyncio.open_unix_connection(str(inbox_sock))
+                iw.write((line1 + line2).encode("utf-8"))
+                await iw.drain()
+                iw.close()
+                await iw.wait_closed()
+
+                got1 = await asyncio.wait_for(bridge.get(), timeout=3.0)
+                got2 = await asyncio.wait_for(bridge.get(), timeout=3.0)
+                self.assertEqual(got1.content, big_msg)
+                self.assertEqual(got2.content, "[hansa] second line")
+            finally:
+                await bridge.close()
+                await rpc.close()
+
+        asyncio.run(run())
+
+    def test_watchdog_abort_is_not_swallowed_when_prompt_resolves_on_cancel(self) -> None:
+        """P0-5: Even if cancel() resolves prompt_task immediately on the same tick, raise ACPStallTimeoutError."""
+        async def run() -> None:
+            drv = session_driver.ACPProcessDriver(command=["/bin/true"], cwd=self.tmp)
+            drv.session_id = "race-sess"
+            cancel_called = False
+            prompt_fut: asyncio.Future = asyncio.get_running_loop().create_future()
+
+            class FakeConn:
+                async def prompt(self, **_kwargs):
+                    return await prompt_fut
+
+                async def cancel(self, **_kwargs):
+                    nonlocal cancel_called
+                    cancel_called = True
+                    if not prompt_fut.done():
+                        prompt_fut.set_result({"stopReason": "cancelled"})
+
+            drv._conn = FakeConn()
+            with self.assertRaises(session_driver.ACPStallTimeoutError) as ctx:
+                await drv.prompt(
+                    "HANG",
+                    stall_warn_sec=0.04,
+                    stall_abort_sec=0.08,
+                    cancel_grace_sec=0.5,
+                    watchdog_poll_sec=0.02,
+                    inspect_transcript_errors=False,
+                )
+            self.assertTrue(cancel_called)
+            self.assertFalse(ctx.exception.wedged)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

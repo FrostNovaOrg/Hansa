@@ -1,4 +1,6 @@
 # Optional dependencies for running Hansa's coordinator seat over Google Antigravity (`agy acp`).
+# Requires Python >=3.10,<3.16 (e.g. `python3.13 -m venv .venv` or `uv venv --python 3.13 .venv`;
+# `bin/hansa` automatically uses `$HERE/.venv/bin/python3` when present, or `$HANSA_PYTHON`).
 # Pure Claude Code Hansa desks remain zero-dependency and do not need this file.
 
 # Required for Antigravity ACP Host (Apache-2.0):

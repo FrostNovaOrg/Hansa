@@ -67,9 +67,10 @@ LOOK_EVERY = 60.0  # seconds: a follower looks its session's status up at most t
 
 # -- the session a command runs in ---------------------------------------------------------------------
 def session_here():
-    """The Claude Code session this command was run from: {pid, start}, or None outside one (a shell, the
-    page, a worker). The start time tells the session from a later process given the same pid."""
-    pid = session_value("CLAUDE_PID")
+    """The coordinator session this command was run from (Claude Code via CLAUDE_PID, or Antigravity ACP Host via
+    HANSA_COORDINATOR_PID): {pid, start}, or None outside one (a shell, the page, a worker). The start time tells
+    the session from a later process given the same pid."""
+    pid = session_value("CLAUDE_PID") or session_value("HANSA_COORDINATOR_PID")
     if not pid.isdigit() or os.environ.get("HANSA_TASK"):
         return None
     return {"pid": int(pid), "start": proc_start(int(pid))}
@@ -1306,7 +1307,21 @@ def _resumed():
     return st if isinstance(st, dict) and isinstance(st.get("pos"), int) else None
 
 
-def follow(desk: Desk, key: str, sess: dict, sock: str, nonce: str, name: str = "") -> int:
+def _antigravity_status_row(desk: Desk, pid: int):
+    """Read live status for an Antigravity ACP coordinator from .hansa/coordinator-status.json
+    instead of invoking `claude agents --json`."""
+    st = read_json(desk.state_dir / "coordinator-status.json", None)
+    if not isinstance(st, dict) or st.get("pid") != pid:
+        return None
+    pending = int(st.get("pending_permissions") or 0)
+    status = "waiting" if pending > 0 else ("busy" if st.get("busy") else "idle")
+    provider = str(st.get("provider") or "antigravity").strip()
+    model = str(st.get("model") or "").strip()
+    label = f"{provider}:{model}" if model else provider
+    return {"pid": pid, "status": status, "name": label[:80]}
+
+
+def follow(desk: Desk, key: str, sess: dict, sock: str, nonce: str, name: str = "", runtime_kind: str = "") -> int:
     """`hansa notify-follow`: run the follower of one session until that session's process ends."""
     priv = private_dir(desk)
     held = open(priv / f"{key}.lock", "a")
@@ -1329,10 +1344,17 @@ def follow(desk: Desk, key: str, sess: dict, sock: str, nonce: str, name: str = 
     via_account = bool(account.desk_account(desk.root))
     poll = float(os.environ.get("HANSA_NOTIFY_POLL") or (2.0 if via_account else 1.0))
     gather = float(os.environ.get("HANSA_NOTIFY_GATHER") or 3.0)
+    sock_base = os.path.basename(sock)
+    is_antigravity = (
+        runtime_kind == "antigravity"
+        or sock_base.startswith("coord-acp-")
+        or "-coord-acp-" in sock_base
+    )
     me = {"key": key, "session": sess, "socket": sock, "name": was.get("name") or name, "follower": me_proc,
           "uid": os.getuid(), "user": account.name_of(os.getuid()), "since": was.get("since") or now(),
           "last_post": was.get("last_post"), "coordinator": {}}  # coordinator: what hansa status shows of Watch
-    watch = Watch(sess["pid"], was.get("watch"))
+    ag_look = (lambda: _antigravity_status_row(desk, sess["pid"])) if is_antigravity else None
+    watch = Watch(sess["pid"], was.get("watch"), look=ag_look)
     turns, turn_rec, zh = Turns(was.get("turns")), None, False  # the record of how its turns end, as last read
     minutes, minutes_at = {}, 0.0  # what it watches for, as the desk last said (alert.session_minutes)
     done = 0
@@ -1354,7 +1376,12 @@ def follow(desk: Desk, key: str, sess: dict, sock: str, nonce: str, name: str = 
         summary, missed = bool(r.get("summary")), r.get("missed")
         pending = {tuple(x["key"]): x for x in r.get("summary_items") or []}
         first, last, errors = 0.0, 0.0, 0
-        namer = Namer(sess["pid"], me["name"], clock=watch.clock)
+        namer = Namer(
+            sess["pid"],
+            me["name"],
+            look=(lambda: str((ag_look() or {}).get("name") or "")) if ag_look is not None else None,
+            clock=watch.clock,
+        )
         mark, changed = code_mark(), 0.0
 
         def beat():  # at each try of a refused post: the record stays live, for hansa status and hears()
@@ -1568,7 +1595,7 @@ def running(desk: Desk, key: str):
 START_WAIT = 60  # seconds notify on waits for its follower to say where it reads from; a last guard
 
 
-def start(desk: Desk, sess: dict, sock: str, name: str = "", wait: bool = True) -> str:
+def start(desk: Desk, sess: dict, sock: str, name: str = "", wait: bool = True, runtime_kind: str = "") -> str:
     """Start the follower of this session: 'started', 'already' (one runs), or 'unknown' (it has not said yet).
     'started' once the desk gave it the log position it reads from, not before: an event logged after this
     returns is one it reads (a follower that only runs could still be asking, and start after that event)."""
@@ -1577,7 +1604,8 @@ def start(desk: Desk, sess: dict, sock: str, name: str = "", wait: bool = True) 
         return "already"
     nonce = uuid.uuid4().hex
     spawn(desk, ["notify-follow", "--key", key, "--pid", str(sess["pid"]), "--start", sess.get("start") or "",
-                 "--socket", sock, "--nonce", nonce, "--name", name],
+                 "--socket", sock, "--nonce", nonce, "--name", name,
+                 *(("--runtime", runtime_kind) if runtime_kind else ())],
           private_dir(desk) / f"{key}.log")
     end = time.time() + (START_WAIT if wait else 0)
     while time.time() < end:
@@ -1641,6 +1669,13 @@ def turn_on(desk: Desk) -> str:
     sess, sock = session_here(), session_value("CLAUDE_CODE_MESSAGING_SOCKET")
     if os.environ.get("HANSA_TASK"):
         raise SystemExit("hansa: notify is for the coordinator's session, not a worker's; nothing was started")
+    if sess and not sock and session_value("HANSA_COORDINATOR_PID"):
+        if running(desk, key_of(sess)):
+            name = next((r.get("name") or "" for r in records(desk) if same(r.get("session"), sess)), "")
+            return (f"hansa already notifies this session, {who(sess['pid'], name)}; nothing was started. "
+                    "The Antigravity ACP host manages its inbox automatically.")
+        raise SystemExit("hansa: this Antigravity ACP session manages its inbox from the host process; "
+                         "restart hansa coordinator if notifications are not active")
     if not sess or not sock:
         raise SystemExit("hansa: notify on starts hansa posting to the Claude Code session it is run from, and this "
                          "is not run from one (CLAUDE_PID and CLAUDE_CODE_MESSAGING_SOCKET are not set); nothing was "

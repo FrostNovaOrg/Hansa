@@ -378,13 +378,15 @@ test('not while a turn runs: a subagent ending inside it counts for nothing', as
   expect(calls.compact).toBe(0)
 })
 
-test('a subagent ending while the main conversation waits counts for nothing, even with work of its own', async ($, on) => {
+test('a subagent starting or ending while the main conversation waits counts for nothing, even with work of its own', async ($, on) => {
   const tokens = { value: 450_000 }
   const { clock, calls } = setup(on, tokens)
   await turn($, 't1')
   await clock.advance(30_000) // idle, waiting for the minute
+  await $.turn.start({ text: 'sub work', turnId: 'sub1', agentId: 'agent-1' })
   await held($, stopped({ agent_id: 'agent-1',
     background_tasks: [{ id: 'b1', type: 'local_bash', status: 'running', description: 'x' }] }))
+  await $.turn.complete(done('sub1', { agentId: 'agent-1' }))
   await clock.advance(31_000)
   expect(calls.compact).toBe(1)
 })

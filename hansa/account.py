@@ -115,6 +115,8 @@ def _as(account: str, args: list, desk_root: Path) -> tuple:
     env = without_session(os.environ)
     if session_value("CLAUDE_PID"):  # which session asked, recorded with its task or request (notify.session_here)
         env["CLAUDE_PID"] = session_value("CLAUDE_PID")
+    if session_value("HANSA_COORDINATOR_PID"):
+        env["HANSA_COORDINATOR_PID"] = session_value("HANSA_COORDINATOR_PID")
     here = str(Path(__file__).resolve().parent.parent)  # this hansa, whatever the account's PATH holds
     env["PYTHONPATH"] = here + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env["HANSA_BUILD"] = build()  # which code this is, as hansa --version says it (git may refuse the account)

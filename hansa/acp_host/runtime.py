@@ -67,6 +67,7 @@ class AntigravityCoordinatorHost:
         classifier_backend: ClassifierBackend | None = None,
         agy_command_override: list[str] | None = None,
         enable_notify_follower: bool = True,
+        write_status_file: bool = True,
     ) -> None:
         self.desk = desk
         self.clear_daily = clear_daily
@@ -76,6 +77,7 @@ class AntigravityCoordinatorHost:
         self._custom_classifier_backend = classifier_backend
         self._agy_command_override = agy_command_override
         self._enable_notify_follower = enable_notify_follower
+        self._write_status_file_enabled = write_status_file
 
         s = desk.settings()
         co = s["coordinator"]
@@ -260,6 +262,8 @@ class AntigravityCoordinatorHost:
         }
 
     def _write_status_file(self) -> None:
+        if self._closed or not self._write_status_file_enabled:
+            return
         try:
             self.desk.state_dir.mkdir(mode=0o700, exist_ok=True)
             write_json(self.desk.state_dir / COORDINATOR_STATUS_FILE, self.status_snapshot())
@@ -399,13 +403,20 @@ class AntigravityCoordinatorHost:
 
         self.env = coordinator_antigravity_env(self.desk, self.provider)
         self.env["HANSA_HOOK_RPC_SOCKET"] = str(self.hook_rpc_socket)
+        if self._enable_notify_follower:
+            # Expose Host PID so child `hansa` commands (add/verify/cancel/status) recognize this
+            # session in notify.session_here() -> hears_of() == True (no blocking `hansa wait`).
+            self.env["HANSA_COORDINATOR_PID"] = str(os.getpid())
         # Note: agy acp 1.5.19 ignores AGY_CLI_AUTO_COMPACT_OVERRIDE; the Host enforces
         # policy["context"] thresholds (idle_compact_tokens / working_compact_tokens / hard_rotate_tokens)
         # directly from live ACP usage_update telemetry instead.
 
+        # Do NOT hardcode per-PID hook_rpc_socket in shared .agents/hooks.json; each agy acp
+        # subprocess receives its own HANSA_HOOK_RPC_SOCKET via self.env so concurrent `-p`
+        # invocations never clobber a running interactive coordinator's RPC socket.
         prep = prepare_antigravity_desk(
             self.desk,
-            hook_rpc_socket=str(self.hook_rpc_socket),
+            hook_rpc_socket="",
             enable_memory=bool(self.policy.get("memory", {}).get("enabled", True)),
         )
         self.card_append_prompt = str(prep.get("card_append_prompt") or "")
@@ -470,7 +481,15 @@ class AntigravityCoordinatorHost:
         if self._enable_notify_follower:
             try:
                 sess = {"pid": os.getpid(), "start": notify.proc_start(os.getpid())}
-                notify.start(self.desk, sess, str(self.inbox_socket), wait=False)
+                label = f"{self.provider_name}:{self.model}" if self.model else self.provider_name
+                notify.start(
+                    self.desk,
+                    sess,
+                    str(self.inbox_socket),
+                    name=label[:80],
+                    wait=False,
+                    runtime_kind="antigravity",
+                )
             except Exception as exc:  # noqa: BLE001
                 await self._emit({"type": "system_log", "text": f"hansa: inbox follower not started ({exc})"})
 
@@ -481,8 +500,9 @@ class AntigravityCoordinatorHost:
 
         # 7. Background loops for idle inbox delivery & lean status snapshots
         self._inbox_task = asyncio.create_task(self._inbox_delivery_loop())
-        self._status_task = asyncio.create_task(self._status_heartbeat_loop())
-        self._write_status_file()
+        if self._write_status_file_enabled:
+            self._status_task = asyncio.create_task(self._status_heartbeat_loop())
+            self._write_status_file()
         return self.status_snapshot()
 
     async def _handle_approve_challenge_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -528,12 +548,13 @@ class AntigravityCoordinatorHost:
 
     async def _open_coordinator_session(self) -> None:
         assert self.driver is not None
-        sys_append = (
+        # card.md and notes/PROJECT.md are already loaded via <desk>/.agents/rules/;
+        # append only the concise Antigravity ACP runtime bridge to avoid double token usage.
+        sys_append = self.card_append_prompt or (
             "[Hansa Coordinator — Antigravity ACP Runtime]\n"
             "You are running inside the Hansa Python ACP Host.\n"
             "- Use `hansa_helper` MCP tool for scout, reviewer, and operator helpers (never native invoke_subagent/swarm).\n"
-            "- Never edit lane repositories directly; dispatch workers via `hansa add`.\n\n"
-            + self.card_append_prompt
+            "- Never edit lane repositories directly; dispatch workers via `hansa add`."
         )
         await self.driver.new_session(
             cwd=self.desk.root,
@@ -805,9 +826,17 @@ class AntigravityCoordinatorHost:
 
     async def close(self) -> None:
         self._closed = True
+        tasks_to_await: list[asyncio.Task[Any]] = []
         for task in (self._inbox_task, self._status_task):
-            if task is not None and not task.done():
-                task.cancel()
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                tasks_to_await.append(task)
+        for task in tasks_to_await:
+            try:
+                await task
+            except BaseException:
+                pass
         if self.lifecycle is not None:
             self.lifecycle.close()
         if self.driver is not None:
@@ -820,10 +849,14 @@ class AntigravityCoordinatorHost:
             await self.inbox_bridge.close()
         if self.rpc_server is not None:
             await self.rpc_server.close()
-        try:
-            (self.desk.state_dir / COORDINATOR_STATUS_FILE).unlink(missing_ok=True)
-        except OSError:
-            pass
+        if self._write_status_file_enabled:
+            status_path = self.desk.state_dir / COORDINATOR_STATUS_FILE
+            try:
+                existing = read_json(status_path, None)
+                if not isinstance(existing, dict) or existing.get("pid") in (None, os.getpid()):
+                    status_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 async def run_one_off(desk: Desk, prompt_text: str, *, provider_name: str = "", model: str = "", effort: str = "") -> int:
@@ -834,6 +867,7 @@ async def run_one_off(desk: Desk, prompt_text: str, *, provider_name: str = "", 
         model_override=model,
         effort_override=effort,
         enable_notify_follower=False,
+        write_status_file=False,
     )
     await host.start()
     try:

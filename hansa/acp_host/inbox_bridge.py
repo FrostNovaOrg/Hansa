@@ -107,9 +107,21 @@ class InboxBridge:
 
     async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            data = await asyncio.wait_for(reader.read(MAX_INBOX_BYTES), timeout=10.0)
-            for raw_line in data.decode("utf-8", errors="replace").splitlines():
-                line = raw_line.strip()
+            # Read complete NDJSON lines across arbitrarily many AF_UNIX chunks (macOS sendspace=8192)
+            # up to MAX_INBOX_BYTES and a 10s total connection deadline.
+            deadline = time.monotonic() + 10.0
+            total_bytes = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                raw_line = await asyncio.wait_for(reader.readline(), timeout=remaining)
+                if not raw_line:
+                    break
+                total_bytes += len(raw_line)
+                if total_bytes > MAX_INBOX_BYTES:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
                 msg = parse_inbox_line(line)

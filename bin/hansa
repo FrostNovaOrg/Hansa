@@ -18,7 +18,17 @@ while [ -L "$launcher" ]; do
     links=$((links + 1))
 done
 HERE=$(cd "$(dirname "$launcher")/.." && pwd) || exit 1
-PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" exec python3 -c '
+PY=${HANSA_PYTHON:-}
+if [ -z "$PY" ]; then
+    if [ -x "$HERE/.venv/bin/python3" ]; then
+        PY="$HERE/.venv/bin/python3"
+    elif [ -x "$HERE/.venv/bin/python" ]; then
+        PY="$HERE/.venv/bin/python"
+    else
+        PY=python3
+    fi
+fi
+PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -c '
 import runpy, sys
 sys.path[0] = sys.argv.pop(1)
 runpy.run_module("hansa", run_name="__main__", alter_sys=True)' "$HERE" "$@"

@@ -408,6 +408,139 @@ for line in sys.stdin:
         ui_html = (REPO_ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
         self.assertIn("/api/antigravity-status", ui_html)
         self.assertIn("status-antigravity", ui_html)
+        self.assertIn("modAntigravity", ui_html)
+
+    def test_notify_session_identity_and_status_row_for_antigravity(self) -> None:
+        """P0-3: HANSA_COORDINATOR_PID integrates with notify.session_here() and skips claude agents --json."""
+        import hansa
+        from unittest import mock
+        from hansa import notify
+
+        self.assertTrue(hansa.session_var("HANSA_COORDINATOR_PID"))
+        self.assertEqual(hansa.without_session({"PATH": "/bin", "HANSA_COORDINATOR_PID": "999"}), {"PATH": "/bin"})
+
+        with mock.patch.dict(hansa.SESSION, {"HANSA_COORDINATOR_PID": str(os.getpid())}, clear=True), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLAUDE_PID", None)
+            os.environ.pop("HANSA_TASK", None)
+            sess = notify.session_here()
+            self.assertIsNotNone(sess)
+            self.assertEqual(sess["pid"], os.getpid())
+
+        # Worker tasks must never inherit coordinator session identity
+        with mock.patch.dict(hansa.SESSION, {"HANSA_COORDINATOR_PID": str(os.getpid())}, clear=True), \
+                mock.patch.dict(os.environ, {"HANSA_TASK": "t0001"}):
+            self.assertIsNone(notify.session_here())
+
+        # _antigravity_status_row reads coordinator-status.json without invoking claude
+        write_json(
+            self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE,
+            {"pid": os.getpid(), "busy": True, "pending_permissions": 0, "provider": "ag", "model": "gemini-4-neon"},
+        )
+        row = notify._antigravity_status_row(self.desk, os.getpid())
+        self.assertEqual(row, {"pid": os.getpid(), "status": "busy", "name": "ag:gemini-4-neon"})
+        write_json(
+            self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE,
+            {"pid": os.getpid(), "busy": True, "pending_permissions": 1, "provider": "ag", "model": "gemini-4-neon"},
+        )
+        self.assertEqual(notify._antigravity_status_row(self.desk, os.getpid())["status"], "waiting")
+        self.assertIsNone(notify._antigravity_status_row(self.desk, os.getpid() + 999999))
+
+    def test_concurrent_one_off_does_not_clobber_hooks_or_live_status_file(self) -> None:
+        """P0-4: run_one_off beside a live coordinator must leave hooks.json PID-free and status intact."""
+        self._configure_ag_coordinator()
+        mock_acp = self.tmp / "mock_coord_oneoff.py"
+        mock_acp.write_text(MOCK_COORD_ACP, encoding="utf-8")
+
+        async def run() -> None:
+            live_status = self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE
+            write_json(live_status, {"pid": 99999999, "provider": "ag", "model": "gemini-4-neon", "busy": False})
+
+            one_off = runtime.AntigravityCoordinatorHost(
+                self.desk,
+                classifier_backend=MockClassifier(),
+                agy_command_override=[sys.executable, str(mock_acp)],
+                enable_notify_follower=False,
+                write_status_file=False,
+            )
+            await one_off.start()
+            try:
+                hooks = json.loads((self.desk.root / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+                cmd = hooks["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
+                self.assertNotIn("HANSA_HOOK_RPC_SOCKET=", cmd)
+                self.assertNotIn("HANSA_COORDINATOR_PID", one_off.env)
+                # Live coordinator status file was NOT overwritten
+                self.assertEqual(json.loads(live_status.read_text(encoding="utf-8"))["pid"], 99999999)
+                res = await one_off.send_prompt("ping", origin="principal")
+                self.assertIn("ACK:ping", res["text"])
+            finally:
+                await one_off.close()
+
+            # Closing one-off host must NOT unlink the live coordinator's status file
+            self.assertTrue(live_status.is_file())
+            self.assertEqual(json.loads(live_status.read_text(encoding="utf-8"))["pid"], 99999999)
+
+        asyncio.run(run())
+
+    def test_antigravity_up_plugin_status_and_explain_integration(self) -> None:
+        """P0-7: Antigravity coordinator records start for hansa up, avoids false mod warnings & Claude thresholds."""
+        from hansa import plugin, up, views
+
+        self._configure_ag_coordinator()
+        plan = cli.coordinator_desk(self.desk, os.getuid(), talk=True)
+        self.assertEqual(plan["coordinator_kind"], "antigravity")
+        self.assertEqual(
+            plugin.record(
+                self.desk,
+                {
+                    "kind": "antigravity",
+                    "start": plan["started"],
+                    "loaded": True,
+                    "clear_daily": "04-09",
+                    "provider": "ag",
+                    "model": "gemini-4-neon",
+                    "effort": "high",
+                    "page_provider": "ag",
+                    "page_model": "gemini-4-neon",
+                    "page_effort": "high",
+                },
+            ),
+            "",
+        )
+        self.assertEqual(up.record_coordinator(self.desk, "04-09", ["--plain"], coordinator_kind="antigravity"), "")
+
+        rec = up.read_coordinator(self.desk)
+        self.assertEqual(rec.get("coordinator_kind"), "antigravity")
+        rplan = up.restart_plan(self.desk, rec)
+        self.assertIn("--plain", rplan["cmd"])
+        self.assertIn("--clear-daily", rplan["cmd"])
+        self.assertNotIn("--resume", rplan["cmd"])
+        self.assertNotIn("--continue", rplan["cmd"])
+
+        mod_st = plugin.status(self.desk)
+        self.assertIsNotNone(mod_st)
+        self.assertEqual(mod_st["kind"], "antigravity")
+        self.assertTrue(mod_st["loaded"])
+        self.assertNotIn("not known", plugin.status_line(mod_st))
+        self.assertIn("Antigravity ACP coordinator", plugin.status_line(mod_st))
+        self.assertNotIn("not known", plugin.clear_line(mod_st))
+        self.assertIn("04-09", plugin.clear_line(mod_st))
+
+        comp_line = plugin.settings_line(self.desk.settings(), mod_st)
+        self.assertIn("320,000", comp_line)
+        self.assertIn("380,000", comp_line)
+        self.assertNotIn("400,000", comp_line)
+        self.assertNotIn("550,000", comp_line)
+
+        st_view = views.status(self.desk)
+        self.assertEqual(st_view["helpers"]["state"], "current")
+        st_txt = views.status_text(st_view)
+        self.assertNotIn("not known", st_txt)
+        self.assertNotIn("hansa up starts no coordinator", st_txt)
+
+        exp = views.explain_text(self.desk)
+        self.assertIn("hansa_helper", exp)
+        self.assertNotIn("Claude's Agent tool", exp.replace("not .claude/agents/ or Claude's Agent tool", ""))
 
 
 if __name__ == "__main__":

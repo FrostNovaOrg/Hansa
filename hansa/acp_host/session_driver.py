@@ -643,6 +643,7 @@ class ACPProcessDriver:
             or (inspect_transcript_errors and self._error_tailer is not None)
         )
         watchdog_task: asyncio.Task[dict[str, Any] | None] | None = None
+        watchdog_abort_info: dict[str, Any] | None = None
         if use_watchdog:
             positive_bounds = [x for x in (stall_warn_sec, stall_abort_sec) if x > 0.0]
             if watchdog_poll_sec is not None:
@@ -655,6 +656,7 @@ class ACPProcessDriver:
             repeat_sec = max(0.1, float(stall_repeat_sec))
 
             async def _run_watchdog() -> dict[str, Any] | None:
+                nonlocal watchdog_abort_info
                 last_warn_mono = 0.0
                 while not prompt_task.done():
                     await asyncio.sleep(poll_interval)
@@ -686,6 +688,13 @@ class ACPProcessDriver:
                     if stall_abort_sec > 0.0 and elapsed >= stall_abort_sec:
                         self.is_stalled = True
                         self.stall_elapsed_sec = elapsed
+                        info = {
+                            "elapsed_sec": elapsed,
+                            "tool_calls_started": self._tool_calls_this_turn,
+                            "context_used": self.context_used,
+                            "last_upstream_error": self.last_upstream_error,
+                        }
+                        watchdog_abort_info = info
                         await self._emit(
                             {
                                 "type": "stall_timeout",
@@ -697,13 +706,7 @@ class ACPProcessDriver:
                                 "last_upstream_error": self.last_upstream_error,
                             }
                         )
-                        await self.cancel()
-                        return {
-                            "elapsed_sec": elapsed,
-                            "tool_calls_started": self._tool_calls_this_turn,
-                            "context_used": self.context_used,
-                            "last_upstream_error": self.last_upstream_error,
-                        }
+                        return info
                     if stall_warn_sec > 0.0 and elapsed >= stall_warn_sec:
                         self.is_stalled = True
                         self.stall_elapsed_sec = elapsed
@@ -732,39 +735,42 @@ class ACPProcessDriver:
                     {prompt_task, watchdog_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                abort_info = watchdog_abort_info
+                if abort_info is None and watchdog_task in done and not watchdog_task.cancelled():
+                    abort_info = watchdog_task.result()
+                if abort_info is not None:
+                    if not prompt_task.done():
+                        await self.cancel()
+                    wedged = False
+                    try:
+                        await asyncio.wait_for(asyncio.shield(prompt_task), timeout=max(0.1, cancel_grace_sec))
+                    except asyncio.TimeoutError:
+                        wedged = True
+                        prompt_task.cancel()
+                        try:
+                            await prompt_task
+                        except BaseException:
+                            pass
+                    except BaseException:
+                        pass
+                    elapsed = float(abort_info["elapsed_sec"])
+                    tc_n = int(abort_info["tool_calls_started"])
+                    ctx_u = int(abort_info["context_used"])
+                    last_err = str(abort_info.get("last_upstream_error") or "")
+                    detail = f" (upstream: {last_err})" if last_err else ""
+                    raise ACPStallTimeoutError(
+                        f"Antigravity ACP {self.role} stalled waiting for model after {elapsed:.1f}s "
+                        f"(context={ctx_u:,} tokens, tool_calls={tc_n}){detail}",
+                        elapsed_sec=elapsed,
+                        tool_calls_started=tc_n,
+                        context_used=ctx_u,
+                        wedged=wedged,
+                        last_upstream_error=last_err,
+                    )
                 if prompt_task in done:
                     resp = prompt_task.result()
                 else:
-                    abort_info = watchdog_task.result()
-                    if abort_info is None:
-                        resp = await prompt_task
-                    else:
-                        wedged = False
-                        try:
-                            await asyncio.wait_for(asyncio.shield(prompt_task), timeout=max(0.1, cancel_grace_sec))
-                        except asyncio.TimeoutError:
-                            wedged = True
-                            prompt_task.cancel()
-                            try:
-                                await prompt_task
-                            except BaseException:
-                                pass
-                        except BaseException:
-                            pass
-                        elapsed = float(abort_info["elapsed_sec"])
-                        tc_n = int(abort_info["tool_calls_started"])
-                        ctx_u = int(abort_info["context_used"])
-                        last_err = str(abort_info.get("last_upstream_error") or "")
-                        detail = f" (upstream: {last_err})" if last_err else ""
-                        raise ACPStallTimeoutError(
-                            f"Antigravity ACP {self.role} stalled waiting for model after {elapsed:.1f}s "
-                            f"(context={ctx_u:,} tokens, tool_calls={tc_n}){detail}",
-                            elapsed_sec=elapsed,
-                            tool_calls_started=tc_n,
-                            context_used=ctx_u,
-                            wedged=wedged,
-                            last_upstream_error=last_err,
-                        )
+                    resp = await prompt_task
         finally:
             if watchdog_task is not None:
                 if not watchdog_task.done():

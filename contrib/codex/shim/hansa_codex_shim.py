@@ -969,6 +969,7 @@ def login_status(codex: str, home: str, env: dict, timeout: float = STATUS_TIMEO
 
 class Run:
     active = None  # (child, recorded processes), replaced together for the stop handler
+    dog = None  # watchdog process, stopped once child tree is cleaned up
     mine = None  # the run's own folder, removed however it ends
 
 
@@ -1227,7 +1228,14 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
             signal.signal(s, signal.SIG_IGN)  # another stop must not restart the three-second grace
         if Run.active is not None:
             child, recorded = Run.active
+            Run.active = None
             stop_tree(child.pid, child, seen=recorded)
+        if Run.dog is not None:
+            try:
+                Run.dog.kill()
+            except OSError:
+                pass
+            Run.dog = None
         read_events(ended=True, stopping=True)  # include events written just before or during the stop
         extra = {"codex_thread_id": thread} if thread else {}
         if rerouted:
@@ -1265,6 +1273,7 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
                                        stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=unmasked)
             except OSError:
                 pass
+        Run.dog = dog
     finally:
         unmasked()
     looked, ended = 0.0, False
@@ -1290,6 +1299,10 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
     if dog is not None:
         dog.kill()
         dog.wait()
+    Run.active = None
+    Run.dog = None
+    for s in STOP_SIGNALS:  # the run is over: what is left is the answer
+        signal.signal(s, signal.SIG_IGN)
     jsonl.close()
     extra = {"codex_thread_id": thread} if thread else {}
     if rerouted:
@@ -1316,8 +1329,9 @@ def _run_codex(argv: list, env: dict, conf: dict, check: bool, files: ExitStack)
     text = failure or (errors[-1] if errors else "")
     if not text:
         try:
-            err.seek(0)
-            text = err.read().decode("utf-8", "replace")[-4000:].strip()
+            size = err.seek(0, os.SEEK_END)
+            err.seek(max(0, size - 65536))
+            text = err.read(65536).decode("utf-8", "replace")[-4000:].strip()
         except OSError:
             text = ""
     if not text and retries:

@@ -347,6 +347,19 @@ def local_binding_problem(box: dict, platform: str = None) -> str:
             "machine's loopback, not only agy's own port")
 
 
+def home_scope_problem(antigravity_home: str, account_home: str, wt: str = "") -> str:
+    """Refuse a home whose read/write grant covers root, the account home, or a worker's worktree.
+    Compare each path as given and resolved, as srt's grants do. An unknown account home is left unchecked."""
+    homes = both([antigravity_home])
+    if "/" in homes:
+        return f"{HOME_SETTING} ({antigravity_home}) is the filesystem root; use a dedicated folder"
+    for what, folder in (("account's home", account_home), ("worktree", wt)):
+        if folder and any(under(p, h) for p in both([folder]) for h in homes):
+            return (f"{HOME_SETTING} ({antigravity_home}) is the {what} or a folder above it; "
+                    "opening it would grant reads and writes across that folder; use a dedicated folder")
+    return ""
+
+
 def sandbox_problem(fs: dict, wt: str, tmp: str, home: str, agy: str) -> str:
     """Why srt with these settings is not the boundary hansa means; '' when it is. As the Codex shim: git's data
     and the project folders denied. Then: agy and the workers' home readable, the home outside the worktree and
@@ -1113,6 +1126,17 @@ class Events:
 class Run:
     proc = None  # srt
     seen = None  # a Seen: what ran below it
+    dog = None  # watchdog process, stopped once child tree is cleaned up
+
+
+def killed_by(code: int):
+    """The signal srt's exit code tells of: srt itself ended by one (a negative code), or 128 + its number, as a
+    shell reports a killed child. None for any other code."""
+    n = -code if code < 0 else code - 128 if code > 128 else 0
+    try:
+        return signal.Signals(n) if n > 0 else None
+    except ValueError:
+        return None
 
 
 def run_agy(argv: list, env: dict) -> int:
@@ -1169,7 +1193,7 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
         box_srt = srt_settings(box, wt, tmp, home, account_home, principal_denied)
     except ValueError as e:
         return failed(str(e))
-    why = home_link_problem(home) or sandbox_problem(box_srt["filesystem"], wt, tmp, home, agy)
+    why = home_link_problem(home) or home_scope_problem(home, account_home, wt) or sandbox_problem(box_srt["filesystem"], wt, tmp, home, agy)
     if why:
         return failed(why)
     try:
@@ -1257,6 +1281,14 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
             signal.signal(s, signal.SIG_IGN)  # another stop must not restart the grace
         if Run.seen is not None:
             Run.seen.stop(Run.proc)
+            Run.seen = None
+            Run.proc = None
+        if Run.dog is not None:
+            try:
+                Run.dog.kill()
+            except OSError:
+                pass
+            Run.dog = None
         events.quiet = True
         read_events(ended=True)  # include events written just before or during the stop
         said, usage = events.said(), events.usage()
@@ -1295,6 +1327,7 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
                                        preexec_fn=unmasked)
             except OSError:
                 pass
+        Run.dog = dog
     finally:
         unmasked()
     looked, ended = 0.0, False
@@ -1318,11 +1351,15 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
     if dog is not None:
         dog.kill()
         dog.wait()
+    Run.proc = None
+    Run.seen = None
+    Run.dog = None
     for s in STOP_SIGNALS:  # the run is over: what is left is the answer
         signal.signal(s, signal.SIG_IGN)
     try:
-        err.seek(0)
-        stderr = err.read().decode("utf-8", "replace")
+        size = err.seek(0, os.SEEK_END)
+        err.seek(max(0, size - 262144))
+        stderr = err.read(262144).decode("utf-8", "replace")
     except OSError:
         stderr = ""
     model_name = events.model or model
@@ -1331,6 +1368,11 @@ def _run_agy(argv: list, env: dict, files: ExitStack) -> int:
     if over:  # as the Codex shim answers a run past its ceiling
         return emit(finish_answer(answer("error_max_turns", events.said(), sid, turns, model_name, usage,
                                          error_diagnostic="", **extra())))
+    # killed from outside (the system's out-of-memory killer, say): no answer, and the exit of a killed process,
+    # as a killed claude or codex leaves, so that hansa runs it again
+    if sig := killed_by(code):
+        sys.stderr.write(f"{SHIM}the run was killed by {sig.name} (exit {code}); no answer\n")
+        return 128 + sig
     res = events.result
     response = str((res or {}).get("response") or "")
     if code == 0 and res is not None and res.get("denied_actions"):  # agy refused part of the run: not done
@@ -1461,7 +1503,9 @@ def run_check(argv: list, env: dict) -> int:
     if sys.platform != "darwin" and not sys.platform.startswith("linux"):
         return failed(f"Antigravity runs require macOS or Linux ({sys.platform})")
     deny_read = check_deny_read(account_home, os.getcwd(), check_denied)
-    why = home_link_problem(home) or paths_problem(home_read_open(deny_read, home)[0], home, agy)
+    why = (home_link_problem(home)
+           or home_scope_problem(home, account_home)
+           or paths_problem(home_read_open(deny_read, home)[0], home, agy))
     if why:
         return failed(why)
     tmp = env.get("TMPDIR") or tempfile.gettempdir()

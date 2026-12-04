@@ -619,15 +619,14 @@ export function register(on) {
   on('turn.start', async ($, e, next) => {
     await born($, st) // a reload of the mod that came with no session.start: made now
     await lineStart($, st)
-    if (!e.agentId) {
-      try {
-        st.wanted = await wanted($)
-      } catch {
-        st.wanted = {}
-      }
-      // the page's model has changed (one the file could not tell is no change)
-      if (st.refused !== null && st.wanted.page !== undefined && st.wanted.page !== st.refused) st.refused = null
+    if (e.agentId) return next(e) // a subagent's turn: only the main conversation counts
+    try {
+      st.wanted = await wanted($)
+    } catch {
+      st.wanted = {}
     }
+    // the page's model has changed (one the file could not tell is no change)
+    if (st.refused !== null && st.wanted.page !== undefined && st.wanted.page !== st.refused) st.refused = null
     st.busy = true
     st.answered = false
     st.tried = false

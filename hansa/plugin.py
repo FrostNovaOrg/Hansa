@@ -324,6 +324,7 @@ def record_start(desk: Desk, rec: dict, root: bool = False) -> None:
              "autocompact_options": opts if _words(opts) else None,
              "version": v if isinstance(v, str) and re.fullmatch(r"\d{1,6}\.\d{1,6}\.\d{1,6}", v) else "",
              "clear_daily": _window(rec.get("clear_daily")), "root": root,
+             **({"kind": "antigravity"} if rec.get("kind") == "antigravity" else {}),
              **{k: _started(k, rec.get(k)) for k in (*STARTED_WITH, *PAGE_AT_START)}}
     mkdir_private(desk.mod_dir)
     write_json(desk.mod_dir / "start.json", clean)
@@ -428,6 +429,29 @@ def status(desk: Desk) -> dict | None:
         return None
     r = _read(desk.mod_dir / "start.json")
     r = r if isinstance(r, dict) and r.get("start") == start else {}
+    if (
+        r.get("kind") == "antigravity"
+        or who.get("kind") == "antigravity"
+        or (rec.get("kind") == "coordinator" and rec.get("coordinator_kind") == "antigravity")
+    ):
+        from . import coord_antigravity
+        ctx = coord_antigravity.load_policy(desk).get("context")
+        ctx = ctx if isinstance(ctx, dict) else {}
+        clear_rec = r if "clear_daily" in r else {"clear_daily": rec.get("clear_daily") or "", "root": False}
+        return {
+            "kind": "antigravity",
+            "started": started,
+            "loaded": True,
+            "why": None,
+            "autocompact": None,
+            "clear": _clear(desk, clear_rec, start, True),
+            "context": {
+                "idle_compact_tokens": int(ctx.get("idle_compact_tokens") or 320_000),
+                "working_compact_tokens": int(ctx.get("working_compact_tokens") or 380_000),
+                "hard_rotate_tokens": int(ctx.get("hard_rotate_tokens") or 0),
+            },
+            **{k: _started(k, r.get(k)) if k in r else None for k in (*STARTED_WITH, *PAGE_AT_START)},
+        }
     loaded = r.get("loaded") if isinstance(r.get("loaded"), bool) else None
     why = r.get("why") if loaded is False and isinstance(r.get("why"), str) else ""
     opts = r.get("autocompact_options")
@@ -464,6 +488,9 @@ def _clear(desk: Desk, r: dict, start: float, loaded) -> dict:
 def status_line(st: dict) -> str:
     """The line on the coordinator's session, in hansa status and on the page: what hansa did at its start, and
     nothing else."""
+    if st.get("kind") == "antigravity":
+        return (f"Antigravity ACP coordinator started {st['started']}: "
+                "ACP host manages inbox, auto-approval, helpers and compaction.")
     if st.get("kind") == "notify" and st.get("mod"):
         # hansa up started it through its launcher, with the mod's line and idle compaction, and, from a launcher
         # that recorded what the page held then, the page's coordinator model and effort (reach)
@@ -518,6 +545,14 @@ def settings_line(s: dict, st: dict | None) -> str:
     a recorded command)."""
     if not st:
         return ""
+    if st.get("kind") == "antigravity":
+        ctx = st.get("context") if isinstance(st.get("context"), dict) else {}
+        idle_t = int(ctx.get("idle_compact_tokens") or 320_000)
+        work_t = int(ctx.get("working_compact_tokens") or 380_000)
+        rot_t = int(ctx.get("hard_rotate_tokens") or 0)
+        rot_part = f"; hard rotate at {rot_t:,} tokens" if rot_t else ""
+        return (f"coordinator's compaction (Antigravity ACP policy): idle at {idle_t:,} tokens; "
+                f"working at {work_t:,} tokens{rot_part}")
     notify_session = st.get("kind") == "notify"
     if notify_session and not st.get("mod"):
         return ""
@@ -679,6 +714,9 @@ def _said(provider, model, effort) -> str:
 def page_line(s: dict, st: dict | None) -> str:
     """hansa status's and hansa explain's line on when the page's coordinator model and effort reach the coordinator's
     session (reach), and whether they differ from what the page held at its start; never what the mod sent."""
+    if st and st.get("kind") == "antigravity":
+        return ("Antigravity coordinator model and effort: switch live in the TUI with /model and /effort, "
+                "or change them on the page for the next start.")
     r = reach(s, st)
     if r["session"] == "none":
         return ("the page's coordinator model, provider and effort: no start of the coordinator's session is "
