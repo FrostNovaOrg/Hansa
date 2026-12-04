@@ -433,6 +433,56 @@ for line in sys.stdin:
 
         asyncio.run(run())
 
+    def test_lifecycle_action_not_self_cancelled_by_mid_action_permission_or_helper(self) -> None:
+        """P1-6: set_pending_permissions(1) during pre-compact flush must NOT cancel the running action."""
+        async def run() -> None:
+            compacted = False
+            now_val = [1000.0]
+
+            async def on_compact() -> None:
+                nonlocal compacted
+                # Simulate a permission prompt firing mid-compact flush
+                lc.set_pending_permissions(1)
+                await asyncio.sleep(0.02)
+                lc.set_pending_permissions(0)
+                compacted = True
+
+            async def on_clear() -> None:
+                return None
+
+            lc = lifecycle.ContextLifecycleManager(
+                self.desk,
+                context_policy={"idle_compact_tokens": 100_000, "working_compact_tokens": 200_000},
+                on_compact=on_compact,
+                on_clear=on_clear,
+                clock=lambda: now_val[0],
+            )
+            lc.context_used = 150_000
+            lc.idle_since = 900.0  # already idle > 60s
+            lc.schedule_check()
+            await asyncio.sleep(0.08)
+            self.assertTrue(compacted)
+            await lc.aclose()
+
+        asyncio.run(run())
+
+    def test_transcript_error_tailer_recovers_past_oversized_64kb_line(self) -> None:
+        """P2-1: A single >64 KB transcript JSONL line must not wedge subsequent ERROR_MESSAGE polling."""
+        fake_home = self.tmp / "tail-home"
+        tpath = fake_home / ".gemini" / "antigravity-cli" / "brain" / "s-big" / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text("", encoding="utf-8")
+
+        tailer = session_driver._TranscriptErrorTailer(fake_home, "s-big")
+        huge_line = json.dumps({"type": "TOOL_OUTPUT", "output": "X" * 140_000}) + "\n"
+        err_line = json.dumps({"type": "ERROR_MESSAGE", "error": "upstream 503 overloaded"}) + "\n"
+        with open(tpath, "a", encoding="utf-8") as fh:
+            fh.write(huge_line)
+            fh.write(err_line)
+
+        errs = tailer.poll_new_errors(max_bytes=65_536)
+        self.assertEqual(errs, ["upstream 503 overloaded"])
+
 
 if __name__ == "__main__":
     unittest.main()

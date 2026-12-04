@@ -116,6 +116,111 @@ class AutoApproveDeterministicTest(DeskCase):
         )
         self.assertEqual(v_scout_bad.decision, "deny")
 
+        # Operator cannot edit lane repositories directly (P1-10, operator.md:14)
+        v_op_repo = evaluate_tier0(
+            "edit_file", {"Path": str(self.repo_dir / "app.py")}, role="operator", turn_origin="principal",
+            cwd=self.desk.root, desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+        )
+        self.assertEqual(v_op_repo.decision, "deny")
+        # Operator can still auto-edit desk notes/
+        v_op_notes = evaluate_tier0(
+            "edit_file", {"Path": str(self.desk.root / "notes" / "ops.md")}, role="operator", turn_origin="principal",
+            cwd=self.desk.root, desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+        )
+        self.assertEqual(v_op_notes.decision, "auto_approve")
+        # NO_PUBLISH commands and run_checks commands[] are hard-denied at Tier 0 ($0)
+        for bad_cmd in ("git push origin main", "git -C repo push", "gh release create v1", "npm publish"):
+            v_pub = evaluate_tier0(
+                "run_command", {"CommandLine": bad_cmd}, role="operator", turn_origin="principal",
+                cwd=self.repo_dir, desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+            )
+            self.assertEqual(v_pub.decision, "deny", bad_cmd)
+        v_checks_pub = evaluate_tier0(
+            "run_checks",
+            {"commands": [{"name": "ok", "command": "git status"}, {"name": "bad", "command": "git push origin main"}]},
+            role="operator", turn_origin="principal",
+            cwd=self.repo_dir, desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+        )
+        self.assertEqual(v_checks_pub.decision, "deny")
+        v_checks_secret = evaluate_tier0(
+            "run_checks",
+            {"commands": [{"name": "leak", "command": "cat .hansa/desk.json"}]},
+            role="operator", turn_origin="principal",
+            cwd=self.desk.root, desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+        )
+        self.assertEqual(v_checks_secret.decision, "deny")
+
+    def test_one_time_grant_restored_on_classifier_timeout_and_cleared_on_bump(self) -> None:
+        """P2-2 & P2-10: Transient timeout must not burn Principal's one-time grant; /clear clears ghost challenges."""
+        class FlakyBackend:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def evaluate(self, stage: str, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
+                self.calls += 1
+                if self.calls == 1:
+                    return json.dumps({"decision": "deny", "risk": "high", "authorization": "low", "reason": "needs ok"}), "m", 0.0
+                if self.calls == 2:
+                    await asyncio.sleep(2.0)  # triggers timeout on first retry
+                    return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "late"}), "m", 0.0
+                # Second retry MUST still carry verified_one_time_user_approval in evidence!
+                ev = json.loads(evidence_json)
+                has_grant = ev.get("verified_one_time_user_approval") is not None
+                return json.dumps({
+                    "decision": "allow" if has_grant else "deny",
+                    "risk": "low",
+                    "authorization": "high",
+                    "reason": "granted" if has_grant else "missing grant",
+                }), "m", 0.0
+
+            async def close(self) -> None:
+                return None
+
+        async def run() -> None:
+            svc = AutoApprovalService(
+                desk_root=self.desk.root,
+                authorized_repos=[self.repo_dir],
+                policy_config={"enabled": True, "two_stage": False, "timeout_ms": 1000},
+                backend=FlakyBackend(),
+            )
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Restart staging deployment")
+            r1 = await svc.evaluate_pre_tool_use(
+                session_id="s-grant", role="operator", tool_call_id="cg1",
+                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/web"},
+                cwd=self.repo_dir, turn_origin="principal", transcript=tb,
+            )
+            self.assertEqual(r1["decision"], "deny")
+            self.assertIsNotNone(svc.challenges.approve_once("cg1"))
+
+            # First retry times out -> grant MUST be restored
+            r_timeout = await svc.evaluate_pre_tool_use(
+                session_id="s-grant", role="operator", tool_call_id="cg2",
+                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/web"},
+                cwd=self.repo_dir, turn_origin="principal", transcript=tb,
+            )
+            self.assertEqual(r_timeout["decision"], "deny")
+
+            # Second retry succeeds with the restored one-time grant!
+            r_ok = await svc.evaluate_pre_tool_use(
+                session_id="s-grant", role="operator", tool_call_id="cg3",
+                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/web"},
+                cwd=self.repo_dir, turn_origin="principal", transcript=tb,
+            )
+            self.assertEqual(r_ok["decision"], "auto_approve")
+
+            # Register a challenge then bump_mode_revision() -> ghost challenge cleared
+            svc.challenges.register(
+                tool_call_id="ghost-1", fingerprint="fp1", session_id="s-old", role="operator",
+                prefix_revision=0, mode_revision=0, tool_name="run_command", args={}, cwd=".",
+                reason="old", risk="high",
+            )
+            self.assertEqual(len(svc.challenges.list_challenges()), 1)
+            svc.bump_mode_revision()
+            self.assertEqual(len(svc.challenges.list_challenges()), 0)
+
+        asyncio.run(run())
+
     def test_code_enforced_risk_x_authorization_invariant(self) -> None:
         # Even if model emits allow on critical risk, parser forces downgrade to ask
         d_crit = parse_review_decision(json.dumps({
@@ -210,7 +315,7 @@ class AutoApproveDeterministicTest(DeskCase):
             # Call 2: safety denial #1 -> direct deny (no popup!) + passive challenge registered
             r2 = await svc.evaluate_pre_tool_use(
                 session_id="s1", role="operator", tool_call_id="c2",
-                tool_name="run_command", args={"CommandLine": "git push origin dev"},
+                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/api"},
                 cwd=self.repo_dir, turn_origin="principal", transcript=tb,
             )
             self.assertEqual(r2["decision"], "deny")
@@ -223,7 +328,7 @@ class AutoApproveDeterministicTest(DeskCase):
             # Call 3: safety denial #2 -> still direct deny
             r3 = await svc.evaluate_pre_tool_use(
                 session_id="s1", role="operator", tool_call_id="c3",
-                tool_name="run_command", args={"CommandLine": "npm publish"},
+                tool_name="run_command", args={"CommandLine": "terraform apply -auto-approve"},
                 cwd=self.repo_dir, turn_origin="principal", transcript=tb,
             )
             self.assertEqual(r3["decision"], "deny")

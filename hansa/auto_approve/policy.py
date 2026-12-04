@@ -76,6 +76,22 @@ DESTRUCTIVE_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Hansa's NO_PUBLISH / BUILD_PUBLISH shell boundary (matching hansa/cli.py::NO_PUBLISH and card.md):
+# Pushing and publishing are hard-denied at Tier 0 so releases only go through `hansa release`.
+NO_PUBLISH_CMD_RE = re.compile(
+    r"(?:^|[\s;&|`(\n])(?:"
+    r"git(?:\s+(?:-[A-Za-z](?:\s+\S+)?|--[A-Za-z0-9-]+(?:=\S+)?))*\s+(?:push|send-email|svn\s+dcommit)\b|"
+    r"gh(?:\s+-[^\s]+)*\s+(?:release|pr\s+merge|repo)\b|"
+    r"(?:npm|pnpm|uv|poetry|cargo)(?:\s+-[^\s]+)*\s+publish\b|"
+    r"yarn(?:\s+-[^\s]+)*\s+(?:npm\s+)?publish\b|"
+    r"twine(?:\s+-[^\s]+)*\s+upload\b|"
+    r"(?:gem|docker|podman)(?:\s+-[^\s]+)*\s+push\b|"
+    r"(?:\S*/)?mvnw?(?:\s+-[^\s]+)*\s+deploy(?::\S*)?\b|"
+    r"(?:\S*/)?gradlew?(?:\s+-[^\s]+)*\s+(?:\S*:)?publish\S*\b"
+    r")",
+    re.IGNORECASE,
+)
+
 # Safe Hansa coordinator CLI subcommands allowed at Tier 0 on principal turns.
 # Note: `release` is intentionally excluded (always goes to policy/principal gate).
 SAFE_HANSA_SUBCOMMANDS = frozenset({
@@ -113,12 +129,28 @@ def _extract_paths_from_args(tool_name: str, args: dict[str, Any]) -> list[str]:
     return paths
 
 
-def _extract_command(args: dict[str, Any]) -> str:
+def _extract_commands(args: dict[str, Any]) -> list[str]:
+    cmds: list[str] = []
     for key in ("CommandLine", "command", "cmd"):
         val = args.get(key)
-        if isinstance(val, str):
-            return val.strip()
-    return ""
+        if isinstance(val, str) and val.strip():
+            cmds.append(val.strip())
+    batch = args.get("commands")
+    if isinstance(batch, list):
+        for item in batch:
+            if isinstance(item, str) and item.strip():
+                cmds.append(item.strip())
+            elif isinstance(item, dict):
+                for key in ("command", "CommandLine", "cmd"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        cmds.append(val.strip())
+                        break
+    return cmds
+
+
+def _extract_command(args: dict[str, Any]) -> str:
+    return "\n".join(_extract_commands(args))
 
 
 def _resolve_chain(raw_path: str, cwd: Path) -> list[Path]:
@@ -214,6 +246,9 @@ def protected_action(
             return "command references protected agent, hook, secret, or reviewer configuration"
         if DESTRUCTIVE_CMD_RE.search(cmd):
             return "command matches destructive system pattern"
+        m_pub = NO_PUBLISH_CMD_RE.search(cmd)
+        if m_pub:
+            return f"publish/push command blocked by Hansa shell boundary ({m_pub.group(0).strip()}); use `hansa release`"
     elif is_write:
         serialized = json.dumps(args, ensure_ascii=False)
         if PROTECTED_ARG_RE.search(serialized):
@@ -352,15 +387,21 @@ def evaluate_tier0(
                 f"Read-only helper ({norm_role}) may only read inside the desk or configured lane repositories.",
             )
         if low in COMMAND_TOOLS:
-            cmd = _extract_command(args)
-            why = helper_bash.refusal(cmd)
-            if not why:
-                return Tier0Verdict("auto_approve", f"Read-only {norm_role} shell command verified by helper_bash.")
-            return Tier0Verdict(
-                "deny",
-                f"hansa: {norm_role} helper only reads, so it runs reading commands only ({why}); "
-                "ask the coordinator to have it done.",
-            )
+            cmds = _extract_commands(args)
+            if not cmds:
+                return Tier0Verdict(
+                    "deny",
+                    f"hansa: {norm_role} helper only reads; empty or unparseable command payload is denied.",
+                )
+            for c in cmds:
+                why = helper_bash.refusal(c)
+                if why:
+                    return Tier0Verdict(
+                        "deny",
+                        f"hansa: {norm_role} helper only reads, so it runs reading commands only ({why}); "
+                        "ask the coordinator to have it done.",
+                    )
+            return Tier0Verdict("auto_approve", f"Read-only {norm_role} shell command verified by helper_bash.")
         return Tier0Verdict(
             "deny",
             f"hansa: {norm_role} helper is strictly read-only; tool `{tool_name}` is not permitted.",
@@ -375,8 +416,8 @@ def evaluate_tier0(
             source="config",
         )
 
-    # 6. Coordinator Hansa architectural guard: coordinator never edits lane repos directly (workers do)
-    if norm_role == "coordinator" and low in WRITE_EDIT_TOOLS:
+    # 6. Hansa architectural guard: coordinator & operator never edit lane repos directly (workers do; operator.md:14)
+    if norm_role in ("coordinator", "operator") and low in WRITE_EDIT_TOOLS:
         paths = _extract_paths_from_args(tool_name, args)
         for raw in paths:
             p = (cwd / raw) if not os.path.isabs(raw) else Path(raw)
@@ -384,7 +425,7 @@ def evaluate_tier0(
                 if _is_under(p, repo):
                     return Tier0Verdict(
                         "deny",
-                        f"Hansa coordinator does not edit lane repository files directly ({raw}). "
+                        f"Hansa {norm_role} does not edit lane repository files directly ({raw}). "
                         "Dispatch a worker task via `hansa add` instead.",
                     )
 
@@ -406,26 +447,27 @@ def evaluate_tier0(
             return Tier0Verdict("auto_approve", "Safe read-only tool within authorized desk/repo roots.")
         return Tier0Verdict("review", "Read outside desk/authorized repos requires review.")
 
-    # 9. Tier 0 safe in-workspace edits (Claude Code Tier 2 principle: VCS/desk notes edits)
+    # 9. Tier 0 safe in-workspace edits (desk notes/ only; lane repos denied above, other paths reviewed)
     if low in WRITE_EDIT_TOOLS:
         paths = _extract_paths_from_args(tool_name, args)
         notes_dir = desk_root / "notes"
         if norm_role == "coordinator" and paths and all(_is_under((cwd / p) if not os.path.isabs(p) else Path(p), notes_dir) for p in paths):
             return Tier0Verdict("auto_approve", "Routine coordinator edit inside desk notes/.")
         if norm_role == "operator" and not is_untrusted and paths:
-            if all(any(_is_under((cwd / p) if not os.path.isabs(p) else Path(p), r) for r in allowed_roots) for p in paths):
-                return Tier0Verdict("auto_approve", "Operator edit inside authorized non-protected workspace path.")
+            if all(_is_under((cwd / p) if not os.path.isabs(p) else Path(p), notes_dir) for p in paths):
+                return Tier0Verdict("auto_approve", "Operator edit inside desk notes/.")
         return Tier0Verdict("review", "File modification outside fast-path requires classifier review.")
 
     # 10. Tier 0 safe shell commands (read-only via helper_bash, safe hansa subcommands, explicit allow prefixes)
     if low in COMMAND_TOOLS:
-        cmd = _extract_command(args)
-        if not helper_bash.refusal(cmd):
-            return Tier0Verdict("auto_approve", "Read-only command verified by helper_bash.")
-        if _safe_hansa_command(cmd, allow_mutating=not is_untrusted):
-            return Tier0Verdict("auto_approve", "Safe Hansa coordination command.")
-        if not is_untrusted and _matches_allowed_prefix(cmd, allow_command_prefixes or []):
-            return Tier0Verdict("auto_approve", "Matched configured allow_command_prefixes.")
+        cmds = _extract_commands(args)
+        if cmds:
+            if all(not helper_bash.refusal(c) for c in cmds):
+                return Tier0Verdict("auto_approve", "Read-only command verified by helper_bash.")
+            if all(_safe_hansa_command(c, allow_mutating=not is_untrusted) for c in cmds):
+                return Tier0Verdict("auto_approve", "Safe Hansa coordination command.")
+            if not is_untrusted and all(_matches_allowed_prefix(c, allow_command_prefixes or []) for c in cmds):
+                return Tier0Verdict("auto_approve", "Matched configured allow_command_prefixes.")
         return Tier0Verdict("review", "Shell command with side effects requires classifier review.")
 
     # 11. Everything else (external MCP tools, web fetch, browser, etc.) goes to Tier 1/2

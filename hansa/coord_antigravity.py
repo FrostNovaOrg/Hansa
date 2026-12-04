@@ -381,6 +381,7 @@ def render_hooks_json(
     hook_rpc_socket: str = "",
     python_exe: str | None = None,
     enable_memory: bool = True,
+    hook_timeout_sec: int = 25,
 ) -> dict[str, Any]:
     """Build <desk>/.agents/hooks.json wiring PreToolUse RPC shim + vendored project-memory."""
     py = python_exe or sys.executable
@@ -403,7 +404,7 @@ def render_hooks_json(
                     {
                         "type": "command",
                         "command": pre_cmd,
-                        "timeout": 25,
+                        "timeout": max(15, int(hook_timeout_sec)),
                     }
                 ],
             }
@@ -462,6 +463,7 @@ def prepare_antigravity_desk(
     hook_rpc_socket: str = "",
     python_exe: str | None = None,
     enable_memory: bool = True,
+    hook_timeout_sec: int = 25,
 ) -> dict[str, Any]:
     """Prepare <desk>/.agents/{rules,memory,hooks.json} for an Antigravity ACP coordinator run."""
     assert_not_cross_account_root(desk)
@@ -497,6 +499,7 @@ def prepare_antigravity_desk(
         hook_rpc_socket=hook_rpc_socket,
         python_exe=python_exe,
         enable_memory=enable_memory,
+        hook_timeout_sec=hook_timeout_sec,
     )
     hooks_path = agents_dir / "hooks.json"
     _write_if_changed(hooks_path, json.dumps(hooks_data, ensure_ascii=False, indent=2) + "\n")
@@ -547,6 +550,12 @@ def coordinator_antigravity_env(
     env["PATH"] = str(Path(__file__).resolve().parent.parent / "bin") + os.pathsep + env.get("PATH", "")
     env["HANSA_ROLE"] = "coordinator"
     env["HANSA_DESK"] = str(desk.root)
+    # Pin PROJECT_MEMORY_HOME before any HOME override so Host (set_turn_origin / pre-compact)
+    # and agy_hook.py / hansa_memory MCP always share the exact same runtime directory.
+    host_mem_home = src.get("PROJECT_MEMORY_HOME") or str(
+        Path(src.get("HOME") or os.path.expanduser("~")) / ".agent-memory"
+    )
+    env["PROJECT_MEMORY_HOME"] = str(Path(host_mem_home).expanduser().resolve())
     # Note: for coordinator, reuse the account's signed-in HOME unless antigravity_home has its own .gemini login
     ag_home = provider.get("antigravity_home") if isinstance(provider, dict) else None
     if isinstance(ag_home, str) and ag_home and (Path(ag_home) / ".gemini").is_dir():

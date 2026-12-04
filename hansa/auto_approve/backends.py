@@ -105,15 +105,22 @@ class AgyACPClassifierBackend:
             # Any permission request from a classifier session is unconditionally rejected
             on_permission=self._always_deny_permission,
         )
-        await drv.start()
-        await drv.new_session(
-            cwd=self.cwd,
-            mcp_servers=[],
-            system_prompt_append=system_prompt,
-            model=model,
-            thought_level=thought,
-            lock_mode="default",
-        )
+        try:
+            await drv.start()
+            await drv.new_session(
+                cwd=self.cwd,
+                mcp_servers=[],
+                system_prompt_append=system_prompt,
+                model=model,
+                thought_level=thought,
+                lock_mode="default",
+            )
+        except BaseException:
+            try:
+                await drv.close(terminate_timeout=1.0, skip_close_session=True)
+            except BaseException:
+                pass
+            raise
         self._drivers[stage] = drv
         self._call_counts[stage] = 0
         return drv
@@ -143,8 +150,15 @@ class AgyACPClassifierBackend:
             return str(res.get("text") or ""), str(model_name), 0.0
 
     async def close(self) -> None:
-        for drv in list(self._drivers.values()):
-            await drv.close()
+        for stage in ("fast", "full"):
+            async with self._locks[stage]:
+                drv = self._drivers.pop(stage, None)
+                self._call_counts[stage] = 0
+                if drv is not None:
+                    try:
+                        await drv.close()
+                    except BaseException:
+                        pass
         self._drivers.clear()
 
 

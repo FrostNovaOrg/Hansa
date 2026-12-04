@@ -101,6 +101,17 @@ class HelperBrokerTest(DeskCase):
             self.assertGreaterEqual(max_turns, 1)
             self.assertIn(thought, ("low", "medium", "high", "xhigh"))
 
+        # P1-9: Web page helpers_effort takes precedence over DEFAULT_POLICY per-role thought_level
+        s_eff = self.desk.settings()
+        s_eff["helpers_effort"] = "max"
+        _, thought_max, _, _ = helper_broker.resolve_helper_spec(
+            "scout",
+            coordinator_model="gemini-4-neon",
+            desk_settings=s_eff,
+            policy=DEFAULT_POLICY,
+        )
+        self.assertEqual(thought_max, "xhigh")
+
     def test_broker_warm_pool_dispatch_usage_and_mcp_proxy(self) -> None:
         mock_script = self.tmp / "mock_helper_acp.py"
         mock_script.write_text(MOCK_HELPER_ACP, encoding="utf-8")

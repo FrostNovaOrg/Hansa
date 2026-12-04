@@ -88,10 +88,11 @@ def resolve_helper_spec(
         or str(desk_settings.get("helpers_model") or "").strip()
         or coordinator_model
     )
+    web_effort = str(desk_settings.get("helpers_effort") or "").strip()
     raw_effort = (
-        (call_thought_level or "").strip()
+        web_effort
+        or (call_thought_level or "").strip()
         or str(role_cfg.get("thought_level") or "").strip()
-        or str(desk_settings.get("helpers_effort") or "").strip()
         or meta.get("effort", "")
     )
     model, thought = split_antigravity_model_spec(raw_model, raw_effort)
@@ -144,6 +145,7 @@ class HelperBroker:
 
         self.active_runs: dict[str, HelperSessionContext] = {}  # keyed by session_id
         self._by_run_id: dict[str, HelperSessionContext] = {}
+        self._active_drivers: dict[str, ACPProcessDriver] = {}
         self._standby: ACPProcessDriver | None = None
         self._standby_lock = asyncio.Lock()
         self._warm_task: asyncio.Task[None] | None = None
@@ -323,6 +325,7 @@ class HelperBroker:
         if drv is None:
             drv = await self._spawn_driver(norm_role, run_id, run_cwd)
 
+        self._active_drivers[run_id] = drv
         ctx: HelperSessionContext | None = None
         try:
             extra_dirs = [str(r) for r in self.authorized_repos if str(r) != str(run_cwd)]
@@ -405,13 +408,18 @@ class HelperBroker:
                 "error": f"Helper {norm_role} failed ({type(exc).__name__}): {exc}",
             }
         finally:
+            self._active_drivers.pop(run_id, None)
             if ctx is not None:
                 self.active_runs.pop(ctx.session_id, None)
                 self._by_run_id.pop(ctx.run_id, None)
                 if self._on_active_count is not None:
                     self._on_active_count(len(self.active_runs))
-            await drv.close()
-            self.schedule_warm_up()
+            try:
+                await drv.close()
+            except BaseException:
+                pass
+            if not self._closed:
+                self.schedule_warm_up()
 
     async def close(self) -> None:
         self._closed = True
@@ -423,6 +431,12 @@ class HelperBroker:
             except BaseException:
                 pass
             self._warm_task = None
+        for drv in list(self._active_drivers.values()):
+            try:
+                await drv.close(terminate_timeout=1.5, skip_close_session=True)
+            except BaseException:
+                pass
+        self._active_drivers.clear()
         async with self._standby_lock:
             if self._standby is not None:
                 await self._standby.close()

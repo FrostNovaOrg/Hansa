@@ -136,6 +136,7 @@ class ContextLifecycleManager:
         self.clear_failed: bool = False
         self._running_action: bool = False
         self._timer_task: asyncio.Task[None] | None = None
+        self._action_task: asyncio.Task[None] | None = None
 
     def is_idle(self) -> bool:
         return (
@@ -239,12 +240,30 @@ class ContextLifecycleManager:
         }
 
     def _cancel_timer(self) -> None:
+        # Only cancel pending idle sleep timers, never an in-flight compact/clear action task.
         if self._timer_task is not None and not self._timer_task.done():
-            self._timer_task.cancel()
+            if self._timer_task is not asyncio.current_task():
+                self._timer_task.cancel()
         self._timer_task = None
 
     def close(self) -> None:
         self._cancel_timer()
+        if self._action_task is not None and not self._action_task.done():
+            self._action_task.cancel()
+        self._action_task = None
+
+    async def aclose(self) -> None:
+        tasks = [t for t in (self._timer_task, self._action_task) if t is not None]
+        self._timer_task = None
+        self._action_task = None
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except BaseException:
+                pass
 
     def schedule_check(self) -> None:
         self._cancel_timer()
@@ -255,6 +274,44 @@ class ContextLifecycleManager:
         except RuntimeError:
             return
         self._timer_task = loop.create_task(self._check_now())
+
+    async def _run_clear_action(self, opened_ts: float) -> None:
+        prev = self.cleared_opened_ts
+        self.cleared_opened_ts = opened_ts
+        try:
+            self._on_log("hansa: running daily clear (flushing memory and rotating ACP session)")
+            await self._on_clear()
+            self.idle_since = self._clock()
+            self.context_used = 0
+            self.tried_compact = False
+        except asyncio.CancelledError:
+            self.cleared_opened_ts = prev
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.cleared_opened_ts = prev
+            self.clear_failed = True
+            self._on_log(f"hansa: daily clear failed: {exc}")
+        finally:
+            self._running_action = False
+            if self._action_task is asyncio.current_task():
+                self._action_task = None
+        self.schedule_check()
+
+    async def _run_compact_action(self, idle_at: int) -> None:
+        self.tried_compact = True
+        try:
+            self._on_log(f"hansa: idle compacting context ({self.context_used:,} tokens >= {idle_at:,})")
+            await self._on_compact()
+            self.idle_since = self._clock()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._on_log(f"hansa: idle compact failed: {exc}")
+        finally:
+            self._running_action = False
+            if self._action_task is asyncio.current_task():
+                self._action_task = None
+        self.schedule_check()
 
     async def _check_now(self) -> None:
         if not self.is_idle():
@@ -273,35 +330,18 @@ class ContextLifecycleManager:
         )
         if action == "clear" and clear_st is not None and clear_st.opened_ts is not None:
             self._running_action = True
-            prev = self.cleared_opened_ts
-            self.cleared_opened_ts = clear_st.opened_ts
-            try:
-                self._on_log("hansa: running daily clear (flushing memory and rotating ACP session)")
-                await self._on_clear()
-                self.idle_since = self._clock()
-                self.context_used = 0
-                self.tried_compact = False
-            except Exception as exc:  # noqa: BLE001
-                self.cleared_opened_ts = prev
-                self.clear_failed = True
-                self._on_log(f"hansa: daily clear failed: {exc}")
-            finally:
-                self._running_action = False
-            self.schedule_check()
+            self._timer_task = None
+            task = asyncio.get_running_loop().create_task(self._run_clear_action(clear_st.opened_ts))
+            self._action_task = task
+            await asyncio.shield(task)
             return
 
         if action == "compact":
             self._running_action = True
-            self.tried_compact = True
-            try:
-                self._on_log(f"hansa: idle compacting context ({self.context_used:,} tokens >= {idle_at:,})")
-                await self._on_compact()
-                self.idle_since = self._clock()
-            except Exception as exc:  # noqa: BLE001
-                self._on_log(f"hansa: idle compact failed: {exc}")
-            finally:
-                self._running_action = False
-            self.schedule_check()
+            self._timer_task = None
+            task = asyncio.get_running_loop().create_task(self._run_compact_action(idle_at or 0))
+            self._action_task = task
+            await asyncio.shield(task)
             return
 
         if wait_sec is not None:

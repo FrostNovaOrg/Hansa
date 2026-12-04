@@ -123,6 +123,17 @@ class ChallengeRegistry:
             ):
                 del self._grants[cid]
 
+    def clear_all(self) -> None:
+        """Clear all active challenges and grants across sessions (e.g. after /clear or driver respawn)."""
+        self._challenges.clear()
+        self._grants.clear()
+        self.sequence += 1
+
+    def restore_grant(self, grant: OneTimeGrant) -> None:
+        """Restore a consumed one-time grant when classifier evaluation failed due to infra/timeout."""
+        self._grants[grant.challenge] = grant
+        self.sequence += 1
+
     def clear_fingerprint(self, fingerprint: str, session_id: str) -> None:
         for tid, rec in list(self._challenges.items()):
             if rec.fingerprint == fingerprint and rec.session_id == session_id:

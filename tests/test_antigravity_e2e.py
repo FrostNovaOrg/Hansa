@@ -51,7 +51,7 @@ for line in sys.stdin:
                     {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
                      "options": [{"value": "gemini-4-neon", "name": "Neon"}, {"value": "gemini-4-hydrogen", "name": "Hydrogen"}]},
                     {"id": "thought_level", "name": "T", "category": "thought_level", "type": "select", "currentValue": thought,
-                     "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}]},
+                     "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}, {"value": "xhigh", "name": "XHigh"}]},
                     {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
                      "options": [{"value": "default", "name": "Default"}]},
                 ],
@@ -62,10 +62,14 @@ for line in sys.stdin:
         val = msg["params"]["value"]
         if cid == "model":
             model = val
+            opts = [{"value": "gemini-4-neon", "name": "Neon"}, {"value": "gemini-4-hydrogen", "name": "Hydrogen"}]
         elif cid == "thought_level":
             thought = val
+            opts = [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}, {"value": "xhigh", "name": "XHigh"}]
+        else:
+            opts = [{"value": val, "name": val}]
         send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [
-            {"id": cid, "name": cid, "category": cid, "type": "select", "currentValue": val, "options": [{"value": val, "name": val}]}
+            {"id": cid, "name": cid, "category": cid, "type": "select", "currentValue": val, "options": opts}
         ]}})
     elif method == "session/prompt":
         sid = msg["params"]["sessionId"]
@@ -163,8 +167,13 @@ class AntigravityE2ETest(DeskCase):
                 logs: list[str] = []
                 await tui._handle_slash_command(host, "/model gemini-4-hydrogen", logs.append)
                 self.assertEqual(host.model, "gemini-4-hydrogen")
+                # P1-9: HelperBroker coordinator_model stays in sync after /model
+                self.assertEqual(host.helper_broker.coordinator_model, "gemini-4-hydrogen")
                 await tui._handle_slash_command(host, "/effort low", logs.append)
                 self.assertEqual(host.thought_level, "low")
+                # P2-3: /effort max maps cleanly to xhigh
+                await tui._handle_slash_command(host, "/effort max", logs.append)
+                self.assertEqual(host.thought_level, "xhigh")
                 await tui._handle_slash_command(host, "/compact", logs.append)
                 await tui._handle_slash_command(host, "/clear", logs.append)
                 self.assertEqual(host.driver.session_id, "coord-sess-2")

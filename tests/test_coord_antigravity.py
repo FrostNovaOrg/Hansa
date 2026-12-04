@@ -135,6 +135,20 @@ class CoordAntigravityTest(DeskCase):
         self.assertTrue(hasattr(ag_shim.Run, "dog"))
         self.assertTrue(hasattr(cx_shim.Run, "dog"))
 
+    def test_coordinator_env_pins_project_memory_home_when_ag_home_overrides_home(self) -> None:
+        """P1-8: Even when antigravity_home/.gemini overrides HOME, PROJECT_MEMORY_HOME stays pinned to host home."""
+        ag_home = self.tmp / "isolated-ag-home"
+        (ag_home / ".gemini").mkdir(parents=True)
+        host_home = self.tmp / "real-host-home"
+        host_home.mkdir()
+        env = coord_antigravity.coordinator_antigravity_env(
+            self.desk,
+            {"antigravity_home": str(ag_home)},
+            base_env={"HOME": str(host_home), "PATH": "/usr/bin"},
+        )
+        self.assertEqual(env["HOME"], str(ag_home))
+        self.assertEqual(env["PROJECT_MEMORY_HOME"], str((host_home / ".agent-memory").resolve()))
+
     def test_cross_account_root_refused(self) -> None:
         with mock.patch.object(coord_antigravity.account, "desk_account", return_value="alice"):
             with self.assertRaises(SystemExit) as ctx:

@@ -28,10 +28,21 @@ def _fail_safe(reason: str) -> dict[str, Any]:
     return {"decision": "force_ask", "reason": reason}
 
 
-def _call_rpc(sock_path: str, request: dict[str, Any]) -> dict[str, Any]:
+def _rpc_timeout(env: dict[str, str] | None = None) -> float:
+    e = env if env is not None else os.environ
+    raw = (e.get("HANSA_HOOK_RPC_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            return max(5.0, float(raw))
+        except ValueError:
+            pass
+    return RPC_TIMEOUT_SEC
+
+
+def _call_rpc(sock_path: str, request: dict[str, Any], *, timeout_sec: float = RPC_TIMEOUT_SEC) -> dict[str, Any]:
     raw = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(RPC_TIMEOUT_SEC)
+        sock.settimeout(timeout_sec)
         sock.connect(sock_path)
         sock.sendall(raw)
         sock.shutdown(socket.SHUT_WR)
@@ -72,7 +83,7 @@ def handle_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = No
         },
     }
     try:
-        return _call_rpc(sock_path, req)
+        return _call_rpc(sock_path, req, timeout_sec=_rpc_timeout(e))
     except Exception as exc:  # noqa: BLE001
         return _fail_safe(f"Hansa policy RPC error ({type(exc).__name__}); manual approval required.")
 

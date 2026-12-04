@@ -222,6 +222,7 @@ class _TranscriptErrorTailer:
             / "transcript.jsonl"
         )
         self._offset: int = 0
+        self._skipping_oversized_line: bool = False
         try:
             if self.path.is_file():
                 self._offset = self.path.stat().st_size
@@ -235,44 +236,68 @@ class _TranscriptErrorTailer:
             size = self.path.stat().st_size
             if size < self._offset:
                 self._offset = 0
+                self._skipping_oversized_line = False
             if size <= self._offset:
                 return []
+            errors: list[str] = []
+            max_scan = max(max_bytes, 4 * 1024 * 1024)
+            scanned = 0
             with open(self.path, "rb") as fh:
                 fh.seek(self._offset)
-                chunk = fh.read(max_bytes)
+                while scanned < max_scan:
+                    chunk = fh.read(max_bytes)
+                    if not chunk:
+                        break
+                    scanned += len(chunk)
+                    if self._skipping_oversized_line:
+                        nl = chunk.find(b"\n")
+                        if nl < 0:
+                            self._offset += len(chunk)
+                            continue
+                        self._offset += nl + 1
+                        self._skipping_oversized_line = False
+                        chunk = chunk[nl + 1 :]
+                        if not chunk:
+                            continue
+                    last_nl = chunk.rfind(b"\n")
+                    if last_nl < 0:
+                        if len(chunk) >= max_bytes:
+                            # Single JSONL line exceeded max_bytes; advance and skip remainder until '\n'
+                            # so the tailer never wedges on large tool outputs.
+                            self._offset += len(chunk)
+                            self._skipping_oversized_line = True
+                            continue
+                        break
+                    complete = chunk[: last_nl + 1]
+                    self._offset += len(complete)
+                    for raw_line in complete.decode("utf-8", errors="replace").splitlines():
+                        line = raw_line.strip()
+                        if not line or "ERROR_MESSAGE" not in line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(rec, dict) or rec.get("type") != "ERROR_MESSAGE":
+                            continue
+                        msg = (
+                            rec.get("error")
+                            or rec.get("message")
+                            or rec.get("text")
+                            or rec.get("content")
+                            or ""
+                        )
+                        if isinstance(msg, dict):
+                            msg = msg.get("message") or msg.get("text") or json.dumps(msg, ensure_ascii=False)
+                        text = str(msg).strip()
+                        if text:
+                            errors.append(text[:300])
+                    if len(chunk) < max_bytes:
+                        break
+                    fh.seek(self._offset)
+            return errors
         except OSError:
             return []
-        if not chunk:
-            return []
-        last_nl = chunk.rfind(b"\n")
-        if last_nl < 0:
-            return []
-        complete = chunk[: last_nl + 1]
-        self._offset += len(complete)
-        errors: list[str] = []
-        for raw_line in complete.decode("utf-8", errors="replace").splitlines():
-            line = raw_line.strip()
-            if not line or "ERROR_MESSAGE" not in line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict) or rec.get("type") != "ERROR_MESSAGE":
-                continue
-            msg = (
-                rec.get("error")
-                or rec.get("message")
-                or rec.get("text")
-                or rec.get("content")
-                or ""
-            )
-            if isinstance(msg, dict):
-                msg = msg.get("message") or msg.get("text") or json.dumps(msg, ensure_ascii=False)
-            text = str(msg).strip()
-            if text:
-                errors.append(text[:300])
-        return errors
 
 
 class _HansaACPClient:

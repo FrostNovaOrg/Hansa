@@ -34,6 +34,7 @@ from ..coord_antigravity import (
     assert_not_cross_account_root,
     coordinator_antigravity_env,
     load_policy,
+    map_effort,
     prepare_antigravity_desk,
     resolve_antigravity_bin,
     split_antigravity_model_spec,
@@ -163,14 +164,15 @@ class AntigravityCoordinatorHost:
         ]
         if self.policy.get("memory", {}).get("enabled", True):
             mem_mcp = repo_root / "hansa" / "project_memory" / "mcp_server.py"
+            mem_env = {"PROJECT_MEMORY_DEFAULT_CWD": str(self.desk.root)}
+            if self.env.get("PROJECT_MEMORY_HOME"):
+                mem_env["PROJECT_MEMORY_HOME"] = self.env["PROJECT_MEMORY_HOME"]
             servers.append(
                 {
                     "name": "hansa_memory",
                     "command": sys.executable,
                     "args": [str(mem_mcp)],
-                    "env": {
-                        "PROJECT_MEMORY_DEFAULT_CWD": str(self.desk.root),
-                    },
+                    "env": mem_env,
                 }
             )
         return servers
@@ -401,8 +403,11 @@ class AntigravityCoordinatorHost:
         else:
             self.agy_bin = self._agy_command_override[0]
 
+        aa_cfg = self.policy.get("auto_approve") if isinstance(self.policy.get("auto_approve"), dict) else {}
+        aa_timeout_sec = max(1.0, float(aa_cfg.get("timeout_ms", 15_000) or 15_000) / 1000.0)
         self.env = coordinator_antigravity_env(self.desk, self.provider)
         self.env["HANSA_HOOK_RPC_SOCKET"] = str(self.hook_rpc_socket)
+        self.env["HANSA_HOOK_RPC_TIMEOUT"] = str(max(22.0, aa_timeout_sec + 7.0))
         if self._enable_notify_follower:
             # Expose Host PID so child `hansa` commands (add/verify/cancel/status) recognize this
             # session in notify.session_here() -> hears_of() == True (no blocking `hansa wait`).
@@ -418,92 +423,97 @@ class AntigravityCoordinatorHost:
             self.desk,
             hook_rpc_socket="",
             enable_memory=bool(self.policy.get("memory", {}).get("enabled", True)),
+            hook_timeout_sec=max(25, int(aa_timeout_sec) + 10),
         )
         self.card_append_prompt = str(prep.get("card_append_prompt") or "")
 
-        # 1. Start Hook + Helper RPC server
-        self.rpc_server = HookRPCServer(self.hook_rpc_socket)
-        self.rpc_server.register("pre_tool_use", self._handle_pre_tool_use_rpc)
-        self.rpc_server.register("helper_call", self._handle_helper_call_rpc)
-        self.rpc_server.register("status", lambda _req: asyncio.sleep(0, result=self.status_snapshot()))
-        self.rpc_server.register(
-            "challenges",
-            lambda _req: asyncio.sleep(
-                0,
-                result={
-                    "challenges": [c.to_public_dict() for c in (self.auto_approve.challenges.list_challenges() if self.auto_approve else [])]
-                },
-            ),
-        )
-        self.rpc_server.register("approve_challenge", self._handle_approve_challenge_rpc)
-        await self.rpc_server.start()
+        try:
+            # 1. Start Hook + Helper RPC server
+            self.rpc_server = HookRPCServer(self.hook_rpc_socket)
+            self.rpc_server.register("pre_tool_use", self._handle_pre_tool_use_rpc)
+            self.rpc_server.register("helper_call", self._handle_helper_call_rpc)
+            self.rpc_server.register("status", lambda _req: asyncio.sleep(0, result=self.status_snapshot()))
+            self.rpc_server.register(
+                "challenges",
+                lambda _req: asyncio.sleep(
+                    0,
+                    result={
+                        "challenges": [c.to_public_dict() for c in (self.auto_approve.challenges.list_challenges() if self.auto_approve else [])]
+                    },
+                ),
+            )
+            self.rpc_server.register("approve_challenge", self._handle_approve_challenge_rpc)
+            await self.rpc_server.start()
 
-        # 2. Start Auto-Approval Engine
-        self.classifier_backend = self._build_classifier_backend()
-        self.auto_approve = AutoApprovalService(
-            desk_root=self.desk.root,
-            authorized_repos=self.repos,
-            no_read_roots=self.no_read_roots,
-            policy_config=self.policy.get("auto_approve") or {},
-            backend=self.classifier_backend,
-            on_challenge=self._on_challenge,
-        )
+            # 2. Start Auto-Approval Engine
+            self.classifier_backend = self._build_classifier_backend()
+            self.auto_approve = AutoApprovalService(
+                desk_root=self.desk.root,
+                authorized_repos=self.repos,
+                no_read_roots=self.no_read_roots,
+                policy_config=self.policy.get("auto_approve") or {},
+                backend=self.classifier_backend,
+                on_challenge=self._on_challenge,
+            )
 
-        # 3. Start Pseudo-Subagent Helper Broker + background warm pool
-        self.helper_broker = HelperBroker(
-            desk=self.desk,
-            command_factory=lambda _role: self._build_acp_command(process_per_session=True),
-            base_env=self.env,
-            hook_rpc_socket=str(self.hook_rpc_socket),
-            authorized_repos=self.repos,
-            policy=self.policy,
-            coordinator_model=self.model,
-            on_event=self._handle_driver_event,
-            on_permission=self._handle_permission,
-            on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
-            warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
-        )
-        self.helper_broker.schedule_warm_up()
+            # 3. Start Pseudo-Subagent Helper Broker + background warm pool
+            self.helper_broker = HelperBroker(
+                desk=self.desk,
+                command_factory=lambda _role: self._build_acp_command(process_per_session=True),
+                base_env=self.env,
+                hook_rpc_socket=str(self.hook_rpc_socket),
+                authorized_repos=self.repos,
+                policy=self.policy,
+                coordinator_model=self.model,
+                on_event=self._handle_driver_event,
+                on_permission=self._handle_permission,
+                on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
+                warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
+            )
+            self.helper_broker.schedule_warm_up()
 
-        # 4. Start Context Lifecycle Manager
-        self.lifecycle = ContextLifecycleManager(
-            self.desk,
-            clear_daily=self.clear_daily,
-            context_policy=self.policy.get("context") if isinstance(self.policy.get("context"), dict) else None,
-            on_compact=self.compact_with_memory_flush,
-            on_clear=self.clear_session_with_memory_flush,
-            on_log=lambda msg: asyncio.create_task(self._emit({"type": "system_log", "text": msg})),
-        )
+            # 4. Start Context Lifecycle Manager
+            self.lifecycle = ContextLifecycleManager(
+                self.desk,
+                clear_daily=self.clear_daily,
+                context_policy=self.policy.get("context") if isinstance(self.policy.get("context"), dict) else None,
+                on_compact=self.compact_with_memory_flush,
+                on_clear=self.clear_session_with_memory_flush,
+                on_log=lambda msg: asyncio.create_task(self._emit({"type": "system_log", "text": msg})),
+            )
 
-        # 5. Start Inbox Bridge & Hansa notify follower
-        self.inbox_bridge = InboxBridge(self.inbox_socket)
-        await self.inbox_bridge.start()
-        if self._enable_notify_follower:
-            try:
-                sess = {"pid": os.getpid(), "start": notify.proc_start(os.getpid())}
-                label = f"{self.provider_name}:{self.model}" if self.model else self.provider_name
-                notify.start(
-                    self.desk,
-                    sess,
-                    str(self.inbox_socket),
-                    name=label[:80],
-                    wait=False,
-                    runtime_kind="antigravity",
-                )
-            except Exception as exc:  # noqa: BLE001
-                await self._emit({"type": "system_log", "text": f"hansa: inbox follower not started ({exc})"})
+            # 5. Start Inbox Bridge & Hansa notify follower
+            self.inbox_bridge = InboxBridge(self.inbox_socket)
+            await self.inbox_bridge.start()
+            if self._enable_notify_follower:
+                try:
+                    sess = {"pid": os.getpid(), "start": notify.proc_start(os.getpid())}
+                    label = f"{self.provider_name}:{self.model}" if self.model else self.provider_name
+                    notify.start(
+                        self.desk,
+                        sess,
+                        str(self.inbox_socket),
+                        name=label[:80],
+                        wait=False,
+                        runtime_kind="antigravity",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    await self._emit({"type": "system_log", "text": f"hansa: inbox follower not started ({exc})"})
 
-        # 6. Start main Antigravity ACP coordinator session
-        self.driver = self._create_coordinator_driver()
-        await self.driver.start()
-        await self._open_coordinator_session()
+            # 6. Start main Antigravity ACP coordinator session
+            self.driver = self._create_coordinator_driver()
+            await self.driver.start()
+            await self._open_coordinator_session()
 
-        # 7. Background loops for idle inbox delivery & lean status snapshots
-        self._inbox_task = asyncio.create_task(self._inbox_delivery_loop())
-        if self._write_status_file_enabled:
-            self._status_task = asyncio.create_task(self._status_heartbeat_loop())
-            self._write_status_file()
-        return self.status_snapshot()
+            # 7. Background loops for idle inbox delivery & lean status snapshots
+            self._inbox_task = asyncio.create_task(self._inbox_delivery_loop())
+            if self._write_status_file_enabled:
+                self._status_task = asyncio.create_task(self._status_heartbeat_loop())
+                self._write_status_file()
+            return self.status_snapshot()
+        except BaseException:
+            await self.close()
+            raise
 
     async def _handle_approve_challenge_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
         if self.auto_approve is None:
@@ -769,6 +779,8 @@ class AntigravityCoordinatorHost:
         ok = await self.driver.set_config_if_supported("model", base)
         if ok:
             self.model = self.driver.current_model or base
+            if self.helper_broker is not None:
+                self.helper_broker.coordinator_model = self.model
         if eff:
             await self.driver.set_config_if_supported("thought_level", eff)
             self.thought_level = self.driver.current_thought_level or eff
@@ -778,9 +790,10 @@ class AntigravityCoordinatorHost:
     async def switch_effort(self, effort: str) -> bool:
         if self.driver is None:
             return False
-        ok = await self.driver.set_config_if_supported("thought_level", effort)
+        mapped = map_effort(effort) or effort.strip().lower()
+        ok = await self.driver.set_config_if_supported("thought_level", mapped)
         if ok:
-            self.thought_level = self.driver.current_thought_level or effort
+            self.thought_level = self.driver.current_thought_level or mapped
         self._write_status_file()
         return ok
 
@@ -838,7 +851,7 @@ class AntigravityCoordinatorHost:
             except BaseException:
                 pass
         if self.lifecycle is not None:
-            self.lifecycle.close()
+            await self.lifecycle.aclose()
         if self.driver is not None:
             await self.driver.close()
         if self.helper_broker is not None:

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -41,13 +42,25 @@ def _format_status_line(desk: Desk, snap: dict[str, Any]) -> str:
     h_str = f" | helpers:{len(helpers)}" if helpers else ""
     serve_summary = read_json(desk.root / plugin.SUMMARY, {})
     serve_tag = ""
+    counts_tag = ""
     if isinstance(serve_summary, dict) and serve_summary:
         desk_label = serve_summary.get("desk") or desk.root.name
         serve_tag = f" | {desk_label}"
+        c_parts: list[str] = []
+        for key, lbl in (("running", "run"), ("review", "rev"), ("releases", "rel"), ("asks", "ask")):
+            val = serve_summary.get(key)
+            if isinstance(val, int) and val > 0:
+                c_parts.append(f"{lbl}:{val}")
+        at_ts = serve_summary.get("at")
+        if isinstance(at_ts, (int, float)) and time.time() - at_ts > 120:
+            c_parts.append("serve:stale")
+        if c_parts:
+            counts_tag = " | " + " ".join(c_parts)
     else:
         serve_tag = f" | {desk.root.name}"
     ctx_limits = snap.get("context_limits") or {}
-    warn_tok = int(ctx_limits.get("warn_tokens") or 340_000)
+    raw_warn = ctx_limits.get("warn_tokens")
+    warn_tok = int(raw_warn) if raw_warn is not None else 340_000
     ctx_flag = " [HIGH CTX]" if (warn_tok > 0 and used >= warn_tok) else ""
     stall = snap.get("stall") or {}
     stall_flag = (
@@ -56,7 +69,7 @@ def _format_status_line(desk: Desk, snap: dict[str, Any]) -> str:
         else ""
     )
     return (
-        f"hansa-acp{serve_tag} | {snap.get('model') or '?'} ({snap.get('thought_level') or 'default'}) "
+        f"hansa-acp{serve_tag}{counts_tag} | {snap.get('model') or '?'} ({snap.get('thought_level') or 'default'}) "
         f"| ctx {used:,}/{size:,} ({pct:.1f}%){ctx_flag} "
         f"| auto A:{allow_n} D:{deny_n} Q:{ask_n} ch:{ch_n}{h_str}{stall_flag}"
     )
@@ -173,15 +186,37 @@ async def run_plain_cli(
                 f"{ev.get('message')}"
             )
 
+    pending_perms: list[tuple[PermissionPromptEvent, asyncio.Future[str | None]]] = []
+
+    def _resolve_next_permission(ans: str) -> None:
+        if not pending_perms:
+            return
+        ev, fut = pending_perms.pop(0)
+        if not fut.done():
+            if ans.strip().lower() in ("y", "yes", "a", "allow"):
+                opt = next(
+                    (o["optionId"] for o in ev.options if "allow" in o["kind"] or o["optionId"] == "allow"),
+                    "allow",
+                )
+                fut.set_result(opt)
+            else:
+                fut.set_result(None)
+
+    def _cancel_all_permissions() -> None:
+        while pending_perms:
+            _, fut = pending_perms.pop(0)
+            if not fut.done():
+                fut.set_result(None)
+
     async def on_permission(ev: PermissionPromptEvent) -> str | None:
+        fut: asyncio.Future[str | None] = loop.create_future()
+        pending_perms.append((ev, fut))
         write_line(
             f"\n=== PERMISSION REQUIRED [{ev.role}] ===\n"
-            f"Tool: {ev.tool_name}\nTitle: {ev.title}\nArgs: {json.dumps(ev.args, ensure_ascii=False)[:400]}"
+            f"Tool: {ev.tool_name}\nTitle: {ev.title}\nArgs: {json.dumps(ev.args, ensure_ascii=False)[:400]}\n"
+            "Allow once? Type 'y' to allow or 'n' to deny, then press Enter:"
         )
-        ans = await loop.run_in_executor(None, lambda: input("Allow once? [y/N]: ").strip().lower())
-        if ans in ("y", "yes", "a", "allow"):
-            return next((o["optionId"] for o in ev.options if "allow" in o["kind"] or o["optionId"] == "allow"), "allow")
-        return None
+        return await fut
 
     host = AntigravityCoordinatorHost(
         desk,
@@ -196,21 +231,124 @@ async def run_plain_cli(
     write_line(_format_status_line(desk, snap))
     write_line("Type a prompt or /help for commands. Ctrl-D or /quit to exit.")
 
+    # Single serialized stdin reader prevents concurrent input() contention when background
+    # [hansa] turns trigger permission prompts while the REPL is waiting for input.
+    line_queue: asyncio.Queue[str | None] = asyncio.Queue()
+    stop_reading = False
+
+    def _read_stdin_line() -> str | None:
+        try:
+            raw = sys.stdin.readline()
+            return raw if raw != "" else None
+        except EOFError:
+            return None
+
+    async def _stdin_reader() -> None:
+        while not stop_reading:
+            raw = await loop.run_in_executor(None, _read_stdin_line)
+            await line_queue.put(raw)
+            if raw is None:
+                return
+
+    reader_task = asyncio.create_task(_stdin_reader())
+    active_turn: asyncio.Task[None] | None = None
+    queued_prompts: list[str] = []
+    eof_seen = False
+
+    async def _run_turn(prompt_text: str) -> None:
+        try:
+            await host.send_prompt(prompt_text, origin="principal")
+        except Exception as exc:  # noqa: BLE001
+            write_line(f"[error] {exc}")
+
+    def _print_prompt() -> None:
+        if not pending_perms and active_turn is None and not eof_seen:
+            sys.stdout.write("\nyou> ")
+            sys.stdout.flush()
+
     try:
+        _print_prompt()
         while True:
-            try:
-                line = await loop.run_in_executor(None, lambda: input("\nyou> "))
-            except EOFError:
+            if active_turn is None and queued_prompts:
+                next_p = queued_prompts.pop(0)
+                active_turn = asyncio.create_task(_run_turn(next_p))
+            if active_turn is None and eof_seen:
                 break
-            text = line.strip()
-            if not text:
-                continue
-            if text.startswith("/"):
-                if await _handle_slash_command(host, text, write_line):
-                    break
-                continue
-            await host.send_prompt(text, origin="principal")
+
+            get_line_task: asyncio.Task[str | None] | None = (
+                None if eof_seen else asyncio.create_task(line_queue.get())
+            )
+            wait_set: set[asyncio.Task[Any]] = set()
+            if get_line_task is not None:
+                wait_set.add(get_line_task)
+            if active_turn is not None:
+                wait_set.add(active_turn)
+            if not wait_set:
+                break
+
+            done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+            if active_turn is not None and active_turn in done:
+                try:
+                    active_turn.result()
+                except BaseException:
+                    pass
+                active_turn = None
+                if get_line_task is not None and get_line_task not in done:
+                    get_line_task.cancel()
+                    try:
+                        await get_line_task
+                    except BaseException:
+                        pass
+                    if not queued_prompts:
+                        _print_prompt()
+                    continue
+
+            if get_line_task is not None and get_line_task in done:
+                raw_line = get_line_task.result()
+                if raw_line is None:
+                    eof_seen = True
+                    _cancel_all_permissions()
+                    if active_turn is None and not queued_prompts:
+                        break
+                    continue
+                text = raw_line.strip()
+                if pending_perms:
+                    _resolve_next_permission(text)
+                    if not pending_perms and active_turn is None:
+                        _print_prompt()
+                    continue
+                if not text:
+                    _print_prompt()
+                    continue
+                if text.startswith("/"):
+                    cmd = text.split(None, 1)[0].lower()
+                    if active_turn is not None and cmd not in ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve"):
+                        queued_prompts.append(text)
+                        continue
+                    try:
+                        should_exit = await _handle_slash_command(host, text, write_line)
+                    except Exception as exc:  # noqa: BLE001
+                        write_line(f"[error] {exc}")
+                        should_exit = False
+                    if should_exit:
+                        break
+                    _print_prompt()
+                    continue
+                if active_turn is not None:
+                    queued_prompts.append(text)
+                else:
+                    active_turn = asyncio.create_task(_run_turn(text))
     finally:
+        stop_reading = True
+        _cancel_all_permissions()
+        if active_turn is not None and not active_turn.done():
+            active_turn.cancel()
+            try:
+                await active_turn
+            except BaseException:
+                pass
+        if not reader_task.done():
+            reader_task.cancel()
         await host.close()
     return 0
 
@@ -312,6 +450,10 @@ def run_textual_tui(
                 self._log(f"[error] Failed to start ACP coordinator: {exc}")
 
         async def on_unmount(self) -> None:
+            while self._perm_queue:
+                _, fut = self._perm_queue.pop(0)
+                if not fut.done():
+                    fut.set_result(None)
             if self.host is not None:
                 await self.host.close()
 
@@ -401,13 +543,33 @@ def run_textual_tui(
             elif event.button.id == "btn_deny":
                 self._resolve_permission(False)
 
+        def on_key(self, event: Any) -> None:
+            if not self._perm_queue:
+                return
+            key = getattr(event, "key", "")
+            if key not in ("y", "a", "n", "d"):
+                return
+            try:
+                inp = self.query_one("#prompt_input", Input)
+                if inp.has_focus and inp.value:
+                    return
+            except Exception:
+                pass
+            event.prevent_default()
+            event.stop()
+            self._resolve_permission(key in ("y", "a"))
+
         async def on_input_submitted(self, event: Input.Submitted) -> None:
             text = event.value.strip()
             event.input.value = ""
             if not text or self.host is None:
                 return
             if text.startswith("/"):
-                should_exit = await _handle_slash_command(self.host, text, self._log)
+                try:
+                    should_exit = await _handle_slash_command(self.host, text, self._log)
+                except Exception as exc:  # noqa: BLE001
+                    self._log(f"[error] {exc}")
+                    should_exit = False
                 self._refresh_status()
                 if should_exit:
                     self.exit(0)
@@ -420,7 +582,11 @@ def run_textual_tui(
             try:
                 await self.host.send_prompt(text, origin="principal")
             except Exception as exc:  # noqa: BLE001
+                if self._stream_buf:
+                    self._log(self._stream_buf)
+                    self._stream_buf = ""
                 self._log(f"[error] {exc}")
+                self._refresh_status()
 
         async def action_cancel_or_quit(self) -> None:
             if self.host is not None and self.host._turn_lock.locked():

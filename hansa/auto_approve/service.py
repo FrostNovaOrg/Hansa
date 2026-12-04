@@ -101,10 +101,12 @@ class AutoApprovalService:
         self._day_key: str = ""
         self._day_usd: float = 0.0
         self._mode_revision: int = 0
+        self._eval_lock = asyncio.Lock()
 
     def bump_mode_revision(self) -> int:
         self._mode_revision += 1
         self._cache.clear()
+        self.challenges.clear_all()
         return self._mode_revision
 
     def _session_state(self, session_id: str) -> SessionApprovalState:
@@ -281,6 +283,8 @@ class AutoApprovalService:
                 authorized_roots=[str(self.desk_root), *(str(r) for r in self.authorized_repos)],
             )
         except EvidenceBudgetError as exc:
+            if grant is not None:
+                self.challenges.restore_grant(grant)
             verdict = ReviewVerdict(
                 decision="deny",
                 risk="high",
@@ -298,14 +302,22 @@ class AutoApprovalService:
                 return await self.backend.evaluate(stage, evidence_json, extra_policy)  # type: ignore[arg-type]
 
             try:
-                verdict = await asyncio.wait_for(
-                    classify_approval(run_stage, two_stage=two_stage),
-                    timeout=timeout_sec,
-                )
+                # Acquire lock before starting this call's classifier timeout so parallel Tier-2
+                # requests queue cleanly instead of starving each other and triggering cascade evictions.
+                await asyncio.wait_for(self._eval_lock.acquire(), timeout=timeout_sec)
+                try:
+                    verdict = await asyncio.wait_for(
+                        classify_approval(run_stage, two_stage=two_stage),
+                        timeout=timeout_sec,
+                    )
+                finally:
+                    self._eval_lock.release()
                 st.infra_failures = 0
                 st.infra_retry_after = 0.0
                 self._record_cost(verdict.cost_usd)
             except asyncio.TimeoutError:
+                if grant is not None:
+                    self.challenges.restore_grant(grant)
                 st.infra_failures += 1
                 if st.infra_failures >= 2:
                     st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
@@ -317,6 +329,8 @@ class AutoApprovalService:
                     source="timeout",
                 )
             except Exception as exc:  # noqa: BLE001
+                if grant is not None:
+                    self.challenges.restore_grant(grant)
                 st.infra_failures += 1
                 if st.infra_failures >= 2:
                     st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
