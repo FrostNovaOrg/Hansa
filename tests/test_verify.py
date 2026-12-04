@@ -169,6 +169,21 @@ class VerifyTest(DeskCase):
         self.assertEqual((m["state"], m["exit"], m["verdict"], m["turns"]), ("done", 0, "holds", 2))
         self.assertEqual((self.desk.tasks_dir / tid / "result.md").read_text(), "VERDICT: holds\n")
 
+    def test_a_verification_keeps_its_success_and_verdict_when_the_whole_disk_is_full(self):
+        d = Dispatcher(self.desk)
+        tid, proc = self.serve_process(d, code=0, kind="verify")
+        answer = {"subtype": "success", "result": "VERDICT: holds", "num_turns": 2, "session_id": "fixture"}
+        write_json(self.desk.raw_dir(tid) / "run.json", answer)
+        before = self.desk.events_path.read_bytes()
+        with self.serve_full_disk():
+            self.failed_round(d)
+            self.assertIs(d.procs.get(tid), proc)
+            self.assertEqual(self.desk.events_path.read_bytes(), before)
+        m = self.settle(d, tid)
+        self.assertEqual((m["state"], m["exit"], m["verdict"], m["turns"]), ("done", 0, "holds", 2))
+        self.assertEqual((self.desk.tasks_dir / tid / "result.md").read_text(), "VERDICT: holds\n")
+        self.assertEqual([e["task"] for e in self.events("task_finished")], [tid])
+
     def test_a_verification_is_swept_at_its_end_too(self):
         from hansa import run
         tmp = str(self.tmp / "worker")

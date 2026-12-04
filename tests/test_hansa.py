@@ -764,6 +764,13 @@ class SrtOutputTest(unittest.TestCase):
                 while not os.path.exists(os.environ["OUTPUT_READY"]) and time.monotonic() < end:
                     time.sleep(.001)
                 time.sleep(.2)
+                if "MERGE_LOG_DIR" in os.environ:
+                    for name in ("merge-setup.log", "merge-check.log"):
+                        log = os.path.join(os.environ["MERGE_LOG_DIR"], name)
+                        if os.path.samefile(1, log):
+                            # Mark this pipe's destination and let the next writer signal its own burst.
+                            os.rename(os.environ["OUTPUT_READY"], log + ".slow-reader")
+                            break
             os.execv({shutil.which('cat')!r}, [{shutil.which('cat')!r}, *sys.argv[1:]])
             '''))
         cat.chmod(0o755)
@@ -971,18 +978,17 @@ class SrtOutputTest(unittest.TestCase):
                         tmp.mkdir()
                         own.mkdir()
                         return str(self.srt), "unused", str(tmp), str(own)
-                    env = {**self.env, "OUTPUT_READY": str(folder / "ready")}
+                    env = {**self.env, "OUTPUT_READY": str(folder / "ready"), "MERGE_LOG_DIR": str(folder)}
                     with unittest.mock.patch.object(run_checks, "branch_holds", return_value=""), \
+                            unittest.mock.patch.object(run_checks, "base_env", return_value=env), \
                             unittest.mock.patch.object(run_checks, "ready_worktree"), \
                             unittest.mock.patch.object(run_checks, "git", return_value="a" * 40) as git, \
                             unittest.mock.patch("hansa.run_worktrees.git", git), \
                             unittest.mock.patch.object(run_checks, "wgit", return_value="b" * 40), \
-                            unittest.mock.patch.object(run_checks, "merge_lane", return_value="a"), \
                             unittest.mock.patch.object(run_checks, "in_srt", sandbox), \
                             unittest.mock.patch.object(run_checks, "in_sandbox", side_effect=lambda d, ln, cmd: cmd), \
                             unittest.mock.patch.object(run_checks, "expected_git_line", return_value=(wt / ".git").read_text().strip()), \
-                            unittest.mock.patch.object(run_checks, "run_mark", return_value="burst"), \
-                            unittest.mock.patch.object(run_checks, "base_env", return_value=env):
+                            unittest.mock.patch.object(run_checks, "run_mark", return_value="burst"):
                         # The call site names the worktree after its lane.
                         desk.worktrees_dir = folder / "worktrees"
                         desk.worktrees_dir.mkdir()
@@ -990,6 +996,9 @@ class SrtOutputTest(unittest.TestCase):
                         proc = run.start_merge_check(desk, "task", "a", lane)
                         with proc:
                             proc.wait(timeout=20)
+                    self.assertTrue((folder / "merge-setup.log.slow-reader").exists(), "merge setup missed the slow reader")
+                    self.assertEqual((folder / "merge-check.log.slow-reader").exists(), setup_rc == 0,
+                                     "only a successful setup starts the merge check's slow reader")
                     self.assertEqual((folder / "merge-setup.log").read_bytes(), self.out + self.err)
                     self.report(folder)
                     self.assertEqual((folder / "merge-check.exit").exists(), setup_rc == 0)

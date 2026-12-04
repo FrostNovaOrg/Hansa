@@ -491,6 +491,20 @@ class ProviderTest(DeskCase):
                 with self.subTest(kind=kind, persistent=persistent):
                     self.unrecordable_start(kind, False, persistent)
 
+    def test_a_follow_up_with_unrecordable_rows_starts_fresh_before_its_pid_record_fails(self):
+        self.unrecordable_start("follow-up", False, False)
+
+    def test_a_worker_can_launch_without_its_git_snapshot_before_its_pid_write_fails(self):
+        from hansa import run_worktrees
+        self.unrecordable_start("worker", False, False,
+                                also_refuse=(run_worktrees, "write_json", run_worktrees.GIT_AT_START))
+
+    def test_a_stopped_check_publishes_its_log_after_its_pid_and_log_writes_fail(self):
+        from hansa import run_records
+        tid = self.unrecordable_start("check", False, False, also_refuse=(run_records, "write_bytes", "check.log"))
+        self.assertFalse((self.desk.state_dir / "runs" / tid / "check.log").exists())
+        self.assertEqual((self.desk.tasks_dir / tid / "check.log").read_text(), "check output before the pid was saved\n")
+
     def test_a_failed_recovery_record_stops_each_process_group_and_never_restarts_it(self):
         for kind in ("worker", "verification", "check", "merge check", "release", "release fixed"):
             for persistent in (False, True):
