@@ -1858,16 +1858,26 @@ def _watch_change(desk: Desk, rid, fields: dict) -> dict | None:
     return change(desk, rid, lambda r: {"watch_run": {**r["watch_run"], **fields}} if watch_open(r) else None)
 
 
-def _start_watch(desk: Desk, r: dict) -> subprocess.Popen:
+def _start_watch(desk: Desk, r: dict) -> subprocess.Popen | None:
     """Each watch owns the release's checkout, so a moving base and later releases cannot change its files."""
     rid = r["id"]
     token = f"hansa-release-watch-{rid}-{uuid.uuid4().hex[:8]}"
-    change(desk, rid, lambda x: {"watch_run": {"state": "starting", "launch": token, "started": now()}})
+    started = change(desk, rid, lambda x: {"watch_run": {"state": "starting", "launch": token, "started": now()}}
+                     if watch_open(x) and not (x.get("watch_run") or {}).get("stop_asked") else None)
+    if not started:
+        return None
     path = checkout_dir(desk, rid)
     if not (path / ".git").is_file():
         drop_checkout(desk, rid, r.get("repo"))  # a crash may have left worktree creation unfinished
         path.parent.mkdir(parents=True, exist_ok=True)
         git("worktree", "add", "--detach", str(path), r["commit"], cwd=r["repo"])
+    # Recheck stop_asked after git worktree add so a concurrent stop_release prevents spawning the watch.
+    cur = get(desk, rid)
+    if not cur or not watch_open(cur) or (cur.get("watch_run") or {}).get("stop_asked"):
+        if cur and (cur.get("watch_run") or {}).get("stop_asked") and not (cur.get("watch_run") or {}).get("termed"):
+            _watch_change(desk, rid, {"termed": now()})
+        _finish_watch(desk, rid)
+        return None
     d = log_dir(desk)
     (d / f"{rid}.watch.exit").unlink(missing_ok=True)
     with open(d / f"{rid}.watch.log", "wb") as out:
@@ -1890,6 +1900,11 @@ def _finish_watch(desk: Desk, rid, problem: str = "") -> None:
     except (OSError, ValueError):
         code = None
     with desk.lock():
+        # Re-read under desk.lock() after stop_recorded so a concurrent stop_release is never dropped.
+        r = get(desk, rid)
+        if not r or not watch_open(r):
+            return
+        w = r["watch_run"]
         log = d / f"{rid}.watch.log"
         text = desk.redact(log.read_text(encoding="utf-8", errors="replace")) if log.exists() else ""
         if log.exists():
@@ -1945,7 +1960,9 @@ def _watch_tick(desk: Desk, rs, procs: dict, starting: bool, pending: dict) -> N
                     change(desk, rid, lambda x: {"watch_run": {"state": "waiting"}})
                 if starting:
                     try:
-                        procs[rid] = _start_watch(desk, r)
+                        started_proc = _start_watch(desk, r)
+                        if started_proc is not None:
+                            procs[rid] = started_proc
                     except Exception as e:  # noqa: BLE001 - a watch failure must not hold later releases
                         _finish_watch(desk, rid, f"watch could not start: {e}")
                 continue

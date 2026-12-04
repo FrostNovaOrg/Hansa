@@ -468,10 +468,13 @@ class ACPProcessDriver:
             self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
             client = _HansaACPClient(self)
             self._conn = connect_to_agent(client, self._proc.stdin, self._proc.stdout)
-            init_resp = await self._conn.initialize(
-                protocol_version=PROTOCOL_VERSION,
-                client_capabilities=ClientCapabilities(),
-                client_info=Implementation(name=self.client_name, version=HANSA_VERSION),
+            init_resp = await asyncio.wait_for(
+                self._conn.initialize(
+                    protocol_version=PROTOCOL_VERSION,
+                    client_capabilities=ClientCapabilities(),
+                    client_info=Implementation(name=self.client_name, version=HANSA_VERSION),
+                ),
+                timeout=30.0,
             )
             self.initialized = True
         except BaseException:
@@ -529,11 +532,14 @@ class ACPProcessDriver:
         if system_prompt_append:
             extra_meta["antigravity"] = {"systemPrompt": {"append": system_prompt_append}}
 
-        resp = await self._conn.new_session(
-            cwd=str(cwd or self.cwd),
-            additional_directories=additional_directories or None,
-            mcp_servers=mcp_objs,
-            **extra_meta,
+        resp = await asyncio.wait_for(
+            self._conn.new_session(
+                cwd=str(cwd or self.cwd),
+                additional_directories=additional_directories or None,
+                mcp_servers=mcp_objs,
+                **extra_meta,
+            ),
+            timeout=30.0,
         )
         dumped = _to_plain_dict(resp)
         self.session_id = str(dumped.get("sessionId") or "")

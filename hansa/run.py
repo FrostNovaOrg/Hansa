@@ -560,7 +560,9 @@ class Dispatcher:
                         continue
                     mc = self.desk.meta(tid).get("merge_check") or {}
                     save_stopped(self.pending_stops, ("merge", tid), mc,
-                                 lambda fields: desk.update(tid, merge_check={**mc, **fields}))
+                                 lambda fields, _tid=tid: desk.change(
+                                     _tid, lambda x: {"merge_check": {**(x.get("merge_check") or {}), **fields}}
+                                     if x["state"] == "merging" else None))
                     finish_merge_check(desk, tid)
                     del self.merge_procs[tid]
         for m in self.tasks():
@@ -585,8 +587,11 @@ class Dispatcher:
                 if found and mc.get("phase") == "starting":  # an earlier server stopped right after starting it
                     try:
                         with recording_start(desk, key, found):
-                            desk.update(m["id"], merge_check={**mc, "phase": "running", "pid": found, "pid_start": proc_start(found),
-                                                              "lookup_failing_since": None})
+                            p_start = proc_start(found)
+                            desk.change(m["id"], lambda x: {"merge_check": {
+                                **(x.get("merge_check") or {}), "phase": "running", "pid": found,
+                                "pid_start": p_start, "lookup_failing_since": None}}
+                                if x["state"] == "merging" else None)
                     except Exception as e:
                         merge_not_started(desk, m["id"], e)
                 elif not found and not alive(mc.get("pid"), mc.get("pid_start", "")):
@@ -598,7 +603,9 @@ class Dispatcher:
                                     if x["state"] == "merging" else None)
                     else:
                         save_stopped(self.pending_stops, ("merge", m["id"]), mc,
-                                     lambda fields: desk.update(m["id"], merge_check={**mc, **fields}))
+                                     lambda fields, _tid=m["id"]: desk.change(
+                                         _tid, lambda x: {"merge_check": {**(x.get("merge_check") or {}), **fields}}
+                                         if x["state"] == "merging" else None))
                         finish_merge_check(desk, m["id"])
         for m in self.tasks():
             with serve_step():
@@ -612,7 +619,9 @@ class Dispatcher:
                         continue
                     try:
                         save_stopped(self.pending_stops, ("merge", m["id"]), mc,
-                                     lambda fields: desk.update(m["id"], merge_check={**mc, **fields}), {"timed_out": True})
+                                     lambda fields, _tid=m["id"]: desk.change(
+                                         _tid, lambda x: {"merge_check": {**(x.get("merge_check") or {}), **fields}}
+                                         if x["state"] == "merging" else None), {"timed_out": True})
                     finally:
                         stop(mc.get("pid"), mc.get("pid_start", ""), proc)
                 elif (mc.get("cancel") or mc.get("batch_cancel")) and run_running(mc, self.merge_procs.get(m["id"])):
@@ -1133,9 +1142,12 @@ def record_serve_session(desk: Desk) -> list:
 
 
 def serve_session_text(names) -> str:
-    return (f"hansa serve was started inside a Claude Code session; it took that session's {', '.join(names)} out of "
+    is_ag = bool(names) and all(k.startswith("ANTIGRAVITY_") or k == "HANSA_COORDINATOR_PID" for k in names)
+    who = "an Antigravity session" if is_ag else "a Claude Code session"
+    opener = "Antigravity" if is_ag else "Claude Code"
+    return (f"hansa serve was started inside {who}; it took that session's {', '.join(names)} out of "
             "its environment, so nothing it starts gets them. Better start it from a plain shell (a terminal or tmux "
-            "of your own, not one Claude Code opened)")
+            f"of your own, not one {opener} opened)")
 
 
 def serve_session(desk: Desk, st: dict = None) -> str:

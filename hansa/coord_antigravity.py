@@ -127,6 +127,20 @@ def policy_path(desk: Desk) -> Path:
     return desk.state_dir / POLICY_FILE
 
 
+def policy_load_problem(desk: Desk) -> str:
+    """Return a diagnostic message if .hansa/antigravity-coordinator.json exists but is malformed JSON or not a dict."""
+    p = policy_path(desk)
+    if not p.exists():
+        return ""
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"cannot parse {p.name}: {exc}"
+    if not isinstance(raw, dict):
+        return f"{p.name} must contain a JSON object"
+    return ""
+
+
 def load_policy(desk: Desk) -> dict[str, Any]:
     """Load principal-owned Antigravity coordinator policy merged over DEFAULT_POLICY."""
     raw = read_json(policy_path(desk), {})

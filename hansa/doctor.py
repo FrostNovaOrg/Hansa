@@ -336,7 +336,10 @@ def check(lang=None, *, desk=None, antigravity=False):
             found = f"{output} ({ag_bin})" if ok else f"{ag_bin}: {error}"
             row("Antigravity (agy)", "ok" if ok else "fails", found, ag_need, ag_fix)
 
-        req_fix = "pip install -r requirements-antigravity.txt"
+        req_fix = tr(
+            "uv venv --python 3.13 .venv && .venv/bin/pip install -r requirements-antigravity.txt",
+            "在仓库目录下创建 Python 3.10–3.15 虚拟环境：uv venv --python 3.13 .venv && .venv/bin/pip install -r requirements-antigravity.txt",
+        )
         acp_ok = acp_host.acp_available()
         row("Antigravity ACP SDK",
             "ok" if acp_ok else "fails",
@@ -354,23 +357,30 @@ def check(lang=None, *, desk=None, antigravity=False):
             req_fix)
 
         if desk is not None:
-            pol = coord_antigravity.load_policy(desk)
-            probs = coord_antigravity.validate_policy(pol)
-            ctx = pol.get("context") or {}
-            aa = pol.get("auto_approve") or {}
-            if probs:
-                row("Antigravity policy", "fails", "; ".join(probs),
+            load_err = coord_antigravity.policy_load_problem(desk)
+            if load_err:
+                row("Antigravity policy", "fails", load_err,
                     tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"),
                     tr(f"Fix {coord_antigravity.policy_path(desk)}", f"请修正 {coord_antigravity.policy_path(desk)}"))
             else:
-                summary = (
-                    f"backend={aa.get('backend', 'agy_acp')}, "
-                    f"ctx={int(ctx.get('idle_compact_tokens', 320_000)) // 1000}k/"
-                    f"{int(ctx.get('working_compact_tokens', 380_000)) // 1000}k/"
-                    f"{int(ctx.get('hard_rotate_tokens', 440_000)) // 1000}k"
-                )
-                row("Antigravity policy", "ok", summary,
-                    tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"))
+                pol = coord_antigravity.load_policy(desk)
+                probs = coord_antigravity.validate_policy(pol)
+                ctx = pol.get("context") if isinstance(pol.get("context"), dict) else {}
+                aa = pol.get("auto_approve") if isinstance(pol.get("auto_approve"), dict) else {}
+                if probs:
+                    row("Antigravity policy", "fails", "; ".join(probs),
+                        tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"),
+                        tr(f"Fix {coord_antigravity.policy_path(desk)}", f"请修正 {coord_antigravity.policy_path(desk)}"))
+                else:
+                    idle_k = int(ctx.get("idle_compact_tokens") if ctx.get("idle_compact_tokens") is not None else 320_000) // 1000
+                    work_k = int(ctx.get("working_compact_tokens") if ctx.get("working_compact_tokens") is not None else 380_000) // 1000
+                    rot_k = int(ctx.get("hard_rotate_tokens") if ctx.get("hard_rotate_tokens") is not None else 440_000) // 1000
+                    summary = tr(
+                        f"backend={aa.get('backend', 'agy_acp')}, ctx={idle_k}k/{work_k}k/{rot_k}k",
+                        f"分类器后端={aa.get('backend', 'agy_acp')}，上下文阈值={idle_k}k/{work_k}k/{rot_k}k",
+                    )
+                    row("Antigravity policy", "ok", summary,
+                        tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"))
 
     # Keep installation order stable for both people and agents.
     order = [

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.parse
@@ -367,6 +368,16 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
     class Page(http.server.BaseHTTPRequestHandler):
         server_version = "hansa"
         protocol_version = "HTTP/1.1"
+        timeout = 30.0
+
+        def setup(self):
+            saved = self.timeout
+            if not hasattr(self.request, "settimeout"):
+                self.timeout = None
+            try:
+                super().setup()
+            finally:
+                self.timeout = saved
 
         def log_message(self, *args):
             pass
@@ -640,15 +651,23 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 return self._send(200, views.status(desk), conditional=True)
             if url.path == "/api/antigravity-status":
                 from . import coord_antigravity
+                from .run_processes import alive
                 live = read_json(desk.state_dir / "coordinator-status.json", None)
+                live_ok = False
+                if isinstance(live, dict):
+                    pid = live.get("pid")
+                    upd = live.get("updated_at")
+                    fresh = not isinstance(upd, (int, float)) or (time.time() - float(upd)) <= 120.0
+                    live_ok = isinstance(pid, int) and pid > 0 and alive(pid, "") and fresh
                 pol = coord_antigravity.load_policy(desk)
+                aa = pol.get("auto_approve") if isinstance(pol.get("auto_approve"), dict) else {}
                 return self._send(200, {
-                    "running": isinstance(live, dict),
-                    "status": live if isinstance(live, dict) else {},
+                    "running": live_ok,
+                    "status": live if live_ok else {},
                     "auto_approve": {
-                        "enabled": bool((pol.get("auto_approve") or {}).get("enabled", True)),
-                        "backend": str((pol.get("auto_approve") or {}).get("backend", "agy_acp")),
-                        "two_stage": bool((pol.get("auto_approve") or {}).get("two_stage", True)),
+                        "enabled": bool(aa.get("enabled", True)),
+                        "backend": str(aa.get("backend", "agy_acp")),
+                        "two_stage": bool(aa.get("two_stage", True)),
                     },
                 })
             if url.path == "/api/desks":
@@ -752,7 +771,21 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 if path.startswith("/d/"):
                     return self._desk_request(urllib.parse.urlsplit(self.path))
                 try:
-                    data = self.rfile.read(int(self._content_length())) or b"{}"
+                    size_str = self._content_length()
+                    if len(size_str) > len(str(sys.maxsize)):
+                        return self._refuse_length()
+                    length = int(size_str)
+                    if length > sys.maxsize:
+                        return self._refuse_length()
+                    if length > FORWARD_BODY_LIMIT:
+                        self.close_connection = True
+                        return self._send(413, {"ok": False, "code": "too_large", "problems": ["request body too large"]})
+                    if length > 0:
+                        data = self.rfile.read(length)
+                        if len(data) != length:
+                            return self._refuse_length()
+                    else:
+                        data = b"{}"
                 except (OverflowError, ValueError):
                     return self._refuse_length()
                 try:

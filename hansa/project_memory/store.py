@@ -515,14 +515,18 @@ def search_memory(
     episodes: List[Dict[str, Any]] = []
     db_path = project.memory_dir / "search.sqlite"
     if db_path.is_file():
-        conn = _open_db(project)
+        # Open read-only without running WAL/DDL writes outside _project_lock() (P2-8).
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
             seen_ids = set()
             if not q or q == "*":
-                rows = conn.execute(
-                    "SELECT id, ts, summary, files, ops_json FROM episodes ORDER BY ts DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+                try:
+                    rows = conn.execute(
+                        "SELECT id, ts, summary, files, ops_json FROM episodes ORDER BY ts DESC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
                 for row in rows:
                     seen_ids.add(row[0])
                     episodes.append(_row_to_episode(row))

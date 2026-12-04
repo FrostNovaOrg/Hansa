@@ -40,7 +40,7 @@ from ..coord_antigravity import (
     split_antigravity_model_spec,
 )
 from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json, write_json
-from ..project_memory import build_pre_compact_prompt, set_turn_origin
+from ..project_memory import build_pre_compact_prompt, mark_pre_compact_flushed, set_turn_origin
 from .helper_broker import HelperBroker
 from .hook_rpc import HookRPCServer
 from .inbox_bridge import InboxBridge, InboxMessage
@@ -642,11 +642,17 @@ class AntigravityCoordinatorHost:
         if self.driver is None or not self.driver.session_id:
             return False
         min_score = float(self.policy.get("memory", {}).get("min_pre_compact_score", 1.0))
-        prompt = build_pre_compact_prompt(str(self.desk.root), self.driver.session_id, min_score=min_score)
+        prompt = build_pre_compact_prompt(
+            str(self.desk.root),
+            self.driver.session_id,
+            min_score=min_score,
+            reset_state=False,
+        )
         if not prompt:
             return False
         await self._emit({"type": "system_log", "text": "hansa: flushing project-memory before compaction/clear..."})
         await self.driver.prompt(prompt, origin="system", **self._watchdog_kwargs())
+        mark_pre_compact_flushed(self.driver.session_id)
         return True
 
     async def _compact_only_unlocked(self) -> dict[str, Any]:
@@ -724,18 +730,25 @@ class AntigravityCoordinatorHost:
         async with self._turn_lock:
             return await self._compact_unlocked()
 
-    def _hansa_status_snippet(self) -> str:
+    async def _hansa_status_snippet(self) -> str:
+        proc: asyncio.subprocess.Process | None = None
         try:
             hansa_bin = Path(__file__).resolve().parent.parent.parent / "bin" / "hansa"
-            r = subprocess.run(
-                [str(hansa_bin), "--desk", str(self.desk.root), "status"],
-                capture_output=True,
-                text=True,
-                timeout=10,
+            proc = await asyncio.create_subprocess_exec(
+                str(hansa_bin), "--desk", str(self.desk.root), "status",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
                 env=self.env,
             )
-            return (r.stdout or "").strip()[:4000]
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+            return stdout.decode("utf-8", errors="replace").strip()[:4000]
         except Exception:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
             return ""
 
     async def _clear_session_unlocked(self, *, skip_memory_flush: bool = False) -> None:
@@ -756,7 +769,7 @@ class AntigravityCoordinatorHost:
             plugin.record_clear(self.desk)
         except Exception:
             pass
-        snippet = self._hansa_status_snippet()
+        snippet = await self._hansa_status_snippet()
         if snippet:
             await self.driver.prompt(
                 f"[hansa] Fresh session after clear. Current desk status:\n\n{snippet}\n\nAcknowledge briefly and await instructions.",

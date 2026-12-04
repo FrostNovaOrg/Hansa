@@ -149,6 +149,67 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(env["HOME"], str(ag_home))
         self.assertEqual(env["PROJECT_MEMORY_HOME"], str((host_home / ".agent-memory").resolve()))
 
+    def test_doctor_fails_on_corrupt_policy_json_and_handles_null_thresholds(self) -> None:
+        """P2-7: Corrupt policy JSON must fail doctor; null context thresholds must not raise TypeError."""
+        from hansa import acp_host, doctor
+
+        ag_bin = self.tmp / "fake-agy-p27"
+        ag_bin.write_text("#!/bin/sh\necho 1.5.24\n", encoding="utf-8")
+        ag_bin.chmod(0o755)
+        ag_home = self.tmp / "ag-home-p27"
+        ag_home.mkdir()
+        s = self.desk.settings()
+        s["providers"]["ag"] = {
+            "kind": "antigravity",
+            "model": "gemini-4-neon",
+            "effort": "high",
+            "antigravity_path": str(ag_bin),
+            "antigravity_home": str(ag_home),
+        }
+        s["coordinator"] = {"provider": "ag", "model": "gemini-4-neon", "effort": "high"}
+        self.assertEqual(self.desk.save_settings(s), [])
+
+        # Corrupt JSON must fail doctor
+        coord_antigravity.policy_path(self.desk).write_text("{bad json", encoding="utf-8")
+        with mock.patch.object(acp_host, "acp_available", return_value=True):
+            res_bad = doctor.check("en", desk=self.desk)
+        by_name = {r["name"]: r for r in res_bad["rows"]}
+        self.assertEqual(by_name["Antigravity policy"]["state"], "fails")
+        self.assertFalse(res_bad["ok"])
+
+        # Explicit null context thresholds must not crash doctor
+        coord_antigravity.policy_path(self.desk).write_text(
+            json.dumps({"context": {"idle_compact_tokens": None, "working_compact_tokens": None, "hard_rotate_tokens": None}}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(acp_host, "acp_available", return_value=True):
+            res_null = doctor.check("zh", desk=self.desk)
+        by_name2 = {r["name"]: r for r in res_null["rows"]}
+        self.assertEqual(by_name2["Antigravity policy"]["state"], "ok")
+        self.assertIn("上下文阈值=", by_name2["Antigravity policy"]["found"])
+
+    def test_sandbox_desk_fence_reallows_git_dir_under_tmp_hansa_prefix(self) -> None:
+        """P2-9: A desk/repo under /tmp/hansa-* must re-allow its git common dir in allowRead."""
+        import subprocess
+        from hansa import run_sandbox
+
+        base = Path(tempfile.mkdtemp(prefix="hansa-fence-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(base, ignore_errors=True))
+        repo = base / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+        (repo / "f.txt").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        wt = base / "wt"
+        subprocess.run(["git", "worktree", "add", "-q", "--detach", str(wt), "HEAD"], cwd=repo, check=True)
+        deny_r, allow_r = run_sandbox.desk_fence(self.desk, wt, [], [])
+        self.assertTrue(any(p.endswith("hansa-*") for p in deny_r))
+        common, _ = run_sandbox.git_folders(wt)
+        self.assertTrue(any(os.path.realpath(a) == os.path.realpath(str(common)) for a in allow_r))
+
     def test_cross_account_root_refused(self) -> None:
         with mock.patch.object(coord_antigravity.account, "desk_account", return_value="alice"):
             with self.assertRaises(SystemExit) as ctx:

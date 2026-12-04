@@ -1135,8 +1135,8 @@ Blank rest minutes use 30; blank coordinator-alert minutes and compaction
 thresholds also use their defaults, shown beside each field. A price's input and
 output rates have no default and must be filled in. Mailbox allow-list lines
 are trimmed at both ends; whitespace inside an entry is still refused.
-Saving an idle compaction threshold at or above the working threshold succeeds
-with a warning that compaction will not happen when idle.
+Saving an idle compaction threshold at or above the working threshold is refused
+(a pair saved before this rule still loads, and other changes still save beside it).
 Lanes starts with Dispatch control, above the read-only concurrency and disk floor.
 It shows whether dispatch is on or paused, including the pause reason. Pause sends
 the optional reason immediately; Resume also takes effect immediately. These
@@ -2154,9 +2154,10 @@ until `hansa status` shows nothing running, and quit the coordinator's session. 
 with `x` in `hansa menu`, Ctrl-C, or `kill PID`.
 
 Copy the desk with `cp -a` or `tar -p`: `secrets/` must stay mode 0700, its files 0600, and hansa does not repair them.
-Copy everything (settings, `tasks/`, `events.jsonl`, `asks.json`, `notes/`, `lanes/`, `PAUSED`, `.claude/`) except
+Copy everything (settings, `tasks/`, `events.jsonl`, `asks.json`, `notes/`, `lanes/`, `PAUSED`, `.claude/`, `.agents/`) except
 `worktrees/`, which hansa remakes, and `.hansa/`. From `.hansa/` keep `releases.json`, `releases/`, `attachments/`,
-`alerts.json`, `providers.json`, `settings-history.jsonl`, `intent/` and `claude-*/`; hansa rebuilds the rest.
+`alerts.json`, `providers.json`, `settings-history.jsonl`, `intent/`, `claude-*/`, `antigravity-coordinator.json`,
+`antigravity-sessions.json`, and `helper-usage.jsonl`; hansa rebuilds the rest.
 The [intent records](tasks.md#goals-and-product-decisions) keep goals and decisions,
 including their reasons, replacements and outcomes.
 

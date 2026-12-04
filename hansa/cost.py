@@ -141,8 +141,10 @@ def coordinator_dirs(desk: Desk) -> list:
         p = provider_entry(s, name)
         if p.get("kind") == "compatible":
             home = desk.state_dir / f"claude-{name}"
-        else:
+        elif p.get("kind") == "subscription":
             home = Path(p.get("config_dir") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        else:
+            continue
         homes.setdefault(str(home), name)
     for home in sorted(desk.state_dir.glob("claude-*")) if desk.state_dir.is_dir() else []:
         homes.setdefault(str(home), home.name[len("claude-"):])  # a provider the principal has since removed
@@ -468,7 +470,7 @@ def turns(desk: Desk, days: int = 7, since: float | None = None) -> dict:
 
 def unassigned(r: dict) -> str:
     """The row, in the lane and task views, for usage that belongs to no lane or task, so that the rows add up."""
-    return "(coordinator)" if r["seat"] == "coordinator" or r["seat"].startswith("helper") else "(none)"
+    return "(coordinator)" if r["seat"] in ("coordinator", "classifier") or r["seat"].startswith("helper") else "(none)"
 
 
 def work_buckets(tasks: list, since: float, now: float, days: int | None) -> dict:
@@ -587,6 +589,24 @@ def grouped(rows: list, key: str) -> dict:
     return dict(sorted(agg.items()))
 
 
+def _safe_int(val, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
 def antigravity_rows(desk: Desk, since: float) -> list:
     """Cost rows for Antigravity ACP coordinator transcripts, pseudo-subagent helpers, and HTTP classifier."""
     prices = desk.settings()["prices"]
@@ -594,11 +614,15 @@ def antigravity_rows(desk: Desk, since: float) -> list:
 
     # 1. Antigravity coordinator transcripts recorded in .hansa/antigravity-sessions.json
     sessions = read_json(desk.state_dir / "antigravity-sessions.json", [])
+    seen_sids: set[str] = set()
     if isinstance(sessions, list):
         for entry in sessions:
             if not isinstance(entry, dict) or not entry.get("id"):
                 continue
             sid = str(entry["id"])
+            if sid in seen_sids:
+                continue
+            seen_sids.add(sid)
             home = Path(str(entry.get("home") or os.path.expanduser("~")))
             prov = str(entry.get("provider") or "antigravity")
             tpath = home / ".gemini" / "antigravity-cli" / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
@@ -606,17 +630,18 @@ def antigravity_rows(desk: Desk, since: float) -> list:
                 continue
             try:
                 for rec in records(tpath):
-                    if str(rec.get("type") or "").upper() != "PLANNER_RESPONSE":
+                    if not isinstance(rec, dict) or str(rec.get("type") or "").upper() != "PLANNER_RESPONSE":
                         continue
                     ts = _ts(rec.get("created_at") or rec.get("timestamp"))
                     if ts < since:
                         continue
                     model = str(rec.get("model") or entry.get("model") or "?")
+                    think_tok = _safe_int(rec.get("thought_tokens") if rec.get("thought_tokens") is not None else rec.get("thinking_tokens"))
                     u = {
-                        "in": int(rec.get("input_tokens") or 0),
-                        "out": int(rec.get("output_tokens") or 0) + int(rec.get("thought_tokens") or 0),
-                        "cache_read": int(rec.get("cache_read_tokens") or 0),
-                        "cache_write": int(rec.get("cache_write_tokens") or 0),
+                        "in": _safe_int(rec.get("input_tokens")),
+                        "out": _safe_int(rec.get("output_tokens")) + think_tok,
+                        "cache_read": _safe_int(rec.get("cache_read_tokens")),
+                        "cache_write": _safe_int(rec.get("cache_write_tokens")),
                     }
                     usd, source, _ = pricing(model, u, prices)
                     row = per[(_day(ts), "coordinator", model, prov)]
@@ -634,20 +659,22 @@ def antigravity_rows(desk: Desk, since: float) -> list:
         co_prov = desk.settings().get("coordinator", {}).get("provider", "antigravity")
         try:
             for rec in records(helper_log):
-                ts = float(rec.get("ts") or 0.0)
+                if not isinstance(rec, dict):
+                    continue
+                ts = _safe_float(rec.get("ts"))
                 if ts < since:
                     continue
                 seat = str(rec.get("seat") or f"helper:{rec.get('role') or 'helper'}")
                 model = str(rec.get("model") or "?")
                 u = rec.get("usage") if isinstance(rec.get("usage"), dict) else {}
-                norm_u = {k: int(u.get(k) or 0) for k in TOKEN_FIELDS}
+                norm_u = {k: _safe_int(u.get(k)) for k in TOKEN_FIELDS}
                 usd, source, _ = pricing(model, norm_u, prices)
                 row = per[(_day(ts), seat, model, co_prov)]
                 for k in TOKEN_FIELDS:
                     row[k] += norm_u[k]
                 row["usd"] += usd or 0.0
                 row["priced_by"] = source
-                row["turns"] += int(rec.get("turns") or 0)
+                row["turns"] += _safe_int(rec.get("turns"))
                 row["runs"] += 1
         except OSError:
             pass
@@ -657,7 +684,9 @@ def antigravity_rows(desk: Desk, since: float) -> list:
     if audit_log.is_file():
         try:
             for rec in records(audit_log):
-                cost_usd = float(rec.get("cost_usd") or 0.0)
+                if not isinstance(rec, dict):
+                    continue
+                cost_usd = _safe_float(rec.get("cost_usd"))
                 if cost_usd <= 0.0:
                     continue
                 ts = _ts(rec.get("timestamp"))
@@ -690,12 +719,14 @@ def report(desk: Desk, days: int | None = 7, since: float | None = None) -> dict
     chart = work_buckets(tasks, since, now, period["days"])
     # the coordinator's records too since the desk began: one read of them, about 3 s for 500 MB of a weeks-long session
     got = scan(desk, since)
-    rows = worker_rows(desk, since, tasks=tasks) + got["rows"] + antigravity_rows(desk, since)
+    ag_rows = antigravity_rows(desk, since)
+    rows = worker_rows(desk, since, tasks=tasks) + got["rows"] + ag_rows
     by = {key: grouped(rows, key) for key in ("day", "seat", "lane", "task", "goal", "model", "provider")}
     total_usd = sum(r["usd"] for r in rows if r["usd"] is not None)
+    ag_turns = sum(r["turns"] for r in ag_rows if r["seat"] == "coordinator")
     work = {**work_history(tasks, release.releases(desk), since, chart),
             # the coordinator's turns with a step in the window, and the time each worked, first step to last
-            "coordinator_turns": len(got["turns"]),
+            "coordinator_turns": len(got["turns"]) + ag_turns,
             "coordinator_hours": sum(t["last"] - t["first"] for t in got["turns"]) / 3600}
     # what the period's value, the total shown, comes to per task merged in it; no merge: no figure
     work["usd_per_merged"] = round(total_usd / work["merged"], 6) if work["merged"] else None

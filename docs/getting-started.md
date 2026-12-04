@@ -125,8 +125,8 @@ Start the server and `hansa web` from a plain shell: `hansa web` refuses
 to expose the token in Claude Code sessions.
 
 In **Settings → Providers**, add endpoints, default models and effort; use
-**Save settings** and the separate **Save key** button. In **Coordinator**, select
-its provider and model before starting it, or restart it after saving.
+**Save settings** and the separate **Save key** button. In **Coordinator**, set
+provider, model and effort (applies next turn; Antigravity supports `/model`).
 In **Prices**, set USD per million tokens. New settings apply to new runs;
 price changes recalculate past costs. `hansa ping`, or the page's check
 button, tests all providers with a tiny request.

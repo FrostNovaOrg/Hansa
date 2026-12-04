@@ -135,13 +135,20 @@ def _private_lock(listed: Path):
 
 
 def write_private(listed: Path, entries) -> None:
-    """The account's list of desks, written 0600 whatever its mode was (write_json keeps the mode it finds)."""
+    """The account's list of desks, written atomically with mode 0600 (never leaving a 0-byte file)."""
     if listed.is_symlink():
-        listed.unlink()  # write_json would replace the link itself, with the mode of a new file
-    os.close(os.open(listed, os.O_WRONLY | os.O_CREAT, 0o600))
-    if stat.S_IMODE(listed.stat().st_mode) & 0o077:
-        os.chmod(listed, 0o600)
+        listed.unlink()
+    try:
+        if stat.S_IMODE(listed.stat().st_mode) & 0o077:
+            os.chmod(listed, 0o600)
+    except FileNotFoundError:
+        pass
     write_json(listed, entries)
+    try:
+        if stat.S_IMODE(listed.stat().st_mode) & 0o077:
+            os.chmod(listed, 0o600)
+    except OSError:
+        pass
 
 
 def list_desk(desk: Desk, at=None) -> str:

@@ -2570,7 +2570,15 @@ def cmd_menu(a):
 
 def cmd_doctor(a):
     from . import doctor
-    desk = Desk.find(a.desk) if getattr(a, "desk", None) else None
+    if getattr(a, "desk", None):
+        desk = Desk.find(a.desk)
+    elif getattr(a, "antigravity", False):
+        try:
+            desk = Desk.find(None)
+        except SystemExit:
+            desk = None
+    else:
+        desk = None
     result = doctor.check(a.lang, desk=desk, antigravity=bool(getattr(a, "antigravity", False)))
     print(json.dumps(result, ensure_ascii=False) if a.json else doctor.text(result, a.lang))
     if not result["ok"]:
@@ -2586,12 +2594,16 @@ def cmd_web(a):
     if os.environ.get("HANSA_ROLE") or os.environ.get("HANSA_TASK"):
         raise SystemExit("hansa: the web page is for the principal; agents use the other commands")
     desk = Desk.find(a.desk)
-    if session_vars():  # an ordinary Claude Code session, or the shell of its ! prefix: the address would be in its context
+    if session_vars():  # an ordinary Claude Code or Antigravity session: the address would be in its context
+        sv = session_vars()
+        is_ag = all(k.startswith("ANTIGRAVITY_") or k == "HANSA_COORDINATOR_PID" for k in sv)
+        who = "an Antigravity session" if is_ag else "a Claude Code session"
+        starter = "Antigravity" if is_ag else "Claude Code"
         port, me = a.port or web_port(desk), Path(__file__).resolve().parent.parent / "bin" / "hansa"
         raise SystemExit(f"hansa: hansa web prints the page's address with its token, which approves releases, and it "
-                         f"runs inside a Claude Code session here ({', '.join(session_vars())} set), whose context would "
+                         f"runs inside {who} here ({', '.join(sv)} set), whose context would "
                          f"keep it; nothing was printed. The principal opens the page from a terminal of their own, "
-                         f"not one Claude Code started: from their computer, ssh -L {port}:127.0.0.1:{port} HOST "
+                         f"not one {starter} started: from their computer, ssh -L {port}:127.0.0.1:{port} HOST "
                          f"{shlex.quote(str(me))} --desk {shlex.quote(str(desk.root))} web; on this machine, hansa web. "
                          + see_more("session-identity"))
     # The key goes after #: a browser sends the fragment to no server, so no proxy on the way records it.
@@ -2662,6 +2674,19 @@ def cmd_coordinator(a):
     # Route 2A: Antigravity ACP coordinator (TUI-first Python ACP Host + Auto-Approval + Helper Broker)
     if plan.get("coordinator_kind") == "antigravity":
         coord_antigravity.assert_not_cross_account_root(desk)
+        opts = _parse_antigravity_coordinator_args(rest)
+        if opts["help"]:
+            print(
+                "usage: hansa [--desk DIR] coordinator [--plain] [--clear-daily HH-HH] "
+                "[--model MODEL] [--effort LEVEL] [-p PROMPT]\n\n"
+                "Antigravity ACP coordinator seat (Route 2A). Interactive mode opens the terminal TUI "
+                "(or --plain ANSI CLI); -p/--print runs a single headless turn."
+            )
+            raise SystemExit(0)
+        if opts["version"]:
+            print(f"hansa {build()} (antigravity ACP coordinator)")
+            raise SystemExit(0)
+
         import asyncio
         from .acp_host import acp_available
         from .acp_host.runtime import run_one_off
@@ -2670,33 +2695,21 @@ def cmd_coordinator(a):
         if not acp_available():
             raise SystemExit(
                 "hansa: Antigravity coordinator requires the `agent-client-protocol` Python package "
-                "(install with: pip install agent-client-protocol textual)"
+                "(create a Python 3.10-3.15 .venv and run: .venv/bin/pip install -r requirements-antigravity.txt)"
             )
-        plain = "--plain" in rest
-        filtered = [x for x in rest if x != "--plain"]
-        if not talk:
-            # Extract prompt after -p / --print
-            prompt_parts: list[str] = []
-            skip_next = False
-            for idx, tok in enumerate(filtered):
-                if skip_next:
-                    skip_next = False
-                    continue
-                if tok in ("-p", "--print"):
-                    if idx + 1 < len(filtered) and not filtered[idx + 1].startswith("-"):
-                        prompt_parts.append(filtered[idx + 1])
-                        skip_next = True
-                elif not tok.startswith("-"):
-                    prompt_parts.append(tok)
-            prompt_text = " ".join(prompt_parts).strip() or sys.stdin.read().strip()
+        plain = bool(opts["plain"])
+        eff_model = opts["model"] or str(plan.get("model") or "")
+        eff_effort = opts["effort"] or str(plan.get("effort") or "")
+        if opts["print"]:
+            prompt_text = opts["prompt"].strip() or sys.stdin.read().strip()
             raise SystemExit(
                 asyncio.run(
                     run_one_off(
                         desk,
                         prompt_text,
                         provider_name=str(plan.get("provider") or ""),
-                        model=str(plan.get("model") or ""),
-                        effort=str(plan.get("effort") or ""),
+                        model=eff_model,
+                        effort=eff_effort,
                     )
                 )
             )
@@ -2706,8 +2719,8 @@ def cmd_coordinator(a):
             "loaded": True,
             "clear_daily": clear,
             "provider": str(plan.get("provider") or ""),
-            "model": str(plan.get("model") or ""),
-            "effort": str(plan.get("effort") or ""),
+            "model": eff_model,
+            "effort": eff_effort,
             "page_provider": str(plan.get("provider") or ""),
             "page_model": str(plan.get("model") or ""),
             "page_effort": str(plan.get("effort") or ""),
@@ -2715,7 +2728,14 @@ def cmd_coordinator(a):
         unrecorded = plugin.record(desk, ag_rec)
         if unrecorded:
             print(f"hansa: {unrecorded}", file=sys.stderr)
-        unrecorded = up.record_coordinator(desk, clear, ["--plain"] if plain else [], coordinator_kind="antigravity")
+        rec_words: list[str] = []
+        if plain:
+            rec_words.append("--plain")
+        if opts["model"]:
+            rec_words += ["--model", opts["model"]]
+        if opts["effort"]:
+            rec_words += ["--effort", opts["effort"]]
+        unrecorded = up.record_coordinator(desk, clear, rec_words, coordinator_kind="antigravity")
         if unrecorded:
             print(f"hansa: hansa up will not start this session again after a restart: {unrecorded}; nothing was "
                   "recorded", file=sys.stderr)
@@ -2723,8 +2743,8 @@ def cmd_coordinator(a):
             launch_tui(
                 desk,
                 provider_name=str(plan.get("provider") or ""),
-                model=str(plan.get("model") or ""),
-                effort=str(plan.get("effort") or ""),
+                model=eff_model,
+                effort=eff_effort,
                 clear_daily=clear,
                 plain=plain,
             )
@@ -2916,6 +2936,52 @@ def own_folder_rules(env: dict) -> list:
     return [f"{tool}(//{p.lstrip('/')})" for p in dict.fromkeys(paths) for tool in ("Read", "Edit")]
 
 
+def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
+    """Parse Antigravity coordinator CLI flags cleanly without conflating option values or prompts."""
+    out = {"plain": False, "print": False, "help": False, "version": False, "model": "", "effort": "", "prompt": ""}
+    prompt_parts: list[str] = []
+    i = 0
+    after_sep = False
+    while i < len(rest):
+        tok = rest[i]
+        if after_sep:
+            prompt_parts.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_sep = True
+            i += 1
+            continue
+        if tok == "--plain":
+            out["plain"] = True
+        elif tok in ("-h", "--help"):
+            out["help"] = True
+        elif tok in ("-v", "--version"):
+            out["version"] = True
+        elif tok in ("-p", "--print"):
+            out["print"] = True
+            if i + 1 < len(rest) and rest[i + 1] not in (
+                "--plain", "--model", "--effort", "-h", "--help", "-v", "--version", "--"
+            ) and not rest[i + 1].startswith(("--model=", "--effort=")):
+                prompt_parts.append(rest[i + 1])
+                i += 1
+        elif tok == "--model" and i + 1 < len(rest):
+            out["model"] = rest[i + 1]
+            i += 1
+        elif tok.startswith("--model="):
+            out["model"] = tok.partition("=")[2]
+        elif tok == "--effort" and i + 1 < len(rest):
+            out["effort"] = rest[i + 1]
+            i += 1
+        elif tok.startswith("--effort="):
+            out["effort"] = tok.partition("=")[2]
+        elif not tok.startswith("-"):
+            prompt_parts.append(tok)
+        i += 1
+    out["prompt"] = " ".join(prompt_parts)
+    return out
+
+
 def _clear_daily(rest: list) -> tuple:
     """hansa coordinator's own option among claude's: --clear-daily HH-HH. (window or '', the rest for claude)."""
     out, clear, i = [], None, 0
@@ -2974,6 +3040,11 @@ def coordinator_desk(desk: Desk, by: int, talk: bool = True) -> dict:
     if adapter_kind(p) and not coordinator_adapter_kind(p):  # also refuse a hand-edited file before preparing a session
         raise SystemExit(f"hansa: coordinator provider {co['provider']} is {p['kind']}; the coordinator's session is Claude Code")
     if coordinator_adapter_kind(p):
+        if by == 0 and account.uid() != 0:
+            raise SystemExit(
+                f"hansa: Antigravity coordinator refuses to run as root on {account.name_of(account.uid())}'s desk; "
+                "run as the desk owner instead."
+            )
         coord_antigravity.assert_not_cross_account_root(desk)
         helper_choices(s)
         desk.state_dir.mkdir(mode=0o700, exist_ok=True)

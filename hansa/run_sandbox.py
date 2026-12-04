@@ -1218,17 +1218,28 @@ def is_run_tmp(path: str) -> bool:
                for x in run_tmp_patterns())
 
 
+def _under_run_tmp(path: str) -> bool:
+    """Whether `path` or any ancestor directory matches run_tmp_patterns (e.g., a desk/repo under /tmp/hansa-*)."""
+    cur = Path(path)
+    for cand in (cur, *cur.parents):
+        if is_run_tmp(str(cand)):
+            return True
+    return False
+
+
 def desk_fence(desk: Desk, wt: Path, mine, closed) -> tuple:
     """What keeps a run to its own of the desk and of the runs' temporary folders: (denyRead: the desk in each of
     its spellings (cli.desk_spellings) and every run's temporary folder (run_tmp_patterns); allowRead: the worktree
-    `wt`, its git folders where they are in the desk (a lane's repository inside it), and the run's own temporary
+    `wt`, its git folders where they are in the desk (a lane's repository inside it) or under a path matched by
+    run_tmp_patterns (such as a temporary desk under /tmp/hansa-*), and the run's own temporary
     folders `mine`, on Linux a setup's or check's TMPDIR in .hansa among them (run_tmp)). srt's allowRead wins over
     a denyRead it is in, so the worktree and git's folders are re-allowed only outside what stays closed
     (`closed`, the rest of the run's denyRead); `mine` are made for this run alone."""
     from .cli import desk_spellings
     spellings = full_paths(desk_spellings(desk))
     common, own = git_folders(wt)
-    git = [x for x in dict.fromkeys([common, own]) if any(_above(d, str(x)) for d in spellings)]
+    git = [x for x in dict.fromkeys([common, own])
+           if any(_above(d, str(x)) for d in spellings) or _under_run_tmp(str(x))]
     allow = []
     for x in full_paths([wt, *git]):  # what is in the desk, under each spelling the desk is denied by
         rest = next((x[len(d):] for d in spellings if x == d or x.startswith(d.rstrip("/") + "/")), None)

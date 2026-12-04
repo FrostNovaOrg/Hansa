@@ -1,8 +1,8 @@
 # Antigravity
 
 hansa can run a worker with Google's Antigravity command line (`agy`) instead of Claude Code, through the optional
-[Antigravity adapter](../contrib/antigravity/README.md), whose README holds the details. Only workers and
-verifiers run on it: the coordinator stays Claude Code.
+[Antigravity adapter](../contrib/antigravity/README.md), whose README holds the details. For running the
+**coordinator seat** on Antigravity (`agy acp`), see [Antigravity ACP Coordinator Guide](antigravity-coordinator.md).
 
 > **Give this provider a lane of its own.** On macOS `agy` opens a local port when it starts, so a lane that uses
 > it must have `localhost` on its network list. With `localhost` listed, that lane's commands can reach every
@@ -14,8 +14,9 @@ verifiers run on it: the coordinator stays Claude Code.
 1. Install `agy`. It must be outside the folders workers may not read.
 2. On the page (Settings, Providers), use **Add provider** and choose the kind "Antigravity (Google's agy command
    line)". Fill in its "agy program (full path)", its "Antigravity home (full path)" and, as its model, the `agy` model to run.
-   The home is a folder kept for workers: outside your own `~/.gemini`, the desk and the lanes' repositories
-   (suggested: `~/antigravity-home`). The provider has no address and no key, and cannot be the coordinator's.
+   The home is a folder kept for `agy`: outside your own `~/.gemini`, the desk and the lanes' repositories
+   (suggested: `~/antigravity-home`). The provider has no address and no key; it can run workers/verifiers via the
+   adapter or the coordinator seat via [Antigravity ACP](antigravity-coordinator.md).
    Choosing the kind fills empty fields with what the server finds; review the paths and save to keep them.
 3. Sign in once, in a terminal, with that folder as `agy`'s home: `HOME=<Antigravity home> <agy program>`, and
    sign in when it asks. The page and `hansa explain provider NAME` give the command with your paths. Plain `agy`

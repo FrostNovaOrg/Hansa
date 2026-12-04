@@ -4,10 +4,17 @@ Hansa supports running the **coordinator seat** on **Google Antigravity (`agy ac
 
 ## 1. Prerequisites & Installation
 
-Install the optional Python dependencies into your Hansa virtual environment (Claude-only desks remain zero-dependency):
+Antigravity ACP coordinator requires **Python 3.10–3.15** (`agent-client-protocol>=1.1.0`; Claude-only desks remain zero-dependency). Create a `.venv` inside your Hansa checkout — `bin/hansa` automatically selects `$HERE/.venv/bin/python3` (or `$HANSA_PYTHON`):
 
 ```bash
-pip install -r requirements-antigravity.txt
+uv venv --python 3.13 .venv
+.venv/bin/pip install -r requirements-antigravity.txt
+```
+
+Sign in to Antigravity once before launching. If you use a dedicated `antigravity_home`, run `HOME=<antigravity_home> <agy>` and sign in there (otherwise, if `<antigravity_home>/.gemini` does not exist, the coordinator falls back to the OS account's own `~/.gemini` sign-in):
+
+```bash
+HOME=/path/to/antigravity-home /path/to/agy
 ```
 
 Verify your environment with read-only diagnostics:
@@ -90,10 +97,14 @@ Owned by the principal (`0600`) under `<desk>/.hansa/antigravity-coordinator.jso
     },
     "timeout_ms": 15000,
     "max_context_chars": 60000,
+    "cache_ttl_sec": 900,
     "max_usd_per_day": 0.50,
     "consecutive_denials_stop": 3,
     "window_denials_stop": 10,
-    "window_size": 50
+    "window_size": 50,
+    "always_ask_patterns": [],
+    "allow_command_prefixes": [],
+    "extra_policy": ""
   },
   "helpers": {
     "warm_pool": true,
@@ -128,4 +139,4 @@ Owned by the principal (`0600`) under `<desk>/.hansa/antigravity-coordinator.jso
 - **Host-enforced context budgeting**: `agy acp` ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE`, so Hansa strips it and enforces `idle_compact_tokens` (60s idle), `working_compact_tokens` (immediate between-turn flush + `/compact`), and `hard_rotate_tokens` (fallback `/clear` session rotation only if `/compact` fails or fails to shrink below the threshold; set `0` to disable).
 - **Model-wait stall watchdog**: tracks silent gaps only while waiting for the model (pausing during tool execution, active `hansa_helper` runs, and human permission prompts), tails `transcript.jsonl` read-only for hidden `ERROR_MESSAGE` retries, and retries at most once strictly when `0` tool calls have started in the turn.
 - **Pseudo-subagent isolation**: `hansa_helper` (`scout`, `reviewer`, `operator`) runs in warm `agy acp --process-per-session` workers with `PROJECT_MEMORY_MODE=readonly`, `mcp_servers=[]`, hard read-only enforcement for `scout`/`reviewer`, and inherited coordinator `turn_origin`.
-- **Lean Web monitoring**: `hansa web` exposes read-only `GET /api/antigravity-status` and renders a compact status card on the Status tab when an Antigravity coordinator is active (interactive chat stays in the terminal TUI).
+- **Lean Web monitoring**: `hansa serve` exposes read-only `GET /api/antigravity-status` and the web UI (`hansa web`) renders a compact status card on the Status tab when an Antigravity coordinator is active (interactive chat stays in the terminal TUI).

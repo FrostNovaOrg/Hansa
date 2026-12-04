@@ -125,6 +125,32 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertTrue(resp["result"]["isError"])
         self.assertIn("readonly", resp["result"]["content"][0]["text"])
 
+    def test_pre_compact_deferred_reset_and_untrusted_clears_awaiting_flag(self) -> None:
+        """P2-8: Deferred reset preserves score on flush failure; untrusted turn clears stale awaiting_checkpoint_reply."""
+        from hansa.project_memory import load_runtime_state, mark_pre_compact_flushed
+        from hansa.project_memory.trigger import save_runtime_state
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        record_tool_use("conv-p28", "write_file", {"Path": "notes/plan.md"}, data_root=self.data_root)
+        prompt = build_pre_compact_prompt(
+            str(self.desk_dir), "conv-p28", min_score=1.0, reset_state=False, data_root=self.data_root
+        )
+        self.assertIsNotNone(prompt)
+        # Score is preserved if flush hasn't completed yet
+        self.assertGreaterEqual(load_runtime_state("conv-p28", self.data_root)["score"], 1.0)
+        mark_pre_compact_flushed("conv-p28", data_root=self.data_root)
+        self.assertEqual(load_runtime_state("conv-p28", self.data_root)["score"], 0.0)
+
+        # Untrusted turn clears stale awaiting_checkpoint_reply so next principal turn is not swallowed
+        st = load_runtime_state("conv-p28b", self.data_root)
+        st["awaiting_checkpoint_reply"] = True
+        st["turn_origin"] = "hansa_untrusted"
+        save_runtime_state(st, self.data_root)
+        should, why, after = evaluate_stop(proj, conversation_id="conv-p28b", data_root=self.data_root)
+        self.assertFalse(should)
+        self.assertEqual(why, "untrusted_turn")
+        self.assertFalse(after["awaiting_checkpoint_reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

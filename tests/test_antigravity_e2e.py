@@ -551,6 +551,121 @@ for line in sys.stdin:
         self.assertIn("hansa_helper", exp)
         self.assertNotIn("Claude's Agent tool", exp.replace("not .claude/agents/ or Claude's Agent tool", ""))
 
+    def test_antigravity_cli_flag_parser_and_cost_robustness(self) -> None:
+        """P2-4 & P2-6: CLI flag parsing, cost dedup/malformed values/thinking_tokens/classifier seat/turns."""
+        # P2-4: flag parsing edge cases
+        p_ver = cli._parse_antigravity_coordinator_args(["--version"])
+        self.assertTrue(p_ver["version"])
+        self.assertFalse(p_ver["print"])
+
+        p_mod = cli._parse_antigravity_coordinator_args(["--model", "gemini-4-hydrogen", "--effort", "low", "-p", "- check this"])
+        self.assertTrue(p_mod["print"])
+        self.assertEqual(p_mod["model"], "gemini-4-hydrogen")
+        self.assertEqual(p_mod["effort"], "low")
+        self.assertEqual(p_mod["prompt"], "- check this")
+
+        p_int = cli._parse_antigravity_coordinator_args(["--plain", "--model=gemini-4-neon", "--effort=high"])
+        self.assertTrue(p_int["plain"])
+        self.assertFalse(p_int["print"])
+        self.assertEqual(p_int["model"], "gemini-4-neon")
+        self.assertEqual(p_int["effort"], "high")
+
+        # P2-6: coordinator_dirs skips antigravity; antigravity_rows deduplicates & survives bad types
+        self._configure_ag_coordinator()
+        self.assertFalse(any(name == "ag" for name, _ in cost.coordinator_dirs(self.desk)))
+
+        fake_home = self.tmp / "cost-robust-home"
+        tdir = fake_home / ".gemini" / "antigravity-cli" / "brain" / "dup-s1" / ".system_generated" / "logs"
+        tdir.mkdir(parents=True)
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        (tdir / "transcript.jsonl").write_text(
+            "\n".join([
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": now_iso,
+                    "model": "gemini-4-neon",
+                    "input_tokens": 2000,
+                    "output_tokens": 300,
+                    "thinking_tokens": 150,
+                }),
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": now_iso,
+                    "model": "gemini-4-neon",
+                    "input_tokens": "bad-number",
+                    "output_tokens": None,
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        # Duplicate session entry must NOT double-count
+        write_json(
+            self.desk.state_dir / runtime.ANTIGRAVITY_SESSIONS_FILE,
+            [
+                {"id": "dup-s1", "provider": "ag", "model": "gemini-4-neon", "home": str(fake_home), "at": time.time()},
+                {"id": "dup-s1", "provider": "ag", "model": "gemini-4-neon", "home": str(fake_home), "at": time.time()},
+            ],
+        )
+        (self.desk.state_dir / "approval-audit.jsonl").write_text(
+            json.dumps({"timestamp": now_iso, "model": "gemini-2.5-flash-lite", "cost_usd": 0.001}) + "\n",
+            encoding="utf-8",
+        )
+        rep = cost.report(self.desk, days=1)
+        self.assertEqual(rep["work"]["coordinator_turns"], 2)
+        # Deduped: 2000 + 300 + 150 = 2450 tokens (not 4900!)
+        self.assertEqual(rep["by"]["seat"]["coordinator"]["tokens"], 2450)
+        # Classifier seat rolls up to (coordinator), NOT (none)
+        self.assertNotIn("(none)", rep["by"]["lane"])
+        self.assertIn("(coordinator)", rep["by"]["lane"])
+
+    def test_web_antigravity_status_verifies_live_pid_and_handles_non_dict_policy(self) -> None:
+        """P2-5 & P1-5: /api/antigravity-status checks live PID, survives non-dict auto_approve, and POST rejects oversized/truncated."""
+        import http.client
+        from hansa import coord_antigravity, web
+
+        self._configure_ag_coordinator()
+        # Write stale dead-PID status + corrupt non-dict auto_approve
+        write_json(self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE, {"pid": 99999999, "updated_at": time.time()})
+        coord_antigravity.policy_path(self.desk).write_text(json.dumps({"auto_approve": "broken"}), encoding="utf-8")
+
+        srv = web.start_web(self.desk, "127.0.0.1", 0)
+        port = srv.server_address[1]
+        token = self.desk.web_token()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/antigravity-status", headers={"Authorization": f"Bearer {token}"})
+            r1 = conn.getresponse()
+            body1 = json.loads(r1.read().decode("utf-8"))
+            self.assertEqual(r1.status, 200)
+            self.assertFalse(body1["running"])
+
+            # Live PID + fresh timestamp -> running: True
+            write_json(self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE, {"pid": os.getpid(), "updated_at": time.time(), "busy": False})
+            conn.request("GET", "/api/antigravity-status", headers={"Authorization": f"Bearer {token}"})
+            r2 = conn.getresponse()
+            body2 = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(r2.status, 200)
+            self.assertTrue(body2["running"])
+
+            # P1-5: Oversized local POST body is rejected with 413
+            conn.request(
+                "POST",
+                "/api/pause",
+                body=b"",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Hansa": "1",
+                    "Content-Length": str(web.FORWARD_BODY_LIMIT + 1),
+                },
+            )
+            r3 = conn.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 413)
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

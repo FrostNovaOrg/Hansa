@@ -555,10 +555,12 @@ def mkdir_private(path: Path) -> None:
 
 def _private_place(path: Path) -> bool:
     """Whether a new file here is one of hansa's own at a desk: at the desk's top (a folder holding tasks/ and
-    .hansa/, as hansa init makes them before settings.json) or inside its .hansa/. Such files are made 0600,
-    whatever the umask."""
+    .hansa/, as hansa init makes them before settings.json), inside its .hansa/, or the account's desks list.
+    Such files are made 0600, whatever the umask."""
     parent = path.parent
     if parent.name == ".hansa":
+        return True
+    if path.name == "desks.json" and parent.name == "hansa":
         return True
     try:
         return (parent / "tasks").is_dir() and (parent / ".hansa").is_dir()
@@ -4458,8 +4460,13 @@ class Desk:
                     raise SystemExit("hansa: this runs in a git hook of a hansa merge, which holds the desk until the merge "
                                      "ends; commands that change the desk cannot run here")
                 self.state_dir.mkdir(mode=0o700, exist_ok=True)
-                self._lock_file = open(self.state_dir / "lock", "w")
-                fcntl.flock(self._lock_file, fcntl.LOCK_EX)
+                fh = open(self.state_dir / "lock", "w")
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX)
+                except BaseException:
+                    fh.close()
+                    raise
+                self._lock_file = fh
             self._held += 1
             try:
                 yield

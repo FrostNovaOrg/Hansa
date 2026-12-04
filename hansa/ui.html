@@ -680,7 +680,7 @@ const T = ZH ? {
   concurrency:"同时最多做几件", compactIdle:"空闲时压缩于（token）", compactWorking:"工作中压缩于（token）",
   compactNote:"一轮以回答结束、会话空闲后，若上下文达到第一个数，协调员的 mod 在空闲一分钟后压缩它，这时整个上下文还在提示缓存里。新的一轮取消等待。工作中不打断，由 Claude Code 自己的自动压缩在第二个数时压缩（hansa coordinator 用 --autocompact 传给它）。两个数都在 100,000 到 1,000,000 token 之间。默认值适合上下文窗口 1M token 的模型。哪个数达到或接近模型的窗口（或第一个数不小于第二个数），那个压缩就不会发生：Claude Code 自己先压缩了。第二个数超过模型的窗口时，Claude Code 按模型自己的窗口压缩，和不设一样。第一个数改了，从会话下一次判断（一轮结束或一次等待结束时）起生效；第二个数从会话下次启动起生效。协调员不能改它们。Claude Code（2.1.299 或更新的版本）还会自己压缩一个有 200,000 token 或更多、空闲了约 54 分钟的对话；这一项 Hansa 既不设置也不读取。mod 需要 Claude Code 2.1.306 或更新的版本；页面顶上的状态行说会话启动时有没有带上 mod，没带上的话为什么。",
   modStarted:t => `协调员会话 ${t} 启动：`, modOn:"Hansa 加载了协调员的 mod", modOff:why => `Hansa 没有加载协调员的 mod，因为：${why}`,
-  modAntigravity:t => `Antigravity ACP 协调席 ${t} 启动：收件箱、自动审批、助手与上下文压缩由 ACP 宿主托管`,
+  modAntigravity:t => `Antigravity ACP 协调席 ${t} 启动：收件箱、自动批准、助手与上下文压缩由 ACP 宿主托管`,
   modUnknown:"Hansa 是否加载了协调员的 mod：不知道", modOptions:"命令行里的 --autocompact 选项：", notKnown:"不知道",
   modOutside:"用 hansa notify on 记录的协调员会话照常工作，无需处理。它不是用 hansa coordinator 启动的，所以没有协调员的 mod（会话空闲时由它压缩上下文）和每日清空，页面上的压缩设置也管不到它。想要这些，就用 hansa coordinator 启动协调员会话。",
   modLaunched:"由 hansa up 启动的协调员会话照常工作，无需处理。它不是用 hansa coordinator 启动的，而是经 hansa up 的启动器启动；启动器给了它 Hansa 的状态行，以及协调员 mod 的空闲压缩（按工作台的空闲压缩阈值），但没有每日清空。想要每日清空，就用 hansa coordinator --clear-daily 启动协调员会话。",
@@ -755,7 +755,7 @@ const T = ZH ? {
     unreadable:"这里没有算协调员和它的助手的用量：Hansa 读不了它的会话记录 {where}。"},
   runs:"运行次数（每次尝试都算）", turns:"轮数",
   export:"导出表格", byday:"按天", byseat:"按席位", bylane:"按工作线", bymodel:"按模型", bytask:"按任务", byprovider:"按服务商",
-  seat_coordinator:"协调员", seat_helper:"协调员的助手", seat_worker:"工作智能体", seat_verify:"核验任务", helper_reviewer:"复核助手", helper_scout:"调研助手", helper_operator:"操作助手",
+  seat_coordinator:"协调员", seat_helper:"协调员的助手", seat_classifier:"自动批准分类器", seat_worker:"工作智能体", seat_verify:"核验任务", helper_reviewer:"复核助手", helper_scout:"调研助手", helper_operator:"操作助手",
   events:"最近发生的事", none:"无", forbidden:"没有权限：请用 hansa web 给的地址打开",
   eventStates:{queued:"重新排队", running:"运行中", checking:"转入检查", done:"待审", failed:"失败", cancelled:"已取消", blocked:"已拦下", merged:"已合并", waiting:"等批准", approved:"已批准", stopped:"已停止"},
   eventResult:e => e.could_not_run ? "无法运行" : e.ok === true ? "通过" : e.ok === false ? "未通过" : "结果未知",
@@ -997,7 +997,7 @@ const T = ZH ? {
   costNote:"USD amounts use the price table in Settings (a Claude model without an entry uses Claude's list price). Subscriptions are paid monthly: this is what the tokens are worth, for comparing and spotting waste, not a bill. A task queued again for another try counts every try's tokens.",
   runs:"Runs (every try)", turns:"Turns",
   export:"Export CSV", byday:"By day", byseat:"By seat", bylane:"By lane", bymodel:"By model", bytask:"By task", byprovider:"By provider",
-  seat_coordinator:"coordinator", seat_helper:"coordinator's helpers", seat_worker:"workers", seat_verify:"verifications", helper_reviewer:"reviewer", helper_scout:"scout", helper_operator:"operator",
+  seat_coordinator:"coordinator", seat_helper:"coordinator's helpers", seat_classifier:"auto-approval classifier", seat_worker:"workers", seat_verify:"verifications", helper_reviewer:"reviewer", helper_scout:"scout", helper_operator:"operator",
   events:"Recent events", none:"none", forbidden:"Forbidden: open the address printed by hansa web",
   eventStates:{queued:"queued again", running:"running", checking:"checking", done:"awaiting review", failed:"failed", cancelled:"cancelled", blocked:"blocked", merged:"merged", waiting:"awaiting approval", approved:"approved", stopped:"stopped"},
   eventResult:e => e.could_not_run ? "could not run" : e.ok === true ? "passed" : e.ok === false ? "failed" : "result unknown",
@@ -2510,7 +2510,8 @@ function buildAntigravityCard(ag) {
   const used = Number(agLive.context_used || 0), size = Math.max(1, Number(agLive.context_size || 1048576));
   const pct = ((used / size) * 100).toFixed(1);
   const lim = agLive.context_limits || {};
-  const highCtx = Number(lim.warn_tokens || 340000) > 0 && used >= Number(lim.warn_tokens || 340000);
+  const warnTok = lim.warn_tokens != null ? Number(lim.warn_tokens) : 340000;
+  const highCtx = warnTok > 0 && used >= warnTok;
   const stall = agLive.stall || {};
   const aa = agLive.auto_approve || {};
   const allowN = Number(aa.tier0_allow || 0) + Number(aa.tier1_cache_hit || 0) + Number(aa.tier2_allow || 0);
@@ -2518,21 +2519,24 @@ function buildAntigravityCard(ag) {
   const askN = Number(aa.tier0_ask || 0) + Number(aa.circuit_breaker_trips || 0);
   const chN = Array.isArray(agLive.challenges) ? agLive.challenges.length : 0;
   const helpers = Array.isArray(agLive.active_helpers) ? agLive.active_helpers : [];
-  const title = ZH ? "Antigravity ACP 协调席（只读）" : "Antigravity ACP coordinator (read-only)";
-  const ctxText = `${fmt(used)} / ${fmt(size)} (${pct}%)` + (highCtx ? " · HIGH CTX" : "");
+  const title = ZH ? "Antigravity ACP 协调员（只读）" : "Antigravity ACP coordinator (read-only)";
+  const ctxText = `${fmt(used)} / ${fmt(size)} (${pct}%)` + (highCtx ? (ZH ? " · 高上下文" : " · HIGH CTX") : "");
   const stallText = stall.stalled
     ? (ZH ? `停滞 ${Math.round(Number(stall.elapsed_sec || 0))}s` : `STALL ${Math.round(Number(stall.elapsed_sec || 0))}s`)
       + (stall.last_upstream_error ? ` · ${stall.last_upstream_error}` : "")
     : (agLive.busy ? (ZH ? "运行中" : "busy") : (ZH ? "空闲" : "idle"));
-  const aaText = `A:${allowN} D:${denyN} Q:${askN}` + (chN ? ` · ch:${chN}` : "")
+  const aaText = (ZH ? `放行:${allowN} 拒绝:${denyN} 询问:${askN}` : `A:${allowN} D:${denyN} Q:${askN}`)
+    + (chN ? (ZH ? ` · 待申诉:${chN}` : ` · ch:${chN}`) : "")
     + (ag.auto_approve && ag.auto_approve.backend ? ` (${ag.auto_approve.backend})` : "");
+  const thoughtLabel = agLive.thought_level || (ZH ? "默认" : "default");
+  const idleK = lim.idle_compact_tokens != null ? Math.round(Number(lim.idle_compact_tokens) / 1000) : null;
+  const workK = lim.working_compact_tokens != null ? Math.round(Number(lim.working_compact_tokens) / 1000) : null;
+  const limitNote = workK ? `${ZH ? "阈值" : "Limits"} ${idleK != null ? idleK + "k/" : ""}${workK}k` : "";
   return h("div", {id:"status-antigravity"}, dashboardPanel(title, "status", helpers.length,
     h("div", {class:"metric-grid"},
-      summaryCard(ZH ? "模型" : "Model", `${agLive.model || "?"} (${agLive.thought_level || "default"})`, agLive.provider || "antigravity", "status"),
-      summaryCard(ZH ? "上下文" : "Context", ctxText,
-        lim.working_compact_tokens ? `${ZH ? "阈值" : "Limits"} ${Math.round(lim.idle_compact_tokens / 1000)}k/${Math.round(lim.working_compact_tokens / 1000)}k` : "",
-        highCtx ? "error" : "status"),
-      summaryCard(ZH ? "自动审批" : "Auto-approval", aaText,
+      summaryCard(ZH ? "模型" : "Model", `${agLive.model || "?"} (${thoughtLabel})`, agLive.provider || "antigravity", "status"),
+      summaryCard(ZH ? "上下文" : "Context", ctxText, limitNote, highCtx ? "error" : "status"),
+      summaryCard(ZH ? "自动批准" : "Auto-approval", aaText,
         aa.estimated_usd ? money(aa.estimated_usd) : "$0.00", denyN || askN ? "security" : "check"),
       summaryCard(ZH ? "运行状态" : "State", stallText,
         helpers.length ? `${ZH ? "活跃助手" : "Helpers"}: ${helpers.map(x => x.role).join(", ")}` : (ZH ? "通过终端 TUI 交互" : "Interact via terminal TUI"),
@@ -2615,15 +2619,26 @@ async function renderStatus(force) {
         h("div", {class:"principal-actions"}, h("button", {disabled:SETTINGS_LOCKED, "data-outside-action":"", "data-status-focus":`top-up:${p.name}`,
           onclick:() => topUpProvider(p.name)}, T.toppedUp))))) : null) : null;
   statusPicture = h("div", {id:"status-picture"}, pipelineStrip(st), laneTracks(st), atWorkSection(st.at_work));
-  if (Array.isArray(st.providers) && st.providers.some(p => p && p.kind === "antigravity") && !agStatusFlight) {
+  const hasAgProvider = Array.isArray(st.providers) && st.providers.some(p => p && p.kind === "antigravity");
+  if (!hasAgProvider) {
+    agStatusData = null;
+  } else if (!agStatusFlight) {
     agStatusFlight = api("/api/antigravity-status").then(reply => {
       agStatusData = reply && reply.running ? reply : null;
+      const curRoot = $("#tab-status"), curActive = document.activeElement;
+      if (curRoot && curRoot.contains(curActive) && ["INPUT", "TEXTAREA", "SELECT"].includes(curActive.tagName)) return;
       const slot = $("#status-antigravity"), pic = $("#status-picture");
       const fresh = buildAntigravityCard(agStatusData);
       if (slot && fresh) slot.replaceWith(fresh);
       else if (slot && !fresh) slot.remove();
       else if (!slot && fresh && pic && pic.parentNode) pic.parentNode.insertBefore(fresh, pic);
-    }).catch(() => {}).finally(() => { agStatusFlight = null; });
+    }).catch(() => {
+      agStatusData = null;
+      const curRoot = $("#tab-status"), curActive = document.activeElement;
+      if (curRoot && curRoot.contains(curActive) && ["INPUT", "TEXTAREA", "SELECT"].includes(curActive.tagName)) return;
+      const slot = $("#status-antigravity");
+      if (slot) slot.remove();
+    }).finally(() => { agStatusFlight = null; });
   }
   const agCard = buildAntigravityCard(agStatusData);
   $("#tab-status").replaceChildren(...shown([
