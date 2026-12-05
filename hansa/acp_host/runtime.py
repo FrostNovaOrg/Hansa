@@ -1369,10 +1369,8 @@ class AntigravityCoordinatorHost:
         if origin == "principal":
             await self._preempt_keepalive()
         async with self._turn_lock:
-            result = None
             try:
                 result = await self._run_prompt_turn(text, origin=origin)
-                await self._emit({"type": "turn_end", "origin": origin, "result": result})
             except BaseException as exc:
                 error = "cancelled" if isinstance(exc, asyncio.CancelledError) else f"{type(exc).__name__}: {exc}"
                 end = {"type": "turn_end", "origin": origin, "result": None, "error": error}
@@ -1381,16 +1379,19 @@ class AntigravityCoordinatorHost:
                     end["error_kind"] = kind
                     if origin != "hansa_keepalive":
                         self._record_turn(kind)
-                if result is None:  # a failing turn_end observer already received its terminal event
-                    try:
-                        await self._emit(end)
-                    except BaseException:  # never mask the turn's own outcome
-                        pass
+                try:
+                    await self._emit(end)
+                except BaseException:  # never mask the turn's own outcome
+                    pass
                 raise
             else:
                 if origin != "hansa_keepalive":
                     self._record_turn()
                     self.trigger_inbox_retry()
+                try:
+                    await self._emit({"type": "turn_end", "origin": origin, "result": result})
+                except Exception:  # an observer failure must not replay a completed inbox turn
+                    pass
                 return result
             finally:
                 try:
@@ -1402,6 +1403,8 @@ class AntigravityCoordinatorHost:
         """Finish the prompt and its post-turn compaction before publishing its outcome."""
         res = None
         try:
+            if self.driver is not None and hasattr(self.driver, "last_upstream_error"):
+                self.driver.last_upstream_error = ""
             if self.lifecycle is not None:
                 self.lifecycle.on_turn_start()
             if self.keepalive is not None:
