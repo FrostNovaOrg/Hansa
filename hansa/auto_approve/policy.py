@@ -112,7 +112,6 @@ PROTECTED_ARG_RE = re.compile(
     r"(?:\.agents[/\\]|\.claude[/\\]|\.gemini[/\\]|\.hansa[/\\]|\.codex[/\\]|secrets[/\\]|"
     r"\.git[/\\]+(?:(?:worktrees|modules)[/\\]+[^/\\\s]+[/\\]+)?(?:hooks|config(?:\.[\w.-]*)?)(?![\w.-])|"
     r"AGENTS\.md|CLAUDE\.md|KIMI\.md|hooks\.json|antigravity-coordinator\.json|"
-    r"(?<![\w.-])settings(?:\.local)?\.json(?![\w.-])|"
     r"HANSA_HOOK_RPC_SOCKET|HANSA_CLASSIFIER_BYPASS|ANTIGRAVITY_CSRF_TOKEN)",
     re.IGNORECASE,
 )
@@ -817,18 +816,25 @@ def _command_refusal(
     homes: list[Path],
     hard: list[tuple[str, str]],
     allowed: list[str],
+    desk_root: Path | None = None,
 ) -> str:
     """Hard-floor refusal for one shell command; '' if clear.
 
     A plain `hansa` command that takes prose (task text, notes, reasons) is inspected without its prose words, so
-    a protected file name or a publish word quoted there is not mistaken for an action; every other command is
-    inspected whole, as before, and path by path."""
+    a protected file name or a publish word quoted there is not mistaken for an action; that includes a form with
+    leading `--desk DIR` options naming this desk (`desk_root`), never one naming another desk. Every other command
+    is inspected whole, as before, and word by word; a command the shell cannot split is inspected by its
+    whitespace/delimiter-split tokens instead (fail closed)."""
     rest = _hansa_rest(command)
+    if rest is not None and any(w.startswith("--") and _desk_option(w)[0] for w in rest):
+        pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
+        rest = pinned if desk_ok else None  # another (or a malformed) desk never gets the prose exemption
     if rest is not None and _is_prose_form(rest):
         words = ["hansa", *_prose_split(rest)]
         inspected = " ".join(words)
     else:
-        words = _shell_words(command) or []
+        parsed = _shell_words(command)
+        words = parsed if parsed is not None else _fallback_words(command)
         inspected = command
     if PROTECTED_ARG_RE.search(inspected):
         return "command references protected agent, hook, secret, or reviewer configuration"
@@ -854,31 +860,46 @@ def _command_refusal(
     why = _is_protected_path(str(cwd), cwd, no_read_roots, hard_roots=hard)
     if why:
         return f"command runs in {why}"
+    end_opts = False  # after `--` in a command segment every word is an operand (`cp -- -name`)
     for w in words:
         if _is_operator(w):
+            end_opts = False
             continue
-        for cand in _word_path_candidates(w):
+        if w == "--" and not end_opts:
+            end_opts = True
+            continue
+        for cand in _word_path_candidates(w, end_opts=end_opts):
             why = _candidate_refusal(cand, cwd, no_read_roots=no_read_roots, homes=homes, hard=hard)
             if why:
                 return f"command references {why}"
     return ""
 
 
-def _word_path_candidates(word: str) -> list[str]:
-    """The strings of one shell word that may name a path: an option's value after `=` and a value stuck to a short
-    option (`-ofile`); for any other word the word itself and, when it holds `=` (`of=file`), its right-hand side."""
-    if word.startswith("-") and word != "-":
-        out = []
+def _fallback_words(command: str) -> list[str]:
+    """Tokens of a command the shell cannot split: split on whitespace and shell delimiters, each also with its
+    quote characters removed, so a protected name in it is still checked."""
+    out: list[str] = []
+    for tok in re.split(r"[\s;&|()<>`]+", command):
+        for t in (tok, tok.replace("'", "").replace('"', "")):
+            if t and t not in out:
+                out.append(t)
+    return out
+
+
+def _word_path_candidates(word: str, *, end_opts: bool = False) -> list[str]:
+    """The strings of one shell word that may name a path: always the word itself (a dash-prefixed file or symlink
+    name is a path too); before `--`, for an option, its value after `=` and a value stuck to a short option
+    (`-ofile`); for any other word, when it holds `=` (`of=file`), its right-hand side."""
+    out = [word]
+    if word.startswith("-") and word != "-" and not end_opts:
         name, eq, val = word.partition("=")
         if eq:
             out.append(val)
         if not word.startswith("--") and len(name) > 2:
             out.append(word[2:])
-        return [c for c in out if c]
-    out = [word]
-    if "=" in word:
+    elif "=" in word:
         out.append(word.partition("=")[2])
-    return [c for c in out if c]
+    return [c for c in dict.fromkeys(out) if c]
 
 
 def _candidate_refusal(
@@ -895,8 +916,10 @@ def _candidate_refusal(
             # the roots are real paths: compare the pattern as written and with its fixed leading folders resolved
             # (a pattern under /tmp still reaches a no-read root under /private/tmp)
             comps = base.split(os.sep)
-            k = next(i for i, c in enumerate(comps) if any(ch in c for ch in "*?["))
-            real_base = os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:])
+            k = next((i for i, c in enumerate(comps) if any(ch in c for ch in "*?[")), None)
+            if k is None:  # normalizing removed the pattern part (`dir[1]/../x`): a plain path, checked above
+                continue
+            real_base = os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:]) if k > 0 else base
             for pattern in dict.fromkeys((base, real_base)):
                 why = _glob_reaches(pattern, hard)
                 if why:
@@ -972,7 +995,8 @@ def protected_action(
         allowed = [_real(r) for r in [*(p for p in [desk_root] if p is not None), *(authorized_repos or [])]]
         for command, raw_cwd in _extract_command_items(args):
             ccwd = _command_cwd(raw_cwd, cwd, homes)
-            why = _command_refusal(command, ccwd, no_read_roots=nr, homes=homes, hard=hard, allowed=allowed)
+            why = _command_refusal(command, ccwd, no_read_roots=nr, homes=homes, hard=hard, allowed=allowed,
+                                   desk_root=desk_root)
             if why:
                 return why
     elif is_write:

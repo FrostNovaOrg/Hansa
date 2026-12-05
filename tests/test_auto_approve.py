@@ -3180,5 +3180,92 @@ for line in sys.stdin:
         self.assertIn("Mock backend allows every non-Tier-0 call (deterministic floor check).", src)
         self.assertNotIn("Tier-0 floor check", src)
 
+    # ------------------------------------------------------------------ t0071 follow-up (t0070 findings)
+
+    def test_f20_dash_operands_glob_normalization_desk_prose_and_plain_text(self) -> None:
+        notes = self.desk.root / "notes"
+        (notes / "settings.example.json").write_text("{}", encoding="utf-8")
+        (notes / "notes.txt").write_text("see settings.json", encoding="utf-8")
+        secret_dir = self.tmp / "no-read-0071"
+        secret_dir.mkdir()
+        (secret_dir / "key.txt").write_text("x", encoding="utf-8")
+        cp = {"allow_command_prefixes": ["cp", "tool"], "no_read_roots": [secret_dir]}
+
+        def decide(command: str, cwd: Path = notes) -> str:
+            return self.tier0("run_command", {"CommandLine": command}, cwd=cwd, **cp).decision
+
+        # (a) dash-prefixed operands (after `--`, and as bare words) naming a symlink to a protected / no-read target
+        (notes / "-link_to_settings").symlink_to(self.desk.root / "settings.json")
+        (notes / "--link_to_settings").symlink_to(self.desk.root / "settings.json")
+        (notes / "-link_to_secret").symlink_to(secret_dir / "key.txt")
+        for name in ("-link_to_settings", "--link_to_settings", "-link_to_secret"):
+            self.assertEqual(decide(f"cp -- {name} copy.txt"), "deny", name)
+            self.assertEqual(decide(f"cp settings.example.json -- {name}"), "deny", name)
+            self.assertEqual(decide(f"cp {name} copy.txt"), "deny", name)
+        # `--` ends options only within its own command segment; ordinary flags stay fine
+        self.assertEqual(decide("cp -r -v settings.example.json copy.txt"), "auto_approve")
+        self.assertEqual(decide("cp -- -plain-name copy.txt"), "auto_approve")
+        # after `--` a dash word is an operand only (not `-o` + `settings.json`); a shell operator ends that
+        self.assertEqual(decide("cp -- -osettings.json copy.txt"), "auto_approve")
+        self.assertEqual(decide("cp -- a.txt b.txt; tool -osettings.json"), "deny")
+        # (e) a symlink literally named `k=v` is caught by the whole-word check
+        (notes / "k=v").symlink_to(self.desk.root / "settings.json")
+        self.assertEqual(decide("cp settings.example.json k=v"), "deny")
+        self.assertEqual(decide("cp settings.example.json a=b"), "auto_approve")
+
+        # (b) a bracketed segment removed by `..` normalization is a plain path, never a crash
+        for word in ("notes_dir[2026]/../notes.txt", "記事[2026]/../notes.txt", "x[1]/y[2]/../../notes.txt"):
+            self.assertEqual(decide(f"cp '{word}' copy.txt"), "auto_approve", word)
+        self.assertEqual(decide(f"cp 'x[1]/../settings.json' copy.txt"), "deny")
+
+        # (c) a valid same-desk --desk keeps the prose exemption; another desk never gets it
+        other = self.tmp / "other-desk"
+        other.mkdir()
+        for command in ('hansa --desk .. add "fix how the settings.json loader handles comments"',
+                        'hansa --desk=.. ask "should .claude/settings.json stay out of git?"',
+                        'hansa --desk .. add "document settings.local.json and .claude/settings.json"'):
+            self.assertEqual(decide(command), "auto_approve", command)
+        self.assertEqual(decide('hansa --desk . add "the settings.json loader"', self.desk.root), "auto_approve")
+        for command in ('hansa --desk .. add "x" --file settings.json',
+                        'hansa --desk=.. add "x" --attach=settings.local.json'):
+            self.assertEqual(decide(command), "deny", command)
+        self.assertEqual(decide(f'hansa --desk {other} add "fix how the settings.json loader handles comments"'),
+                         "review")
+        self.assertEqual(decide(f'hansa --desk {other} add "touch .claude/settings.json"'), "deny")
+
+        # (d) plain text naming settings.json is not a protected-path hit by itself
+        self.assertEqual(decide("grep -F settings.json notes.txt"), "auto_approve")
+        self.assertEqual(decide("rg settings.json notes.txt"), "auto_approve")
+        guide = {"TargetFile": str(self.desk.root / "guide.md"),
+                 "CodeContent": "Copy settings.example.json to settings.json, then edit settings.local.json."}
+        self.assertEqual(self.tier0("write_file", guide).decision, "review")
+        # ... while an unparseable command naming the file is still hard-denied
+        for command in ("cp settings.example.json settings.json 'unclosed", 'echo "x > settings.local.json',
+                        "cp x \"settings.json"):
+            self.assertEqual(decide(command), "deny", command)
+        self.assertEqual(decide("cp settings.example.json copy.txt 'unclosed"), "auto_approve")
+
+        # the coordinator's service gives the same decisions
+        async def run() -> None:
+            svc = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                                      no_read_roots=[secret_dir],
+                                      policy_config={"enabled": True, "two_stage": False,
+                                                     "allow_command_prefixes": ["cp"]},
+                                      backend=RecordingBackend(DENY_HIGH))
+            for n, (command, want) in enumerate((("cp -- -link_to_settings copy.txt", "deny"),
+                                                 ("cp '記事[2026]/../notes.txt' copy.txt", "auto_approve"),
+                                                 ('hansa --desk .. add "fix the settings.json loader"',
+                                                  "auto_approve"),
+                                                 ("grep -F settings.json notes.txt", "auto_approve"))):
+                res = await self.ask(svc, "run_command", {"CommandLine": command, "Cwd": str(notes)},
+                                     call_id=f"t71-{n}")
+                self.assertEqual(res["decision"], want, command)
+            rows = [r for r in self.audit_records() if str(r.get("tool_call_id", "")).startswith("t71-")
+                    or r.get("session_id") == "s-b3"]
+            self.assertEqual([(r["tier"], r["decision"]) for r in rows][-4:],
+                             [(0, "deny"), (0, "auto_approve"), (0, "auto_approve"), (0, "auto_approve")])
+
+        asyncio.run(run())
+
 if __name__ == "__main__":
     unittest.main()
