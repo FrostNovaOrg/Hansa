@@ -135,27 +135,55 @@ def _effective_program(words: list[str]) -> str:
     return ""
 
 
-def _segment_program(text: str, pos: int) -> str:
-    """The effective program of the shell command segment of `text` that holds position `pos` (the segment starts
-    after the nearest separator: newline, `;`, `|`, `&`, `(` or a backtick)."""
-    start = max(text.rfind(c, 0, pos) for c in ";|&\n(`") + 1
-    return _effective_program([w.strip("\"'") for w in text[start:pos].split()])
+def _segment_program(text: str, pos: int) -> str | None:
+    """The effective program of the shell command segment of `text` that holds position `pos`; None when the text
+    before `pos` cannot be parsed (an unclosed quote, or `pos` inside quotes): callers then fail closed.
+
+    The text before `pos` is scanned with shell quoting rules: the segment starts after the last UNQUOTED operator
+    character (`();<>|&`, newline) or backtick, so an operator character inside quotes never splits it. The segment
+    is then split into words by `_shell_lex_words` (shlex, posix), never on bare whitespace, so a quoted value such
+    as `env -C './daily sort'` or `JOB_NAME='nightly sort'` stays one word."""
+    prefix = text[:pos]
+    start = 0
+    quote = ""
+    i, n = 0, len(prefix)
+    while i < n:
+        c = prefix[i]
+        if c == "\\" and quote != "'":
+            i += 2  # an escaped character is never a quote or an operator
+            continue
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in ("'", '"'):
+            quote = c
+        elif c in _SHELL_OPERATOR_CHARS or c == "`":
+            start = i + 1
+        i += 1
+    if quote:
+        return None
+    try:
+        words = _shell_lex_words(prefix[start:])
+    except ValueError:
+        return None
+    return _effective_program(words)
 
 
 def _argv_program(argv: list[Any] | tuple[Any, ...], index: int) -> str:
-    """The effective program owning argv element `index` (the segment starts after the last operator element)."""
-    words = [w for w in argv[:index] if isinstance(w, str)]
-    start = 0
-    for k, w in enumerate(words):
-        if w and all(c in _SHELL_OPERATOR_CHARS for c in w):
-            start = k + 1
-    return _effective_program(words[start:])
+    """The effective program owning argv element `index`.
+
+    An argv list holds already-tokenized execve arguments of ONE program: no element is a shell operator and none is
+    split on shell characters (`['diff', '-L', 'a|b', ...]` is diff's label), so the program is resolved from the
+    list's start, skipping NAME=value words and command wrappers with their options."""
+    return _effective_program([w for w in argv[:index] if isinstance(w, str)])
 
 
-def _auth_value_is_secret(option: str, value: str, program: str) -> bool:
+def _auth_value_is_secret(option: str, value: str, program: str | None) -> bool:
+    """Whether the value of auth option `option` is a credential. `-u` keeps its value only when it holds no colon
+    AND its owning program is known (not None) and in NON_AUTH_U_PROGRAMS; every other auth option is redacted."""
     if option != "-u":
         return True
-    return ":" in value or program not in NON_AUTH_U_PROGRAMS
+    return ":" in value or program is None or program not in NON_AUTH_U_PROGRAMS
 
 
 def _redact_cli_auth_in(text: str) -> str:

@@ -2144,7 +2144,8 @@ for line in sys.stdin:
                  f"diff -u a b\ncurl -u {tok} https://example.invalid",
                  f"timeout 10 nice -n 5 env A=1 curl -u {tok} https://example.invalid"]
         argvs = [["env", "LC_ALL=C", "curl", "-u", tok, "https://example.invalid"],
-                 ["diff", "-u", "a", "b", "&&", "curl", "-u", tok, "https://example.invalid"]]
+                 # argv holds one program's execve arguments: a chained command comes through a shell's -c text
+                 ["sh", "-c", f"diff -u a b && curl -u {tok} https://example.invalid"]]
         for text in texts:
             self.assertNotIn(tok, redact_secrets_text(text), text)
         for argv in argvs:
@@ -2193,6 +2194,73 @@ for line in sys.stdin:
                 asyncio.run(backend.evaluate("fast", evidence))
             self.assertNotIn(tok, bodies[-1], args)
             self.assertIn("curl", bodies[-1])
+        self.assertEqual(len(bodies), len(cases))
+
+
+    # ------------------------------------------------------------------ t0046 follow-up (t0044 finding)
+
+    def test_f15_f17_quoted_wrapper_values_and_unparseable_text_redact_curl_credentials(self) -> None:
+        from hansa.auto_approve import ChallengeRegistry
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+        from hansa.auto_approve.evidence import redact_secrets_text, redact_value
+
+        tok = "TOKEN-quoted-wrapper-0046"
+        texts = [f"env -C './daily sort' curl -u {tok} https://example.invalid",
+                 f"env JOB_NAME='nightly sort' curl -u {tok} https://example.invalid",
+                 f'env JOB_NAME="nightly sort" curl -u {tok} https://example.invalid']
+        argvs = [["env", "-C", "./daily sort", "curl", "-u", tok, "https://example.invalid"],
+                 ["env", "JOB_NAME=nightly sort", "curl", "-u", tok, "https://example.invalid"]]
+        for text in texts:
+            self.assertNotIn(tok, redact_secrets_text(text), text)
+        for argv in argvs:
+            self.assertNotIn(tok, json.dumps(redact_value(argv)), argv)
+        # unparseable text before -u (an unclosed quote): fail closed, the value is masked even for diff
+        for text in (f"echo 'unclosed; diff -u {tok}", f'diff "open -u {tok}'):
+            self.assertNotIn(tok, redact_secrets_text(text), text)
+        # an operator character inside quotes does not split the segment: diff keeps its -u
+        self.assertEqual(redact_secrets_text("diff -L 'a|b' -u f1 f2"), "diff -L 'a|b' -u f1 f2")
+        # argv elements are execve arguments: never split on shell characters
+        self.assertEqual(redact_value(["diff", "-u", "-L", "a|b", "file1"]), ["diff", "-u", "-L", "a|b", "file1"])
+        self.assertEqual(redact_value(["diff", "-L", "|", "-u", "file1"]), ["diff", "-L", "|", "-u", "file1"])
+        for text in ("diff -u a b", "sort -u file", "env LC_ALL=C sort -u file"):
+            self.assertEqual(redact_secrets_text(text), text)
+
+        cases = [{"CommandLine": t} for t in texts] + [{"argv": a} for a in argvs]
+        reg = ChallengeRegistry()
+        for n, args in enumerate(cases):
+            ch = reg.register(tool_call_id=f"q{n}", fingerprint=f"fq{n}", session_id="s", role="operator",
+                              prefix_revision=0, mode_revision=0, tool_name="run_command", args=args, cwd=".",
+                              reason="denied", risk="high")
+            self.assertNotIn(tok, json.dumps(ch.to_public_dict()), args)
+
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        for args in cases:
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Run the nightly fetch")
+            tb.record_tool_start("h1", "run_command", dict(args))
+            evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
+                                             tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
+            self.assertIn(tok, evidence)  # the fixture really carries it before redaction
+            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+                asyncio.run(backend.evaluate("fast", evidence))
+            self.assertNotIn(tok, bodies[-1], args)
+            self.assertIn("nightly", bodies[-1]) if "JOB_NAME" in json.dumps(args) else self.assertIn("daily", bodies[-1])
         self.assertEqual(len(bodies), len(cases))
 
 
