@@ -28,6 +28,14 @@ class AuditError(OSError):
     """Raised when the tamper-resistant approval audit log cannot be safely written."""
 
 
+def _truncate_quietly(fd: int, size: int) -> None:
+    """Best effort: cut the audit file back to `size` bytes after a failed append (the caller raises anyway)."""
+    try:
+        os.ftruncate(fd, size)
+    except OSError:
+        pass
+
+
 def write_audit_record(audit_path: Path, record: dict[str, Any]) -> None:
     try:
         audit_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -51,7 +59,16 @@ def write_audit_record(audit_path: Path, record: dict[str, Any]) -> None:
             elif isinstance(payload.get("reason"), str):
                 payload["reason"] = redact_secrets_text(payload["reason"])[:MAX_REASON_CHARS]
             line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-            if os.write(fd, line) != len(line):
+            # A failed or short append is rolled back to the prior size, so a partial line never joins the next
+            # record and every later append still leaves valid JSONL.
+            prior_size = os.fstat(fd).st_size
+            try:
+                written = os.write(fd, line)
+            except OSError:
+                _truncate_quietly(fd, prior_size)
+                raise
+            if written != len(line):
+                _truncate_quietly(fd, prior_size)
                 raise AuditError(f"Short write to approval audit file: {audit_path}")
         finally:
             os.close(fd)

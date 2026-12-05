@@ -213,23 +213,38 @@ def _quote_index(text: str, q: str, start: int, *, same_line: bool) -> int:
     return -1
 
 
-def _quotes_balanced(text: str, q: str) -> bool:
-    """Whether `text` holds an even number of quotes `q` (escaped `\\"` ignored for double quotes)."""
-    count, i = 0, -1
-    while True:
-        i = _quote_index(text, q, i + 1, same_line=False)
-        if i < 0:
-            return count % 2 == 0
-        count += 1
+def _quotes_balanced(text: str) -> bool:
+    """Whether `text` leaves no quote open, read with shell quoting rules: a single quote opens a literal string
+    closed only by the next single quote; a double quote opens a string closed by the next unescaped double quote; a
+    backslash outside single quotes escapes the next character. A quote character inside an opposite-quoted string is
+    literal (`echo 'say "hi'` leaves nothing open), so it never counts toward the other kind's balance."""
+    quote = ""
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+        elif c == "\\":
+            i += 2  # escaped character (outside single quotes)
+            continue
+        elif quote == '"':
+            if c == '"':
+                quote = ""
+        elif c in ("'", '"'):
+            quote = c
+        i += 1
+    return quote == ""
 
 
 def _is_multiline_closing_quote(text: str, q: str, j: int) -> bool:
     """Whether quote `q` at `j`, the first one on a line after the line its value opened on, genuinely closes that
-    value: it is followed by the end of the text, whitespace or a shell delimiter; the text after it has balanced `q`
-    quotes; and its own line does not end with a credential key right before it (then it opens a new value)."""
+    value: it is followed by the end of the text, whitespace or a shell delimiter; the text after it leaves neither a
+    single nor a double quote open (`_quotes_balanced`); and its own line does not end with a credential key right
+    before it (then it opens a new value)."""
     if j + 1 < len(text) and text[j + 1] not in _CLOSE_QUOTE_FOLLOWERS:
         return False
-    if not _quotes_balanced(text[j + 1:], q):
+    if not _quotes_balanced(text[j + 1:]):
         return False
     line_start = max(text.rfind("\n", 0, j), text.rfind("\r", 0, j)) + 1
     line_prefix = text[line_start:j]
@@ -303,18 +318,24 @@ def _redact_auth_header(m: re.Match[str]) -> str:
 
 
 def redact_secrets_text(text: str) -> str:
-    """Redact secret-looking values (keys, tokens, passwords, private keys, URL credentials) in free text."""
+    """Redact secret-looking values (keys, tokens, passwords, private keys, URL credentials) in free text.
+
+    The quote-aware structured redactors (URL userinfo, auth headers, CLI auth options, env assignments, secret flags)
+    run on the text as given, BEFORE project memory's pattern redaction: that one replaces `KEY="long-value` without
+    its closing quote, which would hide the opening quote of a closed multiline value from `_quoted_value_end` and
+    leave its continuation lines visible. `<private>` blocks are masked first so no structured match can run across
+    their closing tag."""
     if not text:
         return ""
-    from ..project_memory.store import redact_text
+    from ..project_memory.store import PRIVATE_BLOCK_RE, redact_text
 
-    out = redact_text(str(text))
+    out = PRIVATE_BLOCK_RE.sub("[private-redacted]", str(text))
     out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", out)
     out = _AUTH_HEADER_RE.sub(_redact_auth_header, out)
     out = _redact_cli_auth_in(out)
     out = _sub_secret_values(_ENV_SECRET_RE, out, lambda m, _v: f"{m.group(1)}{m.group(2)}{REDACTED}")
     out = _sub_secret_values(_FLAG_SECRET_RE, out, lambda m, _v: f"{m.group(1)}{m.group(2)}{REDACTED}")
-    return out
+    return redact_text(out)
 
 
 def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> Any:

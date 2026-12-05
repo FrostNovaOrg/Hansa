@@ -1338,11 +1338,12 @@ def _evaluate_tier0(
                     f"hansa: {norm_role} helper only reads; empty or unparseable command payload is denied.",
                 )
             for c in cmds:
-                why = helper_bash.refusal(c)
-                if why:
+                # helper_bash.refusal's text can quote the command's own arguments (a `hansa decide` title, ...):
+                # it only decides; the reason is a fixed message that never echoes supplied arguments (F-16).
+                if helper_bash.refusal(c):
                     return Tier0Verdict(
                         "deny",
-                        f"hansa: {norm_role} helper only reads, so it runs reading commands only ({why}); "
+                        f"hansa: {norm_role} helper only reads, so it runs reading commands only; "
                         "ask the coordinator to have it done.",
                     )
             for _c, _ccwd, scope in _scope_commands(args, cwd, nr=nr, homes=homes, allowed_roots=allowed_roots):

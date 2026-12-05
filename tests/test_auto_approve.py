@@ -2293,7 +2293,8 @@ for line in sys.stdin:
         self.assertEqual(redact_secrets_text(f'curl -u "a {tok}" https://example.invalid --fail'),
                          "curl -u <redacted> https://example.invalid --fail")
         self.assertEqual(redact_secrets_text(f"deploy --token 'l1 {tok}' next"), "deploy --token <redacted> next")
-        # a quoted value never spans a line break: the quote opened on line 1 ends with line 1 (t0056)
+        # an unclosed quote with no genuine closing quote on a later line ends with its own line, so the next line is
+        # scanned on its own (a closed multiline value is masked whole: see the t0059 and t0063 tests below)
         self.assertEqual(redact_secrets_text("deploy --token 'l1\necho done"), "deploy --token <redacted>\necho done")
         # non-auth -u keeps its (unclosed) value
         self.assertEqual(redact_secrets_text('sort -u "abc'), 'sort -u "abc')
@@ -2515,6 +2516,137 @@ for line in sys.stdin:
             sent = json.loads(user[user.index("{"):user.rindex("}") + 1])
             self.assertEqual(sent["pending_action"]["arguments"]["CommandLine"], expected, repr(text))
         self.assertEqual(len(bodies), len(cases))
+
+    # ------------------------------------------------------------------ t0063 follow-up (t0060 findings)
+
+    def _redaction_boundaries(self, text: str) -> tuple[str, str, str, str]:
+        """(CommandLine in public challenge status, CommandLine in intercepted HTTP evidence, status JSON, HTTP body)."""
+        from hansa.auto_approve import ChallengeRegistry
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+
+        args = {"CommandLine": text}
+        ch = ChallengeRegistry().register(tool_call_id="t63", fingerprint="f63", session_id="s", role="coordinator",
+                                          prefix_revision=0, mode_revision=0, tool_name="run_command", args=args,
+                                          cwd=".", reason="denied", risk="high")
+        public = json.dumps(ch.to_public_dict())
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        tb = TranscriptBuffer()
+        tb.record_principal_request("Run the deploy")
+        tb.record_tool_start("h1", "run_command", dict(args))
+        evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
+                                         tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            asyncio.run(backend.evaluate("fast", evidence))
+        self.assertEqual(len(bodies), 1)
+        user = [m["content"] for m in json.loads(bodies[0])["messages"] if m["role"] == "user"][0]
+        sent = json.loads(user[user.index("{"):user.rindex("}") + 1])
+        return json.loads(public)["args"]["CommandLine"], sent["pending_action"]["arguments"]["CommandLine"], \
+            public, bodies[0]
+
+    def test_f15_f17_long_closed_multiline_values_and_opposite_quoted_echo(self) -> None:
+        from hansa.auto_approve.evidence import redact_secrets_text
+
+        long1 = "Synth0123456789abcdefLINE1"  # long enough for project memory's key=value pattern
+        cont = "SYNTH-CONTINUATION-0063"
+        cred = "SYNTH-CRED-0063"
+        red = "<redacted>"
+        cases: list[tuple[str, str, list[str]]] = []  # (text, exact expected redaction, values that must not show)
+        for nl in ("\n", "\r", "\r\n"):
+            for q in ('"', "'"):
+                # (a) long closed multiline API_KEY / TOKEN / --password= values are masked whole
+                for key, after in (("export API_KEY=", " && echo ok"), ("TOKEN=", " ./deploy.sh"),
+                                   ("deploy --password=", " --verbose")):
+                    cases.append((f"{key}{q}{long1}{nl}{cont}{q}{after}", f"{key}{red}{after}", [long1, cont]))
+                # an apostrophe inside a double-quoted (or a double quote inside a single-quoted) closed value
+                inner = "it's" if q == '"' else 'say "hi'
+                cases.append((f"deploy --password {q}{inner} {long1}{nl}{cont}{q} --verbose",
+                              f"deploy --password {red} --verbose", [long1, cont]))
+                # text after the closing quote holding a backslash-escaped quote is still balanced
+                esc = ' --note "a \\" b"' if q == '"' else " --note it\\'s"
+                cases.append((f"deploy --password {q}{long1}{nl}{cont}{q}{esc}", f"deploy --password {red}{esc}",
+                              [long1, cont]))
+                # (b) unclosed line 1, then an echo whose argument holds the OTHER quote literally: line 2 intact
+                other = "'" if q == '"' else '"'
+                for key in ("curl -u ", "export API_TOKEN=", "deploy --password "):
+                    for tail in (f"echo {other}say {q} here{other} done", f"echo {other}x{q}{other}",
+                                 f"echo {other}{q} {other} ok"):
+                        cases.append((f"{key}{q}{cred}{nl}{tail}", f"{key}{red}{nl}{tail}", [cred]))
+        # a <private> block is masked whole, even when a value inside it has no closing quote
+        cases.append((f'x <private>my private note TOKEN="{cred}</private> tail', "x [private-redacted] tail",
+                      [cred, "my private note"]))
+        self.assertEqual(len(cases), 3 * 2 * (3 + 1 + 1 + 3 * 3) + 1)
+        for text, expected, hidden in cases:
+            self.assertEqual(redact_secrets_text(text), expected, repr(text))
+            shown, sent, public, body = self._redaction_boundaries(text)
+            self.assertEqual(shown, expected, repr(text))
+            self.assertEqual(sent, expected, repr(text))
+            for value in hidden:
+                self.assertNotIn(value, public, repr(text))
+                self.assertNotIn(value, body, repr(text))
+
+    def test_f16_scout_refusal_reason_never_echoes_command_arguments(self) -> None:
+        title = "Private-Title-Synth-0063"
+        command = f'hansa decide "{title}" --why "synthetic reason" --by principal'
+        for role in ("scout", "reviewer"):
+            v = self.tier0("run_command", {"CommandLine": command}, role=role)
+            self.assertEqual(v.decision, "deny", role)
+            self.assertNotIn(title, v.reason, role)
+            self.assertNotIn("synthetic reason", v.reason, role)
+            self.assertIn("reading commands only", v.reason, role)
+
+        async def run() -> None:
+            res = await self.ask(self.svc(RecordingBackend(ALLOW_LOW)), "run_command", {"CommandLine": command},
+                                 call_id="d1", role="scout")
+            self.assertEqual(res["decision"], "deny")
+            self.assertNotIn(title, json.dumps(res))
+            recs = self.audit_records()
+            self.assertTrue(any(r["decision"] == "deny" and r["tier"] == 0 for r in recs))
+            self.assertNotIn(title, self.audit.read_text(encoding="utf-8"))
+
+        asyncio.run(run())
+
+    def test_f16_failed_audit_append_is_rolled_back(self) -> None:
+        import errno
+
+        from hansa.auto_approve import audit as audit_mod
+        from hansa.auto_approve.audit import AuditError
+
+        path = self.desk.root / ".hansa" / "rollback-audit.jsonl"
+        write_audit_record(path, {"tier": 0, "decision": "deny", "source": "policy", "n": 1})
+        real_write = os.write
+
+        def short_write(fd, data):
+            return real_write(fd, data[:7])  # a real partial append
+
+        def failing_write(fd, data):
+            real_write(fd, data[:5])
+            raise OSError(errno.EIO, "synthetic I/O error")
+
+        for n, fake in enumerate((short_write, failing_write), start=2):
+            with unittest.mock.patch.object(audit_mod.os, "write", side_effect=fake):
+                with self.assertRaises(AuditError):
+                    write_audit_record(path, {"tier": 0, "decision": "auto_approve", "source": "policy", "n": -n})
+            write_audit_record(path, {"tier": 0, "decision": "deny", "source": "policy", "n": n})
+        lines = path.read_text(encoding="utf-8").splitlines()
+        records = [json.loads(line) for line in lines]  # every line parses: no partial record left behind
+        self.assertEqual([r["n"] for r in records], [1, 2, 3])
+        self.assertTrue(path.read_bytes().endswith(b"\n"))
 
 if __name__ == "__main__":
     unittest.main()
