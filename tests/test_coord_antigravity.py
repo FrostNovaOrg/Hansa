@@ -135,12 +135,25 @@ class CoordAntigravityTest(DeskCase):
         self.assertTrue(hasattr(ag_shim.Run, "dog"))
         self.assertTrue(hasattr(cx_shim.Run, "dog"))
 
+    def test_coordinator_env_prefers_signed_in_host_home(self) -> None:
+        host_home = self.tmp / "real-host-home"
+        (host_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        ag_home = self.tmp / "isolated-ag-home"
+        (ag_home / ".gemini").mkdir(parents=True)
+
+        env = coord_antigravity.coordinator_antigravity_env(
+            self.desk,
+            {"antigravity_home": str(ag_home)},
+            base_env={"HOME": str(host_home)},
+        )
+        self.assertEqual(env["HOME"], str(host_home))
+
     def test_coordinator_env_pins_project_memory_home_when_ag_home_overrides_home(self) -> None:
         """P1-8: Even when antigravity_home/.gemini overrides HOME, PROJECT_MEMORY_HOME stays pinned to host home."""
         ag_home = self.tmp / "isolated-ag-home"
         (ag_home / ".gemini").mkdir(parents=True)
         host_home = self.tmp / "real-host-home"
-        host_home.mkdir()
+        (host_home / ".gemini").mkdir(parents=True)
         env = coord_antigravity.coordinator_antigravity_env(
             self.desk,
             {"antigravity_home": str(ag_home)},
@@ -148,6 +161,52 @@ class CoordAntigravityTest(DeskCase):
         )
         self.assertEqual(env["HOME"], str(ag_home))
         self.assertEqual(env["PROJECT_MEMORY_HOME"], str((host_home / ".agent-memory").resolve()))
+
+    def test_coordinator_env_honors_provider_home_policy(self) -> None:
+        host_home = self.tmp / "real-host-home"
+        (host_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        ag_home = self.tmp / "isolated-ag-home"
+        (ag_home / ".gemini").mkdir(parents=True)
+        provider = {"antigravity_home": str(ag_home)}
+        base_env = {"HOME": str(host_home)}
+        self.assertEqual(coord_antigravity.save_policy(self.desk, {"use_provider_home": True}), [])
+
+        env = coord_antigravity.coordinator_antigravity_env(self.desk, provider, base_env=base_env)
+        self.assertEqual(env["HOME"], str(ag_home))
+        self.assertEqual(env["PROJECT_MEMORY_HOME"], str((host_home / ".agent-memory").resolve()))
+
+        env = coord_antigravity.coordinator_antigravity_env(
+            self.desk, provider, base_env=base_env, policy={"use_provider_home": False},
+        )
+        self.assertEqual(env["HOME"], str(host_home))
+
+    def test_coordinator_env_keeps_host_home_without_provider_gemini(self) -> None:
+        host_home = self.tmp / "real-host-home"
+        host_home.mkdir()
+        ag_home = self.tmp / "isolated-ag-home"
+        ag_home.mkdir()
+
+        for provider in ({}, {"antigravity_home": str(ag_home)}):
+            with self.subTest(provider=provider):
+                env = coord_antigravity.coordinator_antigravity_env(
+                    self.desk, provider, base_env={"HOME": str(host_home)}, policy={"use_provider_home": True},
+                )
+                self.assertEqual(env["HOME"], str(host_home))
+
+    def test_coordinator_env_uses_account_home_when_base_home_is_missing_or_empty(self) -> None:
+        host_home = self.tmp / "real-host-home"
+        (host_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        ag_home = self.tmp / "isolated-ag-home"
+        (ag_home / ".gemini").mkdir(parents=True)
+
+        with mock.patch.dict(os.environ, {"HOME": str(host_home)}):
+            for base_env in ({}, {"HOME": ""}):
+                with self.subTest(base_env=base_env):
+                    env = coord_antigravity.coordinator_antigravity_env(
+                        self.desk, {"antigravity_home": str(ag_home)}, base_env=base_env,
+                    )
+                    self.assertEqual(env["HOME"], str(host_home))
+                    self.assertEqual(env["PROJECT_MEMORY_HOME"], str((host_home / ".agent-memory").resolve()))
 
     def test_doctor_fails_on_corrupt_policy_json_and_handles_null_thresholds(self) -> None:
         """P2-7: Corrupt policy JSON must fail doctor; null context thresholds must not raise TypeError."""
@@ -218,6 +277,7 @@ class CoordAntigravityTest(DeskCase):
 
     def test_policy_defaults_save_and_validation(self) -> None:
         pol = coord_antigravity.load_policy(self.desk)
+        self.assertIs(pol["use_provider_home"], False)
         self.assertEqual(pol["auto_approve"]["backend"], "agy_acp")
         self.assertTrue(pol["auto_approve"]["two_stage"])
         self.assertEqual(coord_antigravity.validate_policy(pol), [])
@@ -247,6 +307,16 @@ class CoordAntigravityTest(DeskCase):
         ok_disabled["context"]["hard_rotate_tokens"] = 0
         ok_disabled["watchdog"]["stall_abort_sec"] = 0
         self.assertEqual(coord_antigravity.validate_policy(ok_disabled), [])
+
+    def test_validate_policy_provider_home(self) -> None:
+        for value in (True, False, None):
+            with self.subTest(value=value):
+                self.assertEqual(coord_antigravity.validate_policy({"use_provider_home": value}), [])
+        for value in ("yes", 1):
+            with self.subTest(value=value):
+                problems = coord_antigravity.validate_policy({"use_provider_home": value})
+                self.assertEqual(len(problems), 1)
+                self.assertRegex(problems[0], r"use_provider_home.*boolean")
 
     def test_split_antigravity_model_spec(self) -> None:
         self.assertEqual(coord_antigravity.split_antigravity_model_spec("gemini-4-neon-high"), ("gemini-4-neon", "high"))
