@@ -6,7 +6,7 @@ Primary UX: Rich Textual terminal TUI (`HansaCoordinatorApp`) with:
 - Streaming conversation & tool call log with badged `[hansa]` untrusted inbox posts and
   `[helper:scout|reviewer|operator]` activity.
 - Passive notices for denials, retry challenges, Tier-0-only fallback and lockdown.
-- Slash commands: `/approval`, `/approve <id>`, `/autoreview`, `/compact`, `/clear`, `/model <m>`,
+- Slash commands: `/approval`, `/approve <id>`, `/autoreview`, `/compact`, `/clear`, `/resume [last|id]`, `/model <m>`,
   `/effort <low|medium|high|xhigh>`, `/status`, `/cancel`, `/quit`.
 
 Fallback UX: Zero-dependency plain ANSI asyncio CLI (`run_plain_cli`) if `textual` is not
@@ -113,6 +113,53 @@ def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
     emit_fn(f"  Active passive challenges ({len(ids)}): {', '.join(ids) or 'none'} · /approval")
 
 
+def _recap_lines(messages: list[dict[str, Any]], *, limit: int = 6, width: int = 200) -> list[str]:
+    """A brief recap of a resumed session's last messages, one line each."""
+    out: list[str] = []
+    for msg in (messages or [])[-limit:]:
+        who = "you" if msg.get("role") == "user" else "coordinator"
+        text = " ".join(str(msg.get("text") or "").split())
+        if len(text) > width:
+            text = text[: width - 1].rstrip() + "…"
+        out.append(f"  {who}> {text}")
+    return out
+
+
+def _session_line(s: dict[str, Any]) -> str:
+    when = s.get("updated_at") or (
+        time.strftime("%Y-%m-%d %H:%M", time.localtime(s["at"])) if isinstance(s.get("at"), (int, float)) and s["at"] else "?"
+    )
+    title = f" — {s['title']}" if s.get("title") else ""
+    tags = " [current]" if s.get("current") else ""
+    if s.get("exists_on_agent") is False:
+        tags += " [not listed by agy]"
+    model = f" · {s['model']}" if s.get("model") else ""
+    return f"  {s['session_id']} · {when}{model}{title}{tags}"
+
+
+async def _handle_resume_command(host: AntigravityCoordinatorHost, arg: str, emit_fn: Any) -> None:
+    if not arg:
+        sessions = await host.list_resumable_sessions()
+        if not sessions:
+            emit_fn("[resume] This desk has no earlier coordinator sessions.")
+            return
+        emit_fn(f"[resume] Coordinator sessions of this desk ({len(sessions)}, newest first) · /resume last · /resume <id-or-prefix>")
+        for s in sessions[:20]:
+            emit_fn(_session_line(s))
+        return
+    emit_fn(f"[resume] Switching to {arg} …")
+    res = await host.switch_session(arg)
+    if not res.get("ok"):
+        emit_fn(f"[resume] Not switched: {res.get('error')}")
+        for sid in res.get("candidates") or []:
+            emit_fn(f"  {sid}")
+        return
+    title = f" — {res['title']}" if res.get("title") else ""
+    emit_fn(f"[resume] Resumed session {res['session_id']}{title} ({res.get('replayed_count', 0)} recent messages).")
+    for line in _recap_lines(res.get("replayed_messages") or []):
+        emit_fn(line)
+
+
 async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emit_fn: Any) -> bool:
     """Handle TUI/CLI slash commands. Returns True if caller should exit."""
     parts = line.strip().split(None, 1)
@@ -130,6 +177,9 @@ async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emi
         return False
     if cmd == "/clear":
         await host.clear_session_with_memory_flush()
+        return False
+    if cmd == "/resume":
+        await _handle_resume_command(host, arg, emit_fn)
         return False
     if cmd == "/model":
         if not arg:
@@ -236,7 +286,7 @@ async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emi
         return False
     emit_fn(
         "[help] Commands: /approval [id], /approve <id>, /autoreview [status|unlock], /keepalive [on|off|30m|1h|now], "
-        "/compact, /clear, /model <id>, /effort <level>, /status, /cancel, /quit"
+        "/compact, /clear, /resume [last|<id>], /model <id>, /effort <level>, /status, /cancel, /quit"
     )
     return False
 
@@ -248,6 +298,8 @@ async def run_plain_cli(
     model: str = "",
     effort: str = "",
     clear_daily: str = "",
+    resume_session_id: str = "",
+    continue_last: bool = False,
 ) -> int:
     """Zero-dependency plain ANSI asyncio CLI fallback for SSH or headless terminals."""
     loop = asyncio.get_running_loop()
@@ -295,9 +347,15 @@ async def run_plain_cli(
         effort_override=effort,
         clear_daily=clear_daily,
         on_event=on_event,
+        resume_session_id=resume_session_id,
+        continue_last=continue_last,
     )
     snap = await host.start()
     write_line(_format_status_line(desk, snap))
+    if host.replayed_history:
+        write_line(f"[resume] Resumed session {snap.get('session_id')} — recent messages:")
+        for recap in _recap_lines(host.replayed_history):
+            write_line(recap)
     write_line("Type a prompt or /help for commands. Ctrl-D or /quit to exit.")
 
     line_queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -420,6 +478,8 @@ def run_textual_tui(
     model: str = "",
     effort: str = "",
     clear_daily: str = "",
+    resume_session_id: str = "",
+    continue_last: bool = False,
 ) -> int:
     """Launch the rich Textual TUI for Hansa's Antigravity ACP Coordinator."""
     from rich.text import Text
@@ -477,11 +537,18 @@ def run_textual_tui(
                 effort_override=effort,
                 clear_daily=clear_daily,
                 on_event=self._on_host_event,
+                resume_session_id=resume_session_id,
+                continue_last=continue_last,
             )
             try:
                 await self.host.start()
                 self._refresh_status()
                 self._log(f"Connected to Antigravity ACP ({self.host.model} / {self.host.thought_level or 'default'}).")
+                if self.host.replayed_history:
+                    sid = self.host.driver.session_id if self.host.driver is not None else ""
+                    self._log(f"[resume] Resumed session {sid} — recent messages:")
+                    for recap in _recap_lines(self.host.replayed_history):
+                        self._log(recap)
                 self.set_interval(5.0, self._refresh_status)
             except Exception as exc:  # noqa: BLE001
                 self._log(f"[error] Failed to start ACP coordinator: {exc}")
@@ -587,6 +654,8 @@ def launch_tui(
     effort: str = "",
     clear_daily: str = "",
     plain: bool = False,
+    resume_session_id: str = "",
+    continue_last: bool = False,
 ) -> int:
     """Launch the Antigravity coordinator TUI (`@earendil-works/pi-tui` preferred, else Textual, else plain CLI)."""
     pref = os.environ.get("HANSA_ANTIGRAVITY_UI", "").strip().lower()
@@ -599,6 +668,8 @@ def launch_tui(
                 model=model,
                 effort=effort,
                 clear_daily=clear_daily,
+                resume_session_id=resume_session_id,
+                continue_last=continue_last,
             )
         )
     if pref in ("", "pi", "pi-tui") and pi_tui_available():
@@ -610,6 +681,8 @@ def launch_tui(
             model=model,
             effort=effort,
             clear_daily=clear_daily,
+            resume_session_id=resume_session_id,
+            continue_last=continue_last,
         )
     if pref in ("", "textual") and textual_available():
         return run_textual_tui(
@@ -618,6 +691,8 @@ def launch_tui(
             model=model,
             effort=effort,
             clear_daily=clear_daily,
+            resume_session_id=resume_session_id,
+            continue_last=continue_last,
         )
     return asyncio.run(
         run_plain_cli(
@@ -626,5 +701,7 @@ def launch_tui(
             model=model,
             effort=effort,
             clear_daily=clear_daily,
+            resume_session_id=resume_session_id,
+            continue_last=continue_last,
         )
     )

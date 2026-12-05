@@ -91,6 +91,82 @@ for line in sys.stdin:
 """
 
 
+MOCK_RESUME_COORD_ACP = """
+import json, os, sys, uuid
+
+STORE = "@STORE@"
+
+def load():
+    try:
+        with open(STORE) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+def save(db):
+    with open(STORE, "w") as fh:
+        json.dump(db, fh)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+def update(sid, upd):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+
+CONFIG = [{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+           "options": [{"value": "default", "name": "Default"}]}]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if req_id is None:
+        continue
+    db = load()
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1,
+              "agentCapabilities": {"loadSession": True}, "agentInfo": {"name": "MockAgy", "version": "1.5.24"}}})
+    elif method == "session/new":
+        sid = str(uuid.uuid4())
+        db[sid] = []
+        save(db)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid, "configOptions": CONFIG}})
+    elif method == "session/list":
+        rows = [{"sessionId": s, "cwd": params.get("cwd"), "title": "t-" + s[:4]} for s in db]
+        rows.append({"sessionId": str(uuid.uuid4()), "cwd": params.get("cwd"), "title": "classifier"})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": rows}})
+    elif method == "session/load":
+        sid = params["sessionId"]
+        if sid not in db:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": "Session not found"}})
+            continue
+        for kind, text in db[sid]:
+            update(sid, {"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": CONFIG}})
+    elif method == "session/resume":
+        if params["sessionId"] not in db:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "Internal error"}})
+            continue
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": CONFIG}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": CONFIG}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        txt = params["prompt"][0]["text"]
+        db.setdefault(sid, []).extend([["user_message_chunk", txt], ["agent_message_chunk", "ACK:" + txt[:40]]])
+        save(db)
+        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ACK:" + txt[:40]}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
+"""
+
+
 class MockClassifier:
     async def evaluate(self, stage: str, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
         return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok"}), "mock-cls", 0.0002
@@ -493,6 +569,60 @@ for line in sys.stdin:
                 self.assertIn("[STALL 95s]", bar)
             finally:
                 await host.close()
+
+        asyncio.run(run())
+
+    def test_runtime_continue_resume_and_clear_across_processes(self) -> None:
+        """A second host --continue's the desk's last coordinator session (history replayed, no live events),
+        /clear opens a fresh one, /resume switches back, and session/list's foreign sessions never show."""
+        skip_unless_unix_sockets(self)
+        self._configure_ag_coordinator()
+        store = self.tmp / "mock-sessions.json"
+        mock_acp = self.tmp / "mock_resume_coord.py"
+        mock_acp.write_text(MOCK_RESUME_COORD_ACP.replace("@STORE@", str(store)), encoding="utf-8")
+
+        def host_for(events: list, **kw) -> runtime.AntigravityCoordinatorHost:
+            return runtime.AntigravityCoordinatorHost(
+                self.desk, on_event=events.append, classifier_backend=MockClassifier(),
+                agy_command_override=[sys.executable, str(mock_acp)], enable_notify_follower=False,
+                enable_keepalive=False, **kw,
+            )
+
+        async def run() -> None:
+            ev1: list = []
+            h1 = host_for(ev1)
+            await h1.start()
+            try:
+                first = h1.driver.session_id
+                await h1.send_prompt("Plan the release", origin="principal")
+            finally:
+                await h1.close()
+
+            ev2: list = []
+            h2 = host_for(ev2, continue_last=True)
+            await h2.start()
+            try:
+                self.assertEqual(h2.driver.session_id, first)
+                self.assertEqual(h2.replayed_history[0], {"role": "user", "text": "Plan the release"})
+                self.assertFalse(any(e.get("type") in ("text_chunk", "tool_call") for e in ev2))
+                self.assertEqual(h2.driver.transcript.principal_requests, ["Plan the release"])
+                listed = await h2.list_resumable_sessions()
+                self.assertEqual([s["session_id"] for s in listed], [first])
+                logs: list[str] = []
+                await tui._handle_slash_command(h2, "/resume last", logs.append)
+                self.assertIn("Not switched", "\n".join(logs))
+                await tui._handle_slash_command(h2, "/clear", logs.append)
+                second = h2.driver.session_id
+                self.assertNotEqual(second, first)
+                res = await h2.switch_session(first[:8])
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(h2.driver.session_id, first)
+                self.assertTrue(any(e.get("type") == "session_resumed" for e in ev2))
+                res = await h2.switch_session("99999999-0000-4000-8000-000000000000")
+                self.assertFalse(res["ok"])
+                self.assertEqual(h2.driver.session_id, first)
+            finally:
+                await h2.close()
 
         asyncio.run(run())
 

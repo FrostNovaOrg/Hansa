@@ -809,6 +809,37 @@ def transcript_of(env: dict, sid: str) -> str:
     return str(found[0]) if found else ""
 
 
+def antigravity_transcript_of(home: str, sid: str) -> str:
+    """The transcript of the Antigravity conversation with this id under this HOME (the layout agy acp writes and
+    the session driver's error tailer reads): .gemini/antigravity-cli/brain/<id>/.system_generated/logs/
+    transcript.jsonl; '' when it is not a file there."""
+    if not sid or not CONVERSATION_ID.fullmatch(sid):
+        return ""
+    path = Path(os.path.expanduser(home or os.environ.get("HOME") or "~"), ".gemini", "antigravity-cli", "brain", sid,
+                ".system_generated", "logs", "transcript.jsonl")
+    try:
+        return str(path) if path.is_file() else ""
+    except OSError:
+        return ""
+
+
+def record_antigravity_conversation(desk: Desk, pid: int, sid: str, *, home: str = "") -> None:
+    """Keep in the coordinator's start record the Antigravity conversation its session runs now (the session id
+    agy acp gave it at start, /clear, rotation or /resume), so hansa up resumes it. Only for the recorded
+    Antigravity coordinator's session (this pid, still running), only for a conversation id, only when changed."""
+    if not isinstance(sid, str) or not CONVERSATION_ID.fullmatch(sid):
+        return
+    rec = read_coordinator(desk)
+    if rec.get("kind") != "coordinator" or rec.get("coordinator_kind") != "antigravity" or still_runs(rec) != pid:
+        return
+    new = {"id": sid, "transcript": antigravity_transcript_of(home, sid)}
+    if rec.get("conversation") != new:
+        try:
+            write_json(desk.state_dir / COORDINATOR_START, {**rec, "conversation": new})
+        except OSError:
+            pass
+
+
 def conversation_plan(rec: dict) -> dict:
     """How a start again picks the coordinator's conversation, by its record: {'how': 'resume', 'id'} its own,
     by its id; {'how': 'new', 'id', 'why'} none, as it had none to resume ('none') or its transcript is gone
@@ -996,13 +1027,20 @@ def record_coordinator(desk: Desk, clear: str, words: list, *, coordinator_kind:
     recorded, else why not. Its own option, the words it gave claude (or Antigravity flags), the desk, tmux and
     the launch settings."""
     is_ag = coordinator_kind == "antigravity"
-    kept_words = list(words) if is_ag else unpicked(words)
+    kept_words = unpicked(words)
+    if is_ag:
+        # Antigravity: an explicit --resume <id> seeds the conversation; else none until agy acp opens one
+        # (the host records it then: record_antigravity_conversation)
+        sid = picked(words)
+        conv = conversation_of(desk, sid) if isinstance(sid, str) and CONVERSATION_ID.fullmatch(sid) else \
+            {"conversation": None}
+    else:
+        conv = conversation_of(desk, picked(words))
     rec = {"kind": "coordinator", "hansa": hansa_command(), "clear_daily": clear, "words": kept_words,
            "folder": str(desk.root), "tmux": record_tmux(), "env": start_env(desk, os.environ),
            "session": {"pid": os.getpid(), "start": proc_start(os.getpid())},
            "turn_hooks": not is_ag,
-           **({"coordinator_kind": "antigravity", "conversation": None} if is_ag
-              else conversation_of(desk, picked(words)))}
+           **({"coordinator_kind": "antigravity"} if is_ag else {}), **conv}
     # the words kept: those that pick a conversation (as --resume <its id>) are not, so they refuse nothing
     return _keep(desk, rec, unsafe(desk, [clear, *rec["words"], str(desk.root)]))
 
@@ -1058,10 +1096,11 @@ def restart_plan(desk: Desk, rec: dict, conv: dict = None) -> dict:
         clear = ["--clear-daily", rec["clear_daily"]] if isinstance(rec.get("clear_daily"), str) and \
             rec.get("clear_daily") else []
         if rec.get("coordinator_kind") == "antigravity":
-            ag_conv = {"how": "new"}
-            cmd = [hansa, *desk_words, "coordinator", *clear, *words]
+            # the recorded Antigravity conversation (record_antigravity_conversation) by its id, as hansa
+            # coordinator's --resume ID; --continue for its latest; none for a new one
+            cmd = [hansa, *desk_words, "coordinator", *clear, *resumed(words, pick_words(conv))]
             return {"cmd": cmd, "hand": cmd, "folder": str(desk.root), "words": words, "kind": "coordinator",
-                    "coordinator_kind": "antigravity", "conversation": ag_conv}
+                    "coordinator_kind": "antigravity", "conversation": conv}
         cmd = [hansa, *desk_words, "coordinator", *clear, *resumed(words, pick_words(conv))]
         return {"cmd": cmd, "hand": cmd, "folder": str(desk.root), "words": words, "kind": "coordinator",
                 "conversation": conv}
