@@ -81,8 +81,24 @@ CLI_AUTH_OPTIONS = frozenset({"-u", "-U", "--user", "--proxy-user", "--http-user
 # Programs whose `-u` is not a credential option (its value is kept unless it holds a colon).
 NON_AUTH_U_PROGRAMS = frozenset({
     "diff", "sort", "git", "python", "pytest", "ls", "cp", "mv", "tar", "uniq", "tee", "ln", "chmod", "date",
-    "uname", "id", "env", "make", "ruff", "rg", "grep", "set", "sh", "bash", "zsh", "cat", "head", "tail", "touch",
+    "uname", "id", "make", "ruff", "rg", "grep", "set", "sh", "bash", "zsh", "cat", "head", "tail", "touch",
 })
+# Command wrappers: the program they run is the effective command of their segment. Each maps to its options that
+# take a separate value (so the value is not mistaken for the wrapped program).
+_WRAPPER_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "-C", "-S", "-P", "--unset", "--chdir", "--split-string"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group",
+                       "--chdir", "--host", "--prompt", "--role", "--type", "--other-user", "--command-timeout"}),
+    "doas": frozenset({"-u", "-C"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "nohup": frozenset(),
+    "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
+    "time": frozenset({"-f", "-o", "--format", "--output"}),
+    "command": frozenset(),
+    "exec": frozenset({"-a"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+}
+_DURATION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[smhd]?$")
 # A flag whose separate next argv element is a secret (`--password VALUE`, `--token VALUE`, ...).
 _SECRET_FLAG_WORD_RE = re.compile(
     r"(?i)^--?[A-Za-z0-9-]*(?:token|secret|passw(?:or)?d|passphrase|api-?key|apikey|credential|auth)[A-Za-z0-9-]*$"
@@ -90,15 +106,50 @@ _SECRET_FLAG_WORD_RE = re.compile(
 REDACTED = "<redacted>"
 
 
-def _segment_program(text: str, pos: int) -> str:
-    """The program name of the shell command segment of `text` that holds position `pos`."""
-    start = max(text.rfind(c, 0, pos) for c in ";|&\n(`") + 1
-    for word in text[start:pos].split():
-        word = word.strip("\"'")
-        if "=" in word and not word.startswith("-"):
-            continue  # NAME=value prefix
-        return _program_name(word) if word else ""
+def _effective_program(words: list[str]) -> str:
+    """The program a command segment runs, given the segment's words up to (not including) an option.
+
+    Leading NAME=value assignments are skipped, and so are command wrappers (env, sudo, doas, nice, nohup, timeout,
+    time, command, exec, stdbuf) with their options and option values: `env LC_ALL=C curl` runs curl. '' when the
+    words name no program yet (e.g. the option belongs to a wrapper itself): callers then treat it as unknown."""
+    i, n = 0, len(words)
+    while i < n:
+        w = words[i]
+        if "=" in w and not w.startswith(("=", "-")) and "/" not in w.split("=", 1)[0]:
+            i += 1  # NAME=value prefix
+            continue
+        prog = _program_name(w)
+        if prog not in _WRAPPER_VALUE_OPTIONS:
+            return prog
+        value_opts = _WRAPPER_VALUE_OPTIONS[prog]
+        i += 1
+        while i < n and words[i].startswith("-") and words[i] != "-":
+            opt = words[i]
+            i += 1
+            if opt == "--":
+                break
+            if opt in value_opts:
+                i += 1  # its separate value
+        if prog == "timeout" and i < n and _DURATION_RE.match(words[i]):
+            i += 1  # timeout's duration
     return ""
+
+
+def _segment_program(text: str, pos: int) -> str:
+    """The effective program of the shell command segment of `text` that holds position `pos` (the segment starts
+    after the nearest separator: newline, `;`, `|`, `&`, `(` or a backtick)."""
+    start = max(text.rfind(c, 0, pos) for c in ";|&\n(`") + 1
+    return _effective_program([w.strip("\"'") for w in text[start:pos].split()])
+
+
+def _argv_program(argv: list[Any] | tuple[Any, ...], index: int) -> str:
+    """The effective program owning argv element `index` (the segment starts after the last operator element)."""
+    words = [w for w in argv[:index] if isinstance(w, str)]
+    start = 0
+    for k, w in enumerate(words):
+        if w and all(c in _SHELL_OPERATOR_CHARS for c in w):
+            start = k + 1
+    return _effective_program(words[start:])
 
 
 def _auth_value_is_secret(option: str, value: str, program: str) -> bool:
@@ -152,12 +203,11 @@ def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> 
         return out
     if isinstance(value, (list, tuple)):
         # An argv list (["curl", "-u", "user:secret", ...]): the element after an auth option or a secret flag.
-        program = _program_name(value[0]) if value and isinstance(value[0], str) else ""
         items: list[Any] = []
         prev: Any = None
-        for v in value:
+        for idx, v in enumerate(value):
             if isinstance(prev, str) and isinstance(v, str) and v and (
-                (prev in CLI_AUTH_OPTIONS and _auth_value_is_secret(prev, v, program))
+                (prev in CLI_AUTH_OPTIONS and _auth_value_is_secret(prev, v, _argv_program(value, idx - 1)))
                 or _SECRET_FLAG_WORD_RE.match(prev)
             ):
                 items.append(REDACTED)

@@ -2130,5 +2130,71 @@ for line in sys.stdin:
                 self.assertNotIn("my-private", v.reason, (role, tool))
 
 
+    # ------------------------------------------------------------------ t0043 follow-up (t0039 finding)
+
+    def test_f15_f17_wrapped_and_chained_curl_credentials_are_redacted(self) -> None:
+        from hansa.auto_approve import ChallengeRegistry
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+        from hansa.auto_approve.evidence import NON_AUTH_U_PROGRAMS, redact_secrets_text, redact_value
+
+        self.assertNotIn("env", NON_AUTH_U_PROGRAMS)  # env is a wrapper: its -u never exempts a wrapped curl -u
+        tok = "TOKEN-env-wrapped-0042"
+        texts = [f"env LC_ALL=C curl -u {tok} https://example.invalid",
+                 f"diff -u a b; curl -u {tok} https://example.invalid",
+                 f"diff -u a b\ncurl -u {tok} https://example.invalid",
+                 f"timeout 10 nice -n 5 env A=1 curl -u {tok} https://example.invalid"]
+        argvs = [["env", "LC_ALL=C", "curl", "-u", tok, "https://example.invalid"],
+                 ["diff", "-u", "a", "b", "&&", "curl", "-u", tok, "https://example.invalid"]]
+        for text in texts:
+            self.assertNotIn(tok, redact_secrets_text(text), text)
+        for argv in argvs:
+            self.assertNotIn(tok, json.dumps(redact_value(argv)), argv)
+        # plain non-auth -u keeps its value, also behind a wrapper
+        for text in ("diff -u a b", "sort -u file", "env LC_ALL=C sort -u file", "git push -u origin main"):
+            self.assertEqual(redact_secrets_text(text), text)
+        self.assertEqual(redact_value(["diff", "-u", "a", "b"]), ["diff", "-u", "a", "b"])
+        self.assertEqual(redact_value(["env", "LC_ALL=C", "sort", "-u", "f"]), ["env", "LC_ALL=C", "sort", "-u", "f"])
+
+        # public challenge status (the JSON status file serializes to_public_dict())
+        reg = ChallengeRegistry()
+        cases = [{"CommandLine": t} for t in texts] + [{"argv": a} for a in argvs]
+        for n, args in enumerate(cases):
+            ch = reg.register(tool_call_id=f"w{n}", fingerprint=f"fw{n}", session_id="s", role="operator",
+                              prefix_revision=0, mode_revision=0, tool_name="run_command", args=args, cwd=".",
+                              reason="denied", risk="high")
+            self.assertNotIn(tok, json.dumps(ch.to_public_dict()), args)
+
+        # HTTP classifier evidence, built the way the service builds it
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        for args in cases:
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Fetch the status page")
+            tb.record_tool_start("h1", "run_command", dict(args))
+            evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
+                                             tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
+            self.assertIn(tok, evidence)  # the fixture really carries it before redaction
+            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+                asyncio.run(backend.evaluate("fast", evidence))
+            self.assertNotIn(tok, bodies[-1], args)
+            self.assertIn("curl", bodies[-1])
+        self.assertEqual(len(bodies), len(cases))
+
+
 if __name__ == "__main__":
     unittest.main()
