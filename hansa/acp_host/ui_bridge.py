@@ -294,6 +294,24 @@ class UIBridgeServer:
             await self._drop(writer)
             return
         # Authenticated: become the one live client and flush buffered startup frames in order
+        try:
+            why = await self._claim_and_flush(writer)
+        except BaseException:
+            # F-01: cancelled (bridge.close()) or failed while waiting for the send lock or flushing: the pending
+            # connection is closed, never left open
+            if self._writer is writer:
+                self._writer = None
+            await self._drop(writer)
+            raise
+        if why:
+            self._reject(why)
+            await self._drop(writer)
+            return
+        await self._serve(reader, writer)
+
+    async def _claim_and_flush(self, writer: asyncio.StreamWriter) -> str:
+        """Claim the single client slot for writer and flush the backlog to it: '' when claimed, else why not."""
+        why = ""
         async with self._send_lock:
             # F-01: claim the single client slot atomically: another connection may have authenticated meanwhile;
             # the newcomer is refused and the live client is never replaced or disconnected
@@ -315,10 +333,9 @@ class UIBridgeServer:
                 for payload in pending:
                     if not await self._write_unlocked(writer, payload):
                         break
-        if why:
-            self._reject(why)
-            await self._drop(writer)
-            return
+        return why
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             while not self._closed and self._writer is writer:
                 try:
@@ -444,6 +461,7 @@ async def _run_pi_tui_async(
     slash_tasks: set[asyncio.Task[Any]] = set()
     control_tasks: set[asyncio.Task[Any]] = set()  # cancel and /cancel
     list_tasks: set[asyncio.Task[Any]] = set()  # list_sessions
+    overflow_tasks: set[asyncio.Task[Any]] = set()  # at most one "too many session lists" answer in flight
 
     def _status_payload() -> dict[str, Any]:
         snap = host.status_snapshot() if host is not None else {}
@@ -558,7 +576,11 @@ async def _run_pi_tui_async(
         if mtype == "list_sessions":
             task = spawn_tracked(send_sessions_list(), list_tasks, MAX_PENDING_LISTS)
             if task is None:
-                await sessions_list_full()
+                # A02: the overflow answer is written off the reader too (a stalled write never holds up a buffered
+                # cancel or quit); one in flight answers every overflowing request meanwhile
+                task = spawn_tracked(sessions_list_full(), overflow_tasks, 1)
+                if task is None and overflow_tasks:
+                    task = next(iter(overflow_tasks))
             return task
         if mtype == "slash":
             line = str(msg.get("line") or "").strip()
@@ -756,9 +778,9 @@ async def _run_pi_tui_async(
     finally:
         quit_event.set()
         remove_token_file(token_path)
-        for task in [*slash_tasks, *control_tasks, *list_tasks]:
+        for task in [*slash_tasks, *control_tasks, *list_tasks, *overflow_tasks]:
             task.cancel()
-        for task in [*tasks, *list(slash_tasks), *list(control_tasks), *list(list_tasks)]:
+        for task in [*tasks, *list(slash_tasks), *list(control_tasks), *list(list_tasks), *list(overflow_tasks)]:
             if not task.done():
                 task.cancel()
             try:

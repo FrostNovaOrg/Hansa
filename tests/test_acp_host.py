@@ -2891,6 +2891,35 @@ class ACPHostHardeningTest(DeskCase):
         self.assertIsNone(ends[0]["result"])
         self.assertIn("respawn failed", ends[0]["error"])
 
+    def test_a06_a_prompt_with_no_live_session_fails_cleanly_with_one_turn_end(self) -> None:
+        """After an earlier failed respawn left no driver (or one without a session), send_prompt raises a clean
+        RuntimeError (never a bare AssertionError) and sends one turn_end with result=None and an error."""
+        dead = _HostDriver()
+        dead.session_id = ""
+        stopped = _HostDriver()
+        stopped.is_running = False
+        for name, driver in (("no driver", None), ("no session", dead), ("not running", stopped)):
+            with self.subTest(name):
+                host, events = self._host(driver)
+
+                async def run():
+                    try:
+                        return await host.send_prompt("next question")
+                    except BaseException as exc:  # noqa: BLE001
+                        return exc
+
+                result = asyncio.run(run())
+                self.assertIs(type(result), RuntimeError)
+                self.assertIn("coordinator session is not running", str(result))
+                ends = [e for e in events if e.get("type") == "turn_end"]
+                self.assertEqual(len(ends), 1)
+                self.assertIsNone(ends[0]["result"])
+                self.assertIn("coordinator session is not running", ends[0]["error"])
+                if driver is not None:
+                    self.assertEqual(driver.prompts, [])  # nothing was sent to a dead session
+                self.assertFalse(host._turn_lock.locked())
+                self.assertFalse(host.status_snapshot()["busy"])
+
     def test_a06_a_replacement_that_cannot_open_a_session_fails_the_turn(self) -> None:
         """After a wedged proactive /compact the replacement driver starts (is_running) but session/new is refused:
         the half-started driver is closed, self.driver is None, and send_prompt raises with one failed turn_end."""
@@ -3598,6 +3627,7 @@ class _BridgeWriter(_FakeWriter):
         self.aborted = False
         self.on_frame = on_frame
         self.stall = stall
+        self.on_drain = None  # an async callable awaited by every drain (to stall chosen frames)
         self.transport = self
 
     def write(self, data: bytes) -> None:
@@ -3609,6 +3639,8 @@ class _BridgeWriter(_FakeWriter):
     async def drain(self) -> None:
         if self.stall:
             await asyncio.Event().wait()  # a client that never reads
+        if self.on_drain is not None:
+            await self.on_drain()
 
     def abort(self) -> None:
         self.aborted = self.closed = True
@@ -3783,6 +3815,34 @@ class UIBridgeHardeningTest(DeskCase):
             first_reader.feed_eof()
             await asyncio.wait_for(t1, timeout=5)
             self.assertEqual(received, [{"type": "cancel"}])  # the second's quit never reached the host
+
+        asyncio.run(run())
+
+    def test_f01_a_connection_waiting_for_the_send_lock_is_closed_by_bridge_close(self) -> None:
+        async def run() -> None:
+            received: list = []
+            bridge = self._bridge(received)
+            reader = _client_reader({"type": "auth", "token": self.TOKEN}, eof=False)
+            writer = _BridgeWriter()
+            await bridge._send_lock.acquire()  # a slow send holds the lock while the client authenticates
+            try:
+                task = asyncio.create_task(bridge._on_connect(reader, writer))
+                for _ in range(500):  # authenticated (auth frame read) and now waiting for the lock
+                    if len(reader._buffer) == 0 and bridge._client_tasks:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+                self.assertFalse(writer.closed)
+                self.assertFalse(bridge.connected)
+                await bridge.close()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+            finally:
+                bridge._send_lock.release()
+            self.assertTrue(writer.closed)
+            self.assertFalse(bridge.connected)
+            self.assertEqual(writer.buf, b"")
+            self.assertEqual(received, [])
 
         asyncio.run(run())
 
@@ -4096,7 +4156,7 @@ class UIBridgeHardeningTest(DeskCase):
 
     def _launch(self, *, host_start=None, slash=None, node_connects=True, node_exit_code=None,
                 node_ignores_shutdown=False, connect_timeout=5.0, client_frames=(), frames_after_init=(),
-                host_cancel=None, host_list=None, quit_when=None):
+                host_cancel=None, host_list=None, quit_when=None, frame_hook=None, drain_hook=None):
         """Run _run_pi_tui_async with a fake Node process and host; the real UIBridgeServer serves the fake
         frontend's connection through its own reader loop. Returns (result or exception, record)."""
         from unittest import mock
@@ -4194,6 +4254,8 @@ class UIBridgeHardeningTest(DeskCase):
                 if frame.get("type") == "init":
                     for later in frames_after_init:  # what the user types once the host is up
                         rec["reader"].feed_data((json.dumps(later) + "\n").encode("utf-8"))
+                if frame_hook is not None:
+                    frame_hook(rec, frame)
                 if quit_when is not None and quit_when(rec["frames"]) and "quit_sent" not in rec:
                     rec["quit_sent"] = True
                     rec["reader"].feed_data(b'{"type": "quit"}\n')
@@ -4203,6 +4265,8 @@ class UIBridgeHardeningTest(DeskCase):
             reader = _client_reader({"type": "auth", "token": token}, *client_frames, eof=False)
             rec["reader"] = reader
             writer = _BridgeWriter(on_frame)
+            if drain_hook is not None:
+                writer.on_drain = lambda: drain_hook(rec)
             rec["client"] = asyncio.create_task(servers["cb"](reader, writer))
             return proc
 
@@ -4331,23 +4395,66 @@ class UIBridgeHardeningTest(DeskCase):
     def test_a02_a_slow_session_list_does_not_delay_quit(self) -> None:
         self._assert_quit_not_held_by({"type": "list_sessions"}, host_list=True)
 
-    def test_a02_pending_session_lists_never_crowd_out_a_cancel(self) -> None:
+    def test_a02_pending_session_lists_never_crowd_out_either_cancel_route(self) -> None:
+        """With 16 session lists stuck (and a 17th refused), 'cancel' reaches host.cancel_turn() (count 1) and then
+        '/cancel' does too (count 2): each route is checked on its own."""
         async def stuck(rec):
             rec["lists"] = rec.get("lists", 0) + 1
             await asyncio.Event().wait()
 
-        def cancel_acknowledged(frames):
-            return any(f.get("type") == "system_log" and "已请求取消" in f.get("text", "") for f in frames)
+        def acks(rec):
+            return [f for f in rec["frames"] if f.get("type") == "system_log" and "已请求取消" in f.get("text", "")]
+
+        def frame_hook(rec, frame):
+            if frame.get("type") != "system_log" or "已请求取消" not in frame.get("text", ""):
+                return
+            rec.setdefault("cancels_at_ack", []).append(rec["cancels"])
+            if len(acks(rec)) == 1:  # 'cancel' answered: now try the slash route alone
+                rec["reader"].feed_data(b'{"type": "slash", "line": "/cancel"}\n')
+            elif len(acks(rec)) == 2:
+                rec["reader"].feed_data(b'{"type": "quit"}\n')
 
         frames = tuple({"type": "list_sessions"} for _ in range(self.ub.MAX_PENDING_LISTS + 1))
-        frames += ({"type": "cancel"}, {"type": "slash", "line": "/cancel"})
-        result, rec = self._launch(frames_after_init=frames, host_list=stuck, quit_when=cancel_acknowledged)
+        frames += ({"type": "cancel"},)
+        result, rec = self._launch(frames_after_init=frames, host_list=stuck, frame_hook=frame_hook)
         self.assertEqual(result, 0, rec)
         self.assertEqual(rec["lists"], self.ub.MAX_PENDING_LISTS)  # the 17th was refused, not queued
-        self.assertGreaterEqual(rec["cancels"], 1)  # the cancel reached the host despite 16 pending lists
+        self.assertEqual(rec["cancels_at_ack"], [1, 2])  # 'cancel' -> 1, then '/cancel' -> 2
+        self.assertEqual(rec["cancels"], 2)
         warn = [f for f in rec["frames"] if f.get("type") == "system_log" and "会话列表请求过多" in f.get("text", "")]
         self.assertEqual(len(warn), 1)
         self.assertIn({"type": "sessions_list", "sessions": []}, rec["frames"])  # the picker's wait still ends
+
+    def test_a02_a_stalled_overflow_answer_never_blocks_cancel_or_quit(self) -> None:
+        """The 17th list_sessions is answered off the reader: while writing its warning stalls, the buffered
+        'cancel', '/cancel' and 'quit' after it are all read and acted on."""
+        async def stuck(rec):
+            rec["lists"] = rec.get("lists", 0) + 1
+            await asyncio.Event().wait()
+
+        async def drain_hook(rec):
+            last = rec["frames"][-1] if rec["frames"] else {}
+            if "会话列表请求过多" not in str(last.get("text", "")) or rec.get("stalled"):
+                return
+            rec["stalled"] = True
+            # hold the overflow warning's write until the reader has taken every buffered frame and both cancels
+            # reached the host; were the reader blocked behind this write, that never happens
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 3.0
+            while not (rec["cancels"] >= 2 and len(rec["reader"]._buffer) == 0):
+                if loop.time() > deadline:
+                    rec["stall_timed_out"] = True
+                    return
+                await asyncio.sleep(0.01)
+
+        frames = tuple({"type": "list_sessions"} for _ in range(self.ub.MAX_PENDING_LISTS + 1))
+        frames += ({"type": "cancel"}, {"type": "slash", "line": "/cancel"}, {"type": "quit"})
+        result, rec = self._launch(frames_after_init=frames, host_list=stuck, drain_hook=drain_hook)
+        self.assertEqual(result, 0, rec)
+        self.assertTrue(rec.get("stalled"))
+        self.assertNotIn("stall_timed_out", rec)
+        self.assertEqual(rec["cancels"], 2)
+        self.assertEqual(rec["closed"], 1)
 
     def test_a02_cancel_and_session_list_errors_are_reported(self) -> None:
         async def fails(rec):
@@ -4364,6 +4471,35 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertTrue(any("取消当前轮次失败" in t and "host unreachable" in t for t in logs), logs)
         self.assertTrue(any("无法列出会话" in t and "host unreachable" in t for t in logs), logs)
         self.assertIn({"type": "sessions_list", "sessions": []}, rec["frames"])
+
+    def test_a05_plain_is_chosen_before_pi_tui_is_probed(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        from hansa.acp_host import tui
+
+        opened: list = []
+
+        async def fake_plain(desk, **kw):
+            opened.append("plain")
+            return 0
+
+        def no_probe():
+            raise AssertionError("pi_tui_available() must not run for a plain launch")
+
+        cases = [("pi-tui", True, True), ("plain", False, True), ("", True, True), ("", False, False)]
+        for pref, plain, tty in cases:  # --plain, HANSA_ANTIGRAVITY_UI=plain, and an unforced launch with no TTY
+            with self.subTest(pref=pref, plain=plain, tty=tty):
+                opened.clear()
+                with mock.patch.dict(os.environ, {"HANSA_ANTIGRAVITY_UI": pref}), \
+                        mock.patch.object(tui.sys.stdin, "isatty", lambda: tty), \
+                        mock.patch.object(tui.sys.stdout, "isatty", lambda: tty), \
+                        mock.patch.object(tui, "pi_tui_available", no_probe), \
+                        mock.patch.object(tui, "run_plain_cli", fake_plain), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(tui.launch_tui(self.desk, plain=plain), 0)
+                self.assertEqual(opened, ["plain"])
 
     def test_a05_a_forced_launch_probes_pi_tui_availability_once(self) -> None:
         import contextlib

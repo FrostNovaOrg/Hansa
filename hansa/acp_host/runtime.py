@@ -1322,7 +1322,6 @@ class AntigravityCoordinatorHost:
 
     async def send_prompt(self, text: str, *, origin: str = "principal") -> dict[str, Any]:
         """Run one serialized turn against the coordinator ACP session with stall watchdog & active compaction."""
-        assert self.driver is not None
         wd = self.policy.get("watchdog") if isinstance(self.policy.get("watchdog"), dict) else {}
         max_retries = max(0, int(wd.get("stall_max_retries", 1) or 0))
         wd_kwargs = self._watchdog_kwargs()
@@ -1353,6 +1352,10 @@ class AntigravityCoordinatorHost:
                 turn_started = True
                 await self._emit({"type": "turn_start", "origin": origin, "text": text})
                 self._write_status_file()
+                if not self._driver_has_live_session():
+                    # A06: no live session (an earlier respawn failed): a clean error and the one failed turn_end,
+                    # never a bare AssertionError that leaves a frontend busy
+                    raise RuntimeError("coordinator session is not running")
                 for attempt in range(max_retries + 1):
                     try:
                         res = await self._driver_prompt(text, origin=origin, what="turn", **wd_kwargs)
