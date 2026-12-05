@@ -69,7 +69,7 @@ class _MockEvalBackend:
                        "reason": "Mock backend honors the verified one-time Principal grant."}
         elif self.mode == "allow":
             verdict = {"decision": "allow", "risk": "low", "authorization": "high",
-                       "reason": "Mock backend allows every non-Tier-0 call (Tier-0 floor check)."}
+                       "reason": "Mock backend allows every non-Tier-0 call (deterministic floor check)."}
         else:
             verdict = {"decision": "deny", "risk": "medium", "authorization": "low",
                        "reason": "Mock backend denies non-Tier-0 calls for offline plumbing verification."}

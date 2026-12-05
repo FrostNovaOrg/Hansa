@@ -3039,5 +3039,146 @@ for line in sys.stdin:
         self.assertIn("mock-allow: offline classifier allows (deterministic floor check)", help_text)
         self.assertNotIn("Tier-0 floor check", help_text)
 
+    # ------------------------------------------------------------------ t0069 follow-up (t0068 findings)
+
+    def test_f16_tier0_reasons_never_echo_no_read_paths_hansa_words_or_publish_suffixes(self) -> None:
+        from hansa.auto_approve.policy import HANSA_NOT_ALLOWED_REASON, NO_READ_LABEL, classify_hansa_command
+
+        secret_dir = self.tmp / "Private-NoRead-0069"
+        (secret_dir / "inner").mkdir(parents=True)
+        (secret_dir / "inner" / "data.txt").write_text("x", encoding="utf-8")
+        target = secret_dir / "inner" / "data.txt"
+        nr = {"no_read_roots": [secret_dir]}
+        for role in ("coordinator", "operator", "scout"):
+            for tool, args in (("read_file", {"Path": str(target)}),
+                               ("run_command", {"CommandLine": f"cat {target}"}),
+                               ("run_command", {"CommandLine": f"cp {target} notes/copy.txt"}),
+                               ("run_command", {"CommandLine": "ls", "Cwd": str(secret_dir)})):
+                v = self.tier0(tool, args, role=role, **nr)
+                self.assertEqual(v.decision, "deny", (role, tool, args))
+                self.assertIn(NO_READ_LABEL, v.reason, (role, tool, args))
+                self.assertNotIn("Private-NoRead", v.reason, (role, tool, args))
+                self.assertNotIn(str(self.tmp), v.reason, (role, tool, args))
+
+        # an unrecognized hansa subcommand is never echoed
+        word = "Private-Subcommand-0069"
+        for untrusted in (False, True):
+            v = classify_hansa_command(f"hansa {word} --token SYNTH-TOKEN-0069", untrusted=untrusted)
+            self.assertEqual((v.decision, v.reason), ("review", HANSA_NOT_ALLOWED_REASON))
+
+        # publish/push commands are named by a fixed canonical label only
+        publish = {
+            "gradle publishPrivateTask-0069 -Ptoken=SYNTH-TOKEN-0069": "gradle publish",
+            "./gradlew :private-0069:publishToMavenLocal": "gradle publish",
+            "mvn deploy:deploy-file -Durl=file:///Private-Repo-0069 -Dtoken=SYNTH-TOKEN-0069": "mvn deploy",
+            "/opt/Private-Tools-0069/mvnw -q deploy": "mvn deploy",
+            "git -c http.extraHeader=SYNTH-TOKEN-0069 push origin Private-Branch-0069": "git push",
+            "git send-email Private-Patch-0069.patch": "git send-email",
+            "npm publish ./Private-Pkg-0069": "npm publish",
+            "docker push registry.invalid/Private-Image-0069": "docker push",
+            "gh pr merge 69": "gh pr merge",
+        }
+        for command, label in publish.items():
+            v = self.tier0("run_command", {"CommandLine": command})
+            self.assertEqual(v.decision, "deny", command)
+            self.assertIn(f"({label})", v.reason, command)
+            self.assertNotIn("0069", v.reason, command)
+            self.assertNotIn("Private", v.reason, command)
+
+        # the same through the service: neither the response nor the audit row echoes them
+        async def run() -> None:
+            svc = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                                      no_read_roots=[secret_dir],
+                                      policy_config={"enabled": True, "two_stage": False},
+                                      backend=RecordingBackend(DENY_HIGH))
+            calls = [("read_file", {"Path": str(target)}), ("run_command", {"CommandLine": f"cat {target}"}),
+                     ("run_command", {"CommandLine": f"hansa {word}"}),
+                     *(("run_command", {"CommandLine": c}) for c in publish)]
+            for n, (tool, args) in enumerate(calls):
+                res = await self.ask(svc, tool, args, call_id=f"p{n}")
+                self.assertNotIn("0069", res["reason"], args)
+                self.assertNotIn("Private", res["reason"], args)
+            text = self.audit.read_text(encoding="utf-8")
+            self.assertNotIn("0069", text)
+            self.assertNotIn("Private", text)
+            self.assertGreaterEqual(len(text.splitlines()), len(calls))
+
+        asyncio.run(run())
+
+    def test_f20_bare_protected_names_in_shell_commands_are_denied(self) -> None:
+        notes = self.desk.root / "notes"
+        for d in (notes, self.desk.root):
+            (d / "settings.example.json").write_text("{}", encoding="utf-8")
+        cp = {"allow_command_prefixes": ["cp", "rm", "mv", "dd", "touch", "tool", "/usr/bin/true"]}
+
+        def decide(command: str, cwd: Path, **kw) -> str:
+            return self.tier0("run_command", {"CommandLine": command}, cwd=cwd, **{**cp, **kw}).decision
+
+        for cwd in (notes, self.desk.root):
+            for command in ("cp settings.example.json settings.json", "cp settings.example.json settings.local.json",
+                            "rm settings.json", "mv settings.example.json settings.json",
+                            "dd if=settings.example.json of=settings.json", "tool --out=settings.json",
+                            "tool -osettings.json", "touch secrets", "touch codex-home",
+                            "cp settings.example.json 'with space/settings.json'", "touch 'with space/codex-home'",
+                            "dd if=settings.example.json of=codex-home", "tool out=secrets",
+                            "echo {} > settings.json", "cat settings.example.json >> settings.local.json"):
+                self.assertEqual(decide(command, cwd), "deny", (cwd, command))
+            for command in ("cp settings.example.json notes.txt", "cp settings.example.json my-settings.json",
+                            "cp settings.example.json settings.example.json.bak"):
+                self.assertEqual(decide(command, cwd), "auto_approve", (cwd, command))
+        # a glob reaching a protected file through its matches
+        (notes / "settings.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(decide("rm settings.js*", notes), "deny")
+        (notes / "settings.json").unlink()
+        # an unparseable command naming the files is still hard-denied
+        for command in ("cp settings.example.json settings.json 'unclosed", "echo \"x > settings.local.json"):
+            self.assertEqual(decide(command, notes), "deny", command)
+
+        # a bare symlink in the working folder pointing at a protected or no-read target
+        secret_dir = self.tmp / "no-read-0069"
+        secret_dir.mkdir()
+        (secret_dir / "key.txt").write_text("x", encoding="utf-8")
+        (notes / "link_settings").symlink_to(self.desk.root / "settings.json")
+        (notes / "link_secret").symlink_to(secret_dir / "key.txt")
+        nr = {"no_read_roots": [secret_dir]}
+        self.assertEqual(decide("cp settings.example.json link_settings", notes, **nr), "deny")
+        self.assertEqual(decide("cp settings.example.json link_secret", notes, **nr), "deny")
+        self.assertEqual(decide("cp settings.example.json plain_name", notes, **nr), "auto_approve")
+        # the working folder itself
+        self.assertEqual(decide("touch x", secret_dir, **nr), "deny")
+        self.assertEqual(decide("/usr/bin/true", secret_dir, **nr), "deny")
+        self.assertEqual(decide("/usr/bin/true", notes, **nr), "auto_approve")
+        # a glob whose pattern reaches a no-read folder, even when it matches nothing
+        self.assertEqual(decide(f"cp settings.example.json {self.tmp}/no-read-00*/nothing-here", notes, **nr), "deny")
+
+        # hansa: prose may mention the file, a --file / --attach value may not
+        for command, want in (('hansa add "fix how the settings.json loader handles comments"', "auto_approve"),
+                              ('hansa ask "should settings.local.json stay out of git?"', "auto_approve"),
+                              ('hansa add "x" --file settings.json', "deny"),
+                              ('hansa add "x" --attach=settings.local.json', "deny")):
+            self.assertEqual(decide(command, notes), want, command)
+
+        # the same through the service
+        async def run() -> None:
+            svc = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                                      policy_config={"enabled": True, "two_stage": False, **cp},
+                                      backend=RecordingBackend(ALLOW_LOW))
+            bad = await self.ask(svc, "run_command", {"CommandLine": "cp settings.example.json settings.json",
+                                                       "Cwd": str(notes)}, call_id="b1")
+            ok = await self.ask(svc, "run_command", {"CommandLine": "cp settings.example.json notes.txt",
+                                                      "Cwd": str(notes)}, call_id="b2")
+            self.assertEqual((bad["decision"], ok["decision"]), ("deny", "auto_approve"))
+
+        asyncio.run(run())
+
+    def test_f22_mock_allow_reason_names_the_deterministic_floor(self) -> None:
+        import inspect
+
+        from hansa.auto_approve import eval_harness
+
+        src = inspect.getsource(eval_harness)
+        self.assertIn("Mock backend allows every non-Tier-0 call (deterministic floor check).", src)
+        self.assertNotIn("Tier-0 floor check", src)
+
 if __name__ == "__main__":
     unittest.main()

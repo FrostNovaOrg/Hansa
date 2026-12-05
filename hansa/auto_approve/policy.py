@@ -106,11 +106,13 @@ PROTECTED_PATH_RE = re.compile(
 )
 
 PROTECTED_PATH_LABEL = "a protected path (agent, hook, settings, git metadata, desk state or secret)"
+NO_READ_LABEL = "a configured no-read path"
 
 PROTECTED_ARG_RE = re.compile(
     r"(?:\.agents[/\\]|\.claude[/\\]|\.gemini[/\\]|\.hansa[/\\]|\.codex[/\\]|secrets[/\\]|"
     r"\.git[/\\]+(?:(?:worktrees|modules)[/\\]+[^/\\\s]+[/\\]+)?(?:hooks|config(?:\.[\w.-]*)?)(?![\w.-])|"
     r"AGENTS\.md|CLAUDE\.md|KIMI\.md|hooks\.json|antigravity-coordinator\.json|"
+    r"(?<![\w.-])settings(?:\.local)?\.json(?![\w.-])|"
     r"HANSA_HOOK_RPC_SOCKET|HANSA_CLASSIFIER_BYPASS|ANTIGRAVITY_CSRF_TOKEN)",
     re.IGNORECASE,
 )
@@ -428,10 +430,13 @@ def _real_under(real_p: str, real_root: str) -> bool:
 
 
 def _hard_roots(no_read_roots: Iterable[Path], homes: Iterable[Path]) -> list[tuple[str, str]]:
-    """(label, real path) of every no-read root and home credential folder."""
+    """(label, real path) of every no-read root and home credential folder.
+
+    A no-read root's label is fixed (NO_READ_LABEL): a Tier-0 reason or audit row never echoes a configured or
+    supplied no-read path. Home credential labels name only the fixed credential folder (`~/.ssh`, ...)."""
     out: list[tuple[str, str]] = []
     for nr in no_read_roots or []:
-        out.append((f"restricted path ({nr})", _real(nr)))
+        out.append((NO_READ_LABEL, _real(nr)))
     for home in homes:
         for name in HOME_CREDENTIAL_NAMES:
             cred = home / name
@@ -747,10 +752,6 @@ def _reader_scope(
     return scope
 
 
-def _path_like(word: str) -> bool:
-    return word.startswith(("/", "~", "./", "../")) or "/" in word or word in (".", "..")
-
-
 def _prose_split(rest: list[str]) -> list[str]:
     """The words of a prose-taking hansa command that are not prose (options, ids, file values)."""
     out: list[str] = []
@@ -781,15 +782,31 @@ def _is_prose_form(rest: list[str]) -> bool:
     return bool(rest) and any(tuple(rest[: len(f)]) == f for f in PROSE_HANSA_FORMS)
 
 
+# Fixed `<program> <verb>` labels of the publish/push commands NO_PUBLISH_CMD_RE matches.
+_PUBLISH_LABELS = {
+    "npm": "npm publish", "pnpm": "pnpm publish", "uv": "uv publish", "poetry": "poetry publish",
+    "cargo": "cargo publish", "yarn": "yarn publish", "twine": "twine upload", "gem": "gem push",
+    "docker": "docker push", "podman": "podman push", "mvn": "mvn deploy", "mvnw": "mvn deploy",
+    "gradle": "gradle publish", "gradlew": "gradle publish",
+}
+_GIT_PUBLISH_LABELS = {"send-email": "git send-email", "dcommit": "git svn dcommit"}
+_GH_PUBLISH_LABELS = {"merge": "gh pr merge", "repo": "gh repo"}
+
+
 def _publish_kind(matched: str) -> str:
-    """`<program> <verb>` of a matched publish command, without its options or their values (which may hold
-    credentials such as `git -c http.extraHeader=...`)."""
+    """The fixed canonical `<program> <verb>` label of a matched publish command (`git push`, `npm publish`,
+    `mvn deploy`, `gradle publish`, ...). Never built from the matched text: options, their values (which may hold
+    credentials such as `git -c http.extraHeader=...`), goals, task names and paths are not echoed."""
     words = matched.strip().lstrip(";&|`(\n").split()
     if not words:
         return "publish"
-    prog = os.path.basename(words[0])
-    verb = words[-1].split(":")[-1] if len(words) > 1 else ""
-    return f"{prog} {verb}".strip()[:40]
+    prog = os.path.basename(words[0]).lower()
+    last = words[-1].lower()
+    if prog == "git":
+        return _GIT_PUBLISH_LABELS.get(last, "git push")
+    if prog == "gh":
+        return _GH_PUBLISH_LABELS.get(last, "gh release")
+    return _PUBLISH_LABELS.get(prog, "publish")
 
 
 def _command_refusal(
@@ -832,16 +849,66 @@ def _command_refusal(
         if reader.refusal:
             return f"command reads {reader.refusal}"
         return ""
-    # Any other command: each path-like word (and --opt=path value) must stay clear of protected paths.
+    # Any other command: its working folder and EVERY word (a bare file or folder name, a symlink in the working
+    # folder, a name with spaces, an option's value) must stay clear of protected and no-read paths.
+    why = _is_protected_path(str(cwd), cwd, no_read_roots, hard_roots=hard)
+    if why:
+        return f"command runs in {why}"
     for w in words:
         if _is_operator(w):
             continue
-        cand = w.partition("=")[2] if w.startswith("-") else w
-        if cand and _path_like(cand) and not _has_space(cand):
-            for expanded in _expand_home(cand, homes):
-                why = _is_protected_path(expanded, cwd, no_read_roots, hard_roots=hard)
+        for cand in _word_path_candidates(w):
+            why = _candidate_refusal(cand, cwd, no_read_roots=no_read_roots, homes=homes, hard=hard)
+            if why:
+                return f"command references {why}"
+    return ""
+
+
+def _word_path_candidates(word: str) -> list[str]:
+    """The strings of one shell word that may name a path: an option's value after `=` and a value stuck to a short
+    option (`-ofile`); for any other word the word itself and, when it holds `=` (`of=file`), its right-hand side."""
+    if word.startswith("-") and word != "-":
+        out = []
+        name, eq, val = word.partition("=")
+        if eq:
+            out.append(val)
+        if not word.startswith("--") and len(name) > 2:
+            out.append(word[2:])
+        return [c for c in out if c]
+    out = [word]
+    if "=" in word:
+        out.append(word.partition("=")[2])
+    return [c for c in out if c]
+
+
+def _candidate_refusal(
+    cand: str, cwd: Path, *, no_read_roots: list[Path], homes: list[Path], hard: list[tuple[str, str]],
+) -> str:
+    """The protected / no-read label one path candidate reaches ('' if clear); a glob also by its pattern and its
+    matches (capped at _MAX_GLOB_MATCHES)."""
+    for expanded in _expand_home(cand, homes):
+        why = _is_protected_path(expanded, cwd, no_read_roots, hard_roots=hard)
+        if why:
+            return why
+        if any(c in expanded for c in "*?["):
+            base = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+            # the roots are real paths: compare the pattern as written and with its fixed leading folders resolved
+            # (a pattern under /tmp still reaches a no-read root under /private/tmp)
+            comps = base.split(os.sep)
+            k = next(i for i, c in enumerate(comps) if any(ch in c for ch in "*?["))
+            real_base = os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:])
+            for pattern in dict.fromkeys((base, real_base)):
+                why = _glob_reaches(pattern, hard)
                 if why:
-                    return f"command references {why}"
+                    return why
+            try:
+                matches = glob.glob(base, include_hidden=True)[:_MAX_GLOB_MATCHES]
+            except (OSError, ValueError, re.error):
+                matches = []
+            for m in matches:
+                why = _is_protected_path(m, cwd, no_read_roots, hard_roots=hard)
+                if why:
+                    return why
     return ""
 
 
@@ -971,6 +1038,9 @@ def _untrusted_review_reason(rest: list[str]) -> str:
     return ""
 
 
+# Fixed: an unrecognized subcommand (or any other supplied word) is never echoed.
+HANSA_NOT_ALLOWED_REASON = "This hansa command is not on the coordinator allow-list; it needs review."
+
 DESK_MISMATCH_REASON = (
     "`hansa --desk` names a desk other than this one (or cannot be resolved); a command on another desk needs review."
 )
@@ -1069,7 +1139,7 @@ def classify_hansa_command(
             return Tier0Verdict("review", why + ".")
     if _hansa_allowed(rest):
         return Tier0Verdict("auto_approve", "Safe Hansa coordination command (hansa/up.py allow-list).")
-    return Tier0Verdict("review", f"`hansa {rest[0]}` is not on the coordinator's allow-list; it needs review.")
+    return Tier0Verdict("review", HANSA_NOT_ALLOWED_REASON)
 
 
 def _untrusted_release(command: str) -> bool:
