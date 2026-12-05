@@ -127,13 +127,6 @@ def _atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
-def _read_bytes_or_none(path: Path) -> Optional[bytes]:
-    try:
-        return path.read_bytes() if path.is_file() else None
-    except OSError:
-        return None
-
-
 def _load_meta(project: ProjectContext) -> Dict[str, Any]:
     meta_path = project.memory_dir / "meta.json"
     if meta_path.is_file():
@@ -786,8 +779,10 @@ def apply_checkpoint(
 
         index_path = project.memory_dir / "index.md"
         meta_path = project.memory_dir / "meta.json"
-        prev_index = _read_bytes_or_none(index_path)
-        write_index = mutated_index or prev_index is None
+        # Whether index.md exists, by name only: a file that cannot be read right now (EIO) is
+        # still an existing index and must never be treated as missing (and deleted) on rollback.
+        index_had_file = os.path.lexists(index_path)
+        write_index = mutated_index or not index_had_file
         rendered = ""
         if write_index:
             # Validate before anything touches disk.
@@ -869,14 +864,14 @@ def apply_checkpoint(
             if index_tmp is not None and not os.path.lexists(index_tmp):
                 index_tmp = None  # interrupted right after the index rename
             if write_index and index_tmp is None:  # index.md was replaced: put the old one back
-                if prev_index is None:
-                    _unlink_quiet(index_path)
-                elif new_snapshot is not None:
+                if new_snapshot is not None:
                     try:
                         os.replace(new_snapshot, index_path)
                         new_snapshot = None
                     except OSError:
                         keep_snapshot = True  # the old index.md survives only as this snapshot
+                elif not index_had_file:
+                    _unlink_quiet(index_path)
             if meta_tmp is None:  # meta.json was replaced: put the old one back
                 if meta_backup is not None:
                     try:

@@ -115,7 +115,9 @@ def build_session_start_context(
     with an ellipsis, it says to omit `cwd` if PROJECT_MEMORY_DEFAULT_CWD reaches this store
     (within the allowed roots), else to pass the full accepted path. When no allowed cwd reaches
     the store, it says L2 search is unavailable (never "omit cwd", which would search another
-    store), and a truncation notice does not point at memory_search either."""
+    store), and a truncation notice does not point at memory_search either. Under a small cap
+    the full-path advice is kept ahead of the other instruction lines (whole, then compact);
+    when not even that fits, the output gives no memory_search advice or notice at all."""
     try:
         cap = int(max_bytes if max_bytes is not None else DEFAULT_CONFIG["max_session_start_bytes"])
     except (TypeError, ValueError, OverflowError):
@@ -139,11 +141,14 @@ def build_session_start_context(
         closing = _CLOSING if _nbytes(_CLOSING) <= cap else _CLOSING.strip()
         return closing if _nbytes(closing) <= cap else ""
     head, root_full = chosen
+    # The full accepted path must travel with any memory_search advice when the root attribute
+    # is shortened and omitting `cwd` would not reach this store.
+    needs_path = reachable and not root_full and not default_cwd_reaches(project)
     if not reachable:
         cwd_line = _UNAVAILABLE_CWD_LINE
     elif root_full:
         cwd_line = _ROOT_CWD_LINE
-    elif default_cwd_reaches(project):
+    elif not needs_path:
         cwd_line = _OMIT_CWD_LINE
     else:
         cwd_line = _full_path_cwd_line(display_root)
@@ -152,6 +157,23 @@ def build_session_start_context(
     avail = cap - _nbytes(head) - _nbytes(_CLOSING)  # for body (+ notice) and instructions
     if _nbytes(body) + _nbytes(instr) <= avail:
         return head + body + _CLOSING + instr
+    if needs_path:
+        # Keep the line carrying the full path rather than the boilerplate before it: the whole
+        # instructions, else that line alone, else a compact form. When not even that fits,
+        # drop memory_search advice entirely, and with it the notice that points at it.
+        options = (instr, cwd_line.rstrip("\n"), _compact_cwd_line(display_root))
+        fitting = next((o for o in options if _nbytes(o) + min_notice <= avail), None)
+        if fitting is None:
+            notices = _UNREACHABLE_NOTICES
+            instr = _instructions("")
+        else:
+            instr = fitting
+            notice = next(n for n in notices if _nbytes(instr) + _nbytes(n) <= avail)
+            body_room = avail - _nbytes(instr) - _nbytes(notice)
+            cut, _ = truncate_utf8(body, max(0, body_room), at_line=True)
+            cut = _PARTIAL_ENTITY_RE.sub("", cut.rstrip())
+            body = cut + notice if cut else notice.lstrip("\n")
+            return head + body + _CLOSING + instr
     notice = next(n for n in notices if _nbytes(n) <= avail)  # min_notice fits by construction
     if _nbytes(instr) + _nbytes(notice) > avail:
         instr, _ = truncate_utf8(instr, max(0, avail - _nbytes(notice)), at_line=True)
@@ -172,16 +194,23 @@ _OMIT_CWD_LINE = (
 )
 
 
-def _full_path_cwd_line(path: str) -> str:
-    """memory_search advice naming the full accepted `cwd` (the root attribute is shortened).
+def _cwd_literal(path: str) -> str:
+    """The path as a JSON string literal (what the tool call takes) with < and > as \\u
+    escapes, so a path can never form markup in the injected text."""
+    return json.dumps(path, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
-    The path is a JSON string literal (what the tool call takes) with < and > as \\u escapes,
-    so a path can never form markup in the injected text."""
-    literal = json.dumps(path, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+
+def _full_path_cwd_line(path: str) -> str:
+    """memory_search advice naming the full accepted `cwd` (the root attribute is shortened)."""
     return (
-        f"- Use `memory_search` (pass `cwd` = {literal}, the full path of the `root` shortened above) "
+        f"- Use `memory_search` (pass `cwd` = {_cwd_literal(path)}, the full path of the `root` shortened above) "
         "anytime you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
     )
+
+
+def _compact_cwd_line(path: str) -> str:
+    """The shortest memory_search advice that still names the full accepted `cwd`."""
+    return f"- Use `memory_search` with `cwd` = {_cwd_literal(path)}."
 
 
 _UNAVAILABLE_CWD_LINE = (

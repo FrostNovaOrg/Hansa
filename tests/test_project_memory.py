@@ -510,6 +510,64 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertEqual(list(kept.values()), [before["index.md"]])  # the old index.md survives
         self.assertEqual(after["meta.json"], before["meta.json"])
 
+    def test_unreadable_legacy_index_is_restored_not_deleted_after_interrupt(self) -> None:
+        """An existing legacy index.md (no meta.json) that fails one read with EIO is still an
+        existing index: a KeyboardInterrupt right after the index rename puts it back intact
+        (and searchable) instead of deleting it as if it had never existed."""
+        import errno
+        import shutil as shutil_mod
+
+        from hansa.project_memory import store
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Seed."}],
+                         conversation_id="c")
+        index_path = proj.memory_dir / "index.md"
+        legacy = read_index(proj).replace("Seed.", "Legacy manual zebra entry.")
+        for name in ("meta.json",):
+            (proj.memory_dir / name).unlink()
+        for d in ("snapshots", "episodes"):
+            shutil_mod.rmtree(proj.memory_dir / d, ignore_errors=True)
+        for f in proj.memory_dir.glob("search.sqlite*"):
+            f.unlink()
+        index_path.write_text(legacy, encoding="utf-8")
+        before = self._memory_files(proj)
+        self.assertEqual(sorted(before), ["index.md"])
+        real_replace = os.replace
+
+        def interrupt_after_index(src, dst, *args, **kwargs):
+            real_replace(src, dst, *args, **kwargs)
+            if Path(dst).name == "index.md" and Path(src).name.startswith(".index.md."):
+                raise KeyboardInterrupt
+
+        # os.path.lexists reports False when lstat fails (e.g. EIO): the rollback must still put
+        # the snapshot back rather than delete index.md as newly created.
+        for reader in ("read_bytes", "read_text", "lexists"):
+            with self.subTest(failing_read=reader):
+                owner = os.path if reader == "lexists" else Path
+                real_read = getattr(owner, reader)
+                failed = []
+
+                def eio_once(path, *args, **kwargs):
+                    if Path(path).name == "index.md" and not failed:
+                        failed.append(path)
+                        if reader == "lexists":
+                            return False
+                        raise OSError(errno.EIO, "Input/output error", str(path))
+                    return real_read(path, *args, **kwargs)
+
+                with mock.patch.object(owner, reader, eio_once), \
+                        mock.patch.object(store.os, "replace", interrupt_after_index):
+                    with self.assertRaises(KeyboardInterrupt):
+                        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                         episode_summary="interrupted", conversation_id="c")
+                after = self._memory_files(proj)
+                self.assertEqual(after.get("index.md"), legacy.encode("utf-8"))
+                self.assertEqual(after, before)
+                found = search_memory(proj, "zebra")
+                self.assertTrue(any("Legacy manual zebra entry." in str(m) for m in found["index_matches"]), found)
+                self.assertEqual(search_memory(proj, "*")["episodes"], [])
+
     def test_locked_sqlite_writer_then_next_save_indexes_earlier_episode(self) -> None:
         import sqlite3
 
@@ -805,7 +863,7 @@ class VendoredMemoryTest(unittest.TestCase):
         import re as re_mod
 
         line = next(l for l in text.splitlines() if "memory_search" in l and l.startswith("- "))
-        literal = re_mod.search(r'pass `cwd` = ("(?:[^"\\]|\\.)*")', line)
+        literal = re_mod.search(r'`cwd` = ("(?:[^"\\]|\\.)*")', line)
         if literal:
             return json.loads(literal.group(1))
         if "passing `cwd` = this project's `root`" in line:
@@ -887,6 +945,83 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertFalse(res["isError"], res)
         self.assertIn("subdir reach episode", res["content"][0]["text"])
         self.assertIn("denied", self._follow(str(main), env)["content"][0]["text"])
+
+    def _long_workspace(self, cap: int, levels: int = 2, width: int = 120) -> Path:
+        """A git repo with in-repo memory at a path long enough that the SessionStart root is
+        shortened at `cap`, with plenty of L1 entries so the body is truncated; no default cwd
+        and no allowed roots (restored by setUp's environment patch)."""
+        repo = self.tmp
+        for i in range(levels):
+            repo = repo / (f"{i}" + "w" * width)
+        repo.mkdir(parents=True)
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+        (repo / ".agents" / "memory").mkdir(parents=True)
+        cfg = json.loads((self.data_root / "config.json").read_text())
+        cfg["max_session_start_bytes"] = cap
+        (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        for var in ("PROJECT_MEMORY_DEFAULT_CWD", "HANSA_MEMORY_ALLOWED_ROOTS"):
+            os.environ.pop(var, None)
+        proj = resolve_project(str(repo))
+        apply_checkpoint(proj, ops=[
+            {"action": "add", "section": "decisions", "text": f"Long path decision {i} with some detail."}
+            for i in range(40)], episode_summary="long workspace episode", conversation_id="c")
+        return repo.resolve()
+
+    def test_small_cap_session_start_keeps_full_path_with_search_advice(self) -> None:
+        """At 950 bytes with a shortened root and no default cwd, the line carrying the full
+        accepted path is kept ahead of the boilerplate; following it through MCP finds the
+        saved episode, and the notice pointing at memory_search goes with a usable cwd."""
+        repo = self._long_workspace(950)
+        text = self._session_start_text(repo, {}, "c-950")
+        self.assertLessEqual(len(text.encode("utf-8")), 950)
+        self.assertIn('root="…', text)
+        self.assertIn("truncated", text)
+        self.assertIn(json.dumps(str(repo)), text)
+        self.assertIn("the full path of the `root` shortened above", text)  # whole line kept
+        cwd = self._advised_cwd(text)
+        self.assertEqual(cwd, str(repo))
+        res = self._follow(cwd, {})
+        self.assertFalse(res["isError"], res)
+        self.assertIn("long workspace episode", res["content"][0]["text"])
+
+    def test_tiny_cap_session_start_never_advises_search_without_usable_cwd(self) -> None:
+        """At 300 bytes not even the compact full-path line fits: the output mentions
+        memory_search nowhere (neither instructions nor truncation notice)."""
+        repo = self._long_workspace(300)
+        text = self._session_start_text(repo, {}, "c-300")
+        self.assertLessEqual(len(text.encode("utf-8")), 300)
+        self.assertIn('root="…', text)
+        self.assertIn("truncated", text)
+        self.assertNotIn("memory_search", text)
+
+    def test_session_start_search_advice_always_carries_usable_cwd_at_every_cap(self) -> None:
+        """Invariant: with a shortened root and no default cwd, any mention of memory_search
+        comes with the full accepted path literal, at every cap."""
+        from hansa.project_memory import build_session_start_context
+
+        repo = self._long_workspace(16384)
+        proj = resolve_project(str(repo))
+        index_text = read_index(proj)
+        literal = json.dumps(str(repo))
+        seen_path = seen_none = seen_line = seen_compact = 0
+        for cap in range(1, 2200):
+            msg = build_session_start_context(proj, index_text, {"item_count": 40}, max_bytes=cap,
+                                              prompt_cwd=str(repo))
+            self.assertLessEqual(len(msg.encode("utf-8")), cap)
+            if 'root="' + str(repo) + '"' in msg:
+                continue  # root shown in full: it is itself the usable cwd
+            if "memory_search" in msg:
+                self.assertIn(literal, msg, cap)
+                seen_path += 1
+                seen_line += "the full path of the `root` shortened above" in msg
+                seen_compact += f"with `cwd` = {literal}." in msg
+            elif "<project-memory" in msg:
+                seen_none += 1
+        self.assertGreater(seen_path, 0)
+        self.assertGreater(seen_line, 0)
+        self.assertGreater(seen_compact, 0)  # caps where only the compact line fits keep it
+        self.assertGreater(seen_none, 0)
 
     def test_direct_session_start_with_out_of_roots_prompt_cwd_finds_allowed_subdir(self) -> None:
         """(b) build_session_start_context(prompt_cwd=<workspace outside the roots>) resolves the
