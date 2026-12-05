@@ -342,4 +342,18 @@ for (const width of [20, 40, 80]) {
   for (const line of accountNotices()[0].render(width)) assert(visibleWidth(line) <= width, line);
 }
 
+// ── t0114: each of the three account error kinds, on its own turn_end, gets the notice naming that kind ──
+for (const kind of ["rate_limit", "authentication_failed", "billing_error"]) {
+  const before = accountNotices().length;
+  acct.reply("turn_start", {});
+  acct.reply("turn_end", { result: null, error: "RuntimeError: x", error_kind: kind });
+  assert.equal(accountNotices().length, before + 1, kind);
+  const text = accountNotices().at(-1).text;
+  for (const word of [/\/login/, /\/reconnect/, /收件箱/, /保留/]) assert.match(text, word, kind);
+  assert(text.includes(`（${kind}）`), `${kind}: ${text}`);
+  assert.equal(m.authErrorNotice(kind), text);
+  assert(m.AUTH_ERROR_WHAT[kind], kind);
+}
+assert.deepEqual(Object.keys(m.AUTH_ERROR_WHAT).sort(), ["authentication_failed", "billing_error", "rate_limit"]);
+
 process.stdout.write(`ok ${checked} rendered lines within width (${real ? "real pi-tui" : "stand-in"} width helpers)\n`);

@@ -462,9 +462,11 @@ async def _run_pi_tui_async(
     from .tui import (
         _handle_slash_command,
         _turns_held,
+        after_turns_released,
         auth_error_notice,
         login_command_text,
         reconnect_report_lines,
+        reconnect_while_held,
         sigint_to_login_only,
     )
 
@@ -517,25 +519,36 @@ async def _run_pi_tui_async(
             return
         code: int | None = None
         failure = ""
-        async with _turns_held(host):  # no turn, keepalive ping or inbox delivery while the login owns the terminal
-            tty_suspended.clear()
-            try:
-                await bridge.send({"type": "suspend_tty"})
+        res: dict[str, Any] | None = None
+        try:
+            # no turn, keepalive ping or inbox delivery while the login owns the terminal, nor before its reconnect
+            async with _turns_held(host) as held:
+                tty_suspended.clear()
                 try:
-                    await asyncio.wait_for(tty_suspended.wait(), timeout=TTY_SUSPEND_TIMEOUT_SEC)
-                except asyncio.TimeoutError:
-                    failure = (f"前端没有交出终端，未运行登录。请在另一个终端运行：{cmd_text}，"
-                               "然后在此输入 /reconnect。")
-                else:
+                    await bridge.send({"type": "suspend_tty"})
                     try:
-                        with sigint_to_login_only():
-                            code = int(await run_login_cmd(host.login_command(), env=host.env, cwd=str(desk.root)))
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        failure = f"登录命令未能运行（{exc}），当前会话保持不变。"
-            finally:
-                await bridge.send({"type": "resume_tty"})
+                        await asyncio.wait_for(tty_suspended.wait(), timeout=TTY_SUSPEND_TIMEOUT_SEC)
+                    except asyncio.TimeoutError:
+                        failure = (f"前端没有交出终端，未运行登录。请在另一个终端运行：{cmd_text}，"
+                                   "然后在此输入 /reconnect。")
+                    else:
+                        try:
+                            with sigint_to_login_only():
+                                code = int(await run_login_cmd(host.login_command(), env=host.env,
+                                                               cwd=str(desk.root)))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            failure = f"登录命令未能运行（{exc}），当前会话保持不变。"
+                finally:
+                    await bridge.send({"type": "resume_tty"})
+                if not failure and code == 0:
+                    # turns stay held: a prompt or inbox turn queued meanwhile runs only on the reloaded account
+                    await bridge.send({"type": "system_log", "text": "登录成功，正在重新连接协调席、分类器和助手进程…"})
+                    res = await reconnect_while_held(host, held, try_resume=True)
+        finally:
+            after_turns_released(host)
+            await bridge.send(_status_payload())  # busy again false once the hold is released
         if failure:
             await bridge.send({"type": "system_log", "level": "error", "text": failure})
             return
@@ -544,9 +557,7 @@ async def _run_pi_tui_async(
                                "text": f"登录未完成（退出码 {code}），当前会话保持不变。可再次输入 /login，"
                                        "或在其他终端登录后输入 /reconnect。"})
             return
-        await bridge.send({"type": "system_log", "text": "登录成功，正在重新连接协调席、分类器和助手进程…"})
-        res = await host.reconnect_auth(try_resume=True)
-        await bridge.send({"type": "command_result", "text": "\n".join(reconnect_report_lines(res))})
+        await bridge.send({"type": "command_result", "text": "\n".join(reconnect_report_lines(res or {}))})
 
     async def run_slash(line: str) -> None:
         # A02: one slash command at a time, off the NDJSON reader, so cancel and quit frames are read meanwhile

@@ -5110,6 +5110,10 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertIn("Pending inbox notifications: 2", report)
         self.assertEqual(rec["prompts"], ["next"])
         self.assertEqual(rec["slash"], [])  # /login never reached the generic handler
+        # t0114: once the hold on turns is released, a status frame (busy false) goes out before the report
+        kinds = [f.get("type") for f in rec["frames"]]
+        between = kinds[kinds.index("resume_tty"):kinds.index("command_result")]
+        self.assertIn("status", between, kinds)
 
     def test_a_login_that_raises_still_resumes_the_terminal_and_keeps_the_session(self) -> None:
         result, rec, seen = self._tty_login(RuntimeError("cannot exec agy"))
@@ -5149,8 +5153,9 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertNotIn("reconnects", rec)
 
     def test_t0107_1_a_stalled_slash_overflow_warning_never_blocks_cancel_or_quit(self) -> None:
-        """The 17th pending slash command is refused off the reader: while writing its warning stalls, the buffered
-        'cancel', '/cancel' and 'quit' after it are all read and acted on."""
+        """20 slash commands past the 16 pending are refused off the reader: while writing the first refusal's warning
+        stalls, the buffered 'cancel', '/cancel' and 'quit' after them are all read and acted on, and the one
+        warning in flight answers all 20 (at most one warning task at a time)."""
         async def stuck(line, emit, rec):
             rec["started"] = rec.get("started", 0) + 1
             await asyncio.Event().wait()  # the first command never finishes; the others wait their turn
@@ -5168,7 +5173,7 @@ class UIBridgeHardeningTest(DeskCase):
                     return
                 await asyncio.sleep(0.01)
 
-        frames = tuple({"type": "slash", "line": f"/compact {i}"} for i in range(self.ub.MAX_PENDING_SLASH + 1))
+        frames = tuple({"type": "slash", "line": f"/compact {i}"} for i in range(self.ub.MAX_PENDING_SLASH + 20))
         frames += ({"type": "cancel"}, {"type": "slash", "line": "/cancel"}, {"type": "quit"})
         result, rec = self._launch(frames_after_init=frames, slash=stuck, drain_hook=drain_hook)
         self.assertEqual(result, 0, rec)

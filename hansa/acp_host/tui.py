@@ -273,8 +273,32 @@ def sigint_to_login_only() -> Any:
 
 
 def _turns_held(host: Any) -> Any:
+    """host.hold_turns() (turns held, a TurnHold yielded); a host without it holds nothing and yields None."""
     hold = getattr(host, "hold_turns", None)
     return hold() if callable(hold) else contextlib.nullcontext()
+
+
+async def reconnect_while_held(host: Any, held: Any, *, try_resume: bool = True) -> dict[str, Any]:
+    """Reconnect without releasing the turns held by _turns_held(host) (held: what it yielded), so a queued prompt
+    or inbox turn never runs on the old account between a login and the reload. A host without a TurnHold (a
+    stand-in) reconnects through its own unlocked or plain reconnect_auth."""
+    for target, name in ((held, "reconnect_auth"), (host, "_reconnect_auth_unlocked"), (host, "reconnect_auth")):
+        fn = getattr(target, name, None) if target is not None else None
+        if callable(fn):
+            return await fn(try_resume=try_resume)
+    return {"ok": False, "error": "this coordinator cannot reconnect"}
+
+
+def after_turns_released(host: Any) -> None:
+    """Once a /login's hold on turns is released: record the coordinator as no longer busy and wake inbox delivery,
+    so a notification waiting behind the login goes out at once."""
+    for name in ("_write_status_file", "trigger_inbox_retry"):
+        fn = getattr(host, name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 - best effort; the next heartbeat or poll catches up
+                pass
 
 
 async def _handle_slash_command(
@@ -632,26 +656,34 @@ async def run_plain_cli(
                 write_line(out_line)
             return
         code: int | None = None
-        async with _turns_held(host):
-            stop_reading()  # no competing read: the login alone reads the terminal
-            write_line(f"[login] Running {login_command_text(host)} — the coordinator waits; Ctrl+C ends only the login.")
-            try:
-                with sigint_to_login_only():
-                    code = int(await run_login(host.login_command(), env=host.env, cwd=str(desk.root)))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                write_line(f"[login] Could not run the login ({exc}); the current session is unchanged.")
-            finally:
-                stop_reading = start_stdin_reader(loop, line_queue.put_nowait)
+        res: dict[str, Any] | None = None
+        try:
+            async with _turns_held(host) as held:
+                stop_reading()  # no competing read: the login alone reads the terminal
+                write_line(f"[login] Running {login_command_text(host)} — the coordinator waits; "
+                           "Ctrl+C ends only the login.")
+                try:
+                    with sigint_to_login_only():
+                        code = int(await run_login(host.login_command(), env=host.env, cwd=str(desk.root)))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    write_line(f"[login] Could not run the login ({exc}); the current session is unchanged.")
+                finally:
+                    stop_reading = start_stdin_reader(loop, line_queue.put_nowait)
+                if code == 0:
+                    # still holding turns: nothing queued meanwhile runs on the old account before the reload
+                    write_line("[login] Signed in; reloading the agy acp processes …")
+                    res = await reconnect_while_held(host, held, try_resume=True)
+        finally:
+            after_turns_released(host)
         if code is None:
             return
         if code != 0:
             write_line(f"[login] The login exited with code {code}; the current session is unchanged. "
                        "Try /login again, or /reconnect after signing in elsewhere.")
             return
-        write_line("[login] Signed in; reloading the agy acp processes …")
-        for out_line in reconnect_report_lines(await host.reconnect_auth(try_resume=True)):
+        for out_line in reconnect_report_lines(res or {}):
             write_line(out_line)
 
     async def _dispatch_slash(text: str) -> bool:

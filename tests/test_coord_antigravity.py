@@ -2152,6 +2152,294 @@ class AntigravityReconnectTest(DeskCase):
         self.assertFalse(res["resumed"])
         self.assertEqual([c[0] for c in new.calls], ["start", "new"])
 
+    def test_t0114_the_handoff_hook_runs_only_after_an_attempted_resume_failed(self) -> None:
+        """try_resume=False attempts no resume, so the failed-resume hook never runs; try_resume=True whose resume
+        fails runs it once, with the resume's own (non-empty) error."""
+        for try_resume, missing, expect_calls in ((False, (), 0), (False, {SID_OLD}, 0), (True, {SID_OLD}, 1),
+                                                  (True, (), 0)):
+            with self.subTest(try_resume=try_resume, resumable=not missing):
+                old, new = self._old_driver(), _ReconnectDriver(missing=missing)
+                host, _, _ = self._host(old, new)
+                seen: list = []
+
+                async def hook(prev_sid, prev_home, resume_error, seen=seen):
+                    seen.append((prev_sid, prev_home, resume_error))
+                    return False
+
+                host._after_failed_reconnect_resume = hook
+                res, _ = self._reconnect(host, try_resume=try_resume)
+                self.assertTrue(res["ok"])
+                self.assertEqual(old.session_id, SID_OLD)  # it had a session to resume in every case
+                self.assertEqual(len(seen), expect_calls, seen)
+                if expect_calls:
+                    self.assertEqual(seen[0][:2], (SID_OLD, "/old/account"))
+                    self.assertTrue(seen[0][2])
+                    self.assertIn("-32002", seen[0][2])
+                    self.assertEqual(seen[0][2], res["resume_error"])
+                if not try_resume:
+                    self.assertNotIn("resume", [c[0] for c in new.calls])
+                    self.assertEqual(res["resume_error"], "")
+
+    def _stateful_host(self, old, new):
+        """_host with lifecycle, keepalive and a written status file (auto-approval left out of the snapshot)."""
+        import types
+
+        host, events, rec = self._host(old, new)
+        host._write_status_file_enabled = True
+        host.auto_approve = None
+        rec.active_runs = {}
+        host.lifecycle = types.SimpleNamespace(context_used=777_000, tried_compact=True, limits_dict=lambda: {})
+        host.keepalive = types.SimpleNamespace(resets=0, status_dict=lambda: {})
+        host.keepalive.on_session_reset = lambda: setattr(host.keepalive, "resets", host.keepalive.resets + 1)
+        host._usage_baseline, host._usage_is_cumulative = {"input": 5}, True
+        return host, events
+
+    def _status(self):
+        return json.loads((self.desk.state_dir / "coordinator-status.json").read_text())
+
+    def test_t0114_reconnect_resets_context_state_and_writes_the_status_file_on_success(self) -> None:
+        for missing, context in (((), 1234), ({SID_OLD}, 0)):
+            with self.subTest(resumed=not missing):
+                old, new = self._old_driver(), _ReconnectDriver(missing=missing)
+                host, _ = self._stateful_host(old, new)
+                res, _ = self._reconnect(host)
+                self.assertTrue(res["ok"])
+                self.assertEqual(host.lifecycle.context_used, context)  # the session's own, or 0 for a fresh one
+                self.assertFalse(host.lifecycle.tried_compact)
+                self.assertEqual(host.keepalive.resets, 1)
+                self.assertEqual((host._usage_baseline, host._usage_is_cumulative), ({}, False))
+                status = self._status()
+                self.assertEqual(status["session_id"], res["session_id"])
+                self.assertFalse(status["busy"])  # written again once the turn lock was released
+
+    def test_t0114_a_failed_reconnect_resets_context_state_and_writes_the_status_file(self) -> None:
+        old, new = self._old_driver(), _ReconnectDriver(fail_start=True)
+        host, _ = self._stateful_host(old, new)
+        res, _ = self._reconnect(host)
+        self.assertFalse(res["ok"])
+        self.assertEqual(host.lifecycle.context_used, 0)  # the old session is gone: no stale context count
+        self.assertFalse(host.lifecycle.tried_compact)
+        self.assertEqual(host.keepalive.resets, 1)
+        status = self._status()
+        self.assertEqual(status["session_id"], "")
+        self.assertFalse(status["busy"])
+
+    def test_t0114_hold_turns_reconnects_without_releasing_the_turn_lock(self) -> None:
+        import asyncio
+
+        old, new = self._old_driver(), _ReconnectDriver()
+        host, _, _ = self._host(old, new)
+        locked_during: list = []
+        real_start = new.start
+
+        async def start():
+            locked_during.append(host._turn_lock.locked())
+            await real_start()
+
+        new.start = start
+
+        async def run():
+            async with host.hold_turns() as held:
+                res = await held.reconnect_auth(try_resume=True)
+                self.assertTrue(host._turn_lock.locked())
+            return res
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            res = asyncio.run(run())
+        self.assertTrue(res["ok"])
+        self.assertEqual(locked_during, [True])
+        self.assertIs(host.driver, new)
+
+    def _race_through_the_bridge(self, *, follow_up: bool):
+        """t0114: turn 1 runs on account A (driver A); the principal sends /login and, behind it, a follow-up prompt;
+        the login exits 0. Runs the real host (turn lock, send_prompt, reconnect) behind the real pi-tui bridge
+        loop with a stand-in frontend. Returns (order, frames, drivers)."""
+        import asyncio
+
+        from hansa.acp_host import runtime, ui_bridge
+
+        order: list = []
+        frames: list = []
+        state: dict = {}
+        gate_a = asyncio.Event
+        drivers: dict = {}
+
+        class Driver(_ReconnectDriver):
+            config_options: list = []
+            turn_origin = "principal"
+
+            def __init__(self, name, **kw):
+                super().__init__(**kw)
+                self.name = name
+                self.gate = None
+                self.prompting = None
+
+            async def start(self):
+                order.append(("start", self.name))
+                await super().start()
+
+            async def prompt(self, text, *, origin="principal", **kw):
+                order.append(("prompt", self.name, text))
+                if self.prompting is not None:
+                    self.prompting.set()
+                if self.gate is not None:
+                    await self.gate.wait()
+                return {"text": "done", "usage": {}}
+
+            async def close(self, **kw):
+                order.append(("close", self.name))
+                await super().close(**kw)
+
+        test = self
+
+        class Host(runtime.AntigravityCoordinatorHost):
+            def __init__(self, desk, **kw):
+                kw.pop("enable_keepalive", None)
+                super().__init__(desk, enable_keepalive=False, write_status_file=False,
+                                 enable_notify_follower=False, **kw)
+                self.policy = {**self.policy, "memory": {"enabled": False}}
+                state["host"] = self
+
+            async def start(self):
+                self.agy_bin = "/opt/agy"
+                self.env = {"HOME": "/account/a", "HANSA_HOOK_RPC_SOCKET": "/run/h.sock"}
+                a = Driver("A")
+                a.session_id, a.is_running = SID_OLD, True
+                a.gate, a.prompting = gate_a(), gate_a()
+                drivers["A"], drivers["B"] = a, Driver("B")
+                rec = _ResetRecorder()
+                rec.active_runs = {}
+                self.classifier_backend = self.helper_broker = rec
+                self.driver = a
+                self._create_coordinator_driver = lambda: drivers["B"]
+                return self.status_snapshot()
+
+            async def close(self):
+                self._closed = True
+
+        class FakeBridge:
+            def __init__(self, path, *, on_client_message, token):
+                state["on_client"] = on_client_message
+
+            async def start(self):
+                return None
+
+            async def wait_connected(self, timeout=5.0):
+                return True
+
+            async def send(self, payload):
+                frames.append(payload)
+                kind = payload.get("type")
+                if kind == "suspend_tty":
+                    asyncio.get_running_loop().call_soon(
+                        lambda: asyncio.ensure_future(state["on_client"]({"type": "tty_suspended"})))
+                if kind == "shutdown":
+                    state["proc"].done.set()
+
+            async def close(self):
+                return None
+
+        class FakeProc:
+            def __init__(self):
+                self.done = asyncio.Event()
+                self.returncode = None
+
+            async def wait(self):
+                await self.done.wait()
+                self.returncode = 0
+                return 0
+
+        async def fake_exec(*args, **kw):
+            state["proc"] = FakeProc()
+            return state["proc"]
+
+        async def login_runner(cmd, *, env, cwd):
+            order.append(("login", env.get("HOME")))
+            return 0
+
+        async def wait_for(pred, what):
+            for _ in range(2000):
+                if pred():
+                    return
+                await asyncio.sleep(0.005)
+            test.fail(f"timed out waiting for {what}; order {order}")
+
+        async def run():
+            task = asyncio.create_task(ui_bridge._run_pi_tui_async(
+                self.desk, is_tty=lambda: True, login_runner=login_runner))
+            await wait_for(lambda: any(f.get("type") == "init" for f in frames), "init")
+            on_client = state["on_client"]
+            await on_client({"type": "prompt", "text": "turn 1"})
+            await asyncio.wait_for(drivers["A"].prompting.wait(), timeout=10)  # turn 1 runs on account A
+            slash = await on_client({"type": "slash", "line": "/login"})
+            await asyncio.sleep(0.05)  # /login waits for turn 1 (the turn lock)
+            if follow_up:
+                await on_client({"type": "prompt", "text": "follow-up"})
+                await asyncio.sleep(0.05)
+            self.assertNotIn(("login", "/account/a"), [o[:2] for o in order])  # never during turn 1
+            drivers["A"].gate.set()  # turn 1 ends
+            await asyncio.wait_for(slash, timeout=10)
+            if follow_up:
+                await wait_for(lambda: any(o[:2] == ("prompt", "B") for o in order), "the follow-up")
+                await wait_for(lambda: not state["host"]._turn_lock.locked(), "the follow-up's end")
+            await on_client({"type": "quit"})
+            return await asyncio.wait_for(task, timeout=20)
+
+        with mock.patch.object(ui_bridge, "UIBridgeServer", FakeBridge), \
+                mock.patch.object(ui_bridge, "AntigravityCoordinatorHost", Host), \
+                mock.patch.object(ui_bridge.shutil, "which", lambda name: "/usr/bin/node"), \
+                mock.patch.object(ui_bridge.asyncio, "create_subprocess_exec", fake_exec), \
+                mock.patch.dict(os.environ, {"HOME": str(self.tmp / "account-b")}):
+            self.assertEqual(asyncio.run(run()), 0)
+        return order, frames, drivers
+
+    def test_t0114_a_prompt_queued_behind_login_runs_only_on_the_reloaded_account(self) -> None:
+        order, frames, drivers = self._race_through_the_bridge(follow_up=True)
+        prompts = [o for o in order if o[0] == "prompt"]
+        self.assertEqual(prompts, [("prompt", "A", "turn 1"), ("prompt", "B", "follow-up")], order)
+        steps = [o[:2] for o in order]
+        # turn 1 ends, the login runs, all three groups reload (A closed, B started), only then the follow-up
+        self.assertEqual(steps, [("prompt", "A"), ("login", "/account/a"), ("close", "A"), ("start", "B"),
+                                 ("prompt", "B")], order)
+        self.assertNotIn(("prompt", "A", "follow-up"), order)  # never on the old account
+        self.assertEqual(drivers["B"].session_id, SID_OLD)  # the previous session was reattached on B
+        kinds = [f["type"] for f in frames if f.get("type") in ("suspend_tty", "resume_tty", "command_result")]
+        self.assertEqual(kinds, ["suspend_tty", "resume_tty", "command_result"])
+
+    def test_t0114_after_login_the_bridge_reports_the_coordinator_idle(self) -> None:
+        _, frames, _ = self._race_through_the_bridge(follow_up=False)
+        types_ = [f.get("type") for f in frames]
+        resume_at, result_at = types_.index("resume_tty"), types_.index("command_result")
+        after_release = [f for f in frames[resume_at:result_at] if f.get("type") == "status"]
+        self.assertTrue(after_release, types_)  # a status frame once the hold on turns is released
+        self.assertFalse(after_release[-1]["snapshot"]["busy"])
+        self.assertEqual(after_release[-1]["snapshot"]["session_id"], SID_OLD)
+
+    def test_reconnect_while_held_falls_back_for_hosts_without_a_turn_hold(self) -> None:
+        import asyncio
+
+        from hansa.acp_host import tui
+
+        calls: list = []
+
+        class Unlocked:
+            async def _reconnect_auth_unlocked(self, *, try_resume=True):
+                calls.append(("unlocked", try_resume))
+                return {"ok": True}
+
+            async def reconnect_auth(self, *, try_resume=True):
+                raise AssertionError("would wait for the lock the caller holds")
+
+        class Plain:
+            async def reconnect_auth(self, *, try_resume=True):
+                calls.append(("plain", try_resume))
+                return {"ok": True}
+
+        self.assertTrue(asyncio.run(tui.reconnect_while_held(Unlocked(), None))["ok"])
+        self.assertTrue(asyncio.run(tui.reconnect_while_held(Plain(), None, try_resume=False))["ok"])
+        self.assertFalse(asyncio.run(tui.reconnect_while_held(object(), None))["ok"])
+        self.assertEqual(calls, [("unlocked", True), ("plain", False)])
+
     def test_a_replacement_that_cannot_start_is_closed_and_leaves_no_driver(self) -> None:
         old, new = self._old_driver(), _ReconnectDriver(fail_start=True)
         host, events, _ = self._host(old, new)
@@ -2299,7 +2587,7 @@ class AntigravityReconnectTest(DeskCase):
 
     # ------------------------------------------------------------------ tui.py: the plain CLI
 
-    def _plain_host_class(self, record):
+    def _plain_host_class(self, record, *, held=False):
         import asyncio
 
         class FakeHost:
@@ -2334,7 +2622,43 @@ class AntigravityReconnectTest(DeskCase):
             async def close(self):
                 await asyncio.sleep(0)
 
-        return FakeHost
+        if not held:
+            return FakeHost
+
+        import contextlib
+
+        class HeldHost(FakeHost):
+            """With a turn lock like the real host's: hold_turns, the unlocked reconnect, the post-release writes."""
+
+            def __init__(self, desk, **kw):
+                super().__init__(desk, **kw)
+                self.lock = asyncio.Lock()
+                record["after_release"] = []
+
+            @contextlib.asynccontextmanager
+            async def hold_turns(self):
+                async with self.lock:
+                    record["login_hold"] = True
+                    try:
+                        yield None  # no TurnHold: reconnect_while_held uses _reconnect_auth_unlocked
+                    finally:
+                        record["login_hold"] = False
+
+            async def _reconnect_auth_unlocked(self, *, try_resume=True):
+                record["reconnect_locked"] = record.get("login_hold", False)
+                return await FakeHost.reconnect_auth(self, try_resume=try_resume)
+
+            async def reconnect_auth(self, *, try_resume=True):
+                async with self.lock:  # as the real one: it would wait for the lock the login holds
+                    return await self._reconnect_auth_unlocked(try_resume=try_resume)
+
+            def _write_status_file(self):
+                record["after_release"].append(("status", self.lock.locked()))
+
+            def trigger_inbox_retry(self):
+                record["after_release"].append(("inbox", self.lock.locked()))
+
+        return HeldHost
 
     def test_plain_cli_login_without_a_terminal_prints_the_command_and_quota_notice(self) -> None:
         import asyncio
@@ -2370,7 +2694,7 @@ class AntigravityReconnectTest(DeskCase):
         self.assertIn("[账号]", text)  # the failed turn's quota notice
         self.assertIn("rate_limit", text)
 
-    def _plain_tty_login(self, exit_code):
+    def _plain_tty_login(self, exit_code, *, held=False):
         """Run the plain CLI on a pipe as stdin (the selector reader), /login with a fake login program that reads
         the terminal itself. Returns (stdout, record)."""
         import asyncio
@@ -2416,7 +2740,7 @@ class AntigravityReconnectTest(DeskCase):
         before = signal.getsignal(signal.SIGINT)
         out = io.StringIO()
         try:
-            with mock.patch.object(tui, "AntigravityCoordinatorHost", self._plain_host_class(record)), \
+            with mock.patch.object(tui, "AntigravityCoordinatorHost", self._plain_host_class(record, held=held)), \
                     mock.patch("sys.stdin", stdin), contextlib.redirect_stdout(out):
                 code = asyncio.run(asyncio.wait_for(run(), timeout=30))
         finally:
@@ -2438,6 +2762,18 @@ class AntigravityReconnectTest(DeskCase):
         self.assertEqual(record["reconnects"], [True])
         self.assertIn("All 3 agy acp process groups reloaded", text)
         self.assertIn("Pending inbox notifications: 1", text)
+
+    def test_t0114_plain_cli_reconnects_before_releasing_the_turns_it_held_for_the_login(self) -> None:
+        text, record = self._plain_tty_login(0, held=True)
+        self.assertEqual(record["reconnects"], [True])
+        self.assertIs(record["reconnect_locked"], True)  # reloaded inside the login's own hold on turns
+        self.assertEqual(record["login_read"], b"typed-into-the-login\n")
+        # once released: the status says idle again and inbox delivery is woken, both outside the lock
+        self.assertEqual(record["after_release"], [("status", False), ("inbox", False)])
+        self.assertIn("All 3 agy acp process groups reloaded", text)
+        text, record = self._plain_tty_login(1, held=True)
+        self.assertEqual(record["reconnects"], [])
+        self.assertEqual(record["after_release"], [("status", False), ("inbox", False)])
 
     def test_plain_cli_login_that_fails_keeps_the_session(self) -> None:
         for exit_code, said in ((1, "exited with code 1; the current session is unchanged"),

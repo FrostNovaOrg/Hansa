@@ -1782,12 +1782,15 @@ class AntigravityCoordinatorHost:
         return [self.agy_bin, "acp", "--login"]
 
     @contextlib.asynccontextmanager
-    async def hold_turns(self) -> AsyncIterator[None]:
+    async def hold_turns(self) -> AsyncIterator["TurnHold"]:
         """Hold off turns, keepalive pings and inbox delivery while an interactive /login owns the terminal
-        (an in-flight keepalive ping is cancelled first; a running turn is waited for)."""
+        (an in-flight keepalive ping is cancelled first; a running turn is waited for).
+
+        Yields a TurnHold whose reconnect_auth() reloads the agy acp processes while the turn lock is still held,
+        so no queued prompt or inbox turn can run on the old account between a login and its reconnect."""
         await self._preempt_keepalive()
         async with self._turn_lock:
-            yield
+            yield TurnHold(self)
 
     def _refreshed_env(self) -> dict[str, str]:
         """The coordinator environment rebuilt from the desk and provider (the account may have changed), keeping
@@ -1853,101 +1856,113 @@ class AntigravityCoordinatorHost:
         if self._closed:
             return {"ok": False, "error": "the coordinator host is closed"}
         await self._preempt_keepalive()
-        async with self._turn_lock:
-            prev = self.driver
-            prev_sid = (prev.session_id if prev is not None else "") or ""
-            prev_home = self.env.get("HOME") or ""
-            try:
-                new_env = self._refreshed_env()
-            except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "error": f"could not rebuild the coordinator environment ({_describe_error(exc)})",
-                        "previous_session_id": prev_sid}
-            self.env = new_env
-            groups = await self._reset_helper_process_groups()
+        try:
+            async with self._turn_lock:
+                return await self._reconnect_auth_unlocked(try_resume=try_resume)
+        finally:
+            self._write_status_file()  # the lock is released: busy false again unless a turn took it
 
-            self.driver = None
-            if prev is not None:
-                try:
-                    await prev.close(terminate_timeout=1.5)
-                except Exception:  # noqa: BLE001 - the old process is going away either way
-                    pass
-            replacement = self._create_coordinator_driver()
-            self.driver = replacement
-            resumed = False
-            resume_error = ""
-            try:
-                await replacement.start()
-                if try_resume and prev_sid:
-                    try:
-                        await self._resume_driver_session(prev_sid, replay_history=False)
-                        resumed = True
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - not resumable on this account: a fresh session
-                        resume_error = _describe_error(exc)
-                if not resumed:
-                    await replacement.new_session(model=self.model, thought_level=self.thought_level,
-                                                  **self._session_kwargs())
-                    self._sync_effective_model()
-            except BaseException as exc:
-                self.driver = None
-                try:
-                    await replacement.close(terminate_timeout=1.5)
-                except Exception:  # noqa: BLE001
-                    pass
-                groups["coordinator"] = f"failed: {_describe_error(exc)}"
-                self._write_status_file()
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                error = (f"the coordinator could not start on the refreshed login ({_describe_error(exc)}); "
-                         "no coordinator session is open: sign in again with /login, then /reconnect")
-                await self._emit({"type": "system_log", "level": "error", "text": f"hansa: {error}"})
-                return {"ok": False, "error": error, "previous_session_id": prev_sid, "process_groups": groups}
-            groups["coordinator"] = "reloaded"
+    async def _reconnect_auth_unlocked(self, *, try_resume: bool = True) -> dict[str, Any]:
+        """reconnect_auth's work; the caller holds self._turn_lock (reconnect_auth, or a TurnHold of hold_turns)."""
+        if self._closed:
+            return {"ok": False, "error": "the coordinator host is closed"}
+        prev = self.driver
+        prev_sid = (prev.session_id if prev is not None else "") or ""
+        prev_home = self.env.get("HOME") or ""
+        try:
+            new_env = self._refreshed_env()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"could not rebuild the coordinator environment ({_describe_error(exc)})",
+                    "previous_session_id": prev_sid}
+        self.env = new_env
+        groups = await self._reset_helper_process_groups()
 
-            self.replayed_history = []
-            if resumed:
-                if prev is not None:
-                    # the same conversation: its principal requests and context counts carry over
-                    replacement.transcript = prev.transcript
-                    replacement.context_used = prev.context_used
-                    replacement.context_size = prev.context_size
-                self._after_session_change(context_used=replacement.context_used)
-            else:
-                self._after_session_change(context_used=0)
-            self._record_antigravity_session(replacement.session_id)
-            if not resumed and prev_sid:
+        self.driver = None
+        if prev is not None:
+            try:
+                await prev.close(terminate_timeout=1.5)
+            except Exception:  # noqa: BLE001 - the old process is going away either way
+                pass
+        replacement = self._create_coordinator_driver()
+        self.driver = replacement
+        resumed = False
+        resume_error = ""
+        try:
+            await replacement.start()
+            if try_resume and prev_sid:
                 try:
-                    await self._after_failed_reconnect_resume(prev_sid, prev_home, resume_error)
+                    await self._resume_driver_session(prev_sid, replay_history=False)
+                    resumed = True
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:  # noqa: BLE001 - the fresh session stands either way
-                    await self._emit({"type": "system_log", "level": "warn",
-                                      "text": f"hansa: reconnect handoff skipped ({_describe_error(exc)})"})
-            self._last_turn_failed = False
-            self._last_turn_error_kind = ""
-            self.trigger_inbox_retry()
+                except Exception as exc:  # noqa: BLE001 - not resumable on this account: a fresh session
+                    resume_error = _describe_error(exc)
+            if not resumed:
+                await replacement.new_session(model=self.model, thought_level=self.thought_level,
+                                              **self._session_kwargs())
+                self._sync_effective_model()
+        except BaseException as exc:
+            self.driver = None
+            try:
+                await replacement.close(terminate_timeout=1.5)
+            except Exception:  # noqa: BLE001
+                pass
+            groups["coordinator"] = f"failed: {_describe_error(exc)}"
+            # the old session is gone: no context, keepalive or approval state of it carries on
+            self._after_session_change(context_used=0)
             self._write_status_file()
-            session_id = replacement.session_id
-            inbox_pending = self.inbox_bridge.pending_count if self.inbox_bridge is not None else 0
-            await self._emit({
-                "type": "auth_reloaded",
-                "session_id": session_id,
-                "previous_session_id": prev_sid,
-                "resumed": resumed,
-                "resume_error": resume_error,
-                "inbox_pending": inbox_pending,
-                "process_groups": dict(groups),
-            })
-            return {
-                "ok": True,
-                "session_id": session_id,
-                "previous_session_id": prev_sid,
-                "resumed": resumed,
-                "resume_error": resume_error,
-                "inbox_pending": inbox_pending,
-                "process_groups": groups,
-            }
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            error = (f"the coordinator could not start on the refreshed login ({_describe_error(exc)}); "
+                     "no coordinator session is open: sign in again with /login, then /reconnect")
+            await self._emit({"type": "system_log", "level": "error", "text": f"hansa: {error}"})
+            return {"ok": False, "error": error, "previous_session_id": prev_sid, "process_groups": groups}
+        groups["coordinator"] = "reloaded"
+
+        self.replayed_history = []
+        if resumed:
+            if prev is not None:
+                # the same conversation: its principal requests and context counts carry over
+                replacement.transcript = prev.transcript
+                replacement.context_used = prev.context_used
+                replacement.context_size = prev.context_size
+            self._after_session_change(context_used=replacement.context_used)
+        else:
+            self._after_session_change(context_used=0)
+        self._record_antigravity_session(replacement.session_id)
+        if try_resume and not resumed and prev_sid:
+            # only after a resume was attempted and failed; try_resume=False attempted none
+            try:
+                await self._after_failed_reconnect_resume(prev_sid, prev_home, resume_error)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the fresh session stands either way
+                await self._emit({"type": "system_log", "level": "warn",
+                                  "text": f"hansa: reconnect handoff skipped ({_describe_error(exc)})"})
+        self._last_turn_failed = False
+        self._last_turn_error_kind = ""
+        self.trigger_inbox_retry()
+        self._write_status_file()
+        session_id = replacement.session_id
+        inbox_pending = self.inbox_bridge.pending_count if self.inbox_bridge is not None else 0
+        await self._emit({
+            "type": "auth_reloaded",
+            "session_id": session_id,
+            "previous_session_id": prev_sid,
+            "resumed": resumed,
+            "resume_error": resume_error,
+            "inbox_pending": inbox_pending,
+            "process_groups": dict(groups),
+        })
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "previous_session_id": prev_sid,
+            "resumed": resumed,
+            "resume_error": resume_error,
+            "inbox_pending": inbox_pending,
+            "process_groups": groups,
+        }
 
     async def _inbox_delivery_loop(self) -> None:
         wait_seconds = 0.5
@@ -2042,6 +2057,17 @@ class AntigravityCoordinatorHost:
                     status_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+class TurnHold:
+    """What AntigravityCoordinatorHost.hold_turns() yields: work that must run while the turn lock is held."""
+
+    def __init__(self, host: AntigravityCoordinatorHost) -> None:
+        self._host = host
+
+    async def reconnect_auth(self, *, try_resume: bool = True) -> dict[str, Any]:
+        """reconnect_auth without releasing the held turn lock in between."""
+        return await self._host._reconnect_auth_unlocked(try_resume=try_resume)
 
 
 async def run_one_off(

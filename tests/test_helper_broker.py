@@ -308,6 +308,58 @@ class HelperBrokerResetTest(DeskCase):
 
         asyncio.run(run())
 
+    def test_t0114_reset_awaits_the_cancelled_warm_up_and_empties_the_slot_before_closing(self) -> None:
+        """reset_warm_pool returns only once the cancelled warm-up has finished unwinding (no stale spawn on the old
+        env can land later), and the old standby is closed with the slot already empty and the standby lock held,
+        so a helper run cannot claim it meanwhile."""
+        async def run() -> None:
+            broker, _ = self._broker()
+            await broker.warm_up()
+            old = broker._standby
+            seen: dict = {}
+            real_close = old.close
+
+            async def close(**kw):
+                seen["slot"] = broker._standby
+                seen["locked"] = broker._standby_lock.locked()
+                await real_close(**kw)
+
+            old.close = close
+            unwound = asyncio.Event()
+
+            async def slow_warm_up():
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.05)  # the cancelled warm-up takes a moment to unwind
+                    unwound.set()
+                    raise
+
+            warm = asyncio.ensure_future(slow_warm_up())
+            broker._warm_task = warm
+            await asyncio.sleep(0)
+            gate = asyncio.Event()  # keep the rescheduled warm-up from refilling the slot during the checks
+            real_spawn = broker._spawn_driver
+
+            async def gated_spawn(*a, **kw):
+                await gate.wait()
+                return await real_spawn(*a, **kw)
+
+            broker._spawn_driver = gated_spawn
+            await broker.reset_warm_pool(base_env={"HOME": "/new/home"})
+            self.assertTrue(unwound.is_set())  # awaited, not only cancelled
+            self.assertTrue(warm.cancelled())
+            self.assertEqual(seen, {"slot": None, "locked": True})
+            self.assertEqual(old.closed, 1)
+            self.assertIsNone(broker._standby)
+            self.assertIsNot(broker._warm_task, warm)
+            gate.set()
+            await self._settle(broker)
+            self.assertEqual(broker._standby.env["HOME"], "/new/home")
+            await broker.close()
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
