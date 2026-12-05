@@ -105,6 +105,34 @@ class KeepaliveTimerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_next_timer_sleeps_interval_and_ping_task_is_released(self) -> None:
+        """After a timer-fired ping the re-armed timer really sleeps interval_sec (not 0, not the
+        10s retry), and the finished ping task is not kept around."""
+        real_sleep = asyncio.sleep
+        long_sleeps: list[float] = []
+
+        async def recording_sleep(delay: float, *args: Any, **kwargs: Any) -> Any:
+            if delay >= 1.0:  # a keepalive timer: record it and park until cancelled
+                long_sleeps.append(delay)
+                await asyncio.Event().wait()
+            return await real_sleep(delay, *args, **kwargs)
+
+        async def run() -> None:
+            ping = FakePing()
+            mgr, now = self.make(ping)
+            self.make_due(mgr, now)
+            with mock.patch("hansa.acp_host.keepalive.asyncio.sleep", recording_sleep):
+                mgr.reschedule()
+                await wait_for(lambda: mgr.pings_sent == 1 and bool(long_sleeps))
+                await settle()
+            self.assertEqual(long_sleeps, [mgr.interval_sec])
+            self.assertEqual(mgr.interval_sec, 240.0)
+            self.assertIsNone(mgr._ping_task)
+            self.assertEqual(ping.calls, 1)
+            await mgr.aclose()
+
+        asyncio.run(run())
+
     def test_cancel_timer_never_cancels_current_task(self) -> None:
         async def run() -> None:
             mgr, _ = self.make(FakePing())
@@ -391,6 +419,76 @@ class LifecycleTimerTest(unittest.TestCase):
         lc.on_usage_update(0, 1_000_000)
         lc.context_used = 0
         self.assertFalse(lc._clear_rotated)
+
+    def _run_clear_then_cancel(self, rotate: bool) -> tuple[Any, float]:
+        """Start a daily clear whose on_clear hangs (optionally after rotating), then cancel it."""
+        result: dict[str, Any] = {}
+
+        async def run() -> None:
+            now, opened = self._daily_setup()
+            entered = asyncio.Event()
+
+            async def on_clear() -> None:
+                if rotate:
+                    lc.context_used = 0  # session/new succeeded
+                entered.set()
+                await asyncio.Event().wait()  # status prompt stalls until cancelled
+
+            lc = self.make(now, on_clear=on_clear, clear_daily="03-05")
+            lc.made_ts = opened - 86_400.0
+            lc.context_used = 200_000
+            lc.idle_since = now[0] - 600.0
+            lc.schedule_check()
+            await asyncio.wait_for(entered.wait(), timeout=WAIT_LIMIT_SEC)
+            action = lc._action_task
+            self.assertIsNotNone(action)
+            await lc.aclose()
+            self.assertTrue(action.cancelled())
+            result["lc"], result["opened"] = lc, opened
+
+        asyncio.run(run())
+        return result["lc"], result["opened"]
+
+    def test_daily_clear_cancelled_after_rotation_keeps_window_cleared(self) -> None:
+        lc, opened = self._run_clear_then_cancel(rotate=True)
+        self.assertEqual(lc.cleared_opened_ts, opened)
+        self.assertFalse(lc._clear_in_flight)
+
+    def test_daily_clear_cancelled_before_rotation_reverts_window(self) -> None:
+        lc, _ = self._run_clear_then_cancel(rotate=False)
+        self.assertIsNone(lc.cleared_opened_ts)
+
+    def test_live_usage_during_clear_is_not_a_rotation_signal(self) -> None:
+        """Only the host's reset of context_used to 0 marks rotation: a live usage_update of 0 or a
+        non-zero assignment during the clear must not, so a pre-rotation failure still reverts."""
+        for label, signal in (
+            ("usage_update(0)", lambda lc: lc.on_usage_update(0, 1_000_000)),
+            ("context_used=5", lambda lc: setattr(lc, "context_used", 5)),
+            ("usage_update(7)", lambda lc: lc.on_usage_update(7, 1_000_000)),
+        ):
+            with self.subTest(label):
+                async def run() -> Any:
+                    now, opened = self._daily_setup()
+                    failed = asyncio.Event()
+
+                    async def on_clear() -> None:
+                        signal(lc)
+                        failed.set()
+                        raise RuntimeError("session/new failed")
+
+                    lc = self.make(now, on_clear=on_clear, clear_daily="03-05")
+                    lc.made_ts = opened - 86_400.0
+                    lc.context_used = 200_000
+                    lc.idle_since = now[0] - 600.0
+                    lc.schedule_check()
+                    await asyncio.wait_for(failed.wait(), timeout=WAIT_LIMIT_SEC)
+                    await wait_for(lambda: not lc._running_action)
+                    await lc.aclose()
+                    return lc
+
+                lc = asyncio.run(run())
+                self.assertIsNone(lc.cleared_opened_ts)
+                self.assertTrue(lc.clear_failed)
 
 
 if __name__ == "__main__":

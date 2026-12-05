@@ -23,6 +23,41 @@ def _attr(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
+MIN_SESSION_START_BYTES = 512  # floor so the wrapper, notice and a shortened header always fit
+_NAME_ATTR_MAX_BYTES = 96
+_ELLIPSIS = "…"
+_PARTIAL_ENTITY_RE = re.compile(r"&[A-Za-z#0-9]{0,6}$")
+
+
+def _nbytes(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _attr_fit(value: str, max_bytes: int, *, keep: str) -> str:
+    """Escaped attribute value of at most max_bytes; when too long, keep the head or the tail
+    of the raw value (keep="head"/"tail") with an ellipsis, never splitting a character or entity."""
+    full = _attr(value)
+    if _nbytes(full) <= max_bytes:
+        return full
+    room = max(0, max_bytes - _nbytes(_ELLIPSIS))
+    chars = reversed(value) if keep == "tail" else iter(value)
+    picked: List[str] = []
+    used = 0
+    for ch in chars:
+        cost = _nbytes(_attr(ch))
+        if used + cost > room:
+            break
+        picked.append(ch)
+        used += cost
+    if keep == "tail":
+        return _ELLIPSIS + _attr("".join(reversed(picked)))
+    return _attr("".join(picked)) + _ELLIPSIS
+
+
+def _head(name: str, root: str, storage: str, items: str) -> str:
+    return f'<project-memory project="{name}" root="{root}" storage="{storage}" items="{items}">\n'
+
+
 def build_session_start_context(
     project: ProjectContext,
     index_text: str,
@@ -30,26 +65,46 @@ def build_session_start_context(
     *,
     max_bytes: Optional[int] = None,
 ) -> str:
-    """SessionStart injection, hard-capped at `max_bytes` UTF-8 bytes (default from DEFAULT_CONFIG)."""
-    cap = int(max_bytes if max_bytes is not None else DEFAULT_CONFIG["max_session_start_bytes"])
+    """SessionStart injection, hard-capped at `max_bytes` UTF-8 bytes (default from DEFAULT_CONFIG).
+
+    PM-3: the output is always valid UTF-8, never over the cap, always keeps the closing
+    </project-memory> tag, and carries the truncation notice whenever memory was cut. Byte
+    priority: opening tag (its name/root attributes shortened with an ellipsis when long), closing
+    tag, notice, then the L1 body, then the instructions (cut last)."""
+    try:
+        cap = int(max_bytes if max_bytes is not None else DEFAULT_CONFIG["max_session_start_bytes"])
+    except (TypeError, ValueError, OverflowError):
+        cap = int(DEFAULT_CONFIG["max_session_start_bytes"])
+    cap = max(cap, MIN_SESSION_START_BYTES)
     raw = _EMPTY_MARKER_RE.sub("(empty)", index_text or "").strip()
     body = escape_memory_text(raw) if raw else "(No saved memories for this project yet.)"
-    head = (
-        f'<project-memory project="{_attr(project.name)}" root="{_attr(project.canonical_root)}" '
-        f'storage="{_attr(project.storage_mode)}" items="{_attr(stats.get("item_count", 0))}">\n'
-    )
-    tail = "\n</project-memory>\n" + SESSION_START_INSTRUCTIONS
-    fixed = len(head.encode("utf-8")) + len(tail.encode("utf-8"))
-    if fixed + len(body.encode("utf-8")) > cap:
-        notice = "\n" + TRUNCATION_NOTICE
-        budget = max(0, cap - fixed - len(notice.encode("utf-8")))
-        cut, _ = truncate_utf8(body, budget, at_line=True)
-        body = cut.rstrip() + notice
-    msg = head + body + tail
-    if len(msg.encode("utf-8")) > cap:
-        # Pathological wrapper size (e.g. an enormous root path): enforce the cap regardless.
-        msg, _ = truncate_utf8(msg, cap)
-    return msg
+
+    closing = "\n</project-memory>\n"
+    notice = "\n" + TRUNCATION_NOTICE
+    storage = _attr_fit(str(project.storage_mode), 32, keep="head")
+    items = _attr_fit(str(stats.get("item_count", 0)), 16, keep="head")
+    name = _attr(project.name)
+    root = _attr(project.canonical_root)
+    head_cap = max(256, cap // 4)
+    head = _head(name, root, storage, items)
+    if _nbytes(head) > head_cap:
+        name = _attr_fit(str(project.name), _NAME_ATTR_MAX_BYTES, keep="head")
+        head = _head(name, root, storage, items)
+    if _nbytes(head) > head_cap:
+        root_room = head_cap - (_nbytes(head) - _nbytes(root))
+        root = _attr_fit(str(project.canonical_root), max(16, root_room), keep="tail")
+        head = _head(name, root, storage, items)
+
+    avail = cap - _nbytes(head) - _nbytes(closing)  # for body (+ notice) and instructions
+    instr = SESSION_START_INSTRUCTIONS
+    if _nbytes(instr) + _nbytes(notice) > avail:
+        instr, _ = truncate_utf8(instr, max(0, avail - _nbytes(notice)), at_line=True)
+    body_room = avail - _nbytes(instr)
+    if _nbytes(body) > body_room:
+        cut, _ = truncate_utf8(body, max(0, body_room - _nbytes(notice)), at_line=True)
+        cut = _PARTIAL_ENTITY_RE.sub("", cut.rstrip())
+        body = cut + notice
+    return head + body + closing + instr
 
 
 SESSION_START_INSTRUCTIONS = (

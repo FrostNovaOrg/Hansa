@@ -158,7 +158,8 @@ class DeskCase(unittest.TestCase):
                           # project-memory's data/runtime home (hansa/project_memory/project.py: get_data_root), so
                           # hooks, MCP and pre-compact flushes run by a test never write the account's ~/.agent-memory
                           PROJECT_MEMORY_HOME=str(self.tmp / "agent-memory"))
-        os.environ.pop("HANSA_MEMORY_ALLOWED_ROOTS", None)
+        for k in ("HANSA_MEMORY_ALLOWED_ROOTS", "PROJECT_MEMORY_DEFAULT_CWD", "PROJECT_MEMORY_MODE"):
+            os.environ.pop(k, None)  # nor the memory confinement / mode of a session the tests run in
         self.desk = init_desk(self.tmp / "desk", str(self.repo), "a")
         # free space as the tests set it (self.free, in bytes, or by path: self.free_at), never the machine's: hansa
         # serve starts nothing new under the desk's floor of free space (hansa/disk.py). The volumes' size: self.total

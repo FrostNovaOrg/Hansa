@@ -69,17 +69,24 @@ def get_data_root(data_root: Optional[Path] = None) -> Path:
     return default_data_root()
 
 
-def _coerce_number(raw: Any, kind: type, lo: float, hi: float, default: Any) -> Any:
+def coerce_number(raw: Any, kind: type, lo: float, hi: float, default: Any) -> Any:
+    """A finite number clamped to [lo, hi] as `kind`, else `default`.
+
+    Rejects bools, None, strings that are not numbers, NaN/inf (JSON 1e309) and integers too
+    large for a float (a huge JSON integer raises OverflowError in float())."""
     if isinstance(raw, bool) or raw is None:
         return default
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if not math.isfinite(val):
         return default
     val = min(max(val, lo), hi)
     return int(val) if kind is int else val
+
+
+_coerce_number = coerce_number  # earlier private name
 
 
 def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -113,14 +120,23 @@ def load_config(data_root: Optional[Path] = None) -> Dict[str, Any]:
     return validate_config(loaded if isinstance(loaded, dict) else {})
 
 
+DEFAULT_CWD_ENV = "PROJECT_MEMORY_DEFAULT_CWD"
+
+
 def allowed_roots_from_env(env: Optional[Dict[str, str]] = None) -> List[Path]:
-    """Realpath'd roots from HANSA_MEMORY_ALLOWED_ROOTS (os.pathsep separated); [] = unconfined."""
+    """Realpath'd roots the memory tools are confined to; [] = unconfined.
+
+    HANSA_MEMORY_ALLOWED_ROOTS (os.pathsep separated) wins when it names any root. Otherwise a
+    non-empty PROJECT_MEMORY_DEFAULT_CWD (what the coordinator host sets to the desk) is the
+    single allowed root, so the coordinator's memory tools stay on the desk by default (F-06)."""
     src = env if env is not None else os.environ
-    raw = src.get(ALLOWED_ROOTS_ENV) or ""
+    parts = [p.strip() for p in (src.get(ALLOWED_ROOTS_ENV) or "").split(os.pathsep) if p.strip()]
+    if not parts:
+        default_cwd = (src.get(DEFAULT_CWD_ENV) or "").strip()
+        parts = [default_cwd] if default_cwd else []  # one path: never split on os.pathsep
     roots: List[Path] = []
-    for part in raw.split(os.pathsep):
-        part = part.strip()
-        if not part:
+    for part in parts:
+        if "\x00" in part:
             continue
         try:
             roots.append(Path(os.path.realpath(os.path.expanduser(part))))

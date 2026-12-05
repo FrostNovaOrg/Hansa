@@ -294,10 +294,15 @@ def index_stats(project: ProjectContext, config: Optional[Dict[str, Any]] = None
     }
 
 
+_DB_TIMEOUT_SEC = 5.0
+
+
 def _open_db(project: ProjectContext) -> sqlite3.Connection:
     db_path = project.memory_dir / "search.sqlite"
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn = sqlite3.connect(str(db_path), timeout=_DB_TIMEOUT_SEC)
     conn.execute("PRAGMA journal_mode=WAL")
+    # Bookkeeping for catch-up: the JSONL signature the index was last fully synced to.
+    conn.execute("CREATE TABLE IF NOT EXISTS index_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS episodes (
@@ -410,21 +415,152 @@ def _index_episode(conn: sqlite3.Connection, fields: Tuple[str, str, str, str, s
     )
 
 
+def _jsonl_signature(project: ProjectContext) -> str:
+    """Cheap fingerprint of the JSONL episode log (file names + sizes)."""
+    ep_dir = project.memory_dir / "episodes"
+    parts: List[str] = []
+    if ep_dir.is_dir():
+        for path in sorted(ep_dir.glob("*.jsonl")):
+            try:
+                parts.append(f"{path.name}:{path.stat().st_size}")
+            except OSError:
+                continue
+    return "|".join(parts)
+
+
+def _stored_signature(conn: sqlite3.Connection) -> Optional[str]:
+    try:
+        row = conn.execute("SELECT value FROM index_state WHERE key = 'jsonl_sig'").fetchone()
+    except sqlite3.OperationalError:  # index written before index_state existed
+        return None
+    return str(row[0]) if row else None
+
+
+def _store_signature(conn: sqlite3.Connection, sig: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO index_state(key, value) VALUES ('jsonl_sig', ?)", (sig,))
+
+
+def _sync_missing_episodes(conn: sqlite3.Connection, project: ProjectContext) -> int:
+    """Index every JSONL episode the SQLite index lacks (e.g. one saved while the DB was locked)."""
+    have = {row[0] for row in conn.execute("SELECT id FROM episodes")}
+    added = 0
+    for rec in _iter_episode_records(project):
+        if rec["id"] not in have:
+            _index_episode(conn, _episode_index_fields(rec))
+            have.add(rec["id"])
+            added += 1
+    return added
+
+
 def rebuild_search_index(project: ProjectContext) -> int:
     """Quarantine the SQLite search index and rebuild it from the JSONL episodes.
 
     Call with the project lock held. Returns the number of episodes indexed."""
     _quarantine_db(project)
     conn = _open_db(project)
-    count = 0
     try:
-        for rec in _iter_episode_records(project):
-            _index_episode(conn, _episode_index_fields(rec))
-            count += 1
+        count = _sync_missing_episodes(conn, project)
+        _store_signature(conn, _jsonl_signature(project))
         conn.commit()
     finally:
         conn.close()
     return count
+
+
+def _index_saved_episode(
+    project: ProjectContext,
+    record: Dict[str, Any],
+    sig_before: str,
+    warnings: List[str],
+) -> None:
+    """Add a just-written episode to the derived SQLite index; never fails the save.
+
+    When the index was not in step with the JSONL log before this save (a previous save hit a
+    locked database, a crash, an index from an older version), every missing episode is synced."""
+    try:
+        conn = _open_db(project)
+        try:
+            caught_up = 0
+            if _stored_signature(conn) != sig_before:
+                caught_up = _sync_missing_episodes(conn, project)  # includes `record`
+            else:
+                _index_episode(conn, _episode_index_fields(record))
+            _store_signature(conn, _jsonl_signature(project))
+            conn.commit()
+        finally:
+            conn.close()
+        if caught_up > 1:
+            warnings.append(f"Search index caught up with {caught_up - 1} earlier unindexed episode(s).")
+    except sqlite3.DatabaseError as exc:
+        if _is_corrupt_db_error(exc):
+            try:
+                n = rebuild_search_index(project)  # includes the record appended above
+                warnings.append(f"Search index was corrupt ({exc}); quarantined and rebuilt from {n} episode(s).")
+            except (sqlite3.DatabaseError, OSError) as exc2:
+                warnings.append(f"Search index rebuild failed ({exc2}); episode kept in JSONL only.")
+        else:
+            warnings.append(
+                f"Search index update skipped ({exc}); episode kept in JSONL and indexed on the next save."
+            )
+    except OSError as exc:
+        warnings.append(f"Search index update skipped ({exc}); episode kept in JSONL and indexed on the next save.")
+
+
+def _new_episode_record(
+    project: ProjectContext,
+    *,
+    conversation_id: str,
+    episode_summary: str,
+    files: List[str],
+    ops_applied: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    ep_id = f"ep-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    clean_summary = redact_text(episode_summary).strip()
+    clean_files = [redact_text(str(f)).strip() for f in files if str(f).strip()]
+    return {
+        "id": ep_id,
+        "ts": _now_iso(),
+        "project": project.name,
+        "project_key": project.key,
+        "conversation_id": conversation_id,
+        "episode_summary": clean_summary,
+        "files": clean_files,
+        "ops": ops_applied,
+    }
+
+
+def _write_episode_jsonl(project: ProjectContext, record: Dict[str, Any]) -> Tuple[Path, Optional[int]]:
+    """Append (and fsync) one episode line. Returns (file, size before) for rollback.
+
+    On failure the file is put back to its previous size before the error is raised."""
+    ep_dir = project.memory_dir / "episodes"
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    month_file = ep_dir / f"{dt.datetime.now().strftime('%Y-%m')}.jsonl"
+    try:
+        prior: Optional[int] = month_file.stat().st_size
+    except FileNotFoundError:
+        prior = None
+    try:
+        with open(month_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        _truncate_back(month_file, prior)
+        raise
+    return month_file, prior
+
+
+def _truncate_back(path: Path, prior: Optional[int]) -> None:
+    """Best-effort: undo an append (truncation needs no free space)."""
+    try:
+        if prior is None:
+            if path.exists():
+                path.unlink()
+        elif path.exists() and path.stat().st_size > prior:
+            os.truncate(path, prior)
+    except OSError:
+        pass
 
 
 def _append_episode(
@@ -436,49 +572,18 @@ def _append_episode(
     ops_applied: List[Dict[str, Any]],
     warnings: Optional[List[str]] = None,
 ) -> str:
-    ep_id = f"ep-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    ts = _now_iso()
-    clean_summary = redact_text(episode_summary).strip()
-    clean_files = [redact_text(str(f)).strip() for f in files if str(f).strip()]
-    record = {
-        "id": ep_id,
-        "ts": ts,
-        "project": project.name,
-        "project_key": project.key,
-        "conversation_id": conversation_id,
-        "episode_summary": clean_summary,
-        "files": clean_files,
-        "ops": ops_applied,
-    }
-    ep_dir = project.memory_dir / "episodes"
-    ep_dir.mkdir(parents=True, exist_ok=True)
-    month_file = ep_dir / f"{dt.datetime.now().strftime('%Y-%m')}.jsonl"
-    # JSONL is the source of truth: it is written (and fsynced) first; SQLite is a derived index.
-    with open(month_file, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-
-    fields = _episode_index_fields(record)
-    try:
-        conn = _open_db(project)
-        try:
-            _index_episode(conn, fields)
-            conn.commit()
-        finally:
-            conn.close()
-    except sqlite3.DatabaseError as exc:
-        if _is_corrupt_db_error(exc):
-            try:
-                n = rebuild_search_index(project)  # includes the record appended above
-                if warnings is not None:
-                    warnings.append(f"Search index was corrupt ({exc}); quarantined and rebuilt from {n} episode(s).")
-            except (sqlite3.DatabaseError, OSError) as exc2:
-                if warnings is not None:
-                    warnings.append(f"Search index rebuild failed ({exc2}); episode kept in JSONL only.")
-        elif warnings is not None:
-            warnings.append(f"Search index update skipped ({exc}); episode kept in JSONL.")
-    return ep_id
+    """Write one episode to JSONL then the search index (kept for callers outside apply_checkpoint)."""
+    record = _new_episode_record(
+        project,
+        conversation_id=conversation_id,
+        episode_summary=episode_summary,
+        files=files,
+        ops_applied=ops_applied,
+    )
+    sig_before = _jsonl_signature(project)
+    _write_episode_jsonl(project, record)
+    _index_saved_episode(project, record, sig_before, warnings if warnings is not None else [])
+    return str(record["id"])
 
 
 def apply_checkpoint(
@@ -496,6 +601,13 @@ def apply_checkpoint(
             "status": "excluded",
             "project": project.name,
             "message": "Project path is excluded from memory persistence.",
+        }
+    if _readonly_mode():
+        mode = (os.environ.get("PROJECT_MEMORY_MODE") or "").strip().lower()
+        return {
+            "status": "readonly",
+            "project": project.name,
+            "error": f"memory writes are disabled under PROJECT_MEMORY_MODE={mode}",
         }
 
     cfg = config if config is not None else load_config()
@@ -606,33 +718,55 @@ def apply_checkpoint(
         meta_path = project.memory_dir / "meta.json"
         prev_index = _read_bytes_or_none(index_path)
         prev_meta = _read_bytes_or_none(meta_path)
-        episode_id: Optional[str] = None
+        write_index = mutated_index or prev_index is None
+        rendered = ""
+        if write_index:
+            # Validate before anything touches disk.
+            rendered = _render_index(project, sections)
+            expected = sum(len(sections[k]) for k in SECTION_ORDER)
+            reparsed = _parse_index(rendered)
+            if sum(len(v) for v in reparsed.values()) != expected:
+                raise ValueError("rendered index.md failed validation; nothing was written")
+
+        record: Optional[Dict[str, Any]] = None
+        if applied or episode_summary.strip():
+            record = _new_episode_record(
+                project,
+                conversation_id=conversation_id,
+                episode_summary=episode_summary.strip() or f"{len(applied)} index operation(s)",
+                files=clean_files,
+                ops_applied=applied,
+            )
+        sig_before = _jsonl_signature(project)
+
+        # PM-4 ordering: the episode line and meta.json are written first and index.md is replaced
+        # last, so a failure (ENOSPC, EIO, ...) at any earlier step leaves index.md untouched. Each
+        # earlier write is undone (best effort) when a later one fails.
+        episode_file: Optional[Path] = None
+        episode_prior: Optional[int] = None
+        meta_written = False
         try:
-            if mutated_index or prev_index is None:
-                rendered = _render_index(project, sections)
-                expected = sum(len(sections[k]) for k in SECTION_ORDER)
-                reparsed = _parse_index(rendered)
-                if sum(len(v) for v in reparsed.values()) != expected:
-                    raise ValueError("rendered index.md failed validation; nothing was written")
+            if record is not None:
+                episode_file, episode_prior = _write_episode_jsonl(project, record)
+            _save_meta(project, meta)
+            meta_written = True
+            if write_index:
                 _snapshot_index(project, int(cfg.get("snapshot_retain", 10)))
                 _atomic_write_text(index_path, rendered)
-
-            _save_meta(project, meta)
-
-            if applied or episode_summary.strip():
-                episode_id = _append_episode(
-                    project,
-                    conversation_id=conversation_id,
-                    episode_summary=episode_summary.strip() or f"{len(applied)} index operation(s)",
-                    files=clean_files,
-                    ops_applied=applied,
-                    warnings=warnings,
-                )
         except BaseException:
-            # PM-4: a failed save must not leave index.md / meta.json half-applied.
-            _restore_bytes(index_path, prev_index)
-            _restore_bytes(meta_path, prev_meta)
+            if meta_written:
+                _restore_bytes(meta_path, prev_meta)
+            if episode_file is not None:
+                _truncate_back(episode_file, episode_prior)
+            if _read_bytes_or_none(index_path) != prev_index:
+                _restore_bytes(index_path, prev_index)
             raise
+
+        # The derived search index never fails the save (it catches up on the next one).
+        episode_id: Optional[str] = None
+        if record is not None:
+            episode_id = str(record["id"])
+            _index_saved_episode(project, record, sig_before, warnings)
 
     stats = index_stats(project, cfg)
     if stats.get("capacity_warning"):
@@ -688,13 +822,29 @@ def search_memory(
 
     episodes: List[Dict[str, Any]] = []
     warnings: List[str] = []
-    try:
-        episodes = _search_episodes_db(project, q, limit)
-    except sqlite3.DatabaseError as exc:
-        # PM-4: a corrupt/unreadable search index must never crash memory_search. Fall back to a
-        # bounded scan of the JSONL episodes (read-only; the index is rebuilt on the next save).
-        warnings.append(f"Episode search index unavailable ({exc}); used JSONL fallback.")
+    if _readonly_mode():
+        # Readonly (helper) sessions never open SQLite: even a mode=ro open of a WAL database creates
+        # -wal/-shm files, and immutable=1 ignores committed episodes still in the live WAL. The
+        # JSONL log is the source of truth (written before the index), so it is always complete.
         episodes = _search_episodes_jsonl(project, q, limit)
+    else:
+        try:
+            episodes, in_step = _search_episodes_db(project, q, limit)
+            if not in_step:
+                # The index lags the JSONL log (a save met a locked database, or a crash): merge
+                # in what only the log has, read-only; the next save indexes it.
+                seen = {e["id"] for e in episodes}
+                for ep in _search_episodes_jsonl(project, q, limit):
+                    if len(episodes) >= limit:
+                        break
+                    if ep["id"] not in seen:
+                        seen.add(ep["id"])
+                        episodes.append(ep)
+        except sqlite3.DatabaseError as exc:
+            # PM-4: a corrupt/unreadable search index must never crash memory_search. Fall back to a
+            # bounded scan of the JSONL episodes (read-only; the index is rebuilt on the next save).
+            warnings.append(f"Episode search index unavailable ({exc}); used JSONL fallback.")
+            episodes = _search_episodes_jsonl(project, q, limit)
 
     result: Dict[str, Any] = {
         "project": project.name,
@@ -715,31 +865,36 @@ _JSONL_FALLBACK_MAX_RECORDS = 5000
 
 
 def _search_episodes_jsonl(project: ProjectContext, q: str, limit: int) -> List[Dict[str, Any]]:
+    """Newest-first scan of the JSONL log: substring match, or any whole-word query token (as FTS)."""
     q_lower = q.lower()
+    tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_]+", q)[:12]]
+    word_res = [re.compile(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])") for t in tokens]
     out: List[Dict[str, Any]] = []
     for n, rec in enumerate(_iter_episode_records(project, newest_first=True)):
         if n >= _JSONL_FALLBACK_MAX_RECORDS or len(out) >= limit:
             break
         fields = _episode_index_fields(rec)
         hay = f"{fields[3]}\n{fields[4]}\n{fields[5]}".lower()
-        if not q or q == "*" or q_lower in hay:
+        if not q or q == "*" or q_lower in hay or any(r.search(hay) for r in word_res):
             out.append(_row_to_episode((fields[0], fields[1], fields[3], fields[5], fields[6])))
     return out
 
 
-def _search_episodes_db(project: ProjectContext, q: str, limit: int) -> List[Dict[str, Any]]:
+def _search_episodes_db(project: ProjectContext, q: str, limit: int) -> Tuple[List[Dict[str, Any]], bool]:
+    """Search the SQLite index. Returns (episodes, in_step): in_step is False when the index lags
+    the JSONL log (or cannot tell), so the caller merges JSONL results in."""
     episodes: List[Dict[str, Any]] = []
     db_path = project.memory_dir / "search.sqlite"
+    in_step = True
+    if not db_path.is_file():
+        return episodes, not _jsonl_signature(project)
     if db_path.is_file():
-        # Open read-only without running WAL/DDL writes outside _project_lock() (P2-8). A plain
-        # mode=ro open of a WAL database still creates -wal/-shm side files, so readonly (helper)
-        # sessions open it immutable: they never write a byte (they may miss a not-yet-checkpointed
-        # episode, which the next full session's checkpoint folds in).
+        # Open read-only without running WAL/DDL writes outside _project_lock() (P2-8). Only full
+        # sessions get here (readonly ones search the JSONL log, see search_memory).
         uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
-        if _readonly_mode():
-            uri += "&immutable=1"
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn = sqlite3.connect(uri, uri=True, timeout=_DB_TIMEOUT_SEC)
         try:
+            in_step = _stored_signature(conn) == _jsonl_signature(project)
             seen_ids = set()
             if not q or q == "*":
                 rows = conn.execute(
@@ -791,7 +946,7 @@ def _search_episodes_db(project: ProjectContext, q: str, limit: int) -> List[Dic
                                 break
         finally:
             conn.close()
-    return episodes
+    return episodes, in_step
 
 
 def _row_to_episode(row: Tuple[Any, ...]) -> Dict[str, Any]:

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .project import ProjectContext, get_data_root, load_config
+from .project import ProjectContext, coerce_number, get_data_root, load_config
 
 HIGH_SIGNAL_TOOLS = (
     "edit_file",
@@ -169,8 +169,9 @@ def _sanitize_state(state: Dict[str, Any], conversation_id: str) -> Dict[str, An
             if not isinstance(val, bool):
                 state[key] = default
         elif isinstance(default, (int, float)):
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or val != val:
-                state[key] = default
+            # Rejects NaN, inf (JSON 1e309) and integers too big for a float; ints stay ints.
+            kind = int if isinstance(default, int) else float
+            state[key] = coerce_number(val, kind, 0, 1e15, default) if isinstance(val, (int, float)) else default
         elif isinstance(default, list):
             if not isinstance(val, list):
                 state[key] = default

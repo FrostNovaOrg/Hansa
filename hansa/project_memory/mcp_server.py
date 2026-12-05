@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from hansa.project_memory.project import (  # noqa: E402
     ALLOWED_ROOTS_ENV,
+    DEFAULT_CWD_ENV,
     allowed_roots_from_env,
     get_data_root,
     load_config,
@@ -222,12 +223,14 @@ def _error_result(status: str, error: str) -> Dict[str, Any]:
 def _resolve_tool_cwd(arguments: Dict[str, Any]) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     """Pick the project cwd for a tool call; (cwd, None) or (None, error_result).
 
-    F-06: when HANSA_MEMORY_ALLOWED_ROOTS is set, the cwd (given or defaulted) must resolve, with
-    symlinks followed, to a path at or under one of those roots; anything else is refused."""
+    F-06: the cwd (given or defaulted) must resolve, with symlinks followed, to a path at or under
+    one of the allowed roots: HANSA_MEMORY_ALLOWED_ROOTS when set, else PROJECT_MEMORY_DEFAULT_CWD
+    (the desk, for the coordinator). A path elsewhere is accepted only when it resolves to the very
+    same memory store as an allowed root (e.g. the desk's canonical git root); anything else is refused."""
     given = arguments.get("cwd")
     if given is not None and not isinstance(given, str):
         return None, _error_result("error", "`cwd` must be a string path.")
-    raw_cwd = (given or "").strip() or (os.environ.get("PROJECT_MEMORY_DEFAULT_CWD") or "").strip()
+    raw_cwd = (given or "").strip() or (os.environ.get(DEFAULT_CWD_ENV) or "").strip()
     roots = allowed_roots_from_env()
     if not raw_cwd:
         fallback = Path.cwd().resolve()
@@ -242,13 +245,29 @@ def _resolve_tool_cwd(arguments: Dict[str, Any]) -> Tuple[Optional[str], Optiona
         return None, _error_result("error", "`cwd` contains a NUL byte.")
     if roots:
         pinned = path_within_roots(raw_cwd, roots)
+        if pinned is None and _same_memory_store(raw_cwd, roots):
+            pinned = Path(os.path.realpath(raw_cwd))
         if pinned is None:
             return None, _error_result(
                 "denied",
-                f"`cwd` is outside the allowed project-memory roots ({ALLOWED_ROOTS_ENV}).",
+                f"`cwd` is outside the allowed project-memory roots ({ALLOWED_ROOTS_ENV}, "
+                f"else {DEFAULT_CWD_ENV}).",
             )
         return str(pinned), None
     return raw_cwd, None
+
+
+def _same_memory_store(raw_cwd: str, roots: List[Path]) -> bool:
+    """True when raw_cwd resolves to exactly the memory directory an allowed root resolves to."""
+    try:
+        real = os.path.realpath(raw_cwd)
+        if not os.path.isdir(real):
+            return False
+        cfg = load_config()
+        target = resolve_project(real, config=cfg).memory_dir
+        return any(resolve_project(str(root), config=cfg).memory_dir == target for root in roots)
+    except Exception:  # noqa: BLE001 - any doubt refuses
+        return False
 
 
 def _int_arg(value: Any, default: int) -> int:

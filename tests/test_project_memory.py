@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -24,6 +25,8 @@ from hansa.project_memory import (  # noqa: E402
     set_turn_origin,
 )
 from hansa.project_memory import agy_hook  # noqa: E402
+from tests.desk_case import DeskCase  # noqa: E402
+from tests.kit import setUpModule  # noqa: E402,F401
 
 
 class VendoredMemoryTest(unittest.TestCase):
@@ -368,22 +371,340 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertNotIn("warnings", again)
         self.assertEqual({e["id"] for e in again["episodes"]}, {first["episode_id"], second["episode_id"]})
 
-    def test_failed_save_rolls_back_index(self) -> None:
+    def _memory_files(self, proj) -> dict:
+        return {
+            str(p.relative_to(proj.memory_dir)): p.read_bytes()
+            for p in sorted(proj.memory_dir.rglob("*"))
+            if p.is_file() and not p.name.startswith("search.sqlite") and p.name != ".lock"
+        }
+
+    def test_persistent_enospc_on_episode_write_leaves_index_untouched(self) -> None:
+        """Disk full from the episode write onward (rollback writes fail too): index.md, meta.json and
+        the episode log stay exactly as they were, because index.md is replaced last."""
+        import builtins
+        import errno
+        import shutil as shutil_mod
+
         from hansa.project_memory import store
 
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
-        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Kept."}], conversation_id="c")
-        before_index = (proj.memory_dir / "index.md").read_bytes()
-        before_meta = (proj.memory_dir / "meta.json").read_bytes()
-        with mock.patch.object(store, "_append_episode", side_effect=OSError("disk full")):
-            with self.assertRaises(OSError):
-                apply_checkpoint(
-                    proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}], conversation_id="c",
-                )
-        self.assertEqual((proj.memory_dir / "index.md").read_bytes(), before_index)
-        self.assertEqual((proj.memory_dir / "meta.json").read_bytes(), before_meta)
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Kept."}],
+                         episode_summary="first", conversation_id="c")
+        before = self._memory_files(proj)
+        full = {"on": False}
+        real_open, real_copy2 = builtins.open, shutil_mod.copy2
+
+        def disk_full_open(file, mode="r", *args, **kwargs):
+            writing = any(m in mode for m in ("w", "a", "x", "+"))
+            if writing and (full["on"] or "episodes" in str(file)):
+                full["on"] = True
+                raise OSError(errno.ENOSPC, "No space left on device", str(file))
+            return real_open(file, mode, *args, **kwargs)
+
+        def disk_full_copy2(src, dst, *args, **kwargs):
+            if full["on"]:
+                raise OSError(errno.ENOSPC, "No space left on device", str(dst))
+            return real_copy2(src, dst, *args, **kwargs)
+
+        with mock.patch.object(store, "open", disk_full_open, create=True), \
+                mock.patch.object(store.shutil, "copy2", disk_full_copy2):
+            with self.assertRaises(OSError) as ctx:
+                apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                 episode_summary="second", conversation_id="c")
+        self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+        self.assertTrue(full["on"])
+        self.assertEqual(self._memory_files(proj), before)
         self.assertNotIn("Lost.", read_index(proj))
+
+    def test_failure_at_index_replace_undoes_episode_and_meta(self) -> None:
+        from hansa.project_memory import store
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Kept."}],
+                         episode_summary="first", conversation_id="c")
+        before = self._memory_files(proj)
+        real_write = store._atomic_write_text
+
+        def fail_index(path, content):
+            if Path(path).name == "index.md":
+                raise OSError("EIO on index.md")
+            return real_write(path, content)
+
+        with mock.patch.object(store, "_atomic_write_text", fail_index):
+            with self.assertRaises(OSError):
+                apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                 episode_summary="second", conversation_id="c")
+        after = self._memory_files(proj)
+        snaps = {k for k in after if k.startswith("snapshots/")} - set(before)
+        for k in snaps:  # a pre-write snapshot copy of the unchanged index is harmless
+            del after[k]
+        self.assertEqual(after, before)
+        self.assertEqual([e["summary"] for e in search_memory(proj, "*")["episodes"]], ["first"])
         self.assertFalse(list(proj.memory_dir.glob(".*.tmp")))
+
+    def test_locked_sqlite_writer_then_next_save_indexes_earlier_episode(self) -> None:
+        import sqlite3
+
+        from hansa.project_memory import store
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        apply_checkpoint(proj, ops=[], episode_summary="alpha baseline", conversation_id="c")
+        db = proj.memory_dir / "search.sqlite"
+
+        def indexed_ids() -> set:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                return {r[0] for r in conn.execute("SELECT id FROM episodes")}
+            finally:
+                conn.close()
+
+        holder = sqlite3.connect(str(db), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")  # another writer holds the database
+        with mock.patch.object(store, "_DB_TIMEOUT_SEC", 0.05):
+            locked = apply_checkpoint(proj, ops=[], episode_summary="bravo while locked", conversation_id="c")
+        self.assertEqual(locked["status"], "saved")
+        self.assertTrue(any("indexed on the next save" in w for w in locked["warnings"]))
+        holder.execute("ROLLBACK")
+        self.assertNotIn(locked["episode_id"], indexed_ids())
+        # Search already finds it (the index is known to lag, so the JSONL log is merged in).
+        self.assertEqual([e["id"] for e in search_memory(proj, "bravo")["episodes"]], [locked["episode_id"]])
+
+        later = apply_checkpoint(proj, ops=[], episode_summary="charlie later", conversation_id="c")
+        self.assertTrue(any("caught up with 1" in w for w in later["warnings"]))
+        self.assertIn(locked["episode_id"], indexed_ids())
+        self.assertIn(later["episode_id"], indexed_ids())
+        episodes, in_step = store._search_episodes_db(proj, "bravo", 5)
+        self.assertTrue(in_step)
+        self.assertEqual([e["id"] for e in episodes], [locked["episode_id"]])
+
+    def test_readonly_search_reads_live_wal_without_writing(self) -> None:
+        import sqlite3
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        apply_checkpoint(proj, ops=[], episode_summary="seed episode", conversation_id="c")
+        db = proj.memory_dir / "search.sqlite"
+        holder = sqlite3.connect(str(db))  # keeps the WAL alive (no final-close checkpoint)
+        self.addCleanup(holder.close)
+        holder.execute("SELECT count(*) FROM episodes").fetchone()
+        live = apply_checkpoint(proj, ops=[], episode_summary="walonly zulu fact", conversation_id="c")
+        # Precondition: the committed episode is only in the live WAL, not the main database file.
+        snap = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True)
+        try:
+            self.assertNotIn(live["episode_id"], {r[0] for r in snap.execute("SELECT id FROM episodes")})
+        finally:
+            snap.close()
+
+        def snapshot() -> dict:
+            out = {}
+            for base in (self.data_root, self.desk_dir):
+                for p in sorted(base.rglob("*")):
+                    st = p.lstat()
+                    out[str(p)] = (st.st_size, st.st_mtime_ns)
+            return out
+
+        before = snapshot()
+        index_before = read_index(proj)
+        with mock.patch.dict(os.environ, {"PROJECT_MEMORY_MODE": "readonly"}):
+            found = search_memory(proj, "walonly", limit=5)
+            refused = apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "RO write"}],
+                                       episode_summary="must not land", conversation_id="c")
+        self.assertEqual([e["id"] for e in found["episodes"]], [live["episode_id"]])
+        self.assertEqual(refused["status"], "readonly")
+        out = self.run_mcp(
+            [self.tool_call(1, "memory_search", {"cwd": str(self.desk_dir), "query": "zulu"})],
+            {"PROJECT_MEMORY_MODE": "readonly"},
+        )
+        mcp_found = json.loads(out[0]["result"]["content"][0]["text"])
+        self.assertEqual([e["id"] for e in mcp_found["episodes"]], [live["episode_id"]])
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(read_index(proj), index_before)
+        self.assertFalse((self.data_root / "logs").exists())
+
+    def test_coordinator_default_cwd_confines_memory_tools(self) -> None:
+        """F-06: PROJECT_MEMORY_DEFAULT_CWD alone (the coordinator's MCP env) confines both tools."""
+        outside = self.tmp / "elsewhere"
+        outside.mkdir()
+        env = {"PROJECT_MEMORY_DEFAULT_CWD": str(self.desk_dir)}
+        save = {"ops": [{"action": "add", "section": "decisions", "text": "Outside fact."}]}
+        out = self.run_mcp(
+            [
+                self.tool_call(1, "memory_save", {**save, "cwd": str(outside)}),
+                self.tool_call(2, "memory_search", {"query": "*", "cwd": str(outside)}),
+                self.tool_call(3, "memory_save", {"ops": [{"action": "add", "section": "decisions",
+                                                           "text": "Desk fact."}]}),
+                self.tool_call(4, "memory_search", {"query": "fact", "cwd": str(self.desk_dir / "sub" / "..")}),
+            ],
+            env,
+        )
+        by_id = {r["id"]: r["result"] for r in out}
+        for denied in (1, 2):
+            self.assertTrue(by_id[denied]["isError"], denied)
+            self.assertIn("denied", by_id[denied]["content"][0]["text"])
+        self.assertFalse(by_id[3]["isError"])
+        found = json.loads(by_id[4]["content"][0]["text"])
+        self.assertEqual([m["text"] for m in found["index_matches"]], ["Desk fact."])
+        self.assertFalse((self.data_root / "projects").exists())
+        self.assertFalse((outside / ".agents").exists())
+        # An explicit HANSA_MEMORY_ALLOWED_ROOTS still wins over the default.
+        out = self.run_mcp(
+            [self.tool_call(5, "memory_search", {"query": "*", "cwd": str(outside)})],
+            {**env, "HANSA_MEMORY_ALLOWED_ROOTS": str(outside)},
+        )
+        self.assertFalse(out[0]["result"]["isError"])
+
+    def test_default_cwd_allows_same_memory_store_only(self) -> None:
+        """A desk that is a git worktree may pass its canonical root (same memory store), nothing else."""
+        main = self.tmp / "main-repo"
+        main.mkdir()
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q", "-b", "main", str(main)], check=True, capture_output=True)
+        (main / "f.txt").write_text("x\n")
+        subprocess.run([*git, "-C", str(main), "add", "."], check=True, capture_output=True)
+        subprocess.run([*git, "-C", str(main), "commit", "-q", "-m", "i"], check=True, capture_output=True)
+        wt = self.tmp / "desk-wt"
+        subprocess.run([*git, "-C", str(main), "worktree", "add", "-q", "-b", "wt", str(wt)],
+                       check=True, capture_output=True)
+        stranger = self.tmp / "stranger"
+        stranger.mkdir()
+        out = self.run_mcp(
+            [
+                self.tool_call(1, "memory_search", {"query": "*", "cwd": str(main)}),
+                self.tool_call(2, "memory_search", {"query": "*", "cwd": str(stranger)}),
+            ],
+            {"PROJECT_MEMORY_DEFAULT_CWD": str(wt)},
+        )
+        by_id = {r["id"]: r["result"] for r in out}
+        self.assertFalse(by_id[1]["isError"])
+        self.assertTrue(by_id[2]["isError"])
+
+    def test_long_root_path_session_start_keeps_wrapper_and_notice(self) -> None:
+        from hansa.project_memory import build_session_start_context
+
+        deep = self.tmp
+        for i in range(3):  # ~600-byte path, mostly '&' and '"' so escaping multiplies it
+            deep = deep / (f"{i}" + "&\"" * 95)
+        deep.mkdir(parents=True)
+        self.assertGreater(len(str(deep).encode()), 570)
+        proj = resolve_project(str(deep), data_root=self.data_root)
+        index_text = "\n".join(f"- [D-{i:02d}] 2026-12-05 决定第{i}条 <tag> & more" for i in range(200))
+        for cap in (100, 512, 2048, 4096):
+            with self.subTest(cap=cap):
+                msg = build_session_start_context(proj, index_text, {"item_count": 200}, max_bytes=cap)
+                raw = msg.encode("utf-8")
+                self.assertLessEqual(len(raw), max(cap, 512))
+                raw.decode("utf-8")
+                self.assertEqual(msg.count("</project-memory>"), 1)
+                self.assertIn("truncated", msg)
+                self.assertLess(msg.index("truncated"), msg.index("</project-memory>"))
+                head = msg.split("\n", 1)[0]
+                self.assertTrue(head.endswith(">"))
+                self.assertIn('root="…', head)
+                self.assertTrue(head.split('root="', 1)[1].split('"', 1)[0].endswith("&amp;&quot;"))
+
+        # End to end through the hook with a 2048-byte cap in config.
+        cfg = json.loads((self.data_root / "config.json").read_text())
+        cfg["max_session_start_bytes"] = 2048
+        (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": f"长事实 {i} " + "字" * 50}
+                                    for i in range(30)], conversation_id="c-long")
+        out = agy_hook.handle_session_start({"cwd": str(deep), "conversationId": "c-long"})
+        injected = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertLessEqual(len(injected.encode("utf-8")), 2048)
+        self.assertEqual(injected.count("</project-memory>"), 1)
+        self.assertIn("truncated", injected)
+
+    def test_mcp_numeric_cwd_rejected(self) -> None:
+        out = self.run_mcp([
+            self.tool_call(1, "memory_search", {"query": "*", "cwd": 12345}),
+            self.tool_call(2, "memory_save", {"cwd": ["/"], "ops": []}),
+        ])
+        for resp in out:
+            self.assertTrue(resp["result"]["isError"])
+            self.assertIn("must be a string", resp["result"]["content"][0]["text"])
+
+    def test_save_holds_project_lock_while_writing(self) -> None:
+        import fcntl
+
+        from hansa.project_memory import store
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        held: list[bool] = []
+        real_write = store._atomic_write_text
+
+        def checking_write(path, content):
+            with open(proj.memory_dir / ".lock", "a", encoding="utf-8") as fh:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+            return real_write(path, content)
+
+        with mock.patch.object(store, "_atomic_write_text", checking_write):
+            apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Locked."}],
+                             conversation_id="c")
+        self.assertGreaterEqual(len(held), 2)  # meta.json and index.md
+        self.assertTrue(all(held))
+
+    def test_invalid_render_writes_nothing(self) -> None:
+        from hansa.project_memory import store
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Kept."}],
+                         episode_summary="first", conversation_id="c")
+        before = self._memory_files(proj)
+        real_render = store._render_index
+
+        def lossy_render(project, sections):
+            return "\n".join(line for line in real_render(project, sections).splitlines() if "Lost" not in line)
+
+        with mock.patch.object(store, "_render_index", lossy_render):
+            with self.assertRaises(ValueError):
+                apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                 episode_summary="second", conversation_id="c")
+        self.assertEqual(self._memory_files(proj), before)
+
+    def test_atomic_write_failure_leaves_no_temp_file(self) -> None:
+        from hansa.project_memory import store
+
+        target = self.tmp / "atomic" / "file.txt"
+        with mock.patch.object(store.os, "replace", side_effect=OSError("rename failed")):
+            with self.assertRaises(OSError):
+                store._atomic_write_text(target, "content")
+        self.assertEqual(list(target.parent.iterdir()), [])
+
+    def test_huge_config_int_and_infinite_runtime_state_do_not_crash(self) -> None:
+        from hansa.project_memory import DEFAULT_CONFIG, load_config, load_runtime_state
+        from hansa.project_memory.trigger import _state_path
+
+        huge = "1" + "0" * 400
+        (self.data_root / "config.json").write_text(
+            '{"excluded_paths": [], "max_session_start_bytes": %s, "max_index_bytes": %s, '
+            '"score_threshold": -%s, "snapshot_retain": 1e309}' % (huge, huge, huge),
+            encoding="utf-8",
+        )
+        cfg = load_config(self.data_root)
+        self.assertEqual(cfg["max_session_start_bytes"], DEFAULT_CONFIG["max_session_start_bytes"])
+        self.assertEqual(cfg["max_index_bytes"], DEFAULT_CONFIG["max_index_bytes"])
+        self.assertEqual(cfg["score_threshold"], DEFAULT_CONFIG["score_threshold"])
+        self.assertEqual(cfg["snapshot_retain"], DEFAULT_CONFIG["snapshot_retain"])
+        out = agy_hook.handle_session_start({"cwd": str(self.desk_dir), "conversationId": "conv-inf"})
+        self.assertIn("injectSteps", out)
+
+        _state_path("conv-inf", self.data_root).write_text(
+            '{"score": 1e309, "turns_since_checkpoint": 1e309, "checkpoints_count": %s, '
+            '"read_score": -1e309, "last_checkpoint_ts": 1e309}' % huge,
+            encoding="utf-8",
+        )
+        st = load_runtime_state("conv-inf", self.data_root)
+        for key in ("score", "turns_since_checkpoint", "checkpoints_count", "read_score", "last_checkpoint_ts"):
+            self.assertTrue(math.isfinite(st[key]), key)
+        self.assertIsInstance(st["turns_since_checkpoint"], int)
+        self.assertEqual(agy_hook.handle_stop({"cwd": str(self.desk_dir), "conversationId": "conv-inf"}), {})
+        record_tool_use("conv-inf", "write_file", {"Path": "a.py"}, data_root=self.data_root)
+        self.assertTrue(math.isfinite(load_runtime_state("conv-inf", self.data_root)["score"]))
 
     def test_readonly_mode_writes_and_prunes_nothing(self) -> None:
         from hansa.project_memory.trigger import _state_dir
@@ -456,6 +777,41 @@ class VendoredMemoryTest(unittest.TestCase):
             evaluate_stop(proj, conversation_id="conv-lock", data_root=self.data_root)
         self.assertEqual(held, ["conv-lock"])
 
+        # The lock is really held while state is read and written (a second flock on its own
+        # file description must be refused at both points).
+        import fcntl
+
+        lock_path = trigger._state_dir(self.data_root) / ".conv-lock2.lock"
+        seen: list[tuple[str, bool]] = []
+
+        def lock_is_held() -> bool:
+            with open(lock_path, "a", encoding="utf-8") as fh:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                return False
+
+        real_load, real_save = trigger.load_runtime_state, trigger.save_runtime_state
+
+        def load(conv, data_root=None):
+            seen.append(("load", lock_is_held()))
+            return real_load(conv, data_root)
+
+        def save(state, data_root=None):
+            seen.append(("save", lock_is_held()))
+            return real_save(state, data_root)
+
+        record_tool_use("conv-lock2", "write_file", {"Path": "a.py"}, data_root=self.data_root)
+        with mock.patch.object(trigger, "load_runtime_state", load), \
+                mock.patch.object(trigger, "save_runtime_state", save):
+            evaluate_stop(proj, conversation_id="conv-lock2", data_root=self.data_root)
+        self.assertIn(("load", True), seen)
+        self.assertIn(("save", True), seen)
+        self.assertNotIn(("load", False), seen)
+        self.assertNotIn(("save", False), seen)
+
     def test_corrupt_runtime_state_values_do_not_crash_hooks(self) -> None:
         from hansa.project_memory import load_runtime_state
         from hansa.project_memory.trigger import _state_path
@@ -469,6 +825,22 @@ class VendoredMemoryTest(unittest.TestCase):
         record_tool_use("conv-bad", "write_file", {"Path": "x.py"}, data_root=self.data_root)
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
         evaluate_stop(proj, conversation_id="conv-bad", data_root=self.data_root)
+
+
+class DeskCaseMemoryIsolationTest(DeskCase):
+    """PM-5: DeskCase-based tests get their own project-memory home, never the account's."""
+
+    def test_desk_case_pins_project_memory_home_to_test_tmp(self) -> None:
+        from hansa.project_memory import get_data_root
+        from hansa.project_memory.trigger import record_tool_use as rec
+
+        home = Path(os.environ["PROJECT_MEMORY_HOME"])
+        self.assertEqual(home, self.tmp / "agent-memory")
+        self.assertEqual(get_data_root(), home.resolve())
+        for k in ("HANSA_MEMORY_ALLOWED_ROOTS", "PROJECT_MEMORY_DEFAULT_CWD", "PROJECT_MEMORY_MODE"):
+            self.assertNotIn(k, os.environ)
+        rec("desk-case-conv", "write_file", {"Path": "x.py"})
+        self.assertTrue((home / "runtime" / "desk-case-conv.json").is_file())
 
 
 if __name__ == "__main__":
