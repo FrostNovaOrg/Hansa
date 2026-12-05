@@ -30,6 +30,7 @@ def refusal(command: str) -> str:
         return "it expands or runs more than one command"
     lex = shlex.shlex(command, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
+    lex.commenters = ""  # a shell starts a comment only at a word's start; shlex would also start one mid-word
     try:
         words = list(lex)
     except ValueError:

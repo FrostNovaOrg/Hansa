@@ -394,6 +394,49 @@ class CoordAntigravityTest(DeskCase):
         self.assertTrue(any("keepalive.max_pings_per_hour" in p for p in probs), probs)
         self.assertTrue(any("keepalive.min_context_tokens" in p for p in probs), probs)
 
+    def test_host_gives_the_active_conversation_only_to_its_own_calls(self):
+        """Decision #6 through the host: the read carve-out for the active conversation's truncated tool output
+        opens only for a call whose conversationId is the coordinator driver's own session, never from a
+        helper's or an unknown session, and never for another conversation's output."""
+        import asyncio
+        from types import SimpleNamespace
+
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+        from hansa.acp_host.session_driver import TranscriptBuffer
+        from hansa.auto_approve import AutoApprovalService
+
+        agy_home = self.tmp / "agy-home"
+        brain = agy_home / ".gemini" / "antigravity-cli" / "brain"
+        outs = {}
+        for cid in ("conv-1", "conv-2"):
+            out = brain / cid / ".system_generated" / "steps" / "120" / "output.txt"
+            out.parent.mkdir(parents=True)
+            out.write_text("truncated", encoding="utf-8")
+            outs[cid] = out
+
+        host = AntigravityCoordinatorHost(self.desk, write_status_file=False)
+        host.auto_approve = AutoApprovalService(
+            desk_root=self.desk.root, authorized_repos=[], policy_config={"enabled": False}, agy_home=agy_home,
+        )
+        host.driver = SimpleNamespace(session_id="conv-1", transcript=TranscriptBuffer(), turn_origin="principal")
+        host.helper_broker = None
+
+        def call(conversation_id: str, path: Path, tool: str = "read_file") -> str:
+            req = {"payload": {"conversationId": conversation_id, "cwd": str(self.desk.root),
+                               "toolCall": {"name": tool, "id": "c", "args": {"AbsolutePath": str(path)}}},
+                   "meta": {"role": "coordinator"}}
+            return asyncio.run(host._handle_pre_tool_use_rpc(req))["decision"]
+
+        self.assertEqual(host._active_conversation_id("conv-1", "coordinator"), "conv-1")
+        self.assertEqual(host._active_conversation_id("conv-1", "operator"), "")
+        self.assertEqual(host._active_conversation_id("conv-2", "coordinator"), "")
+        self.assertEqual(host._active_conversation_id("", "coordinator"), "")
+        self.assertEqual(call("conv-1", outs["conv-1"]), "auto_approve")
+        self.assertEqual(call("conv-1", outs["conv-2"]), "deny")
+        self.assertEqual(call("conv-2", outs["conv-2"]), "deny")  # unknown session claiming its own id
+        self.assertEqual(call("", outs["conv-1"]), "deny")
+        self.assertEqual(call("conv-1", outs["conv-1"], tool="write_file"), "deny")
+
 
 if __name__ == "__main__":
     unittest.main()
