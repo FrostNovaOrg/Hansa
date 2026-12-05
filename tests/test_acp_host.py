@@ -2746,6 +2746,52 @@ class ACPHostHardeningTest(DeskCase):
         host.keepalive.on_real_turn_end.assert_called_once()
         self.assertFalse(host._turn_lock.locked())
 
+    def test_a06_post_turn_compaction_failure_ends_the_turn_once_with_its_error(self) -> None:
+        """Exactly one terminal turn_end per turn, sent after post-turn compaction: with the compaction's error when
+        it fails (never a success first), with the result when it succeeds; the host is idle when it goes out."""
+        from unittest import mock
+
+        drv = _HostDriver([{"text": "first", "usage": {}}, {"text": "second", "usage": {}}])
+        host, events = self._host(drv)
+        host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=True))
+        busy_at_end: list = []
+        order: list = []
+
+        def on_event(ev):
+            events.append(ev)
+            order.append(ev["type"])
+            if ev.get("type") == "turn_end":
+                busy_at_end.append(host.status_snapshot()["busy"])
+
+        host._on_event = on_event
+        compaction = mock.AsyncMock(side_effect=[RuntimeError("compaction exploded"), None])
+
+        async def compact():
+            order.append("compact")
+            return await compaction()
+
+        host._enforce_working_context_budget_unlocked = compact
+
+        async def run() -> None:
+            with self.assertRaises(RuntimeError):
+                await host.send_prompt("first")
+            res = await host.send_prompt("second")
+            self.assertEqual(res["text"], "second")
+
+        asyncio.run(run())
+        ends = [e for e in events if e.get("type") == "turn_end"]
+        self.assertEqual(len(ends), 2)  # one per turn
+        self.assertIn("compaction exploded", ends[0]["error"])
+        self.assertIsNone(ends[0]["result"])
+        self.assertNotIn("error", ends[1])
+        self.assertEqual(ends[1]["result"]["text"], "second")
+        self.assertEqual([o for o in order if o in ("turn_start", "compact", "turn_end")],
+                         ["turn_start", "compact", "turn_end"] * 2)
+        self.assertEqual(busy_at_end, [False, False])
+        self.assertTrue(host.status_snapshot()["busy"] is False)
+        self.assertEqual(host.lifecycle.on_turn_end.call_count, 2)
+        self.assertFalse(host._turn_lock.locked())
+
     def test_a06_a_failed_or_cancelled_turn_still_ends_with_turn_end(self) -> None:
         """A frontend that marks itself busy on turn_start is always told the turn ended, with the error."""
         drv = _HostDriver([RuntimeError("upstream exploded"), asyncio.CancelledError(), {"text": "ok", "usage": {}}])
@@ -3629,6 +3675,33 @@ class UIBridgeHardeningTest(DeskCase):
                 asyncio.run(run(link / "ui.sock"))
             self.assertEqual(seen, {})
 
+    def test_f01_a_failed_token_file_write_leaves_no_file(self) -> None:
+        import errno
+        from unittest import mock
+
+        folder = self.tmp / "tok"
+        path = folder / "ui.sock.tok"
+        for name in ("write", "fsync", "fchmod"):
+            def fail(*a, **kw):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            with self.subTest(failing=name), mock.patch.object(self.ub.os, name, fail):
+                with self.assertRaises(OSError) as caught:
+                    self.ub.write_private_token_file(path, "secret-enospc")
+                self.assertEqual(caught.exception.errno, errno.ENOSPC)
+            self.assertFalse(os.path.lexists(path), name)
+        # a short write is finished, not left partial
+        real_write = os.write
+        with mock.patch.object(self.ub.os, "write", lambda fd, data: real_write(fd, data[:3])):
+            self.ub.write_private_token_file(path, "secret-short")
+        self.assertEqual(path.read_text(encoding="utf-8"), "secret-short")
+        self.ub.remove_token_file(path)
+        # a zero-byte write is an error, and nothing is left
+        with mock.patch.object(self.ub.os, "write", lambda fd, data: 0):
+            with self.assertRaises(OSError):
+                self.ub.write_private_token_file(path, "secret-zero")
+        self.assertFalse(os.path.lexists(path))
+
     def test_f01_token_file_is_private_and_removed(self) -> None:
         import stat
         from unittest import mock
@@ -3729,7 +3802,8 @@ class UIBridgeHardeningTest(DeskCase):
     # ------------------------------------------------------------------ the launcher, end to end with fakes
 
     def _launch(self, *, host_start=None, slash=None, node_connects=True, node_exit_code=None,
-                node_ignores_shutdown=False, connect_timeout=5.0, client_frames=(), frames_after_init=()):
+                node_ignores_shutdown=False, connect_timeout=5.0, client_frames=(), frames_after_init=(),
+                host_cancel=None, host_list=None, quit_when=None):
         """Run _run_pi_tui_async with a fake Node process and host; the real UIBridgeServer serves the fake
         frontend's connection through its own reader loop. Returns (result or exception, record)."""
         from unittest import mock
@@ -3780,6 +3854,13 @@ class UIBridgeHardeningTest(DeskCase):
 
             async def cancel_turn(self):
                 rec["cancels"] += 1
+                if host_cancel is not None:
+                    await host_cancel(rec)
+
+            async def list_resumable_sessions(self):
+                if host_list is not None:
+                    return await host_list(rec)
+                return []
 
             async def send_prompt(self, text, origin="principal"):
                 rec.setdefault("prompts", []).append(text)
@@ -3820,6 +3901,9 @@ class UIBridgeHardeningTest(DeskCase):
                 if frame.get("type") == "init":
                     for later in frames_after_init:  # what the user types once the host is up
                         rec["reader"].feed_data((json.dumps(later) + "\n").encode("utf-8"))
+                if quit_when is not None and quit_when(rec["frames"]) and "quit_sent" not in rec:
+                    rec["quit_sent"] = True
+                    rec["reader"].feed_data(b'{"type": "quit"}\n')
                 if frame.get("type") == "shutdown" and not node_ignores_shutdown:
                     proc.finish(0)
 
@@ -3921,6 +4005,96 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertNotIn(token, " ".join(os.environ.values()))
         self.assertEqual(rec["argv"][-4:-2], ["--socket", rec["argv"][-3]])
         self.assertFalse(rec["token_file"].exists())
+
+    def _assert_quit_not_held_by(self, frame: dict, **slow) -> None:
+        """A02: a quit frame read behind a control frame whose host call never returns still ends the launch at
+        once, and teardown cancels the stuck call."""
+        state: dict = {}
+
+        async def stuck(rec):
+            state["started"] = True
+            # only now, with the call running, does the user quit
+            rec["reader"].feed_data(b'{"type": "quit"}\n')
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                state["cancelled"] = True
+                raise
+
+        kw = {name: stuck for name in slow}
+        result, rec = self._launch(frames_after_init=(frame,), **kw)
+        self.assertEqual(result, 0, rec)
+        self.assertTrue(state.get("started"), rec)
+        self.assertTrue(state.get("cancelled"))
+        self.assertIn({"type": "shutdown"}, rec["frames"])
+        self.assertEqual(rec["closed"], 1)
+
+    def test_a02_a_slow_cancel_does_not_delay_quit(self) -> None:
+        self._assert_quit_not_held_by({"type": "cancel"}, host_cancel=True)
+
+    def test_a02_a_slow_slash_cancel_does_not_delay_quit(self) -> None:
+        self._assert_quit_not_held_by({"type": "slash", "line": "/cancel"}, host_cancel=True)
+
+    def test_a02_a_slow_session_list_does_not_delay_quit(self) -> None:
+        self._assert_quit_not_held_by({"type": "list_sessions"}, host_list=True)
+
+    def test_a02_cancel_and_session_list_errors_are_reported(self) -> None:
+        async def fails(rec):
+            raise RuntimeError("host unreachable")
+
+        def both_answered(frames):
+            texts = [f.get("text", "") for f in frames if f.get("type") == "system_log"]
+            return any("取消当前轮次失败" in t for t in texts) and any(f.get("type") == "sessions_list" for f in frames)
+
+        result, rec = self._launch(frames_after_init=({"type": "cancel"}, {"type": "list_sessions"}),
+                                   host_cancel=fails, host_list=fails, quit_when=both_answered)
+        self.assertEqual(result, 0, rec)
+        logs = [f.get("text", "") for f in rec["frames"] if f.get("type") == "system_log"]
+        self.assertTrue(any("取消当前轮次失败" in t and "host unreachable" in t for t in logs), logs)
+        self.assertTrue(any("无法列出会话" in t and "host unreachable" in t for t in logs), logs)
+        self.assertIn({"type": "sessions_list", "sessions": []}, rec["frames"])
+
+    def test_a05_forced_pi_tui_failure_never_says_it_falls_back(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        from hansa.acp_host import tui
+
+        plain: list = []
+
+        async def fake_plain(desk, **kw):
+            plain.append(kw)
+            return 0
+
+        def failed_start(desk, **kw):
+            raise self.ub.PiTuiStartError("pi-tui exited with code 3 before connecting", exit_code=3)
+
+        def launch(pref):
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"HANSA_ANTIGRAVITY_UI": pref}), \
+                    mock.patch.object(tui.sys.stdin, "isatty", lambda: True), \
+                    mock.patch.object(tui.sys.stdout, "isatty", lambda: True), \
+                    mock.patch.object(tui, "pi_tui_available", lambda: True), \
+                    mock.patch.object(tui, "textual_available", lambda: False), \
+                    mock.patch.object(tui, "run_plain_cli", fake_plain), \
+                    mock.patch.object(self.ub, "run_pi_tui", failed_start), \
+                    contextlib.redirect_stderr(err):
+                code = tui.launch_tui(self.desk)
+            return code, err.getvalue()
+
+        for pref in ("pi-tui", "pi"):
+            code, message = launch(pref)
+            self.assertEqual(code, 3)
+            self.assertNotIn("falling back", message)
+            self.assertIn("could not start", message)
+            self.assertIn(f"HANSA_ANTIGRAVITY_UI={pref}", message)
+        self.assertEqual(plain, [])  # nothing else opened
+
+        code, message = launch("")  # chosen automatically: it does fall back, and says to what
+        self.assertEqual(code, 0)
+        self.assertIn("falling back to the plain CLI", message)
+        self.assertEqual(len(plain), 1)
 
     def test_a06_the_prompt_queue_is_bounded(self) -> None:
         from unittest import mock

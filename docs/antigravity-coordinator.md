@@ -66,7 +66,7 @@ hansa --desk /path/to/desk coordinator -p "Summarize open tasks and blockers"
 hansa --desk /path/to/desk coordinator --clear-daily 03-05
 ```
 
-pi-tui needs Node 22.19.0 or newer and its installed packages (`npm --prefix hansa/acp_host/pi_tui install`). Without them, or when the pi-tui frontend exits before it connects, the coordinator opens in Textual or the plain CLI instead. If the coordinator session cannot start, pi-tui closes and the command exits with a non-zero code.
+pi-tui needs Node 22.19.0 or newer and its installed packages (`npm --prefix hansa/acp_host/pi_tui install`). Without them, or when the pi-tui frontend exits before it connects, the coordinator opens in Textual or the plain CLI instead, unless `HANSA_ANTIGRAVITY_UI=pi-tui` forces pi-tui: then the command exits with a non-zero code. If the coordinator session cannot start, pi-tui closes and the command exits with a non-zero code.
 
 Built-in TUI/CLI slash commands:
 - `/approval` — list recent automatic denials and active passive challenges. Use `/approval <id>` to inspect the exact tool arguments and working directory for a challenge.

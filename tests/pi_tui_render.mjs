@@ -100,6 +100,8 @@ async function launch() {
       Container, Markdown, Text, Spacer: class {}, ProcessTerminal: class {},
       CombinedAutocompleteProvider: class { constructor(commands) { this.commands = commands; } },
       Editor: class {
+        getText() { return ""; }
+        setText() {}
         addToHistory() {}
         setAutocompleteProvider(provider) { this.autocomplete = provider; }
       },
@@ -229,6 +231,32 @@ ui.reply("turn_start", {});
 assert.equal(ui.activity.children.length, 1);
 ui.reply("turn_end", { result: null, error: "RuntimeError: boom" });
 assert.equal(ui.activity.children.length, 0);
+
+// ── A06: busy=true in a snapshot alone (as during /compact, with no turn_start) makes the frontend busy ──
+ui.reply("status", { snapshot: { session_id: "s2", busy: true } });
+assert.equal(ui.activity.children.length, 1);  // the loader shows
+let beforeKey = ui.sent.length;
+ui.screen.input("escape");
+assert.deepEqual(ui.sent.slice(beforeKey), [{ type: "cancel" }]);
+beforeKey = ui.sent.length;
+ui.screen.input("ctrl+c");
+assert.deepEqual(ui.sent.slice(beforeKey), [{ type: "cancel" }]);
+ui.reply("status", { snapshot: { session_id: "s2", busy: true } });  // still busy: one loader, no change
+assert.equal(ui.activity.children.length, 1);
+ui.reply("status", { snapshot: { session_id: "s2", busy: false } });
+assert.equal(ui.activity.children.length, 0);
+beforeKey = ui.sent.length;
+ui.screen.input("escape");
+assert.equal(ui.sent.length, beforeKey);
+
+// an init snapshot that is busy (attached mid-turn) is synced too, and its empty choices replace the defaults
+const mid = await launch();
+mid.reply("init", { snapshot: { session_id: "s9", busy: true }, models: [], efforts: [] });
+assert.equal(mid.activity.children.length, 1);
+mid.screen.input("escape");
+assert.deepEqual(mid.sent.filter((f) => f.type === "cancel"), [{ type: "cancel" }]);
+const midEfforts = mid.editor.autocomplete.commands.find((c) => c.name === "effort").getArgumentCompletions("");
+assert.equal(midEfforts.length, 0);
 
 // ── A06: empty model / effort lists replace stale choices ──
 // Array.from: the frontend runs in its own vm realm, so copy its arrays into this one before comparing

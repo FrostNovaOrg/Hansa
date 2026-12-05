@@ -804,9 +804,13 @@ def launch_tui(
         except PiTuiStartError as exc:
             # A05: the frontend never came up (Node exited early or never authenticated); the host was not
             # started, so the next frontend starts it afresh
-            print(f"hansa: pi-tui frontend unavailable ({exc}); falling back", file=sys.stderr)
             if pref in ("pi", "pi-tui"):
+                # forced by HANSA_ANTIGRAVITY_UI: no other frontend opens, so the message says only what failed
+                print(f"hansa: the pi-tui frontend could not start ({exc}); HANSA_ANTIGRAVITY_UI={pref} "
+                      "allows no other frontend", file=sys.stderr)
                 return exc.exit_code or 1
+            other = "Textual" if textual_available() else "the plain CLI"
+            print(f"hansa: the pi-tui frontend could not start ({exc}); falling back to {other}", file=sys.stderr)
     if pref in ("", "textual") and textual_available():
         return run_textual_tui(
             desk,

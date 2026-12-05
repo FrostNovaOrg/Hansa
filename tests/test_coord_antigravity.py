@@ -1657,7 +1657,7 @@ class AntigravityResumeFixesTest(DeskCase):
             init = next(p for p in sent if p.get("type") == "init")
             self.assertEqual(init["replayed_messages"], [{"role": "user", "text": "Plan the release"}])
             self.assertEqual(state["host_kw"]["resume_session_id"], SID_OLD)
-            await state["on_client"]({"type": "list_sessions"})
+            await (await state["on_client"]({"type": "list_sessions"}))  # A02: a tracked background task
             self.assertEqual(sent[-1], {"type": "sessions_list", "sessions": [{"session_id": SID_OLD, "current": True}]})
             before_switch = len(sent)
             # A02: slash commands run as tracked background tasks; the handler hands the task back

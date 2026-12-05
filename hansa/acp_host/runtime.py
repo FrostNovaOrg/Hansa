@@ -275,6 +275,7 @@ class AntigravityCoordinatorHost:
         # Per-launch token only helper_mcp.py's own environment carries (never self.env, which agents and their
         # shells inherit); the RPC server rejects a helper_call without it.
         self._helper_rpc_token = secrets.token_urlsafe(32)
+        self._turn_ending = False  # A06: the running turn's terminal turn_end is being emitted
         # A real principal prompt cancels an in-flight keepalive ping (session/cancel) instead of waiting for it.
         self._keepalive_preempted = False
         self._keepalive_prompt_task: asyncio.Future[dict[str, Any]] | None = None
@@ -501,7 +502,8 @@ class AntigravityCoordinatorHost:
             "model": (drv.current_model if drv and drv.current_model else self.model),
             "thought_level": (drv.current_thought_level if drv and drv.current_thought_level else self.thought_level),
             "mode": drv.current_mode if drv else "default",
-            "busy": self._turn_lock.locked(),
+            # A06: not busy once a turn's terminal turn_end is going out, though the lock is held until it is out
+            "busy": self._turn_lock.locked() and not self._turn_ending,
             "context_used": drv.context_used if drv else 0,
             "context_size": drv.context_size if drv else 1_048_576,
             "context_limits": lc.limits_dict() if lc else {},
@@ -1321,17 +1323,19 @@ class AntigravityCoordinatorHost:
                 self.lifecycle.on_turn_start()
             if self.keepalive is not None:
                 self.keepalive.on_real_turn_start()
-            # A06: once turn_start is out, a terminal turn_end always follows (with an error when the turn failed),
-            # so a frontend never stays busy after a failed or cancelled turn
-            turn_started = turn_ended = False
+            # A06: once turn_start is out, exactly one terminal turn_end follows, after any post-turn compaction:
+            # with the result, or with an error when the turn or its compaction failed (or was cancelled), so a
+            # frontend never stays busy and never sees a success that then failed
+            turn_started = False
             turn_error = ""
+            res: dict[str, Any] | None = None
+            self._turn_ending = False
             try:
                 # PM-1: _driver_prompt records the turn origin inside this try, so lifecycle/keepalive always see
                 # the turn end
                 turn_started = True
                 await self._emit({"type": "turn_start", "origin": origin, "text": text})
                 self._write_status_file()
-                res: dict[str, Any] | None = None
                 for attempt in range(max_retries + 1):
                     try:
                         res = await self._driver_prompt(text, origin=origin, what="turn", **wd_kwargs)
@@ -1353,8 +1357,6 @@ class AntigravityCoordinatorHost:
                         raise
                 assert res is not None
                 self._note_turn_usage(res)
-                turn_ended = True
-                await self._emit({"type": "turn_end", "origin": origin, "result": res})
 
                 # Host-driven active between-turn compaction (does not wait 60s for idle)
                 if self.lifecycle is not None and self.lifecycle.needs_working_compact(self.driver.context_used):
@@ -1367,17 +1369,26 @@ class AntigravityCoordinatorHost:
                 turn_error = f"{type(exc).__name__}: {exc}"
                 raise
             finally:
-                if turn_started and not turn_ended:
+                try:
+                    if turn_started:
+                        self._turn_ending = True
+                        if turn_error or res is None:
+                            try:
+                                await self._emit({"type": "turn_end", "origin": origin, "result": None,
+                                                  "error": turn_error or "turn ended without a result"})
+                            except BaseException:  # noqa: BLE001 - never mask the turn's own outcome
+                                pass
+                        else:
+                            await self._emit({"type": "turn_end", "origin": origin, "result": res})
+                finally:
                     try:
-                        await self._emit({"type": "turn_end", "origin": origin, "result": None,
-                                          "error": turn_error or "turn ended without a result"})
-                    except BaseException:  # noqa: BLE001 - never mask the turn's own outcome
-                        pass
-                if self.lifecycle is not None:
-                    self.lifecycle.on_turn_end()
-                if self.keepalive is not None:
-                    self.keepalive.on_real_turn_end(self.driver.context_used if self.driver is not None else 0)
-                self._write_status_file()
+                        if self.lifecycle is not None:
+                            self.lifecycle.on_turn_end()
+                        if self.keepalive is not None:
+                            self.keepalive.on_real_turn_end(self.driver.context_used if self.driver is not None else 0)
+                        self._write_status_file()  # records the turn as over (busy false)
+                    finally:
+                        self._turn_ending = False
 
     def _can_run_keepalive(self) -> bool:
         if self._closed or self.driver is None or not self.driver.is_running:

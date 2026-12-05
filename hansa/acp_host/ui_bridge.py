@@ -41,6 +41,7 @@ WRITE_TIMEOUT_SEC = 5.0  # A06: a client that does not drain a frame within this
 MAX_BACKLOG = 512  # frames kept for the frontend before it connects
 MAX_QUEUED_PROMPTS = 64  # A06: principal prompts waiting behind the running turn
 MAX_PENDING_SLASH = 16  # A02: slash commands waiting behind the running one
+MAX_PENDING_CONTROL = 16  # A02: cancel / list_sessions requests in flight at once
 CONNECT_TIMEOUT_SEC = 20.0  # A05: how long the Node frontend has to connect and authenticate
 SHUTDOWN_GRACE_SEC = 2.0  # how long the frontend has to exit after "shutdown", then after SIGTERM
 UI_SOCKET_LETTER = "u"  # one letter per socket kind in the shared short folder (runtime uses h and i, notify c)
@@ -91,9 +92,21 @@ def write_private_token_file(path: Path, token: str) -> Path:
     fd = os.open(path, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, token.encode("utf-8"))
-    finally:
-        os.close(fd)
+        data = token.encode("utf-8")
+        while data:
+            written = os.write(fd, data)
+            if written <= 0:
+                raise OSError("could not write the bridge token file")
+            data = data[written:]
+        os.fsync(fd)
+    except BaseException:
+        # F-01: a failed write (ENOSPC, EIO, ...) never leaves a partial token file behind
+        try:
+            os.close(fd)
+        finally:
+            remove_token_file(Path(path))
+        raise
+    os.close(fd)
     return Path(path)
 
 
@@ -407,6 +420,7 @@ async def _run_pi_tui_async(
     start_error = ""
     slash_lock = asyncio.Lock()
     slash_tasks: set[asyncio.Task[Any]] = set()
+    control_tasks: set[asyncio.Task[Any]] = set()
 
     def _status_payload() -> dict[str, Any]:
         snap = host.status_snapshot() if host is not None else {}
@@ -448,9 +462,38 @@ async def _run_pi_tui_async(
         return task
 
     async def cancel_turn() -> None:
-        if host is not None:
+        if host is None:
+            return
+        try:
             await host.cancel_turn()
-            await bridge.send({"type": "system_log", "level": "warn", "text": "已请求取消当前轮次。"})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            await bridge.send({"type": "system_log", "level": "error", "text": f"取消当前轮次失败：{exc}"})
+            return
+        await bridge.send({"type": "system_log", "level": "warn", "text": "已请求取消当前轮次。"})
+
+    async def send_sessions_list() -> None:
+        sessions: list[dict[str, Any]] = []
+        if host_ready.is_set() and host is not None:
+            try:
+                sessions = await host.list_resumable_sessions()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                await bridge.send({"type": "system_log", "level": "warn", "text": f"无法列出会话：{exc}"})
+        await bridge.send({"type": "sessions_list", "sessions": sessions})
+
+    def spawn_control(coro: Any) -> asyncio.Task[Any] | None:
+        # A02: cancel and list_sessions run off the NDJSON reader as tracked tasks, so a quit frame behind a slow
+        # one is read (and sets quit_event) at once; teardown cancels whatever is still running
+        if len(control_tasks) >= MAX_PENDING_CONTROL:
+            coro.close()
+            return None
+        task = asyncio.create_task(coro)
+        control_tasks.add(task)
+        task.add_done_callback(control_tasks.discard)
+        return task
 
     async def on_client_message(msg: dict[str, Any]) -> asyncio.Task[Any] | None:
         nonlocal queued_count
@@ -459,8 +502,7 @@ async def _run_pi_tui_async(
             quit_event.set()
             return None
         if mtype == "cancel":
-            await cancel_turn()
-            return None
+            return spawn_control(cancel_turn())
         if mtype == "prompt":
             text = str(msg.get("text") or "").strip()
             if not text:
@@ -478,14 +520,7 @@ async def _run_pi_tui_async(
             await bridge.send({"type": "queue_update", "count": queued_count})
             return None
         if mtype == "list_sessions":
-            sessions: list[dict[str, Any]] = []
-            if host_ready.is_set() and host is not None:
-                try:
-                    sessions = await host.list_resumable_sessions()
-                except Exception as exc:  # noqa: BLE001
-                    await bridge.send({"type": "system_log", "level": "warn", "text": f"无法列出会话：{exc}"})
-            await bridge.send({"type": "sessions_list", "sessions": sessions})
-            return None
+            return spawn_control(send_sessions_list())
         if mtype == "slash":
             line = str(msg.get("line") or "").strip()
             if not line:
@@ -498,8 +533,7 @@ async def _run_pi_tui_async(
                 await bridge.send({"type": "system_log", "level": "warn", "text": "协调席仍在连接中，请稍候…"})
                 return None
             if cmd == "/cancel":
-                await cancel_turn()
-                return None
+                return spawn_control(cancel_turn())
             task = dispatch_slash(line)
             if task is None:
                 await bridge.send({
@@ -683,9 +717,9 @@ async def _run_pi_tui_async(
     finally:
         quit_event.set()
         remove_token_file(token_path)
-        for task in list(slash_tasks):
+        for task in [*slash_tasks, *control_tasks]:
             task.cancel()
-        for task in [*tasks, *list(slash_tasks)]:
+        for task in [*tasks, *list(slash_tasks), *list(control_tasks)]:
             if not task.done():
                 task.cancel()
             try:

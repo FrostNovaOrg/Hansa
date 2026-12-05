@@ -1105,10 +1105,20 @@ function main() {
     if (pendingResume) showLoader(RESUME_LOADING_MESSAGE);
   }
 
-  // A06: the host's snapshot is authoritative. Its busy flag can lag a turn_start (the turn lock is taken just
-  // before), but an idle snapshot always follows the turn's end, so it clears a busy state a lost turn_end left.
+  // A06: the host's snapshot is authoritative in both directions. busy=true (a turn, /compact, /clear, a resume
+  // holding the coordinator) shows the loader and lets Esc / Ctrl+C send cancel even without a turn_start;
+  // busy=false clears a busy state a lost turn_end left behind.
   function syncBusyFromSnapshot(snapshot) {
-    if (snapshot && snapshot.busy === false && state.busy) endBusy();
+    if (!snapshot || typeof snapshot !== "object" || !("busy" in snapshot)) return;
+    const busy = Boolean(snapshot.busy);
+    if (busy && !state.busy) {
+      state.busy = true;
+      state.busySince = Date.now();
+      showLoader("协调席运行中…");
+      updateLoaderText();
+    } else if (!busy && state.busy) {
+      endBusy();
+    }
   }
 
   // ── Incoming Host NDJSON event handler ───────────────────────────────────
@@ -1137,6 +1147,7 @@ function main() {
       if (Array.isArray(msg.efforts)) state.efforts = msg.efforts;
       refreshAutocomplete();
       hideLoader();
+      syncBusyFromSnapshot(msg.snapshot);
       if (Array.isArray(msg.replayed_messages) && msg.replayed_messages.length > 0) {
         renderReplayedHistory(msg.replayed_messages, state.snapshot?.session_id, msg.title, { clearTranscript: false });
       }
