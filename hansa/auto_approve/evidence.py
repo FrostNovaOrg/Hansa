@@ -213,26 +213,53 @@ def _quote_index(text: str, q: str, start: int, *, same_line: bool) -> int:
     return -1
 
 
+# Characters after which an unquoted `#` starts a shell word (and so a comment): whitespace and shell delimiters.
+_WORD_BREAK_CHARS = frozenset(" \t\r\n;&|()<>")
+
+
 def _quotes_balanced(text: str) -> bool:
     """Whether `text` leaves no quote open, read with shell quoting rules: a single quote opens a literal string
     closed only by the next single quote; a double quote opens a string closed by the next unescaped double quote; a
     backslash outside single quotes escapes the next character. A quote character inside an opposite-quoted string is
-    literal (`echo 'say "hi'` leaves nothing open), so it never counts toward the other kind's balance."""
+    literal (`echo 'say "hi'` leaves nothing open), so it never counts toward the other kind's balance.
+
+    As in POSIX sh, an unquoted, unescaped `#` at the start of a word (start of text, or after whitespace or one of
+    `;&|()<>`) starts a comment up to the next CR or LF, so a quote inside a comment (`# don't print it`) is ignored.
+    A backslash-newline continuation keeps the word-start state it follows. A `#` inside quotes, escaped (`\\#`) or
+    in the middle of a word (`foo#bar`) is not a comment."""
     quote = ""
+    word_start = True
     i, n = 0, len(text)
     while i < n:
         c = text[i]
         if quote == "'":
             if c == "'":
                 quote = ""
-        elif c == "\\":
-            i += 2  # escaped character (outside single quotes)
-            continue
         elif quote == '"':
+            if c == "\\":
+                i += 2  # escaped character inside double quotes
+                continue
             if c == '"':
                 quote = ""
+        elif c == "\\":
+            if text.startswith("\r\n", i + 1):
+                i += 3  # line continuation: the word-start state is kept
+                continue
+            if i + 1 < n and text[i + 1] in _LINE_BREAKS:
+                i += 2
+                continue
+            word_start = False  # an escaped character is part of a word
+            i += 2
+            continue
+        elif c == "#" and word_start:
+            while i < n and text[i] not in _LINE_BREAKS:
+                i += 1  # a comment: skip to (not past) the line break
+            continue
         elif c in ("'", '"'):
             quote = c
+            word_start = False
+        else:
+            word_start = c in _WORD_BREAK_CHARS
         i += 1
     return quote == ""
 

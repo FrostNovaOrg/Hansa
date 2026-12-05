@@ -2648,5 +2648,309 @@ for line in sys.stdin:
         self.assertEqual([r["n"] for r in records], [1, 2, 3])
         self.assertTrue(path.read_bytes().endswith(b"\n"))
 
+    # ------------------------------------------------------------------ t0065 follow-up (t0064 findings)
+
+    def _coordinator_status_challenges(self, texts: list[str]) -> dict[str, str]:
+        """Each text as the coordinator writes it to its status file (the real host writer), keyed by tool call id."""
+        from types import SimpleNamespace
+
+        from hansa.acp_host import runtime
+
+        host = runtime.AntigravityCoordinatorHost(self.desk, enable_notify_follower=False, write_status_file=True,
+                                                  enable_keepalive=False)
+        host.auto_approve = self.svc(RecordingBackend(DENY_HIGH))
+        host.driver = SimpleNamespace(
+            session_id="coord-1", transcript=TranscriptBuffer(), turn_origin="principal", current_model="test-model",
+            current_thought_level="low", current_mode="default", context_used=0, context_size=10_000,
+            is_stalled=False, stall_elapsed_sec=0, last_upstream_error="",
+        )
+        shown: dict[str, str] = {}
+        raws: list[str] = []
+        status_file = self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE
+        keep = host.auto_approve.challenges.max_challenges  # the registry keeps the latest few: write in batches
+        for first in range(0, len(texts), keep):
+            for n in range(first, min(first + keep, len(texts))):
+                host.auto_approve.challenges.register(
+                    tool_call_id=f"k{n}", fingerprint=f"fk{n}", session_id="coord-1", role="coordinator",
+                    prefix_revision=0, mode_revision=0, tool_name="run_command", args={"CommandLine": texts[n]},
+                    cwd=".", reason="denied", risk="high")
+            if status_file.exists():
+                status_file.unlink()
+            host._write_status_file()
+            raw = status_file.read_text(encoding="utf-8")
+            raws.append(raw)
+            shown.update({c["tool_call_id"]: c["args"]["CommandLine"] for c in json.loads(raw)["challenges"]})
+        self._last_status_raw = "\n".join(raws)
+        self.assertEqual(len(shown), len(texts))
+        return shown
+
+    def test_f15_f17_shell_comments_after_closed_multiline_credentials(self) -> None:
+        from hansa.auto_approve.evidence import _quotes_balanced, redact_secrets_text
+
+        # POSIX sh comment rules in the quote-balance check
+        for text in (" # don't", ";# it's", '|#x"', "&# don't", "(# x'", "<# x'", "\n# x'", "\r\n# x'", "\r# x'",
+                     "# it's", " \\\n# it's", " \\\r\n# it's", " x # don't\necho ok", ' "a # b" ok'):
+            self.assertTrue(_quotes_balanced(text), repr(text))
+        for text in (" foo#don't", ' foo#say "hi', ' "#" don\'t', " '#' say \"hi", " \\#don't", "foo\\\n#it's",
+                     ' "x"#don\'t', " # ok\necho 'open"):
+            self.assertFalse(_quotes_balanced(text), repr(text))
+
+        long1 = "Synth0123456789abcdefLINE1"  # long enough for project memory's key=value pattern
+        cont = "SYNTH-CONTINUATION-0065"
+        red = "<redacted>"
+        forms = (("export API_KEY=", " && echo ok"), ("TOKEN=", " ./deploy.sh"), ("deploy --password=", " --verbose"),
+                 ("curl -u ", " https://example.invalid"))
+        comments = ("# don't print it", '# say "hi', "# it's \"set")
+        cases: list[tuple[str, str]] = []  # (text, exact expected redaction)
+        for nl in ("\n", "\r\n", "\r"):
+            for q in ('"', "'"):
+                for key, after in forms:
+                    head = f"{key}{q}{long1}{nl}{cont}{q}{after}"
+                    head_red = f"{key}{red}{after}"
+                    for c in comments:
+                        for tail in (f" {c}", f" {c}{nl}echo done", f"{nl}{c}", f"{nl}{c}{nl}echo \"ok\" 'fine'"):
+                            cases.append((head + tail, head_red + tail))
+                    # a mid-word hash is a word, then a real comment; a backslash-newline keeps the word start
+                    for tail in (" tag#1 # don't", f" \\{nl}# it's"):
+                        cases.append((head + tail, head_red + tail))
+            # a hash inside quotes is literal text, never a comment
+            cases.append((f'TOKEN="{long1}{nl}{cont}" --note "# don\'t" next', f'TOKEN={red} --note "# don\'t" next'))
+            cases.append((f"TOKEN='{long1}{nl}{cont}' --note '# say \"hi' next",
+                          f"TOKEN={red} --note '# say \"hi' next"))
+        self.assertEqual(len(cases), 3 * (2 * 4 * (3 * 4 + 2) + 2))
+
+        shown_status = self._coordinator_status_challenges([text for text, _ in cases])
+        for value in (long1, cont):
+            self.assertNotIn(value, self._last_status_raw)
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        for n, (text, expected) in enumerate(cases):
+            self.assertEqual(redact_secrets_text(text), expected, repr(text))
+            self.assertEqual(shown_status[f"k{n}"], expected, repr(text))
+            args = {"CommandLine": text}
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Run the deploy")
+            evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
+                                             tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
+            self.assertIn(cont, evidence)  # the fixture really carries it before redaction
+            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+                asyncio.run(backend.evaluate("fast", evidence))
+            body = bodies[-1]
+            self.assertNotIn(long1, body, repr(text))
+            self.assertNotIn(cont, body, repr(text))
+            user = [m["content"] for m in json.loads(body)["messages"] if m["role"] == "user"][0]
+            sent = json.loads(user[user.index("{"):user.rindex("}") + 1])
+            self.assertEqual(sent["pending_action"]["arguments"]["CommandLine"], expected, repr(text))
+        self.assertEqual(len(bodies), len(cases))
+
+    @staticmethod
+    def _lock_state(path) -> str:
+        """'blocked' when another holder has the audit file's exclusive lock, else 'free' (probed on a separate fd)."""
+        import fcntl
+
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "blocked"
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return "free"
+        finally:
+            os.close(fd)
+
+    def test_f16_audit_lock_is_held_through_write_and_rollback(self) -> None:
+        import errno
+
+        from hansa.auto_approve import audit as audit_mod
+        from hansa.auto_approve.audit import AuditError
+
+        if audit_mod.fcntl is None:
+            self.skipTest("fcntl is not available on this platform")
+        path = self.desk.root / ".hansa" / "lock-audit.jsonl"
+        real_write, real_truncate = os.write, audit_mod._truncate_quietly
+        seen: list[tuple[str, str]] = []
+
+        def is_record(data) -> bool:
+            return bytes(data).startswith(b'{"timestamp"')
+
+        def ok_write(fd, data):
+            if is_record(data):
+                seen.append(("write", self._lock_state(path)))
+            return real_write(fd, data)
+
+        def short_write(fd, data):
+            seen.append(("short write", self._lock_state(path)))
+            return real_write(fd, data[:9])
+
+        def failing_write(fd, data):
+            seen.append(("failing write", self._lock_state(path)))
+            real_write(fd, data[:5])
+            raise OSError(errno.EIO, "synthetic I/O error")
+
+        def interrupted_write(fd, data):
+            seen.append(("interrupted write", self._lock_state(path)))
+            real_write(fd, data[:5])
+            raise KeyboardInterrupt  # not an OSError: the partial append is still rolled back
+
+        def truncate(fd, size):
+            seen.append(("rollback", self._lock_state(path)))
+            return real_truncate(fd, size)
+
+        with unittest.mock.patch.object(audit_mod.os, "write", side_effect=ok_write):
+            write_audit_record(path, {"tier": 0, "decision": "deny", "source": "policy", "n": 1})
+        with unittest.mock.patch.object(audit_mod, "_truncate_quietly", side_effect=truncate):
+            for fake in (short_write, failing_write):
+                with unittest.mock.patch.object(audit_mod.os, "write", side_effect=fake):
+                    with self.assertRaises(AuditError):
+                        write_audit_record(path, {"tier": 0, "decision": "auto_approve", "source": "policy"})
+            with unittest.mock.patch.object(audit_mod.os, "write", side_effect=interrupted_write):
+                with self.assertRaises(KeyboardInterrupt):
+                    write_audit_record(path, {"tier": 0, "decision": "auto_approve", "source": "policy"})
+        self.assertEqual(seen, [("write", "blocked"), ("short write", "blocked"), ("rollback", "blocked"),
+                                ("failing write", "blocked"), ("rollback", "blocked"),
+                                ("interrupted write", "blocked"), ("rollback", "blocked")])
+        self.assertEqual(self._lock_state(path), "free")  # released after each call
+        self.assertEqual([json.loads(line)["n"] for line in path.read_text(encoding="utf-8").splitlines()], [1])
+
+    def test_f16_concurrent_audit_writers_never_lose_a_record(self) -> None:
+        import errno
+        import fcntl
+        import threading
+
+        from hansa.auto_approve import audit as audit_mod
+
+        real_write, real_lock = os.write, audit_mod._lock_audit_fd
+        for failure in ("short write", "partial write then OSError"):
+            for order in ("failing writer paused before the lock", "failing writer paused inside os.write"):
+                with self.subTest(failure=failure, order=order):
+                    if self.audit.exists():
+                        self.audit.unlink()
+                    ev = {k: threading.Event() for k in ("at_lock", "in_write", "release", "ok_blocked", "ok_done")}
+                    results: dict[str, dict] = {}
+
+                    def fake_write(fd, data, failure=failure, order=order, ev=ev):
+                        if threading.current_thread().name != "failing" or not bytes(data).startswith(b'{"ti'):
+                            return real_write(fd, data)
+                        real_write(fd, data[:11])  # a real partial append
+                        ev["in_write"].set()
+                        if order.endswith("inside os.write"):
+                            ev["release"].wait(60)
+                        if failure == "short write":
+                            return 11
+                        raise OSError(errno.EIO, "synthetic I/O error")
+
+                    def fake_lock(fd, order=order, ev=ev):
+                        name = threading.current_thread().name
+                        if name == "failing" and order.endswith("before the lock"):
+                            ev["at_lock"].set()
+                            ev["release"].wait(60)
+                        if name == "succeeding":
+                            try:
+                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                return
+                            except BlockingIOError:
+                                ev["ok_blocked"].set()  # waits for the failing writer, as it must
+                        real_lock(fd)
+
+                    def start(name: str, results=results, ev=ev) -> threading.Thread:
+                        svc = self.svc(RecordingBackend(ALLOW_LOW))  # one service per writer, one shared audit log
+
+                        def target() -> None:
+                            try:
+                                results[name] = asyncio.run(self.ask(svc, "read_file", {"Path": "notes/plan.md"},
+                                                                     sid=f"s-{name}", call_id=f"c-{name}"))
+                            finally:
+                                if name == "succeeding":
+                                    ev["ok_done"].set()
+
+                        t = threading.Thread(target=target, name=name, daemon=True)
+                        t.start()
+                        return t
+
+                    with unittest.mock.patch.object(audit_mod.os, "write", side_effect=fake_write), \
+                            unittest.mock.patch.object(audit_mod, "_lock_audit_fd", side_effect=fake_lock):
+                        try:
+                            failing = start("failing")
+                            if order.endswith("before the lock"):
+                                self.assertTrue(ev["at_lock"].wait(30))
+                                succeeding = start("succeeding")
+                                succeeding.join(30)  # commits while the failing writer waits before the lock
+                                self.assertTrue(ev["ok_done"].is_set())
+                            else:
+                                self.assertTrue(ev["in_write"].wait(30))
+                                succeeding = start("succeeding")
+                                for _ in range(600):  # until it is blocked on the lock (or, without one, done)
+                                    if ev["ok_blocked"].wait(0.05) or ev["ok_done"].is_set():
+                                        break
+                                self.assertTrue(ev["ok_blocked"].is_set())
+                        finally:
+                            ev["release"].set()
+                        failing.join(30)
+                        succeeding.join(30)
+                    self.assertFalse(failing.is_alive() or succeeding.is_alive())
+                    self.assertEqual(results["succeeding"]["decision"], "auto_approve")
+                    self.assertEqual(results["failing"]["decision"], "deny")  # its audit failed: fail closed
+                    records = self.audit_records()  # every line parses: valid JSONL
+                    kept = [r for r in records if r.get("session_id") == "s-succeeding"]
+                    self.assertEqual([(r["tier"], r["decision"]) for r in kept], [(0, "auto_approve")])
+                    self.assertFalse([r for r in records if r.get("session_id") == "s-failing"
+                                      and r.get("decision") == "auto_approve"])
+                    self.assertTrue(self.audit.read_bytes().endswith(b"\n"))
+
+    def test_f16_audit_lock_excludes_other_processes(self) -> None:
+        import subprocess
+
+        from hansa.auto_approve import audit as audit_mod
+
+        if audit_mod.fcntl is None:
+            self.skipTest("fcntl is not available on this platform")
+        path = self.desk.root / ".hansa" / "process-audit.jsonl"
+        probe = ("import fcntl, os, sys\n"
+                 "fd = os.open(sys.argv[1], os.O_RDONLY)\n"
+                 "try:\n"
+                 "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                 "except BlockingIOError:\n"
+                 "    print('blocked')\n"
+                 "else:\n"
+                 "    print('acquired')\n")
+
+        def child_probe() -> str:
+            out = subprocess.run([sys.executable, "-I", "-c", probe, str(path)], capture_output=True, text=True,
+                                 timeout=120)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return out.stdout.strip()
+
+        real_write = os.write
+        seen: list[str] = []
+
+        def write_with_probe(fd, data):
+            if bytes(data).startswith(b'{"timestamp"'):
+                seen.append(child_probe())  # another process, while the record is being appended
+            return real_write(fd, data)
+
+        with unittest.mock.patch.object(audit_mod.os, "write", side_effect=write_with_probe):
+            write_audit_record(path, {"tier": 0, "decision": "deny", "source": "policy"})
+        self.assertEqual(seen, ["blocked"])
+        self.assertEqual(child_probe(), "acquired")  # released once the append is done
+        self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), 1)
+
 if __name__ == "__main__":
     unittest.main()

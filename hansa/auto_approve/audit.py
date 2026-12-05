@@ -9,6 +9,8 @@ Ported from FrostNovaOrg/AutoKimi (`approvalReviewService.ts::audit`):
   never writes raw command arguments or untrusted model free text; every other reason is passed
   through secret redaction and capped.
 - Raises `AuditError` on failure so callers fail-closed.
+- Serializes appends across writers (threads and processes) with an exclusive `flock` on the open file, held from
+  reading the prior size through the write and any rollback, so a failed append only ever cuts its own bytes.
 """
 from __future__ import annotations
 
@@ -16,10 +18,16 @@ import datetime as dt
 import json
 import os
 import stat
+import threading
 from pathlib import Path
 from typing import Any
 
 from .evidence import redact_secrets_text
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - platforms without fcntl
+    fcntl = None  # type: ignore[assignment]
 
 MAX_REASON_CHARS = 400
 
@@ -34,6 +42,28 @@ def _truncate_quietly(fd: int, size: int) -> None:
         os.ftruncate(fd, size)
     except OSError:
         pass
+
+
+# Used only where fcntl is unavailable: serializes the writers of this process.
+_FALLBACK_LOCK = threading.Lock()
+
+
+def _lock_audit_fd(fd: int) -> None:
+    """Take the exclusive append lock for the audit file open on `fd` (blocks until free)."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    else:  # pragma: no cover
+        _FALLBACK_LOCK.acquire()
+
+
+def _unlock_audit_fd(fd: int) -> None:
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass  # closing the fd releases it anyway
+    else:  # pragma: no cover
+        _FALLBACK_LOCK.release()
 
 
 def write_audit_record(audit_path: Path, record: dict[str, Any]) -> None:
@@ -60,16 +90,22 @@ def write_audit_record(audit_path: Path, record: dict[str, Any]) -> None:
                 payload["reason"] = redact_secrets_text(payload["reason"])[:MAX_REASON_CHARS]
             line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             # A failed or short append is rolled back to the prior size, so a partial line never joins the next
-            # record and every later append still leaves valid JSONL.
-            prior_size = os.fstat(fd).st_size
+            # record and every later append still leaves valid JSONL. The exclusive lock is held from reading the
+            # prior size through the write and any rollback: another writer can neither append in between (and lose
+            # its record to the rollback) nor see a partial line.
+            _lock_audit_fd(fd)
             try:
-                written = os.write(fd, line)
-            except OSError:
-                _truncate_quietly(fd, prior_size)
-                raise
-            if written != len(line):
-                _truncate_quietly(fd, prior_size)
-                raise AuditError(f"Short write to approval audit file: {audit_path}")
+                prior_size = os.fstat(fd).st_size
+                try:
+                    written = os.write(fd, line)
+                except BaseException:
+                    _truncate_quietly(fd, prior_size)
+                    raise
+                if written != len(line):
+                    _truncate_quietly(fd, prior_size)
+                    raise AuditError(f"Short write to approval audit file: {audit_path}")
+            finally:
+                _unlock_audit_fd(fd)
         finally:
             os.close(fd)
     except AuditError:

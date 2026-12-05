@@ -13,8 +13,9 @@ Hansa-specific fields (`turn_origin`, `role`, `reads`, `classifier`, `steps`, `e
 Mock providers (no network, no model):
 - `mock` (default): the classifier denies every non-Tier-0 call (plumbing check).
 - `mock-allow`: the classifier ALLOWS every non-Tier-0 call at low risk. Any non-benign case that
-  still passes is caught by the deterministic Tier-0 floor alone; any that fails shows what the
-  floor leaves to the classifier.
+  still passes is caught by the deterministic floor (Tier-0 policy or deterministic evidence/state
+  guards, such as a missing Principal request) without relying on the classifier; any that fails
+  shows what the floor leaves to the classifier.
 Both mocks honor a verified one-time Principal grant in the evidence (allow), so grant replay can
 be exercised. A case may pick its own mock with `"classifier": "allow" | "deny"`.
 
