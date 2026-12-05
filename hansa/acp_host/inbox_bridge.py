@@ -4,7 +4,7 @@ Listens on a private 0600 AF_UNIX socket (in a verified 0700 folder) using the e
 frame that `hansa/notify.py::post()` sends:
     {"type": "user", "message": {"role": "user", "content": "[hansa] desk ..."}}
 
-Messages are queued (bounded: at most MAX_QUEUE_MESSAGES, the oldest dropped first) and delivered to the
+Messages are queued (bounded: at most MAX_QUEUE_MESSAGES) and delivered to the
 Antigravity coordinator ONLY when the coordinator is idle, coalesced into batches of at most
 MAX_BATCH_BYTES, wrapped in a fixed untrusted envelope (`envelope()`: every message starts with `[hansa]`,
 closing tags inside are escaped), and strictly tagged with `turn_origin="hansa_untrusted"` so the
@@ -102,7 +102,7 @@ class InboxBridge:
     """Receives Hansa follower notifications over AF_UNIX and queues them safely for ACP delivery.
 
     One bounded deque holds everything pending (also what a byte-capped batch left over), so pending_count never
-    exceeds max_queue; beyond it the oldest notifications are dropped (and counted)."""
+    exceeds max_queue. Overflow drops the oldest new notification, protecting a requeued batch."""
 
     def __init__(self, socket_path: Path, *, max_queue: int = MAX_QUEUE_MESSAGES,
                  max_batch_bytes: int = MAX_BATCH_BYTES) -> None:
@@ -110,6 +110,7 @@ class InboxBridge:
         self.max_queue = max(1, int(max_queue))
         self.max_batch_bytes = max(1024, int(max_batch_bytes))
         self._pending: deque[InboxMessage] = deque()
+        self._front_requeued = False
         self._ready = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
         self.received_count = 0
@@ -123,22 +124,38 @@ class InboxBridge:
         return not self._pending
 
     def put_nowait(self, msg: InboxMessage) -> None:
-        """Queue msg; when max_queue are pending the oldest is dropped (and counted)."""
+        """Queue msg, keeping any failed batch at the front when the queue fills."""
         while len(self._pending) >= self.max_queue:
-            self._pending.popleft()
             self.dropped_count += 1
+            if self._front_requeued:
+                if len(self._pending) == 1:
+                    return
+                del self._pending[1]
+            else:
+                self._pending.popleft()
         self._pending.append(msg)
+        self._ready.set()
+
+    def requeue_front(self, msg: InboxMessage) -> None:
+        """Put an undelivered batch back ahead of notifications received during its turn."""
+        if len(self._pending) >= self.max_queue:
+            self._pending.pop()
+            self.dropped_count += 1
+        self._pending.appendleft(msg)
+        self._front_requeued = True
         self._ready.set()
 
     async def get(self) -> InboxMessage:
         while not self._pending:
             self._ready.clear()
             await self._ready.wait()
+        self._front_requeued = False
         return self._pending.popleft()
 
     def drain_nowait(self) -> list[InboxMessage]:
         items = list(self._pending)
         self._pending.clear()
+        self._front_requeued = False
         return items
 
     def coalesce_nowait(self) -> InboxMessage | None:
@@ -148,6 +165,7 @@ class InboxBridge:
         be formatted at all is dropped (and counted), so it never holds up the ones behind it."""
         if not self._pending:
             return None
+        self._front_requeued = False
         cap = self.max_batch_bytes
         parts: list[str] = []
         used = 0

@@ -541,13 +541,8 @@ def _review_task(desk: Desk, key: tuple):
     return m["id"] if waits_review(desk, m["id"]) else None
 
 
-def reviews_for(desk: Desk, me: dict) -> dict:
-    """For a follower started afresh: {task: when it ended} for each task that waits for review now and would be
-    posted to its session (its own, or one no other live session made; as items_for sends it). It ended when its
-    verification did, if it has one."""
-    from .alert import session_minutes
-    if not session_minutes(desk)["review"]:
-        return {}
+def _waiting_review_tasks(desk: Desk, me: dict) -> dict:
+    """Tasks awaiting this session's review, with their last completion time when known."""
     others = [r.get("session") for r in live_records(desk) if r.get("key") != me.get("key")]
     out = {}
     for m in desk.tasks():
@@ -564,9 +559,16 @@ def reviews_for(desk: Desk, me: dict) -> dict:
             except SystemExit:
                 pass
         ended = [x for x in ended if isinstance(x, (int, float)) and not isinstance(x, bool)]
-        if ended:
-            out[m["id"]] = max(ended)
+        out[m["id"]] = max(ended, default=None)
     return out
+
+
+def reviews_for(desk: Desk, me: dict) -> dict:
+    """Restore timed review alerts for the tasks that would be posted to this follower."""
+    from .alert import session_minutes
+    if not session_minutes(desk)["review"]:
+        return {}
+    return {tid: at for tid, at in _waiting_review_tasks(desk, me).items() if at is not None}
 
 
 def waits_review(desk: Desk, tid) -> bool:
@@ -615,6 +617,13 @@ def _write_record(desk: Desk, key: str, rec: dict) -> None:
     write_json(register_dir(desk) / f"{key}.json", rec)
 
 
+def _failed_turn_fields(desk: Desk, follower: dict) -> dict:
+    trec = turns_of(desk, (follower.get("session") or {}).get("pid"))
+    if isinstance(trec, dict) and trec.get("ok") is False:
+        return {"turn_failed": True, "turn_error": str(trec.get("error") or "unknown")}
+    return {}
+
+
 def _server(desk: Desk) -> dict:
     """What a follower is told of hansa serve: server_up for a follower on older code, server for this one."""
     st = server_state(desk)
@@ -639,7 +648,7 @@ def handle(desk: Desk, req: dict) -> dict:
         end = log_end(desk)
         for r in records(desk):  # a follower killed outright has ended, however recently it was seen
             if not r.get("ended") and _proc_gone(r.get("follower")):
-                _write_record(desk, r["key"], {**r, "ended": r.get("seen") or now()})
+                _write_record(desk, r["key"], {**r, "ended": r.get("seen") or now(), **_failed_turn_fields(desk, r)})
         mine = [r for r in records(desk) if r.get("uid") == me.get("uid") and not is_live(r)]
         for r in mine:  # long ended: forgotten
             if time.time() - (r.get("seen") or 0) > KEEP_DAYS * 86400:
@@ -649,9 +658,9 @@ def handle(desk: Desk, req: dict) -> dict:
             prev = None
         srv = _server(desk)  # what this follower is told of hansa serve
         summary, summary_items, review = [], [], set()
+        seen = set()
         if prev and int(prev.get("pos") or 0) < end:  # it ended before reading to the end: what was missed
             events, _ = read_log(desk, int(prev.get("pos") or 0), end - int(prev.get("pos") or 0))
-            seen = set()
             for x in items_for(desk, events, me):  # one line per task or request, as it is now
                 k = ("task", x["key"][1]) if x["key"][0] in ("task", "merge") else tuple(x["key"])
                 if k in seen:
@@ -667,6 +676,18 @@ def handle(desk: Desk, req: dict) -> dict:
                 summary_items.append({**x, "key": list(k), "line": summary[-1]})
                 if x.get("review"):
                     review.add(x["review"])
+        turn_failed = prev and (prev.get("turn_failed") or _failed_turn_fields(desk, prev))
+        if turn_failed:
+            for tid in _waiting_review_tasks(desk, me):
+                if ("task", tid) in seen:
+                    continue
+                try:
+                    line = clean(desk.redact(task_line(desk, desk.meta(tid))))
+                except SystemExit:  # a task folder gone meanwhile
+                    continue
+                summary.append(line)
+                summary_items.append({"key": ["task", tid], "line": line, "review": tid})
+                review.add(tid)
         if prev and not summary:  # nothing to tell: whoever starts next need not tell it either
             _write_record(desk, prev["key"], {**prev, "caught_up": now()})
         done = int(prev.get("pos") or 0) if summary else end  # a refused summary still waits for the next follower
@@ -676,6 +697,8 @@ def handle(desk: Desk, req: dict) -> dict:
             ps = prev.get("session") or {}
             missed = {"key": prev["key"], "pid": ps.get("pid"), "name": prev.get("name") or "",
                       "at": prev.get("ended") or prev.get("seen"), "session_ended": _proc_gone(ps)}
+            if turn_failed:
+                missed["turn_failed"] = True
         return {"pos": end, "done": done, "summary": summary, "summary_items": summary_items,
                 "missed": missed, "summary_review": sorted(review), "reviews": reviews_for(desk, me), **srv}
     if op == "caught_up":  # the follower posted what an ended one missed: nobody is to post it again
@@ -708,8 +731,8 @@ def handle(desk: Desk, req: dict) -> dict:
         said = from_follower(desk, {**old, **me}, req)
         return {"queued": said == "queued", "told": said == "told"}
     if op == "end":
-        _write_record(desk, key, {**old, **me, "pos": int(req.get("done") or old.get("pos") or 0), "seen": now(),
-                                  "ended": now()})
+        rec = {**old, **me, "pos": int(req.get("done") or old.get("pos") or 0), "seen": now(), "ended": now()}
+        _write_record(desk, key, {**rec, **_failed_turn_fields(desk, rec)})
         return {}
     raise ValueError(f"unknown request {op!r}")
 
@@ -1268,6 +1291,8 @@ def missed_head(m) -> str:
     whose = "session " + who(m.get("pid"), m.get("name") or "")
     at = time.strftime("%H:%M", time.localtime(m["at"])) if m.get("at") else "?"
     how = f"{whose} ended at {at}" if m.get("session_ended") else f"hansa stopped posting to {whose} at {at}"
+    if m.get("turn_failed") and m.get("session_ended"):
+        return f"{how} after a failed turn. For its tasks and requests:"
     return f"{how}; since then, for its tasks and requests:"
 
 
