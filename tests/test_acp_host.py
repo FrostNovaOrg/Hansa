@@ -1896,6 +1896,109 @@ class ACPHostHardeningTest(DeskCase):
 
     # ------------------------------------------------------------------ F-09 / RT-15
 
+    def test_f09_a_lone_surrogate_never_stops_inbox_delivery(self) -> None:
+        """A JSON frame with an escaped lone surrogate (\\ud800) is cleaned (replaced) at parse, coalesce and
+        envelope time, and a valid notification after it is still delivered through the host's delivery loop."""
+        from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage, _clean_utf8, envelope
+
+        bad_frame = '{"type": "user", "message": {"role": "user", "content": "[hansa] broken \\ud800 frame"}}'
+        bad = inbox_bridge.parse_inbox_line(bad_frame)
+        self.assertIsNotNone(bad)
+        bad.content.encode("utf-8")  # never raises
+        self.assertNotIn("\ud800", bad.content)
+        self.assertIn("broken", bad.content)
+        self.assertEqual(_clean_utf8("ok \udc80 日本"), "ok ? 日本")
+        self.assertEqual(_clean_utf8(None), "")
+        # a message built without the parser (raw surrogates in parts) is cleaned too
+        raw = InboxMessage(content="[hansa] raw \ud800", parts=["[hansa] part \udfff", "[hansa] fine"])
+        envelope(raw).encode("utf-8")
+        self.assertLessEqual(len(inbox_bridge._clip_utf8("x\ud800" * 50, 40).encode("utf-8")), 40)
+
+        bridge = InboxBridge(self.tmp / "unused.sock", max_batch_bytes=1024)  # never started: no socket
+        bridge.put_nowait(bad)
+        bridge.put_nowait(raw)
+        bridge.put_nowait(inbox_bridge.parse_inbox_line(json.dumps({"message": {"content": "desk: t0001 done"}})))
+        batch = bridge.coalesce_nowait()
+        batch.content.encode("utf-8")
+        self.assertIn("[hansa] desk: t0001 done", batch.content)
+        self.assertEqual(bridge.pending_count, 0)
+
+        async def run() -> tuple[list, list]:
+            host, events = self._host(_HostDriver())
+            delivered: list = []
+
+            async def fake_send_prompt(text, *, origin="principal"):
+                text.encode("utf-8")
+                delivered.append((text, origin))
+                return {"text": ""}
+
+            host.send_prompt = fake_send_prompt
+            host.inbox_bridge = InboxBridge(self.tmp / "unused-2.sock")
+            host.inbox_bridge.put_nowait(inbox_bridge.parse_inbox_line(bad_frame))
+            host.inbox_bridge.put_nowait(InboxMessage(content="[hansa] lone \udc00 raw"))
+            host.inbox_bridge.put_nowait(InboxMessage(content="[hansa] desk: t0002 ready"))
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                deadline = asyncio.get_running_loop().time() + 10.0
+                while not delivered and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.05)
+                self.assertFalse(task.done())  # the loop is still running
+            finally:
+                host._closed = True
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            return delivered, events
+
+        delivered, _ = asyncio.run(run())
+        self.assertEqual(len(delivered), 1)
+        text, origin = delivered[0]
+        self.assertEqual(origin, "hansa_untrusted")
+        self.assertIn("[hansa] desk: t0002 ready", text)
+        self.assertIn("broken ? frame", text)
+
+        # a coalesce or envelope failure of any other kind is logged and skipped; later notifications still go
+        async def run_failing() -> tuple[list, list]:
+            host, events = self._host(_HostDriver())
+            delivered: list = []
+
+            async def fake_send_prompt(text, *, origin="principal"):
+                delivered.append(text)
+                return {"text": ""}
+
+            host.send_prompt = fake_send_prompt
+            host.inbox_bridge = InboxBridge(self.tmp / "unused-3.sock")
+            real = host.inbox_bridge.coalesce_nowait
+            calls = {"n": 0}
+
+            def flaky():
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    host.inbox_bridge.drain_nowait()
+                    raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+                return real()
+
+            host.inbox_bridge.coalesce_nowait = flaky
+            host.inbox_bridge.put_nowait(InboxMessage(content="[hansa] first"))
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                deadline = asyncio.get_running_loop().time() + 10.0
+                while calls["n"] < 1 and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.05)
+                host.inbox_bridge.put_nowait(InboxMessage(content="[hansa] after the failure"))
+                while not delivered and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.05)
+            finally:
+                host._closed = True
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            return delivered, events
+
+        delivered, events = asyncio.run(run_failing())
+        self.assertEqual(len(delivered), 1)
+        self.assertIn("[hansa] after the failure", delivered[0])
+        self.assertTrue(any(e.get("type") == "system_log" and "inbox notification skipped" in e.get("text", "")
+                            for e in events))
+
     def test_f09_inbox_queue_and_batches_are_bounded_and_enveloped(self) -> None:
         from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage, envelope
 
@@ -2648,6 +2751,64 @@ class ACPHostHardeningTest(DeskCase):
         self.assertFalse(host._usage_is_cumulative)
         host._after_session_change(context_used=0)
         self.assertEqual((host._usage_baseline, host._usage_is_cumulative), ({}, False))
+
+    def test_a12_usage_counter_acceptance_table(self) -> None:
+        """(a) booleans are no token counts; (b) non-finite floats and non-numeric values are rejected without
+        raising; (c) finite ints, finite floats and integer strings (0 and "0" included) are readings."""
+        from hansa.acp_host.runtime import _has_usage_counters, _usage_counters
+
+        rejected = (float("inf"), float("-inf"), float("nan"), True, False, None, "bad", "1.5", [], {}, object())
+        accepted = ((0, 0), ("0", 0), (7, 7), ("12", 12), (3.9, 3), (-5, 0), (" 4 ", 4))
+        for key in ("cachedReadTokens", "inputTokens", "output_tokens"):
+            for value in rejected:
+                with self.subTest(key=key, value=value):
+                    self.assertFalse(_has_usage_counters({key: value}))
+                    self.assertEqual(_usage_counters({key: value}), {"cached_read": 0, "input": 0, "output": 0})
+            for value, want in accepted:
+                with self.subTest(key=key, value=value):
+                    self.assertTrue(_has_usage_counters({key: value}))
+                    got = _usage_counters({key: value})
+                    field = {"cachedReadTokens": "cached_read", "inputTokens": "input", "output_tokens": "output"}[key]
+                    self.assertEqual(got[field], want)
+        # a rejected value under one name never hides a good one under another
+        self.assertEqual(_usage_counters({"cachedReadTokens": float("inf"), "cacheReadInputTokens": 900})["cached_read"],
+                         900)
+        self.assertTrue(_has_usage_counters({"inputTokens": float("nan"), "outputTokens": 0}))
+
+        # non-finite readings through a real turn and a ping never raise and are no reading
+        drv = _HostDriver()
+        drv.context_used = 30_000
+        host, _ = self._host(drv)
+        host._note_turn_usage({"text": ".", "usage": {"cachedReadTokens": 20_000, "inputTokens": 60_000}})
+        base = dict(host._usage_baseline)
+        for bad in (float("inf"), float("-inf"), float("nan"), True):
+            with self.subTest(bad=bad):
+                host._note_turn_usage({"text": ".", "usage": {"cachedReadTokens": bad, "inputTokens": bad}})
+                self.assertEqual(host._usage_baseline, base)
+                drv.replies = [{"text": ".", "usage": {"cachedReadTokens": bad, "inputTokens": bad}}]
+                res = asyncio.run(host.run_keepalive_ping("ping"))
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["cached_read_reported"], 0)
+                self.assertEqual(host._usage_baseline, base)
+
+    def test_rt15_the_early_release_guard_holds_for_system_turns_too(self) -> None:
+        """policy.py's untrusted shell-release guard (step 7) denies a wrapped hansa release under a system turn
+        exactly as under hansa_untrusted; a principal turn only sends it to review."""
+        from hansa.auto_approve import evaluate_tier0
+        from hansa.auto_approve.policy import UNTRUSTED_RELEASE_REASON
+
+        # wrapped forms that only the early guard denies (the per-command classifier sees no plain hansa command)
+        for command in ("cd . && hansa release lane-a", "sh -c 'hansa release lane-a'", "env hansa release x",
+                        "time hansa release x"):
+            verdicts = {o: evaluate_tier0("run_command", {"CommandLine": command}, role="coordinator", turn_origin=o,
+                                          cwd=self.desk.root, desk_root=self.desk.root, authorized_repos=[])
+                        for o in ("system", "hansa_untrusted", "principal")}
+            with self.subTest(command=command):
+                for origin in ("system", "hansa_untrusted"):
+                    self.assertEqual(verdicts[origin].decision, "deny")
+                    self.assertIn("never run from an automated [hansa] turn", verdicts[origin].reason)
+                    self.assertEqual(verdicts[origin].reason, UNTRUSTED_RELEASE_REASON)
+                self.assertEqual(verdicts["principal"].decision, "review")
 
     def test_a12_explicit_all_zero_readings_reset_cumulative_mode_but_empty_usage_does_not(self) -> None:
         from hansa.acp_host.runtime import _has_usage_counters

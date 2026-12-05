@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import secrets
@@ -94,21 +95,26 @@ _USAGE_COUNTER_KEYS = ("cachedReadTokens", "cacheReadInputTokens", "cache_read_t
                        "outputTokens", "output_tokens")
 
 
+def _counter_value(value: Any) -> int | None:
+    """One usage counter as a token count, or None when it is none: booleans are not token counts, and neither
+    are non-finite floats (inf, -inf, nan), non-numeric strings or other objects. Finite ints and floats and
+    integer strings ("0" included) are; never raises."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _has_usage_counters(usage: Any) -> bool:
-    """Whether usage is a reading at all: a dict with at least one known counter whose value is a whole number
-    (an explicit 0 included). An absent or empty usage ({}) is no reading."""
+    """Whether usage is a reading at all: a dict with at least one known counter whose value is a finite whole
+    number, booleans excluded (an explicit 0 or "0" included). An absent or empty usage ({}) is no reading."""
     if not isinstance(usage, dict):
         return False
-    for key in _USAGE_COUNTER_KEYS:
-        value = usage.get(key)
-        if value is None or isinstance(value, bool):
-            continue
-        try:
-            int(value)
-        except (TypeError, ValueError):
-            continue
-        return True
-    return False
+    return any(_counter_value(usage.get(key)) is not None for key in _USAGE_COUNTER_KEYS)
 
 
 def _usage_counters(usage: Any) -> dict[str, int]:
@@ -117,10 +123,7 @@ def _usage_counters(usage: Any) -> dict[str, int]:
 
     def num(*keys: str) -> int:
         for k in keys:
-            try:
-                v = int(u.get(k) or 0)
-            except (TypeError, ValueError):
-                v = 0
+            v = _counter_value(u.get(k)) or 0  # a boolean, non-finite or non-numeric value counts as 0
             if v:
                 return max(0, v)
         return 0
@@ -1667,13 +1670,18 @@ class AntigravityCoordinatorHost:
                     continue
                 if self.helper_broker is not None and self.helper_broker.active_runs:
                     continue
-                batch: InboxMessage | None = self.inbox_bridge.coalesce_nowait()
+                try:
+                    batch: InboxMessage | None = self.inbox_bridge.coalesce_nowait()
+                    # F-09: delivered inside the fixed untrusted envelope, always as an untrusted origin
+                    text = envelope(batch) if batch is not None else ""
+                except Exception as exc:  # noqa: BLE001 - one bad notification never ends delivery
+                    await self._emit({"type": "system_log", "text": f"hansa: inbox notification skipped: {exc}"})
+                    continue
                 if batch is None:
                     continue
                 await self._emit({"type": "inbox_received", "text": batch.content})
                 try:
-                    # F-09: delivered inside the fixed untrusted envelope, always as an untrusted origin
-                    await self.send_prompt(envelope(batch), origin="hansa_untrusted")
+                    await self.send_prompt(text, origin="hansa_untrusted")
                 except Exception as exc:  # noqa: BLE001
                     await self._emit({"type": "system_log", "text": f"hansa: inbox turn error: {exc}"})
         except asyncio.CancelledError:

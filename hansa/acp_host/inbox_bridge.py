@@ -47,8 +47,13 @@ class InboxMessage:
         return list(self.parts) if self.parts else [self.content]
 
 
+def _clean_utf8(text: str) -> str:
+    """text that always encodes as UTF-8: a lone surrogate (an escaped \\ud800 in a JSON frame) becomes "?"."""
+    return (text or "").encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _with_prefix(text: str) -> str:
-    t = (text or "").strip()
+    t = _clean_utf8(text).strip()
     return t if t.startswith(HANSA_PREFIX) else f"{HANSA_PREFIX} {t}"
 
 
@@ -64,6 +69,7 @@ def _clip_utf8(text: str, limit: int) -> str:
     """text cut to at most limit UTF-8 bytes, the truncation mark included; escaped again after the cut so a cut
     can never leave an envelope tag open or closed."""
     limit = max(0, int(limit))
+    text = _clean_utf8(text)
     if len(text.encode("utf-8")) <= limit:
         return text
     keep = limit - len(TRUNCATED_SUFFIX.encode("utf-8"))
@@ -88,7 +94,7 @@ def envelope(msg: InboxMessage) -> str:
     """The prompt text delivered for msg: a fixed header, then each notification ([hansa]-prefixed, escaped)
     inside one <hansa-untrusted> element. Starts with [hansa], so a resumed replay never takes it for the
     Principal's words."""
-    body = "\n\n".join(_escape(_with_prefix(t)) for t in msg.texts() if (t or "").strip())
+    body = _clean_utf8("\n\n".join(_escape(_with_prefix(t)) for t in msg.texts() if (t or "").strip()))
     return f"{ENVELOPE_HEADER}\n<{ENVELOPE_TAG}>\n{body}\n</{ENVELOPE_TAG}>"
 
 
@@ -246,6 +252,7 @@ def parse_inbox_line(line: str) -> InboxMessage | None:
         content = obj["content"].strip()
     else:
         return None
+    content = _clean_utf8(content)
     if not content:
         return None
     return InboxMessage(
