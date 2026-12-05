@@ -1110,6 +1110,7 @@ class ACPProcessDriver:
         self._anon_in_flight.clear()
         self.is_stalled = False
         self.stall_elapsed_sec = 0.0
+        self.last_upstream_error = ""
         self._model_wait_since_mono = time.monotonic()
         cancel_sent = False
 

@@ -182,6 +182,27 @@ def _describe_error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {msg[:200]}" if msg else type(exc).__name__
 
 
+_TURN_ERROR_TEXT = (
+    ("rate_limit", ("quota", "rate limit", "rate_limit", "resource_exhausted", "429", "too many requests",
+                    "limit reached", "limit exceeded")),
+    ("authentication_failed", ("unauthenticated", "authentication", "unauthorized", "401", "403", "login required",
+                               "not logged in", "invalid_grant", "token expired")),
+    ("billing_error", ("billing", "credit", "payment required", "402")),
+    ("overloaded", ("overloaded", "503", "529", "temporarily unavailable", "capacity")),
+    ("model_not_found", ("model_not_found", "unknown model", "model not found")),
+    ("max_output_tokens", ("max_output_tokens", "max tokens")),
+    ("server_error", ("500", "502", "504", "internal error", "server error", "eof", "stalled")),
+)
+
+
+def _classify_turn_error(exc: BaseException, upstream_error: str = "") -> str:
+    text = f"{type(exc).__name__} {exc} {getattr(exc, 'last_upstream_error', '')} {upstream_error}".lower()
+    for kind, markers in _TURN_ERROR_TEXT:
+        if any(marker in text for marker in markers):
+            return kind
+    return "server_error" if isinstance(exc, ACPStallTimeoutError) else "unknown"
+
+
 class AntigravityCoordinatorHost:
     """Full Route 2A runtime driving Antigravity (`agy acp`) as a Hansa coordinator."""
 
@@ -200,6 +221,7 @@ class AntigravityCoordinatorHost:
         agy_command_override: list[str] | None = None,
         enable_notify_follower: bool = True,
         write_status_file: bool = True,
+        inbox_retry_base_sec: float = 5.0,
         enable_keepalive: bool = True,
         resume_session_id: str = "",
         continue_last: bool = False,
@@ -263,6 +285,12 @@ class AntigravityCoordinatorHost:
         self._turn_lock = asyncio.Lock()
         self._keepalive_in_progress = False
         self._inbox_task: asyncio.Task[None] | None = None
+        self._inbox_retry_base_sec = max(0.0, inbox_retry_base_sec)
+        self._inbox_retry_delay = 0.0
+        self._inbox_retry_paused_reason = ""
+        self._inbox_retry_event = asyncio.Event()
+        self._last_turn_failed = False
+        self._last_turn_error_kind = ""
         self._status_task: asyncio.Task[None] | None = None
         # Older status readers still expect a pending_permissions counter.
         self._pending_permissions_count = 0
@@ -518,6 +546,7 @@ class AntigravityCoordinatorHost:
             ],
             "pending_permissions": self._pending_permissions_count,
             "inbox_pending": self.inbox_bridge.pending_count if self.inbox_bridge else 0,
+            "inbox_retry_paused": self._inbox_retry_paused_reason,
             "auto_approve": aa.status_dict(self._approval_session_ids()) if aa else {},
             "approval_lockdown": aa.lockdown_sessions() if aa else [],
             "challenges": [c.to_public_dict() for c in (aa.challenges.list_challenges() if aa else [])],
@@ -1320,95 +1349,108 @@ class AntigravityCoordinatorHost:
         if task is not None and not task.done():
             task.cancel()
 
+    def _turn_error_kind(self, exc: BaseException) -> str:
+        return _classify_turn_error(exc, getattr(self.driver, "last_upstream_error", ""))
+
+    def _record_turn(self, error_kind: str = "") -> None:
+        self._last_turn_failed = bool(error_kind)
+        self._last_turn_error_kind = error_kind
+        if self._write_status_file_enabled:
+            event = {"hook_event_name": "Stop"}
+            if error_kind:
+                event = {"hook_event_name": "StopFailure", "error": error_kind}
+            try:
+                up.record_turn(self.desk, os.getpid(), event)
+            except Exception:  # a desk write failure must not change the turn's outcome
+                pass
+
     async def send_prompt(self, text: str, *, origin: str = "principal") -> dict[str, Any]:
         """Run one serialized turn against the coordinator ACP session with stall watchdog & active compaction."""
-        wd = self.policy.get("watchdog") if isinstance(self.policy.get("watchdog"), dict) else {}
-        max_retries = max(0, int(wd.get("stall_max_retries", 1) or 0))
-        wd_kwargs = self._watchdog_kwargs()
-
         if origin == "principal":
             await self._preempt_keepalive()
         async with self._turn_lock:
+            try:
+                result = await self._run_prompt_turn(text, origin=origin)
+            except BaseException as exc:
+                error = "cancelled" if isinstance(exc, asyncio.CancelledError) else f"{type(exc).__name__}: {exc}"
+                end = {"type": "turn_end", "origin": origin, "result": None, "error": error}
+                if isinstance(exc, Exception):
+                    kind = self._turn_error_kind(exc)
+                    end["error_kind"] = kind
+                    if origin != "hansa_keepalive":
+                        self._record_turn(kind)
+                try:
+                    await self._emit(end)
+                except BaseException:  # never mask the turn's own outcome
+                    pass
+                raise
+            else:
+                if origin != "hansa_keepalive":
+                    self._record_turn()
+                    self.trigger_inbox_retry()
+                try:
+                    await self._emit({"type": "turn_end", "origin": origin, "result": result})
+                except Exception:  # an observer failure must not replay a completed inbox turn
+                    pass
+                return result
+            finally:
+                try:
+                    self._write_status_file()  # records the turn as over (busy false)
+                finally:
+                    self._turn_ending = False
+
+    async def _run_prompt_turn(self, text: str, *, origin: str) -> dict[str, Any]:
+        """Finish the prompt and its post-turn compaction before publishing its outcome."""
+        res = None
+        try:
+            if self.driver is not None and hasattr(self.driver, "last_upstream_error"):
+                self.driver.last_upstream_error = ""
             if self.lifecycle is not None:
                 self.lifecycle.on_turn_start()
             if self.keepalive is not None:
                 self.keepalive.on_real_turn_start()
-            # A06: once turn_start is out, exactly one terminal turn_end follows, sent after any post-turn
-            # compaction, so a frontend never stays busy and never sees a success that then failed:
-            # - the turn failed or was cancelled: send_prompt raises; turn_end has result=None and error set.
-            # - Row 1: best-effort proactive /compact fails but _enforce_working_context_budget_unlocked() catches
-            #   it (logged as system_log; below hard_rotate, the session stays healthy): the completed answer
-            #   stands; send_prompt returns res and turn_end has result=res and no error.
-            # - Row 2: an exception escapes _enforce_working_context_budget_unlocked() (the hard_rotate
-            #   _clear_session_unlocked() raises, a wedged respawn fails, CancelledError): send_prompt raises it
-            #   and turn_end has result=None and error set; no successful turn_end is sent before it.
-            turn_started = False
-            turn_error = ""
-            res: dict[str, Any] | None = None
-            self._turn_ending = False
-            try:
-                # PM-1: _driver_prompt records the turn origin inside this try, so lifecycle/keepalive always see
-                # the turn end
-                turn_started = True
-                await self._emit({"type": "turn_start", "origin": origin, "text": text})
-                self._write_status_file()
-                if not self._driver_has_live_session():
-                    # A06: no live session (an earlier respawn failed): a clean error and the one failed turn_end,
-                    # never a bare AssertionError that leaves a frontend busy
-                    raise RuntimeError("coordinator session is not running")
-                for attempt in range(max_retries + 1):
-                    try:
-                        res = await self._driver_prompt(text, origin=origin, what="turn", **wd_kwargs)
-                        break
-                    except ACPStallTimeoutError as exc:
-                        if exc.wedged:
-                            raise  # respawned by _guard_wedged
-                        if exc.tool_calls_started == 0 and attempt < max_retries:
-                            await self._emit(
-                                {
-                                    "type": "system_log",
-                                    "text": (
-                                        f"hansa: model stalled for {exc.elapsed_sec:.0f}s before any tool call "
-                                        f"(ctx {exc.context_used:,}); retrying once ({attempt + 1}/{max_retries})..."
-                                    ),
-                                }
-                            )
-                            continue
-                        raise
-                assert res is not None
-                self._note_turn_usage(res)
+            wd = self.policy.get("watchdog") if isinstance(self.policy.get("watchdog"), dict) else {}
+            max_retries = max(0, int(wd.get("stall_max_retries", 1) or 0))
+            wd_kwargs = self._watchdog_kwargs()
 
-                # Host-driven active between-turn compaction (does not wait 60s for idle)
-                if self.lifecycle is not None and self.lifecycle.needs_working_compact(self.driver.context_used):
-                    await self._enforce_working_context_budget_unlocked()
-                return res
-            except asyncio.CancelledError:
-                turn_error = "cancelled"
-                raise
-            except BaseException as exc:
-                turn_error = f"{type(exc).__name__}: {exc}"
-                raise
-            finally:
+            await self._emit({"type": "turn_start", "origin": origin, "text": text})
+            self._write_status_file()
+            if not self._driver_has_live_session():
+                # A06: no live session (an earlier respawn failed): a clean error and the one failed turn_end,
+                # never a bare AssertionError that leaves a frontend busy
+                raise RuntimeError("coordinator session is not running")
+            for attempt in range(max_retries + 1):
                 try:
-                    if turn_started:
-                        self._turn_ending = True
-                        if turn_error or res is None:
-                            try:
-                                await self._emit({"type": "turn_end", "origin": origin, "result": None,
-                                                  "error": turn_error or "turn ended without a result"})
-                            except BaseException:  # noqa: BLE001 - never mask the turn's own outcome
-                                pass
-                        else:
-                            await self._emit({"type": "turn_end", "origin": origin, "result": res})
-                finally:
-                    try:
-                        if self.lifecycle is not None:
-                            self.lifecycle.on_turn_end()
-                        if self.keepalive is not None:
-                            self.keepalive.on_real_turn_end(self.driver.context_used if self.driver is not None else 0)
-                        self._write_status_file()  # records the turn as over (busy false)
-                    finally:
-                        self._turn_ending = False
+                    res = await self._driver_prompt(text, origin=origin, what="turn", **wd_kwargs)
+                    break
+                except ACPStallTimeoutError as exc:
+                    if exc.wedged:
+                        raise  # respawned by _guard_wedged
+                    if exc.tool_calls_started == 0 and attempt < max_retries:
+                        await self._emit(
+                            {
+                                "type": "system_log",
+                                "text": (
+                                    f"hansa: model stalled for {exc.elapsed_sec:.0f}s before any tool call "
+                                    f"(ctx {exc.context_used:,}); retrying once ({attempt + 1}/{max_retries})..."
+                                ),
+                            }
+                        )
+                        continue
+                    raise
+            assert res is not None
+            self._note_turn_usage(res)
+
+            # Host-driven active between-turn compaction (does not wait 60s for idle)
+            if self.lifecycle is not None and self.lifecycle.needs_working_compact(self.driver.context_used):
+                await self._enforce_working_context_budget_unlocked()
+            return res
+        finally:
+            self._turn_ending = True
+            if self.lifecycle is not None:
+                self.lifecycle.on_turn_end()
+            if self.keepalive is not None:
+                self.keepalive.on_real_turn_end(self.driver.context_used if self.driver is not None else 0)
 
     def _can_run_keepalive(self) -> bool:
         if self._closed or self.driver is None or not self.driver.is_running:
@@ -1726,32 +1768,55 @@ class AntigravityCoordinatorHost:
         if self.driver is not None:
             await self.driver.cancel()
 
+    def trigger_inbox_retry(self) -> None:
+        """Wake delivery after recovery and start any future backoff at its base."""
+        self._inbox_retry_paused_reason = ""
+        self._inbox_retry_delay = 0.0
+        self._inbox_retry_event.set()
+
     async def _inbox_delivery_loop(self) -> None:
-        try:
-            while not self._closed:
-                await asyncio.sleep(0.5)
-                if self.inbox_bridge is None or self.inbox_bridge.empty():
-                    continue
-                if self._turn_lock.locked():
-                    continue
-                if self.helper_broker is not None and self.helper_broker.active_runs:
-                    continue
-                try:
-                    batch: InboxMessage | None = self.inbox_bridge.coalesce_nowait()
-                    # F-09: delivered inside the fixed untrusted envelope, always as an untrusted origin
-                    text = envelope(batch) if batch is not None else ""
-                except Exception as exc:  # noqa: BLE001 - one bad notification never ends delivery
-                    await self._emit({"type": "system_log", "text": f"hansa: inbox notification skipped: {exc}"})
-                    continue
-                if batch is None:
-                    continue
+        wait_seconds = 0.5
+        while not self._closed:
+            try:
+                timeout = None if self._inbox_retry_paused_reason else wait_seconds
+                await asyncio.wait_for(self._inbox_retry_event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+            self._inbox_retry_event.clear()
+            wait_seconds = 0.5  # poll for idle unless the next delivery fails
+            if self.inbox_bridge is None or self.inbox_bridge.empty():
+                continue
+            if self._turn_lock.locked() or (self.helper_broker is not None and self.helper_broker.active_runs):
+                continue
+            try:
+                batch: InboxMessage | None = self.inbox_bridge.coalesce_nowait()
+                # F-09: delivered inside the fixed untrusted envelope, always as an untrusted origin
+                text = envelope(batch) if batch is not None else ""
+            except Exception as exc:  # noqa: BLE001 - one bad notification never ends delivery
+                await self._emit({"type": "system_log", "text": f"hansa: inbox notification skipped: {exc}"})
+                continue
+            if batch is None:
+                continue
+            try:
                 await self._emit({"type": "inbox_received", "text": batch.content})
-                try:
-                    await self.send_prompt(text, origin="hansa_untrusted")
-                except Exception as exc:  # noqa: BLE001
-                    await self._emit({"type": "system_log", "text": f"hansa: inbox turn error: {exc}"})
-        except asyncio.CancelledError:
-            raise  # a cancelled delivery task reports itself cancelled (close() awaits it and catches that)
+                await self.send_prompt(text, origin="hansa_untrusted")
+            except asyncio.CancelledError:
+                self.inbox_bridge.requeue_front(batch)
+                raise
+            except Exception as exc:
+                self.inbox_bridge.requeue_front(batch)
+                self._inbox_retry_event.clear()  # a recovery signal before this failure no longer applies
+                kind = self._turn_error_kind(exc)
+                if kind in ("rate_limit", "authentication_failed", "billing_error", "model_not_found"):
+                    self._inbox_retry_paused_reason = kind
+                    notice = (f"hansa: inbox delivery paused ({kind}). The notification is preserved "
+                              "until recovery (/login or /reconnect).")
+                else:
+                    delay = self._inbox_retry_delay * 2 if self._inbox_retry_delay else self._inbox_retry_base_sec
+                    wait_seconds = self._inbox_retry_delay = min(60.0, delay)
+                    notice = f"hansa: inbox turn error: {exc}. Retrying in {wait_seconds:g}s."
+                self._write_status_file()
+                await self._emit({"type": "system_log", "text": notice})
 
     async def _status_heartbeat_loop(self) -> None:
         try:
@@ -1793,6 +1858,8 @@ class AntigravityCoordinatorHost:
             except BaseException as exc:  # noqa: BLE001 - CancelledError included: finish closing first
                 self.close_errors.append(f"{name}: {type(exc).__name__}: {exc}")
         if self._write_status_file_enabled:
+            if self.inbox_bridge is not None and not self.inbox_bridge.empty() and not self._last_turn_failed:
+                self._record_turn("unknown")
             status_path = self.desk.state_dir / COORDINATOR_STATUS_FILE
             try:
                 existing = read_json(status_path, None)

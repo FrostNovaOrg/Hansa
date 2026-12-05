@@ -5067,6 +5067,74 @@ class NotifyTest(DeskCase):
         with unittest.mock.patch.object(notify, "_proc_gone", return_value=True):
             self.assertNotIn("coordinator_session", views.status(self.desk))
 
+    def test_failed_turn_reviews_are_posted_once_after_turn_records_are_swept(self):
+        self.coordinator_desk("failed-turn", command=False, review_min=0)
+        tid = self.coordinator_task_ended("Already posted before the quota failure")
+        session = {"pid": 3131, "start": "previous"}
+        key = notify.key_of(session)
+        me = {"session": session, "key": key, "uid": os.getuid()}
+        started = notify.handle(self.desk, {"op": "start", "me": me})
+        self.assertEqual(started["summary"], [])
+        up.record_turn(self.desk, session["pid"], {"hook_event_name": "StopFailure", "error": "rate_limit"})
+        notify.handle(self.desk, {"op": "end", "me": me, "done": started["pos"]})
+        [ended] = notify.records(self.desk)
+        self.assertEqual(ended["pos"], notify.log_end(self.desk))
+        self.assertEqual((ended["turn_failed"], ended["turn_error"]), (True, "rate_limit"))
+        with unittest.mock.patch.object(up, "alive", return_value=False):
+            self.assertEqual(up.sweep_turns(self.desk), [session["pid"]])
+        self.assertIsNone(notify.turns_of(self.desk, session["pid"]))
+
+        with unittest.mock.patch.object(notify, "_proc_gone", side_effect=lambda p: p == session):
+            got = self.follow_with_refusing_inbox(3, lambda _: True)
+        [(_, post)] = got["posts"]
+        self.assertIn("after a failed turn", post)
+        self.assertEqual(post.count(f"- {tid} "), 1)
+        self.assertTrue(read_json(notify.register_dir(self.desk) / f"{key}.json")["caught_up"])
+        next_session = {"pid": 5252, "start": "next"}
+        later = self.follow_with_refusing_inbox(3, lambda _: True, sess=next_session, start=got["end"] + 1)
+        self.assertFalse(any(tid in text for _, text in later["posts"]))
+
+    def test_start_recovers_a_dead_followers_turn_and_deduplicates_reviews(self):
+        self.coordinator_desk("dead-follower", command=False, review_min=0)
+        old_tid = self.coordinator_task_ended("Consumed log event")
+        session = {"pid": 3131, "start": "previous"}
+        follower = {"pid": 4141, "start": "follower"}
+        me = {"session": session, "follower": follower, "key": notify.key_of(session), "uid": os.getuid()}
+        notify.handle(self.desk, {"op": "start", "me": me})
+        new_tid = self.coordinator_task_ended("Both log and review")
+        up.record_turn(self.desk, session["pid"], {"hook_event_name": "StopFailure", "error": "billing_error"})
+        replacement = {"session": self.WATCHED, "key": notify.key_of(self.WATCHED), "uid": os.getuid()}
+        with unittest.mock.patch.object(notify, "_proc_gone", side_effect=lambda p: p == follower):
+            result = notify.handle(self.desk, {"op": "start", "me": replacement})
+        ended = read_json(notify.register_dir(self.desk) / f"{me['key']}.json")
+        self.assertTrue(ended["ended"])
+        self.assertEqual((ended["turn_failed"], ended["turn_error"]), (True, "billing_error"))
+        self.assertTrue(result["missed"]["turn_failed"])
+        self.assertNotIn("after a failed turn", notify.missed_head(result["missed"]))  # session still live
+        self.assertEqual(result["reviews"], {})
+        self.assertEqual(result["summary_review"], sorted([old_tid, new_tid]))
+        self.assertCountEqual([x["key"] for x in result["summary_items"]], [["task", old_tid], ["task", new_tid]])
+        for x in result["summary_items"]:
+            self.assertEqual(x["review"], x["key"][1])
+            self.assertIn(x["line"], result["summary"])
+
+    def test_an_older_ended_follower_uses_its_turn_record_until_caught_up(self):
+        self.coordinator_desk("older-follower", command=False, review_min=0)
+        tid = self.coordinator_task_ended("Waiting for another turn")
+        session = {"pid": 3131, "start": "previous"}
+        key = notify.key_of(session)
+        rec = {"session": session, "key": key, "uid": os.getuid(), "pos": notify.log_end(self.desk),
+               "seen": time.time(), "ended": time.time()}
+        notify._write_record(self.desk, key, rec)
+        me = {"session": self.WATCHED, "key": notify.key_of(self.WATCHED), "uid": os.getuid()}
+        up.record_turn(self.desk, session["pid"], {"hook_event_name": "StopFailure", "error": "unknown"})
+        resume = notify.handle(self.desk, {"op": "start", "me": me, "resume": rec["pos"]})
+        self.assertEqual(resume["summary"], [])
+        result = notify.handle(self.desk, {"op": "start", "me": me})
+        self.assertEqual([x["review"] for x in result["summary_items"]], [tid])
+        notify.handle(self.desk, {"op": "caught_up", "me": me, "of": key})
+        self.assertEqual(notify.handle(self.desk, {"op": "start", "me": me})["summary"], [])
+
     def test_a_refused_startup_summary_is_caught_up_only_after_posting(self):
         self.coordinator_desk("summary", no_session_min=1, window_min=0, review_min=0)
         key, tid = self.missed_task_for_inbox()

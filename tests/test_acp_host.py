@@ -1898,6 +1898,288 @@ class ACPHostHardeningTest(DeskCase):
 
     # ------------------------------------------------------------------ F-09 / RT-15
 
+    def test_turn_error_classification_uses_upstream_text_and_precedence(self) -> None:
+        from hansa import up
+        from hansa.acp_host.runtime import _classify_turn_error
+
+        cases = [
+            ("rate_limit", "quota|rate limit|rate_limit|resource_exhausted|429|too many requests|limit reached|limit exceeded"),
+            ("authentication_failed", "unauthenticated|authentication|unauthorized|401|403|login required|not logged in|invalid_grant|token expired"),
+            ("billing_error", "billing|credit|payment required|402"),
+            ("overloaded", "overloaded|503|529|temporarily unavailable|capacity"),
+            ("model_not_found", "model_not_found|unknown model|model not found"),
+            ("max_output_tokens", "max_output_tokens|max tokens"),
+            ("server_error", "500|502|504|internal error|server error|eof|stalled"),
+        ]
+        lower_priority = "other failure"
+        for kind, markers in reversed(cases):
+            self.assertIn(kind, up.TURN_ERRORS)
+            for marker in markers.split("|"):
+                with self.subTest(marker=marker):
+                    self.assertEqual(_classify_turn_error(RuntimeError(lower_priority), marker.upper()), kind)
+            lower_priority += " " + markers.split("|")[0]
+        self.assertEqual(_classify_turn_error(RuntimeError("disconnected")), "unknown")
+        stall = session_driver.ACPStallTimeoutError("timeout", elapsed_sec=10, tool_calls_started=0, context_used=0)
+        self.assertEqual(_classify_turn_error(stall), "server_error")
+        stall.last_upstream_error = "quota"
+        self.assertEqual(_classify_turn_error(stall), "rate_limit")
+
+    def test_send_prompt_records_outcomes_except_keepalive_and_cancellation(self) -> None:
+        from unittest import mock
+        from hansa import up
+
+        async def run():
+            driver = _HostDriver()
+            host, events = self._host(driver, write_status_file=True)
+            await host.send_prompt("first")
+            self.assertTrue(notify.turns_of(self.desk, os.getpid())["ok"])
+
+            async def invalid_grant():
+                driver.last_upstream_error = "invalid_grant"
+                raise RuntimeError("upstream 500")
+
+            driver.replies.append(invalid_grant)
+            with self.assertRaisesRegex(RuntimeError, "500"):
+                await host.send_prompt("second", origin="hansa_untrusted")
+            failed = notify.turns_of(self.desk, os.getpid())
+            self.assertEqual((failed["ok"], failed["error"], failed["fails"]), (False, "authentication_failed", 1))
+            self.assertEqual(events[-1]["error_kind"], failed["error"])
+            await host.send_prompt("ping", origin="hansa_keepalive")
+            driver.replies.extend([RuntimeError("ping failed"), asyncio.CancelledError()])
+            with self.assertRaisesRegex(RuntimeError, "ping failed"):
+                await host.send_prompt("ping", origin="hansa_keepalive")
+            with self.assertRaises(asyncio.CancelledError):
+                await host.send_prompt("interrupted")
+            self.assertEqual(notify.turns_of(self.desk, os.getpid()), failed)
+            self.assertTrue(host._last_turn_failed)
+            self.assertEqual(host._last_turn_error_kind, failed["error"])
+            await host.send_prompt("recovered")
+            self.assertFalse(host._last_turn_failed)
+            self.assertFalse(host._last_turn_error_kind)
+            self.assertEqual(notify.turns_of(self.desk, os.getpid())["fails"], 0)
+            lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=False))
+            lifecycle.on_turn_end.side_effect = RuntimeError("internal error during cleanup")
+            with mock.patch.object(host, "lifecycle", lifecycle), mock.patch.object(host, "_write_status_file"):
+                with self.assertRaisesRegex(RuntimeError, "cleanup"):
+                    await host.send_prompt("finish the turn")
+            self.assertEqual(notify.turns_of(self.desk, os.getpid())["error"], "server_error")
+            self.assertEqual((events[-1]["result"], events[-1]["error_kind"]), (None, "server_error"))
+            with mock.patch.object(up, "record_turn", side_effect=OSError("cannot write")) as record:
+                self.assertEqual((await host.send_prompt("third"))["text"], "ok")
+                driver.replies.append(RuntimeError("fourth failed"))
+                with self.assertRaisesRegex(RuntimeError, "fourth failed"):
+                    await host.send_prompt("fourth")
+                self.assertEqual(record.call_count, 2)
+                one_off, _ = self._host(_HostDriver([RuntimeError("one-off")]))
+                with self.assertRaisesRegex(RuntimeError, "one-off"):
+                    await one_off.send_prompt("one-off")
+                await one_off.send_prompt("another")
+                self.assertEqual(record.call_count, 2)
+
+        asyncio.run(run())
+
+    def test_inbox_requeue_front_preserves_order_and_queue_bound(self) -> None:
+        bridge = inbox_bridge.InboxBridge(self.tmp / "unused.sock", max_queue=2)
+        for text in ("second", "third"):
+            bridge.put_nowait(inbox_bridge.InboxMessage(text))
+        batch = inbox_bridge.InboxMessage("failed batch")
+        bridge.requeue_front(batch)
+        self.assertEqual((bridge.pending_count, bridge.dropped_count), (2, 1))
+        self.assertEqual([m.content for m in bridge.drain_nowait()], ["failed batch", "second"])
+
+        async def run():
+            waiter = asyncio.create_task(bridge.get())
+            await asyncio.sleep(0)  # let the reader enter its wait on the empty queue
+            bridge.requeue_front(batch)
+            bridge.put_nowait(inbox_bridge.InboxMessage("new"))
+            bridge.put_nowait(inbox_bridge.InboxMessage("newest"))
+            self.assertIs(await asyncio.wait_for(waiter, 5), batch)
+            self.assertEqual([m.content for m in bridge.drain_nowait()], ["newest"])
+            self.assertEqual(bridge.dropped_count, 2)
+
+        asyncio.run(run())
+
+    def test_inbox_overload_after_quota_uses_transient_backoff(self) -> None:
+        async def run():
+            driver = _HostDriver()
+            host, events = self._host(driver, write_status_file=True, inbox_retry_base_sec=30)
+
+            async def quota_failure():
+                driver.last_upstream_error = "429 quota"
+                raise RuntimeError("upstream failure")
+
+            driver.replies.extend([quota_failure, RuntimeError("503 overloaded")])
+            with self.assertRaisesRegex(RuntimeError, "upstream failure"):
+                await host.send_prompt("first turn")
+            self.assertEqual(host.status_snapshot()["stall"]["last_upstream_error"], "429 quota")
+            self.assertEqual(events[-1]["error_kind"], "rate_limit")
+
+            retry_notice = asyncio.Event()
+
+            def observe(event):
+                events.append(event)
+                if event["type"] == "system_log":
+                    retry_notice.set()
+
+            host._on_event = observe
+            bridge = host.inbox_bridge = inbox_bridge.InboxBridge(self.tmp / "unused.sock")
+            bridge.put_nowait(inbox_bridge.InboxMessage("pending task"))
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                await asyncio.wait_for(retry_notice.wait(), 5)
+                self.assertEqual(notify.turns_of(self.desk, os.getpid())["error"], "overloaded")
+                self.assertEqual(host.status_snapshot()["inbox_retry_paused"], "")
+                self.assertEqual(host._inbox_retry_delay, 30)
+                self.assertEqual(bridge.pending_count, 1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(run())
+
+    def test_turn_end_listener_failure_keeps_successful_inbox_delivery(self) -> None:
+        async def run():
+            driver = _HostDriver()
+            host, _ = self._host(driver, write_status_file=True)
+            bridge = host.inbox_bridge = inbox_bridge.InboxBridge(self.tmp / "unused.sock")
+            message = inbox_bridge.InboxMessage("pending task")
+            bridge.put_nowait(message)
+            observed = asyncio.get_running_loop().create_future()
+
+            def failing_listener(event):
+                if event["type"] == "turn_end":
+                    observed.set_result((notify.turns_of(self.desk, os.getpid()), host._inbox_retry_event.is_set()))
+                    raise RuntimeError("observer failed")
+
+            host._on_event = failing_listener
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                record, retry_triggered = await asyncio.wait_for(observed, 5)
+                self.assertTrue(bridge.empty())
+                self.assertEqual(driver.prompts, [(inbox_bridge.envelope(message), "hansa_untrusted")])
+                self.assertTrue(notify.turns_of(self.desk, os.getpid())["ok"])
+                self.assertTrue(record["ok"])
+                self.assertTrue(retry_triggered)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(run())
+
+    def test_inbox_rate_limit_pauses_until_trigger_and_success_wakes_backoff(self) -> None:
+        async def run(failure, recovery):
+            driver = _HostDriver([RuntimeError(failure)])
+            host, _ = self._host(driver, inbox_retry_base_sec=90.0)
+            notice = asyncio.get_running_loop().create_future()
+            delivered = asyncio.Event()
+
+            def observe(event):
+                if event["type"] == "system_log" and not notice.done():
+                    notice.set_result(event["text"])
+                if event["type"] == "turn_end" and event.get("result") and event["origin"] == "hansa_untrusted":
+                    delivered.set()
+
+            host._on_event = observe
+            bridge = host.inbox_bridge = inbox_bridge.InboxBridge(self.tmp / "unused.sock")
+            bridge.put_nowait(inbox_bridge.InboxMessage("pending task"))
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                log = await asyncio.wait_for(notice, 5)
+                self.assertEqual(bridge.pending_count, 1)
+                if failure == "quota":
+                    self.assertEqual(host.status_snapshot()["inbox_retry_paused"], "rate_limit")
+                    for word in ("preserved", "/login", "/reconnect"):
+                        self.assertIn(word, log)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(delivered.wait(), 1)
+                else:
+                    self.assertFalse(host.status_snapshot()["inbox_retry_paused"])
+                    self.assertEqual(host._inbox_retry_delay, 60.0)
+                if recovery == "trigger":
+                    host.trigger_inbox_retry()
+                else:
+                    await host.send_prompt("account has recovered")
+                await asyncio.wait_for(delivered.wait(), 5)
+                self.assertFalse(host.status_snapshot()["inbox_retry_paused"])
+                attempts = [p for p in driver.prompts if p[1] == "hansa_untrusted"]
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(attempts[0], attempts[1])
+                self.assertTrue(bridge.empty())
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        for failure, recovery in (("quota", "trigger"), ("capacity", "principal")):
+            with self.subTest(failure=failure):
+                asyncio.run(run(failure, recovery))
+
+    def test_inbox_transient_errors_back_off_then_deliver_automatically(self) -> None:
+        async def run():
+            driver = _HostDriver([RuntimeError("503"), RuntimeError("EOF")])
+            host, _ = self._host(driver, inbox_retry_base_sec=0.05)
+            attempts, delays = [], []
+            delivered = asyncio.Event()
+
+            def observe(event):
+                if event["type"] == "turn_start":
+                    attempts.append(asyncio.get_running_loop().time())
+                if event["type"] == "system_log":
+                    delays.append(host._inbox_retry_delay)
+                if event["type"] == "turn_end" and event.get("result"):
+                    delivered.set()
+
+            host._on_event = observe
+            host.inbox_bridge = inbox_bridge.InboxBridge(self.tmp / "unused.sock")
+            host.inbox_bridge.put_nowait(inbox_bridge.InboxMessage("pending task"))
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                await asyncio.wait_for(delivered.wait(), 5)
+                self.assertEqual(len(attempts), 3)
+                self.assertEqual(delays, [0.05, 0.1])
+                self.assertGreaterEqual(attempts[1] - attempts[0], 0.05)
+                self.assertGreaterEqual(attempts[2] - attempts[1], 0.1)
+                self.assertEqual(host._inbox_retry_delay, 0)
+                self.assertTrue(host.inbox_bridge.empty())
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(run())
+
+    def test_close_records_pending_inbox_without_overwriting_a_failed_turn(self) -> None:
+        from unittest import mock
+
+        async def run(failed):
+            started = asyncio.Event()
+
+            async def blocked():
+                started.set()
+                await asyncio.Future()
+
+            host, _ = self._host(_HostDriver([RuntimeError("429") if failed else blocked]), write_status_file=True)
+            host.driver.close = mock.AsyncMock()
+            host.inbox_bridge = inbox_bridge.InboxBridge(self.tmp / "unused.sock")
+            host.inbox_bridge.put_nowait(inbox_bridge.InboxMessage("pending"))
+            if failed:
+                with self.assertRaises(RuntimeError):
+                    await host.send_prompt("fails")
+            else:
+                host._inbox_task = asyncio.create_task(host._inbox_delivery_loop())
+                await asyncio.wait_for(started.wait(), 5)
+            before = notify.turns_of(self.desk, os.getpid())
+            await host.close()
+            closed = notify.turns_of(self.desk, os.getpid())
+            self.assertFalse(closed["ok"])
+            self.assertEqual(host.inbox_bridge.pending_count, 1)
+            if failed:
+                self.assertEqual(closed, before)
+            else:
+                self.assertEqual(closed["error"], "unknown")
+
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                asyncio.run(run(failed))
+
     def test_f09_a_lone_surrogate_never_stops_inbox_delivery(self) -> None:
         """A JSON frame with an escaped lone surrogate (\\ud800) is cleaned (replaced) at parse, coalesce and
         envelope time, and a valid notification after it is still delivered through the host's delivery loop."""
@@ -2490,6 +2772,19 @@ class ACPHostHardeningTest(DeskCase):
     def _driver(self, events=None):
         return session_driver.ACPProcessDriver(command=["agy"], cwd=self.tmp,
                                                on_event=(events.append if events is not None else None))
+
+    def test_driver_prompt_clears_prior_upstream_error_at_start(self) -> None:
+        drv = self._driver()
+        drv.session_id = "s-1"
+        drv.last_upstream_error = "429 quota"
+
+        class Conn:
+            async def prompt(conn, **kwargs):
+                self.assertEqual(drv.last_upstream_error, "")
+                return {"stopReason": "end_turn"}
+
+        drv._conn = Conn()
+        asyncio.run(drv.prompt("next turn"))
 
     def test_rt4_an_abandoned_prompt_sends_session_cancel(self) -> None:
         class Conn:
