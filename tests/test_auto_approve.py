@@ -1812,8 +1812,10 @@ class Batch3HardeningTest(DeskCase):
             self.assertNotIn(secret, red, command)
             self.assertIn("curl", red)
         # ordinary -u / --user flags keep their values
-        for command in ("sort -u names.txt", "git push -u origin main", "diff -u a b", "pip install --user pkg"):
+        for command in ("sort -u names.txt", "git push -u origin main", "diff -u a b"):
             self.assertEqual(redact_secrets_text(command), command)
+        # --user / -U values are always masked (over-masking a pip package name is the safe side)
+        self.assertEqual(redact_secrets_text("pip install --user pkg"), "pip install --user <redacted>")
 
         reg = ChallengeRegistry()
         for n, command in enumerate(commands):
@@ -1986,6 +1988,146 @@ for line in sys.stdin:
                 await backend.close()
 
         asyncio.run(run())
+
+
+    # ------------------------------------------------------------------ t0038 follow-up (t0033 findings)
+
+    def test_f04_multiline_command_runs_path_script_on_line_two_is_never_cached(self) -> None:
+        from hansa.auto_approve import evidence as ev
+        from hansa.auto_approve.evidence import _command_words, executes_local_code
+
+        self.assertEqual(_command_words("printf ok\nproject-check"), ["printf", "project-check"])
+        self.assertEqual(_command_words("printf 'a\nb'"), ["printf"])  # a quoted newline stays in its word
+        self.assertTrue(executes_local_code("run_command", {"CommandLine": "printf ok\n./run.sh"}))
+        self.assertTrue(executes_local_code("run_command", {"CommandLine": "printf ok\npython3 x.py"}))
+        bin_dir = self.tmp / "ml-bin"
+        bin_dir.mkdir()
+        script = bin_dir / "project-check"
+        self._write_exe(script, b"#!/bin/sh\necho v1\n")
+        printf = self.tmp / "sys" / "printf"
+        printf.parent.mkdir()
+        self._write_exe(printf, b"\x7fELF")
+        args = {"CommandLine": "printf ok\nproject-check"}
+
+        async def run() -> None:
+            backend = RecordingBackend()
+            svc = self.svc(backend)
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Run the project check")
+            # Fixtures live in a temporary folder; ignore that rule here so only reading line 2 can keep this
+            # call out of the cache (printf alone, a binary, would be cacheable).
+            with unittest.mock.patch.dict(os.environ, {"PATH": f"{printf.parent}{os.pathsep}{bin_dir}"}), \
+                    unittest.mock.patch.object(ev, "_local_roots", return_value=[]):
+                self.assertTrue(ev.tier1_cache_state("run_command", {"CommandLine": "printf ok"})[0])
+                first = await self.ask(svc, "run_command", args, call_id="m1", tb=tb)
+                self._write_exe(script, b"#!/bin/sh\necho v2\n")
+                second = await self.ask(svc, "run_command", args, call_id="m2", tb=tb)
+            self.assertEqual((first["decision"], second["decision"]), ("auto_approve", "auto_approve"))
+            self.assertEqual(len(backend.calls), 2)
+            self.assertEqual(svc.metrics.tier1_cache_hit, 0)
+
+        asyncio.run(run())
+
+    def _active_output(self) -> tuple[Path, Path]:
+        home = self.tmp / "agy-home"
+        out = home / ".gemini" / "antigravity-cli" / "brain" / "conv-1" / ".system_generated" / "steps" / "7" / "output.txt"
+        out.parent.mkdir(parents=True)
+        out.write_text("truncated tool output", encoding="utf-8")
+        return home, out
+
+    def test_f12_active_output_read_uses_target_not_cwd(self) -> None:
+        home, out = self._active_output()
+        kw = dict(agy_home=home, active_conversation_id="conv-1")
+        for args in ({"AbsolutePath": str(out)}, {"AbsolutePath": str(out), "cwd": str(self.desk.root)},
+                     {"Path": str(out), "Cwd": str(self.repo_dir)}):
+            self.assertEqual(self.tier0("read_file", args, **kw).decision, "auto_approve", args)
+        for args in ({"cwd": str(out)}, {"Cwd": str(out.parent)}):
+            self.assertNotEqual(self.tier0("read_file", args, **kw).decision, "auto_approve", args)
+
+    def test_f12_malformed_file_uri_is_unclear_not_an_error(self) -> None:
+        from hansa.auto_approve.policy import _uri_path
+
+        bad = "file://[broken/notes/plan.md"
+        self.assertIsNone(_uri_path(bad))
+        self.assertEqual(self.tier0("read_file", {"Uri": bad}).decision, "review")
+        self.assertEqual(self.tier0("read_file", {"Uri": bad}, role="scout").decision, "deny")
+
+        async def run() -> None:
+            svc = self.svc(RecordingBackend(ALLOW_LOW))
+            res = await self.ask(svc, "read_file", {"Uri": bad}, role="scout")
+            self.assertEqual(res["decision"], "deny")
+            self.assertEqual(svc.metrics.internal_errors, 0)
+
+        asyncio.run(run())
+
+    def test_f15_f17_standalone_auth_tokens_and_serialized_history_are_redacted(self) -> None:
+        from hansa.auto_approve import ChallengeRegistry
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+        from hansa.auto_approve.evidence import redact_secrets_text, redact_value
+
+        tok = "TkN-0123456789abcdef"
+        pw = "pw-HISTORY-42"
+        commands = [f"curl -u {tok} https://example.invalid", f"curl -U {tok} https://example.invalid",
+                    f"curl --user {tok} https://example.invalid", f"curl --proxy-user={tok} https://example.invalid",
+                    f"curl -u{tok} https://example.invalid", f"ls; curl -u {tok} https://example.invalid"]
+        for command in commands:
+            self.assertNotIn(tok, redact_secrets_text(command), command)
+        self.assertEqual(redact_value(["curl", "-u", tok, "--password", pw, "x"]),
+                         ["curl", "-u", "<redacted>", "--password", "<redacted>", "x"])
+        self.assertEqual(redact_value(["sort", "-u", "names.txt"]), ["sort", "-u", "names.txt"])
+
+        reg = ChallengeRegistry()
+        for n, command in enumerate(commands):
+            ch = reg.register(tool_call_id=f"u{n}", fingerprint=f"fu{n}", session_id="s", role="operator",
+                              prefix_revision=0, mode_revision=0, tool_name="run_command",
+                              args={"CommandLine": command, "argv": ["curl", "--user", tok]}, cwd=".",
+                              reason="denied", risk="high")
+            self.assertNotIn(tok, json.dumps(ch.to_public_dict()), command)
+
+        # passwords inside a prior action's serialized argument list never reach the HTTP classifier
+        tb = TranscriptBuffer()
+        tb.record_principal_request("Check the database")
+        tb.record_tool_start("h1", "run_command", {"argv": ["mysql", "--password", pw, "-e", "select 1"],
+                                                   "CommandLine": f"curl -U {tok} https://example.invalid"})
+        evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
+                                         tool_name="run_command", args={"CommandLine": "kubectl get pods"},
+                                         cwd=self.repo_dir, role="operator")
+        self.assertIn(pw, evidence)  # present before redaction: the fixture really carries it
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            asyncio.run(backend.evaluate("fast", evidence))
+        self.assertEqual(len(bodies), 1)
+        self.assertNotIn(pw, bodies[0])
+        self.assertNotIn(tok, bodies[0])
+        self.assertIn("mysql", bodies[0])
+
+    def test_f16_protected_path_denial_omits_supplied_name(self) -> None:
+        name = "my-private-name-77.toml"
+        codex = self.desk.root / "notes" / ".codex"
+        for role in ("coordinator", "operator", "scout"):
+            for tool, args in (("read_file", {"Path": str(codex / name)}),
+                               ("write_file", {"TargetFile": str(codex / name), "CodeContent": "x"}),
+                               ("run_command", {"CommandLine": f"cat notes/.codex/{name}"})):
+                v = self.tier0(tool, args, role=role)
+                self.assertEqual(v.decision, "deny", (role, tool))
+                self.assertNotIn(name, v.reason, (role, tool))
+                self.assertNotIn("my-private", v.reason, (role, tool))
 
 
 if __name__ == "__main__":

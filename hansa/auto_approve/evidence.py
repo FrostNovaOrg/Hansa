@@ -69,21 +69,51 @@ _AUTH_HEADER_RE = re.compile(
     r"(?:(basic|bearer|token|digest|negotiate|ntlm|aws4-hmac-sha256)\s+)?"
     r"([^\s\"'\\][^\"'\\\r\n]*)"
 )
-# CLI auth options whose value is `user:password` (curl/wget/httpie style): -u, -U, --user, --proxy-user, with the
-# value after a space, after `=`, or stuck to a short option (-uuser:pass).
+# CLI auth options (curl/wget/httpie style): -u, -U, --user, --proxy-user, --http-user, --proxy-auth, with the value
+# after a space, after `=`, or stuck to a short option (-uuser:pass). Their value is a credential (`user:password`
+# or a standalone token) and is redacted, except `-u` given to a program whose -u means something else (sort -u,
+# git push -u, diff -u, ...) with a value holding no colon.
 _CLI_AUTH_RE = re.compile(
     r"(?<![\w-])(-[uU]|--user|--proxy-user|--http-user|--proxy-auth)(=|\s+|(?=[^\s=-]))"
     r"(\"[^\"]*\"|'[^']*'|[^\s'\"&;|]+)"
 )
 CLI_AUTH_OPTIONS = frozenset({"-u", "-U", "--user", "--proxy-user", "--http-user", "--proxy-auth"})
+# Programs whose `-u` is not a credential option (its value is kept unless it holds a colon).
+NON_AUTH_U_PROGRAMS = frozenset({
+    "diff", "sort", "git", "python", "pytest", "ls", "cp", "mv", "tar", "uniq", "tee", "ln", "chmod", "date",
+    "uname", "id", "env", "make", "ruff", "rg", "grep", "set", "sh", "bash", "zsh", "cat", "head", "tail", "touch",
+})
+# A flag whose separate next argv element is a secret (`--password VALUE`, `--token VALUE`, ...).
+_SECRET_FLAG_WORD_RE = re.compile(
+    r"(?i)^--?[A-Za-z0-9-]*(?:token|secret|passw(?:or)?d|passphrase|api-?key|apikey|credential|auth)[A-Za-z0-9-]*$"
+)
 REDACTED = "<redacted>"
 
 
-def _redact_cli_auth(m: re.Match[str]) -> str:
-    value = m.group(3)
-    if ":" not in value:  # `-u` is also sort/diff/git's flag: only a `user:secret` value is a credential
+def _segment_program(text: str, pos: int) -> str:
+    """The program name of the shell command segment of `text` that holds position `pos`."""
+    start = max(text.rfind(c, 0, pos) for c in ";|&\n(`") + 1
+    for word in text[start:pos].split():
+        word = word.strip("\"'")
+        if "=" in word and not word.startswith("-"):
+            continue  # NAME=value prefix
+        return _program_name(word) if word else ""
+    return ""
+
+
+def _auth_value_is_secret(option: str, value: str, program: str) -> bool:
+    if option != "-u":
+        return True
+    return ":" in value or program not in NON_AUTH_U_PROGRAMS
+
+
+def _redact_cli_auth_in(text: str) -> str:
+    def sub(m: re.Match[str]) -> str:
+        if _auth_value_is_secret(m.group(1), m.group(3), _segment_program(text, m.start())):
+            return f"{m.group(1)}{m.group(2)}{REDACTED}"
         return m.group(0)
-    return f"{m.group(1)}{m.group(2)}{REDACTED}"
+
+    return _CLI_AUTH_RE.sub(sub, text)
 
 
 def _redact_auth_header(m: re.Match[str]) -> str:
@@ -100,7 +130,7 @@ def redact_secrets_text(text: str) -> str:
     out = redact_text(str(text))
     out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", out)
     out = _AUTH_HEADER_RE.sub(_redact_auth_header, out)
-    out = _CLI_AUTH_RE.sub(_redact_cli_auth, out)
+    out = _redact_cli_auth_in(out)
     out = _ENV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
     out = _FLAG_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
     return out
@@ -121,16 +151,33 @@ def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> 
                 out[key] = redact_value(v, max_str=max_str, _depth=_depth + 1)
         return out
     if isinstance(value, (list, tuple)):
+        # An argv list (["curl", "-u", "user:secret", ...]): the element after an auth option or a secret flag.
+        program = _program_name(value[0]) if value and isinstance(value[0], str) else ""
         items: list[Any] = []
         prev: Any = None
         for v in value:
-            if isinstance(prev, str) and prev in CLI_AUTH_OPTIONS and isinstance(v, str) and ":" in v:
-                items.append(REDACTED)  # an argv list: ["curl", "-u", "user:secret", ...]
+            if isinstance(prev, str) and isinstance(v, str) and v and (
+                (prev in CLI_AUTH_OPTIONS and _auth_value_is_secret(prev, v, program))
+                or _SECRET_FLAG_WORD_RE.match(prev)
+            ):
+                items.append(REDACTED)
             else:
                 items.append(redact_value(v, max_str=max_str, _depth=_depth + 1))
             prev = v
         return items
     if isinstance(value, str):
+        stripped = value.strip()
+        if stripped[:1] in ("{", "[") and stripped[-1:] in ("}", "]"):
+            # A JSON-encoded structure (e.g. a prior action's serialized arguments): redact it as a structure.
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                red = json.dumps(redact_value(parsed, _depth=_depth + 1), ensure_ascii=False)
+                if max_str is not None and len(red) > max_str:
+                    red = red[: max(0, max_str - 1)] + "…"
+                return red
         red = redact_secrets_text(value)
         if max_str is not None and len(red) > max_str:
             red = red[: max(0, max_str - 1)] + "…"
@@ -190,13 +237,27 @@ def _command_texts(args: dict[str, Any]) -> list[str]:
     return out
 
 
+_SHELL_OPERATOR_CHARS = "();<>|&\n"
+
+
+def _shell_lex_words(text: str) -> list[str]:
+    """A shell command line's words, with operators as words of their own. An unquoted newline separates commands
+    like `;` (it is an operator here, never plain whitespace); a newline inside quotes stays in its word.
+    Raises ValueError when the line cannot be parsed."""
+    import shlex
+
+    lex = shlex.shlex(text, posix=True, punctuation_chars=_SHELL_OPERATOR_CHARS)
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
 def executes_local_code(tool_name: str, args: dict[str, Any]) -> bool:
     """Whether a shell tool call runs a local script, an interpreter, inline code or a package/build runner.
 
     Conservative by design (any doubt is True): an unparseable command, command substitution, a program named by a
     path (`./run.sh`, `scripts/x`), or any word naming an interpreter/runner/wrapper anywhere in the command."""
-    import shlex
-
     if (tool_name or "").lower() not in _CMD_TOOLS:
         return False
     texts = _command_texts(args if isinstance(args, dict) else {})
@@ -205,16 +266,13 @@ def executes_local_code(tool_name: str, args: dict[str, Any]) -> bool:
     for text in texts:
         if any(c in text for c in ("`", "$(", "<(", ">(")):
             return True
-        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
-        lex.whitespace_split = True
-        lex.commenters = ""
         try:
-            words = list(lex)
+            words = _shell_lex_words(text)
         except ValueError:
             return True
         at_command = True
         for w in words:
-            if w and all(c in "();<>|&\n" for c in w):
+            if w and all(c in _SHELL_OPERATOR_CHARS for c in w):
                 at_command = True
                 continue
             if at_command and "=" in w and not w.startswith(("=", "-")) and "/" not in w.split("=", 1)[0]:
@@ -230,19 +288,14 @@ def executes_local_code(tool_name: str, args: dict[str, Any]) -> bool:
 def _command_words(text: str) -> list[str] | None:
     """The words in command position of a shell command line (after operators and NAME=value prefixes);
     None when it cannot be parsed."""
-    import shlex
-
-    lex = shlex.shlex(text, posix=True, punctuation_chars=True)
-    lex.whitespace_split = True
-    lex.commenters = ""
     try:
-        words = list(lex)
+        words = _shell_lex_words(text)
     except ValueError:
         return None
     out: list[str] = []
     at_command = True
     for w in words:
-        if w and all(c in "();<>|&\n" for c in w):
+        if w and all(c in _SHELL_OPERATOR_CHARS for c in w):
             at_command = True
             continue
         if at_command and "=" in w and not w.startswith(("=", "-")) and "/" not in w.split("=", 1)[0]:

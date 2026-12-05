@@ -105,6 +105,8 @@ PROTECTED_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
+PROTECTED_PATH_LABEL = "a protected path (agent, hook, settings, git metadata, desk state or secret)"
+
 PROTECTED_ARG_RE = re.compile(
     r"(?:\.agents[/\\]|\.claude[/\\]|\.gemini[/\\]|\.hansa[/\\]|\.codex[/\\]|secrets[/\\]|"
     r"\.git[/\\]+(?:(?:worktrees|modules)[/\\]+[^/\\\s]+[/\\]+)?(?:hooks|config(?:\.[\w.-]*)?)(?![\w.-])|"
@@ -240,7 +242,10 @@ def _uri_path(raw: str) -> str | None:
         return None
     from urllib.parse import unquote, urlsplit
 
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return None  # a malformed URI is never a usable path (the call is then unclear: fail-closed)
     if parts.netloc not in ("", "localhost"):
         return None
     path = unquote(parts.path)
@@ -492,7 +497,7 @@ def _is_protected_path(
     for candidate in _resolve_chain(raw_path, cwd):
         s = str(candidate)
         if check_names and PROTECTED_PATH_RE.search(s):
-            return f"protected path ({candidate.name or s})"
+            return PROTECTED_PATH_LABEL  # a fixed label: never the supplied file name or path
         real_c = _real(s)
         for label, root in roots:
             if _real_under(s, root) or _real_under(real_c, root):
@@ -1135,8 +1140,12 @@ def _active_output_read(
 ) -> bool:
     if tool_name not in ACTIVE_OUTPUT_READ_TOOLS or not agy_home or not active_conversation_id:
         return False
-    paths = _extract_paths_from_args(tool_name, args)
-    return bool(paths) and all(
+    # Only the TARGET path counts: a `cwd` argument is never the file read (cwd-only calls get no carve-out), and an
+    # ordinary `cwd` next to an exact target does not spoil it. Anything unclear gets no carve-out.
+    paths, unclear = _path_args(tool_name, args, include_cwd=False)
+    if unclear or not paths:
+        return False
+    return all(
         active_output_path_ok(p, cwd=cwd, agy_home=agy_home, active_conversation_id=active_conversation_id)
         for p in paths
     )
