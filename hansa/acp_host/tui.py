@@ -289,10 +289,11 @@ async def reconnect_while_held(host: Any, held: Any, *, try_resume: bool = True)
     return {"ok": False, "error": "this coordinator cannot reconnect"}
 
 
-def after_turns_released(host: Any) -> None:
-    """Once a /login's hold on turns is released: record the coordinator as no longer busy and wake inbox delivery,
-    so a notification waiting behind the login goes out at once."""
-    for name in ("_write_status_file", "trigger_inbox_retry"):
+def after_turns_released(host: Any, *, wake_inbox: bool = False) -> None:
+    """Once a /login's hold on turns is released: record the coordinator as no longer busy and, only when wake_inbox
+    (the login and its reconnect succeeded), wake inbox delivery so a notification waiting behind the login goes
+    out on the new account. A failed login leaves a quota/auth/billing pause on the old account as it is."""
+    for name in ("_write_status_file", *(("trigger_inbox_retry",) if wake_inbox else ())):
         fn = getattr(host, name, None)
         if callable(fn):
             try:
@@ -676,7 +677,7 @@ async def run_plain_cli(
                     write_line("[login] Signed in; reloading the agy acp processes …")
                     res = await reconnect_while_held(host, held, try_resume=True)
         finally:
-            after_turns_released(host)
+            after_turns_released(host, wake_inbox=bool(res and res.get("ok")))
         if code is None:
             return
         if code != 0:

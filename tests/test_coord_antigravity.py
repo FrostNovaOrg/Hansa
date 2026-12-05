@@ -2771,9 +2771,228 @@ class AntigravityReconnectTest(DeskCase):
         # once released: the status says idle again and inbox delivery is woken, both outside the lock
         self.assertEqual(record["after_release"], [("status", False), ("inbox", False)])
         self.assertIn("All 3 agy acp process groups reloaded", text)
-        text, record = self._plain_tty_login(1, held=True)
-        self.assertEqual(record["reconnects"], [])
-        self.assertEqual(record["after_release"], [("status", False), ("inbox", False)])
+        # t0116.1: a failed login records idle but never wakes a paused inbox
+        for code in (1, None):
+            with self.subTest(exit_code=code):
+                text, record = self._plain_tty_login(code, held=True)
+                self.assertEqual(record["reconnects"], [])
+                self.assertEqual(record["after_release"], [("status", False)])
+
+    def test_t0116_after_turns_released_wakes_the_inbox_only_when_asked(self) -> None:
+        from hansa.acp_host import tui
+
+        calls: list = []
+
+        class Host:
+            def _write_status_file(self):
+                calls.append("status")
+
+            def trigger_inbox_retry(self):
+                calls.append("inbox")
+
+        tui.after_turns_released(Host())
+        self.assertEqual(calls, ["status"])
+        calls.clear()
+        tui.after_turns_released(Host(), wake_inbox=True)
+        self.assertEqual(calls, ["status", "inbox"])
+        tui.after_turns_released(object(), wake_inbox=True)  # a host without either: nothing breaks
+
+    def test_t0116_a_failed_login_keeps_a_quota_paused_inbox_paused_and_a_good_one_delivers_on_b(self) -> None:
+        """An inbox notification failed on account A with a quota error (delivery paused: rate_limit). /login
+        exiting 3 leaves the pause and never retries on A; a later /login that exits 0 reconnects and delivers it
+        on B. The real host (turn lock, inbox delivery loop, reconnect) behind the real pi-tui bridge loop."""
+        import asyncio
+
+        from hansa.acp_host import runtime, ui_bridge
+        from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage
+
+        order: list = []
+        frames: list = []
+        state: dict = {}
+        drivers: dict = {}
+        codes = iter([3, 0])
+
+        class Driver(_ReconnectDriver):
+            config_options: list = []
+            turn_origin = "principal"
+
+            def __init__(self, name, **kw):
+                super().__init__(**kw)
+                self.name = name
+
+            async def start(self):
+                order.append(("start", self.name))
+                await super().start()
+
+            async def prompt(self, text, *, origin="principal", **kw):
+                order.append(("prompt", self.name, origin))
+                if self.name == "A" and origin == "hansa_untrusted":
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+                return {"text": "done", "usage": {}}
+
+            async def close(self, **kw):
+                order.append(("close", self.name))
+                await super().close(**kw)
+
+        class Host(runtime.AntigravityCoordinatorHost):
+            def __init__(self, desk, **kw):
+                kw.pop("enable_keepalive", None)
+                super().__init__(desk, enable_keepalive=False, write_status_file=False,
+                                 enable_notify_follower=False, inbox_retry_base_sec=0.05, **kw)
+                self.policy = {**self.policy, "memory": {"enabled": False}}
+                state["host"] = self
+
+            async def start(self):
+                self.agy_bin = "/opt/agy"
+                self.env = {"HOME": "/account/a", "HANSA_HOOK_RPC_SOCKET": "/run/h.sock"}
+                a = Driver("A")
+                a.session_id, a.is_running = SID_OLD, True
+                drivers["A"], drivers["B"] = a, Driver("B")
+                rec = _ResetRecorder()
+                rec.active_runs = {}
+                self.classifier_backend = self.helper_broker = rec
+                self.driver = a
+                self._create_coordinator_driver = lambda: drivers["B"]
+                self.inbox_bridge = InboxBridge(self.desk.state_dir / "unused-inbox.sock")  # never bound here
+                self.inbox_bridge.put_nowait(InboxMessage(content="[hansa] desk: t0001 done"))
+                self._inbox_task = asyncio.create_task(self._inbox_delivery_loop())
+                return self.status_snapshot()
+
+            async def close(self):
+                self._closed = True
+                if self._inbox_task is not None:
+                    self._inbox_task.cancel()
+                    try:
+                        await self._inbox_task
+                    except BaseException:
+                        pass
+
+        class FakeBridge:
+            def __init__(self, path, *, on_client_message, token):
+                state["on_client"] = on_client_message
+
+            async def start(self):
+                return None
+
+            async def wait_connected(self, timeout=5.0):
+                return True
+
+            async def send(self, payload):
+                frames.append(payload)
+                kind = payload.get("type")
+                if kind == "suspend_tty":
+                    asyncio.get_running_loop().call_soon(
+                        lambda: asyncio.ensure_future(state["on_client"]({"type": "tty_suspended"})))
+                if kind == "shutdown":
+                    state["proc"].done.set()
+
+            async def close(self):
+                return None
+
+        class FakeProc:
+            def __init__(self):
+                self.done = asyncio.Event()
+                self.returncode = None
+
+            async def wait(self):
+                await self.done.wait()
+                self.returncode = 0
+                return 0
+
+        async def fake_exec(*args, **kw):
+            state["proc"] = FakeProc()
+            return state["proc"]
+
+        async def login_runner(cmd, *, env, cwd):
+            code = next(codes)
+            order.append(("login", code))
+            return code
+
+        def inbox_prompts(name):
+            return [o for o in order if o == ("prompt", name, "hansa_untrusted")]
+
+        async def wait_for(pred, what):
+            for _ in range(2000):
+                if pred():
+                    return
+                await asyncio.sleep(0.005)
+            self.fail(f"timed out waiting for {what}; order {order}")
+
+        async def run():
+            task = asyncio.create_task(ui_bridge._run_pi_tui_async(
+                self.desk, is_tty=lambda: True, login_runner=login_runner))
+            await wait_for(lambda: "host" in state and state["host"]._inbox_retry_paused_reason == "rate_limit",
+                           "the quota pause")
+            host = state["host"]
+            self.assertEqual(len(inbox_prompts("A")), 1)
+            self.assertEqual(host.inbox_bridge.pending_count, 1)  # preserved
+            await (await state["on_client"]({"type": "slash", "line": "/login"}))  # exits 3
+            await asyncio.sleep(0.3)  # time for any wrongly woken retry to reach A
+            state["after_failed"] = (host._inbox_retry_paused_reason, len(inbox_prompts("A")),
+                                     host.inbox_bridge.pending_count, host.driver.name)
+            await (await state["on_client"]({"type": "slash", "line": "/login"}))  # exits 0: reconnect to B
+            await wait_for(lambda: inbox_prompts("B") and host.inbox_bridge.empty(), "delivery on B")
+            state["after_ok"] = (host._inbox_retry_paused_reason, len(inbox_prompts("A")), host.driver.name)
+            await state["on_client"]({"type": "quit"})
+            return await asyncio.wait_for(task, timeout=20)
+
+        with mock.patch.object(ui_bridge, "UIBridgeServer", FakeBridge), \
+                mock.patch.object(ui_bridge, "AntigravityCoordinatorHost", Host), \
+                mock.patch.object(ui_bridge.shutil, "which", lambda name: "/usr/bin/node"), \
+                mock.patch.object(ui_bridge.asyncio, "create_subprocess_exec", fake_exec), \
+                mock.patch.dict(os.environ, {"HOME": str(self.tmp / "account-b")}):
+            self.assertEqual(asyncio.run(run()), 0)
+        self.assertEqual(state["after_failed"], ("rate_limit", 1, 1, "A"), order)  # still paused, not retried on A
+        self.assertEqual(state["after_ok"], ("", 1, "B"), order)
+        self.assertEqual(len(inbox_prompts("B")), 1)
+        steps = [o for o in order if o[0] in ("login", "close", "start") or o[2] == "hansa_untrusted"]
+        self.assertEqual(steps, [("prompt", "A", "hansa_untrusted"), ("login", 3), ("login", 0), ("close", "A"),
+                                 ("start", "B"), ("prompt", "B", "hansa_untrusted")], order)
+        errors = [f.get("text", "") for f in frames if f.get("type") == "system_log" and f.get("level") == "error"]
+        self.assertTrue(any("退出码 3" in t for t in errors), errors)
+
+    def test_t0116_explain_resolves_an_unset_program_as_the_coordinator_does(self) -> None:
+        import shlex
+        import stat
+
+        from hansa import views
+
+        tools = self.tmp / "tools outside path"
+        tools.mkdir()
+        agy = tools / "agy-custom"
+        agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        agy.chmod(agy.stat().st_mode | stat.S_IXUSR)
+        ag_home = self.tmp / "agy home"
+        (ag_home / ".gemini").mkdir(parents=True)
+        signed_in = self.tmp / "signed-in"
+        (signed_in / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        p = {"kind": "antigravity", "antigravity_home": str(ag_home), "antigravity_path": ""}
+        empty_path = str(self.tmp / "no-agy-here")
+        with mock.patch.dict(os.environ, {"HOME": str(signed_in), "HANSA_ANTIGRAVITY_BIN": str(agy),
+                                          "PATH": empty_path}):
+            line = views.coordinator_login_line(self.desk, p)
+        self.assertIn(f"{shlex.quote(str(agy))} acp --login", line)
+        self.assertNotIn(" agy acp --login", line)
+        # nothing found anywhere (the resolver also looks in well-known install dirs, so make it fail):
+        # the variable's value as written, else bare agy
+        from hansa import coord_antigravity
+
+        def not_found(*a, **kw):
+            raise RuntimeError("agy CLI not found")
+
+        with mock.patch.object(coord_antigravity, "resolve_antigravity_bin", not_found), \
+                mock.patch.dict(os.environ, {"HOME": str(signed_in), "HANSA_ANTIGRAVITY_BIN": str(self.tmp / "gone")}):
+            self.assertIn(f"{shlex.quote(str(self.tmp / 'gone'))} acp --login", views.coordinator_login_line(self.desk, p))
+        env = {k: v for k, v in os.environ.items() if k != "HANSA_ANTIGRAVITY_BIN"}
+        with mock.patch.object(coord_antigravity, "resolve_antigravity_bin", not_found), \
+                mock.patch.dict(os.environ, {**env, "HOME": str(signed_in)}, clear=True):
+            self.assertIn("`HOME=", views.coordinator_login_line(self.desk, p))
+            self.assertTrue(views.coordinator_login_line(self.desk, p).endswith(" agy acp --login`)"))
+        # a configured path stays as written even when it does not exist
+        configured = {**p, "antigravity_path": "/opt/not there/agy"}
+        with mock.patch.dict(os.environ, {"HOME": str(signed_in), "HANSA_ANTIGRAVITY_BIN": str(agy)}):
+            self.assertIn(f"{shlex.quote('/opt/not there/agy')} acp --login",
+                          views.coordinator_login_line(self.desk, configured))
 
     def test_plain_cli_login_that_fails_keeps_the_session(self) -> None:
         for exit_code, said in ((1, "exited with code 1; the current session is unchanged"),

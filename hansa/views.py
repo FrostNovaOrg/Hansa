@@ -2770,7 +2770,15 @@ def coordinator_login_line(desk: Desk, p: dict) -> str:
     worker_home = str(p.get("antigravity_home") or "")
     if not home or (worker_home and os.path.normpath(home) == os.path.normpath(worker_home)):
         return ""
-    cmd = f"HOME={shlex.quote(home)} {shlex.quote(str(p.get('antigravity_path') or 'agy'))} acp --login"
+    program = str(p.get("antigravity_path") or "")  # a configured path is shown as written, found or not
+    if not program:
+        try:
+            from .coord_antigravity import resolve_antigravity_bin
+
+            program = resolve_antigravity_bin(p)  # as the coordinator finds it: HANSA_ANTIGRAVITY_BIN, then PATH
+        except Exception:  # noqa: BLE001 - not found: name what the coordinator would look for
+            program = os.environ.get("HANSA_ANTIGRAVITY_BIN") or "agy"
+    cmd = f"HOME={shlex.quote(home)} {shlex.quote(program)} acp --login"
     return f"  coordinator login: in-TUI /login (uses HOME={shlex.quote(home)}, or /reconnect after `{cmd}`)"
 
 

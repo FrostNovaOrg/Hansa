@@ -547,7 +547,7 @@ async def _run_pi_tui_async(
                     await bridge.send({"type": "system_log", "text": "登录成功，正在重新连接协调席、分类器和助手进程…"})
                     res = await reconnect_while_held(host, held, try_resume=True)
         finally:
-            after_turns_released(host)
+            after_turns_released(host, wake_inbox=bool(res and res.get("ok")))
             await bridge.send(_status_payload())  # busy again false once the hold is released
         if failure:
             await bridge.send({"type": "system_log", "level": "error", "text": failure})
