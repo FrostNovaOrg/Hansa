@@ -37,6 +37,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -1307,14 +1308,45 @@ def _resumed():
     return st if isinstance(st, dict) and isinstance(st.get("pos"), int) else None
 
 
-def _antigravity_status_row(desk: Desk, pid: int):
-    """Read live status for an Antigravity ACP coordinator from .hansa/coordinator-status.json
-    instead of invoking `claude agents --json`."""
-    st = read_json(desk.state_dir / "coordinator-status.json", None)
-    if not isinstance(st, dict) or st.get("pid") != pid:
+def live_antigravity_status(desk: Desk, pid: int | None = None, start: str = "") -> dict | None:
+    """Read a fresh ACP snapshot for both the follower and the web page."""
+    try:
+        st = read_json(desk.state_dir / "coordinator-status.json")
+        if not isinstance(st, dict):
+            return None
+        updated = st.get("updated_at")
+        if type(updated) not in (int, float) or not math.isfinite(updated) or not 0 <= time.time() - updated <= 120:
+            return None
+    except (OSError, ValueError, OverflowError, RecursionError):
         return None
-    pending = int(st.get("pending_permissions") or 0)
-    status = "waiting" if pending > 0 else ("busy" if st.get("busy") else "idle")
+    recorded_pid = st.get("pid")
+    if type(recorded_pid) is not int or recorded_pid <= 0 or (pid is not None and recorded_pid != pid):
+        return None
+    try:
+        if pid is None:
+            from . import up
+
+            rec = up.read_coordinator(desk)
+            session = rec.get("session")
+            if (rec.get("coordinator_kind") == "antigravity" and isinstance(session, dict)
+                    and session.get("pid") == recorded_pid):
+                start = session.get("start") or ""
+        snapshot_start = st.get("pid_start") or st.get("start") or ""
+        if not isinstance(snapshot_start, str) or not isinstance(start, str):
+            return None
+        if snapshot_start and start and snapshot_start != start:
+            return None
+        return st if alive(recorded_pid, snapshot_start or start) else None
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _antigravity_status_row(desk: Desk, pid: int, start: str = ""):
+    st = live_antigravity_status(desk, pid, start)
+    if st is None:
+        return None
+    pending = st.get("pending_permissions")
+    status = "waiting" if type(pending) is int and pending > 0 else ("busy" if st.get("busy") else "idle")
     provider = str(st.get("provider") or "antigravity").strip()
     model = str(st.get("model") or "").strip()
     label = f"{provider}:{model}" if model else provider
@@ -1353,7 +1385,7 @@ def follow(desk: Desk, key: str, sess: dict, sock: str, nonce: str, name: str = 
     me = {"key": key, "session": sess, "socket": sock, "name": was.get("name") or name, "follower": me_proc,
           "uid": os.getuid(), "user": account.name_of(os.getuid()), "since": was.get("since") or now(),
           "last_post": was.get("last_post"), "coordinator": {}}  # coordinator: what hansa status shows of Watch
-    ag_look = (lambda: _antigravity_status_row(desk, sess["pid"])) if is_antigravity else None
+    ag_look = (lambda: _antigravity_status_row(desk, sess["pid"], sess.get("start") or "")) if is_antigravity else None
     watch = Watch(sess["pid"], was.get("watch"), look=ag_look)
     turns, turn_rec, zh = Turns(was.get("turns")), None, False  # the record of how its turns end, as last read
     minutes, minutes_at = {}, 0.0  # what it watches for, as the desk last said (alert.session_minutes)

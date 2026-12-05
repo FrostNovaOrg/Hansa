@@ -15172,6 +15172,8 @@ class OnlyUnsandboxedTest(unittest.TestCase):
 class WorkflowTest(unittest.TestCase):
     """The CI contract, alongside the suite's selection and runner tests; no YAML dependency needed."""
 
+    ACP_SUITES = ("tests.test_acp_host", "tests.test_helper_broker", "tests.test_antigravity_e2e")
+
     def setUp(self):
         self.workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/tests.yml").read_text()
         self.jobs = re.findall(r"(?ms)^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)",
@@ -15202,21 +15204,20 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(imports, [])
 
     def test_installed_tools_have_exact_versions_and_an_explicit_node(self):
-        for name, job in self.jobs:
-            with self.subTest(job=name):
-                self.assertRegex(job, r"uses: actions/setup-node@[0-9a-f]{40}")
-                node = re.search(r'node-version: "(\d+\.\d+\.\d+)"', job)
-                self.assertIsNotNone(node)
-                self.assertGreaterEqual(tuple(map(int, node[1].split("."))), (22, 12, 0))
-                installs = re.findall(r"npm install -g (.+)", job)
-                self.assertTrue(installs)
-                for package in " ".join(installs).split():
-                    self.assertRegex(package, r"^@anthropic-ai/[\w-]+@\d+\.\d+\.\d+$")
+        job = dict(self.jobs)["test"]
+        self.assertRegex(job, r"uses: actions/setup-node@[0-9a-f]{40}")
+        node = re.search(r'node-version: "(\d+\.\d+\.\d+)"', job)
+        self.assertIsNotNone(node)
+        self.assertGreaterEqual(tuple(map(int, node[1].split("."))), (22, 12, 0))
+        installs = re.findall(r"npm install -g (.+)", job)
+        self.assertTrue(installs)
+        for package in " ".join(installs).split():
+            self.assertRegex(package, r"^@anthropic-ai/[\w-]+@\d+\.\d+\.\d+$")
         self.assertRegex(self.workflow, r"@anthropic-ai/sandbox-runtime@\d+\.\d+\.\d+")
 
     def test_push_and_manual_run_all_suites_on_ubuntu_and_macos_and_prs_on_ubuntu_only(self):
         jobs = dict(self.jobs)
-        self.assertEqual(set(jobs), {"test"})
+        self.assertEqual(set(jobs), {"test", "antigravity_acp"})
         self.assertRegex(self.workflow, r"(?m)^on:\n  push:\n    branches: \[main\]\n"
                                        r"  pull_request:\n  workflow_dispatch:\n")
         self.assertNotRegex(jobs["test"], r"(?m)^    if:")
@@ -15235,9 +15236,24 @@ class WorkflowTest(unittest.TestCase):
         self.assertRegex(jobs["test"], r"- name: Install srt, the sandbox runtime \(macOS\)\n"
                                       r"        if: runner.os == 'macOS'\n"
                                       r"        run: npm install -g @anthropic-ai/sandbox-runtime@")
-        for name, job in self.jobs:
-            with self.subTest(job=name):
-                self.assertIn("npm install -g @anthropic-ai/claude-code@", job)  # the claude tests.test_mod runs
+        self.assertIn("npm install -g @anthropic-ai/claude-code@", jobs["test"])  # tests.test_mod runs Claude
+
+    def test_acp_suites_run_in_their_own_job(self):
+        jobs = dict(self.jobs)
+        job = jobs["antigravity_acp"]
+        python = re.search(r'python-version: "(\d+)\.(\d+)"', job)
+        self.assertIsNotNone(python)
+        self.assertGreaterEqual(tuple(map(int, python.groups())), (3, 12))
+        self.assertIn("python3 -m pip install -r requirements-antigravity.txt", job)
+        self.assertNotIn("requirements-antigravity.txt", jobs["test"])
+        steps = re.findall(r"run: python3 -m unittest (.+)", job)
+        self.assertEqual(steps, [" ".join(self.ACP_SUITES)])
+
+    def core_test_modules(self, root, files):
+        for path in files:
+            name = ".".join(path.relative_to(root).with_suffix("").parts)
+            if name not in self.ACP_SUITES:
+                yield importlib.import_module(name)
 
     def test_ci_runs_the_suites_a_run_of_the_runner_with_no_names_runs(self):
         from tests import run_parallel
@@ -15268,8 +15284,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(root / "tests/bench/test_11.py", files)
         self.assertIn(root / "contrib/projectmap/tests/test_projectmap.py", files)
         missing = []
-        for path in files:
-            module = importlib.import_module(".".join(path.relative_to(root).with_suffix("").parts))
+        for module in self.core_test_modules(root, files):
             for name, case in vars(module).items():
                 if (isinstance(case, type) and issubclass(case, unittest.TestCase) and case.__module__ ==
                         module.__name__ and unittest.TestLoader().getTestCaseNames(case) and
@@ -15292,7 +15307,7 @@ class WorkflowTest(unittest.TestCase):
         files = (sorted(root.glob("tests/**/test_*.py")) + sorted(root.glob("contrib/codex/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/antigravity/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/projectmap/tests/**/test_*.py")))
-        modules = [importlib.import_module(".".join(p.relative_to(root).with_suffix("").parts)) for p in files]
+        modules = list(self.core_test_modules(root, files))
         self.assertIn("tests.test_changelog", [m.__name__ for m in modules])
         self.assertEqual(lacking(modules), [])
         without = types.ModuleType("tests.test_without")
@@ -18954,10 +18969,7 @@ from tests.test_page import PageChineseWordsTest  # noqa: E402 - the page's Chin
 from tests.test_antigravity_page import AntigravityPageTest  # noqa: E402 - kind antigravity on the page and in messages
 from tests.test_project_memory import VendoredMemoryTest  # noqa: E402 - vendored project-memory with readonly/untrusted guards
 from tests.test_coord_antigravity import CoordAntigravityTest  # noqa: E402 - Antigravity ACP coordinator desk prep and policy
-from tests.test_acp_host import ACPHostCoreTest  # noqa: E402 - Python ACP Host core (hook_shim, hook_rpc, inbox, lifecycle, driver)
-from tests.test_auto_approve import AutoApproveDeterministicTest  # noqa: E402 - three-tier auto-approval deterministic & mock tests
-from tests.test_helper_broker import HelperBrokerTest  # noqa: E402 - pseudo-subagent HelperBroker and helper_mcp
-from tests.test_antigravity_e2e import AntigravityE2ETest  # noqa: E402 - Antigravity ACP coordinator end-to-end & cost attribution
+from tests.test_auto_approve import AutoApproveDeterministicTest, Tier0PolicyPhase2Test  # noqa: E402 - deterministic auto-approval tests
 from tests.test_notify import NotifyTest  # noqa: E402 - the coordinator's session, notifying and posts, split out of DeskTest
 from tests.bench.test_1 import BenchChannelTest  # noqa: E402 - local bench queue, no VM
 from tests.bench.test_2 import BenchSnapshotTest  # noqa: E402 - local admission snapshots, no VM

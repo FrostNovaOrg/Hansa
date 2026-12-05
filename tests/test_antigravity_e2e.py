@@ -127,6 +127,81 @@ class AntigravityE2ETest(DeskCase):
         self.assertEqual(plan["provider"], "ag")
         self.assertEqual(plan["model"], "gemini-4-neon")
 
+    def test_agy_acp_classifier_backend_evicts_on_timeout_and_rotates_on_context(self) -> None:
+        from hansa.auto_approve.backends import AgyACPClassifierBackend
+
+        mock_cls = self.tmp / "mock_cls_acp.py"
+        counter_file = self.tmp / "cls_starts.txt"
+        mock_cls.write_text(
+            f"""
+import json, pathlib, sys
+cf = pathlib.Path({str(counter_file)!r})
+n = int(cf.read_text().strip()) + 1 if cf.exists() else 1
+cf.write_text(str(n))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "ClsMock", "version": "1"}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": f"cls-{{n}}", "configOptions": []}}}})
+    elif method == "session/prompt":
+        if n == 1:
+            continue
+        used = 150000 if n == 2 else 1000
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": f"cls-{{n}}", "update": {{"sessionUpdate": "usage_update", "used": used, "size": 1048576}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": f"cls-{{n}}", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": json.dumps({{"decision": "allow", "risk": "low", "authorization": "high", "reason": f"proc-{{n}}"}})}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+    elif method == "session/close":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    else:
+        send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": method}}}})
+""",
+            encoding="utf-8",
+        )
+
+        async def run() -> None:
+            backend = AgyACPClassifierBackend(
+                agy_bin="unused",
+                cwd=self.tmp,
+                env=dict(os.environ),
+                max_calls_per_session=8,
+                max_context_tokens=120_000,
+                command_override=[sys.executable, str(mock_cls)],
+            )
+            try:
+                # Call 1 times out -> wedged proc #1 MUST be evicted & closed
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(backend.evaluate("fast", "{}"), timeout=5)
+                self.assertNotIn("fast", backend._drivers)
+
+                # Call 2 spawns fresh proc #2 and succeeds; proc #2 reports 150k context (>= 120k cap)
+                raw2, _, _ = await backend.evaluate("fast", "{}")
+                self.assertIn("proc-2", raw2)
+
+                # Call 3 rotates to proc #3 because proc #2 exceeded max_context_tokens
+                raw3, _, _ = await backend.evaluate("fast", "{}")
+                self.assertIn("proc-3", raw3)
+            finally:
+                await backend.close()
+
+        asyncio.run(run())
+
     def test_full_runtime_inbox_slash_commands_and_cost_attribution(self) -> None:
         skip_unless_unix_sockets(self)
         self._configure_ag_coordinator()
@@ -525,15 +600,17 @@ for line in sys.stdin:
             self.assertIsNone(notify.session_here())
 
         # _antigravity_status_row reads coordinator-status.json without invoking claude
+        snapshot = {"pid": os.getpid(), "updated_at": time.time(), "busy": True,
+                    "provider": "ag", "model": "gemini-4-neon"}
         write_json(
             self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE,
-            {"pid": os.getpid(), "busy": True, "pending_permissions": 0, "provider": "ag", "model": "gemini-4-neon"},
+            {**snapshot, "pending_permissions": 0},
         )
         row = notify._antigravity_status_row(self.desk, os.getpid())
         self.assertEqual(row, {"pid": os.getpid(), "status": "busy", "name": "ag:gemini-4-neon"})
         write_json(
             self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE,
-            {"pid": os.getpid(), "busy": True, "pending_permissions": 1, "provider": "ag", "model": "gemini-4-neon"},
+            {**snapshot, "pending_permissions": 1},
         )
         self.assertEqual(notify._antigravity_status_row(self.desk, os.getpid())["status"], "waiting")
         self.assertIsNone(notify._antigravity_status_row(self.desk, os.getpid() + 999999))
