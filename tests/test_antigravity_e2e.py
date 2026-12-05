@@ -203,7 +203,7 @@ class AntigravityE2ETest(DeskCase):
         self.assertEqual(plan["provider"], "ag")
         self.assertEqual(plan["model"], "gemini-4-neon")
 
-    def test_agy_acp_classifier_backend_evicts_on_timeout_and_rotates_on_context(self) -> None:
+    def test_agy_acp_classifier_backend_evicts_on_timeout_and_rotates_sessions_and_processes(self) -> None:
         from hansa.auto_approve.backends import AgyACPClassifierBackend
 
         mock_cls = self.tmp / "mock_cls_acp.py"
@@ -241,7 +241,7 @@ for line in sys.stdin:
         txt = msg["params"]["prompt"][0]["text"]
         if n == 1:
             time.sleep(5.0)
-        used = 150000 if n == 2 else 1000
+        used = 1000
         send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
             "sessionId": f"cls-{{n}}-{{sess}}", "update": {{"sessionUpdate": "usage_update", "used": used, "size": 1048576}}
         }}}})
