@@ -504,6 +504,23 @@ class PiTuiResumeTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_narrow_widths_tool_keys_busy_sync_and_handler_errors(self):
+        """A14: no frontend component renders a line wider than its width (20 columns included); A06: session
+        scoped tool blocks, empty model/effort lists, busy cleared by the host's idle snapshot, handler errors
+        shown. Uses the installed pi-tui width helpers when node_modules is there, else matching stand-ins."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("needs node to run the pi-tui frontend")
+        script = Path(__file__).with_name("pi_tui_render.mjs")
+        base = PAGE.parent / "acp_host" / "pi_tui"
+        args = [node, "--experimental-vm-modules", str(script), str(base / "main.mjs")]
+        real = base / "node_modules" / "@earendil-works" / "pi-tui" / "dist" / "index.js"
+        if real.is_file():
+            args.append(str(real))
+        result = subprocess.run(args, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("rendered lines within width", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -698,7 +698,7 @@ for line in sys.stdin:
         async def _run():
             received = []
             sock = self.tmp / "ui-test.sock"
-            bridge = UIBridgeServer(sock, on_client_message=lambda msg: received.append(msg))
+            bridge = UIBridgeServer(sock, on_client_message=lambda msg: received.append(msg), token="tok-1")
             await bridge.start()
             try:
                 mode = stat.S_IMODE(sock.stat().st_mode)
@@ -706,6 +706,8 @@ for line in sys.stdin:
                 await bridge.send({"type": "boot", "desk_name": "Demo"})
                 reader, writer = await asyncio.open_unix_connection(str(sock))
                 try:
+                    writer.write((json.dumps({"type": "auth", "token": "tok-1"}) + "\n").encode())
+                    await writer.drain()
                     raw = await asyncio.wait_for(reader.readline(), timeout=3.0)
                     self.assertEqual(json.loads(raw.decode()), {"type": "boot", "desk_name": "Demo"})
                     writer.write((json.dumps({"type": "prompt", "text": "hello pi-tui"}) + "\n").encode())
@@ -2744,6 +2746,29 @@ class ACPHostHardeningTest(DeskCase):
         host.keepalive.on_real_turn_end.assert_called_once()
         self.assertFalse(host._turn_lock.locked())
 
+    def test_a06_a_failed_or_cancelled_turn_still_ends_with_turn_end(self) -> None:
+        """A frontend that marks itself busy on turn_start is always told the turn ended, with the error."""
+        drv = _HostDriver([RuntimeError("upstream exploded"), asyncio.CancelledError(), {"text": "ok", "usage": {}}])
+        host, events = self._host(drv)
+
+        async def run() -> None:
+            with self.assertRaises(RuntimeError):
+                await host.send_prompt("first")
+            with self.assertRaises(asyncio.CancelledError):
+                await host.send_prompt("second")
+            await host.send_prompt("third")
+
+        asyncio.run(run())
+        kinds = [e["type"] for e in events if e.get("type") in ("turn_start", "turn_end")]
+        self.assertEqual(kinds, ["turn_start", "turn_end"] * 3)
+        ends = [e for e in events if e.get("type") == "turn_end"]
+        self.assertIn("upstream exploded", ends[0]["error"])
+        self.assertIsNone(ends[0]["result"])
+        self.assertEqual(ends[1]["error"], "cancelled")
+        self.assertNotIn("error", ends[2])
+        self.assertEqual(ends[2]["result"]["text"], "ok")
+        self.assertFalse(host._turn_lock.locked())
+
     def test_a12_cumulative_cached_read_counters_do_not_hide_a_later_miss(self) -> None:
         from hansa.acp_host.runtime import keepalive_cache_read_delta
 
@@ -3320,6 +3345,600 @@ class ACPHostHardeningTest(DeskCase):
             self.assertEqual(up.running_coordinator(self.desk), {})  # a reused pid is not the coordinator
             write_json(status, {"pid": child.pid, "start": start})
             self.assertEqual(up.running_coordinator(self.desk)["pid"], child.pid)
+
+
+class _BridgeWriter(_FakeWriter):
+    """A client connection as UIBridgeServer sees it, without a socket."""
+
+    def __init__(self, on_frame=None, *, stall: bool = False) -> None:
+        super().__init__()
+        self.closed = False
+        self.aborted = False
+        self.on_frame = on_frame
+        self.stall = stall
+        self.transport = self
+
+    def write(self, data: bytes) -> None:
+        super().write(data)
+        if self.on_frame is not None:
+            for line in data.decode("utf-8").splitlines():
+                self.on_frame(json.loads(line))
+
+    async def drain(self) -> None:
+        if self.stall:
+            await asyncio.Event().wait()  # a client that never reads
+
+    def abort(self) -> None:
+        self.aborted = self.closed = True
+
+    def close(self) -> None:
+        self.closed = True
+
+    def get_extra_info(self, name, default=None):
+        return default
+
+    def frames(self) -> list:
+        return [json.loads(line) for line in self.buf.decode("utf-8").splitlines() if line.strip()]
+
+
+def _client_reader(*frames, eof: bool = True) -> asyncio.StreamReader:
+    reader = asyncio.StreamReader()
+    for frame in frames:
+        reader.feed_data((frame if isinstance(frame, str) else json.dumps(frame)).encode("utf-8") + b"\n")
+    if eof:
+        reader.feed_eof()
+    return reader
+
+
+class UIBridgeHardeningTest(DeskCase):
+    """F-01/F-18, A02, A05, A06: the pi-tui bridge's authentication, concurrency, startup and teardown."""
+
+    TOKEN = "per-launch-token"
+
+    def setUp(self) -> None:
+        super().setUp()
+        from unittest import mock
+
+        from hansa.acp_host import ui_bridge
+
+        self.ub = ui_bridge
+        # a client without a real socket counts as one run by this account (the real check has its own tests)
+        patcher = mock.patch.object(ui_bridge, "_writer_peer_uid", lambda writer: os.getuid())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _bridge(self, received: list, **kw):
+        return self.ub.UIBridgeServer(self.tmp / "ui.sock", on_client_message=received.append, token=self.TOKEN, **kw)
+
+    # ------------------------------------------------------------------ F-01: authentication
+
+    def test_f01_a_connection_is_served_only_after_a_matching_auth_frame(self) -> None:
+        async def run() -> None:
+            received: list = []
+            bridge = self._bridge(received)
+            await bridge.send({"type": "boot"})
+            refused = [
+                ({"type": "prompt", "text": "hi"}, "not auth"),  # any non-auth first frame
+                ({"type": "auth"}, "missing"),
+                ({"type": "auth", "token": ""}, "missing"),
+                ({"type": "auth", "token": 12345}, "missing"),  # not a string
+                ({"type": "auth", "token": ["x"]}, "missing"),
+                ({"type": "auth", "token": self.TOKEN + "x"}, "mismatch"),
+                ({"type": "auth", "token": self.TOKEN.upper()}, "mismatch"),
+                ("{not json", "malformed"),
+                ("[]", "not auth"),
+            ]
+            for first, why in refused:
+                writer = _BridgeWriter()
+                # the frames after a refused first frame must never reach the host
+                await bridge._handle_client(_client_reader(first, {"type": "quit"}, {"type": "cancel"}), writer)
+                self.assertTrue(writer.closed, first)
+                self.assertEqual(writer.buf, b"", first)  # nothing (not even the backlog) went to it
+                self.assertIn(why, bridge.rejected[-1], first)
+                self.assertFalse(bridge.connected)
+            self.assertEqual(received, [])
+
+            writer = _BridgeWriter()
+            await bridge._handle_client(
+                _client_reader({"type": "auth", "token": self.TOKEN}, {"type": "prompt", "text": "hello"}), writer)
+            self.assertEqual(writer.frames(), [{"type": "boot"}])
+            self.assertEqual(received, [{"type": "prompt", "text": "hello"}])
+            self.assertEqual(len(bridge.rejected), len(refused))
+
+        asyncio.run(run())
+
+    def test_f01_an_empty_token_is_never_accepted_by_the_server(self) -> None:
+        with self.assertRaises(ValueError):
+            self.ub.UIBridgeServer(self.tmp / "ui.sock", on_client_message=print, token="")
+
+    def test_f01_a_peer_of_another_account_or_unknown_credentials_is_refused(self) -> None:
+        from unittest import mock
+
+        async def run(uid_fn) -> tuple:
+            received: list = []
+            bridge = self._bridge(received)
+            writer = _BridgeWriter()
+            with mock.patch.object(self.ub, "_writer_peer_uid", uid_fn):
+                await bridge._handle_client(
+                    _client_reader({"type": "auth", "token": self.TOKEN}, {"type": "quit"}), writer)
+            return received, writer, bridge
+
+        received, writer, bridge = asyncio.run(run(lambda w: os.getuid() + 4242))
+        self.assertEqual(received, [])
+        self.assertTrue(writer.closed)
+        self.assertIn("another account", bridge.rejected[-1])
+
+        def fails(w):
+            raise OSError("no credentials")
+
+        received, writer, bridge = asyncio.run(run(fails))
+        self.assertEqual(received, [])
+        self.assertIn("credentials", bridge.rejected[-1])
+
+    def test_f01_peer_uid_reads_this_accounts_uid_from_a_unix_socket_pair(self) -> None:
+        try:
+            a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        except PermissionError as exc:
+            self.skipTest(f"cannot make a Unix socket pair here ({exc}; a sandbox refuses to)")
+        with a, b:
+            uid = self.ub.peer_uid(a)
+        if uid is None:
+            self.skipTest("this OS gives no peer credentials for a Unix socket")
+        self.assertEqual(uid, os.getuid())
+
+    def test_f01_a_second_client_is_refused_while_the_first_is_live(self) -> None:
+        async def run() -> None:
+            received: list = []
+            bridge = self._bridge(received)
+            first_reader = _client_reader({"type": "auth", "token": self.TOKEN}, eof=False)
+            first = _BridgeWriter()
+            live = asyncio.create_task(bridge._handle_client(first_reader, first))
+            for _ in range(100):
+                if bridge.connected:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(bridge.connected)
+
+            second = _BridgeWriter()
+            await asyncio.wait_for(bridge._handle_client(
+                _client_reader({"type": "auth", "token": self.TOKEN}, {"type": "quit"}), second), timeout=5)
+            self.assertTrue(second.closed)
+            self.assertIn("another client", bridge.rejected[-1])
+            # the live client is untouched and still served
+            self.assertFalse(first.closed)
+            await bridge.send({"type": "status"})
+            self.assertEqual(first.frames(), [{"type": "status"}])
+            first_reader.feed_data(b'{"type": "cancel"}\n')
+            first_reader.feed_eof()
+            await asyncio.wait_for(live, timeout=5)
+            self.assertEqual(received, [{"type": "cancel"}])
+            self.assertFalse(bridge.connected)
+
+            # once it has gone, a new authenticated client is served
+            third = _BridgeWriter()
+            await bridge._handle_client(_client_reader({"type": "auth", "token": self.TOKEN}, {"type": "quit"}), third)
+            self.assertEqual(received[-1], {"type": "quit"})
+
+        asyncio.run(run())
+
+    def test_f01_real_socket_refuses_a_wrong_token_and_a_second_client(self) -> None:
+        skip_unless_unix_sockets(self)
+
+        async def run() -> None:
+            received: list = []
+            sock = self.tmp / "s" / "ui.sock"
+            bridge = self.ub.UIBridgeServer(sock, on_client_message=received.append, token=self.TOKEN)
+            await bridge.start()
+            try:
+                await bridge.send({"type": "boot"})
+
+                async def connect(token):
+                    reader, writer = await asyncio.open_unix_connection(str(sock))
+                    writer.write((json.dumps({"type": "auth", "token": token}) + "\n").encode())
+                    writer.write(b'{"type": "prompt", "text": "x"}\n')
+                    await writer.drain()
+                    return reader, writer
+
+                r, w = await connect("wrong")
+                self.assertEqual(await asyncio.wait_for(r.read(), timeout=5), b"")  # closed, nothing sent
+                w.close()
+                r1, w1 = await connect(self.TOKEN)
+                self.assertEqual(json.loads(await asyncio.wait_for(r1.readline(), timeout=5)), {"type": "boot"})
+                r2, w2 = await connect(self.TOKEN)
+                self.assertEqual(await asyncio.wait_for(r2.read(), timeout=5), b"")
+                w2.close()
+                await bridge.send({"type": "status"})
+                self.assertEqual(json.loads(await asyncio.wait_for(r1.readline(), timeout=5)), {"type": "status"})
+                w1.close()
+                self.assertEqual(received, [{"type": "prompt", "text": "x"}])
+            finally:
+                await bridge.close()
+            self.assertFalse(sock.exists())
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------------ F-18: socket folder and path
+
+    def test_f18_compact_fallback_socket_path_fits_an_80_byte_folder(self) -> None:
+        from unittest import mock
+
+        uid_dir = f"hansa-{os.getuid()}"
+        folder = "/" + "q" * (80 - 1 - len(uid_dir) - 1) + "/" + uid_dir
+        self.assertEqual(len(folder.encode("utf-8")), 80)
+        asked: list = []
+
+        def private_socket_dir(max_filename_bytes=20):
+            asked.append(max_filename_bytes)
+            return folder
+
+        long_root = self.tmp / ("d" * 120)
+        with mock.patch.object(notify, "private_socket_dir", private_socket_dir), \
+                mock.patch.object(self.ub.os, "getpid", lambda: 9_999_999):
+            path = self.ub._safe_ui_socket_path(long_root)
+        name = path.name
+        self.assertEqual(str(path.parent), folder)
+        self.assertLessEqual(len(name.encode("utf-8")), 17)
+        self.assertTrue(name.startswith("u") and name.endswith("9999999.sock"), name)
+        self.assertEqual(asked, [len(name.encode("utf-8"))])
+        self.assertLessEqual(len(str(path).encode("utf-8")), notify.SOCKET_PATH_MAX_BYTES)
+        # a short desk keeps its own state folder
+        short = self.ub._safe_ui_socket_path(Path("/d"))
+        self.assertEqual(short.parent, Path("/d/.hansa"))
+
+    def test_f18_bind_checks_the_folder_and_never_touches_the_umask(self) -> None:
+        import stat
+        from unittest import mock
+
+        seen: dict = {}
+
+        async def fake_start_unix_server(cb, path, limit):
+            st = os.lstat(os.path.dirname(path))
+            seen["mode"] = stat.S_IMODE(st.st_mode)
+            seen["uid"] = st.st_uid
+            seen["limit"] = limit
+            return mock.Mock(close=lambda: None, wait_closed=mock.AsyncMock())
+
+        def no_umask(*a):
+            raise AssertionError("the UI bridge must not change the umask")
+
+        async def run(sock: Path):
+            bridge = self.ub.UIBridgeServer(sock, on_client_message=print, token=self.TOKEN)
+            await bridge.start()
+            await bridge.close()
+
+        folder = self.tmp / "loose"
+        folder.mkdir(mode=0o755)
+        os.chmod(folder, 0o755)
+        (folder / "ui.sock").write_text("not a socket", encoding="utf-8")
+        with mock.patch.object(self.ub.asyncio, "start_unix_server", fake_start_unix_server), \
+                mock.patch.object(os, "umask", no_umask):
+            # a file that is not a socket is never replaced
+            with self.assertRaises(FileExistsError):
+                asyncio.run(run(folder / "ui.sock"))
+            self.assertEqual((folder / "ui.sock").read_text(encoding="utf-8"), "not a socket")
+            asyncio.run(run(folder / "other.sock"))
+            self.assertEqual(seen["mode"], 0o700)  # made private before the bind
+            self.assertEqual(seen["uid"], os.getuid())
+            # a symlinked folder is refused before anything binds
+            target = self.tmp / "target"
+            target.mkdir(mode=0o700)
+            link = self.tmp / "link"
+            link.symlink_to(target)
+            seen.clear()
+            with self.assertRaises(OSError):
+                asyncio.run(run(link / "ui.sock"))
+            self.assertEqual(seen, {})
+
+    def test_f01_token_file_is_private_and_removed(self) -> None:
+        import stat
+        from unittest import mock
+
+        folder = self.tmp / "tok"
+        path = folder / "ui.sock.tok"
+        with mock.patch.object(os, "umask", side_effect=AssertionError("umask changed")):
+            self.ub.write_private_token_file(path, "secret-1")
+        self.assertEqual(stat.S_IMODE(os.lstat(folder).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o600)
+        self.assertEqual(path.read_text(encoding="utf-8"), "secret-1")
+        # a link put where the file goes is replaced, never followed
+        victim = self.tmp / "victim"
+        victim.write_text("keep", encoding="utf-8")
+        path.unlink()
+        path.symlink_to(victim)
+        self.ub.write_private_token_file(path, "secret-2")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+        self.assertFalse(path.is_symlink())
+        self.ub.remove_token_file(path)
+        self.assertFalse(path.exists())
+        self.ub.remove_token_file(path)  # already gone: no error
+
+    # ------------------------------------------------------------------ A06: backpressure
+
+    def test_a06_a_stalled_client_is_closed_after_the_write_timeout(self) -> None:
+        async def run() -> None:
+            bridge = self._bridge([], write_timeout=0.05)
+            reader = _client_reader({"type": "auth", "token": self.TOKEN}, eof=False)
+            writer = _BridgeWriter(stall=True)
+            client = asyncio.create_task(bridge._handle_client(reader, writer))
+            for _ in range(100):
+                if bridge.connected:
+                    break
+                await asyncio.sleep(0.01)
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            await asyncio.wait_for(bridge.send({"type": "text_chunk", "text": "x"}), timeout=5)
+            self.assertLess(loop.time() - started, 3)
+            self.assertTrue(writer.aborted)
+            self.assertFalse(bridge.connected)
+            await bridge.send({"type": "status"})  # never waits on the stalled client again
+            reader.feed_eof()
+            await asyncio.wait_for(client, timeout=5)
+
+        asyncio.run(run())
+
+    def test_a06_backlog_overflow_is_reported_when_the_client_connects(self) -> None:
+        async def run() -> None:
+            bridge = self._bridge([], max_backlog=3)
+            for i in range(5):
+                await bridge.send({"type": "n", "i": i})
+            self.assertEqual(bridge.backlog_dropped, 2)
+            writer = _BridgeWriter()
+            await bridge._handle_client(_client_reader({"type": "auth", "token": self.TOKEN}), writer)
+            frames = writer.frames()
+            self.assertEqual([f.get("i") for f in frames[:3]], [0, 1, 2])
+            self.assertEqual(frames[3]["type"], "system_log")
+            self.assertEqual(frames[3]["overflow"], 2)
+            self.assertIn("2", frames[3]["text"])
+            self.assertEqual(bridge.backlog_dropped, 0)
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------------ A05: Node version
+
+    def test_a05_pi_tui_available_needs_node_22_19_and_the_installed_frontend(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        from hansa import acp_host
+
+        lock = json.loads((REPO_ROOT / "hansa/acp_host/pi_tui/package-lock.json").read_text(encoding="utf-8"))
+        engines = lock["packages"]["node_modules/@earendil-works/pi-tui"]["engines"]["node"]
+        self.assertEqual(engines, ">=" + ".".join(map(str, acp_host.MIN_NODE_VERSION)))
+        self.assertEqual(acp_host.MIN_NODE_VERSION, (22, 19, 0))
+
+        def answer(stdout, code=0):
+            return mock.Mock(return_value=subprocess.CompletedProcess(["node"], code, stdout, ""))
+
+        def available(run, *, files=True, which="/usr/bin/node"):
+            with mock.patch.object(acp_host.shutil, "which", lambda name: which), \
+                    mock.patch.object(acp_host.subprocess, "run", run), \
+                    mock.patch.object(Path, "is_file", lambda self: files):
+                return acp_host.pi_tui_available()
+
+        self.assertTrue(available(answer("v22.19.0\n")))
+        self.assertTrue(available(answer("v24.1.3\n")))
+        self.assertFalse(available(answer("v22.18.9\n")))
+        self.assertFalse(available(answer("v20.11.1\n")))
+        self.assertFalse(available(answer("not a version")))
+        self.assertFalse(available(answer("v24.0.0", code=1)))
+        self.assertFalse(available(mock.Mock(side_effect=OSError("cannot run"))))
+        self.assertFalse(available(answer("v24.1.3\n"), which=None))
+        self.assertFalse(available(answer("v24.1.3\n"), files=False))  # no main.mjs / node_modules
+        self.assertIs(self.ub.pi_tui_available, acp_host.pi_tui_available)
+
+    # ------------------------------------------------------------------ the launcher, end to end with fakes
+
+    def _launch(self, *, host_start=None, slash=None, node_connects=True, node_exit_code=None,
+                node_ignores_shutdown=False, connect_timeout=5.0, client_frames=(), frames_after_init=()):
+        """Run _run_pi_tui_async with a fake Node process and host; the real UIBridgeServer serves the fake
+        frontend's connection through its own reader loop. Returns (result or exception, record)."""
+        from unittest import mock
+
+        from hansa.acp_host import tui
+
+        rec: dict = {"frames": [], "cancels": 0, "slash": [], "closed": 0, "terminated": 0}
+
+        class FakeProc:
+            def __init__(self):
+                self.done = asyncio.Event()
+                self.returncode = None
+
+            async def wait(self):
+                await self.done.wait()
+                return self.returncode
+
+            def finish(self, code):
+                if self.returncode is None:
+                    self.returncode = code
+                self.done.set()
+
+            def terminate(self):
+                rec["terminated"] += 1
+                self.finish(143)
+
+            def kill(self):
+                self.finish(137)
+
+        class FakeHost:
+            def __init__(self, desk, **kw):
+                self.replayed_history = []
+                rec["host"] = self
+
+            async def start(self):
+                if host_start is not None:
+                    return await host_start()
+                return {"session_id": "s1"}
+
+            def status_snapshot(self):
+                return {"session_id": "s1", "busy": False}
+
+            def available_models(self):
+                return []
+
+            def available_efforts(self):
+                return []
+
+            async def cancel_turn(self):
+                rec["cancels"] += 1
+
+            async def send_prompt(self, text, origin="principal"):
+                rec.setdefault("prompts", []).append(text)
+
+            async def close(self):
+                rec["closed"] += 1
+
+        async def fake_slash(host, line, emit, resume_recap=True):
+            rec["slash"].append(line)
+            if slash is not None:
+                return await slash(line, emit, rec)
+            return False
+
+        servers: dict = {}
+
+        async def fake_start_unix_server(cb, path, limit):
+            servers["cb"] = cb
+            return mock.Mock(close=lambda: None, wait_closed=mock.AsyncMock())
+
+        async def fake_exec(*args, **kw):
+            proc = FakeProc()
+            rec["proc"] = proc
+            rec["argv"] = [str(a) for a in args]
+            rec["env"] = kw.get("env")
+            token_file = Path(args[args.index("--token-file") + 1])
+            rec["token_file"] = token_file
+            token = token_file.read_text(encoding="utf-8")
+            rec["token"] = token
+            token_file.unlink()  # as main.mjs does once it has read it
+            if node_exit_code is not None:
+                proc.finish(node_exit_code)
+                return proc
+            if not node_connects:
+                return proc
+
+            def on_frame(frame):
+                rec["frames"].append(frame)
+                if frame.get("type") == "init":
+                    for later in frames_after_init:  # what the user types once the host is up
+                        rec["reader"].feed_data((json.dumps(later) + "\n").encode("utf-8"))
+                if frame.get("type") == "shutdown" and not node_ignores_shutdown:
+                    proc.finish(0)
+
+            reader = _client_reader({"type": "auth", "token": token}, *client_frames, eof=False)
+            rec["reader"] = reader
+            writer = _BridgeWriter(on_frame)
+            rec["client"] = asyncio.create_task(servers["cb"](reader, writer))
+            return proc
+
+        async def run():
+            return await self.ub._run_pi_tui_async(self.desk, connect_timeout=connect_timeout)
+
+        with mock.patch.object(self.ub, "AntigravityCoordinatorHost", FakeHost), \
+                mock.patch.object(self.ub.shutil, "which", lambda name: "/usr/bin/node"), \
+                mock.patch.object(self.ub.asyncio, "create_subprocess_exec", fake_exec), \
+                mock.patch.object(self.ub.asyncio, "start_unix_server", fake_start_unix_server), \
+                mock.patch.object(self.ub, "SHUTDOWN_GRACE_SEC", 0.1), \
+                mock.patch.object(tui, "_handle_slash_command", fake_slash):
+            try:
+                result = asyncio.run(asyncio.wait_for(run(), timeout=30))
+            except Exception as exc:  # noqa: BLE001
+                result = exc
+        return result, rec
+
+    def test_a02_a_blocking_slash_command_does_not_delay_cancel_or_quit(self) -> None:
+        state: dict = {}
+
+        async def slow_slash(line, emit, rec):
+            state["started"] = True
+            # only now, with /compact running, does the user press Esc, type /cancel and quit
+            for frame in ({"type": "cancel"}, {"type": "slash", "line": "/cancel"}, {"type": "quit"}):
+                rec["reader"].feed_data((json.dumps(frame) + "\n").encode("utf-8"))
+            try:
+                await asyncio.Event().wait()  # /compact that never finishes
+            except asyncio.CancelledError:
+                state["cancelled"] = True
+                raise
+            return False
+
+        frames = [
+            {"type": "slash", "line": "/compact"},
+            {"type": "slash", "line": "/clear"},  # serialized behind /compact
+        ]
+        result, rec = self._launch(slash=slow_slash, frames_after_init=frames)
+        self.assertEqual(result, 0, rec)
+        self.assertTrue(state.get("started"))
+        self.assertEqual(rec["slash"], ["/compact"])  # /clear waited its turn behind it
+        self.assertEqual(rec["cancels"], 2)  # the cancel frame and /cancel, both while /compact still ran
+        self.assertTrue(state.get("cancelled"))  # the stuck command was cancelled at close
+        self.assertEqual(rec["closed"], 1)
+        self.assertIn({"type": "shutdown"}, rec["frames"])
+
+    def test_a05_a_host_that_cannot_start_ends_the_launch_non_zero_and_closes_the_frontend(self) -> None:
+        import contextlib
+        import io
+
+        async def host_start():
+            raise RuntimeError("agy acp is not reachable")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result, rec = self._launch(host_start=host_start)
+        self.assertEqual(result, 1)
+        logs = [f for f in rec["frames"] if f.get("type") == "system_log"]
+        self.assertTrue(any("agy acp is not reachable" in f["text"] for f in logs))
+        self.assertIn({"type": "shutdown"}, rec["frames"])  # the frontend is told to close
+        self.assertTrue(rec["proc"].done.is_set())
+        self.assertIn("agy acp is not reachable", err.getvalue())
+        self.assertFalse(any(f.get("type") == "init" for f in rec["frames"]))
+
+    def test_a05_node_exiting_before_it_connects_raises_a_start_error(self) -> None:
+        result, rec = self._launch(node_exit_code=3)
+        self.assertIsInstance(result, self.ub.PiTuiStartError)
+        self.assertEqual(result.exit_code, 3)
+        self.assertNotIn("host", rec)  # the host is never started for a frontend that is not there
+        self.assertFalse(rec["token_file"].exists())
+
+    def test_a05_a_frontend_that_never_authenticates_times_out_and_is_stopped(self) -> None:
+        result, rec = self._launch(node_connects=False, connect_timeout=0.2)
+        self.assertIsInstance(result, self.ub.PiTuiStartError)
+        self.assertIn("did not connect", str(result))
+        self.assertEqual(rec["terminated"], 1)
+        self.assertNotIn("host", rec)
+
+    def test_a05_teardown_terminates_a_frontend_that_ignores_shutdown(self) -> None:
+        # before the fix, the second wait_for re-awaited the task the first had cancelled (CancelledError)
+        result, rec = self._launch(node_ignores_shutdown=True, client_frames=({"type": "quit"},))
+        self.assertEqual(result, 143)
+        self.assertEqual(rec["terminated"], 1)
+        self.assertEqual(rec["closed"], 1)
+
+    def test_f01_the_token_reaches_only_the_frontend_through_its_file(self) -> None:
+        result, rec = self._launch(client_frames=({"type": "quit"},))
+        self.assertEqual(result, 0)
+        token = rec["token"]
+        self.assertGreaterEqual(len(token), 43)  # secrets.token_urlsafe(32)
+        self.assertNotIn(token, " ".join(rec["argv"]))
+        self.assertIsNone(rec["env"])  # the frontend inherits this process's environment, which has no token
+        self.assertNotIn(token, " ".join(os.environ.values()))
+        self.assertEqual(rec["argv"][-4:-2], ["--socket", rec["argv"][-3]])
+        self.assertFalse(rec["token_file"].exists())
+
+    def test_a06_the_prompt_queue_is_bounded(self) -> None:
+        from unittest import mock
+
+        gate: dict = {}
+
+        async def host_start():
+            gate["event"] = asyncio.Event()
+            await gate["event"].wait()  # never ready: prompts only queue
+
+        frames = [{"type": "prompt", "text": f"p{i}"} for i in range(4)] + [{"type": "quit"}]
+        with mock.patch.object(self.ub, "MAX_QUEUED_PROMPTS", 2):
+            result, rec = self._launch(host_start=host_start, client_frames=tuple(frames))
+        self.assertEqual(result, 0)
+        counts = [f["count"] for f in rec["frames"] if f.get("type") == "queue_update"]
+        self.assertEqual(counts, [1, 2])
+        full = [f for f in rec["frames"] if f.get("type") == "system_log" and "上限" in f.get("text", "")]
+        self.assertEqual(len(full), 2)
 
 
 if __name__ == "__main__":

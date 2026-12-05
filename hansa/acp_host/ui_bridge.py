@@ -4,44 +4,131 @@ Keeps Python `AntigravityCoordinatorHost` as the single authoritative coordinato
 (preserving `HANSA_COORDINATOR_PID`, `coordinator-status.json`, `notify.follow`, Auto-Approval,
 HelperBroker, ContextLifecycleManager, and project-memory) while delegating terminal rendering
 and keyboard/IME interaction to `@earendil-works/pi-tui` on the inherited TTY.
+
+F-01/F-18: the bridge socket sits in a verified 0700 folder of this account and serves exactly one client: the
+Node frontend this process spawned. That child alone learns a per-launch random token (through a 0600 file it
+unlinks once read; never through the environment or the command line), and a connection is served only when the
+peer runs as this account and its first frame is `{"type": "auth", "token": ...}` with that token.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import shutil
 import signal
-import tempfile
-import time
+import socket
+import struct
+import sys
 from pathlib import Path
 from typing import Any
 
-from .. import plugin
+from .. import notify, plugin
 from ..desk import Desk, read_json
+from . import MIN_NODE_VERSION, node_version, pi_tui_available  # noqa: F401  (re-exported)
+from .hook_rpc import ensure_private_socket_dir, remove_stale_socket, unlink_own_socket
 from .runtime import AntigravityCoordinatorHost
 
 PI_TUI_DIR = Path(__file__).resolve().parent / "pi_tui"
 PI_TUI_ENTRY = PI_TUI_DIR / "main.mjs"
 PI_TUI_PKG = PI_TUI_DIR / "node_modules" / "@earendil-works" / "pi-tui" / "dist" / "index.js"
 MAX_UI_LINE_BYTES = 2 * 1024 * 1024
+AUTH_TIMEOUT_SEC = 10.0  # a connection must authenticate within this long or it is closed
+WRITE_TIMEOUT_SEC = 5.0  # A06: a client that does not drain a frame within this long is closed, never waited on
+MAX_BACKLOG = 512  # frames kept for the frontend before it connects
+MAX_QUEUED_PROMPTS = 64  # A06: principal prompts waiting behind the running turn
+MAX_PENDING_SLASH = 16  # A02: slash commands waiting behind the running one
+CONNECT_TIMEOUT_SEC = 20.0  # A05: how long the Node frontend has to connect and authenticate
+SHUTDOWN_GRACE_SEC = 2.0  # how long the frontend has to exit after "shutdown", then after SIGTERM
+UI_SOCKET_LETTER = "u"  # one letter per socket kind in the shared short folder (runtime uses h and i, notify c)
 
 
-def pi_tui_available() -> bool:
-    """Return True when `node` and the local `@earendil-works/pi-tui` frontend are ready."""
-    return bool(shutil.which("node") and PI_TUI_ENTRY.is_file() and PI_TUI_PKG.is_file())
+class PiTuiStartError(RuntimeError):
+    """The pi-tui frontend never connected (Node exited early, or did not authenticate in time)."""
+
+    def __init__(self, message: str, *, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def _compact_ui_socket_name(state_dir: Path, pid: int | None = None) -> str:
+    """'u' + 4 hex of the desk's state folder + pid + '.sock': at most 17 UTF-8 bytes for any pid up to 7 digits."""
+    tag = hashlib.sha256(str(state_dir).encode("utf-8")).hexdigest()[:4]
+    return f"{UI_SOCKET_LETTER}{tag}{os.getpid() if pid is None else pid}.sock"
 
 
 def _safe_ui_socket_path(desk_root: Path) -> Path:
-    """Build a short (<104 byte on macOS) private AF_UNIX socket path for the UI bridge."""
-    preferred = desk_root / ".hansa" / f"ui-{os.getpid()}.sock"
-    if len(str(preferred).encode("utf-8")) <= 92:
+    """A private AF_UNIX path for the UI bridge whose whole length stays within notify.SOCKET_PATH_MAX_BYTES.
+
+    The desk's own state folder when it fits; else the account's verified short socket folder
+    (notify.private_socket_dir), chosen for the compact name's real byte length. The server verifies the folder
+    again (owner, 0700, not a link) before it binds."""
+    state_dir = Path(desk_root) / ".hansa"
+    preferred = state_dir / f"ui-{os.getpid()}.sock"
+    if len(str(preferred).encode("utf-8")) <= notify.SOCKET_PATH_MAX_BYTES:
         return preferred
-    digest = hashlib.sha256(str(desk_root.resolve()).encode("utf-8")).hexdigest()[:12]
-    tmp_dir = Path(tempfile.gettempdir()) / f"hansa-acp-{os.getuid()}"
-    tmp_dir.mkdir(mode=0o700, exist_ok=True)
-    return tmp_dir / f"ui-{digest}-{os.getpid()}.sock"
+    name = _compact_ui_socket_name(state_dir)
+    return Path(notify.private_socket_dir(max_filename_bytes=len(name.encode("utf-8")))) / name
+
+
+def _token_file_path(sock_path: Path) -> Path:
+    return Path(sock_path).with_name(Path(sock_path).name + ".tok")
+
+
+def write_private_token_file(path: Path, token: str) -> Path:
+    """Write token to a new 0600 file at path (in an already verified 0700 folder). Never follows a link and never
+    reuses a file that is there; never touches the process umask."""
+    ensure_private_socket_dir(Path(path).parent)
+    try:
+        if not os.path.isdir(path) and os.path.lexists(path):
+            os.unlink(path)  # a token file left by an earlier process with this pid
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, token.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return Path(path)
+
+
+def remove_token_file(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def peer_uid(sock: Any) -> int | None:
+    """The uid of the process at the other end of the AF_UNIX socket sock, or None where this OS gives none.
+    Raises OSError when the OS has the call but it fails."""
+    if sys.platform.startswith("linux") and hasattr(socket, "SO_PEERCRED"):
+        fmt = "3i"  # struct ucred {pid_t pid; uid_t uid; gid_t gid}
+        raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize(fmt))
+        return int(struct.unpack(fmt, raw[: struct.calcsize(fmt)])[1])
+    local_peercred = getattr(socket, "LOCAL_PEERCRED", None)
+    if local_peercred is not None:
+        sol_local = getattr(socket, "SOL_LOCAL", 0)
+        fmt = "=IIh2x16I"  # struct xucred {u_int cr_version; uid_t cr_uid; short cr_ngroups; gid_t cr_groups[16]}
+        raw = sock.getsockopt(sol_local, local_peercred, struct.calcsize(fmt))
+        if len(raw) < 8:
+            raise OSError("short LOCAL_PEERCRED answer")
+        return int(struct.unpack("=II", raw[:8])[1])
+    return None
+
+
+def _writer_peer_uid(writer: asyncio.StreamWriter) -> int | None:
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        raise OSError("no socket to ask for the peer's credentials")
+    return peer_uid(sock)
 
 
 def _desk_lanes_summary(desk: Desk) -> list[dict[str, Any]]:
@@ -66,62 +153,143 @@ def _serve_summary(desk: Desk) -> dict[str, Any]:
 
 
 class UIBridgeServer:
-    """Private 0600 AF_UNIX NDJSON server bridging `AntigravityCoordinatorHost` <-> `pi-tui`."""
+    """Private 0600 AF_UNIX NDJSON server bridging `AntigravityCoordinatorHost` <-> `pi-tui`.
+
+    Serves one authenticated client at a time: the peer must run as this account and its first frame must be
+    `{"type": "auth", "token": <token>}`. While that client is connected any other connection is refused at once;
+    the live client is never replaced or disconnected by a newcomer."""
 
     def __init__(
         self,
         socket_path: Path,
         *,
         on_client_message: Any,
+        token: str,
+        auth_timeout: float = AUTH_TIMEOUT_SEC,
+        write_timeout: float = WRITE_TIMEOUT_SEC,
+        max_backlog: int = MAX_BACKLOG,
     ) -> None:
+        if not isinstance(token, str) or not token:
+            raise ValueError("the UI bridge needs a non-empty token")
         self.socket_path = Path(socket_path)
         self._on_client_message = on_client_message
+        self._token = token.encode("utf-8")
+        self._auth_timeout = float(auth_timeout)
+        self._write_timeout = float(write_timeout)
+        self._max_backlog = max(1, int(max_backlog))
         self._server: asyncio.AbstractServer | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._backlog: list[dict[str, Any]] = []
+        self.backlog_dropped = 0  # frames dropped because the backlog was full
         self._connected = asyncio.Event()
         self._closed = False
         self._send_lock = asyncio.Lock()
+        self._client_tasks: set[asyncio.Task[Any]] = set()
+        self.rejected: list[str] = []  # why each refused connection was refused (newest last, bounded)
+
+    @property
+    def connected(self) -> bool:
+        return self._writer is not None
 
     async def start(self) -> None:
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_socket_dir(self.socket_path.parent)
+        remove_stale_socket(self.socket_path)
+        self._server = await asyncio.start_unix_server(
+            self._on_connect,
+            path=str(self.socket_path),
+            limit=MAX_UI_LINE_BYTES,
+        )
         try:
-            if self.socket_path.exists() or self.socket_path.is_symlink():
-                self.socket_path.unlink()
+            os.chmod(self.socket_path, 0o600)
         except OSError:
             pass
-        old_umask = os.umask(0o177)
+
+    def _reject(self, why: str) -> None:
+        self.rejected.append(why)
+        del self.rejected[:-32]
+
+    @staticmethod
+    async def _drop(writer: asyncio.StreamWriter) -> None:
         try:
-            self._server = await asyncio.start_unix_server(
-                self._handle_client,
-                path=str(self.socket_path),
-                limit=MAX_UI_LINE_BYTES,
-            )
-            os.chmod(self.socket_path, 0o600)
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _on_connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._client_tasks.add(task)
+        try:
+            await self._handle_client(reader, writer)
         finally:
-            os.umask(old_umask)
+            if task is not None:
+                self._client_tasks.discard(task)
+
+    async def _authenticate(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> str:
+        """'' when the connection may be served, else why not."""
+        if self._closed:
+            return "bridge closed"
+        if self._writer is not None:
+            return "another client is connected"
+        try:
+            uid = _writer_peer_uid(writer)
+        except OSError as exc:
+            return f"peer credentials unavailable: {exc}"
+        if uid is not None and uid != os.getuid():
+            return "peer runs as another account"
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=self._auth_timeout)
+        except asyncio.TimeoutError:
+            return "no auth frame in time"
+        except (ValueError, ConnectionError, OSError):
+            return "unreadable auth frame"
+        try:
+            msg = json.loads(raw.decode("utf-8", errors="strict").strip() or "null")
+        except ValueError:
+            return "malformed auth frame"
+        if not isinstance(msg, dict) or msg.get("type") != "auth":
+            return "first frame is not auth"
+        given = msg.get("token")
+        if not isinstance(given, str) or not given:
+            return "auth token missing"
+        if not hmac.compare_digest(given.encode("utf-8"), self._token):
+            return "auth token mismatch"
+        if self._closed:
+            return "bridge closed"
+        if self._writer is not None:
+            return "another client is connected"
+        return ""
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        prev = self._writer
-        self._writer = writer
-        self._connected.set()
-        if prev is not None and prev is not writer:
-            try:
-                prev.close()
-            except Exception:  # noqa: BLE001
-                pass
-        # Flush buffered startup messages in order
+        why = await self._authenticate(reader, writer)
+        if why:
+            self._reject(why)
+            await self._drop(writer)
+            return
+        # Authenticated: become the one live client and flush buffered startup frames in order
         async with self._send_lock:
+            self._writer = writer
+            self._connected.set()
             pending = list(self._backlog)
             self._backlog.clear()
+            dropped, self.backlog_dropped = self.backlog_dropped, 0
+            if dropped:
+                pending.append({
+                    "type": "system_log",
+                    "level": "warn",
+                    "text": f"前端连接前缓冲已满，已丢弃 {dropped} 条较新的事件。",
+                    "overflow": dropped,
+                })
             for payload in pending:
-                await self._write_unlocked(writer, payload)
+                if not await self._write_unlocked(writer, payload):
+                    break
         try:
-            while not self._closed:
+            while not self._closed and self._writer is writer:
                 try:
                     raw = await reader.readline()
                 except ValueError:
-                    # Oversized single line: discard remainder until newline
+                    # Oversized single line: the reader drops it; carry on with the next frame
                     continue
                 if not raw:
                     break
@@ -132,29 +300,42 @@ class UIBridgeServer:
                     msg = json.loads(text)
                 except ValueError:
                     continue
-                if isinstance(msg, dict):
-                    res = self._on_client_message(msg)
-                    if asyncio.iscoroutine(res):
-                        await res
-        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+                if isinstance(msg, dict) and msg.get("type") != "auth":
+                    try:
+                        res = self._on_client_message(msg)
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - one bad frame never ends the session
+                        pass
+        except (ConnectionError, OSError, asyncio.CancelledError):
             pass
         finally:
             if self._writer is writer:
                 self._writer = None
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:  # noqa: BLE001
-                pass
+            await self._drop(writer)
 
-    async def _write_unlocked(self, writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:
+    async def _write_unlocked(self, writer: asyncio.StreamWriter, payload: dict[str, Any]) -> bool:
+        """Write one frame; a client that fails or does not drain within the write timeout is closed (never waited
+        on), so a stalled frontend cannot wedge the host. True when the frame went out."""
         try:
             line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             writer.write(line)
-            await writer.drain()
-        except (ConnectionResetError, BrokenPipeError, OSError):
+            await asyncio.wait_for(writer.drain(), timeout=self._write_timeout)
+            return True
+        except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError):
             if self._writer is writer:
                 self._writer = None
+            transport = getattr(writer, "transport", None)
+            try:
+                if transport is not None:
+                    transport.abort()
+                else:
+                    writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
 
     async def send(self, payload: dict[str, Any]) -> None:
         if self._closed:
@@ -162,8 +343,10 @@ class UIBridgeServer:
         async with self._send_lock:
             writer = self._writer
             if writer is None:
-                if len(self._backlog) < 512:
+                if len(self._backlog) < self._max_backlog:
                     self._backlog.append(payload)
+                else:
+                    self.backlog_dropped += 1
                 return
             await self._write_unlocked(writer, payload)
 
@@ -179,23 +362,19 @@ class UIBridgeServer:
         writer = self._writer
         self._writer = None
         if writer is not None:
+            await self._drop(writer)
+        server, self._server = self._server, None
+        if server is not None:
+            server.close()
+        for task in list(self._client_tasks):
+            if not task.done() and task is not asyncio.current_task():
+                task.cancel()
+        if server is not None:
             try:
-                writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(server.wait_closed(), timeout=2.0)
             except Exception:  # noqa: BLE001
                 pass
-        if self._server is not None:
-            self._server.close()
-            try:
-                await self._server.wait_closed()
-            except Exception:  # noqa: BLE001
-                pass
-            self._server = None
-        try:
-            if self.socket_path.exists() or self.socket_path.is_symlink():
-                self.socket_path.unlink()
-        except OSError:
-            pass
+        unlink_own_socket(self.socket_path)
 
 
 async def _run_pi_tui_async(
@@ -207,16 +386,27 @@ async def _run_pi_tui_async(
     clear_daily: str = "",
     resume_session_id: str = "",
     continue_last: bool = False,
+    connect_timeout: float = CONNECT_TIMEOUT_SEC,
 ) -> int:
     from .tui import _handle_slash_command
 
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise PiTuiStartError("node is not installed on PATH")
+
     loop = asyncio.get_running_loop()
     sock_path = _safe_ui_socket_path(desk.root)
+    # F-01: per-launch secret only the spawned frontend learns (via a 0600 file it unlinks), never env or argv
+    token = secrets.token_urlsafe(32)
+    token_path: Path | None = None
     quit_event = asyncio.Event()
     host_ready = asyncio.Event()
-    prompt_queue: asyncio.Queue[str] = asyncio.Queue()
+    prompt_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=MAX_QUEUED_PROMPTS)
     queued_count = 0
     host: AntigravityCoordinatorHost | None = None
+    start_error = ""
+    slash_lock = asyncio.Lock()
+    slash_tasks: set[asyncio.Task[Any]] = set()
 
     def _status_payload() -> dict[str, Any]:
         snap = host.status_snapshot() if host is not None else {}
@@ -229,48 +419,17 @@ async def _run_pi_tui_async(
             "queued_prompts": queued_count,
         }
 
-    async def on_client_message(msg: dict[str, Any]) -> None:
-        nonlocal queued_count
-        mtype = str(msg.get("type") or "")
-        if mtype == "quit":
-            quit_event.set()
-            return
-        if mtype == "cancel":
-            if host is not None:
-                await host.cancel_turn()
-                await bridge.send({"type": "system_log", "level": "warn", "text": "已请求取消当前轮次。"})
-            return
-        if mtype == "prompt":
-            text = str(msg.get("text") or "").strip()
-            if not text:
-                return
-            queued_count += 1
-            await prompt_queue.put(text)
-            await bridge.send({"type": "queue_update", "count": queued_count})
-            return
-        if mtype == "list_sessions":
-            sessions: list[dict[str, Any]] = []
-            if host_ready.is_set() and host is not None:
-                try:
-                    sessions = await host.list_resumable_sessions()
-                except Exception as exc:  # noqa: BLE001
-                    await bridge.send({"type": "system_log", "level": "warn", "text": f"无法列出会话：{exc}"})
-            await bridge.send({"type": "sessions_list", "sessions": sessions})
-            return
-        if mtype == "slash":
-            line = str(msg.get("line") or "").strip()
-            if not line:
-                return
-            if not host_ready.is_set() or host is None:
-                if line.split(None, 1)[0].lower() in ("/quit", "/exit"):
-                    quit_event.set()
-                    return
-                await bridge.send({"type": "system_log", "level": "warn", "text": "协调席仍在连接中，请稍候…"})
+    async def run_slash(line: str) -> None:
+        # A02: one slash command at a time, off the NDJSON reader, so cancel and quit frames are read meanwhile
+        async with slash_lock:
+            if quit_event.is_set() or host is None:
                 return
             lines_out: list[str] = []
             try:
                 # pi-tui renders the structured session_resumed event itself.
                 should_exit = await _handle_slash_command(host, line, lines_out.append, resume_recap=False)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 lines_out.append(f"[error] {exc}")
                 should_exit = False
@@ -279,33 +438,83 @@ async def _run_pi_tui_async(
             await bridge.send(_status_payload())
             if should_exit:
                 quit_event.set()
-            return
 
-    bridge = UIBridgeServer(sock_path, on_client_message=on_client_message)
+    def dispatch_slash(line: str) -> asyncio.Task[Any] | None:
+        if len(slash_tasks) >= MAX_PENDING_SLASH:
+            return None
+        task = asyncio.create_task(run_slash(line))
+        slash_tasks.add(task)
+        task.add_done_callback(slash_tasks.discard)
+        return task
+
+    async def cancel_turn() -> None:
+        if host is not None:
+            await host.cancel_turn()
+            await bridge.send({"type": "system_log", "level": "warn", "text": "已请求取消当前轮次。"})
+
+    async def on_client_message(msg: dict[str, Any]) -> asyncio.Task[Any] | None:
+        nonlocal queued_count
+        mtype = str(msg.get("type") or "")
+        if mtype == "quit":
+            quit_event.set()
+            return None
+        if mtype == "cancel":
+            await cancel_turn()
+            return None
+        if mtype == "prompt":
+            text = str(msg.get("text") or "").strip()
+            if not text:
+                return None
+            try:
+                prompt_queue.put_nowait(text)
+            except asyncio.QueueFull:
+                await bridge.send({
+                    "type": "system_log",
+                    "level": "warn",
+                    "text": f"排队的请求已达上限（{MAX_QUEUED_PROMPTS} 条），本条未发送，请稍后重试。",
+                })
+                return None
+            queued_count += 1
+            await bridge.send({"type": "queue_update", "count": queued_count})
+            return None
+        if mtype == "list_sessions":
+            sessions: list[dict[str, Any]] = []
+            if host_ready.is_set() and host is not None:
+                try:
+                    sessions = await host.list_resumable_sessions()
+                except Exception as exc:  # noqa: BLE001
+                    await bridge.send({"type": "system_log", "level": "warn", "text": f"无法列出会话：{exc}"})
+            await bridge.send({"type": "sessions_list", "sessions": sessions})
+            return None
+        if mtype == "slash":
+            line = str(msg.get("line") or "").strip()
+            if not line:
+                return None
+            cmd = line.split(None, 1)[0].lower()
+            if cmd in ("/quit", "/exit"):
+                quit_event.set()
+                return None
+            if not host_ready.is_set() or host is None:
+                await bridge.send({"type": "system_log", "level": "warn", "text": "协调席仍在连接中，请稍候…"})
+                return None
+            if cmd == "/cancel":
+                await cancel_turn()
+                return None
+            task = dispatch_slash(line)
+            if task is None:
+                await bridge.send({
+                    "type": "system_log",
+                    "level": "warn",
+                    "text": f"等待执行的命令已达上限（{MAX_PENDING_SLASH} 条），本条未执行。",
+                })
+            return task
+        return None
+
+    bridge = UIBridgeServer(sock_path, on_client_message=on_client_message, token=token)
     await bridge.start()
 
     desk_settings = desk.settings()
     desk_name = str(desk_settings.get("desk_name") or "").strip() or desk.root.name
-    await bridge.send({
-        "type": "boot",
-        "desk_name": desk_name,
-        "desk_root": str(desk.root),
-        "lanes": _desk_lanes_summary(desk),
-        "serve_summary": _serve_summary(desk),
-    })
-
-    node_bin = shutil.which("node")
-    if not node_bin:
-        await bridge.close()
-        raise RuntimeError("node is not installed on PATH")
-
-    node_proc = await asyncio.create_subprocess_exec(
-        node_bin,
-        str(PI_TUI_ENTRY),
-        "--socket",
-        str(sock_path),
-        cwd=str(desk.root),
-    )
 
     async def on_host_event(ev: dict[str, Any]) -> None:
         etype = str(ev.get("type") or "")
@@ -351,7 +560,7 @@ async def _run_pi_tui_async(
             await bridge.send(_status_payload())
 
     async def start_host() -> None:
-        nonlocal host
+        nonlocal host, start_error
         h = AntigravityCoordinatorHost(
             desk,
             provider_name=provider_name,
@@ -365,55 +574,103 @@ async def _run_pi_tui_async(
         host = h
         try:
             snap = await h.start()
-            host_ready.set()
-            await bridge.send({
-                "type": "init",
-                "desk_name": desk_name,
-                "desk_root": str(desk.root),
-                "lanes": _desk_lanes_summary(desk),
-                "snapshot": snap,
-                "serve_summary": _serve_summary(desk),
-                "models": h.available_models(),
-                "efforts": h.available_efforts(),
-                "replayed_messages": list(h.replayed_history),
-            })
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
-            await bridge.send({
-                "type": "system_log",
-                "level": "error",
-                "text": f"无法启动 Antigravity ACP 协调席：{exc}",
-            })
+            # A05: a host that cannot start ends the launch (non-zero) and closes the frontend: no live empty pane
+            start_error = f"无法启动 Antigravity ACP 协调席：{exc}"
+            await bridge.send({"type": "system_log", "level": "error", "text": start_error})
+            quit_event.set()
+            return
+        host_ready.set()
+        await bridge.send({
+            "type": "init",
+            "desk_name": desk_name,
+            "desk_root": str(desk.root),
+            "lanes": _desk_lanes_summary(desk),
+            "snapshot": snap,
+            "serve_summary": _serve_summary(desk),
+            "models": h.available_models(),
+            "efforts": h.available_efforts(),
+            "replayed_messages": list(h.replayed_history),
+        })
 
-    # Forward SIGTERM cleanly so tmux stop / kill restores terminal and closes host
+    # Forward SIGTERM / SIGHUP (tmux pane closed) cleanly so the terminal is restored and the host closed
     def _on_term() -> None:
         quit_event.set()
 
-    try:
-        loop.add_signal_handler(signal.SIGTERM, _on_term)
-    except (NotImplementedError, RuntimeError):
-        pass
+    handled_signals: list[int] = []
+    for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if signum is None:
+            continue
+        try:
+            loop.add_signal_handler(signum, _on_term)
+            handled_signals.append(signum)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
 
-    start_task = asyncio.create_task(start_host())
-    worker_task = asyncio.create_task(prompt_worker())
-    status_task = asyncio.create_task(status_pusher())
-    proc_wait_task = asyncio.create_task(node_proc.wait())
-    quit_wait_task = asyncio.create_task(quit_event.wait())
-
+    node_proc: asyncio.subprocess.Process | None = None
+    tasks: list[asyncio.Task[Any]] = []
+    proc_wait_task: asyncio.Task[Any] | None = None
     exit_code = 0
     try:
-        done, _ = await asyncio.wait(
-            {proc_wait_task, quit_wait_task},
-            return_when=asyncio.FIRST_COMPLETED,
+        await bridge.send({
+            "type": "boot",
+            "desk_name": desk_name,
+            "desk_root": str(desk.root),
+            "lanes": _desk_lanes_summary(desk),
+            "serve_summary": _serve_summary(desk),
+        })
+        token_path = write_private_token_file(_token_file_path(sock_path), token)
+        node_proc = await asyncio.create_subprocess_exec(
+            node_bin,
+            str(PI_TUI_ENTRY),
+            "--socket",
+            str(sock_path),
+            "--token-file",
+            str(token_path),
+            cwd=str(desk.root),
         )
+        proc_wait_task = asyncio.create_task(node_proc.wait())
+        quit_wait_task = asyncio.create_task(quit_event.wait())
+        connect_task = asyncio.create_task(bridge.wait_connected(timeout=connect_timeout))
+        tasks += [proc_wait_task, quit_wait_task, connect_task]
+
+        # A05: the frontend must connect and authenticate before the host starts; early exit or timeout surfaces
+        done, _ = await asyncio.wait(
+            {proc_wait_task, quit_wait_task, connect_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        connected = connect_task.done() and not connect_task.cancelled() and connect_task.result()
+        remove_token_file(token_path)  # the frontend has read (and unlinked) it, or never will
+        if not connected:
+            if proc_wait_task in done:
+                code = int(proc_wait_task.result() or 0)
+                raise PiTuiStartError(f"pi-tui exited with code {code} before connecting", exit_code=code or 1)
+            if connect_task in done:
+                raise PiTuiStartError(f"pi-tui did not connect within {connect_timeout:g}s")
+            return 0  # SIGTERM / SIGHUP before the frontend came up
+
+        tasks += [
+            asyncio.create_task(start_host()),
+            asyncio.create_task(prompt_worker()),
+            asyncio.create_task(status_pusher()),
+        ]
+        done, _ = await asyncio.wait({proc_wait_task, quit_wait_task}, return_when=asyncio.FIRST_COMPLETED)
         if quit_wait_task in done and node_proc.returncode is None:
             await bridge.send({"type": "shutdown"})
+            # shield: a timed-out wait must not cancel proc_wait_task, which the terminate fallback awaits again
+            wait_exit = asyncio.shield(proc_wait_task)
             try:
-                exit_code = await asyncio.wait_for(proc_wait_task, timeout=2.0)
+                exit_code = int(await asyncio.wait_for(wait_exit, timeout=SHUTDOWN_GRACE_SEC) or 0)
             except asyncio.TimeoutError:
                 try:
                     node_proc.terminate()
-                    exit_code = await asyncio.wait_for(proc_wait_task, timeout=2.0)
-                except (ProcessLookupError, asyncio.TimeoutError):
+                except ProcessLookupError:
+                    pass
+                try:
+                    exit_code = int(await asyncio.wait_for(asyncio.shield(proc_wait_task),
+                                                           timeout=SHUTDOWN_GRACE_SEC) or 0)
+                except asyncio.TimeoutError:
                     try:
                         node_proc.kill()
                     except ProcessLookupError:
@@ -421,20 +678,24 @@ async def _run_pi_tui_async(
                     exit_code = 0
         elif proc_wait_task in done:
             exit_code = int(proc_wait_task.result() or 0)
-            quit_event.set()
+        if start_error:
+            exit_code = exit_code or 1
     finally:
         quit_event.set()
-        for task in (worker_task, status_task, start_task, proc_wait_task, quit_wait_task):
+        remove_token_file(token_path)
+        for task in list(slash_tasks):
+            task.cancel()
+        for task in [*tasks, *list(slash_tasks)]:
             if not task.done():
                 task.cancel()
             try:
                 await task
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 pass
-        if node_proc.returncode is None:
+        if node_proc is not None and node_proc.returncode is None:
             try:
                 node_proc.terminate()
-                await asyncio.wait_for(node_proc.wait(), timeout=2.0)
+                await asyncio.wait_for(node_proc.wait(), timeout=SHUTDOWN_GRACE_SEC)
             except Exception:  # noqa: BLE001
                 try:
                     node_proc.kill()
@@ -443,10 +704,13 @@ async def _run_pi_tui_async(
         await bridge.close()
         if host is not None:
             await host.close()
-        try:
-            loop.remove_signal_handler(signal.SIGTERM)
-        except (NotImplementedError, RuntimeError):
-            pass
+        for signum in handled_signals:
+            try:
+                loop.remove_signal_handler(signum)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+    if start_error:
+        print(f"hansa: {start_error}", file=sys.stderr)
     return exit_code
 
 
@@ -460,7 +724,9 @@ def run_pi_tui(
     resume_session_id: str = "",
     continue_last: bool = False,
 ) -> int:
-    """Launch the MIT `@earendil-works/pi-tui` frontend backed by `AntigravityCoordinatorHost`."""
+    """Launch the MIT `@earendil-works/pi-tui` frontend backed by `AntigravityCoordinatorHost`.
+
+    Raises PiTuiStartError when the frontend never connected, so the caller can fall back to another UI."""
     return asyncio.run(
         _run_pi_tui_async(
             desk,

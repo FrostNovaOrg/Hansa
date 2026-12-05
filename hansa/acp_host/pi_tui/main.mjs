@@ -5,8 +5,10 @@
  * Uses native main-screen differential rendering (`TuiMainScreen`) with hardware cursor
  * positioning so tmux scrollback, mouse selection/copy, and CJK IME candidate windows all
  * behave natively. Communicates with Python `AntigravityCoordinatorHost` via NDJSON over a
- * private 0600 AF_UNIX socket.
+ * private 0600 AF_UNIX socket. The host hands this process alone a per-launch token through a 0600
+ * `--token-file` (read and unlinked at once); the first frame on the socket must authenticate with it.
  */
+import fs from "node:fs";
 import net from "node:net";
 import process from "node:process";
 import {
@@ -84,16 +86,48 @@ const RESUME_LOADING_MESSAGE = "正在获取历史会话…";
 // ── CLI arg parsing ─────────────────────────────────────────────────────────
 function parseArgs(argv) {
   let socketPath = "";
+  let tokenFile = "";
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--socket" && i + 1 < argv.length) {
       socketPath = argv[++i];
+    } else if (argv[i] === "--token-file" && i + 1 < argv.length) {
+      tokenFile = argv[++i];
     }
   }
-  if (!socketPath) {
-    process.stderr.write("hansa-pi-tui: missing --socket PATH\n");
+  if (!socketPath || !tokenFile) {
+    process.stderr.write("hansa-pi-tui: usage: main.mjs --socket PATH --token-file PATH\n");
     process.exit(2);
   }
-  return { socketPath };
+  return { socketPath, tokenFile };
+}
+
+// F-01: read the per-launch bridge token and unlink its file straight away, whether or not the read worked.
+function readTokenFile(tokenFile) {
+  let token = "";
+  try {
+    token = String(fs.readFileSync(tokenFile, "utf8") || "").trim();
+  } finally {
+    try {
+      fs.unlinkSync(tokenFile);
+    } catch {
+      // already gone
+    }
+  }
+  if (!token) throw new Error("empty bridge token");
+  return token;
+}
+
+// A06: tool blocks are keyed by session and call id, so a reused id after /clear or /resume never collides.
+function toolBlockKey(msg) {
+  const tcId = String(msg?.tool_call_id || "");
+  if (!tcId) return "";
+  return `${String(msg?.session_id || "")}\u0000${tcId}`;
+}
+
+// A14: no rendered line may be wider than the width it was rendered for (narrow panes included).
+function clampLines(lines, width) {
+  const w = Math.max(0, Math.floor(Number(width) || 0));
+  return lines.map((line) => (visibleWidth(line) > w ? truncateToWidth(line, w, "") : line));
 }
 
 function fmtTokens(n) {
@@ -147,7 +181,7 @@ class RuleLine {
   }
   invalidate() {}
   render(width) {
-    return [this.colorFn("─".repeat(Math.max(1, width)))];
+    return [this.colorFn("─".repeat(Math.max(0, Math.floor(width))))];
   }
 }
 
@@ -157,7 +191,6 @@ class HeaderBanner {
   }
   invalidate() {}
   render(width) {
-    const innerW = Math.max(20, width - 2);
     const deskName = this.state.deskName || "Hansa Desk";
     const snap = this.state.snapshot || {};
     const modelStr = snap.model
@@ -186,8 +219,8 @@ class HeaderBanner {
         width,
       ),
     );
-    lines.push(cGray("─".repeat(Math.max(1, innerW + 2))));
-    return lines;
+    lines.push(cGray("─".repeat(Math.max(0, Math.floor(width)))));
+    return clampLines(lines, width);
   }
 }
 
@@ -202,16 +235,16 @@ class UserMessageBlock {
   }
   render(width) {
     if (this._cache && this._cacheW === width) return this._cache;
-    const innerW = Math.max(10, width - 4);
+    const innerW = Math.max(2, width - 4);
     const wrapped = wrapTextWithAnsi(this.text, innerW);
     const out = [""];
     wrapped.forEach((line, idx) => {
       const prefix = idx === 0 ? cBoldCyan("❯ ") : "  ";
       out.push(` ${prefix}${cBold(line)}`);
     });
-    this._cache = out;
+    this._cache = clampLines(out, width);
     this._cacheW = width;
-    return out;
+    return this._cache;
   }
 }
 
@@ -226,7 +259,7 @@ class InboxMessageBlock {
   }
   render(width) {
     if (this._cache && this._cacheW === width) return this._cache;
-    const innerW = Math.max(12, width - 5);
+    const innerW = Math.max(2, width - 5);
     const out = ["", truncateToWidth(` ${cBoldYellow("⚡ hansa inbox")} ${cGray("(后台自动唤醒)")}`, width)];
     for (const rawLine of this.text.split("\n")) {
       const wrapped = wrapTextWithAnsi(rawLine, innerW);
@@ -234,9 +267,9 @@ class InboxMessageBlock {
         out.push(` ${cYellow("│")} ${cDim(w)}`);
       }
     }
-    this._cache = out;
+    this._cache = clampLines(out, width);
     this._cacheW = width;
-    return out;
+    return this._cache;
   }
 }
 
@@ -294,7 +327,7 @@ class ToolCallBlock {
 
     const lines = [truncateToWidth(summary, width)];
     if (expanded) {
-      const innerW = Math.max(12, width - 6);
+      const innerW = Math.max(2, width - 6);
       const argKeys = Object.keys(this.args || {});
       if (argKeys.length > 0) {
         let argJson = "";
@@ -322,10 +355,10 @@ class ToolCallBlock {
         }
       }
     }
-    this._cache = lines;
+    this._cache = clampLines(lines, width);
     this._cacheW = width;
     this._cacheExpanded = expanded;
-    return lines;
+    return this._cache;
   }
 }
 
@@ -342,19 +375,24 @@ class NoticeBlock {
   }
   render(width) {
     if (this._cache && this._cacheW === width) return this._cache;
-    const innerW = Math.max(12, width - 4);
+    const innerW = Math.max(2, width - 4);
     const out = [];
     const lines = this.text.split("\n");
     lines.forEach((line, idx) => {
-      const prefix = idx === 0 && this.badge ? `${this.badge} ` : "  ";
-      const wrapped = wrapTextWithAnsi(line, Math.max(10, innerW - visibleWidth(prefix)));
+      let prefix = idx === 0 && this.badge ? `${this.badge} ` : "  ";
+      if (idx === 0 && this.badge && innerW - visibleWidth(prefix) < 8) {
+        // A14: a badge too wide to share a narrow pane with its text gets a line of its own
+        out.push(` ${this.badge}`);
+        prefix = "  ";
+      }
+      const wrapped = wrapTextWithAnsi(line, Math.max(2, innerW - visibleWidth(prefix)));
       wrapped.forEach((w, j) => {
         out.push(` ${j === 0 ? prefix : "  "}${this.colorFn(w)}`);
       });
     });
-    this._cache = out;
+    this._cache = clampLines(out, width);
     this._cacheW = width;
-    return out;
+    return this._cache;
   }
 }
 
@@ -471,7 +509,7 @@ class FooterBar {
       line2 = truncateToWidth(left2, width);
     }
 
-    return [line1, line2];
+    return clampLines([line1, line2], width);
   }
 }
 
@@ -490,13 +528,13 @@ class FramedOverlay {
     this.list?.handleInput(data);
   }
   render(width) {
-    const w = Math.max(24, width);
-    const inner = w - 4;
+    const w = Math.max(4, Math.floor(width));
+    const inner = Math.max(0, w - 4);
     const b = this.borderColorFn;
     const out = [];
-    const titleStr = ` ${this.title} `;
+    const titleStr = truncateToWidth(` ${this.title} `, Math.max(0, w - 4), "");
     const titleW = visibleWidth(titleStr);
-    const topFill = Math.max(1, w - 3 - titleW);
+    const topFill = Math.max(0, w - 3 - titleW);
     out.push(b("╭─") + cBold(titleStr) + b("─".repeat(topFill) + "╮"));
 
     const pushRow = (content) => {
@@ -518,7 +556,7 @@ class FramedOverlay {
       pushRow(cGray(this.footerHint));
     }
     out.push(b("╰" + "─".repeat(w - 2) + "╯"));
-    return out;
+    return clampLines(out, width);
   }
 }
 
@@ -534,7 +572,15 @@ class ResumeSelectList extends SelectList {
 
 // ── Main application ────────────────────────────────────────────────────────
 function main() {
-  const { socketPath } = parseArgs(process.argv);
+  const { socketPath, tokenFile } = parseArgs(process.argv);
+  let bridgeToken = "";
+  try {
+    bridgeToken = readTokenFile(tokenFile);
+  } catch (err) {
+    process.stderr.write(`hansa-pi-tui: cannot read the bridge token: ${String(err?.message || err)}\n`);
+    process.exit(2);
+    return;
+  }
 
   const state = {
     deskName: "Hansa",
@@ -1051,6 +1097,20 @@ function main() {
     sendJson({ type: "prompt", text });
   };
 
+  function endBusy() {
+    finalizeMarkdown();
+    state.busy = false;
+    state.busySince = 0;
+    hideLoader();
+    if (pendingResume) showLoader(RESUME_LOADING_MESSAGE);
+  }
+
+  // A06: the host's snapshot is authoritative. Its busy flag can lag a turn_start (the turn lock is taken just
+  // before), but an idle snapshot always follows the turn's end, so it clears a busy state a lost turn_end left.
+  function syncBusyFromSnapshot(snapshot) {
+    if (snapshot && snapshot.busy === false && state.busy) endBusy();
+  }
+
   // ── Incoming Host NDJSON event handler ───────────────────────────────────
   function handleHostMessage(msg) {
     const t = String(msg.type || "");
@@ -1073,8 +1133,8 @@ function main() {
       if (Array.isArray(msg.lanes)) state.lanes = msg.lanes;
       if (msg.snapshot) state.snapshot = msg.snapshot;
       if (msg.serve_summary) state.serveSummary = msg.serve_summary;
-      if (Array.isArray(msg.models) && msg.models.length) state.models = msg.models;
-      if (Array.isArray(msg.efforts) && msg.efforts.length) state.efforts = msg.efforts;
+      if (Array.isArray(msg.models)) state.models = msg.models;
+      if (Array.isArray(msg.efforts)) state.efforts = msg.efforts;
       refreshAutocomplete();
       hideLoader();
       if (Array.isArray(msg.replayed_messages) && msg.replayed_messages.length > 0) {
@@ -1101,9 +1161,11 @@ function main() {
     if (t === "status") {
       if (msg.snapshot) state.snapshot = msg.snapshot;
       if (msg.serve_summary) state.serveSummary = msg.serve_summary;
-      if (Array.isArray(msg.models) && msg.models.length) state.models = msg.models;
-      if (Array.isArray(msg.efforts) && msg.efforts.length) state.efforts = msg.efforts;
+      // A06: an empty list from the host means "none advertised": clear stale choices instead of keeping them
+      if (Array.isArray(msg.models)) state.models = msg.models;
+      if (Array.isArray(msg.efforts)) state.efforts = msg.efforts;
       if (typeof msg.queued_prompts === "number") state.queuedPrompts = msg.queued_prompts;
+      syncBusyFromSnapshot(msg.snapshot);
       tui.requestRender();
       return;
     }
@@ -1180,7 +1242,8 @@ function main() {
       // Finalize current markdown paragraph so chronological interleaving stays clear
       finalizeMarkdown();
       const tb = new ToolCallBlock(msg, () => state.showToolDetails);
-      if (tb.toolCallId) toolBlocks.set(tb.toolCallId, tb);
+      const key = toolBlockKey(msg);
+      if (key) toolBlocks.set(key, tb);
       allToolBlocks.push(tb);
       transcriptContainer.addChild(tb);
       activeToolLabel = tb.role === "coordinator" ? tb.name : `${tb.role}:${tb.name}`;
@@ -1190,8 +1253,8 @@ function main() {
     }
 
     if (t === "tool_call_update") {
-      const tcId = String(msg.tool_call_id || "");
-      const tb = tcId ? toolBlocks.get(tcId) : null;
+      const key = toolBlockKey(msg);
+      const tb = key ? toolBlocks.get(key) : null;
       if (tb) {
         tb.update(msg);
       }
@@ -1204,11 +1267,9 @@ function main() {
     }
 
     if (t === "turn_end") {
-      finalizeMarkdown();
-      state.busy = false;
-      state.busySince = 0;
-      hideLoader();
-      if (pendingResume) showLoader(RESUME_LOADING_MESSAGE);
+      // A06: a failed turn ends with turn_end too (its error field set); the failure itself is reported by the
+      // caller's own system_log, so here it only ends the busy state
+      endBusy();
       return;
     }
 
@@ -1317,6 +1378,9 @@ function main() {
   let lineBuf = "";
   sock = net.createConnection(socketPath);
   sock.setEncoding("utf8");
+  // F-01: the first frame authenticates this connection; the host serves nothing before it
+  sendJson({ type: "auth", token: bridgeToken });
+  bridgeToken = "";
   sock.on("data", (chunk) => {
     lineBuf += chunk;
     let idx;
@@ -1324,11 +1388,25 @@ function main() {
       const line = lineBuf.slice(0, idx).trim();
       lineBuf = lineBuf.slice(idx + 1);
       if (!line) continue;
+      let msg;
       try {
-        const msg = JSON.parse(line);
-        if (msg && typeof msg === "object") handleHostMessage(msg);
+        msg = JSON.parse(line);
       } catch {
-        // Ignore malformed frame
+        continue; // Ignore malformed frame
+      }
+      if (!msg || typeof msg !== "object") continue;
+      // A06: a handler error is shown, never mistaken for (and swallowed as) malformed JSON
+      try {
+        handleHostMessage(msg);
+      } catch (err) {
+        try {
+          transcriptContainer.addChild(
+            new NoticeBlock(cBoldRed("[frontend]"), `处理 ${String(msg.type || "?")} 事件出错：${String(err?.message || err)}`, cRed),
+          );
+          tui.requestRender();
+        } catch {
+          // rendering itself failed; nothing more to show
+        }
       }
     }
   });
@@ -1346,5 +1424,18 @@ function main() {
   process.on("SIGTERM", () => requestQuit());
   process.on("SIGINT", () => requestQuit());
 }
+
+export {
+  FooterBar,
+  FramedOverlay,
+  HeaderBanner,
+  InboxMessageBlock,
+  NoticeBlock,
+  RuleLine,
+  ToolCallBlock,
+  UserMessageBlock,
+  clampLines,
+  toolBlockKey,
+};
 
 main();

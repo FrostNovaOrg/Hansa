@@ -789,17 +789,24 @@ def launch_tui(
             )
         )
     if pref in ("", "pi", "pi-tui") and pi_tui_available():
-        from .ui_bridge import run_pi_tui
+        from .ui_bridge import PiTuiStartError, run_pi_tui
 
-        return run_pi_tui(
-            desk,
-            provider_name=provider_name,
-            model=model,
-            effort=effort,
-            clear_daily=clear_daily,
-            resume_session_id=resume_session_id,
-            continue_last=continue_last,
-        )
+        try:
+            return run_pi_tui(
+                desk,
+                provider_name=provider_name,
+                model=model,
+                effort=effort,
+                clear_daily=clear_daily,
+                resume_session_id=resume_session_id,
+                continue_last=continue_last,
+            )
+        except PiTuiStartError as exc:
+            # A05: the frontend never came up (Node exited early or never authenticated); the host was not
+            # started, so the next frontend starts it afresh
+            print(f"hansa: pi-tui frontend unavailable ({exc}); falling back", file=sys.stderr)
+            if pref in ("pi", "pi-tui"):
+                return exc.exit_code or 1
     if pref in ("", "textual") and textual_available():
         return run_textual_tui(
             desk,

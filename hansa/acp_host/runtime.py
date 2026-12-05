@@ -1321,9 +1321,14 @@ class AntigravityCoordinatorHost:
                 self.lifecycle.on_turn_start()
             if self.keepalive is not None:
                 self.keepalive.on_real_turn_start()
+            # A06: once turn_start is out, a terminal turn_end always follows (with an error when the turn failed),
+            # so a frontend never stays busy after a failed or cancelled turn
+            turn_started = turn_ended = False
+            turn_error = ""
             try:
                 # PM-1: _driver_prompt records the turn origin inside this try, so lifecycle/keepalive always see
                 # the turn end
+                turn_started = True
                 await self._emit({"type": "turn_start", "origin": origin, "text": text})
                 self._write_status_file()
                 res: dict[str, Any] | None = None
@@ -1348,13 +1353,26 @@ class AntigravityCoordinatorHost:
                         raise
                 assert res is not None
                 self._note_turn_usage(res)
+                turn_ended = True
                 await self._emit({"type": "turn_end", "origin": origin, "result": res})
 
                 # Host-driven active between-turn compaction (does not wait 60s for idle)
                 if self.lifecycle is not None and self.lifecycle.needs_working_compact(self.driver.context_used):
                     await self._enforce_working_context_budget_unlocked()
                 return res
+            except asyncio.CancelledError:
+                turn_error = "cancelled"
+                raise
+            except BaseException as exc:
+                turn_error = f"{type(exc).__name__}: {exc}"
+                raise
             finally:
+                if turn_started and not turn_ended:
+                    try:
+                        await self._emit({"type": "turn_end", "origin": origin, "result": None,
+                                          "error": turn_error or "turn ended without a result"})
+                    except BaseException:  # noqa: BLE001 - never mask the turn's own outcome
+                        pass
                 if self.lifecycle is not None:
                     self.lifecycle.on_turn_end()
                 if self.keepalive is not None:

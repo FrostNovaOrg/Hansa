@@ -1572,11 +1572,15 @@ class AntigravityResumeFixesTest(DeskCase):
         state: dict = {}
 
         class FakeBridge:
-            def __init__(self, path, *, on_client_message):
+            def __init__(self, path, *, on_client_message, token):
                 state["on_client"] = on_client_message
+                state["token"] = token
 
             async def start(self):
                 return None
+
+            async def wait_connected(self, timeout=5.0):
+                return True
 
             async def send(self, payload):
                 sent.append(payload)
@@ -1597,6 +1601,12 @@ class AntigravityResumeFixesTest(DeskCase):
                 return 0
 
         async def fake_exec(*args, **kw):
+            # F-01: the token reaches the frontend only through its 0600 token file, never argv or environment
+            self.assertNotIn(state["token"], " ".join(map(str, args)))
+            self.assertNotIn(state["token"], " ".join(map(str, (kw.get("env") or {}).values())))
+            token_file = Path(args[args.index("--token-file") + 1])
+            self.assertEqual(token_file.read_text(encoding="utf-8"), state["token"])
+            self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
             state["proc"] = FakeProc()
             return state["proc"]
 
@@ -1650,14 +1660,15 @@ class AntigravityResumeFixesTest(DeskCase):
             await state["on_client"]({"type": "list_sessions"})
             self.assertEqual(sent[-1], {"type": "sessions_list", "sessions": [{"session_id": SID_OLD, "current": True}]})
             before_switch = len(sent)
-            await state["on_client"]({"type": "slash", "line": f"/resume {SID_NEW}"})
+            # A02: slash commands run as tracked background tasks; the handler hands the task back
+            await (await state["on_client"]({"type": "slash", "line": f"/resume {SID_NEW}"}))
             switched = sent[before_switch:]
             self.assertEqual(switched[0]["type"], "session_resumed")
             self.assertEqual(switched[0]["session_id"], SID_NEW)
             self.assertEqual(switched[0]["replayed_messages"], [{"role": "assistant", "text": "Switched conversation"}])
             self.assertTrue(all(p["type"] == "status" for p in switched[1:]))
             self.assertEqual(switched[-1]["type"], "status")
-            await state["on_client"]({"type": "slash", "line": f"/resume {SID_MISSING}"})
+            await (await state["on_client"]({"type": "slash", "line": f"/resume {SID_MISSING}"}))
             self.assertEqual(sent[-2]["type"], "command_result")
             self.assertIn("session missing", sent[-2]["text"])
             await state["on_client"]({"type": "quit"})

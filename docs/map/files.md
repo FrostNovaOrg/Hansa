@@ -373,6 +373,7 @@
 - `tests/git_env.py`
 - `tests/kit.py`
 - `tests/linux_sandbox_probe.sh`
+- `tests/pi_tui_render.mjs`
 - `tests/pi_tui_resume.mjs`
 - `tests/run_parallel.py`
 - `tests/test_acp_host.py`

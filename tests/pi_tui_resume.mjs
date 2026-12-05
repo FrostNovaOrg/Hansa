@@ -21,14 +21,22 @@ class Markdown extends Text {}
 async function launch() {
   // Run the real entry point with an in-memory socket and fake terminal components.
   const sent = [];
+  const auth = [];
+  const unlinked = [];
   const socket = Object.assign(new EventEmitter(), {
     setEncoding() {},
-    write(line) { sent.push(JSON.parse(line)); },
+    write(line) {
+      const frame = JSON.parse(line);
+      (frame.type === "auth" ? auth : sent).push(frame);
+    },
   });
   let screen;
   const imports = {
+    "node:fs": { default: { readFileSync: () => "launch-token\n", unlinkSync: (path) => unlinked.push(path) } },
     "node:net": { default: { createConnection: () => socket } },
-    "node:process": { default: { argv: ["node", "main.mjs", "--socket", "fake"], cwd: () => "/desk", on() {} } },
+    "node:process": {
+      default: { argv: ["node", "main.mjs", "--socket", "fake", "--token-file", "fake.tok"], cwd: () => "/desk", on() {} },
+    },
     "@earendil-works/pi-tui": {
       Container, Markdown, Text, Spacer: class {}, ProcessTerminal: class {},
       CombinedAutocompleteProvider: class { constructor(commands) { this.commands = commands; } },
@@ -74,7 +82,7 @@ async function launch() {
   await entry.evaluate();
   const [, transcript, , activity, editor] = screen.children;
   return {
-    screen, sent, editor, transcript, activity,
+    screen, sent, auth, unlinked, editor, transcript, activity,
     submit: (line) => editor.onSubmit(line),
     reply: (type, fields) => socket.emit("data", JSON.stringify({ type, ...fields }) + "\n"),
     transcriptText: () => transcript.children.map((block) => block.text || "").join("\n"),
@@ -82,6 +90,9 @@ async function launch() {
 }
 
 const ui = await launch();
+// the first frame authenticates with the token file's content, and the file is unlinked once read
+assert.deepEqual(ui.auth, [{ type: "auth", token: "launch-token" }]);
+assert.deepEqual(ui.unlinked, ["fake.tok"]);
 assert(ui.editor.autocomplete.commands.some((command) => command.name === "resume"));
 ui.submit("/resume");
 assert.match(ui.transcriptText(), /连接中/);
