@@ -96,10 +96,14 @@ _USAGE_COUNTER_KEYS = ("cachedReadTokens", "cacheReadInputTokens", "cache_read_t
 
 
 def _counter_value(value: Any) -> int | None:
-    """One usage counter as a token count, or None when it is none: booleans are not token counts, and neither
-    are non-finite floats (inf, -inf, nan), non-numeric strings or other objects. Finite ints and floats and
-    integer strings ("0" included) are; never raises."""
-    if value is None or isinstance(value, bool):
+    """One usage counter as a token count, or None when it is none. Only int (not bool), finite float and integer
+    str ("0" included) are token counts; booleans, non-finite floats (inf, -inf, nan), bytes, bytearray, None,
+    non-numeric strings and other objects are not. Never raises.
+
+    Boundary: this governs the Python usage dicts runtime.py receives after the ACP SDK deserialized a prompt
+    response. JSON coercion done upstream inside the agent-client-protocol SDK (e.g. a JSON true read as 1, or a
+    non-integer float dropped) happens before this point and is accepted as it is."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
     if isinstance(value, float) and not math.isfinite(value):
         return None
@@ -1685,7 +1689,7 @@ class AntigravityCoordinatorHost:
                 except Exception as exc:  # noqa: BLE001
                     await self._emit({"type": "system_log", "text": f"hansa: inbox turn error: {exc}"})
         except asyncio.CancelledError:
-            return
+            raise  # a cancelled delivery task reports itself cancelled (close() awaits it and catches that)
 
     async def _status_heartbeat_loop(self) -> None:
         try:

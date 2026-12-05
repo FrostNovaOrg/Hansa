@@ -1999,6 +1999,96 @@ class ACPHostHardeningTest(DeskCase):
         self.assertTrue(any(e.get("type") == "system_log" and "inbox notification skipped" in e.get("text", "")
                             for e in events))
 
+    def test_f09_a_poison_notification_is_dropped_and_never_strands_the_next(self) -> None:
+        """A notification whose formatting raises every time is dropped (and counted) by coalesce_nowait(), so the
+        valid one behind it is delivered, by the bridge and by the host's delivery loop; a valid item too large for
+        the current batch still waits first in line for the next."""
+        from unittest import mock
+
+        from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage
+
+        real_parts = inbox_bridge._delivered_parts
+
+        def parts(item):
+            if "POISON" in item.content:
+                raise RuntimeError("cannot format this notification")
+            return real_parts(item)
+
+        with mock.patch.object(inbox_bridge, "_delivered_parts", side_effect=parts):
+            bridge = InboxBridge(self.tmp / "unused.sock", max_batch_bytes=1024)  # never started: no socket
+            bridge.put_nowait(InboxMessage(content="[hansa] POISON"))
+            bridge.put_nowait(InboxMessage(content="[hansa] desk: t0003 done"))
+            batch = bridge.coalesce_nowait()
+            self.assertIsNotNone(batch)
+            self.assertEqual(batch.content, "[hansa] desk: t0003 done")
+            self.assertEqual((bridge.pending_count, bridge.dropped_count), (0, 1))
+            # only poison: nothing to deliver, and the queue is empty afterwards
+            bridge.put_nowait(InboxMessage(content="[hansa] POISON again"))
+            self.assertIsNone(bridge.coalesce_nowait())
+            self.assertEqual((bridge.pending_count, bridge.dropped_count), (0, 2))
+            # a poison item between two valid ones is dropped; the capacity break still keeps what does not fit
+            bridge.put_nowait(InboxMessage(content="[hansa] a " + "x" * 600))
+            bridge.put_nowait(InboxMessage(content="[hansa] POISON middle"))
+            bridge.put_nowait(InboxMessage(content="[hansa] b " + "y" * 600))
+            first = bridge.coalesce_nowait()
+            self.assertTrue(first.content.startswith("[hansa] a "))
+            self.assertNotIn("POISON", first.content)
+            self.assertEqual((bridge.pending_count, bridge.dropped_count), (1, 3))
+            self.assertTrue(bridge.coalesce_nowait().content.startswith("[hansa] b "))
+            self.assertEqual(bridge.pending_count, 0)
+
+            async def run() -> list:
+                host, _ = self._host(_HostDriver())
+                delivered: list = []
+
+                async def fake_send_prompt(text, *, origin="principal"):
+                    delivered.append((text, origin))
+                    return {"text": ""}
+
+                host.send_prompt = fake_send_prompt
+                host.inbox_bridge = InboxBridge(self.tmp / "unused-2.sock")
+                host.inbox_bridge.put_nowait(InboxMessage(content="[hansa] POISON first"))
+                host.inbox_bridge.put_nowait(InboxMessage(content="[hansa] desk: t0004 ready"))
+                task = asyncio.create_task(host._inbox_delivery_loop())
+                try:
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while not delivered and asyncio.get_running_loop().time() < deadline:
+                        await asyncio.sleep(0.05)
+                finally:
+                    host._closed = True
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                self.assertEqual(host.inbox_bridge.pending_count, 0)
+                return delivered
+
+            delivered = asyncio.run(run())
+        self.assertEqual(len(delivered), 1)
+        self.assertIn("[hansa] desk: t0004 ready", delivered[0][0])
+        self.assertNotIn("POISON", delivered[0][0])
+        self.assertEqual(delivered[0][1], "hansa_untrusted")
+
+    def test_f09_cancelling_the_inbox_delivery_loop_leaves_it_cancelled(self) -> None:
+        from hansa.acp_host.inbox_bridge import InboxBridge
+
+        async def run():
+            host, _ = self._host(_HostDriver())
+            host.inbox_bridge = InboxBridge(self.tmp / "unused.sock")
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            await asyncio.sleep(0.05)  # inside its wait
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=10)
+            self.assertIn(task, done)
+            self.assertTrue(task.cancelled())
+            # close() cancels and awaits the delivery task without raising
+            host, _ = self._host(None)
+            host.inbox_bridge = InboxBridge(self.tmp / "unused-2.sock")
+            host._inbox_task = asyncio.create_task(host._inbox_delivery_loop())
+            await asyncio.sleep(0.05)
+            await host.close()
+            self.assertTrue(host._inbox_task.cancelled())
+
+        asyncio.run(run())
+
     def test_f09_inbox_queue_and_batches_are_bounded_and_enveloped(self) -> None:
         from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage, envelope
 
@@ -2757,7 +2847,8 @@ class ACPHostHardeningTest(DeskCase):
         raising; (c) finite ints, finite floats and integer strings (0 and "0" included) are readings."""
         from hansa.acp_host.runtime import _has_usage_counters, _usage_counters
 
-        rejected = (float("inf"), float("-inf"), float("nan"), True, False, None, "bad", "1.5", [], {}, object())
+        rejected = (float("inf"), float("-inf"), float("nan"), True, False, None, "bad", "1.5", [], {}, object(),
+                    b"12", bytearray(b"12"), b"0", memoryview(b"7"))
         accepted = ((0, 0), ("0", 0), (7, 7), ("12", 12), (3.9, 3), (-5, 0), (" 4 ", 4))
         for key in ("cachedReadTokens", "inputTokens", "output_tokens"):
             for value in rejected:

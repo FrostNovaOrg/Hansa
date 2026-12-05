@@ -144,7 +144,8 @@ class InboxBridge:
     def coalesce_nowait(self) -> InboxMessage | None:
         """Take pending notifications, oldest first, into one untrusted batch whose delivered body (each part
         [hansa]-prefixed and escaped, joined by blank lines) is at most max_batch_bytes UTF-8 bytes; what does not
-        fit stays pending, first in line. A single larger notification is clipped to fit."""
+        fit stays pending, first in line. A single larger notification is clipped to fit. A notification that cannot
+        be formatted at all is dropped (and counted), so it never holds up the ones behind it."""
         if not self._pending:
             return None
         cap = self.max_batch_bytes
@@ -153,11 +154,16 @@ class InboxBridge:
         last: InboxMessage | None = None
         while self._pending:
             item = self._pending[0]
-            item_parts = _delivered_parts(item)
+            try:
+                item_parts = _delivered_parts(item)
+                sizes = [len(p.encode("utf-8")) for p in item_parts]
+            except Exception:  # noqa: BLE001 - a poison notification is dropped, never left first in line
+                self._pending.popleft()
+                self.dropped_count += 1
+                continue
             if not item_parts:
                 self._pending.popleft()
                 continue
-            sizes = [len(p.encode("utf-8")) for p in item_parts]
             need = sum(sizes) + 2 * (len(item_parts) - 1) + (2 if parts else 0)
             if parts and used + need > cap:
                 break  # the next batch starts with it
