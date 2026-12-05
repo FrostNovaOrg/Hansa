@@ -394,6 +394,7 @@
 - `tests/test_hansa.py`
 - `tests/test_helper_broker.py`
 - `tests/test_install.py`
+- `tests/test_keepalive.py`
 - `tests/test_lanes.py`
 - `tests/test_menu.py`
 - `tests/test_merge.py`

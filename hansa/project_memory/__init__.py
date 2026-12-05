@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from .project import DEFAULT_CONFIG, ProjectContext, get_data_root, load_config, resolve_project
 from .prompts import build_checkpoint_reason, build_session_start_context
-from .store import apply_checkpoint, index_stats, read_index, redact_text, search_memory
+from .store import apply_checkpoint, index_stats, read_index, rebuild_search_index, redact_text, search_memory
 from .trigger import (
     build_pre_compact_prompt,
     evaluate_stop,
@@ -36,6 +36,7 @@ __all__ = [
     "mark_pre_compact_flushed",
     "prune_stale_runtime",
     "read_index",
+    "rebuild_search_index",
     "record_active_conversation",
     "record_tool_use",
     "redact_text",

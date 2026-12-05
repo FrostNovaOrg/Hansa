@@ -8,12 +8,14 @@ import os
 import re
 import shutil
 import sqlite3
+import unicodedata
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .project import ProjectContext, load_config
+from .project import ProjectContext, load_config, readonly_mode
 
 SECTION_ORDER: Tuple[str, ...] = ("decisions", "gotchas", "preferences", "active_work")
 
@@ -68,6 +70,26 @@ def _normalize_item_text(text: str, max_chars: int = 220) -> str:
     return collapsed
 
 
+def _readonly_mode() -> bool:
+    """True when PROJECT_MEMORY_MODE marks a readonly (helper) or disabled session."""
+    return readonly_mode()
+
+
+def truncate_utf8(text: str, max_bytes: int, *, at_line: bool = False) -> Tuple[str, bool]:
+    """Cut text to at most max_bytes UTF-8 bytes without splitting a character.
+
+    With at_line=True the cut backs up to the last full line when one fits. Returns
+    (text, truncated)."""
+    raw = text.encode("utf-8")
+    limit = max(0, int(max_bytes))
+    if len(raw) <= limit:
+        return text, False
+    cut = raw[:limit].decode("utf-8", errors="ignore")
+    if at_line and "\n" in cut:
+        cut = cut[: cut.rfind("\n")]
+    return cut, True
+
+
 def _today_str() -> str:
     return dt.datetime.now().strftime("%Y-%m-%d")
 
@@ -91,11 +113,18 @@ def _project_lock(memory_dir: Path) -> Iterator[None]:
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        fh.write(content)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _load_meta(project: ProjectContext) -> Dict[str, Any]:
@@ -116,17 +145,6 @@ def _load_meta(project: ProjectContext) -> Dict[str, Any]:
         "next_seq": {meta[1]: 1 for meta in SECTION_META.values()},
     }
 
-
-def _save_meta(project: ProjectContext, meta: Dict[str, Any]) -> None:
-    meta["name"] = project.name
-    meta["key"] = project.key
-    meta["canonical_root"] = str(project.canonical_root)
-    meta["storage_mode"] = project.storage_mode
-    meta["updated_at"] = _now_iso()
-    _atomic_write_text(
-        project.memory_dir / "meta.json",
-        json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
-    )
 
 
 def _parse_index(content: str) -> Dict[str, List[IndexItem]]:
@@ -173,20 +191,101 @@ def _sync_next_seq(meta: Dict[str, Any], sections: Dict[str, List[IndexItem]]) -
     return seq
 
 
-def _snapshot_index(project: ProjectContext, retain: int) -> None:
+def _snapshot_stamp() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def _stage_snapshot(project: ProjectContext) -> Optional[Path]:
+    """Copy index.md to a NEW uniquely named snapshot (no pruning yet); returns it, or None
+    without index.md. The name carries microseconds plus a random suffix and is created
+    exclusively, so it never replaces (or, on failure, removes) a retained snapshot even when
+    the timestamp repeats."""
     index_path = project.memory_dir / "index.md"
     if not index_path.is_file():
-        return
+        return None
     snap_dir = project.memory_dir / "snapshots"
     snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    shutil.copy2(index_path, snap_dir / f"index-{ts}.md")
-    snaps = sorted(snap_dir.glob("index-*.md"))
-    for old in snaps[: max(0, len(snaps) - max(1, retain))]:
+    stamp = _snapshot_stamp()
+    for attempt in range(64):
+        target = snap_dir / f"index-{stamp}-{uuid.uuid4().hex[:6]}.md"
         try:
-            old.unlink()
-        except OSError:
-            pass
+            os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+        except FileExistsError:
+            if attempt == 63:
+                raise
+            continue
+        break
+    try:
+        shutil.copy2(index_path, target)
+    except BaseException:
+        _unlink_quiet(target)  # ours: created exclusively above
+        raise
+    return target
+
+
+def _prune_snapshots(project: ProjectContext, retain: int, keep: Optional[Path] = None) -> None:
+    """Keep the newest `retain` snapshots; `keep` (the one just taken) always counts as one."""
+    snap_dir = project.memory_dir / "snapshots"
+    if not snap_dir.is_dir():
+        return
+    snaps = sorted(p for p in snap_dir.glob("index-*.md") if p != keep)
+    room = max(1, retain) - (1 if keep is not None and keep.is_file() else 0)
+    for old in snaps[: max(0, len(snaps) - room)]:
+        _unlink_quiet(old)
+
+
+def _backup_meta(meta_path: Path) -> Optional[Path]:
+    """A second name for the live meta.json (hard link: no data blocks needed), or None when
+    there is no meta.json yet. Without hard-link support, a copy (whose failure aborts the save
+    before anything live changed)."""
+    if not meta_path.is_file():
+        return None
+    backup = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.bak")
+    try:
+        os.link(meta_path, backup)
+    except FileExistsError:
+        raise
+    except OSError:
+        try:
+            shutil.copy2(meta_path, backup)
+        except BaseException:
+            _unlink_quiet(backup)
+            raise
+    return backup
+
+
+def _unlink_quiet(path: Optional[Path]) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _stage_text(path: Path, content: str) -> Path:
+    """Write content to an fsynced temp file next to `path` (not yet replacing it)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.staged")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        _unlink_quiet(tmp_path)
+        raise
+    return tmp_path
+
+
+def _meta_text(project: ProjectContext, meta: Dict[str, Any]) -> str:
+    meta["name"] = project.name
+    meta["key"] = project.key
+    meta["canonical_root"] = str(project.canonical_root)
+    meta["storage_mode"] = project.storage_mode
+    meta["updated_at"] = _now_iso()
+    return json.dumps(meta, ensure_ascii=False, indent=2) + "\n"
+
 
 
 def read_index(project: ProjectContext) -> str:
@@ -241,10 +340,15 @@ def index_stats(project: ProjectContext, config: Optional[Dict[str, Any]] = None
     }
 
 
+_DB_TIMEOUT_SEC = 5.0
+
+
 def _open_db(project: ProjectContext) -> sqlite3.Connection:
     db_path = project.memory_dir / "search.sqlite"
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn = sqlite3.connect(str(db_path), timeout=_DB_TIMEOUT_SEC)
     conn.execute("PRAGMA journal_mode=WAL")
+    # Bookkeeping for catch-up: the JSONL signature the index was last fully synced to.
+    conn.execute("CREATE TABLE IF NOT EXISTS index_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS episodes (
@@ -272,21 +376,209 @@ def _open_db(project: ProjectContext) -> sqlite3.Connection:
     return conn
 
 
-def _append_episode(
+_SQLITE_CORRUPT_CODES = (11, 26)  # SQLITE_CORRUPT, SQLITE_NOTADB
+
+
+def _is_corrupt_db_error(exc: BaseException) -> bool:
+    """DatabaseError meaning the file is damaged (not a transient lock/busy OperationalError)."""
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (int(code) & 0xFF) in _SQLITE_CORRUPT_CODES
+    return not isinstance(exc, sqlite3.OperationalError)
+
+
+def _quarantine_db(project: ProjectContext) -> Optional[Path]:
+    """Move a damaged search.sqlite (and its WAL/SHM side files) aside; returns the new path."""
+    db_path = project.memory_dir / "search.sqlite"
+    if not db_path.exists():
+        return None
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    target = db_path.with_name(f"search.sqlite.corrupt-{ts}")
+    os.replace(db_path, target)
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = db_path.with_name(db_path.name + suffix)
+        if side.exists():
+            try:
+                os.replace(side, target.with_name(target.name + suffix))
+            except OSError:
+                pass
+    return target
+
+
+def _iter_episode_records(project: ProjectContext, *, newest_first: bool = False) -> Iterator[Dict[str, Any]]:
+    """Yield episode records from the JSONL source of truth, skipping malformed lines."""
+    ep_dir = project.memory_dir / "episodes"
+    if not ep_dir.is_dir():
+        return
+    files = sorted(ep_dir.glob("*.jsonl"), reverse=newest_first)
+    for path in files:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        # Split on LF only: str.splitlines() also splits on U+2028/U+2029 (and \x1c-\x1e, \x85),
+        # which json.dumps(ensure_ascii=False) leaves raw inside a record's strings.
+        lines = raw.split(b"\n")
+        if newest_first:
+            lines.reverse()
+        for bline in lines:
+            line = bline.decode("utf-8", errors="replace").strip(" \t\r")
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"]:
+                yield rec
+
+
+def _episode_index_fields(rec: Dict[str, Any]) -> Tuple[str, str, str, str, str, str, str]:
+    ops = rec.get("ops") if isinstance(rec.get("ops"), list) else []
+    summary = str(rec.get("episode_summary") or "")
+    files = rec.get("files") if isinstance(rec.get("files"), list) else []
+    body_parts = [summary] + [str(op["text"]) for op in ops if isinstance(op, dict) and op.get("text")]
+    return (
+        str(rec["id"]),
+        str(rec.get("ts") or ""),
+        str(rec.get("conversation_id") or ""),
+        summary,
+        "\n".join(p for p in body_parts if p),
+        ", ".join(str(f) for f in files),
+        json.dumps(ops, ensure_ascii=False),
+    )
+
+
+def _index_episode(conn: sqlite3.Connection, fields: Tuple[str, str, str, str, str, str, str]) -> None:
+    ep_id, ts, conv, summary, body, files_text, ops_json = fields
+    conn.execute(
+        "INSERT OR REPLACE INTO episodes(id, ts, conversation_id, summary, body, files, ops_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (ep_id, ts, conv, summary, body, files_text, ops_json),
+    )
+    conn.execute("DELETE FROM episodes_fts WHERE episode_id = ?", (ep_id,))
+    conn.execute(
+        "INSERT INTO episodes_fts(episode_id, summary, body, files) VALUES (?, ?, ?, ?)",
+        (ep_id, summary, body, files_text),
+    )
+
+
+# Version of the JSONL reader the stored signature was made with. Bumped when the reader changed
+# what it finds (v2: LF-only splitting, so U+2028/U+2029 episodes are no longer dropped): an index
+# synced by an older reader then counts as out of step, is merged with the log on search, and is
+# synced on the next save.
+_SIGNATURE_VERSION = "v2:"
+
+
+def _jsonl_signature(project: ProjectContext) -> str:
+    """Versioned fingerprint of the JSONL episode log (file names + sizes); "" when empty."""
+    ep_dir = project.memory_dir / "episodes"
+    parts: List[str] = []
+    if ep_dir.is_dir():
+        for path in sorted(ep_dir.glob("*.jsonl")):
+            try:
+                parts.append(f"{path.name}:{path.stat().st_size}")
+            except OSError:
+                continue
+    return _SIGNATURE_VERSION + "|".join(parts) if parts else ""
+
+
+def _stored_signature(conn: sqlite3.Connection) -> Optional[str]:
+    try:
+        row = conn.execute("SELECT value FROM index_state WHERE key = 'jsonl_sig'").fetchone()
+    except sqlite3.OperationalError:  # index written before index_state existed
+        return None
+    return str(row[0]) if row else None
+
+
+def _store_signature(conn: sqlite3.Connection, sig: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO index_state(key, value) VALUES ('jsonl_sig', ?)", (sig,))
+
+
+def _sync_missing_episodes(conn: sqlite3.Connection, project: ProjectContext) -> int:
+    """Index every JSONL episode the SQLite index lacks (e.g. one saved while the DB was locked)."""
+    have = {row[0] for row in conn.execute("SELECT id FROM episodes")}
+    added = 0
+    for rec in _iter_episode_records(project):
+        if rec["id"] not in have:
+            _index_episode(conn, _episode_index_fields(rec))
+            have.add(rec["id"])
+            added += 1
+    return added
+
+
+def rebuild_search_index(project: ProjectContext) -> int:
+    """Quarantine the SQLite search index and rebuild it from the JSONL episodes.
+
+    Call with the project lock held. Returns the number of episodes indexed. In readonly mode it
+    returns 0 without touching the disk."""
+    if _readonly_mode():
+        return 0
+    _quarantine_db(project)
+    conn = _open_db(project)
+    try:
+        count = _sync_missing_episodes(conn, project)
+        _store_signature(conn, _jsonl_signature(project))
+        conn.commit()
+    finally:
+        conn.close()
+    return count
+
+
+def _index_saved_episode(
+    project: ProjectContext,
+    record: Dict[str, Any],
+    sig_before: str,
+    warnings: List[str],
+) -> None:
+    """Add a just-written episode to the derived SQLite index; never fails the save.
+
+    When the index was not in step with the JSONL log before this save (a previous save hit a
+    locked database, a crash, an index from an older version), every missing episode is synced."""
+    try:
+        conn = _open_db(project)
+        try:
+            caught_up = 0
+            if _stored_signature(conn) != sig_before:
+                caught_up = _sync_missing_episodes(conn, project)  # includes `record`
+            else:
+                _index_episode(conn, _episode_index_fields(record))
+            _store_signature(conn, _jsonl_signature(project))
+            conn.commit()
+        finally:
+            conn.close()
+        if caught_up > 1:
+            warnings.append(f"Search index caught up with {caught_up - 1} earlier unindexed episode(s).")
+    except sqlite3.DatabaseError as exc:
+        if _is_corrupt_db_error(exc):
+            try:
+                n = rebuild_search_index(project)  # includes the record appended above
+                warnings.append(f"Search index was corrupt ({exc}); quarantined and rebuilt from {n} episode(s).")
+            except (sqlite3.DatabaseError, OSError) as exc2:
+                warnings.append(f"Search index rebuild failed ({exc2}); episode kept in JSONL only.")
+        else:
+            warnings.append(
+                f"Search index update skipped ({exc}); episode kept in JSONL and indexed on the next save."
+            )
+    except OSError as exc:
+        warnings.append(f"Search index update skipped ({exc}); episode kept in JSONL and indexed on the next save.")
+
+
+def _new_episode_record(
     project: ProjectContext,
     *,
     conversation_id: str,
     episode_summary: str,
     files: List[str],
     ops_applied: List[Dict[str, Any]],
-) -> str:
+) -> Dict[str, Any]:
     ep_id = f"ep-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    ts = _now_iso()
     clean_summary = redact_text(episode_summary).strip()
     clean_files = [redact_text(str(f)).strip() for f in files if str(f).strip()]
-    record = {
+    return {
         "id": ep_id,
-        "ts": ts,
+        "ts": _now_iso(),
         "project": project.name,
         "project_key": project.key,
         "conversation_id": conversation_id,
@@ -294,35 +586,67 @@ def _append_episode(
         "files": clean_files,
         "ops": ops_applied,
     }
+
+
+def _write_episode_jsonl(project: ProjectContext, record: Dict[str, Any]) -> Tuple[Path, Optional[int]]:
+    """Append (and fsync) one episode line. Returns (file, size before) for rollback.
+
+    On failure the file is put back to its previous size before the error is raised."""
     ep_dir = project.memory_dir / "episodes"
     ep_dir.mkdir(parents=True, exist_ok=True)
     month_file = ep_dir / f"{dt.datetime.now().strftime('%Y-%m')}.jsonl"
-    with open(month_file, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        fh.flush()
-
-    body_parts = [clean_summary]
-    for op in ops_applied:
-        if op.get("text"):
-            body_parts.append(str(op["text"]))
-    body_text = "\n".join(p for p in body_parts if p)
-    files_text = ", ".join(clean_files)
-
-    conn = _open_db(project)
     try:
-        conn.execute(
-            "INSERT OR REPLACE INTO episodes(id, ts, conversation_id, summary, body, files, ops_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (ep_id, ts, conversation_id, clean_summary, body_text, files_text, json.dumps(ops_applied, ensure_ascii=False)),
-        )
-        conn.execute("DELETE FROM episodes_fts WHERE episode_id = ?", (ep_id,))
-        conn.execute(
-            "INSERT INTO episodes_fts(episode_id, summary, body, files) VALUES (?, ?, ?, ?)",
-            (ep_id, clean_summary, body_text, files_text),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    return ep_id
+        prior: Optional[int] = month_file.stat().st_size
+    except FileNotFoundError:
+        prior = None
+    try:
+        with open(month_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        _truncate_back(month_file, prior)
+        raise
+    return month_file, prior
+
+
+def _truncate_back(path: Path, prior: Optional[int]) -> None:
+    """Best-effort: undo an append (truncation needs no free space)."""
+    try:
+        if prior is None:
+            if path.exists():
+                path.unlink()
+        elif path.exists() and path.stat().st_size > prior:
+            os.truncate(path, prior)
+    except OSError:
+        pass
+
+
+def _append_episode(
+    project: ProjectContext,
+    *,
+    conversation_id: str,
+    episode_summary: str,
+    files: List[str],
+    ops_applied: List[Dict[str, Any]],
+    warnings: Optional[List[str]] = None,
+) -> str:
+    """Write one episode to JSONL then the search index (kept for callers outside apply_checkpoint).
+
+    Returns "" without writing in readonly mode."""
+    if _readonly_mode():
+        return ""
+    record = _new_episode_record(
+        project,
+        conversation_id=conversation_id,
+        episode_summary=episode_summary,
+        files=files,
+        ops_applied=ops_applied,
+    )
+    sig_before = _jsonl_signature(project)
+    _write_episode_jsonl(project, record)
+    _index_saved_episode(project, record, sig_before, warnings if warnings is not None else [])
+    return str(record["id"])
 
 
 def apply_checkpoint(
@@ -340,6 +664,13 @@ def apply_checkpoint(
             "status": "excluded",
             "project": project.name,
             "message": "Project path is excluded from memory persistence.",
+        }
+    if _readonly_mode():
+        mode = (os.environ.get("PROJECT_MEMORY_MODE") or "").strip().lower()
+        return {
+            "status": "readonly",
+            "project": project.name,
+            "error": f"memory writes are disabled under PROJECT_MEMORY_MODE={mode}",
         }
 
     cfg = config if config is not None else load_config()
@@ -362,7 +693,16 @@ def apply_checkpoint(
 
     with _project_lock(project.memory_dir):
         meta = _load_meta(project)
-        existing_text = read_index(project)
+        # Read index.md directly: only a missing file means "no index yet". Any other read error
+        # (EIO, EACCES, undecodable bytes) propagates and aborts the save here, before anything
+        # is staged, so an existing index is never taken as empty and overwritten.
+        index_path = project.memory_dir / "index.md"
+        try:
+            existing_text = index_path.read_text(encoding="utf-8")
+            index_had_file = True
+        except FileNotFoundError:
+            existing_text = ""
+            index_had_file = False
         sections = _parse_index(existing_text) if existing_text else {k: [] for k in SECTION_ORDER}
         seq = _sync_next_seq(meta, sections)
 
@@ -446,22 +786,120 @@ def apply_checkpoint(
             else:
                 warnings.append(f"Unknown action ignored: {action!r}")
 
-        if mutated_index or not (project.memory_dir / "index.md").is_file():
-            _snapshot_index(project, int(cfg.get("snapshot_retain", 10)))
+        meta_path = project.memory_dir / "meta.json"
+        write_index = mutated_index or not index_had_file
+        rendered = ""
+        if write_index:
+            # Validate before anything touches disk.
             rendered = _render_index(project, sections)
-            _atomic_write_text(project.memory_dir / "index.md", rendered)
+            expected = sum(len(sections[k]) for k in SECTION_ORDER)
+            reparsed = _parse_index(rendered)
+            if sum(len(v) for v in reparsed.values()) != expected:
+                raise ValueError("rendered index.md failed validation; nothing was written")
 
-        _save_meta(project, meta)
-
-        episode_id: Optional[str] = None
+        record: Optional[Dict[str, Any]] = None
         if applied or episode_summary.strip():
-            episode_id = _append_episode(
+            record = _new_episode_record(
                 project,
                 conversation_id=conversation_id,
                 episode_summary=episode_summary.strip() or f"{len(applied)} index operation(s)",
                 files=clean_files,
                 ops_applied=applied,
             )
+        sig_before = _jsonl_signature(project)
+
+        # PM-4 two-phase save.
+        # Phase 1 (only new files; nothing live changes): a uniquely named snapshot of index.md,
+        # meta.json and index.md staged to fsynced temp files, and the episode line appended and
+        # fsynced. A failure here removes what was staged and truncates the episode back.
+        # Phase 2 (renames only, no free blocks needed): meta.json gets a hard-linked backup, then
+        # the staged meta.json replaces it FIRST and the staged index.md replaces index.md
+        # SECOND. If the meta rename fails, index.md was never touched; if the index rename
+        # fails, meta.json is put back from the backup (the backup stays on disk if even that
+        # rename fails). If the save is interrupted after the index rename already completed,
+        # index.md is put back from the new snapshot (or removed when there was none before);
+        # the snapshot stays on disk if that rename fails. Old snapshots are pruned only after
+        # both renames succeeded.
+        snap_dir = project.memory_dir / "snapshots"
+        snap_dir_existed = snap_dir.is_dir()
+        meta_tmp: Optional[Path] = None
+        index_tmp: Optional[Path] = None
+        meta_backup: Optional[Path] = None
+        new_snapshot: Optional[Path] = None
+        episode_file: Optional[Path] = None
+        episode_prior: Optional[int] = None
+        keep_snapshot = False  # set when it is the only copy of the old index.md
+
+        def _undo_staging() -> None:
+            _unlink_quiet(meta_tmp)
+            _unlink_quiet(index_tmp)
+            if episode_file is not None:
+                _truncate_back(episode_file, episode_prior)
+            if not keep_snapshot:
+                _unlink_quiet(new_snapshot)
+            if not snap_dir_existed:
+                try:
+                    snap_dir.rmdir()
+                except OSError:
+                    pass
+
+        try:  # Phase 1
+            if write_index:
+                new_snapshot = _stage_snapshot(project)
+            meta_tmp = _stage_text(meta_path, _meta_text(project, meta))
+            if write_index:
+                index_tmp = _stage_text(index_path, rendered)
+            if record is not None:
+                episode_file, episode_prior = _write_episode_jsonl(project, record)
+        except BaseException:
+            _undo_staging()
+            raise
+
+        meta_had_file = meta_path.is_file()
+        try:  # Phase 2
+            meta_backup = _backup_meta(meta_path)
+            os.replace(meta_tmp, meta_path)
+            meta_tmp = None
+            if index_tmp is not None:
+                os.replace(index_tmp, index_path)
+                index_tmp = None
+        except BaseException:
+            if meta_tmp is not None and not os.path.lexists(meta_tmp):
+                meta_tmp = None  # interrupted right after the meta rename
+            if index_tmp is not None and not os.path.lexists(index_tmp):
+                index_tmp = None  # interrupted right after the index rename
+            if write_index and index_tmp is None:  # index.md was replaced: put the old one back
+                if new_snapshot is not None:
+                    try:
+                        os.replace(new_snapshot, index_path)
+                        new_snapshot = None
+                    except OSError:
+                        keep_snapshot = True  # the old index.md survives only as this snapshot
+                elif not index_had_file:
+                    _unlink_quiet(index_path)
+            if meta_tmp is None:  # meta.json was replaced: put the old one back
+                if meta_backup is not None:
+                    try:
+                        os.replace(meta_backup, meta_path)
+                        meta_backup = None
+                    except OSError:
+                        pass  # keep the backup on disk for recovery
+                elif not meta_had_file:
+                    _unlink_quiet(meta_path)
+            else:
+                _unlink_quiet(meta_backup)
+                meta_backup = None
+            _undo_staging()
+            raise
+        _unlink_quiet(meta_backup)
+        if write_index:
+            _prune_snapshots(project, int(cfg.get("snapshot_retain", 10)), keep=new_snapshot)
+
+        # The derived search index never fails the save (it catches up on the next one).
+        episode_id: Optional[str] = None
+        if record is not None:
+            episode_id = str(record["id"])
+            _index_saved_episode(project, record, sig_before, warnings)
 
     stats = index_stats(project, cfg)
     if stats.get("capacity_warning"):
@@ -494,8 +932,11 @@ def search_memory(
     *,
     limit: int = 5,
 ) -> Dict[str, Any]:
-    limit = max(1, min(int(limit), 30))
-    q = query.strip()
+    try:
+        limit = max(1, min(int(limit), 30))
+    except (TypeError, ValueError, OverflowError):
+        limit = 5
+    q = str(query or "").strip()
 
     index_text = read_index(project)
     sections = _parse_index(index_text) if index_text else {k: [] for k in SECTION_ORDER}
@@ -513,20 +954,105 @@ def search_memory(
                 )
 
     episodes: List[Dict[str, Any]] = []
-    db_path = project.memory_dir / "search.sqlite"
-    if db_path.is_file():
-        # Open read-only without running WAL/DDL writes outside _project_lock() (P2-8).
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    warnings: List[str] = []
+    if _readonly_mode():
+        # Readonly (helper) sessions never open SQLite: even a mode=ro open of a WAL database creates
+        # -wal/-shm files, and immutable=1 ignores committed episodes still in the live WAL. The
+        # JSONL log is the source of truth (written before the index), so it is always complete.
+        episodes = _search_episodes_jsonl(project, q, limit)
+    else:
         try:
+            episodes, in_step = _search_episodes_db(project, q, limit)
+            if not in_step:
+                # The index lags the JSONL log (a save met a locked database, or a crash): merge
+                # both candidate sets read-only (the next save indexes the log's extras), newest
+                # first by ts, JSONL first on ties, so recent JSONL-only episodes are never pushed
+                # out by older indexed ones.
+                episodes = _merge_newest(_search_episodes_jsonl(project, q, limit), episodes, limit)
+        except sqlite3.DatabaseError as exc:
+            # PM-4: a corrupt/unreadable search index must never crash memory_search. Fall back to a
+            # bounded scan of the JSONL episodes (read-only; the index is rebuilt on the next save).
+            warnings.append(f"Episode search index unavailable ({exc}); used JSONL fallback.")
+            episodes = _search_episodes_jsonl(project, q, limit)
+
+    result: Dict[str, Any] = {
+        "project": project.name,
+        "project_key": project.key,
+        "storage_mode": project.storage_mode,
+        "memory_dir": str(project.memory_dir),
+        "query": q,
+        "index_matches": index_matches[:limit],
+        "episodes": episodes[:limit],
+        "stats": index_stats(project),
+    }
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+def fold_text(text: str) -> str:
+    """Case- and accent-insensitive form (NFKD, combining marks dropped, casefold), so "cafe"
+    finds "café" in the JSONL scan just as FTS5 unicode61 (remove_diacritics) does."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+
+
+def _merge_newest(first: List[Dict[str, Any]], second: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    """Deduplicate by id (first list wins), sort newest-first by ts (stable: first list wins
+    ties), and keep `limit`."""
+    seen: set = set()
+    merged: List[Dict[str, Any]] = []
+    for ep in list(first) + list(second):
+        if ep["id"] in seen:
+            continue
+        seen.add(ep["id"])
+        merged.append(ep)
+    merged.sort(key=lambda e: str(e.get("ts") or ""), reverse=True)
+    return merged[:limit]
+
+
+def _search_episodes_jsonl(project: ProjectContext, q: str, limit: int) -> List[Dict[str, Any]]:
+    """Newest-first scan of the whole JSONL log until `limit` matches: folded substring match, or
+    any whole-word folded query token (as FTS). No record cap: an old match is still found."""
+    q_fold = fold_text(q)
+    tokens = re.findall(r"\w+", q_fold)[:12]
+    word_res = [re.compile(rf"(?<!\w){re.escape(t)}(?!\w)") for t in tokens]
+    out: List[Dict[str, Any]] = []
+    for rec in _iter_episode_records(project, newest_first=True):
+        if len(out) >= limit:
+            break
+        fields = _episode_index_fields(rec)
+        if not q or q == "*":
+            hit = True
+        else:
+            hay = fold_text(f"{fields[3]}\n{fields[4]}\n{fields[5]}")
+            hit = q_fold in hay or any(r.search(hay) for r in word_res)
+        if hit:
+            out.append(_row_to_episode((fields[0], fields[1], fields[3], fields[5], fields[6])))
+    return out
+
+
+def _search_episodes_db(project: ProjectContext, q: str, limit: int) -> Tuple[List[Dict[str, Any]], bool]:
+    """Search the SQLite index. Returns (episodes, in_step): in_step is False when the index lags
+    the JSONL log (or cannot tell), so the caller merges JSONL results in."""
+    episodes: List[Dict[str, Any]] = []
+    db_path = project.memory_dir / "search.sqlite"
+    in_step = True
+    if not db_path.is_file():
+        return episodes, not _jsonl_signature(project)
+    if db_path.is_file():
+        # Open read-only without running WAL/DDL writes outside _project_lock() (P2-8). Only full
+        # sessions get here (readonly ones search the JSONL log, see search_memory).
+        uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=_DB_TIMEOUT_SEC)
+        try:
+            in_step = _stored_signature(conn) == _jsonl_signature(project)
             seen_ids = set()
             if not q or q == "*":
-                try:
-                    rows = conn.execute(
-                        "SELECT id, ts, summary, files, ops_json FROM episodes ORDER BY ts DESC LIMIT ?",
-                        (limit,),
-                    ).fetchall()
-                except sqlite3.OperationalError:
-                    rows = []
+                rows = conn.execute(
+                    "SELECT id, ts, summary, files, ops_json FROM episodes ORDER BY ts DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
                 for row in rows:
                     seen_ids.add(row[0])
                     episodes.append(_row_to_episode(row))
@@ -572,17 +1098,7 @@ def search_memory(
                                 break
         finally:
             conn.close()
-
-    return {
-        "project": project.name,
-        "project_key": project.key,
-        "storage_mode": project.storage_mode,
-        "memory_dir": str(project.memory_dir),
-        "query": q,
-        "index_matches": index_matches[:limit],
-        "episodes": episodes[:limit],
-        "stats": index_stats(project),
-    }
+    return episodes, in_step
 
 
 def _row_to_episode(row: Tuple[Any, ...]) -> Dict[str, Any]:
