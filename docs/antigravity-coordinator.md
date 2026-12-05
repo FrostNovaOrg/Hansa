@@ -1,14 +1,20 @@
 # Antigravity ACP Coordinator Guide
 
-Hansa supports running the **coordinator seat** on **Google Antigravity (`agy acp`)** while preserving full multi-model Worker/Verifier support (`claude -p` in `srt` for Claude & Anthropic-compatible open-source models, `contrib/codex`, and `contrib/antigravity`).
+The Antigravity coordinator runs in **pi-tui** by default in an interactive terminal, with Textual and the plain CLI as fallbacks. It uses Google Antigravity (`agy acp`) for the coordinator seat. Workers and verifiers can use their own providers.
 
 ## 1. Prerequisites & Installation
 
-Antigravity ACP coordinator requires **Python 3.10–3.15** (`agent-client-protocol>=1.1.0`; Claude-only desks remain zero-dependency). Create a `.venv` inside your Hansa checkout — `bin/hansa` automatically selects `$HERE/.venv/bin/python3` (or `$HANSA_PYTHON`):
+The ACP host requires **Python 3.10–3.15** and `agent-client-protocol>=1.1.0`. From the Hansa checkout, create a virtual environment with pip and install the host requirements. `bin/hansa` uses the checkout’s `.venv/bin/python3` unless you set `HANSA_PYTHON`.
 
 ```bash
-uv venv --python 3.13 .venv
+uv venv --seed --python 3.13 .venv
 .venv/bin/pip install -r requirements-antigravity.txt
+```
+
+For pi-tui, install **Node 22.19.0 or newer** and run the following command from the same checkout. npm installs the versions recorded in the frontend’s `package-lock.json`.
+
+```bash
+(cd hansa/acp_host/pi_tui && npm ci)
 ```
 
 Sign in to Antigravity once before launching. If you use a dedicated `antigravity_home`, run `HOME=<antigravity_home> <agy>` and sign in there (otherwise, if `<antigravity_home>/.gemini` does not exist, the coordinator falls back to the OS account's own `~/.gemini` sign-in):
@@ -66,7 +72,13 @@ hansa --desk /path/to/desk coordinator -p "Summarize open tasks and blockers"
 hansa --desk /path/to/desk coordinator --clear-daily 03-05
 ```
 
-pi-tui needs Node 22.19.0 or newer and its installed packages (`npm --prefix hansa/acp_host/pi_tui install`). Without them, or when the pi-tui frontend exits before it connects, the coordinator opens in Textual or the plain CLI instead, unless `HANSA_ANTIGRAVITY_UI=pi-tui` forces pi-tui: then the command exits with a non-zero code. If the coordinator session cannot start, pi-tui closes and the command exits with a non-zero code.
+Leave `HANSA_ANTIGRAVITY_UI` unset for automatic selection. If pi-tui is unavailable or fails to connect and authenticate, Hansa tries Textual, then the plain CLI. With redirected input or output, Hansa defaults to the plain CLI.
+
+- `HANSA_ANTIGRAVITY_UI=pi-tui` (alias `pi`) requires pi-tui and an interactive terminal. A frontend startup failure exits with a nonzero status.
+- `HANSA_ANTIGRAVITY_UI=textual` selects Textual when available in an interactive terminal and otherwise uses the plain CLI.
+- `HANSA_ANTIGRAVITY_UI=plain` selects the plain CLI. The `--plain` flag takes precedence over the environment.
+
+After pi-tui connects, a coordinator session startup failure closes the frontend and exits with a nonzero status.
 
 Built-in TUI/CLI slash commands:
 - `/approval` — list recent automatic denials and active passive challenges. Use `/approval <id>` to inspect the exact tool arguments and working directory for a challenge.
