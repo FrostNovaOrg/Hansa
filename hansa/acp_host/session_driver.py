@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -178,6 +179,8 @@ class TranscriptBuffer:
     """Reasoning-blind session evidence buffer (never stores assistant prose or <thinking>)."""
 
     principal_requests: list[str] = field(default_factory=list)
+    # model-authored delegation context (a coordinator's helper brief): evidence for review, never authorization
+    delegation_untrusted: list[str] = field(default_factory=list)
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     _by_id: dict[str, ToolCallRecord] = field(default_factory=dict)
     prefix_revision: int = 0
@@ -280,6 +283,9 @@ PermissionHandler = Callable[[PermissionPromptEvent], Awaitable["bool | str | No
 EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 PERMISSION_HANDLER_TIMEOUT_SEC = 30.0
+# RT-7: seconds an in-flight tool call without a toolCallId may pause the stall watchdog at most (its end
+# cannot be matched to an update reliably)
+ANON_TOOL_PAUSE_MAX_SEC = 300.0
 
 
 def pick_option(options: list[dict[str, str]], allow: bool) -> str | None:
@@ -580,6 +586,13 @@ class ACPProcessDriver:
         self._max_tool_calls_turn: int | None = None
         self._cancelled_for_max_turns: bool = False
         self._in_flight_tool_calls: set[str] = set()
+        # RT-7: in-flight calls the agent gave no toolCallId; one anonymous update may close the oldest
+        self._anon_in_flight: list[str] = []
+        self._anon_seq: int = 0
+        # RT-12: strong references to fire-and-forget tasks so they are never garbage-collected mid-run
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        # RT-14: the session a session/load replay streams (frames of any other session are ignored)
+        self._replay_session_id: str = ""
         self._waiting_permission: bool = False
         self._model_wait_since_mono: float | None = None
         self._error_tailer: _TranscriptErrorTailer | None = None
@@ -612,6 +625,8 @@ class ACPProcessDriver:
             cwd=str(self.cwd),
             env=self.env,
             limit=50 * 1024 * 1024,
+            # RT-10: its own process group, so close() ends the agent and every child it started
+            start_new_session=True,
         )
         assert self._proc.stdin is not None and self._proc.stdout is not None and self._proc.stderr is not None
         try:
@@ -715,6 +730,7 @@ class ACPProcessDriver:
         self.last_upstream_error = ""
         self._model_wait_since_mono = None
         self._in_flight_tool_calls.clear()
+        self._anon_in_flight.clear()
         self._error_tailer = (
             _TranscriptErrorTailer(self._transcript_home, self.session_id)
             if self._transcript_home is not None and self.session_id
@@ -827,6 +843,7 @@ class ACPProcessDriver:
             self._replay_updates = 0
             self._replay_transcript = replay_transcript
             self._replay_context_used = None
+            self._replay_session_id = sid
             self._replaying_history = True
             try:
                 try:
@@ -838,6 +855,7 @@ class ACPProcessDriver:
                 await self._settle_replay()
             finally:
                 self._replaying_history = False
+                self._replay_session_id = ""
                 self._seal_replay_message()
             replayed = list(self._replay_recap.messages)
             ctx = self._replay_context_used
@@ -1003,7 +1021,44 @@ class ACPProcessDriver:
         if not self._in_flight_tool_calls and not self._waiting_permission:
             self._model_wait_since_mono = time.monotonic()
 
+    def _spawn_bg(self, coro: Awaitable[Any]) -> asyncio.Task[Any] | None:
+        """RT-12: run coro in the background, keeping a strong reference until it ends."""
+        try:
+            task = asyncio.get_running_loop().create_task(coro)  # type: ignore[arg-type]
+        except RuntimeError:
+            close = getattr(coro, "close", None)
+            if close is not None:
+                close()
+            return None
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _expire_anon_tool_calls(self) -> None:
+        """RT-7: drop anonymous in-flight entries older than ANON_TOOL_PAUSE_MAX_SEC so they cannot pause the
+        stall watchdog for ever."""
+        if not self._anon_in_flight:
+            return
+        now = time.monotonic()
+        keep: list[str] = []
+        for key in self._anon_in_flight:
+            try:
+                started = float(key.rsplit("@", 1)[1])
+            except (IndexError, ValueError):
+                started = 0.0
+            if now - started >= ANON_TOOL_PAUSE_MAX_SEC:
+                self._in_flight_tool_calls.discard(key)
+            else:
+                keep.append(key)
+        self._anon_in_flight = keep
+
+    def _close_anon_tool_call(self) -> None:
+        """RT-7: a terminal update without a toolCallId ends the oldest anonymous in-flight call."""
+        if self._anon_in_flight:
+            self._in_flight_tool_calls.discard(self._anon_in_flight.pop(0))
+
     def _is_watchdog_paused(self) -> bool:
+        self._expire_anon_tool_calls()
         if self._waiting_permission or self._in_flight_tool_calls:
             return True
         if self._pause_watchdog_fn is not None:
@@ -1041,9 +1096,11 @@ class ACPProcessDriver:
         self._max_tool_calls_turn = max_tool_calls
         self._cancelled_for_max_turns = False
         self._in_flight_tool_calls.clear()
+        self._anon_in_flight.clear()
         self.is_stalled = False
         self.stall_elapsed_sec = 0.0
         self._model_wait_since_mono = time.monotonic()
+        cancel_sent = False
 
         prompt_task: asyncio.Task[Any] = asyncio.create_task(
             self._conn.prompt(
@@ -1144,7 +1201,8 @@ class ACPProcessDriver:
 
         try:
             if watchdog_task is None:
-                resp = await prompt_task
+                # shielded: a cancelled caller leaves prompt_task running, so finally can send session/cancel
+                resp = await asyncio.shield(prompt_task)
             else:
                 done, _ = await asyncio.wait(
                     {prompt_task, watchdog_task},
@@ -1155,6 +1213,7 @@ class ACPProcessDriver:
                     abort_info = watchdog_task.result()
                 if abort_info is not None:
                     if not prompt_task.done():
+                        cancel_sent = True
                         await self.cancel()
                     wedged = False
                     try:
@@ -1185,7 +1244,7 @@ class ACPProcessDriver:
                 if prompt_task in done:
                     resp = prompt_task.result()
                 else:
-                    resp = await prompt_task
+                    resp = await asyncio.shield(prompt_task)
         finally:
             if watchdog_task is not None:
                 if not watchdog_task.done():
@@ -1195,12 +1254,21 @@ class ACPProcessDriver:
                 except BaseException:
                     pass
             if not prompt_task.done():
+                # RT-4: this turn is being abandoned (cancelled caller, deadline, error) while the agent still
+                # runs it: tell the agent (session/cancel) before dropping our side, so it does not keep working
+                # in the background. Shielded, so a second cancellation cannot skip it.
+                if not cancel_sent:
+                    try:
+                        await asyncio.shield(self._spawn_bg(self.cancel()) or asyncio.sleep(0))
+                    except BaseException:  # noqa: BLE001 - the original exception propagates after finally
+                        pass
                 prompt_task.cancel()
                 try:
                     await prompt_task
                 except BaseException:
                     pass
             self._in_flight_tool_calls.clear()
+            self._anon_in_flight.clear()
             self._model_wait_since_mono = None
             self.is_stalled = False
             self.stall_elapsed_sec = 0.0
@@ -1271,12 +1339,17 @@ class ACPProcessDriver:
                 except Exception:
                     pass
             if self._proc.returncode is None:
-                self._proc.terminate()
+                # RT-10: end the agent's whole process group (it was started in its own session), tolerating a
+                # process that is already gone
+                self._signal_proc(signal.SIGTERM)
                 try:
                     await asyncio.wait_for(self._proc.wait(), timeout=max(0.2, terminate_timeout))
                 except asyncio.TimeoutError:
-                    self._proc.kill()
-                    await self._proc.wait()
+                    self._signal_proc(signal.SIGKILL)
+                    try:
+                        await asyncio.wait_for(self._proc.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        pass
             transport = getattr(self._proc, "_transport", None)
             if transport is not None:
                 try:
@@ -1292,6 +1365,38 @@ class ACPProcessDriver:
             except BaseException:
                 pass
             self._stderr_task = None
+
+        for task in list(self._bg_tasks):
+            if not task.done():
+                task.cancel()
+        self._bg_tasks.clear()
+
+    def _signal_group(self, sig: int) -> None:
+        """Signal the agent's process group (only one of its own: never this process's group)."""
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        if pgid != proc.pid or pgid == os.getpgrp():
+            return
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    def _signal_proc(self, sig: int) -> None:
+        """Signal the agent and its process group; a process that already ended is not an error."""
+        proc = self._proc
+        if proc is None:
+            return
+        self._signal_group(sig)
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
 
     async def _emit(self, event: dict[str, Any]) -> None:
         if self._on_event is None:
@@ -1324,7 +1429,13 @@ class ACPProcessDriver:
         dumped = _to_plain_dict(update)
         kind = str(dumped.get("sessionUpdate") or "")
         if self._replaying_history:
+            # RT-14: only the session being replayed rebuilds the transcript
+            if self._replay_session_id and session_id != self._replay_session_id:
+                return
             self._handle_replay_update(dumped, kind, update)
+            return
+        # RT-14: a late frame of a closed or other session never touches the active one's state
+        if not self.session_id or session_id != self.session_id:
             return
         if kind == "user_message_chunk" or isinstance(update, UserMessageChunk):
             return  # echoes of our own prompts: nothing to stream
@@ -1385,7 +1496,14 @@ class ACPProcessDriver:
             self.transcript.record_tool_start(tc_id, name, args)
             self._tool_calls_this_turn += 1
             if status not in ("completed", "failed", "cancelled"):
-                self._in_flight_tool_calls.add(tc_id or f"anon-{self._tool_calls_this_turn}")
+                if tc_id:
+                    self._in_flight_tool_calls.add(tc_id)
+                else:
+                    # RT-7: anonymous: tracked separately (oldest-first, time-bounded) so it cannot pin the pause
+                    self._anon_seq += 1
+                    key = f"anon-{self._anon_seq}@{time.monotonic()}"
+                    self._anon_in_flight.append(key)
+                    self._in_flight_tool_calls.add(key)
                 self._model_wait_since_mono = None
                 self.is_stalled = False
                 self.stall_elapsed_sec = 0.0
@@ -1407,7 +1525,7 @@ class ACPProcessDriver:
                 and not self._cancelled_for_max_turns
             ):
                 self._cancelled_for_max_turns = True
-                asyncio.create_task(self.cancel())
+                self._spawn_bg(self.cancel())
             return
 
         if kind == "tool_call_update" or isinstance(update, ToolCallProgress):
@@ -1421,7 +1539,10 @@ class ACPProcessDriver:
                 is_error=(status == "failed"),
             )
             if status in ("completed", "failed", "cancelled"):
-                self._in_flight_tool_calls.discard(tc_id)
+                if tc_id:
+                    self._in_flight_tool_calls.discard(tc_id)
+                else:
+                    self._close_anon_tool_call()
                 if not self._in_flight_tool_calls and not self._waiting_permission:
                     self._model_wait_since_mono = time.monotonic()
             await self._emit(

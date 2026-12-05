@@ -4389,7 +4389,9 @@ class CoordinatorUpTest(unittest.TestCase):
             if opens is not None and len(looks) == at_look:
                 child_opened()
             return subprocess.CompletedProcess(argv, 0, "0\n", "")
+        # the desk runs an Antigravity coordinator (restart_plan starts a record of the other kind afresh)
         with unittest.mock.patch.object(up, "program", return_value="/tools/tmux"), \
+                unittest.mock.patch.object(up, "desk_coordinator_kind", return_value="antigravity"), \
                 unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
                 unittest.mock.patch.object(up, "ANTIGRAVITY_OPEN_WAIT", 1.5), \
                 unittest.mock.patch.object(notify, "names", return_value=[]), \

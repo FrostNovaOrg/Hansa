@@ -16,12 +16,12 @@ import time
 from pathlib import Path
 
 from . import SESSION, SESSION_PREFIXES, account, notify, session_value, without_session
-from .desk import Desk, _desks_entries, desks_file, desks_list_problem, listed_desks, now, program, read_json, write_json, write_text
+from .desk import Desk, _desks_entries, coordinator_adapter_kind, desks_file, desks_list_problem, listed_desks, now, program, provider_entry, read_json, write_json, write_text
 from .run import alive, proc_args, proc_cwd, proc_start, process_table, server_state
 
 DEFAULTS = {"host": "127.0.0.1", "port": 8765, "every": 3.0}
 START_ENV = ("PATH", "LANG", "HANSA_CLAUDE", "HANSA_TMUX", "HANSA_PYTHON", "HANSA_ANTIGRAVITY_BIN",
-             "CLAUDE_CONFIG_DIR", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMUX_TMPDIR")
+             "HANSA_ANTIGRAVITY_UI", "CLAUDE_CONFIG_DIR", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMUX_TMPDIR")
 LOG_LIMIT = 20 * 1024 * 1024
 START_WAIT = 8.0
 COORDINATOR_START = "coordinator-start.json"
@@ -957,10 +957,14 @@ def running_coordinator(desk: Desk) -> dict:
     if sess is None:
         sess = next((r["session"] for r in lives if r["session"].get("pid") != os.getpid()), None)
     if sess is None:
-        ag_st = read_json(desk.state_dir / "coordinator-status.json", None)
+        ag_st = read_json(desk.state_dir / COORDINATOR_STATUS, None)
         ag_pid = ag_st.get("pid") if isinstance(ag_st, dict) else None
+        ag_start = ag_st.get("start") if isinstance(ag_st, dict) else None
         if isinstance(ag_pid, int) and ag_pid > 0 and ag_pid != os.getpid() and alive(ag_pid, ""):
-            sess = {"pid": ag_pid, "start": proc_start(ag_pid)}
+            now_start = proc_start(ag_pid)
+            # A09: the status file names its process's start: a later process that reuses the pid is not it
+            if not (isinstance(ag_start, str) and ag_start and now_start and ag_start != now_start):
+                sess = {"pid": ag_pid, "start": now_start}
     if not sess:
         return {}
     name = next((r.get("name") or "" for r in lives if notify.same(r.get("session"), sess)), "")
@@ -1131,6 +1135,17 @@ def record_session(desk: Desk, sess: dict, argv: list = None, folder: str = None
     return _keep(desk, rec, unsafe(desk, [*rec["argv"], folder]))
 
 
+def desk_coordinator_kind(desk: Desk) -> str:
+    """The kind of coordinator the desk's settings run now: "antigravity" (an adapter that runs the coordinator), else
+    "claude"; '' when the settings cannot be read."""
+    try:
+        s = desk.settings()
+        p = provider_entry(s, s["coordinator"]["provider"])
+        return str(p.get("kind") or "antigravity") if coordinator_adapter_kind(p) else "claude"
+    except (SystemExit, Exception):  # noqa: BLE001 - unreadable settings: the kind is not known
+        return ""
+
+
 def restart_plan(desk: Desk, rec: dict, conv: dict = None) -> dict:
     """What hansa up runs to start the coordinator's session again, from its record: the command, the folder, the
     words claude was given, the command to run by hand, and which conversation it comes back with
@@ -1143,6 +1158,15 @@ def restart_plan(desk: Desk, rec: dict, conv: dict = None) -> dict:
     if rec.get("kind") == "coordinator":
         clear = ["--clear-daily", rec["clear_daily"]] if isinstance(rec.get("clear_daily"), str) and \
             rec.get("clear_daily") else []
+        recorded_kind = "antigravity" if rec.get("coordinator_kind") == "antigravity" else "claude"
+        current_kind = desk_coordinator_kind(desk)
+        if current_kind and current_kind != recorded_kind:
+            # the desk switched between Claude and Antigravity since this start: neither its words nor its
+            # conversation belong to the coordinator it runs now, so a fresh start without them
+            cmd = [hansa, *desk_words, "coordinator", *clear]
+            return {"cmd": cmd, "hand": cmd, "folder": str(desk.root), "words": [], "kind": "coordinator",
+                    "coordinator_kind": current_kind, "recorded_kind": recorded_kind,
+                    "conversation": {"how": "new", "why": "coordinator kind changed"}}
         if rec.get("coordinator_kind") == "antigravity":
             # the recorded Antigravity conversation (record_antigravity_conversation) by its id, as hansa
             # coordinator's --resume ID; --continue for its latest; none for a new one
@@ -1159,7 +1183,8 @@ def restart_plan(desk: Desk, rec: dict, conv: dict = None) -> dict:
         return {"cmd": [hansa, *desk_words, LAUNCHER, *claude], "hand": claude, "folder": folder,
                 "words": words, "kind": "notify", "conversation": conv, "desktop": in_desktop(rec)}
     cmd = [hansa_command(), *desk_words, "coordinator"]  # a new desk's first start, so nothing to continue
-    return {"cmd": cmd, "hand": cmd, "folder": str(desk.root), "words": [], "kind": "", "conversation": {"how": "new"}}
+    return {"cmd": cmd, "hand": cmd, "folder": str(desk.root), "words": [], "kind": "", "conversation": {"how": "new"},
+            **({"coordinator_kind": "antigravity"} if desk_coordinator_kind(desk) == "antigravity" else {})}
 
 
 def new_desk(desk: Desk) -> bool:

@@ -3,7 +3,8 @@
 
 Injected per-session via ACP `session/new` `mcpServers` (zero global MCP config pollution).
 Forwards `hansa_helper(role, prompt, cwd?, model?, thought_level?, max_turns?)` calls over
-the private 0600 Unix socket (`$HANSA_HOOK_RPC_SOCKET`) to the ACP Host's `HelperBroker`.
+the private 0600 Unix socket (`$HANSA_HOOK_RPC_SOCKET`) to the ACP Host's `HelperBroker`, authenticated with
+the per-launch token in `$HANSA_HELPER_RPC_TOKEN` (only this server's environment has it).
 """
 from __future__ import annotations
 
@@ -18,6 +19,9 @@ SERVER_VERSION = "0.1.0"
 SUPPORTED_PROTOCOLS = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 DEFAULT_PROTOCOL = "2025-03-26"
 RPC_TIMEOUT_SEC = 600.0
+# The host's per-launch helper RPC token: set only in this MCP server's own environment (session/new mcpServers),
+# never in the agent's or its shells' environment; the host rejects a helper_call without it.
+TOKEN_ENV = "HANSA_HELPER_RPC_TOKEN"
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -103,7 +107,13 @@ def _call_broker(arguments: dict[str, Any]) -> dict[str, Any]:
             "content": [{"type": "text", "text": "Error: HANSA_HOOK_RPC_SOCKET is not set."}],
             "isError": True,
         }
-    req = {"event": "helper_call", "arguments": arguments}
+    token = (os.environ.get(TOKEN_ENV) or "").strip()
+    if not token:
+        return {
+            "content": [{"type": "text", "text": f"Error: {TOKEN_ENV} is not set."}],
+            "isError": True,
+        }
+    req = {"event": "helper_call", "arguments": arguments, "token": token}
     raw = (json.dumps(req, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:

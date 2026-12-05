@@ -1653,8 +1653,10 @@ def start(desk: Desk, sess: dict, sock: str, name: str = "", wait: bool = True, 
     return "unknown"
 
 
-def socket_path(pid: int) -> str:
-    """A short inbox path for a session hansa starts, in a folder only this account can open."""
+def private_socket_dir() -> str:
+    """A short folder only this account can open, for sockets: hansa-<uid> in XDG_RUNTIME_DIR, else TMPDIR, else
+    /tmp. Each is taken only when it is a real directory (lstat: never a symlink) owned by this account and,
+    after any fix, mode 0700. RuntimeError when none is."""
     for base in (os.environ.get("XDG_RUNTIME_DIR"), os.environ.get("TMPDIR"), "/tmp"):
         if not base or not os.path.isabs(base):
             continue
@@ -1667,20 +1669,32 @@ def socket_path(pid: int) -> str:
             pass
         except OSError:
             continue
-        st = os.lstat(d)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-            continue
-        if stat.S_IMODE(st.st_mode) & 0o077:
-            os.chmod(d, 0o700)
-        os.utime(d)  # in use again: run.sweep_tmp removes only an empty one left alone for an hour
-        path = os.path.join(d, f"c{pid}.sock")
         try:
-            if stat.S_ISSOCK(os.lstat(path).st_mode):  # left by an earlier process with this pid
-                os.unlink(path)
-        except FileNotFoundError:
-            pass
-        return path
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                continue
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                os.chmod(d, 0o700)
+                st = os.lstat(d)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                    continue
+            os.utime(d)  # in use again: run.sweep_tmp removes only an empty one left alone for an hour
+        except OSError:
+            continue
+        return d
     raise RuntimeError("there is no short folder only this account can open for the session's inbox")
+
+
+def socket_path(pid: int) -> str:
+    """A short inbox path for a session hansa starts, in a folder only this account can open."""
+    d = private_socket_dir()
+    path = os.path.join(d, f"c{pid}.sock")
+    try:
+        if stat.S_ISSOCK(os.lstat(path).st_mode):  # left by an earlier process with this pid
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    return path
 
 
 def remove_inbox(sock: str) -> None:

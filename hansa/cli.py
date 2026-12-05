@@ -2968,8 +2968,24 @@ def _antigravity_desk(desk_arg) -> bool:
         return False
 
 
+_AG_OPTION_LIKE = re.compile(r"--?[A-Za-z]")  # a word that reads as an option: -x, --xyz (not "-" or "- text")
+
+
+def _ag_option_value(rest: list[str], i: int, flag: str) -> str:
+    """The value after --model / --effort at rest[i]: refused when missing, empty or another option."""
+    value = rest[i + 1] if i + 1 < len(rest) else None
+    if value is None or not value.strip() or value == "--" or _AG_OPTION_LIKE.match(value):
+        shown = f" (got {value!r})" if value else ""
+        raise SystemExit(f"hansa: {flag} needs a value{shown}; e.g. {flag} "
+                         f"{'gemini-4-neon' if flag == '--model' else 'high'}")
+    return value
+
+
 def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
-    """Parse Antigravity coordinator CLI flags cleanly without conflating option values or prompts."""
+    """Parse Antigravity coordinator CLI flags cleanly without conflating option values or prompts.
+
+    --model / --effort need a real value (not missing, empty or another option); an unknown option before
+    `--` is refused (a typo such as --plian never becomes prompt text); after `--` every word is the prompt."""
     out = {"plain": False, "print": False, "help": False, "version": False, "model": "", "effort": "", "prompt": "",
            "resume": "", "continue_last": False}
     prompt_parts: list[str] = []
@@ -3007,23 +3023,23 @@ def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
             out["resume"] = value
         elif tok in ("-p", "--print"):
             out["print"] = True
-            if i + 1 < len(rest) and rest[i + 1] not in (
-                "--plain", "--model", "--effort", "-h", "--help", "-v", "--version", "--",
-                "-c", "--continue", "-r", "--resume",
-            ) and not rest[i + 1].startswith(("--model=", "--effort=", "--resume=")):
+            # the prompt may follow -p, even one starting with "- "; an option (or `--`) never is the prompt
+            if i + 1 < len(rest) and rest[i + 1] != "--" and not _AG_OPTION_LIKE.match(rest[i + 1]):
                 prompt_parts.append(rest[i + 1])
                 i += 1
-        elif tok == "--model" and i + 1 < len(rest):
-            out["model"] = rest[i + 1]
+        elif tok in ("--model", "--effort"):
+            out[tok[2:]] = _ag_option_value(rest, i, tok)
             i += 1
-        elif tok.startswith("--model="):
-            out["model"] = tok.partition("=")[2]
-        elif tok == "--effort" and i + 1 < len(rest):
-            out["effort"] = rest[i + 1]
-            i += 1
-        elif tok.startswith("--effort="):
-            out["effort"] = tok.partition("=")[2]
-        elif not tok.startswith("-"):
+        elif tok.startswith(("--model=", "--effort=")):
+            flag, _, value = tok.partition("=")
+            if not value.strip():
+                raise SystemExit(f"hansa: {flag} needs a value (got an empty one)")
+            out[flag[2:]] = value
+        elif _AG_OPTION_LIKE.match(tok):
+            raise SystemExit(
+                f"hansa: unknown option {tok!r} for the Antigravity coordinator; see hansa coordinator --help "
+                "(to send words starting with - as the prompt, put them after --)")
+        else:
             prompt_parts.append(tok)
         i += 1
     out["prompt"] = " ".join(prompt_parts)
@@ -3037,6 +3053,9 @@ def _clear_daily(rest: list) -> tuple:
     out, clear, i = [], None, 0
     while i < len(rest):
         x = rest[i]
+        if x == "--":  # what follows `--` is the prompt's (or claude's), never hansa's option
+            out.extend(rest[i:])
+            break
         if x == "--clear-daily" or x.startswith("--clear-daily="):
             if "=" in x:
                 clear = x.partition("=")[2]

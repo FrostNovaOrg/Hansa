@@ -3,8 +3,9 @@
 Connects every subsystem into a single clean asyncio lifecycle:
 - Desk preparation (`coord_antigravity.prepare_antigravity_desk`: <24KB card rules,
   @[Project Rules], in_repo `.agents/memory/`, `.agents/hooks.json`).
-- Private 0600 `HookRPCServer` serving `pre_tool_use`, `helper_call`, `status`, `challenges`,
-  and `approve_challenge`.
+- Private 0600 `HookRPCServer` (in a verified 0700 folder) serving `pre_tool_use` to the agents' hooks and a
+  token-gated `helper_call` only `helper_mcp.py` can make (its token is never in the agents' environment).
+  Principal-only controls (challenge approval) stay in-process (`approve_challenge_once`).
 - `InboxBridge` compatible with `hansa/notify.py` + automatic follower start, delivering
   `[hansa]` notifications when idle, tagged `hansa_untrusted`.
 - Three-tier `AutoApprovalService` defaulting to Zero-Key warm `agy acp` classifier
@@ -21,6 +22,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
+import signal
 import subprocess
 import sys
 import time
@@ -44,14 +47,18 @@ from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json,
 from ..project_memory import build_pre_compact_prompt, mark_pre_compact_flushed, set_turn_origin
 from . import hook_shim
 from .helper_broker import HelperBroker
-from .hook_rpc import HookRPCServer
-from .inbox_bridge import InboxBridge, InboxMessage
+from .hook_rpc import HookRPCServer, ensure_private_socket_dir
+from .inbox_bridge import InboxBridge, InboxMessage, envelope
 from .keepalive import CacheKeepaliveManager
 from .lifecycle import ContextLifecycleManager
 from .session_driver import ACPProcessDriver, ACPStallTimeoutError, EventCallback, PermissionHandler, PermissionPromptEvent
+from .helper_mcp import TOKEN_ENV as HELPER_TOKEN_ENV
 
 ANTIGRAVITY_SESSIONS_FILE = "antigravity-sessions.json"
 COORDINATOR_STATUS_FILE = "coordinator-status.json"
+# The role a tool call gets when the host cannot place its session (an unknown or empty conversation id, or a
+# claimed role such as the warm pool's "standby"): read-only, never the coordinator's.
+RESTRICTED_ROLE = "scout"
 
 
 def _iso_ts(value: str) -> float:
@@ -80,6 +87,48 @@ async def _run_shielded(coro: Awaitable[Any]) -> tuple[Any, bool]:
                     return None, True
                 return task.result(), True
             cancelled = True
+
+
+def _usage_counters(usage: Any) -> dict[str, int]:
+    """(cached_read, input, output) token counters of one prompt result's usage, under any of agy's names."""
+    u = usage if isinstance(usage, dict) else {}
+
+    def num(*keys: str) -> int:
+        for k in keys:
+            try:
+                v = int(u.get(k) or 0)
+            except (TypeError, ValueError):
+                v = 0
+            if v:
+                return max(0, v)
+        return 0
+
+    return {
+        "cached_read": num("cachedReadTokens", "cacheReadInputTokens", "cache_read_tokens"),
+        "input": num("inputTokens", "input_tokens"),
+        "output": num("outputTokens", "output_tokens"),
+    }
+
+
+def keepalive_cache_read_delta(current: dict[str, int], baseline: dict[str, int], context_used: int) -> tuple[int, bool]:
+    """(cached tokens this keepalive turn read, whether the counters are cumulative).
+
+    agy may report usage per turn or as running session totals. Per turn, one turn's input plus cached read
+    never exceeds the context window in use; running totals do once a few turns have passed, and never go
+    down. When they look cumulative, the turn's own cached read is the growth since the previous turn's
+    reading (baseline), so an earlier hit cannot hide a later miss."""
+    cur_cached = int(current.get("cached_read") or 0)
+    cur_input = int(current.get("input") or 0)
+    if not baseline:
+        return cur_cached, False
+    base_cached = int(baseline.get("cached_read") or 0)
+    base_input = int(baseline.get("input") or 0)
+    window = max(0, int(context_used or 0))
+    monotonic = cur_cached >= base_cached and cur_input >= base_input and (base_cached or base_input)
+    over_window = window > 0 and (cur_input + cur_cached) > int(window * 1.5) + 1024
+    if monotonic and over_window:
+        return max(0, cur_cached - base_cached), True
+    return cur_cached, False
 
 
 def _describe_error(exc: BaseException) -> str:
@@ -180,22 +229,29 @@ class AntigravityCoordinatorHost:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
         self._started_at = time.time()
+        self._proc_start = ""
+        # Per-launch token only helper_mcp.py's own environment carries (never self.env, which agents and their
+        # shells inherit); the RPC server rejects a helper_call without it.
+        self._helper_rpc_token = secrets.token_urlsafe(32)
+        # A real principal prompt cancels an in-flight keepalive ping (session/cancel) instead of waiting for it.
+        self._keepalive_preempted = False
+        # Last usage counters a coordinator turn reported in this session (cumulative-counter detection).
+        self._usage_baseline: dict[str, int] = {}
+        self.close_errors: list[str] = []  # RT-10: steps of the last close() that failed
 
     @staticmethod
     def _safe_unix_socket_path(state_dir: Path, filename: str) -> Path:
-        """Keep AF_UNIX paths strictly under macOS's 104-byte sun_path limit."""
+        """Keep AF_UNIX paths strictly under macOS's 104-byte sun_path limit, in a folder only this account opens.
+
+        The desk's own state folder when the path fits; else the account's verified short socket folder
+        (notify.private_socket_dir: XDG_RUNTIME_DIR, then TMPDIR, then /tmp; owner and 0700 checked, never a
+        symlink). The servers verify the folder again (owner, 0700, not a link) before they bind."""
         cand = state_dir / filename
         if len(str(cand).encode("utf-8")) <= 92:
             return cand
         import hashlib
-        short_dir = Path("/tmp") / f"hansa-acp-{os.getuid()}"
-        short_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            os.chmod(short_dir, 0o700)
-        except OSError:
-            pass
         tag = hashlib.sha256(str(state_dir).encode("utf-8")).hexdigest()[:8]
-        return short_dir / f"{tag}-{filename}"
+        return Path(notify.private_socket_dir()) / f"{tag}-{filename}"
 
     def _build_acp_command(self, *, process_per_session: bool = False) -> list[str]:
         if self._agy_command_override is not None:
@@ -218,12 +274,18 @@ class AntigravityCoordinatorHost:
                 "env": {
                     "HANSA_HOOK_RPC_SOCKET": str(self.hook_rpc_socket),
                     "HANSA_DESK": str(self.desk.root),
+                    # only this MCP server's environment: never self.env (agents and their shells inherit that)
+                    HELPER_TOKEN_ENV: self._helper_rpc_token,
                 },
             }
         ]
         if self.policy.get("memory", {}).get("enabled", True):
             mem_mcp = repo_root / "hansa" / "project_memory" / "mcp_server.py"
-            mem_env = {"PROJECT_MEMORY_DEFAULT_CWD": str(self.desk.root)}
+            mem_env = {
+                "PROJECT_MEMORY_DEFAULT_CWD": str(self.desk.root),
+                # project-memory tools stay pinned to the desk and its authorized lane repos
+                "HANSA_MEMORY_ALLOWED_ROOTS": os.pathsep.join([str(self.desk.root), *(str(r) for r in self.repos)]),
+            }
             if self.env.get("PROJECT_MEMORY_HOME"):
                 mem_env["PROJECT_MEMORY_HOME"] = self.env["PROJECT_MEMORY_HOME"]
             servers.append(
@@ -357,8 +419,16 @@ class AntigravityCoordinatorHost:
         aa = self.auto_approve
         brk = self.helper_broker
         lc = self.lifecycle
+        if not self._proc_start:
+            try:
+                self._proc_start = str(notify.proc_start(os.getpid()) or "")
+            except Exception:  # noqa: BLE001 - best effort: readers then fall back to the pid alone
+                self._proc_start = ""
         return {
             "pid": os.getpid(),
+            # A09: the process's start time, so a reader can tell this pid from a later process that reuses it
+            "start": self._proc_start,
+            "started_at": self._started_at,
             "desk": str(self.desk.root),
             "provider": self.provider_name,
             "session_id": drv.session_id if drv else "",
@@ -472,15 +542,14 @@ class AntigravityCoordinatorHost:
             return helper_ctx.role, helper_ctx.transcript, turn_origin, default_cwd or helper_ctx.cwd
         if self.driver is not None and session_id and session_id == self.driver.session_id:
             return "coordinator", self.driver.transcript, self.driver.turn_origin, default_cwd or self.desk.root
-        # Unknown session_id: never trust client-claimed role; fall back to coordinator's turn_origin
-        # unless the claim names a restricted helper role.
+        # A session the host cannot place (unknown or empty id, a warm "standby" process, a closed session's
+        # late call): never trust a claimed role and never grant the coordinator's. It gets the restricted
+        # read-only role, an empty transcript (no principal authorization to borrow) and an untrusted origin.
         claimed = (claimed_role or "").strip().lower()
         if claimed.startswith("helper:"):
             claimed = claimed.split(":", 1)[1]
-        role = claimed if claimed in ("scout", "reviewer", "operator") else "coordinator"
-        transcript = self.driver.transcript if self.driver is not None else TranscriptBuffer()
-        turn_origin = self.driver.turn_origin if self.driver is not None else "hansa_untrusted"
-        return role, transcript, turn_origin, default_cwd or self.desk.root
+        role = claimed if claimed in ("scout", "reviewer") else RESTRICTED_ROLE
+        return role, TranscriptBuffer(), "hansa_untrusted", default_cwd or self.desk.root
 
     # ------------------------------------------------------------------ lockdown & alerts
 
@@ -688,6 +757,8 @@ class AntigravityCoordinatorHost:
         aa_timeout_sec = max(1.0, float(aa_cfg.get("timeout_ms", 15_000) or 15_000) / 1000.0)
         self.env = coordinator_antigravity_env(self.desk, self.provider)
         self.env["HANSA_HOOK_RPC_SOCKET"] = str(self.hook_rpc_socket)
+        # the helper RPC token is never in the agents' environment, even one inherited from the caller's
+        self.env.pop(HELPER_TOKEN_ENV, None)
         # Timeouts nest strictly: service total deadline (timeout_ms, default 15s) < hook shim socket
         # timeout (>= 25s) < Antigravity hook process timeout, so the service always answers first
         # and a slow classifier resolves to a fail-closed `deny`, never a hook timeout.
@@ -713,21 +784,13 @@ class AntigravityCoordinatorHost:
         self.card_append_prompt = str(prep.get("card_append_prompt") or "")
 
         try:
-            # 1. Start Hook + Helper RPC server
+            # 1. Start Hook + Helper RPC server. Its path is in every agent's environment (and so its shells'):
+            #    it answers policy decisions, and helper_call only with the per-launch token helper_mcp.py
+            #    alone holds. Principal-only controls (approve a challenge, status, challenges) are never served
+            #    here; the TUI calls approve_challenge_once() in-process.
             self.rpc_server = HookRPCServer(self.hook_rpc_socket)
             self.rpc_server.register("pre_tool_use", self._handle_pre_tool_use_rpc)
-            self.rpc_server.register("helper_call", self._handle_helper_call_rpc)
-            self.rpc_server.register("status", lambda _req: asyncio.sleep(0, result=self.status_snapshot()))
-            self.rpc_server.register(
-                "challenges",
-                lambda _req: asyncio.sleep(
-                    0,
-                    result={
-                        "challenges": [c.to_public_dict() for c in (self.auto_approve.challenges.list_challenges() if self.auto_approve else [])]
-                    },
-                ),
-            )
-            self.rpc_server.register("approve_challenge", self._handle_approve_challenge_rpc)
+            self.rpc_server.register("helper_call", self._handle_helper_call_rpc, token=self._helper_rpc_token)
             await self.rpc_server.start()
 
             # 2. Start Auto-Approval Engine
@@ -757,6 +820,7 @@ class AntigravityCoordinatorHost:
                 on_permission=self._handle_permission,
                 on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
                 warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
+                provider_name=self.provider_name,
             )
             self.helper_broker.schedule_warm_up()
 
@@ -815,16 +879,6 @@ class AntigravityCoordinatorHost:
             await self.close()
             raise
 
-    async def _handle_approve_challenge_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
-        if self.auto_approve is None:
-            return {"ok": False, "error": "auto-approval not initialized"}
-        ident = str(req.get("id") or "")
-        grant = self.auto_approve.challenges.approve_once(ident)
-        if grant is None:
-            return {"ok": False, "error": f"No active denial challenge matching {ident!r}"}
-        self._write_status_file()
-        return {"ok": True, "challenge": grant.challenge, "tool_call_id": grant.tool_call_id}
-
     def _create_coordinator_driver(self) -> ACPProcessDriver:
         home_dir = Path(self.env.get("HOME") or os.path.expanduser("~"))
         return ACPProcessDriver(
@@ -850,6 +904,7 @@ class AntigravityCoordinatorHost:
         self.driver = self._create_coordinator_driver()
         await self.driver.start()
         await self._open_coordinator_session()
+        self._usage_baseline = {}
         if self.lifecycle is not None:
             self.lifecycle.context_used = 0
             self.lifecycle.tried_compact = False
@@ -1069,6 +1124,7 @@ class AntigravityCoordinatorHost:
         return True, f"the previous session could not be restored; opened a new session {self.driver.session_id}"
 
     def _after_session_change(self, *, context_used: int) -> None:
+        self._usage_baseline = {}
         if self.lifecycle is not None:
             self.lifecycle.context_used = context_used
             self.lifecycle.tried_compact = False
@@ -1110,6 +1166,63 @@ class AntigravityCoordinatorHost:
         """Return thought/reasoning levels advertised by the active `agy acp` session."""
         return self._config_option_choices("thought_level", "thinking_level")
 
+    async def _guard_wedged(self, coro: Awaitable[dict[str, Any]], what: str) -> dict[str, Any]:
+        """RT-3: every coordinator driver prompt runs through here: a wedged ACP process (it ignored session/cancel)
+        is respawned on every path (turn, keepalive ping, /compact, memory flush, post-clear status), then the
+        stall error is re-raised with `respawned` set."""
+        try:
+            return await coro
+        except ACPStallTimeoutError as exc:
+            if exc.wedged and not getattr(exc, "respawned", False):
+                await self._emit(
+                    {
+                        "type": "system_log",
+                        "text": (
+                            f"hansa: coordinator ACP process wedged during {what} after {exc.elapsed_sec:.0f}s "
+                            "(did not respond to cancel); respawning clean ACP session..."
+                        ),
+                    }
+                )
+                try:
+                    await self._respawn_coordinator_driver()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as rexc:  # noqa: BLE001
+                    await self._emit({"type": "system_log", "level": "error",
+                                      "text": f"hansa: coordinator respawn failed ({_describe_error(rexc)})"})
+                exc.respawned = True  # type: ignore[attr-defined]
+            raise
+
+    async def _driver_prompt(self, text: str, *, origin: str, what: str = "turn", **kwargs: Any) -> dict[str, Any]:
+        assert self.driver is not None
+        return await self._guard_wedged(self.driver.prompt(text, origin=origin, **kwargs), what)
+
+    def _set_memory_turn_origin(self, origin: str) -> None:
+        """PM-1: record the turn's origin for project-memory; a state write failure never blocks the turn."""
+        if not self.policy.get("memory", {}).get("enabled", True) or self.driver is None:
+            return
+        try:
+            set_turn_origin(self.driver.session_id, origin)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _note_turn_usage(self, res: Any) -> None:
+        """Keep the last usage counters this session's coordinator turns reported (A12 baseline)."""
+        if isinstance(res, dict):
+            counters = _usage_counters(res.get("usage"))
+            if any(counters.values()):
+                self._usage_baseline = counters
+
+    async def _preempt_keepalive(self) -> None:
+        """KA-4: a real prompt arriving during a keepalive ping cancels the ping (session/cancel) instead of
+        waiting up to its 35-45s limit."""
+        if self._keepalive_in_progress and self.driver is not None:
+            self._keepalive_preempted = True
+            try:
+                await self.driver.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
     async def send_prompt(self, text: str, *, origin: str = "principal") -> dict[str, Any]:
         """Run one serialized turn against the coordinator ACP session with stall watchdog & active compaction."""
         assert self.driver is not None
@@ -1117,34 +1230,26 @@ class AntigravityCoordinatorHost:
         max_retries = max(0, int(wd.get("stall_max_retries", 1) or 0))
         wd_kwargs = self._watchdog_kwargs()
 
+        if origin == "principal":
+            await self._preempt_keepalive()
         async with self._turn_lock:
             if self.lifecycle is not None:
                 self.lifecycle.on_turn_start()
             if self.keepalive is not None:
                 self.keepalive.on_real_turn_start()
-            if self.policy.get("memory", {}).get("enabled", True):
-                set_turn_origin(self.driver.session_id, origin)
-            await self._emit({"type": "turn_start", "origin": origin, "text": text})
-            self._write_status_file()
             try:
+                # PM-1: inside the try, so lifecycle/keepalive always see the turn end
+                self._set_memory_turn_origin(origin)
+                await self._emit({"type": "turn_start", "origin": origin, "text": text})
+                self._write_status_file()
                 res: dict[str, Any] | None = None
                 for attempt in range(max_retries + 1):
                     try:
-                        res = await self.driver.prompt(text, origin=origin, **wd_kwargs)
+                        res = await self._driver_prompt(text, origin=origin, what="turn", **wd_kwargs)
                         break
                     except ACPStallTimeoutError as exc:
                         if exc.wedged:
-                            await self._emit(
-                                {
-                                    "type": "system_log",
-                                    "text": (
-                                        f"hansa: coordinator ACP process wedged after {exc.elapsed_sec:.0f}s "
-                                        "(did not respond to cancel); respawning clean ACP session..."
-                                    ),
-                                }
-                            )
-                            await self._respawn_coordinator_driver()
-                            raise
+                            raise  # respawned by _guard_wedged
                         if exc.tool_calls_started == 0 and attempt < max_retries:
                             await self._emit(
                                 {
@@ -1158,6 +1263,7 @@ class AntigravityCoordinatorHost:
                             continue
                         raise
                 assert res is not None
+                self._note_turn_usage(res)
                 await self._emit({"type": "turn_end", "origin": origin, "result": res})
 
                 # Host-driven active between-turn compaction (does not wait 60s for idle)
@@ -1215,35 +1321,47 @@ class AntigravityCoordinatorHost:
             if self.inbox_bridge is not None and not self.inbox_bridge.empty():
                 return {"ok": False, "skipped": True, "error": "coordinator busy"}
             self._keepalive_in_progress = True
+            self._keepalive_preempted = False
             try:
-                if self.policy.get("memory", {}).get("enabled", True):
-                    set_turn_origin(self.driver.session_id, "hansa_keepalive")
-                res = await self.driver.prompt(
+                self._set_memory_turn_origin("hansa_keepalive")
+                res = await self._driver_prompt(
                     prompt_text,
                     origin="hansa_keepalive",
+                    what="keepalive ping",
                     stall_warn_sec=0,
                     stall_abort_sec=35.0,
                     inspect_transcript_errors=False,
                 )
-                usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
-                cached_read = int(
-                    usage.get("cachedReadTokens")
-                    or usage.get("cacheReadInputTokens")
-                    or usage.get("cache_read_tokens")
-                    or 0
-                )
-                input_tok = int(usage.get("inputTokens") or usage.get("input_tokens") or 0)
-                output_tok = int(usage.get("outputTokens") or usage.get("output_tokens") or 0)
+                if self._keepalive_preempted:
+                    # KA-4: a principal prompt cancelled it: neither a hit nor a miss
+                    return {"ok": False, "skipped": True, "error": "preempted by a principal prompt"}
+                counters = _usage_counters(res.get("usage"))
+                ctx = self.driver.context_used if self.driver is not None else 0
+                cached_read, cumulative = keepalive_cache_read_delta(counters, self._usage_baseline, ctx)
+                if any(counters.values()):
+                    self._usage_baseline = counters
                 return {
                     "ok": True,
                     "cached_read_tokens": cached_read,
-                    "input_tokens": input_tok,
-                    "output_tokens": output_tok,
+                    "cached_read_reported": counters["cached_read"],
+                    "usage_cumulative": cumulative,
+                    "input_tokens": counters["input"],
+                    "output_tokens": counters["output"],
                 }
             except Exception as exc:  # noqa: BLE001
+                if self._keepalive_preempted:
+                    return {"ok": False, "skipped": True, "error": "preempted by a principal prompt"}
                 return {"ok": False, "error": str(exc)}
             finally:
                 self._keepalive_in_progress = False
+                self._keepalive_preempted = False
+                # KA-3: usage_update events were muted during the ping: sync context counts from the driver
+                if self.driver is not None:
+                    used = int(self.driver.context_used or 0)
+                    if self.lifecycle is not None:
+                        self.lifecycle.on_usage_update(used, int(self.driver.context_size or 0))
+                    if self.keepalive is not None:
+                        self.keepalive.on_usage_update(used)
                 self._write_status_file()
 
     async def _flush_memory_if_warranted(self) -> bool:
@@ -1263,13 +1381,13 @@ class AntigravityCoordinatorHost:
         if not prompt:
             return False
         await self._emit({"type": "system_log", "text": "hansa: flushing project-memory before compaction/clear..."})
-        await self.driver.prompt(prompt, origin="system", **self._watchdog_kwargs())
+        await self._driver_prompt(prompt, origin="system", what="memory flush", **self._watchdog_kwargs())
         mark_pre_compact_flushed(self.driver.session_id)
         return True
 
     async def _compact_only_unlocked(self) -> dict[str, Any]:
         assert self.driver is not None
-        res = await self.driver.compact(**self._watchdog_kwargs())
+        res = await self._guard_wedged(self.driver.compact(**self._watchdog_kwargs()), "/compact")
         if self.auto_approve is not None:
             self.auto_approve.challenges.prune(
                 session_id=self.driver.session_id,
@@ -1317,8 +1435,7 @@ class AntigravityCoordinatorHost:
             compact_failed = True
             await self._emit({"type": "system_log", "text": f"hansa: proactive /compact stalled: {exc}"})
             if exc.wedged:
-                await self._respawn_coordinator_driver()
-                return
+                return  # respawned by _guard_wedged
         except Exception as exc:  # noqa: BLE001
             compact_failed = True
             await self._emit({"type": "system_log", "text": f"hansa: proactive /compact failed: {exc}"})
@@ -1372,6 +1489,7 @@ class AntigravityCoordinatorHost:
                 await self._emit({"type": "system_log", "text": f"hansa: pre-clear memory flush skipped ({exc})"})
         await self.driver.close_session()
         await self._open_coordinator_session()
+        self._usage_baseline = {}
         if self.lifecycle is not None:
             self.lifecycle.context_used = 0
             self.lifecycle.tried_compact = False
@@ -1385,9 +1503,10 @@ class AntigravityCoordinatorHost:
             pass
         snippet = await self._hansa_status_snippet()
         if snippet:
-            await self.driver.prompt(
+            await self._driver_prompt(
                 f"[hansa] Fresh session after clear. Current desk status:\n\n{snippet}\n\nAcknowledge briefly and await instructions.",
                 origin="system",
+                what="post-clear status prompt",
                 **self._watchdog_kwargs(),
             )
         await self._emit({"type": "system_log", "text": "hansa: rotated to fresh ACP session and refreshed status"})
@@ -1457,7 +1576,8 @@ class AntigravityCoordinatorHost:
                     continue
                 await self._emit({"type": "inbox_received", "text": batch.content})
                 try:
-                    await self.send_prompt(batch.content, origin="hansa_untrusted")
+                    # F-09: delivered inside the fixed untrusted envelope, always as an untrusted origin
+                    await self.send_prompt(envelope(batch), origin="hansa_untrusted")
                 except Exception as exc:  # noqa: BLE001
                     await self._emit({"type": "system_log", "text": f"hansa: inbox turn error: {exc}"})
         except asyncio.CancelledError:
@@ -1484,20 +1604,24 @@ class AntigravityCoordinatorHost:
                 await task
             except BaseException:
                 pass
-        if self.keepalive is not None:
-            await self.keepalive.aclose()
-        if self.lifecycle is not None:
-            await self.lifecycle.aclose()
-        if self.driver is not None:
-            await self.driver.close()
-        if self.helper_broker is not None:
-            await self.helper_broker.close()
-        if self.classifier_backend is not None:
-            await self.classifier_backend.close()
-        if self.inbox_bridge is not None:
-            await self.inbox_bridge.close()
-        if self.rpc_server is not None:
-            await self.rpc_server.close()
+        # RT-10: each step on its own, so one failing step never leaks the resources after it
+        steps: list[tuple[str, Callable[[], Awaitable[Any]] | None]] = [
+            ("keepalive", self.keepalive.aclose if self.keepalive is not None else None),
+            ("lifecycle", self.lifecycle.aclose if self.lifecycle is not None else None),
+            ("coordinator driver", self.driver.close if self.driver is not None else None),
+            ("helper broker", self.helper_broker.close if self.helper_broker is not None else None),
+            ("classifier", self.classifier_backend.close if self.classifier_backend is not None else None),
+            ("inbox bridge", self.inbox_bridge.close if self.inbox_bridge is not None else None),
+            ("hook RPC server", self.rpc_server.close if self.rpc_server is not None else None),
+        ]
+        self.close_errors: list[str] = []
+        for name, step in steps:
+            if step is None:
+                continue
+            try:
+                await step()
+            except BaseException as exc:  # noqa: BLE001 - CancelledError included: finish closing first
+                self.close_errors.append(f"{name}: {type(exc).__name__}: {exc}")
         if self._write_status_file_enabled:
             status_path = self.desk.state_dir / COORDINATOR_STATUS_FILE
             try:

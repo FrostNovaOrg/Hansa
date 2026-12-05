@@ -870,6 +870,7 @@ class AntigravityResumeTest(DeskCase):
 
         from hansa import up
 
+        AntigravityResumeFixesTest._configure_ag(self)  # the desk runs an Antigravity coordinator
         self._write_desk_sessions((SID_OLD, 100.0))
         self.assertEqual(up.record_coordinator(self.desk, "", ["--plain", "--resume", SID_OLD],
                                                coordinator_kind="antigravity"), "")
@@ -899,6 +900,7 @@ class AntigravityResumeTest(DeskCase):
     def test_up_records_and_restarts_the_antigravity_conversation(self) -> None:
         from hansa import up
 
+        AntigravityResumeFixesTest._configure_ag(self)  # the desk runs an Antigravity coordinator
         # no session yet: no conversation, a new one on restart
         self.assertEqual(up.record_coordinator(self.desk, "04-09", ["--plain", "--continue"],
                                                coordinator_kind="antigravity"), "")
@@ -934,9 +936,13 @@ class AntigravityResumeTest(DeskCase):
         tr.unlink()
         self.assertEqual(up.restart_plan(self.desk, rec)["conversation"]["how"], "new")
         self.assertNotIn("--resume", up.restart_plan(self.desk, rec)["cmd"])
-        # an older Claude-kind record keeps its own behaviour
-        self.assertEqual(up.restart_plan(self.desk, {**rec, "coordinator_kind": "x", "conversation": None})["cmd"][-1],
-                         "--plain")
+        # A09: a Claude-kind record on a desk that now runs Antigravity: a fresh start, none of its words or
+        # conversation (they belong to the other kind of coordinator)
+        switched = up.restart_plan(self.desk, {**rec, "coordinator_kind": "x", "conversation": None})
+        self.assertNotIn("--plain", switched["cmd"])
+        self.assertEqual(switched["cmd"][-3:], ["coordinator", "--clear-daily", "04-09"])
+        self.assertEqual((switched["coordinator_kind"], switched["words"], switched["conversation"]["how"]),
+                         ("antigravity", [], "new"))
 
     # ------------------------------------------------------------------ cli.py
 
@@ -1267,6 +1273,7 @@ class AntigravityResumeFixesTest(DeskCase):
         self.assertNotEqual((up.read_coordinator(self.desk).get("conversation") or {}).get("id"), SID_OLD)
 
         # an Antigravity record from before conversations were recorded: --continue
+        self._configure_ag()  # the desk runs an Antigravity coordinator now
         self.assertEqual(up.record_coordinator(self.desk, "", ["--plain"], coordinator_kind="antigravity"), "")
         legacy = {k: v for k, v in up.read_coordinator(self.desk).items() if k != "conversation"}
         plan = up.restart_plan(self.desk, legacy)

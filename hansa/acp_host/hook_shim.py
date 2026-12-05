@@ -13,6 +13,8 @@ Security invariants:
   call times out, or the reply is empty, malformed, an `{"error": ...}` object, or carries any
   decision other than `auto_approve` / `deny`, return `deny` with the reason. Hansa coordinator
   mode never falls back to an interactive manual-approval prompt (`force_ask`).
+- The hook socket serves policy decisions only (`pre_tool_use`); the shim never carries the helper RPC
+  token, and principal-only controls are not reachable over this socket at all.
 - The socket timeout (RPC_TIMEOUT_SEC, 25s) stays strictly above the Auto-Approval service's
   total per-call deadline (`timeout_ms`, 15s by default), so the service always answers first.
 """
@@ -89,7 +91,9 @@ def handle_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = No
         "event": "pre_tool_use",
         "payload": payload,
         "meta": {
-            "role": (e.get("HANSA_HELPER_ROLE") or e.get("HANSA_ROLE") or "coordinator").strip().lower(),
+            # advisory only: the host resolves the role from the session id it knows, and never grants
+            # "coordinator" to a call it cannot place (claimed roles are never trusted)
+            "role": (e.get("HANSA_HELPER_ROLE") or e.get("HANSA_ROLE") or "unknown").strip().lower(),
             "helper_run_id": (e.get("HANSA_HELPER_RUN_ID") or "").strip(),
             "desk": (e.get("HANSA_DESK") or "").strip(),
             "pid": os.getpid(),
