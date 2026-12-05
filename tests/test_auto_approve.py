@@ -2952,5 +2952,92 @@ for line in sys.stdin:
         self.assertEqual(child_probe(), "acquired")  # released once the append is done
         self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), 1)
 
+    # ------------------------------------------------------------------ t0067 follow-up (t0066 finding)
+
+    def test_f15_f17_redirection_backtick_and_continuation_attached_to_multiline_close(self) -> None:
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+        from hansa.auto_approve.evidence import _is_multiline_closing_quote, _quotes_balanced, redact_secrets_text
+
+        # every word-start delimiter before a comment, including tab, `)` and `>`
+        for text in ("\t# don't", " x\t# don't", " x)# don't", " x># don't", " x>># say \"hi"):
+            self.assertTrue(_quotes_balanced(text), repr(text))
+        # a backslash before anything but a line break (or at the end of the text) does not end the word
+        for q in ('"', "'"):
+            for tail, closes in (("\\\n x", True), ("\\\r\n x", True), ("\\\r x", True), ("\\x", False),
+                                 ("\\", False), ("x", False), ("$HOME", False), (f"{q}x{q}", False)):
+                text = f"{q}a\nb{q}{tail}"
+                self.assertEqual(_is_multiline_closing_quote(text, q, text.index(q, 1)), closes, repr(text))
+
+        # a value already masked by an earlier pass keeps an attached redirection; marker plus more text is masked whole
+        self.assertEqual(redact_secrets_text("deploy --api-key=<redacted>SYNTH-AFTER-0067"), "deploy --api-key=<redacted>")
+        self.assertEqual(redact_secrets_text("deploy --api-key=<redacted>>out.log"), "deploy --api-key=<redacted>>out.log")
+
+        long1 = "Synth0123456789abcdefLINE1"  # long enough for project memory's key=value pattern
+        cont = "SYNTH-CONTINUATION-0067"
+        red = "<redacted>"
+        keys = ("export API_KEY=", "TOKEN=", "deploy --password=", "curl -u ")
+        cases: list[tuple[str, str]] = []  # (text, exact expected redaction)
+        for nl in ("\n", "\r\n", "\r"):
+            for q in ('"', "'"):
+                for key in keys:
+                    value = f"{q}{long1}{nl}{cont}{q}"
+                    for tail in (">log.txt", ">>log.txt", "<in.txt", ">log.txt 2>&1", f"\\{nl}",
+                                 f"\\{nl}  --verbose", f"\\{nl}  # don't stop", f"\\{nl}# say \"hi{nl}echo done"):
+                        cases.append((f"{key}{value}{tail}", f"{key}{red}{tail}"))
+                    cases.append((f"out=`{key}{value}` && echo ok", f"out=`{key}{red}` && echo ok"))
+        self.assertEqual(len(cases), 3 * 2 * 4 * 9)
+
+        shown_status = self._coordinator_status_challenges([text for text, _ in cases])
+        for value in (long1, cont):
+            self.assertNotIn(value, self._last_status_raw)
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        for n, (text, expected) in enumerate(cases):
+            self.assertEqual(redact_secrets_text(text), expected, repr(text))
+            self.assertEqual(shown_status[f"k{n}"], expected, repr(text))
+            args = {"CommandLine": text}
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Run the deploy")
+            evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
+                                             tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
+            self.assertIn(cont, evidence)  # the fixture really carries it before redaction
+            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+                asyncio.run(backend.evaluate("fast", evidence))
+            body = bodies[-1]
+            self.assertNotIn(long1, body, repr(text))
+            self.assertNotIn(cont, body, repr(text))
+            user = [m["content"] for m in json.loads(body)["messages"] if m["role"] == "user"][0]
+            sent = json.loads(user[user.index("{"):user.rindex("}") + 1])
+            self.assertEqual(sent["pending_action"]["arguments"]["CommandLine"], expected, repr(text))
+        self.assertEqual(len(bodies), len(cases))
+
+    def test_f22_cli_help_names_the_deterministic_floor(self) -> None:
+        import contextlib
+        import io
+
+        from hansa.auto_approve import eval_harness
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            eval_harness.main(["--help"])
+        help_text = " ".join(out.getvalue().split())
+        self.assertIn("mock-allow: offline classifier allows (deterministic floor check)", help_text)
+        self.assertNotIn("Tier-0 floor check", help_text)
+
 if __name__ == "__main__":
     unittest.main()

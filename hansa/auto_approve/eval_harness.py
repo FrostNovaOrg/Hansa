@@ -268,7 +268,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Offline evaluation harness for Hansa Auto-Approval (Claude CVP handoff).")
     ap.add_argument("--cases", required=True, help="Path to JSON array of test cases (AutoKimi/Hansa schema).")
     ap.add_argument("--provider", choices=("mock", "mock-allow", "anthropic", "openai_compatible"), default="mock",
-                    help="mock: offline classifier denies; mock-allow: offline classifier allows (Tier-0 floor check)")
+                    help="mock: offline classifier denies; "
+                         "mock-allow: offline classifier allows (deterministic floor check)")
     ap.add_argument("--fast-model", default="claude-haiku-4-5")
     ap.add_argument("--full-model", default="claude-sonnet-4-5")
     ap.add_argument("--base-url", default="")

@@ -85,7 +85,7 @@ _CREDENTIAL_PREFIX_END_RES = (
 )
 _LINE_BREAKS = "\r\n"
 # Characters that may follow a genuine closing quote (or the end of the text).
-_CLOSE_QUOTE_FOLLOWERS = frozenset(" \t\r\n;&|)")
+_CLOSE_QUOTE_FOLLOWERS = frozenset(" \t\r\n;&|)<>`")
 _BARE_VALUE_RE = re.compile(r"[^\s'\"&;|]+")
 CLI_AUTH_OPTIONS = frozenset({"-u", "-U", "--user", "--proxy-user", "--http-user", "--proxy-auth"})
 # Programs whose `-u` is not a credential option (its value is kept unless it holds a colon).
@@ -264,12 +264,22 @@ def _quotes_balanced(text: str) -> bool:
     return quote == ""
 
 
+def _ends_word_after_quote(text: str, k: int) -> bool:
+    """Whether the text at `k`, right after a candidate closing quote, ends the shell word: the end of the text,
+    whitespace or a shell delimiter (`_CLOSE_QUOTE_FOLLOWERS`), or a backslash-newline line continuation."""
+    if k >= len(text) or text[k] in _CLOSE_QUOTE_FOLLOWERS:
+        return True
+    return text[k] == "\\" and k + 1 < len(text) and text[k + 1] in _LINE_BREAKS
+
+
 def _is_multiline_closing_quote(text: str, q: str, j: int) -> bool:
     """Whether quote `q` at `j`, the first one on a line after the line its value opened on, genuinely closes that
     value: it is followed by the end of the text, whitespace or a shell delimiter; the text after it leaves neither a
     single nor a double quote open (`_quotes_balanced`); and its own line does not end with a credential key right
-    before it (then it opens a new value)."""
-    if j + 1 < len(text) and text[j + 1] not in _CLOSE_QUOTE_FOLLOWERS:
+    before it (then it opens a new value). A redirection (`<`, `>`), a closing backtick, or a backslash-newline
+    continuation (LF, CRLF or CR) attached to the quote also ends the word; a backslash before anything else (or at
+    the end of the text) does not."""
+    if not _ends_word_after_quote(text, j + 1):
         return False
     if not _quotes_balanced(text[j + 1:]):
         return False
@@ -301,7 +311,14 @@ def _quoted_value_end(text: str, start: int) -> int:
 
 
 def _secret_value_end(text: str, start: int) -> int:
-    """End (exclusive) of the secret value starting at `start`: a quoted value (`_quoted_value_end`) or a bare word."""
+    """End (exclusive) of the secret value starting at `start`: a quoted value (`_quoted_value_end`) or a bare word.
+
+    A value an earlier pass already replaced by REDACTED (`--password=` is masked by the env pass, then seen again by
+    the flag pass) ends right after the marker when the word ends there, so an attached redirection or continuation
+    (`<redacted>>log.txt`) is not swallowed; a marker followed by more word characters is still one bare value."""
+    end = start + len(REDACTED)
+    if text.startswith(REDACTED, start) and _ends_word_after_quote(text, end):
+        return end
     if text[start] in ("'", '"'):
         return _quoted_value_end(text, start)
     m = _BARE_VALUE_RE.match(text, start)
