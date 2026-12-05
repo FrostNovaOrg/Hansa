@@ -30,6 +30,7 @@ POLICY_FILE = "antigravity-coordinator.json"
 HELPER_ROLES = ("scout", "reviewer", "operator")
 
 DEFAULT_POLICY: dict[str, Any] = {
+    "use_provider_home": False,
     "auto_approve": {
         "enabled": True,
         "two_stage": True,
@@ -165,6 +166,10 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
     problems: list[str] = []
     if not isinstance(policy, dict):
         return ["antigravity policy must be an object"]
+    use_provider_home = policy.get("use_provider_home")
+    if use_provider_home is not None and not isinstance(use_provider_home, bool):
+        problems.append("use_provider_home must be a boolean")
+
     aa = policy.get("auto_approve", {})
     if not isinstance(aa, dict):
         problems.append("auto_approve must be an object")
@@ -595,6 +600,7 @@ def coordinator_antigravity_env(
     provider: dict[str, Any],
     *,
     base_env: dict[str, str] | None = None,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Construct clean subprocess env for the Antigravity ACP coordinator (no leaked session tokens)."""
     src = base_env if base_env is not None else os.environ
@@ -608,14 +614,20 @@ def coordinator_antigravity_env(
     env["PATH"] = str(Path(__file__).resolve().parent.parent / "bin") + os.pathsep + env.get("PATH", "")
     env["HANSA_ROLE"] = "coordinator"
     env["HANSA_DESK"] = str(desk.root)
+    host_home = Path(src.get("HOME") or os.path.expanduser("~"))
     # Pin PROJECT_MEMORY_HOME before any HOME override so Host (set_turn_origin / pre-compact)
     # and agy_hook.py / hansa_memory MCP always share the exact same runtime directory.
-    host_mem_home = src.get("PROJECT_MEMORY_HOME") or str(
-        Path(src.get("HOME") or os.path.expanduser("~")) / ".agent-memory"
-    )
+    host_mem_home = src.get("PROJECT_MEMORY_HOME") or str(host_home / ".agent-memory")
     env["PROJECT_MEMORY_HOME"] = str(Path(host_mem_home).expanduser().resolve())
-    # Note: for coordinator, reuse the account's signed-in HOME unless antigravity_home has its own .gemini login
+
+    # Keep a signed-in account's HOME so macOS can locate its login keychain.
+    host_agy_dir = host_home / ".gemini" / "antigravity-cli"
     ag_home = provider.get("antigravity_home") if isinstance(provider, dict) else None
-    if isinstance(ag_home, str) and ag_home and (Path(ag_home) / ".gemini").is_dir():
+    ag_has_dir = isinstance(ag_home, str) and bool(ag_home) and (Path(ag_home) / ".gemini").is_dir()
+    pol = policy if isinstance(policy, dict) else load_policy(desk)
+    use_provider_home = bool(pol.get("use_provider_home", False))
+    if ag_has_dir and (use_provider_home or not host_agy_dir.is_dir()):
         env["HOME"] = ag_home
+    elif not env.get("HOME"):
+        env["HOME"] = str(host_home)
     return env
