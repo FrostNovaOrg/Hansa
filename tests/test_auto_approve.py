@@ -1479,6 +1479,62 @@ class Batch3HardeningTest(DeskCase):
 
         asyncio.run(run())
 
+    def test_f16_budget_denials_and_their_ledger_replays_are_audited(self) -> None:
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+
+        class PaidHTTP(HTTPClassifierBackend):
+            calls = 0
+
+            async def evaluate(self, stage, evidence_json, extra_policy=""):
+                PaidHTTP.calls += 1
+                return ALLOW_LOW, "paid-m", 1.0
+
+        def rows(fp: str) -> list[tuple]:
+            return [(r["tier"], r["decision"], r["source"]) for r in self.audit_records() if r.get("fingerprint") == fp]
+
+        async def replay(svc, call_id: str, command: str) -> dict:
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Do the routine work")
+            return await svc.evaluate_permission_request(
+                session_id="s-b3", role="coordinator", tool_call_id=call_id, tool_name="run_command",
+                args={"CommandLine": command}, cwd=self.desk.root, turn_origin="principal", transcript=tb,
+            )
+
+        async def run() -> None:
+            # spend-budget fallback: the first paid review uses up the day's budget, the next call is denied
+            paid = self.svc(PaidHTTP(), max_usd_per_day=0.5)
+            first = await self.ask(paid, "run_command", {"CommandLine": "make one"}, call_id="b1")
+            self.assertEqual(first["decision"], "auto_approve")
+            over = await self.ask(paid, "run_command", {"CommandLine": "make two"}, call_id="b2")
+            self.assertEqual(over["decision"], "deny")
+            self.assertIn("budget", over["reason"])
+            self.assertEqual(PaidHTTP.calls, 1)
+            fp = evidence_fingerprint("run_command", {"CommandLine": "make two"}, str(self.desk.root))
+            self.assertEqual(rows(fp), [(2, "deny", "fallback:budget_exceeded")])
+            # the identical denied call replayed through the permission request hits the ledger and is audited
+            again = await replay(paid, "b2", "make two")
+            self.assertEqual(again["decision"], "deny")
+            self.assertEqual(paid.metrics.ledger_hits, 1)
+            self.assertEqual(PaidHTTP.calls, 1)
+            self.assertEqual(rows(fp), [(2, "deny", "fallback:budget_exceeded"), (1, "deny", "ledger_hit")])
+
+            # evidence-budget denial (EvidenceBudgetError): the classifier never runs, the deny is audited
+            backend = RecordingBackend(ALLOW_LOW)
+            tight = self.svc(backend, max_context_chars=50)
+            ev = await self.ask(tight, "run_command", {"CommandLine": "make three"}, call_id="b3")
+            self.assertEqual(ev["decision"], "deny")
+            self.assertEqual(backend.calls, [])
+            fp3 = evidence_fingerprint("run_command", {"CommandLine": "make three"}, str(self.desk.root))
+            self.assertEqual(rows(fp3), [(2, "deny", "evidence")])
+            again3 = await replay(tight, "b3", "make three")
+            self.assertEqual(again3["decision"], "deny")
+            self.assertEqual(tight.metrics.ledger_hits, 1)
+            self.assertEqual(backend.calls, [])
+            self.assertEqual(rows(fp3), [(2, "deny", "evidence"), (1, "deny", "ledger_hit")])
+            self.assertNotIn("make t", self.audit.read_text(encoding="utf-8"))  # raw commands never reach the log
+
+        asyncio.run(run())
+
     def test_f16_audit_failure_fails_closed(self) -> None:
         from unittest import mock
 
@@ -3304,6 +3360,23 @@ for line in sys.stdin:
             self.assertEqual(decide(command), "auto_approve", repr(command))
         # a benign multiline command is not hard-denied (allow prefixes never match several lines: review)
         self.assertEqual(decide("cp -- notes.txt copy.txt\nsort -ocopy2.txt notes.txt"), "review")
+
+        # a stuck `~/` value is expanded against the configured home: a non-standard no-read folder there (matched
+        # by neither credential pattern) is only caught by the tilde candidate of the clustered-flag word
+        fake_home = self.tmp / "fake-home-0075"
+        (fake_home / "vault-0075").mkdir(parents=True)
+        (fake_home / "vault-0075" / "key").write_text("x", encoding="utf-8")
+        (fake_home / "ok-0075").mkdir()
+        (fake_home / "ok-0075" / "file").write_text("x", encoding="utf-8")
+
+        def decide_home(command: str):
+            return self.tier0("run_command", {"CommandLine": command}, cwd=notes, allow_command_prefixes=["tool"],
+                              no_read_roots=[fake_home / "vault-0075"], agy_home=fake_home)
+
+        vault = decide_home("tool -ab~/vault-0075/key")
+        self.assertEqual((vault.decision, vault.source), ("deny", "policy"))  # a Tier-0 hard deny
+        self.assertIn("no-read", vault.reason)
+        self.assertEqual(decide_home("tool -ab~/ok-0075/file").decision, "auto_approve")
 
         # through the service with an allow-everything classifier: decided at Tier 0, never by the model
         async def run() -> None:
