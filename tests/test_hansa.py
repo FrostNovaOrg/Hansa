@@ -4355,6 +4355,76 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertEqual(up.attach_command("/tools/tmux", ["-L", "default"], "main", {}),
                          "/tools/tmux attach -t main")  # tmux's default server
 
+    AG_OLD = "11111111-aaaa-4aaa-8aaa-000000000001"
+    AG_NEW = "22222222-bbbb-4bbb-8bbb-000000000002"
+
+    def antigravity_up(self, conversation, *, opens, at_look, known=()):
+        """hansa up for an Antigravity coordinator's record (conversation: its 'conversation', or None to leave the
+        key out, as an older record): the started coordinator records that it opened session `opens` (None: it
+        never does) when hansa up looks at its pane for the at_look-th time (0: as tmux starts the pane).
+        known: the desk's coordinator sessions before the start. What hansa up said, and its answer."""
+        from hansa import up
+        rec = {"kind": "coordinator", "coordinator_kind": "antigravity", "hansa": "/opt/hansa/bin/hansa",
+               "clear_daily": "", "words": ["--plain"], "folder": str(self.desk.root),
+               "tmux": {"server": ["-L", "work"], "session": "main"}, "env": {"PATH": "/bin"}, "session": self.SESS,
+               **({"conversation": conversation} if conversation is not None else {})}
+        write_json(self.desk.state_dir / "coordinator-start.json", rec)
+        write_json(self.desk.state_dir / up.ANTIGRAVITY_SESSIONS,
+                   [{"id": sid, "provider": "ag", "model": "m", "home": str(self.tmp), "at": 1.0} for sid in known])
+        looks = []
+
+        def child_opened():  # what hansa coordinator writes: its start, then its status once its session is open
+            write_json(self.desk.state_dir / "coordinator-start.json",
+                       {**rec, "session": {"pid": 5151, "start": "boot:99"}, "conversation": None})
+            write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {"pid": 5151, "session_id": opens})
+
+        def run(argv, **kw):
+            if "has-session" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            if "new-session" in argv or "new-window" in argv:
+                if opens is not None and at_look == 0:
+                    child_opened()
+                return subprocess.CompletedProcess(argv, 0, "%5\n", "")
+            looks.append(argv)
+            if opens is not None and len(looks) == at_look:
+                child_opened()
+            return subprocess.CompletedProcess(argv, 0, "0\n", "")
+        with unittest.mock.patch.object(up, "program", return_value="/tools/tmux"), \
+                unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
+                unittest.mock.patch.object(up, "ANTIGRAVITY_OPEN_WAIT", 1.5), \
+                unittest.mock.patch.object(notify, "names", return_value=[]), \
+                unittest.mock.patch.object(up.subprocess, "run", side_effect=run), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            ok = up.coordinator_up(self.desk)
+        return out.getvalue(), ok
+
+    def test_up_says_which_session_an_antigravity_coordinator_opened_not_the_one_it_asked_for(self):
+        conv = {"id": self.AG_OLD, "transcript": ""}
+        said, ok = self.antigravity_up(conv, opens=self.AG_OLD, at_look=0)
+        self.assertTrue(ok)
+        self.assertIn(f"--plain --resume {self.AG_OLD}", said)
+        self.assertIn(f"conversation: it resumed the coordinator's own, session id {self.AG_OLD}", said)
+        for at_look in (0, 3):  # agy says -32002 at once, or after hansa up's usual wait (a slow load)
+            with self.subTest(at_look=at_look):
+                said, ok = self.antigravity_up(conv, opens=self.AG_NEW, at_look=at_look)
+                self.assertTrue(ok)
+                self.assertIn(f"conversation: a new one, session id {self.AG_NEW}", said)
+                self.assertIn(f"{self.AG_OLD} could not be resumed", said)
+                self.assertNotIn("resumed the coordinator's own", said)
+        said, ok = self.antigravity_up(conv, opens=None, at_look=0)  # still connecting when hansa up stops waiting
+        self.assertTrue(ok)
+        self.assertIn(f"asked to resume the coordinator's session {self.AG_OLD}; it is still connecting", said)
+        self.assertNotIn("resumed the coordinator's own", said)
+
+    def test_up_says_whether_an_older_antigravity_record_continued_or_started_anew(self):
+        said, ok = self.antigravity_up(None, opens=self.AG_OLD, at_look=2, known=(self.AG_OLD,))
+        self.assertTrue(ok)
+        self.assertIn("--plain --continue", said)
+        self.assertIn(f"conversation: it continued this desk's latest coordinator session, session id {self.AG_OLD}",
+                      said)
+        said, ok = self.antigravity_up(None, opens=self.AG_NEW, at_look=2, known=())
+        self.assertIn(f"conversation: a new one, session id {self.AG_NEW}", said)
+
     def test_up_starts_a_notify_on_record_through_the_launcher_in_its_folder(self):
         from hansa import up
         folder = self.own_folder()

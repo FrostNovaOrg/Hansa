@@ -56,6 +56,97 @@ except Exception as _exc:  # noqa: BLE001
     _ACP_IMPORT_ERROR = _exc
     Client = object  # type: ignore[misc,assignment]
 
+try:
+    from acp.schema import UserMessageChunk
+except Exception:  # noqa: BLE001 - older SDKs: match replayed user chunks by sessionUpdate kind only
+    class UserMessageChunk:  # type: ignore[no-redef]
+        pass
+
+# Replayed history (session/load) kept for the UI recap: last N messages, each body capped.
+REPLAY_MAX_MESSAGES = 24
+REPLAY_MAX_CHARS = 4000
+DEFAULT_CONTEXT_SIZE = 1_048_576  # context capacity until the session's own usage_update reports it
+# Host-originated prompts that are not the principal's words (filtered from replay & transcript).
+KEEPALIVE_MARKER = "[hansa cache-keepalive]"
+HANSA_SYSTEM_PREFIX = "[hansa]"
+# project-memory's checkpoint prompt (project_memory.prompts) and agy's stop-hook continuation: host-made
+MEMORY_CHECKPOINT_PREFIXES = ("[Memory Checkpoint |", "Stop hook blocked termination:")
+MEMORY_CHECKPOINT_MARK = "[Memory Checkpoint | project="
+# the brief confirmations a checkpoint asks for: dropped from the recap with it (any other reply is kept)
+MEMORY_ACKS = frozenset({"已记录项目记忆", "无新增记忆", "已整理并记录项目记忆", "已更新项目记忆", "skipped", "skip"})
+# JSON-RPC codes agy acp answers session/load & session/resume with.
+METHOD_NOT_FOUND = -32601
+SESSION_NOT_FOUND = -32002
+
+
+def _clip(text: str, limit: int = REPLAY_MAX_CHARS) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _is_memory_checkpoint(text: str) -> bool:
+    t = (text or "").strip()
+    return t.startswith(MEMORY_CHECKPOINT_PREFIXES) or MEMORY_CHECKPOINT_MARK in t
+
+
+def _is_memory_ack(text: str) -> bool:
+    t = (text or "").strip().strip("`").rstrip("。.!！").strip()
+    return t in MEMORY_ACKS or t.lower() in MEMORY_ACKS
+
+
+class _ReplayRecap:
+    """The recap of a replayed session, built one closed message at a time: keepalive pings (and their '.' reply)
+    and project-memory checkpoints (and their exact confirmation) are dropped as they close, so however many of
+    them follow, they never push the real exchanges out of the last REPLAY_MAX_MESSAGES kept."""
+
+    def __init__(self) -> None:
+        self.messages: list[dict[str, str]] = []
+        self._skip_ack = ""  # "keepalive" | "memory" while the reply to a dropped host prompt may follow
+
+    def add(self, role: str, text: str) -> None:
+        text = (text or "").strip()
+        if role == "user":
+            self._skip_ack = ""
+            if text.startswith(KEEPALIVE_MARKER):
+                self._skip_ack = "keepalive"
+                return
+            if _is_memory_checkpoint(text):
+                self._skip_ack = "memory"
+                return
+        elif role == "assistant" and self._skip_ack:
+            kind, self._skip_ack = self._skip_ack, ""
+            if text in (".", "") if kind == "keepalive" else (not text or _is_memory_ack(text)):
+                return
+        if not text:
+            return
+        self.messages.append({"role": str(role), "text": _clip(text)})
+        if len(self.messages) > REPLAY_MAX_MESSAGES:
+            del self.messages[: len(self.messages) - REPLAY_MAX_MESSAGES]
+
+
+def _filter_replayed_messages(raw: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Drop keepalive pings (and their '.' reply) and project-memory checkpoints (and their exact confirmation),
+    keep the last REPLAY_MAX_MESSAGES, clip each body."""
+    recap = _ReplayRecap()
+    for msg in raw:
+        recap.add(str(msg.get("role") or ""), str(msg.get("text") or ""))
+    return recap.messages
+
+
+def _is_principal_text(text: str) -> bool:
+    """A replayed user message the principal typed (not a keepalive ping, [hansa] post, memory checkpoint or
+    /compact)."""
+    t = (text or "").strip()
+    return (bool(t) and not t.startswith((KEEPALIVE_MARKER, HANSA_SYSTEM_PREFIX)) and t != "/compact"
+            and not _is_memory_checkpoint(t))
+
+
+def _error_code(exc: BaseException) -> int | None:
+    code = getattr(exc, "code", None)
+    return code if isinstance(code, int) else None
+
 
 @dataclass
 class PermissionPromptEvent:
@@ -480,7 +571,7 @@ class ACPProcessDriver:
         self.current_thought_level: str = ""
         self.current_mode: str = "default"
         self.context_used: int = 0
-        self.context_size: int = 1_048_576
+        self.context_size: int = DEFAULT_CONTEXT_SIZE
         self.turn_origin: str = "principal"
         self.transcript = TranscriptBuffer()
 
@@ -495,6 +586,17 @@ class ACPProcessDriver:
         self.is_stalled: bool = False
         self.stall_elapsed_sec: float = 0.0
         self.last_upstream_error: str = ""
+
+        # session/load history replay: no live events, no watchdog/turn accounting while set.
+        self._replaying_history: bool = False
+        self._replay_recap: _ReplayRecap = _ReplayRecap()
+        self._replay_open_text: str = ""
+        # role of the message whose chunks are still arriving; "" once a turn boundary sealed it
+        self._replay_open_role: str = ""
+        self._replay_updates: int = 0
+        self._replay_transcript: TranscriptBuffer = TranscriptBuffer()
+        self._replay_context_size: int | None = None
+        self._replay_context_used: int | None = None
 
     @property
     def is_running(self) -> bool:
@@ -562,6 +664,30 @@ class ACPProcessDriver:
     ) -> dict[str, Any]:
         """Create a fresh ACP session, lock mode='default', and set model/thought_level."""
         assert self._conn is not None
+        mcp_objs, extra_meta = self._session_params(mcp_servers, system_prompt_append)
+        resp = await asyncio.wait_for(
+            self._conn.new_session(
+                cwd=str(cwd or self.cwd),
+                additional_directories=additional_directories or None,
+                mcp_servers=mcp_objs,
+                **extra_meta,
+            ),
+            timeout=30.0,
+        )
+        dumped = _to_plain_dict(resp)
+        self.transcript = TranscriptBuffer()
+        self.context_used = 0
+        self.context_size = DEFAULT_CONTEXT_SIZE  # a new session: never the previous one's capacity
+        self._adopt_session(str(dumped.get("sessionId") or ""))
+        self._ingest_config_options(dumped.get("configOptions") or [])
+        await self._apply_session_config(lock_mode=lock_mode, model=model, thought_level=thought_level)
+        return dumped
+
+    @staticmethod
+    def _session_params(
+        mcp_servers: list[dict[str, Any]] | None, system_prompt_append: str
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """MCP server objects and `_meta` extras shared by session/new, session/load and session/resume."""
         mcp_objs: list[Any] = []
         for srv in mcp_servers or []:
             env_vars = [
@@ -579,30 +705,23 @@ class ACPProcessDriver:
         extra_meta: dict[str, Any] = {}
         if system_prompt_append:
             extra_meta["antigravity"] = {"systemPrompt": {"append": system_prompt_append}}
+        return mcp_objs, extra_meta
 
-        resp = await asyncio.wait_for(
-            self._conn.new_session(
-                cwd=str(cwd or self.cwd),
-                additional_directories=additional_directories or None,
-                mcp_servers=mcp_objs,
-                **extra_meta,
-            ),
-            timeout=30.0,
-        )
-        dumped = _to_plain_dict(resp)
-        self.session_id = str(dumped.get("sessionId") or "")
-        self.transcript = TranscriptBuffer()
-        self.context_used = 0
+    def _adopt_session(self, session_id: str) -> None:
+        """Make session_id the active session: reset stall state and the hidden-error tailer."""
+        self.session_id = session_id
         self.is_stalled = False
         self.stall_elapsed_sec = 0.0
         self.last_upstream_error = ""
+        self._model_wait_since_mono = None
+        self._in_flight_tool_calls.clear()
         self._error_tailer = (
             _TranscriptErrorTailer(self._transcript_home, self.session_id)
             if self._transcript_home is not None and self.session_id
             else None
         )
-        self._ingest_config_options(dumped.get("configOptions") or [])
 
+    async def _apply_session_config(self, *, lock_mode: str, model: str, thought_level: str) -> None:
         # Always lock execution mode to `default` unless explicitly overridden.
         if lock_mode:
             await self.set_config_if_supported("mode", lock_mode)
@@ -610,7 +729,224 @@ class ACPProcessDriver:
             await self.set_config_if_supported("model", model)
         if thought_level:
             await self.set_config_if_supported("thought_level", thought_level)
-        return dumped
+
+    async def list_sessions(
+        self, cwd: Path | str | None = None, *, archived: str = "exclude", timeout: float = 15.0
+    ) -> list[dict[str, Any]]:
+        """Sessions agy acp knows (session/list), normalized; [] when unsupported, failing or slow.
+
+        agy acp does not strictly filter by cwd and also lists its classifier/helper sessions, so
+        callers must treat the result as enrichment only, never as an allowlist.
+        """
+        if self._conn is None:
+            return []
+        out: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        deadline = time.monotonic() + max(0.1, timeout)
+        try:
+            while True:  # every page while time is left; a cursor seen before ends it as a failure
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return []  # out of time with pages left: no partial list
+                kwargs: dict[str, Any] = {"cwd": str(cwd) if cwd is not None else None, "archived": archived or None}
+                if cursor:
+                    kwargs["cursor"] = cursor
+                resp = await asyncio.wait_for(self._conn.list_sessions(**kwargs), timeout=remaining)
+                dumped = _to_plain_dict(resp)
+                for item in dumped.get("sessions") or []:
+                    d = _to_plain_dict(item)
+                    sid = str(d.get("sessionId") or d.get("session_id") or "")
+                    if not sid:
+                        continue
+                    out.append(
+                        {
+                            "session_id": sid,
+                            "cwd": str(d.get("cwd") or ""),
+                            "title": str(d.get("title") or ""),
+                            "updated_at": str(d.get("updatedAt") or d.get("updated_at") or ""),
+                            "archived": bool(d.get("archived") or False),
+                        }
+                    )
+                cursor = str(dumped.get("nextCursor") or "") or None
+                if not cursor:
+                    return out
+                if cursor in seen_cursors:
+                    return []  # the agent loops on its cursors: no partial list
+                seen_cursors.add(cursor)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - -32601 unsupported, RequestError, timeout on any page: enrichment only
+            return []
+
+    async def resume_session(
+        self,
+        session_id: str,
+        *,
+        cwd: Path | None = None,
+        additional_directories: list[str] | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        system_prompt_append: str = "",
+        model: str = "",
+        thought_level: str = "",
+        lock_mode: str = "default",
+        replay_history: bool = True,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Reattach to an existing agy acp session (session/load with replay, else session/resume).
+
+        With replay_history, prior history streamed by session/load rebuilds the reasoning-blind
+        transcript and a short recap (replayed_messages) without emitting live UI events or touching
+        turn accounting. model / thought_level are applied only when non-empty so the resumed
+        session keeps its own (agy's prompt cache is keyed by session, model and thought level).
+        Raises the agent's RequestError when the session cannot be reattached.
+        """
+        assert self._conn is not None
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("resume_session needs a session id")
+        mcp_objs, extra_meta = self._session_params(mcp_servers, system_prompt_append)
+        common = {
+            "cwd": str(cwd or self.cwd),
+            "session_id": sid,
+            "mcp_servers": mcp_objs,
+            "additional_directories": additional_directories or None,
+            **extra_meta,
+        }
+        replay_transcript = TranscriptBuffer()
+        replayed: list[dict[str, str]] = []
+        # usage carries over only when reattaching the very session already active, without replay;
+        # any other id (also after close_session cleared the active one) starts from 0 and the default size
+        same_session = not replay_history and sid == self.session_id
+        context_before = self.context_used
+        if replay_history:
+            self._replay_recap = _ReplayRecap()
+            self._replay_open_text = ""
+            self._replay_open_role = ""
+            self._replay_context_size = None
+            self._replay_updates = 0
+            self._replay_transcript = replay_transcript
+            self._replay_context_used = None
+            self._replaying_history = True
+            try:
+                try:
+                    resp = await asyncio.wait_for(self._conn.load_session(**common), timeout=timeout)
+                except RequestError as exc:
+                    if _error_code(exc) != METHOD_NOT_FOUND:
+                        raise
+                    resp = await asyncio.wait_for(self._conn.resume_session(**common), timeout=timeout)
+                await self._settle_replay()
+            finally:
+                self._replaying_history = False
+                self._seal_replay_message()
+            replayed = list(self._replay_recap.messages)
+            ctx = self._replay_context_used
+            ctx_size = self._replay_context_size
+            self._replay_recap = _ReplayRecap()
+        else:
+            resp = await asyncio.wait_for(self._conn.resume_session(**common), timeout=timeout)
+            ctx = None
+            ctx_size = None
+        dumped = _to_plain_dict(resp)
+        self.transcript = replay_transcript
+        self.context_used = int(ctx) if ctx is not None else (context_before if same_session else 0)
+        if not same_session:
+            # this session's capacity as its own usage reported it, else the default: never another session's
+            self.context_size = int(ctx_size) if ctx_size else DEFAULT_CONTEXT_SIZE
+        self._text_chunks = []
+        self._tool_calls_this_turn = 0
+        self._max_tool_calls_turn = None
+        self._cancelled_for_max_turns = False
+        self._adopt_session(sid)
+        self._ingest_config_options(dumped.get("configOptions") or [])
+        await self._apply_session_config(lock_mode=lock_mode, model=model, thought_level=thought_level)
+        return {
+            "session_id": sid,
+            "configOptions": dumped.get("configOptions") or [],
+            "replayed_messages": replayed,
+            "resumed": True,
+        }
+
+    async def _settle_replay(self, *, quiet_sec: float = 0.05, max_sec: float = 1.0) -> None:
+        """Let replay notifications already read off the wire finish (the SDK runs each as its own task)."""
+        for _ in range(20):
+            await asyncio.sleep(0)
+        end = time.monotonic() + max_sec
+        seen = self._replay_updates
+        while time.monotonic() < end:
+            await asyncio.sleep(quiet_sec)
+            if self._replay_updates == seen:
+                return
+            seen = self._replay_updates
+
+    def _seal_replay_message(self) -> None:
+        """Close the replayed message still receiving chunks; a closed principal request enters the transcript
+        right away, so it survives however much history follows (the recap buffer only keeps a tail)."""
+        role, self._replay_open_role = self._replay_open_role, ""
+        text, self._replay_open_text = self._replay_open_text.strip(), ""
+        if not role:
+            return
+        if role == "user" and _is_principal_text(text):
+            self._replay_transcript.record_principal_request(text)
+        self._replay_recap.add(role, text)
+
+    def _handle_replay_update(self, dumped: dict[str, Any], kind: str, update: Any) -> None:
+        """One session/load history frame: recap + transcript only, never a live event."""
+        self._replay_updates += 1
+        role = ""
+        if kind == "user_message_chunk" or isinstance(update, UserMessageChunk):
+            role = "user"
+        elif kind == "agent_message_chunk" or isinstance(update, AgentMessageChunk):
+            role = "assistant"
+        if role:
+            content = dumped.get("content") or {}
+            txt = str(content.get("text") or "") if isinstance(content, dict) else ""
+            if not txt:
+                return
+            if self._replay_open_role != role:
+                self._seal_replay_message()
+                self._replay_open_role = role
+            if len(self._replay_open_text) < 4 * REPLAY_MAX_CHARS:  # bounded memory per message
+                self._replay_open_text = (self._replay_open_text + txt)[: 4 * REPLAY_MAX_CHARS]
+            return
+        if kind in ("tool_call", "tool_call_update", "agent_thought_chunk", "usage_update") or isinstance(
+            update, (ToolCallStart, ToolCallProgress, AgentThoughtChunk, UsageUpdate)
+        ):
+            self._seal_replay_message()  # a turn boundary: the next text chunk starts a new message
+        tb: TranscriptBuffer = self._replay_transcript
+        if kind == "tool_call" or isinstance(update, ToolCallStart):
+            args = dumped.get("rawInput") or dumped.get("args") or {}
+            tb.record_tool_start(
+                str(dumped.get("toolCallId") or ""),
+                str(dumped.get("name") or dumped.get("title") or ""),
+                args if isinstance(args, dict) else {},
+            )
+            status = str(dumped.get("status") or "")
+            if status:
+                tb.record_tool_update(str(dumped.get("toolCallId") or ""), status=status, is_error=(status == "failed"))
+            return
+        if kind == "tool_call_update" or isinstance(update, ToolCallProgress):
+            status = str(dumped.get("status") or "")
+            tb.record_tool_update(
+                str(dumped.get("toolCallId") or ""),
+                status=status,
+                output_text=_extract_tool_output_text(dumped.get("rawOutput"), dumped.get("content")),
+                is_error=(status == "failed"),
+            )
+            return
+        if kind == "usage_update" or isinstance(update, UsageUpdate):
+            self._replay_context_used = int(dumped.get("used") or 0)
+            size = int(dumped.get("size") or 0)
+            if size > 0:
+                self._replay_context_size = size
+            return
+        if kind == "config_option_update" or isinstance(update, ConfigOptionUpdate):
+            self._ingest_config_options(dumped.get("configOptions") or [])
+            return
+        if kind == "available_commands_update" or isinstance(update, AvailableCommandsUpdate):
+            self.available_commands = list(dumped.get("availableCommands") or [])
+            return
+        # agent_thought_chunk, plans, session info: nothing to keep from history
 
     def _ingest_config_options(self, options: list[dict[str, Any]]) -> None:
         if not options:
@@ -987,6 +1323,11 @@ class ACPProcessDriver:
     async def _handle_session_update(self, session_id: str, update: Any) -> None:
         dumped = _to_plain_dict(update)
         kind = str(dumped.get("sessionUpdate") or "")
+        if self._replaying_history:
+            self._handle_replay_update(dumped, kind, update)
+            return
+        if kind == "user_message_chunk" or isinstance(update, UserMessageChunk):
+            return  # echoes of our own prompts: nothing to stream
         if kind == "agent_message_chunk" or isinstance(update, AgentMessageChunk):
             self._touch_model_activity()
             content = dumped.get("content") or {}
