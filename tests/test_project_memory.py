@@ -416,31 +416,52 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertEqual(self._memory_files(proj), before)
         self.assertNotIn("Lost.", read_index(proj))
 
-    def test_failure_at_index_replace_undoes_episode_and_meta(self) -> None:
+    def test_failure_at_index_rename_restores_meta_and_leaves_index(self) -> None:
+        """PM-4 phase 2: meta.json is renamed first and index.md second. When the index.md rename
+        fails, index.md was never touched and meta.json is restored from its hard-linked backup;
+        when even that restore fails, the backup stays on disk holding the old meta.json."""
+        import errno
+
         from hansa.project_memory import store
 
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
         apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Kept."}],
                          episode_summary="first", conversation_id="c")
         before = self._memory_files(proj)
-        real_write = store._atomic_write_text
+        real_replace = os.replace
+        calls: list = []
 
-        def fail_index(path, content):
-            if Path(path).name == "index.md":
-                raise OSError("EIO on index.md")
-            return real_write(path, content)
+        def failing_replace(fail_meta_restore):
+            def fake(src, dst, *args, **kwargs):
+                calls.append((Path(src).name, Path(dst).name))
+                if Path(dst).name == "index.md":
+                    raise OSError(errno.EIO, "EIO on index.md", str(dst))
+                if fail_meta_restore and Path(dst).name == "meta.json" and Path(src).name.endswith(".bak"):
+                    raise OSError(errno.EIO, "EIO on restore", str(dst))
+                return real_replace(src, dst, *args, **kwargs)
+            return fake
 
-        with mock.patch.object(store, "_atomic_write_text", fail_index):
+        with mock.patch.object(store.os, "replace", failing_replace(False)):
             with self.assertRaises(OSError):
                 apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
                                  episode_summary="second", conversation_id="c")
-        after = self._memory_files(proj)
-        snaps = {k for k in after if k.startswith("snapshots/")} - set(before)
-        for k in snaps:  # a pre-write snapshot copy of the unchanged index is harmless
-            del after[k]
-        self.assertEqual(after, before)
+        dsts = [d for _, d in calls]
+        self.assertEqual(dsts[:2], ["meta.json", "index.md"])  # meta first, index second
+        self.assertTrue(calls[2][0].endswith(".bak") and calls[2][1] == "meta.json")  # restored
+        self.assertEqual(self._memory_files(proj), before)  # no new snapshot, temp or backup
         self.assertEqual([e["summary"] for e in search_memory(proj, "*")["episodes"]], ["first"])
-        self.assertFalse(list(proj.memory_dir.glob(".*.tmp")))
+
+        calls.clear()
+        with mock.patch.object(store.os, "replace", failing_replace(True)):
+            with self.assertRaises(OSError):
+                apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                 episode_summary="third", conversation_id="c")
+        after = self._memory_files(proj)
+        self.assertEqual(after["index.md"], before["index.md"])
+        backups = [k for k in after if k.startswith(".meta.json.") and k.endswith(".bak")]
+        self.assertEqual(len(backups), 1, sorted(after))
+        self.assertEqual(after[backups[0]], before["meta.json"])  # kept for recovery
+        self.assertEqual([e["summary"] for e in search_memory(proj, "*")["episodes"]], ["first"])
 
     def test_locked_sqlite_writer_then_next_save_indexes_earlier_episode(self) -> None:
         import sqlite3
@@ -666,35 +687,60 @@ class VendoredMemoryTest(unittest.TestCase):
 
         use_root = "passing `cwd` = this project's `root`"
         omit = "omit `cwd`"
+        full_path = "pass `cwd` = the full workspace path"
+        unavailable = "unavailable under the current allowed-roots confinement"
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
         msg = build_session_start_context(proj, "", {}, prompt_cwd=str(self.desk_dir))
         self.assertIn(use_root, msg)
         self.assertNotIn(omit, msg)
-        # Root ellipsized in the header.
+        # Root ellipsized in the header, no PROJECT_MEMORY_DEFAULT_CWD: omitting `cwd` would not
+        # reach this store, so the full workspace path is asked for.
         deep = self.tmp
         for i in range(3):
             deep = deep / (f"{i}" + "x" * 190)
         deep.mkdir(parents=True)
         long_proj = resolve_project(str(deep), data_root=self.data_root)
+        for var in ("PROJECT_MEMORY_DEFAULT_CWD", "HANSA_MEMORY_ALLOWED_ROOTS"):  # restored by setUp patch
+            os.environ.pop(var, None)
         msg = build_session_start_context(long_proj, "", {}, max_bytes=2048, prompt_cwd=str(deep))
         self.assertIn('root="…', msg)
-        self.assertIn(omit, msg)
+        self.assertIn(full_path, msg)
+        self.assertNotIn(omit, msg)
         self.assertNotIn(use_root, msg)
-        # Root outside the allowed roots, or not the workspace path the session uses.
+        # ... nor when PROJECT_MEMORY_DEFAULT_CWD names another store (with it as allowed root
+        # the deep path is out of bounds, so allow both explicitly).
+        with mock.patch.dict(os.environ, {"PROJECT_MEMORY_DEFAULT_CWD": str(self.desk_dir),
+                                          "HANSA_MEMORY_ALLOWED_ROOTS": str(self.tmp)}):
+            msg = build_session_start_context(long_proj, "", {}, max_bytes=2048, prompt_cwd=str(deep))
+            self.assertIn(full_path, msg)
+            self.assertNotIn(omit, msg)
+        # ... and omitting `cwd` is advised only when PROJECT_MEMORY_DEFAULT_CWD reaches the store.
+        with mock.patch.dict(os.environ, {"PROJECT_MEMORY_DEFAULT_CWD": str(deep)}):
+            msg = build_session_start_context(long_proj, "", {}, max_bytes=2048, prompt_cwd=str(deep))
+            self.assertIn(omit, msg)
+            self.assertNotIn(full_path, msg)
+        # No allowed root reaches this store: L2 search is unavailable (never "omit cwd").
         with mock.patch.dict(os.environ, {"HANSA_MEMORY_ALLOWED_ROOTS": str(self.tmp / "elsewhere")}):
-            self.assertIn(omit, build_session_start_context(proj, "", {}))
+            for given in (None, str(self.desk_dir)):
+                msg = build_session_start_context(proj, "", {}, prompt_cwd=given)
+                self.assertIn(unavailable, msg)
+                self.assertNotIn(omit, msg)
+                self.assertNotIn(use_root, msg)
         # The root attribute shows the prompt cwd it was given (the path the tools should get).
         shown = build_session_start_context(proj, "", {}, prompt_cwd=str(self.tmp))
         self.assertIn(f'root="{self.tmp}"', shown)
         self.assertIn(use_root, shown)
-        # Through the hook (2048-byte cap, so the root is ellipsized): following "omit cwd" finds
-        # the saved episode.
+        # Through the hook (2048-byte cap, so the root is ellipsized) in the coordinator's env
+        # (PROJECT_MEMORY_DEFAULT_CWD = the workspace): following "omit cwd" finds the episode.
         cfg = json.loads((self.data_root / "config.json").read_text())
         cfg["max_session_start_bytes"] = 2048
         (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         apply_checkpoint(long_proj, ops=[], episode_summary="deep path episode", conversation_id="c")
-        out = agy_hook.handle_session_start({"cwd": str(deep), "conversationId": "c-deep"})
+        with mock.patch.dict(os.environ, {"PROJECT_MEMORY_DEFAULT_CWD": str(deep)}):
+            out = agy_hook.handle_session_start({"cwd": str(deep), "conversationId": "c-deep"})
         self.assertIn(omit, out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        out = agy_hook.handle_session_start({"cwd": str(deep), "conversationId": "c-deep2"})
+        self.assertIn(full_path, out["injectSteps"][0]["systemMessage"]["systemMessage"])
         res = self.run_mcp([self.tool_call(1, "memory_search", {"query": "deep"})],
                            {"PROJECT_MEMORY_DEFAULT_CWD": str(deep)})
         found = json.loads(res[0]["result"]["content"][0]["text"])
@@ -795,6 +841,58 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertFalse(out[0]["result"]["isError"])
         self.assertIn("Shared-store fact.", read_index(proj))
 
+    def test_only_subdir_allowed_routes_direct_prompts_to_subdir(self) -> None:
+        """Only /repo/subdir is allowed: a direct build_checkpoint_reason(project) names the
+        subdir (within the roots, same store), and the MCP server accepts it for that store."""
+        import re as re_mod
+
+        from hansa.project_memory import build_checkpoint_reason, build_session_start_context
+        from hansa.project_memory.project import prompt_cwd_info
+
+        main, _, _ = self._git_worktrees()
+        (main / ".agents" / "memory").mkdir(parents=True)
+        sub = main / "subdir"
+        sub.mkdir()
+        proj = resolve_project(str(main))
+        for i, env in enumerate(({"HANSA_MEMORY_ALLOWED_ROOTS": str(sub)},
+                                 {"PROJECT_MEMORY_DEFAULT_CWD": str(sub)})):
+            with self.subTest(env=sorted(env)):
+                with mock.patch.dict(os.environ, env):
+                    self.assertEqual(prompt_cwd_info(proj), (str(sub.resolve()), True))
+                    text = build_checkpoint_reason(proj)
+                    start = build_session_start_context(proj, "", {})
+                cwds = set(re_mod.findall(r'cwd="([^"]+)"', text))
+                self.assertEqual(cwds, {str(sub.resolve())})
+                self.assertIn(f'root="{sub.resolve()}"', start)
+                self.assertIn("passing `cwd` = this project's `root`", start)
+                out = self.run_mcp([self.tool_call(1, "memory_save", {"cwd": cwds.pop(), "ops": [
+                    {"action": "add", "section": "decisions", "text": f"Subdir fact {i}."}]})], env)
+                self.assertFalse(out[0]["result"]["isError"], out)
+                self.assertIn(f"Subdir fact {i}.", read_index(proj))
+
+    def test_no_allowed_cwd_reaches_checkout_store_says_l2_unavailable(self) -> None:
+        """Only the main checkout is allowed while the worktree has its own store: SessionStart
+        must not advise omitting `cwd` (that searches the main checkout's store) but say L2
+        search for this checkout is unavailable under the confinement."""
+        from hansa.project_memory import build_session_start_context
+        from hansa.project_memory.project import prompt_cwd_info
+
+        main, wt, _ = self._git_worktrees()
+        (main / ".agents" / "memory").mkdir(parents=True)
+        (wt / ".agents" / "memory").mkdir(parents=True)
+        proj = resolve_project(str(wt))
+        self.assertEqual(proj.memory_dir, wt / ".agents" / "memory")
+        for env in ({"HANSA_MEMORY_ALLOWED_ROOTS": str(main)}, {"PROJECT_MEMORY_DEFAULT_CWD": str(main)}):
+            with self.subTest(env=sorted(env)), mock.patch.dict(os.environ, env):
+                self.assertEqual(prompt_cwd_info(proj, str(wt)), (str(wt.resolve()), False))
+                hook = agy_hook.handle_session_start({"cwd": str(wt), "conversationId": "c-unreach"})
+                texts = [build_session_start_context(proj, "", {}),
+                         hook["injectSteps"][0]["systemMessage"]["systemMessage"]]
+                for text in texts:
+                    self.assertIn("unavailable under the current allowed-roots confinement", text)
+                    self.assertNotIn("omit `cwd`", text)
+                    self.assertNotIn("passing `cwd` = this project's `root`", text)
+
     def test_common_parent_allowed_routes_prompts_to_checkout_store(self) -> None:
         """With a common parent allowed and separate stores in the main checkout and the worktree,
         Stop, pre-compact and SessionStart all point at the worktree's own store, and following
@@ -891,15 +989,7 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertTrue(in_step)
         self.assertEqual([e["id"] for e in episodes], [sep["episode_id"]])
 
-    def test_persistent_enospc_at_index_write_keeps_meta_snapshots_and_episodes(self) -> None:
-        """Disk full at the final index.md write (and for every write after it), snapshot_retain=1:
-        index.md, meta.json (its sequence), the one retained snapshot and episodes stay byte-for-byte."""
-        import builtins
-        import errno
-        import shutil as shutil_mod
-
-        from hansa.project_memory import store
-
+    def _retain_one_with_three_saves(self):
         cfg = json.loads((self.data_root / "config.json").read_text())
         cfg["snapshot_retain"] = 1
         (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -907,43 +997,124 @@ class VendoredMemoryTest(unittest.TestCase):
         for text in ("One.", "Two.", "Three."):
             apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": text}],
                              episode_summary=text, conversation_id="c")
-        before = self._memory_files(proj)
-        self.assertEqual(len([k for k in before if k.startswith("snapshots/")]), 1)
-        full = {"on": False}
-        real_open, real_copy2, real_write = builtins.open, shutil_mod.copy2, store._atomic_write_text
+        return proj
+
+    @staticmethod
+    def _disk_full(full: dict):
+        """open/copy2 stand-ins that raise ENOSPC for every write once full["on"] is set."""
+        import builtins
+        import errno
+        import shutil as shutil_mod
+
+        real_open, real_copy2 = builtins.open, shutil_mod.copy2
 
         def enospc(path):
             return OSError(errno.ENOSPC, "No space left on device", str(path))
 
         def full_open(file, mode="r", *args, **kwargs):
-            if full["on"] and any(m in mode for m in ("w", "a", "x", "+")):
-                raise enospc(file)
+            if any(m in mode for m in ("w", "a", "x", "+")):
+                trigger = full.get("trigger")
+                if trigger and trigger(Path(file), mode):
+                    full["on"] = True
+                if full["on"]:
+                    raise enospc(file)
             return real_open(file, mode, *args, **kwargs)
 
         def full_copy2(src, dst, *args, **kwargs):
+            if full.get("snapshot"):
+                full["on"] = True
             if full["on"]:
                 raise enospc(dst)
             return real_copy2(src, dst, *args, **kwargs)
 
-        def full_write(path, content):
-            if Path(path).name == "index.md":
+        return full_open, full_copy2
+
+    def test_repeated_snapshot_timestamp_with_persistent_enospc_keeps_retained_snapshot(self) -> None:
+        """PM-4: snapshot names are unique even when the timestamp repeats, so a persistent ENOSPC
+        at any phase-1 step (snapshot copy, staged meta.json, staged index.md, episode append) with
+        snapshot_retain=1 leaves the retained snapshot, index.md, meta.json and episodes as they
+        were; the next successful save keeps exactly its own new snapshot."""
+        import datetime as dt_mod
+        import errno
+        import types
+
+        from hansa.project_memory import store
+
+        fixed = dt_mod.datetime(2026, 12, 5, 10, 0, 0, 123456, tzinfo=dt_mod.timezone.utc)
+
+        class FixedDateTime(dt_mod.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed if tz is not None else fixed.replace(tzinfo=None)
+
+        fake_dt = types.SimpleNamespace(datetime=FixedDateTime, timezone=dt_mod.timezone,
+                                        date=dt_mod.date, timedelta=dt_mod.timedelta)
+        with mock.patch.object(store, "dt", fake_dt):
+            proj = self._retain_one_with_three_saves()
+            before = self._memory_files(proj)
+            snaps = [k for k in before if k.startswith("snapshots/")]
+            self.assertEqual(len(snaps), 1)
+            scenarios = {
+                "snapshot copy": {"snapshot": True},
+                "staged meta.json": {"trigger": lambda f, m: f.name.startswith(".meta.json.")},
+                "staged index.md": {"trigger": lambda f, m: f.name.startswith(".index.md.")},
+                "episode append": {"trigger": lambda f, m: f.suffix == ".jsonl"},
+            }
+            for name, full in scenarios.items():
+                with self.subTest(step=name):
+                    full["on"] = False
+                    full_open, full_copy2 = self._disk_full(full)
+                    with mock.patch.object(store, "open", full_open, create=True), \
+                            mock.patch.object(store.shutil, "copy2", full_copy2):
+                        with self.assertRaises(OSError) as ctx:
+                            apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                             episode_summary="Lost.", conversation_id="c")
+                    self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+                    self.assertTrue(full["on"])
+                    self.assertEqual(self._memory_files(proj), before)
+            prev_index = before["index.md"]
+            nxt = apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Four."}],
+                                   conversation_id="c")
+        self.assertEqual(nxt["applied"][0]["id"], "D-04")  # meta sequence did not advance
+        after_snaps = {k: v for k, v in self._memory_files(proj).items() if k.startswith("snapshots/")}
+        self.assertEqual(len(after_snaps), 1)
+        self.assertNotIn(snaps[0], after_snaps)  # the new snapshot, not the older retained one
+        self.assertEqual(list(after_snaps.values()), [prev_index])
+
+    def test_persistent_enospc_at_meta_rename_leaves_index_unchanged(self) -> None:
+        """PM-4 phase 2: ENOSPC at the meta.json rename (and for every write after it): index.md is
+        never renamed, and index.md, meta.json, the retained snapshot and episodes stay as they were."""
+        import errno
+
+        from hansa.project_memory import store
+
+        proj = self._retain_one_with_three_saves()
+        before = self._memory_files(proj)
+        full = {"on": False}
+        full_open, full_copy2 = self._disk_full(full)
+        real_replace = os.replace
+        dsts: list = []
+
+        def full_replace(src, dst, *args, **kwargs):
+            dsts.append(Path(dst).name)
+            if Path(dst).name == "meta.json":
                 full["on"] = True
             if full["on"]:
-                raise enospc(path)
-            return real_write(path, content)
+                raise OSError(errno.ENOSPC, "No space left on device", str(dst))
+            return real_replace(src, dst, *args, **kwargs)
 
         with mock.patch.object(store, "open", full_open, create=True), \
                 mock.patch.object(store.shutil, "copy2", full_copy2), \
-                mock.patch.object(store, "_atomic_write_text", full_write):
+                mock.patch.object(store.os, "replace", full_replace):
             with self.assertRaises(OSError) as ctx:
                 apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
                                  episode_summary="Lost.", conversation_id="c")
         self.assertEqual(ctx.exception.errno, errno.ENOSPC)
-        self.assertTrue(full["on"])
+        self.assertEqual(dsts, ["meta.json"])  # index.md never renamed
         self.assertEqual(self._memory_files(proj), before)
         nxt = apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Four."}],
                                conversation_id="c")
-        self.assertEqual(nxt["applied"][0]["id"], "D-04")  # meta sequence did not advance
+        self.assertEqual(nxt["applied"][0]["id"], "D-04")
 
     def test_lag_merge_orders_newest_first_and_dedupes(self) -> None:
         from hansa.project_memory.store import _merge_newest

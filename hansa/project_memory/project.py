@@ -164,40 +164,58 @@ def _same_store(path: str, project: "ProjectContext") -> bool:
         return False
 
 
-def prompt_cwd_for(project: "ProjectContext", workspace_cwd: Optional[str] = None) -> str:
-    """The `cwd` a generated prompt should tell the agent to pass to memory tools (F-06).
+def _clean_path(raw: Optional[str]) -> str:
+    """realpath of a user/env path, or "" when it is empty or holds a NUL byte."""
+    raw = (raw or "").strip()
+    if not raw or "\x00" in raw:
+        return ""
+    try:
+        return os.path.realpath(os.path.expanduser(raw))
+    except (OSError, ValueError):
+        return ""
 
-    Checkout-matching paths come first, so following the prompt reaches this project's own
-    (possibly checkout-local) store: the hook's workspace cwd, the checkout root, then the
-    canonical root and PROJECT_MEMORY_DEFAULT_CWD only when they resolve to the same memory
-    directory. When allowed roots are configured (HANSA_MEMORY_ALLOWED_ROOTS, else
-    PROJECT_MEMORY_DEFAULT_CWD), only candidates within them are used."""
-    workspace = ""
-    if workspace_cwd and workspace_cwd.strip() and "\x00" not in workspace_cwd:
-        workspace = os.path.realpath(os.path.expanduser(workspace_cwd.strip()))
-    default_cwd = (os.environ.get(DEFAULT_CWD_ENV) or "").strip()
-    if "\x00" in default_cwd:
-        default_cwd = ""
+
+def default_cwd_reaches(project: "ProjectContext") -> bool:
+    """True when PROJECT_MEMORY_DEFAULT_CWD (what the memory tools use when `cwd` is omitted)
+    resolves to this project's memory directory."""
+    default_cwd = _clean_path(os.environ.get(DEFAULT_CWD_ENV))
+    return bool(default_cwd) and _same_store(default_cwd, project)
+
+
+def prompt_cwd_info(project: "ProjectContext", workspace_cwd: Optional[str] = None) -> Tuple[str, bool]:
+    """(cwd, reachable): the `cwd` a generated prompt should tell the agent to pass to the memory
+    tools (F-06), and whether passing it reaches this project's own memory store.
+
+    Without allowed roots this is the hook's workspace cwd, else the checkout root (reachable).
+    With allowed roots (HANSA_MEMORY_ALLOWED_ROOTS, else PROJECT_MEMORY_DEFAULT_CWD) it is the
+    first of [workspace, checkout root, canonical root, PROJECT_MEMORY_DEFAULT_CWD, *roots] that
+    is BOTH within the roots AND resolves to project.memory_dir; when none does, the result is
+    (workspace or checkout root, False): the memory tools cannot reach this store at all."""
+    workspace = _clean_path(workspace_cwd)
+    fallback = workspace or str(project.checkout_root)
     roots = allowed_roots_from_env()
-
-    def candidates():
-        if workspace:
-            yield workspace
-        yield str(project.checkout_root)
-        canonical = str(project.canonical_root)
-        if canonical != str(project.checkout_root) and _same_store(canonical, project):
-            yield canonical
-        if default_cwd and _same_store(default_cwd, project):
-            yield os.path.realpath(os.path.expanduser(default_cwd))
-
-    first = ""
-    for cand in candidates():
-        if not cand:
+    if not roots:
+        return fallback, True
+    candidates = [
+        workspace,
+        str(project.checkout_root),
+        str(project.canonical_root),
+        _clean_path(os.environ.get(DEFAULT_CWD_ENV)),
+        *(str(r) for r in roots),
+    ]
+    seen = set()
+    for cand in candidates:
+        if not cand or cand in seen:
             continue
-        first = first or cand
-        if not roots or path_within_roots(cand, roots) is not None:
-            return os.path.realpath(cand)
-    return first or str(project.checkout_root)
+        seen.add(cand)
+        if path_within_roots(cand, roots) is not None and _same_store(cand, project):
+            return os.path.realpath(cand), True
+    return fallback, False
+
+
+def prompt_cwd_for(project: "ProjectContext", workspace_cwd: Optional[str] = None) -> str:
+    """The `cwd` part of prompt_cwd_info()."""
+    return prompt_cwd_info(project, workspace_cwd)[0]
 
 
 def path_within_roots(path: str, roots: List[Path]) -> Optional[Path]:

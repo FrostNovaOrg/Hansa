@@ -215,30 +215,67 @@ def _sync_next_seq(meta: Dict[str, Any], sections: Dict[str, List[IndexItem]]) -
     return seq
 
 
+def _snapshot_stamp() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
 def _stage_snapshot(project: ProjectContext) -> Optional[Path]:
-    """Copy index.md to a new snapshot file (no pruning yet); returns it, or None without index."""
+    """Copy index.md to a NEW uniquely named snapshot (no pruning yet); returns it, or None
+    without index.md. The name carries microseconds plus a random suffix and is created
+    exclusively, so it never replaces (or, on failure, removes) a retained snapshot even when
+    the timestamp repeats."""
     index_path = project.memory_dir / "index.md"
     if not index_path.is_file():
         return None
     snap_dir = project.memory_dir / "snapshots"
     snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    target = snap_dir / f"index-{ts}.md"
+    stamp = _snapshot_stamp()
+    for attempt in range(64):
+        target = snap_dir / f"index-{stamp}-{uuid.uuid4().hex[:6]}.md"
+        try:
+            os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+        except FileExistsError:
+            if attempt == 63:
+                raise
+            continue
+        break
     try:
         shutil.copy2(index_path, target)
     except BaseException:
-        _unlink_quiet(target)
+        _unlink_quiet(target)  # ours: created exclusively above
         raise
     return target
 
 
-def _prune_snapshots(project: ProjectContext, retain: int) -> None:
+def _prune_snapshots(project: ProjectContext, retain: int, keep: Optional[Path] = None) -> None:
+    """Keep the newest `retain` snapshots; `keep` (the one just taken) always counts as one."""
     snap_dir = project.memory_dir / "snapshots"
     if not snap_dir.is_dir():
         return
-    snaps = sorted(snap_dir.glob("index-*.md"))
-    for old in snaps[: max(0, len(snaps) - max(1, retain))]:
+    snaps = sorted(p for p in snap_dir.glob("index-*.md") if p != keep)
+    room = max(1, retain) - (1 if keep is not None and keep.is_file() else 0)
+    for old in snaps[: max(0, len(snaps) - room)]:
         _unlink_quiet(old)
+
+
+def _backup_meta(meta_path: Path) -> Optional[Path]:
+    """A second name for the live meta.json (hard link: no data blocks needed), or None when
+    there is no meta.json yet. Without hard-link support, a copy (whose failure aborts the save
+    before anything live changed)."""
+    if not meta_path.is_file():
+        return None
+    backup = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.bak")
+    try:
+        os.link(meta_path, backup)
+    except FileExistsError:
+        raise
+    except OSError:
+        try:
+            shutil.copy2(meta_path, backup)
+        except BaseException:
+            _unlink_quiet(backup)
+            raise
+    return backup
 
 
 def _unlink_quiet(path: Optional[Path]) -> None:
@@ -788,53 +825,76 @@ def apply_checkpoint(
             )
         sig_before = _jsonl_signature(project)
 
-        # PM-4 ordering. Nothing live changes until index.md is written:
-        #   1. stage meta.json to an fsynced temp file (live meta.json untouched),
-        #   2. copy index.md to a new snapshot (older snapshots not pruned yet),
-        #   3. append the episode line, 4. atomically replace index.md,
-        #   5. only then rename the staged meta.json into place and prune old snapshots.
-        # On any failure the staged meta and new snapshot are removed, the episode append is
-        # truncated back and index.md is put back (by renaming the snapshot: no free space needed),
-        # so a persistent ENOSPC leaves index.md, meta.json, retained snapshots and episodes as
-        # they were.
+        # PM-4 two-phase save.
+        # Phase 1 (only new files; nothing live changes): a uniquely named snapshot of index.md,
+        # meta.json and index.md staged to fsynced temp files, and the episode line appended and
+        # fsynced. A failure here removes what was staged and truncates the episode back.
+        # Phase 2 (renames only, no free blocks needed): meta.json gets a hard-linked backup, then
+        # the staged meta.json replaces it FIRST and the staged index.md replaces index.md
+        # SECOND. If the meta rename fails, index.md was never touched; if the index rename
+        # fails, meta.json is put back from the backup (the backup stays on disk if even that
+        # rename fails). Old snapshots are pruned only after both renames succeeded.
         snap_dir = project.memory_dir / "snapshots"
         snap_dir_existed = snap_dir.is_dir()
         meta_tmp: Optional[Path] = None
+        index_tmp: Optional[Path] = None
+        meta_backup: Optional[Path] = None
         new_snapshot: Optional[Path] = None
         episode_file: Optional[Path] = None
         episode_prior: Optional[int] = None
-        try:
-            meta_tmp = _stage_text(meta_path, _meta_text(project, meta))
-            if write_index:
-                new_snapshot = _stage_snapshot(project)
-            if record is not None:
-                episode_file, episode_prior = _write_episode_jsonl(project, record)
-            if write_index:
-                _atomic_write_text(index_path, rendered)
-            os.replace(meta_tmp, meta_path)
-            meta_tmp = None
-        except BaseException:
+
+        def _undo_staging() -> None:
             _unlink_quiet(meta_tmp)
+            _unlink_quiet(index_tmp)
             if episode_file is not None:
                 _truncate_back(episode_file, episode_prior)
-            if _read_bytes_or_none(index_path) != prev_index:
-                if new_snapshot is not None and new_snapshot.is_file():
-                    try:
-                        os.replace(new_snapshot, index_path)
-                        new_snapshot = None
-                    except OSError:
-                        _restore_bytes(index_path, prev_index)
-                else:
-                    _restore_bytes(index_path, prev_index)
             _unlink_quiet(new_snapshot)
             if not snap_dir_existed:
                 try:
                     snap_dir.rmdir()
                 except OSError:
                     pass
+
+        try:  # Phase 1
+            if write_index:
+                new_snapshot = _stage_snapshot(project)
+            meta_tmp = _stage_text(meta_path, _meta_text(project, meta))
+            if write_index:
+                index_tmp = _stage_text(index_path, rendered)
+            if record is not None:
+                episode_file, episode_prior = _write_episode_jsonl(project, record)
+        except BaseException:
+            _undo_staging()
             raise
+
+        meta_had_file = meta_path.is_file()
+        try:  # Phase 2
+            meta_backup = _backup_meta(meta_path)
+            os.replace(meta_tmp, meta_path)
+            meta_tmp = None
+            if index_tmp is not None:
+                os.replace(index_tmp, index_path)
+                index_tmp = None
+        except BaseException:
+            if meta_tmp is not None and not os.path.lexists(meta_tmp):
+                meta_tmp = None  # interrupted right after the meta rename
+            if meta_tmp is None:  # meta.json was replaced: put the old one back
+                if meta_backup is not None:
+                    try:
+                        os.replace(meta_backup, meta_path)
+                        meta_backup = None
+                    except OSError:
+                        pass  # keep the backup on disk for recovery
+                elif not meta_had_file:
+                    _unlink_quiet(meta_path)
+            else:
+                _unlink_quiet(meta_backup)
+                meta_backup = None
+            _undo_staging()
+            raise
+        _unlink_quiet(meta_backup)
         if write_index:
-            _prune_snapshots(project, int(cfg.get("snapshot_retain", 10)))
+            _prune_snapshots(project, int(cfg.get("snapshot_retain", 10)), keep=new_snapshot)
 
         # The derived search index never fails the save (it catches up on the next one).
         episode_id: Optional[str] = None

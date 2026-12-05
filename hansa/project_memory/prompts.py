@@ -4,7 +4,16 @@ import html
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .project import DEFAULT_CONFIG, ProjectContext, allowed_roots_from_env, path_within_roots, prompt_cwd_for
+from .project import (
+    DEFAULT_CONFIG,
+    ProjectContext,
+    _same_store,
+    allowed_roots_from_env,
+    default_cwd_reaches,
+    path_within_roots,
+    prompt_cwd_for,
+    prompt_cwd_info,
+)
 from .store import truncate_utf8
 
 _EMPTY_MARKER_RE = re.compile(r"^\s*<!--\s*empty\s*-->\s*$", re.MULTILINE)
@@ -105,9 +114,12 @@ def build_session_start_context(
     dropped, the opening tag loses attributes (name/root first shortened with an ellipsis), and
     finally only the closing tag remains. A cap of 0 or less gives "".
 
-    The root attribute shows `prompt_cwd` (else prompt_cwd_for(project)). When that is not a cwd
-    the memory tools accept (ellipsized or outside the allowed roots), the instructions say to
-    omit `cwd` or pass the full workspace path instead of the root attribute."""
+    The root attribute shows `prompt_cwd` (else prompt_cwd_info(project)). The `memory_search`
+    line points at the root only when the full root reaches this project's memory store. When
+    allowed roots are set and no candidate cwd reaches it, the line says L2 search is unavailable
+    (never "omit cwd", which would search another store). When the root is ellipsized, it says to
+    omit `cwd` only if PROJECT_MEMORY_DEFAULT_CWD reaches this store, else to pass the full
+    workspace path."""
     try:
         cap = int(max_bytes if max_bytes is not None else DEFAULT_CONFIG["max_session_start_bytes"])
     except (TypeError, ValueError, OverflowError):
@@ -119,9 +131,14 @@ def build_session_start_context(
 
     # The root shown is the cwd the memory tools should get: this checkout's own store, within
     # the allowed roots when they are known (prompt_cwd_for), not merely the canonical git root.
-    display_root = prompt_cwd or prompt_cwd_for(project)
-    roots = allowed_roots_from_env()
-    root_accepted = not roots or path_within_roots(display_root, roots) is not None
+    if prompt_cwd:
+        display_root = prompt_cwd
+        roots = allowed_roots_from_env()
+        reachable = not roots or (
+            path_within_roots(display_root, roots) is not None and _same_store(display_root, project)
+        )
+    else:
+        display_root, reachable = prompt_cwd_info(project)
     min_notice = _nbytes(_NOTICES[-1])
     chosen: Optional[Tuple[str, bool]] = None
     for head, root_full in _head_candidates(project, stats, cap, display_root):
@@ -132,7 +149,15 @@ def build_session_start_context(
         closing = _CLOSING if _nbytes(_CLOSING) <= cap else _CLOSING.strip()
         return closing if _nbytes(closing) <= cap else ""
     head, root_full = chosen
-    instr = _instructions(_ROOT_CWD_LINE if (root_full and root_accepted) else _OMIT_CWD_LINE)
+    if not reachable:
+        cwd_line = _UNAVAILABLE_CWD_LINE
+    elif root_full:
+        cwd_line = _ROOT_CWD_LINE
+    elif default_cwd_reaches(project):
+        cwd_line = _OMIT_CWD_LINE
+    else:
+        cwd_line = _FULL_PATH_CWD_LINE
+    instr = _instructions(cwd_line)
 
     avail = cap - _nbytes(head) - _nbytes(_CLOSING)  # for body (+ notice) and instructions
     if _nbytes(body) + _nbytes(instr) <= avail:
@@ -154,6 +179,14 @@ _ROOT_CWD_LINE = (
 _OMIT_CWD_LINE = (
     "- Use `memory_search` (omit `cwd`, or pass the full workspace path — not the `root` shown above) anytime "
     "you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
+)
+_FULL_PATH_CWD_LINE = (
+    "- Use `memory_search` (pass `cwd` = the full workspace path — the `root` shown above is shortened) anytime "
+    "you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
+)
+_UNAVAILABLE_CWD_LINE = (
+    "- L2 `memory_search` for this checkout is unavailable under the current allowed-roots confinement "
+    "(no allowed `cwd` reaches this checkout's memory store); rely on the memories above.\n"
 )
 SESSION_START_INSTRUCTIONS = (
     "Project memory instructions:\n"
