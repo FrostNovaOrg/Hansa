@@ -38,7 +38,7 @@ _NUMERIC_BOUNDS: Dict[str, Tuple[type, float, float]] = {
     "max_item_chars": (int, 16, 4096),
     "compact_warn_ratio": (float, 0.1, 1.0),
     "snapshot_retain": (int, 1, 1000),
-    "max_session_start_bytes": (int, 2048, 262_144),
+    "max_session_start_bytes": (int, 1, 262_144),
 }
 
 ALLOWED_ROOTS_ENV = "HANSA_MEMORY_ALLOWED_ROOTS"
@@ -155,24 +155,49 @@ def readonly_mode(env: Optional[Dict[str, str]] = None) -> bool:
     return (src.get("PROJECT_MEMORY_MODE") or "full").strip().lower() in _READONLY_MODES
 
 
+def _same_store(path: str, project: "ProjectContext") -> bool:
+    """True when `path` resolves to the very memory directory `project` uses."""
+    try:
+        data_root = project.memory_dir.parent.parent if project.storage_mode == "central_isolated" else None
+        return resolve_project(path, data_root=data_root).memory_dir == project.memory_dir
+    except Exception:  # noqa: BLE001 - any doubt: not the same store
+        return False
+
+
 def prompt_cwd_for(project: "ProjectContext", workspace_cwd: Optional[str] = None) -> str:
     """The `cwd` a generated prompt should tell the agent to pass to memory tools (F-06).
 
-    It must pass the MCP server's confinement: the first of canonical root, checkout root, the
-    hook's workspace cwd and PROJECT_MEMORY_DEFAULT_CWD that lies within the allowed roots. With
-    no roots known here (the hook's env does not carry the MCP server's), the workspace cwd is used
-    when given: it resolves to the same memory store and is the path the session was started in."""
+    Checkout-matching paths come first, so following the prompt reaches this project's own
+    (possibly checkout-local) store: the hook's workspace cwd, the checkout root, then the
+    canonical root and PROJECT_MEMORY_DEFAULT_CWD only when they resolve to the same memory
+    directory. When allowed roots are configured (HANSA_MEMORY_ALLOWED_ROOTS, else
+    PROJECT_MEMORY_DEFAULT_CWD), only candidates within them are used."""
     workspace = ""
     if workspace_cwd and workspace_cwd.strip() and "\x00" not in workspace_cwd:
         workspace = os.path.realpath(os.path.expanduser(workspace_cwd.strip()))
+    default_cwd = (os.environ.get(DEFAULT_CWD_ENV) or "").strip()
+    if "\x00" in default_cwd:
+        default_cwd = ""
     roots = allowed_roots_from_env()
-    if roots:
-        candidates = [str(project.canonical_root), str(project.checkout_root), workspace,
-                      (os.environ.get(DEFAULT_CWD_ENV) or "").strip()]
-        for cand in candidates:
-            if cand and path_within_roots(cand, roots) is not None:
-                return os.path.realpath(cand)
-    return workspace or str(project.canonical_root)
+
+    def candidates():
+        if workspace:
+            yield workspace
+        yield str(project.checkout_root)
+        canonical = str(project.canonical_root)
+        if canonical != str(project.checkout_root) and _same_store(canonical, project):
+            yield canonical
+        if default_cwd and _same_store(default_cwd, project):
+            yield os.path.realpath(os.path.expanduser(default_cwd))
+
+    first = ""
+    for cand in candidates():
+        if not cand:
+            continue
+        first = first or cand
+        if not roots or path_within_roots(cand, roots) is not None:
+            return os.path.realpath(cand)
+    return first or str(project.checkout_root)
 
 
 def path_within_roots(path: str, roots: List[Path]) -> Optional[Path]:

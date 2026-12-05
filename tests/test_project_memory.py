@@ -683,7 +683,10 @@ class VendoredMemoryTest(unittest.TestCase):
         # Root outside the allowed roots, or not the workspace path the session uses.
         with mock.patch.dict(os.environ, {"HANSA_MEMORY_ALLOWED_ROOTS": str(self.tmp / "elsewhere")}):
             self.assertIn(omit, build_session_start_context(proj, "", {}))
-        self.assertIn(omit, build_session_start_context(proj, "", {}, prompt_cwd=str(self.tmp)))
+        # The root attribute shows the prompt cwd it was given (the path the tools should get).
+        shown = build_session_start_context(proj, "", {}, prompt_cwd=str(self.tmp))
+        self.assertIn(f'root="{self.tmp}"', shown)
+        self.assertIn(use_root, shown)
         # Through the hook (2048-byte cap, so the root is ellipsized): following "omit cwd" finds
         # the saved episode.
         cfg = json.loads((self.data_root / "config.json").read_text())
@@ -751,6 +754,196 @@ class VendoredMemoryTest(unittest.TestCase):
                     self.assertEqual([e["id"] for e in found], ["ep-2026-01-00000"], (mode, query))
                 newest = search_memory(proj, "*", limit=1)["episodes"]
                 self.assertEqual([e["id"] for e in newest], ["ep-2026-02-05000"], mode)
+
+    def test_direct_checkpoint_reason_uses_confined_checkout_cwd(self) -> None:
+        """F-06 routing: a direct build_checkpoint_reason(project) call (no prompt_cwd) under
+        confinement names the checkout, never the denied canonical root."""
+        import re as re_mod
+
+        from hansa.project_memory import build_checkpoint_reason
+
+        main, wt, _ = self._git_worktrees()
+        (wt / ".agents" / "memory").mkdir(parents=True)
+        proj = resolve_project(str(wt))
+        self.assertEqual(proj.canonical_root, main.resolve())
+        for env in ({"HANSA_MEMORY_ALLOWED_ROOTS": str(wt)}, {"PROJECT_MEMORY_DEFAULT_CWD": str(wt)}, {}):
+            with self.subTest(env=sorted(env)), mock.patch.dict(os.environ, env):
+                text = build_checkpoint_reason(proj)
+                self.assertEqual(set(re_mod.findall(r'cwd="([^"]+)"', text)), {str(wt)})
+                self.assertNotIn(f"cwd={main.resolve()}", text)
+
+    def test_prompt_cwd_skips_disallowed_workspace_for_same_store_canonical(self) -> None:
+        """Only the main checkout is allowed and the worktree shares its store: prompts must name
+        the main checkout (same store, allowed), not the worktree the MCP server would deny."""
+        import re as re_mod
+
+        from hansa.project_memory import build_checkpoint_reason
+        from hansa.project_memory.project import prompt_cwd_for
+
+        main, wt, _ = self._git_worktrees()
+        (main / ".agents" / "memory").mkdir(parents=True)
+        proj = resolve_project(str(wt))
+        self.assertEqual(proj.memory_dir, main.resolve() / ".agents" / "memory")
+        env = {"HANSA_MEMORY_ALLOWED_ROOTS": str(main)}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(prompt_cwd_for(proj, str(wt)), str(main.resolve()))
+            text = build_checkpoint_reason(proj, prompt_cwd=prompt_cwd_for(proj, str(wt)))
+        cwd = set(re_mod.findall(r'cwd="([^"]+)"', text))
+        self.assertEqual(cwd, {str(main.resolve())})
+        out = self.run_mcp([self.tool_call(1, "memory_save", {"cwd": cwd.pop(), "ops": [
+            {"action": "add", "section": "decisions", "text": "Shared-store fact."}]})], env)
+        self.assertFalse(out[0]["result"]["isError"])
+        self.assertIn("Shared-store fact.", read_index(proj))
+
+    def test_common_parent_allowed_routes_prompts_to_checkout_store(self) -> None:
+        """With a common parent allowed and separate stores in the main checkout and the worktree,
+        Stop, pre-compact and SessionStart all point at the worktree's own store, and following
+        them saves/searches there, never in the main checkout's store."""
+        import re as re_mod
+
+        from hansa.project_memory import build_pre_compact_prompt
+
+        main, wt, _ = self._git_worktrees()
+        (main / ".agents" / "memory").mkdir(parents=True)
+        (wt / ".agents" / "memory").mkdir(parents=True)
+        main_proj, wt_proj = resolve_project(str(main)), resolve_project(str(wt))
+        self.assertNotEqual(main_proj.memory_dir, wt_proj.memory_dir)
+        apply_checkpoint(wt_proj, ops=[], episode_summary="worktree-only episode", conversation_id="c")
+        env = {"HANSA_MEMORY_ALLOWED_ROOTS": str(self.tmp)}
+        with mock.patch.dict(os.environ, env):
+            for _ in range(2):
+                record_tool_use("conv-cp", "write_file", {"Path": "a.py"})
+            stop = agy_hook.handle_stop({"cwd": str(wt), "conversationId": "conv-cp"})["reason"]
+            record_tool_use("conv-cp", "write_file", {"Path": "b.py"})
+            flush = build_pre_compact_prompt(str(wt), "conv-cp", min_score=1.0)
+            start = agy_hook.handle_session_start({"cwd": str(wt), "conversationId": "conv-cp"})
+        start_text = start["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn(f'root="{wt}"', start_text)
+        self.assertIn("passing `cwd` = this project's `root`", start_text)
+        for i, text in enumerate((stop, flush)):
+            self.assertEqual(set(re_mod.findall(r'cwd="([^"]+)"', text)), {str(wt)}, i)
+        out = self.run_mcp(
+            [
+                self.tool_call(1, "memory_save", {"cwd": str(wt), "ops": [
+                    {"action": "add", "section": "decisions", "text": "Checkout-local fact."}]}),
+                self.tool_call(2, "memory_search", {"cwd": str(wt), "query": "worktree-only"}),
+            ],
+            env,
+        )
+        self.assertFalse(out[0]["result"]["isError"])
+        found = json.loads(out[1]["result"]["content"][0]["text"])
+        self.assertEqual([e["summary"] for e in found["episodes"]], ["worktree-only episode"])
+        self.assertIn("Checkout-local fact.", read_index(wt_proj))
+        self.assertNotIn("Checkout-local fact.", read_index(main_proj))
+
+    def test_tiny_session_start_cap_end_to_end_and_bare_closing_tag(self) -> None:
+        from hansa.project_memory import build_session_start_context, load_config
+
+        cfg = json.loads((self.data_root / "config.json").read_text())
+        cfg["max_session_start_bytes"] = 100
+        (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertEqual(load_config(self.data_root)["max_session_start_bytes"], 100)
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": f"Fact {i} " + "x" * 80}
+                                    for i in range(10)], conversation_id="c")
+        out = agy_hook.handle_session_start({"cwd": str(self.desk_dir), "conversationId": "c-tiny"})
+        injected = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertLessEqual(len(injected.encode("utf-8")), 100)
+        self.assertIn("</project-memory>", injected)
+        self.assertEqual(build_session_start_context(proj, "x" * 500, {}, max_bytes=17), "</project-memory>")
+        self.assertEqual(build_session_start_context(proj, "x" * 500, {}, max_bytes=18), "</project-memory>")
+        self.assertEqual(build_session_start_context(proj, "x" * 500, {}, max_bytes=16), "")
+
+    def test_legacy_unversioned_index_missing_separator_episode_is_found_and_synced(self) -> None:
+        """An index synced by the pre-fix reader (unversioned signature, U+2028/U+2029 episode
+        missing) counts as out of step: full search finds the episode and the next save indexes it."""
+        import sqlite3
+
+        from hansa.project_memory import store
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        apply_checkpoint(proj, ops=[], episode_summary="plain earlier", conversation_id="c")
+        sep = apply_checkpoint(proj, ops=[], episode_summary="legacy line sep zebra", conversation_id="c")
+        db = proj.memory_dir / "search.sqlite"
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("DELETE FROM episodes WHERE id = ?", (sep["episode_id"],))
+            conn.execute("DELETE FROM episodes_fts WHERE episode_id = ?", (sep["episode_id"],))
+            legacy_sig = store._jsonl_signature(proj)
+            self.assertTrue(legacy_sig.startswith("v2:"))
+            conn.execute("UPDATE index_state SET value = ? WHERE key = 'jsonl_sig'", (legacy_sig[3:],))
+            conn.commit()
+        finally:
+            conn.close()
+
+        def indexed() -> set:
+            c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                return {r[0] for r in c.execute("SELECT id FROM episodes")}
+            finally:
+                c.close()
+
+        self.assertNotIn(sep["episode_id"], indexed())
+        self.assertEqual([e["id"] for e in search_memory(proj, "zebra")["episodes"]], [sep["episode_id"]])
+        apply_checkpoint(proj, ops=[], episode_summary="after upgrade", conversation_id="c")
+        self.assertIn(sep["episode_id"], indexed())
+        episodes, in_step = store._search_episodes_db(proj, "zebra", 5)
+        self.assertTrue(in_step)
+        self.assertEqual([e["id"] for e in episodes], [sep["episode_id"]])
+
+    def test_persistent_enospc_at_index_write_keeps_meta_snapshots_and_episodes(self) -> None:
+        """Disk full at the final index.md write (and for every write after it), snapshot_retain=1:
+        index.md, meta.json (its sequence), the one retained snapshot and episodes stay byte-for-byte."""
+        import builtins
+        import errno
+        import shutil as shutil_mod
+
+        from hansa.project_memory import store
+
+        cfg = json.loads((self.data_root / "config.json").read_text())
+        cfg["snapshot_retain"] = 1
+        (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        for text in ("One.", "Two.", "Three."):
+            apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": text}],
+                             episode_summary=text, conversation_id="c")
+        before = self._memory_files(proj)
+        self.assertEqual(len([k for k in before if k.startswith("snapshots/")]), 1)
+        full = {"on": False}
+        real_open, real_copy2, real_write = builtins.open, shutil_mod.copy2, store._atomic_write_text
+
+        def enospc(path):
+            return OSError(errno.ENOSPC, "No space left on device", str(path))
+
+        def full_open(file, mode="r", *args, **kwargs):
+            if full["on"] and any(m in mode for m in ("w", "a", "x", "+")):
+                raise enospc(file)
+            return real_open(file, mode, *args, **kwargs)
+
+        def full_copy2(src, dst, *args, **kwargs):
+            if full["on"]:
+                raise enospc(dst)
+            return real_copy2(src, dst, *args, **kwargs)
+
+        def full_write(path, content):
+            if Path(path).name == "index.md":
+                full["on"] = True
+            if full["on"]:
+                raise enospc(path)
+            return real_write(path, content)
+
+        with mock.patch.object(store, "open", full_open, create=True), \
+                mock.patch.object(store.shutil, "copy2", full_copy2), \
+                mock.patch.object(store, "_atomic_write_text", full_write):
+            with self.assertRaises(OSError) as ctx:
+                apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                 episode_summary="Lost.", conversation_id="c")
+        self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+        self.assertTrue(full["on"])
+        self.assertEqual(self._memory_files(proj), before)
+        nxt = apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Four."}],
+                               conversation_id="c")
+        self.assertEqual(nxt["applied"][0]["id"], "D-04")  # meta sequence did not advance
 
     def test_lag_merge_orders_newest_first_and_dedupes(self) -> None:
         from hansa.project_memory.store import _merge_newest
@@ -883,10 +1076,17 @@ class VendoredMemoryTest(unittest.TestCase):
                     held.append(True)
             return real_write(path, content)
 
-        with mock.patch.object(store, "_atomic_write_text", checking_write):
+        real_stage = store._stage_text
+
+        def checking_stage(path, content):
+            checking_write(path, content)  # records the lock state (and writes the live file)...
+            return real_stage(path, content)  # ...then stages as usual
+
+        with mock.patch.object(store, "_atomic_write_text", checking_write), \
+                mock.patch.object(store, "_stage_text", checking_stage):
             apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Locked."}],
                              conversation_id="c")
-        self.assertGreaterEqual(len(held), 2)  # meta.json and index.md
+        self.assertGreaterEqual(len(held), 2)  # staged meta.json and index.md
         self.assertTrue(all(held))
 
     def test_invalid_render_writes_nothing(self) -> None:

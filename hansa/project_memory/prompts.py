@@ -4,7 +4,7 @@ import html
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .project import DEFAULT_CONFIG, ProjectContext, allowed_roots_from_env, path_within_roots
+from .project import DEFAULT_CONFIG, ProjectContext, allowed_roots_from_env, path_within_roots, prompt_cwd_for
 from .store import truncate_utf8
 
 _EMPTY_MARKER_RE = re.compile(r"^\s*<!--\s*empty\s*-->\s*$", re.MULTILINE)
@@ -60,12 +60,14 @@ def _head(name: str, root: str, storage: str, items: str) -> str:
     return f'<project-memory project="{name}" root="{root}" storage="{storage}" items="{items}">\n'
 
 
-def _head_candidates(project: ProjectContext, stats: Dict[str, Any], cap: int) -> List[Tuple[str, bool]]:
+def _head_candidates(
+    project: ProjectContext, stats: Dict[str, Any], cap: int, display_root: str
+) -> List[Tuple[str, bool]]:
     """Opening tags, richest first, each with whether its root attribute is the full path."""
     storage = _attr_fit(str(project.storage_mode), 32, keep="head")
     items = _attr_fit(str(stats.get("item_count", 0)), 16, keep="head")
     name = _attr(project.name)
-    full_root = _attr(project.canonical_root)
+    full_root = _attr(display_root)
     root = full_root
     head_cap = max(256, cap // 4)
     head = _head(name, root, storage, items)
@@ -74,10 +76,10 @@ def _head_candidates(project: ProjectContext, stats: Dict[str, Any], cap: int) -
         head = _head(name, root, storage, items)
     if _nbytes(head) > head_cap:
         root_room = head_cap - (_nbytes(head) - _nbytes(root))
-        root = _attr_fit(str(project.canonical_root), max(16, root_room), keep="tail")
+        root = _attr_fit(display_root, max(16, root_room), keep="tail")
         head = _head(name, root, storage, items)
     out = [(head, root == full_root)]
-    small_root = _attr_fit(str(project.canonical_root), max(16, cap // 4), keep="tail")
+    small_root = _attr_fit(display_root, max(16, cap // 4), keep="tail")
     out.append((f'<project-memory root="{small_root}">\n', small_root == full_root))
     out.append(("<project-memory>\n", False))
     return out
@@ -103,9 +105,9 @@ def build_session_start_context(
     dropped, the opening tag loses attributes (name/root first shortened with an ellipsis), and
     finally only the closing tag remains. A cap of 0 or less gives "".
 
-    When the shown root is not a cwd the memory tools accept (ellipsized, outside the allowed
-    roots, or not the session's workspace path `prompt_cwd`), the instructions say to omit `cwd`
-    or pass the full workspace path instead of the root attribute."""
+    The root attribute shows `prompt_cwd` (else prompt_cwd_for(project)). When that is not a cwd
+    the memory tools accept (ellipsized or outside the allowed roots), the instructions say to
+    omit `cwd` or pass the full workspace path instead of the root attribute."""
     try:
         cap = int(max_bytes if max_bytes is not None else DEFAULT_CONFIG["max_session_start_bytes"])
     except (TypeError, ValueError, OverflowError):
@@ -115,19 +117,19 @@ def build_session_start_context(
     raw = _EMPTY_MARKER_RE.sub("(empty)", index_text or "").strip()
     body = escape_memory_text(raw) if raw else "(No saved memories for this project yet.)"
 
-    root_str = str(project.canonical_root)
+    # The root shown is the cwd the memory tools should get: this checkout's own store, within
+    # the allowed roots when they are known (prompt_cwd_for), not merely the canonical git root.
+    display_root = prompt_cwd or prompt_cwd_for(project)
     roots = allowed_roots_from_env()
-    root_accepted = (not roots or path_within_roots(root_str, roots) is not None) and (
-        not prompt_cwd or prompt_cwd == root_str
-    )
+    root_accepted = not roots or path_within_roots(display_root, roots) is not None
     min_notice = _nbytes(_NOTICES[-1])
     chosen: Optional[Tuple[str, bool]] = None
-    for head, root_full in _head_candidates(project, stats, cap):
+    for head, root_full in _head_candidates(project, stats, cap, display_root):
         if _nbytes(head) + _nbytes(_CLOSING) + min_notice <= cap:
             chosen = (head, root_full)
             break
     if chosen is None:
-        closing = _CLOSING if _nbytes(_CLOSING) <= cap else _CLOSING.lstrip("\n")
+        closing = _CLOSING if _nbytes(_CLOSING) <= cap else _CLOSING.strip()
         return closing if _nbytes(closing) <= cap else ""
     head, root_full = chosen
     instr = _instructions(_ROOT_CWD_LINE if (root_full and root_accepted) else _OMIT_CWD_LINE)
@@ -172,8 +174,8 @@ def build_checkpoint_reason(
     prompt_cwd: Optional[str] = None,
 ) -> str:
     # F-06: the cwd the agent is told to pass must be one the MCP server accepts (see
-    # project.prompt_cwd_for); default stays the canonical root for direct callers.
-    cwd_shown = prompt_cwd or str(project.canonical_root)
+    # project.prompt_cwd_for), also for direct callers that pass no prompt_cwd.
+    cwd_shown = prompt_cwd or prompt_cwd_for(project)
     files_hint = ""
     if touched_files:
         shown = ", ".join(touched_files[:10])

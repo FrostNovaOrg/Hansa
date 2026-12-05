@@ -170,17 +170,6 @@ def _load_meta(project: ProjectContext) -> Dict[str, Any]:
     }
 
 
-def _save_meta(project: ProjectContext, meta: Dict[str, Any]) -> None:
-    meta["name"] = project.name
-    meta["key"] = project.key
-    meta["canonical_root"] = str(project.canonical_root)
-    meta["storage_mode"] = project.storage_mode
-    meta["updated_at"] = _now_iso()
-    _atomic_write_text(
-        project.memory_dir / "meta.json",
-        json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
-    )
-
 
 def _parse_index(content: str) -> Dict[str, List[IndexItem]]:
     sections: Dict[str, List[IndexItem]] = {k: [] for k in SECTION_ORDER}
@@ -226,20 +215,64 @@ def _sync_next_seq(meta: Dict[str, Any], sections: Dict[str, List[IndexItem]]) -
     return seq
 
 
-def _snapshot_index(project: ProjectContext, retain: int) -> None:
+def _stage_snapshot(project: ProjectContext) -> Optional[Path]:
+    """Copy index.md to a new snapshot file (no pruning yet); returns it, or None without index."""
     index_path = project.memory_dir / "index.md"
     if not index_path.is_file():
-        return
+        return None
     snap_dir = project.memory_dir / "snapshots"
     snap_dir.mkdir(parents=True, exist_ok=True)
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    shutil.copy2(index_path, snap_dir / f"index-{ts}.md")
+    target = snap_dir / f"index-{ts}.md"
+    try:
+        shutil.copy2(index_path, target)
+    except BaseException:
+        _unlink_quiet(target)
+        raise
+    return target
+
+
+def _prune_snapshots(project: ProjectContext, retain: int) -> None:
+    snap_dir = project.memory_dir / "snapshots"
+    if not snap_dir.is_dir():
+        return
     snaps = sorted(snap_dir.glob("index-*.md"))
     for old in snaps[: max(0, len(snaps) - max(1, retain))]:
-        try:
-            old.unlink()
-        except OSError:
-            pass
+        _unlink_quiet(old)
+
+
+def _unlink_quiet(path: Optional[Path]) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _stage_text(path: Path, content: str) -> Path:
+    """Write content to an fsynced temp file next to `path` (not yet replacing it)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.staged")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        _unlink_quiet(tmp_path)
+        raise
+    return tmp_path
+
+
+def _meta_text(project: ProjectContext, meta: Dict[str, Any]) -> str:
+    meta["name"] = project.name
+    meta["key"] = project.key
+    meta["canonical_root"] = str(project.canonical_root)
+    meta["storage_mode"] = project.storage_mode
+    meta["updated_at"] = _now_iso()
+    return json.dumps(meta, ensure_ascii=False, indent=2) + "\n"
+
 
 
 def read_index(project: ProjectContext) -> str:
@@ -418,8 +451,15 @@ def _index_episode(conn: sqlite3.Connection, fields: Tuple[str, str, str, str, s
     )
 
 
+# Version of the JSONL reader the stored signature was made with. Bumped when the reader changed
+# what it finds (v2: LF-only splitting, so U+2028/U+2029 episodes are no longer dropped): an index
+# synced by an older reader then counts as out of step, is merged with the log on search, and is
+# synced on the next save.
+_SIGNATURE_VERSION = "v2:"
+
+
 def _jsonl_signature(project: ProjectContext) -> str:
-    """Cheap fingerprint of the JSONL episode log (file names + sizes)."""
+    """Versioned fingerprint of the JSONL episode log (file names + sizes); "" when empty."""
     ep_dir = project.memory_dir / "episodes"
     parts: List[str] = []
     if ep_dir.is_dir():
@@ -428,7 +468,7 @@ def _jsonl_signature(project: ProjectContext) -> str:
                 parts.append(f"{path.name}:{path.stat().st_size}")
             except OSError:
                 continue
-    return "|".join(parts)
+    return _SIGNATURE_VERSION + "|".join(parts) if parts else ""
 
 
 def _stored_signature(conn: sqlite3.Connection) -> Optional[str]:
@@ -727,7 +767,6 @@ def apply_checkpoint(
         index_path = project.memory_dir / "index.md"
         meta_path = project.memory_dir / "meta.json"
         prev_index = _read_bytes_or_none(index_path)
-        prev_meta = _read_bytes_or_none(meta_path)
         write_index = mutated_index or prev_index is None
         rendered = ""
         if write_index:
@@ -749,28 +788,53 @@ def apply_checkpoint(
             )
         sig_before = _jsonl_signature(project)
 
-        # PM-4 ordering: the episode line and meta.json are written first and index.md is replaced
-        # last, so a failure (ENOSPC, EIO, ...) at any earlier step leaves index.md untouched. Each
-        # earlier write is undone (best effort) when a later one fails.
+        # PM-4 ordering. Nothing live changes until index.md is written:
+        #   1. stage meta.json to an fsynced temp file (live meta.json untouched),
+        #   2. copy index.md to a new snapshot (older snapshots not pruned yet),
+        #   3. append the episode line, 4. atomically replace index.md,
+        #   5. only then rename the staged meta.json into place and prune old snapshots.
+        # On any failure the staged meta and new snapshot are removed, the episode append is
+        # truncated back and index.md is put back (by renaming the snapshot: no free space needed),
+        # so a persistent ENOSPC leaves index.md, meta.json, retained snapshots and episodes as
+        # they were.
+        snap_dir = project.memory_dir / "snapshots"
+        snap_dir_existed = snap_dir.is_dir()
+        meta_tmp: Optional[Path] = None
+        new_snapshot: Optional[Path] = None
         episode_file: Optional[Path] = None
         episode_prior: Optional[int] = None
-        meta_written = False
         try:
+            meta_tmp = _stage_text(meta_path, _meta_text(project, meta))
+            if write_index:
+                new_snapshot = _stage_snapshot(project)
             if record is not None:
                 episode_file, episode_prior = _write_episode_jsonl(project, record)
-            _save_meta(project, meta)
-            meta_written = True
             if write_index:
-                _snapshot_index(project, int(cfg.get("snapshot_retain", 10)))
                 _atomic_write_text(index_path, rendered)
+            os.replace(meta_tmp, meta_path)
+            meta_tmp = None
         except BaseException:
-            if meta_written:
-                _restore_bytes(meta_path, prev_meta)
+            _unlink_quiet(meta_tmp)
             if episode_file is not None:
                 _truncate_back(episode_file, episode_prior)
             if _read_bytes_or_none(index_path) != prev_index:
-                _restore_bytes(index_path, prev_index)
+                if new_snapshot is not None and new_snapshot.is_file():
+                    try:
+                        os.replace(new_snapshot, index_path)
+                        new_snapshot = None
+                    except OSError:
+                        _restore_bytes(index_path, prev_index)
+                else:
+                    _restore_bytes(index_path, prev_index)
+            _unlink_quiet(new_snapshot)
+            if not snap_dir_existed:
+                try:
+                    snap_dir.rmdir()
+                except OSError:
+                    pass
             raise
+        if write_index:
+            _prune_snapshots(project, int(cfg.get("snapshot_retain", 10)))
 
         # The derived search index never fails the save (it catches up on the next one).
         episode_id: Optional[str] = None
