@@ -3205,8 +3205,8 @@ for line in sys.stdin:
         # `--` ends options only within its own command segment; ordinary flags stay fine
         self.assertEqual(decide("cp -r -v settings.example.json copy.txt"), "auto_approve")
         self.assertEqual(decide("cp -- -plain-name copy.txt"), "auto_approve")
-        # after `--` a dash word is an operand only (not `-o` + `settings.json`); a shell operator ends that
-        self.assertEqual(decide("cp -- -osettings.json copy.txt"), "auto_approve")
+        # a dash word whose stuck short-option value names a protected file fails closed, even after `--`
+        self.assertEqual(decide("cp -- -osettings.json copy.txt"), "deny")
         self.assertEqual(decide("cp -- a.txt b.txt; tool -osettings.json"), "deny")
         # (e) a symlink literally named `k=v` is caught by the whole-word check
         (notes / "k=v").symlink_to(self.desk.root / "settings.json")
@@ -3266,6 +3266,66 @@ for line in sys.stdin:
                              [(0, "deny"), (0, "auto_approve"), (0, "auto_approve"), (0, "auto_approve")])
 
         asyncio.run(run())
+
+    # ------------------------------------------------------------------ t0073 follow-up (t0072 findings)
+
+    def test_f20_option_values_checked_across_newlines_separators_and_after_double_dash(self) -> None:
+        from hansa.auto_approve.policy import _candidate_refusal
+
+        notes = self.desk.root / "notes"
+        (notes / "settings.example.json").write_text("{}", encoding="utf-8")
+        (notes / "notes.txt").write_text("x", encoding="utf-8")
+        secret_dir = self.tmp / "no-read-0073"
+        secret_dir.mkdir()
+        (secret_dir / "key").write_text("x", encoding="utf-8")
+        cfg = {"allow_command_prefixes": ["cp", "sort", "tool"], "no_read_roots": [secret_dir]}
+
+        def decide(command: str) -> str:
+            return self.tier0("run_command", {"CommandLine": command}, cwd=notes, **cfg).decision
+
+        denied = [
+            # (a) a newline after `cp --`: the next command's stuck option value is still checked
+            *(f"cp -- notes.txt copy.txt{nl}sort -osettings.json notes.txt" for nl in ("\n", "\r\n")),
+            # (b) a separator before an unparseable second command
+            "cp -- notes.txt copy.txt; sort -osettings.json 'unclosed",
+            "cp -- notes.txt copy.txt && sort -osettings.local.json \"unclosed",
+            # (c) dash-prefixed symlinks after `--`, clustered short flags, values after `=` (first and last)
+            "cp -- -link_to_settings copy.txt", "cp -- --link_to_settings copy.txt",
+            f"tool -rf{secret_dir}/key", f"tool -ab{secret_dir}/key", "tool -rf~/.ssh/id_rsa",
+            "cp -- --x=settings.json copy.txt", "tool --a=b=settings.json", "tool k=v=settings.local.json",
+            "tool --out=settings.json/part=1",
+        ]
+        (notes / "-link_to_settings").symlink_to(self.desk.root / "settings.json")
+        (notes / "--link_to_settings").symlink_to(self.desk.root / "settings.json")
+        for command in denied:
+            self.assertEqual(decide(command), "deny", repr(command))
+        for command in ("cp -- -plain-name copy.txt", "cp -r -v settings.example.json copy.txt",
+                        "tool --level=3 -rf/tmp-ok"):
+            self.assertEqual(decide(command), "auto_approve", repr(command))
+        # a benign multiline command is not hard-denied (allow prefixes never match several lines: review)
+        self.assertEqual(decide("cp -- notes.txt copy.txt\nsort -ocopy2.txt notes.txt"), "review")
+
+        # through the service with an allow-everything classifier: decided at Tier 0, never by the model
+        async def run() -> None:
+            svc = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                                      no_read_roots=[secret_dir],
+                                      policy_config={"enabled": True, "two_stage": False,
+                                                     "allow_command_prefixes": ["cp", "sort", "tool"]},
+                                      backend=RecordingBackend(ALLOW_LOW))
+            for n, command in enumerate(denied[:4]):
+                res = await self.ask(svc, "run_command", {"CommandLine": command, "Cwd": str(notes)},
+                                     call_id=f"t73-{n}")
+                self.assertEqual(res["decision"], "deny", repr(command))
+            rows = self.audit_records()[-4:]
+            self.assertEqual([(r["tier"], r["decision"], r["source"]) for r in rows], [(0, "deny", "policy")] * 4)
+
+        asyncio.run(run())
+
+        # (d) a relative working folder and a leading-wildcard pattern (k == 0) are not re-rooted at `/`
+        hard = [("a configured no-read path", "/private/tmp/no-read-0073")]
+        self.assertEqual(_candidate_refusal("pri*", Path("."), no_read_roots=[], homes=[], hard=hard), "")
+        self.assertEqual(_candidate_refusal("/pri*/tmp/no-read-0073", Path("."), no_read_roots=[], homes=[],
+                                            hard=hard), "a configured no-read path")
 
 if __name__ == "__main__":
     unittest.main()

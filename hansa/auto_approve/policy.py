@@ -860,15 +860,12 @@ def _command_refusal(
     why = _is_protected_path(str(cwd), cwd, no_read_roots, hard_roots=hard)
     if why:
         return f"command runs in {why}"
-    end_opts = False  # after `--` in a command segment every word is an operand (`cp -- -name`)
+    # No option-state tracking (`--`, segment boundaries): the shell's words lose newlines and an unparseable
+    # command's fallback tokens lose separators, so every word yields all its candidates, unconditionally.
     for w in words:
         if _is_operator(w):
-            end_opts = False
             continue
-        if w == "--" and not end_opts:
-            end_opts = True
-            continue
-        for cand in _word_path_candidates(w, end_opts=end_opts):
+        for cand in _word_path_candidates(w):
             why = _candidate_refusal(cand, cwd, no_read_roots=no_read_roots, homes=homes, hard=hard)
             if why:
                 return f"command references {why}"
@@ -886,19 +883,21 @@ def _fallback_words(command: str) -> list[str]:
     return out
 
 
-def _word_path_candidates(word: str, *, end_opts: bool = False) -> list[str]:
-    """The strings of one shell word that may name a path: always the word itself (a dash-prefixed file or symlink
-    name is a path too); before `--`, for an option, its value after `=` and a value stuck to a short option
-    (`-ofile`); for any other word, when it holds `=` (`of=file`), its right-hand side."""
+def _word_path_candidates(word: str) -> list[str]:
+    """The strings of one shell word that may name a path, taken unconditionally (fail closed, wherever the word is):
+    the word itself (a bare or dash-prefixed file or symlink name); with `=`, the value after the first and after the
+    last `=` (`--out=file`, `of=file`); for a single-dash word, the value stuck to its short option (`-ofile`); and
+    for a dash word holding `/` or `~`, the part from the first of them (a clustered `-rf/dir/file`)."""
     out = [word]
-    if word.startswith("-") and word != "-" and not end_opts:
-        name, eq, val = word.partition("=")
-        if eq:
-            out.append(val)
-        if not word.startswith("--") and len(name) > 2:
-            out.append(word[2:])
-    elif "=" in word:
+    if "=" in word:
         out.append(word.partition("=")[2])
+        out.append(word.rpartition("=")[2])
+    if word.startswith("-") and not word.startswith("--") and len(word) > 2:
+        out.append(word[2:])
+    if word.startswith("-"):
+        marks = [k for k in (word.find("/"), word.find("~")) if k >= 0]
+        if marks:
+            out.append(word[min(marks):])
     return [c for c in dict.fromkeys(out) if c]
 
 
