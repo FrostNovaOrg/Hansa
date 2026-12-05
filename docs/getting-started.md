@@ -54,7 +54,7 @@ To remove hansa (desks stay where they are):
 rm -rf ~/.local/share/hansa ~/.local/bin/hansa
 ```
 
-After installing, you or your agent run:
+Check the installation.
 
 ```sh
 hansa doctor
@@ -124,12 +124,11 @@ The token grants page access, including release approval.
 Start the server and `hansa web` from a plain shell: `hansa web` refuses
 to expose the token in Claude Code sessions.
 
-In **Settings → Providers**, add endpoints, default models and effort; use
-**Save settings** and the separate **Save key** button. In **Coordinator**, set
-provider, model and effort (applies next turn; Antigravity supports `/model`).
-In **Prices**, set USD per million tokens. New settings apply to new runs;
-price changes recalculate past costs. `hansa ping`, or the page's check
-button, tests all providers with a tiny request.
+In **Settings → Providers**, set endpoints, default models and effort for new runs.
+Use **Save settings** and **Save key** separately. Choose the provider under **Coordinator**.
+Antigravity ACP applies the page’s model and effort at its next start. Switch live with `/model` and
+`/effort` in the TUI. Changing **Prices** (USD per million tokens) recalculates past costs.
+`hansa ping` or the page’s check button tests each provider with a tiny request.
 
 ## Finish the first task
 

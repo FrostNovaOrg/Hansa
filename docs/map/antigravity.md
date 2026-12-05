@@ -2,43 +2,38 @@
 
 ## Responsibility
 
-Antigravity support covers two seats:
+The coordinator opens in **pi-tui** on an interactive terminal, with Textual and plain CLI fallbacks. The Python host runs the coordinator over `agy acp` and manages its inbox, context, approvals, and isolated `agy acp --process-per-session` helpers (scout, reviewer, operator).
 
-1. **Workers (`contrib/antigravity`)**: The optional Antigravity worker adapter on macOS (`agy -p` inside `srt` sandbox), shaped as the Codex adapter is. Choosing the adapter and its environment is [run providers](run-providers.md)'s; provider settings and set-up suggestions are [desk](desk.md)'s.
-2. **Coordinator (Route 2A ACP Host)**: `hansa/coord_antigravity.py`, `hansa/acp_host`, `hansa/auto_approve`, and vendored `hansa/project_memory` run an `antigravity` provider as the desk's coordinator over `agy acp` using `agentclientprotocol/python-sdk` (Apache-2.0). It has pi-tui, Textual and plain terminal frontends, a `notify.py`-compatible inbox bridge, context lifecycle automation, and isolated `agy acp --process-per-session` helpers (`scout`, `reviewer`, `operator`).
-
-   Auto-approval resolves `PreToolUse` and ACP permission requests with zero blocking prompts. Tier 0's safe Hansa command rules share `up.py`'s allow-list. Tier 1 caches approvals and Tier 2 uses an independent classifier, defaulting to warm `agy acp`. Classifier disablement, unavailability, or HTTP budget exhaustion produces a Tier-0-only fallback. Repeated safety denials produce per-session lockdown and one `hansa ask`. The terminal shows passive notices. `/approval` inspects recent denials, `/approve <id>` authorizes one exact retry for review, and `/autoreview [status|unlock]` reports or resets lockdown. Read-only web status shows the mode, tier counters, and lockdown state.
+The macOS worker adapter runs `agy -p` inside `srt`. Adapter selection and environment belong to [run providers](run-providers.md), provider configuration to [desk](desk.md).
 
 ## Where to enter
 
-- Worker adapter: `contrib/antigravity/shim/hansa_antigravity_shim.py::main`, `call_kind`, `run_agy`, `agy_argv`, `Events`, `run_check`, `srt_settings`, `classify`, `final_error`; `contrib/antigravity/bin/claude-or-agy`; `hansa/run_providers.py::ANTIGRAVITY_ADAPTER` and `hansa/desk.py::antigravity_suggestion`.
-- Coordinator desk prep & policy: `hansa/coord_antigravity.py::prepare_antigravity_desk`, `split_card_rules`, `load_policy`, `assert_not_cross_account_root`.
-- ACP Host runtime & TUI: `hansa/acp_host/runtime.py::AntigravityCoordinatorHost`, `hansa/acp_host/session_driver.py::ACPProcessDriver`, `hansa/acp_host/inbox_bridge.py::InboxBridge`, `hansa/acp_host/lifecycle.py::ContextLifecycleManager`, `hansa/acp_host/keepalive.py::CacheKeepaliveManager`, `hansa/acp_host/hook_rpc.py::HookRPCServer`, `hansa/acp_host/hook_shim.py`, `hansa/acp_host/ui_bridge.py::UIBridgeServer` & `run_pi_tui` (driving MIT `@earendil-works/pi-tui` in `hansa/acp_host/pi_tui/main.mjs`), `hansa/acp_host/tui.py::launch_tui`.
-- Coordinator session resume uses ACP `list_sessions`, `load_session`, and `resume_session` through `ACPProcessDriver`. `AntigravityCoordinatorHost.list_resumable_sessions` limits discovery to this desk's recorded coordinator sessions, and `hansa/up.py::record_antigravity_conversation` records the active conversation for `hansa up`. In pi-tui, `/resume` opens the picker via the UI bridge and replays history from `init` and `session_resumed` events.
-- Approval status: `hansa/acp_host/runtime.py::AntigravityCoordinatorHost.status_snapshot`, `hansa/acp_host/tui.py::_handle_slash_command`, `hansa/views.py::antigravity_status`, `hansa/ui.html::buildAntigravityCard`.
-- Pseudo-subagent broker: `hansa/acp_host/helper_broker.py::HelperBroker`, `hansa/acp_host/helper_mcp.py`.
-- Three-tier Auto-Approval: `hansa/auto_approve/policy.py::evaluate_tier0` & `protected_action` (hansa commands: `classify_hansa_command`, the allow-list shared with `hansa/up.py::ALLOWED_WHOLE`; the active conversation's truncated-output read: `active_output_path_ok`), `hansa/auto_approve/evidence.py::build_review_evidence`, `hansa/auto_approve/classifier.py::classify_approval`, `hansa/auto_approve/backends.py`, `hansa/auto_approve/challenges.py::ChallengeRegistry`, `hansa/auto_approve/audit.py::write_audit_record`, `hansa/auto_approve/service.py::AutoApprovalService`, `hansa/auto_approve/eval_harness.py`.
-- Vendored project memory: `hansa/project_memory/project.py`, `store.py`, `trigger.py`, `prompts.py`, `agy_hook.py`, `mcp_server.py`.
+- `hansa/coord_antigravity.py` prepares the desk and loads principal policy. In `hansa/acp_host/`, `runtime.py::AntigravityCoordinatorHost` owns the session, `session_driver.py::ACPProcessDriver` speaks ACP, and `tui.py::launch_tui` selects the terminal frontend. Context rotation and keepalive live in `lifecycle.py` and `keepalive.py`.
+- The agent-facing `hook_rpc.py::HookRPCServer` serves policy decisions for `pre_tool_use` from `hook_shim.py`. Its only other event, `helper_call`, dispatches to `HelperBroker` in `helper_broker.py` and requires a per-launch token. Only the `helper_mcp.py` stdio proxy receives `HANSA_HELPER_RPC_TOKEN` in its environment.
+- Principal input and host events use a separate NDJSON Unix socket. In `ui_bridge.py`, `run_pi_tui` starts `pi_tui/main.mjs` with `--token-file`. The frontend reads its per-launch UI Bridge token from the 0600 file, unlinks it, and authenticates in the first frame. `UIBridgeServer` verifies the peer UID matches the host account and rejects unverifiable peers. A lock admits one authenticated client at a time. The host starts ACP after the frontend connects.
+- The bridge runs ordinary slash commands one at a time in bounded background tasks. The socket reader can still dispatch cancel and quit during a long command. Principal commands such as `/approve` reach the host through `tui.py::_handle_slash_command`.
+- `inbox_bridge.py::InboxBridge` receives desk notifications. Hook RPC, inbox and UI sockets use the desk’s private `.hansa/` when the path fits. For long paths, `notify.private_socket_dir` finds an owner-verified 0700 directory for a compact name built from the socket kind, desk hash and PID. The limit applies to the whole path in UTF-8 bytes.
+- `AntigravityCoordinatorHost.list_resumable_sessions` limits discovery to recorded coordinator sessions for this desk. `ACPProcessDriver` lists, loads and resumes sessions. The pi-tui `/resume` picker replays history from `init` and `session_resumed`. `up.py::record_antigravity_conversation` records the session for `hansa up`.
+- `hansa/auto_approve/service.py::AutoApprovalService` handles hooks and ACP permissions. Tier 0 in `policy.py` shares Hansa command rules with `up.py`. Tier 1 caches approvals. Tier 2 uses an independent classifier (warm `agy acp` by default). Classifier or budget fallback leaves Tier 0 available. Repeated denials trigger session lockdown and one `hansa ask`. The terminal shows passive notices, `/approval`, one-retry grants via `/approve <id>`, and `/autoreview` status and unlock. Web status flows from `status_snapshot` through `views.py::antigravity_status` to `ui.html::buildAntigravityCard`.
+- For approval policy changes, start at `evaluate_tier0` and `protected_action` in `policy.py`. `evidence.py::build_review_evidence` supplies `classifier.py::classify_approval`, `challenges.py::ChallengeRegistry` tracks grants, and `audit.py::write_audit_record` records decisions. Exercise policy cases with `eval_harness.py`.
+- Vendored project memory enters via `hansa/project_memory/agy_hook.py` and `mcp_server.py`. The worker adapter enters via `contrib/antigravity/bin/claude-or-agy` and `contrib/antigravity/shim/hansa_antigravity_shim.py::main`. See `hansa/run_providers.py::ANTIGRAVITY_ADAPTER` and `hansa/desk.py::antigravity_suggestion` for its wiring.
 
 ## Data
 
-- Worker adapter writes none on the desk.
-- Coordinator ACP runtime writes `<desk>/.agents/{rules,memory,hooks.json}` (rules split `<24 KB` for Antigravity's cap), `<desk>/.hansa/antigravity-coordinator.json` (`0600` principal-owned policy), `<desk>/.hansa/antigravity-sessions.json`, `<desk>/.hansa/helper-usage.jsonl`, `<desk>/.hansa/approval-audit.jsonl` (`0600`, `O_NOFOLLOW`), and transient `<desk>/.hansa/coordinator-status.json`.
+The host writes rules (split below 24 KB), memory and `hooks.json` under `<desk>/.agents/`. In `<desk>/.hansa/` it keeps principal policy in `antigravity-coordinator.json` (0600), the registry in `antigravity-sessions.json`, `helper-usage.jsonl`, `approval-audit.jsonl` (0600, `O_NOFOLLOW`), and transient `coordinator-status.json`. The registry identifies external Antigravity transcripts. Coordinator cost combines transcript usage with the helper and approval logs. See [records](records.md).
 
 ## Dependencies
 
-- Worker shim imports neither hansa nor the Codex adapter.
-- Coordinator ACP runtime treats `agent-client-protocol` and `textual` as optional runtime dependencies (with a stdlib CLI fallback); Claude-only Hansa desks stay zero-dependency.
+- From the checkout, run `uv venv --seed --python 3.13 .venv` and `.venv/bin/pip install -r requirements-antigravity.txt`. All coordinator frontends use the Python ACP SDK. Textual is optional.
+- pi-tui needs Node 22.19.0 or newer. Run `npm ci` in `hansa/acp_host/pi_tui/` to install from `package-lock.json`. Leave `HANSA_ANTIGRAVITY_UI` unset for automatic fallback. Set it to `pi-tui` (or `pi`) to require pi-tui, `textual` to prefer Textual, or `plain` for the CLI. `--plain` takes precedence.
+- The worker shim imports neither Hansa nor the Codex adapter.
 
 ## Traps
 
-- Worker adapter has been tried on macOS only; on another system hansa reports the provider as unusable (`hansa/run_providers.py::antigravity_problem`).
-- Worker adapter resume is unsupported: a `--resume` call gets an error answer.
-- A fix in code the worker shim shares with the Codex shim may be needed there too ([Codex adapter](codex.md)).
-- Antigravity coordinator refuses to run as `root` on another account's desk because `agy` loads workspace `.agents/hooks.json` without a `--setting-sources user` filter (`assert_not_cross_account_root`).
-- Helper `agy acp` processes must carry `PROJECT_MEMORY_MODE=readonly` so `project_memory`'s `Stop` hook never hijacks helper replies.
-- Coordinator cost is read from Antigravity `transcript.jsonl`, `helper-usage.jsonl`, and `approval-audit.jsonl` in [records](records.md) (`cost.py`).
+- The worker adapter requires macOS and rejects `--resume`. Changes shared with its [Codex counterpart](codex.md) may need to land in both shims.
+- `assert_not_cross_account_root` refuses root on another account’s desk because `agy` loads workspace `.agents/hooks.json`.
+- Helpers need `PROJECT_MEMORY_MODE=readonly` so the project memory `Stop` hook leaves their replies alone.
 
 ## Documentation
 
-[The Antigravity adapter's README](../../contrib/antigravity/README.md), [Antigravity](../antigravity.md), [Antigravity ACP coordinator guide](../antigravity-coordinator.md).
+[Worker adapter README](../../contrib/antigravity/README.md), [Antigravity](../antigravity.md), [Antigravity ACP coordinator guide](../antigravity-coordinator.md).

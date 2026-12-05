@@ -2157,12 +2157,16 @@ Copy the desk with `cp -a` or `tar -p`: `secrets/` must stay mode 0700, its file
 Copy everything (settings, `tasks/`, `events.jsonl`, `asks.json`, `notes/`, `lanes/`, `PAUSED`, `.claude/`, `.agents/`) except
 `worktrees/`, which hansa remakes, and `.hansa/`. From `.hansa/` keep `releases.json`, `releases/`, `attachments/`,
 `alerts.json`, `providers.json`, `settings-history.jsonl`, `intent/`, `claude-*/`, `antigravity-coordinator.json`,
-`antigravity-sessions.json`, and `helper-usage.jsonl`; hansa rebuilds the rest.
+`antigravity-sessions.json`, `helper-usage.jsonl`, and `approval-audit.jsonl`.
+For Antigravity, also copy the external session directory for each conversation you want to keep.
+Use the `home` and `id` fields in `antigravity-sessions.json` to locate
+`<home>/.gemini/antigravity-cli/brain/<id>/`. It contains `.system_generated/logs/transcript.jsonl`,
+which Hansa reads for coordinator usage. Restore these directories at the recorded paths.
 The [intent records](tasks.md#goals-and-product-decisions) keep goals and decisions,
 including their reasons, replacements and outcomes.
 
 On the new machine, install the tools, run `hansa doctor`. Logins are per machine: run `claude auth login`. The
-coordinator's conversation stays behind. Changed paths: `hansa lane set` cannot change `repo`; cancel or close the
+Claude Code coordinator's conversation stays behind. Changed paths: `hansa lane set` cannot change `repo`; cancel or close the
 lane's tasks, then `hansa lane remove L`, then `hansa lane add L --repo NEW_PATH`, then queue the tasks again
 ([a lane's repository moved or renamed](#a-lanes-repository-moved-or-renamed)); check `write`, `env` and `config_dir`.
 A copied repository needs `git worktree prune`.
