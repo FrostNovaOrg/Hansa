@@ -51,12 +51,11 @@ SECRET_KEY_RE = re.compile(
     r"private[_-]?key|access[_-]?key|session[_-]?key|client[_-]?secret|bearer|csrf)",
     re.IGNORECASE,
 )
-# The value of a secret option or assignment: a closed double- or single-quoted string (stopping at its closing
-# quote), an UNCLOSED quoted string (no closing quote anywhere after it: matched up to the end of its line, never
-# across CR/LF), or a bare word. The closed form is tried first, so a properly quoted value still ends at its quote;
-# the unclosed form makes sure a value whose closing quote is missing is still matched (and redacted) rather than
-# skipped.
-_SECRET_VALUE = r"(\"[^\"]*\"|\"[^\"\r\n]*|'[^']*'|'[^'\r\n]*|[^\s'\"&;|]+)"
+# The value of a secret option or assignment, shared by _ENV_SECRET_RE, _FLAG_SECRET_RE and _CLI_AUTH_RE: a double-
+# or single-quoted string whose closing quote is optional, or a bare word. A quoted value NEVER spans a line break
+# (CR, LF or CRLF): it ends at its closing quote on the same line, or else at the end of that line. So a quote opened
+# on one line is never closed by a quote on the next line, and every line is matched (and redacted) on its own.
+_SECRET_VALUE = r"(\"[^\"\r\n]*\"?|'[^'\r\n]*'?|[^\s'\"&;|]+)"
 # NAME_WITH_TOKEN=value (environment-style assignments, including inside commands).
 _ENV_SECRET_RE = re.compile(
     r"(?i)\b(?!authorization\b)([A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api_?key|apikey|credential|auth)[A-Za-z0-9_]*)"

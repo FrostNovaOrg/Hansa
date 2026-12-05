@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import unittest
 import unittest.mock
@@ -2289,10 +2290,12 @@ for line in sys.stdin:
         out = redact_secrets_text(f'curl -u "{tok}\nls -la reports')
         self.assertNotIn(tok, out)
         self.assertIn("ls -la reports", out)
-        # closed quoted values still stop at their closing quote (also across a newline inside the quotes)
+        # closed quoted values still stop at their closing quote on the same line
         self.assertEqual(redact_secrets_text(f'curl -u "a {tok}" https://example.invalid --fail'),
                          "curl -u <redacted> https://example.invalid --fail")
-        self.assertEqual(redact_secrets_text(f"deploy --token 'l1\n{tok}' next"), "deploy --token <redacted> next")
+        self.assertEqual(redact_secrets_text(f"deploy --token 'l1 {tok}' next"), "deploy --token <redacted> next")
+        # a quoted value never spans a line break: the quote opened on line 1 ends with line 1 (t0056)
+        self.assertEqual(redact_secrets_text("deploy --token 'l1\necho done"), "deploy --token <redacted>\necho done")
         # non-auth -u keeps its (unclosed) value
         self.assertEqual(redact_secrets_text('sort -u "abc'), 'sort -u "abc')
 
@@ -2337,6 +2340,92 @@ for line in sys.stdin:
                 asyncio.run(backend.evaluate("fast", evidence))
             self.assertNotIn(tok, bodies[-1], args)
             self.assertIn(marker, bodies[-1], args)
+        self.assertEqual(len(bodies), len(cases))
+
+
+    # ------------------------------------------------------------------ t0056 follow-up (t0053 finding)
+
+    def test_f15_f17_unclosed_quote_never_spans_line_break(self) -> None:
+        from hansa.auto_approve import ChallengeRegistry
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+        from hansa.auto_approve.evidence import (_CLI_AUTH_RE, _ENV_SECRET_RE, _FLAG_SECRET_RE, _SECRET_VALUE,
+                                                 redact_secrets_text)
+
+        # one shared value pattern; no quoted branch may match CR or LF
+        for rx in (_CLI_AUTH_RE, _ENV_SECRET_RE, _FLAG_SECRET_RE):
+            self.assertTrue(rx.pattern.endswith(_SECRET_VALUE), rx.pattern)
+        for q in ('"', "'"):
+            for nl in ("\n", "\r", "\r\n"):
+                self.assertIsNone(re.fullmatch(_SECRET_VALUE, f"{q}a{nl}b{q}"), (q, nl))
+
+        first, second = "CRED-LINE-ONE-0056", "CRED-LINE-TWO-0056"
+        normal = "hello quoted world"
+        # (line-1 template with an unclosed quote, line-2 credential template with a closed quote, visible marker)
+        kinds = [("curl -u {q}{v}", "curl -u {q}{v}{q} https://example.invalid", "curl -u"),
+                 ("export API_TOKEN={q}{v}", "export DB_PASSWORD={q}{v}{q}", "API_TOKEN="),
+                 ("deploy --password {q}{v}", "deploy --password {q}{v}{q} --verbose", "--password")]
+        cases: list[tuple[str, str, str]] = []  # (text, kind marker, expected visible line-2 text)
+        for q in ('"', "'"):
+            for nl in ("\n", "\r", "\r\n"):
+                for line1, line2, marker in kinds:
+                    head = line1.format(q=q, v=first)
+                    cases.append((head + nl + line2.format(q=q, v=second), marker, ""))
+                    tail = f"echo {q}{normal}{q} done"
+                    cases.append((head + nl + tail, marker, tail))
+        self.assertEqual(len(cases), 36)
+        for text, marker, tail in cases:
+            out = redact_secrets_text(text)
+            self.assertNotIn(first, out, repr(text))
+            self.assertNotIn(second, out, repr(text))
+            self.assertIn(marker, out, repr(text))
+            if tail:  # a following normal quoted line is left whole
+                self.assertIn(tail, out, repr(text))
+
+        # public challenge status (the coordinator status file serializes to_public_dict())
+        reg = ChallengeRegistry()
+        for n, (text, _marker, tail) in enumerate(cases):
+            ch = reg.register(tool_call_id=f"m{n}", fingerprint=f"fm{n}", session_id="s", role="coordinator",
+                              prefix_revision=0, mode_revision=0, tool_name="run_command",
+                              args={"CommandLine": text}, cwd=".", reason="denied", risk="high")
+            public = json.dumps(ch.to_public_dict())
+            self.assertNotIn(first, public, repr(text))
+            self.assertNotIn(second, public, repr(text))
+            if tail:
+                self.assertIn(normal, public, repr(text))
+
+        # HTTP classifier evidence, built the way the service builds it
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        for text, marker, tail in cases:
+            args = {"CommandLine": text}
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Fetch the status page")
+            tb.record_tool_start("h1", "run_command", dict(args))
+            evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
+                                             tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
+            self.assertIn(first, evidence)  # the fixture really carries it before redaction
+            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+                asyncio.run(backend.evaluate("fast", evidence))
+            self.assertNotIn(first, bodies[-1], repr(text))
+            self.assertNotIn(second, bodies[-1], repr(text))
+            self.assertIn(marker, bodies[-1], repr(text))
+            if tail:
+                self.assertIn(normal, bodies[-1], repr(text))
         self.assertEqual(len(bodies), len(cases))
 
 
