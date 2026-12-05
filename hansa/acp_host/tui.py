@@ -144,7 +144,7 @@ async def _handle_resume_command(host: AntigravityCoordinatorHost, arg: str, emi
             emit_fn("[resume] This desk has no earlier coordinator sessions.")
             return
         emit_fn(f"[resume] Coordinator sessions of this desk ({len(sessions)}, newest first) · /resume last · /resume <id-or-prefix>")
-        for s in sessions[:20]:
+        for s in sessions:
             emit_fn(_session_line(s))
         return
     emit_fn(f"[resume] Switching to {arg} …")
@@ -391,12 +391,33 @@ async def run_plain_cli(
             sys.stdout.write("\nyou> ")
             sys.stdout.flush()
 
+    async def _dispatch_slash(text: str) -> bool:
+        try:
+            return bool(await _handle_slash_command(host, text, write_line))
+        except Exception as exc:  # noqa: BLE001
+            write_line(f"[error] {exc}")
+            return False
+
     try:
         _print_prompt()
         while True:
-            if active_turn is None and queued_prompts:
+            # Drain what was queued during a turn: slash commands run as commands (never sent to the model
+            # as a prompt); the first plain prompt starts the next turn.
+            exit_requested = False
+            ran_command = False
+            while active_turn is None and queued_prompts:
                 next_p = queued_prompts.pop(0)
+                if next_p.startswith("/"):
+                    ran_command = True
+                    if await _dispatch_slash(next_p):
+                        exit_requested = True
+                        break
+                    continue
                 active_turn = asyncio.create_task(_run_turn(next_p))
+            if exit_requested:
+                break
+            if ran_command and active_turn is None:
+                _print_prompt()
             if active_turn is None and eof_seen:
                 break
 
@@ -444,11 +465,7 @@ async def run_plain_cli(
                     if active_turn is not None and cmd not in ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve", "/autoreview"):
                         queued_prompts.append(text)
                         continue
-                    try:
-                        should_exit = await _handle_slash_command(host, text, write_line)
-                    except Exception as exc:  # noqa: BLE001
-                        write_line(f"[error] {exc}")
-                        should_exit = False
+                    should_exit = await _dispatch_slash(text)
                     if should_exit:
                         break
                     _print_prompt()

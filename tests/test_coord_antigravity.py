@@ -526,11 +526,12 @@ class _FakeHostDriver:
         self.missing = set(missing)
         self.fail_resume_all = fail_resume_all
         self.calls: list = []
+        self.list_calls: list = []
         self.new_ids = iter(["77777777-0000-4000-8000-0000000000a1", "77777777-0000-4000-8000-0000000000a2",
                              "77777777-0000-4000-8000-0000000000a3"])
 
     async def list_sessions(self, cwd=None, *, archived="exclude", timeout=15.0):
-        self.calls.append(("list", archived))
+        self.list_calls.append((str(cwd), archived))
         return list(self.listed)
 
     async def new_session(self, **kw):
@@ -597,12 +598,18 @@ class AntigravityResumeTest(DeskCase):
 
         raw = [{"role": "user", "text": f"q{i}"} if i % 2 == 0 else {"role": "assistant", "text": f"a{i}"}
                for i in range(40)]
-        raw[10:10] = [{"role": "user", "text": "[hansa cache-keepalive] Reply \".\" only."},
-                      {"role": "assistant", "text": " . "}]
+        # host prompts inside the retained tail (the last 24 of the 45 entries): filtering must drop them
+        raw[34:34] = [{"role": "user", "text": "[hansa cache-keepalive] Reply \".\" only."},
+                      {"role": "assistant", "text": " . "},
+                      {"role": "user", "text": "[Memory Checkpoint | project=p | cwd=/d] Review ONLY what changed"},
+                      {"role": "assistant", "text": "已记录项目记忆"}]
         raw.append({"role": "assistant", "text": "x" * 9000})
+        self.assertLess(len(raw) - 34, sd.REPLAY_MAX_MESSAGES)
         out = sd._filter_replayed_messages(raw)
         self.assertEqual(len(out), sd.REPLAY_MAX_MESSAGES)
         self.assertFalse(any("cache-keepalive" in m["text"] or m["text"] == "." for m in out))
+        self.assertFalse(any("Memory Checkpoint" in m["text"] or m["text"] == "已记录项目记忆" for m in out))
+        self.assertEqual([m["text"] for m in out][-8:-5], ["a33", "q34", "a35"])
         self.assertLessEqual(len(out[-1]["text"]), sd.REPLAY_MAX_CHARS)
         self.assertTrue(out[-1]["text"].endswith("…"))
         # a real "." answer to the principal stays
@@ -979,6 +986,528 @@ class AntigravityResumeTest(DeskCase):
         self.assertIn("you> Plan the release", resumed)
         self.assertEqual(drv.session_id, SID_OLD)
         self.assertIn("/resume", run("/help"))
+
+
+def _tool(tc_id: str, status: str = "completed") -> list:
+    return [{"sessionUpdate": "tool_call", "toolCallId": tc_id, "title": "run_command",
+             "rawInput": {"CommandLine": "make"}, "status": "in_progress"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": tc_id, "status": status, "rawOutput": "ok"}]
+
+
+class _PagedConn(_FakeConn):
+    """session/list in two pages; page two fails, hangs, or answers."""
+
+    def __init__(self, driver, page2: str):
+        super().__init__(driver, [])
+        self.page2 = page2
+
+    async def list_sessions(self, **kw):
+        import asyncio
+
+        self.calls.append(("list", kw))
+        if not kw.get("cursor"):
+            return {"sessions": [{"sessionId": SID_OLD, "title": "one"}], "nextCursor": "p2"}
+        if self.page2 == "error":
+            raise RuntimeError("page two broke")
+        if self.page2 == "hang":
+            await asyncio.Event().wait()
+        return {"sessions": [{"sessionId": SID_MID, "archived": True}]}
+
+
+class AntigravityResumeFixesTest(DeskCase):
+    """Regressions for the defects verification t0017 found in the first round of session resume."""
+
+    _driver = AntigravityResumeTest._driver
+    _write_desk_sessions = AntigravityResumeTest._write_desk_sessions
+    _host = AntigravityResumeTest._host
+
+    def _replay(self, frames, **kw):
+        import asyncio
+
+        events: list = []
+        drv = self._driver(events)
+        drv._conn = _FakeConn(drv, frames)
+        res = asyncio.run(drv.resume_session(SID_OLD, **kw))
+        self.assertEqual(events, [])
+        return drv, res
+
+    # ------------------------------------------------------------------ driver: replay boundaries & transcript
+
+    def test_keepalive_after_a_tool_only_turn_stays_out_of_the_principal_request(self) -> None:
+        frames = [_chunk("user_message_chunk", "Run the build"), *_tool("tc-1"),
+                  _chunk("user_message_chunk", '[hansa cache-keepalive] Reply "." only.'),
+                  _chunk("agent_message_chunk", ".")]
+        drv, res = self._replay(frames)
+        self.assertEqual(res["replayed_messages"], [{"role": "user", "text": "Run the build"}])
+        self.assertEqual(drv.transcript.principal_requests, ["Run the build"])
+
+    def test_principal_request_after_a_tool_only_inbox_turn_is_kept(self) -> None:
+        frames = [_chunk("user_message_chunk", "[hansa] desk: t0001 done"), *_tool("tc-1"),
+                  _chunk("user_message_chunk", "Now release it"), _chunk("agent_message_chunk", "Releasing.")]
+        drv, res = self._replay(frames)
+        self.assertEqual([m["text"] for m in res["replayed_messages"]],
+                         ["[hansa] desk: t0001 done", "Now release it", "Releasing."])
+        self.assertEqual(drv.transcript.principal_requests, ["Now release it"])
+
+    def test_memory_checkpoint_is_not_a_principal_request(self) -> None:
+        from hansa.acp_host import session_driver as sd
+
+        frames = [_chunk("user_message_chunk", "Plan the release"), _chunk("agent_message_chunk", "Planned."),
+                  _chunk("user_message_chunk", "[Memory Checkpoint | project=demo | cwd=/d | conv=x] Review ONLY"),
+                  *_tool("mem-1"), _chunk("agent_message_chunk", "已记录项目记忆")]
+        drv, res = self._replay(frames)
+        self.assertEqual(drv.transcript.principal_requests, ["Plan the release"])
+        self.assertEqual([m["text"] for m in res["replayed_messages"]], ["Plan the release", "Planned."])
+        self.assertFalse(sd._is_principal_text("Stop hook blocked termination: save memory first"))
+
+    def test_principal_request_survives_ninety_inbox_turns(self) -> None:
+        from hansa.acp_host import session_driver as sd
+
+        frames = [_chunk("user_message_chunk", "Genuine request"), _chunk("agent_message_chunk", "On it.")]
+        for i in range(90):
+            frames += [_chunk("user_message_chunk", f"[hansa] desk: t{i:04d} done"),
+                       _chunk("agent_message_chunk", f"Noted {i}.")]
+        drv, res = self._replay(frames)
+        self.assertEqual(drv.transcript.principal_requests, ["Genuine request"])
+        self.assertEqual(len(res["replayed_messages"]), sd.REPLAY_MAX_MESSAGES)
+        self.assertEqual(res["replayed_messages"][-1]["text"], "Noted 89.")
+
+    def test_resume_forwards_cwd_and_dirs_and_resets_session_state(self) -> None:
+        import asyncio
+
+        events: list = []
+        drv = self._driver(events)
+        drv._transcript_home = self.tmp / "agy-home"
+        drv.is_stalled, drv.stall_elapsed_sec, drv.last_upstream_error = True, 42.0, "EOF"
+        drv._in_flight_tool_calls.add("stale")
+        conn = _FakeConn(drv, [{"sessionUpdate": "usage_update", "used": 9, "size": 2_000_000}])
+        drv._conn = conn
+        asyncio.run(drv.resume_session(SID_OLD, cwd=self.tmp / "deskroot", additional_directories=["/r1", "/r2"]))
+        load_kw = conn.calls[0][1]
+        self.assertEqual((load_kw["cwd"], load_kw["additional_directories"]), (str(self.tmp / "deskroot"), ["/r1", "/r2"]))
+        self.assertEqual((drv.context_used, drv.context_size), (9, 2_000_000))
+        self.assertEqual((drv.is_stalled, drv.stall_elapsed_sec, drv.last_upstream_error), (False, 0.0, ""))
+        self.assertEqual(drv._in_flight_tool_calls, set())
+        self.assertIn(SID_OLD, str(drv._error_tailer.path))
+
+    def test_list_sessions_page_two_failure_or_timeout_gives_nothing(self) -> None:
+        import asyncio
+
+        drv = self._driver([])
+        for page2 in ("error", "hang"):
+            drv._conn = _PagedConn(drv, page2)
+            self.assertEqual(asyncio.run(drv.list_sessions(cwd=self.tmp, timeout=0.3)), [], page2)
+        drv._conn = _PagedConn(drv, "ok")
+        got = asyncio.run(drv.list_sessions(cwd=self.tmp))
+        self.assertEqual([(s["session_id"], s["archived"], s["title"]) for s in got],
+                         [(SID_OLD, False, "one"), (SID_MID, True, "")])
+
+    # ------------------------------------------------------------------ runtime
+
+    def _host_with_services(self, drv, **kw):
+        from types import SimpleNamespace
+        from unittest import mock as _mock
+
+        host, events = self._host(drv, **kw)
+        host.helper_broker = SimpleNamespace(coordinator_model="old-model", active_runs={})
+        host.lifecycle = SimpleNamespace(context_used=0, tried_compact=True)
+        host.keepalive = SimpleNamespace(on_session_reset=_mock.Mock())
+        host.auto_approve = SimpleNamespace(bump_mode_revision=_mock.Mock())
+        return host, events
+
+    def test_live_resume_after_a_plain_start_keeps_the_sessions_own_model(self) -> None:
+        import asyncio
+
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_NEW, 300.0))
+        drv = _FakeHostDriver()
+        drv.session_id = SID_NEW
+        # what the CLI now gives a plain start: no override (the desk's model only as the host's default)
+        host, _ = self._host_with_services(drv, write_status_file=False)
+        self.assertFalse(host._explicit_model_override or host._explicit_effort_override)
+        res = asyncio.run(host.switch_session(SID_OLD))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(drv.calls[-1], ("resume", SID_OLD, "", "", True))
+        self.assertEqual((host.model, host.thought_level), ("gemini-4-hydrogen", "low"))
+        # services follow the switch
+        self.assertEqual(host.helper_broker.coordinator_model, "gemini-4-hydrogen")
+        self.assertEqual((host.lifecycle.context_used, host.lifecycle.tried_compact), (55_000, False))
+        host.keepalive.on_session_reset.assert_called_once()
+        host.auto_approve.bump_mode_revision.assert_called_once()
+        host._flush_memory_if_warranted.assert_awaited_once()
+        self.assertIn(("close", SID_NEW), drv.calls)
+        self.assertEqual(drv.list_calls[0], (str(self.desk.root), "include"))
+
+    def test_last_and_continue_skip_archived_sessions(self) -> None:
+        import asyncio
+
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_MID, 200.0), (SID_NEW, 300.0), (SID_ARCHIVED, 400.0))
+        listed = [{"session_id": SID_ARCHIVED, "title": "", "updated_at": "", "archived": True}]
+        drv = _FakeHostDriver(listed=listed)
+        drv.session_id = SID_NEW
+        host, _ = self._host(drv, write_status_file=False)
+        res = asyncio.run(host.switch_session("prev"))
+        self.assertEqual(res.get("session_id"), SID_MID, res)
+        self.assertEqual(asyncio.run(host._resolve_switch_target("33333333"))[0], "")  # archived: no prefix match
+
+        # (the switch above refreshed SID_MID's time: write the ledger again)
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_MID, 200.0), (SID_NEW, 300.0), (SID_ARCHIVED, 400.0))
+        drv2 = _FakeHostDriver(listed=listed)
+        host2, _ = self._host(drv2, continue_last=True, write_status_file=False)
+        asyncio.run(host2._open_coordinator_session())
+        self.assertEqual(drv2.calls[0][:2], ("resume", SID_NEW))
+
+    def test_prefix_needs_six_characters_and_full_ids_reach_the_agent(self) -> None:
+        import asyncio
+
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_NEW, 300.0))
+        drv = _FakeHostDriver(missing={SID_MISSING})
+        drv.session_id = SID_OLD
+        host, _ = self._host(drv, write_status_file=False)
+        r = asyncio.run(host.switch_session(SID_NEW[:5]))
+        self.assertFalse(r["ok"])
+        self.assertEqual(drv.calls, [])
+        # an explicit full id this desk never recorded is asked of agy, which says it does not have it
+        r = asyncio.run(host.switch_session(SID_MISSING))
+        self.assertFalse(r["ok"])
+        self.assertIn("-32002", r["error"])
+        self.assertIn(("resume", SID_MISSING, "", "", True), drv.calls)
+        r = asyncio.run(host.switch_session(SID_NEW[:6]))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(drv.session_id, SID_NEW)
+
+    def test_failed_switch_fresh_fallback_clears_recap_and_total_failure_is_reported(self) -> None:
+        import asyncio
+
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_NEW, 300.0))
+        drv = _FakeHostDriver(fail_resume_all=True)
+        drv.session_id = SID_NEW
+        host, events = self._host(drv, write_status_file=False)
+        host.replayed_history = [{"role": "user", "text": "stale recap"}]
+        r = asyncio.run(host.switch_session(SID_OLD))
+        self.assertFalse(r["ok"])
+        self.assertIn("opened a new session", r["error"])
+        self.assertEqual(host.replayed_history, [])
+        self.assertTrue(drv.session_id.startswith("77777777"))
+
+        async def broken_new(**kw):
+            raise RuntimeError("agy is gone")
+
+        drv.new_session = broken_new
+        r = asyncio.run(host.switch_session(SID_OLD))
+        self.assertFalse(r["ok"])
+        self.assertIn("no coordinator session is open", r["error"])
+        self.assertTrue(any(e.get("level") == "error" for e in events if e.get("type") == "system_log"))
+
+    def test_cancelled_switch_restores_the_previous_session(self) -> None:
+        import asyncio
+
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_NEW, 300.0))
+        drv = _FakeHostDriver()
+        drv.session_id = SID_NEW
+        host, _ = self._host(drv, write_status_file=False)
+        real_resume = drv.resume_session
+
+        async def run():
+            started = asyncio.Event()
+
+            async def resume(session_id, **kw):
+                if session_id == SID_OLD:
+                    started.set()
+                    await asyncio.Event().wait()  # agy never answers: the caller gives up
+                return await real_resume(session_id, **kw)
+
+            drv.resume_session = resume
+            task = asyncio.create_task(host.switch_session(SID_OLD))
+            await asyncio.wait_for(started.wait(), timeout=10)
+            self.assertEqual(drv.session_id, "")  # the old session is closed at this point
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(run())
+        self.assertEqual(drv.session_id, SID_NEW)
+        self.assertEqual(drv.calls[-1], ("resume", SID_NEW, "", "", False))
+        self.assertFalse(host._turn_lock.locked())
+
+    def test_disabled_status_file_leaves_the_restart_record_alone(self) -> None:
+        import asyncio
+
+        from hansa import up
+        from hansa.acp_host import runtime
+
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_NEW, 300.0))
+        self.assertEqual(up.record_coordinator(self.desk, "", [], coordinator_kind="antigravity"), "")
+        drv = _FakeHostDriver()
+        drv.session_id = SID_NEW
+        host, _ = self._host(drv, write_status_file=False)
+        self.assertTrue(asyncio.run(host.switch_session(SID_OLD))["ok"])
+        self.assertIsNone(up.read_coordinator(self.desk)["conversation"])
+        self.assertFalse((self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE).exists())
+        recs = json.loads((self.desk.state_dir / runtime.ANTIGRAVITY_SESSIONS_FILE).read_text(encoding="utf-8"))
+        old = next(x for x in recs if x["id"] == SID_OLD)
+        self.assertGreater(old["at"], 100.0)  # refreshed in place
+        self.assertEqual(old["model"], "gemini-4-hydrogen")
+
+    # ------------------------------------------------------------------ up.py
+
+    def test_up_guards_legacy_continue_and_fallback_report(self) -> None:
+        from hansa import up
+        from hansa.desk import write_json
+
+        self.assertEqual(up.record_coordinator(self.desk, "", ["--plain"]), "")  # a Claude Code coordinator
+        up.record_antigravity_conversation(self.desk, os.getpid(), SID_OLD)
+        self.assertNotEqual((up.read_coordinator(self.desk).get("conversation") or {}).get("id"), SID_OLD)
+        rec = up.read_coordinator(self.desk)
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {**rec, "kind": "notify", "coordinator_kind": "antigravity"})
+        up.record_antigravity_conversation(self.desk, os.getpid(), SID_OLD)
+        self.assertNotEqual((up.read_coordinator(self.desk).get("conversation") or {}).get("id"), SID_OLD)
+
+        # an Antigravity record from before conversations were recorded: --continue
+        self.assertEqual(up.record_coordinator(self.desk, "", ["--plain"], coordinator_kind="antigravity"), "")
+        legacy = {k: v for k, v in up.read_coordinator(self.desk).items() if k != "conversation"}
+        plan = up.restart_plan(self.desk, legacy)
+        self.assertEqual(plan["conversation"], {"how": "continue"})
+        self.assertEqual(plan["cmd"][-2:], ["--plain", "--continue"])
+
+        # hansa up planned to resume SID_OLD; the started coordinator recorded a new session instead
+        plan = up.restart_plan(self.desk, {**legacy, "conversation": {"id": SID_OLD, "transcript": ""}})
+        self.assertEqual(plan["conversation"], {"how": "resume", "id": SID_OLD})
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {**legacy, "conversation": {"id": SID_OLD, "transcript": ""}})
+        self.assertIn(f"resumed the coordinator's own, session id {SID_OLD}", up.started_conversation_line(self.desk, plan))
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {**legacy, "conversation": {"id": SID_NEW, "transcript": ""}})
+        line = up.started_conversation_line(self.desk, plan)
+        self.assertIn(SID_NEW, line)
+        self.assertIn(f"{SID_OLD} could not be resumed", line)
+        self.assertNotIn("resumed the coordinator's own", line)
+
+    # ------------------------------------------------------------------ cli.py
+
+    def _configure_ag(self) -> None:
+        s = self.desk.settings()
+        ag_bin = self.tmp / "tools" / "agy"
+        ag_bin.parent.mkdir(parents=True, exist_ok=True)
+        ag_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ag_bin.chmod(0o755)
+        (self.tmp / "ag-home").mkdir(exist_ok=True)
+        s["providers"]["ag"] = {"kind": "antigravity", "model": "gemini-4-neon", "effort": "",
+                                "antigravity_path": str(ag_bin), "antigravity_home": str(self.tmp / "ag-home")}
+        s["coordinator"] = {"provider": "ag", "model": "gemini-4-neon", "effort": "high"}
+        self.assertEqual(self.desk.save_settings(s), [])
+
+    def test_public_coordinator_help_on_an_antigravity_desk(self) -> None:
+        import subprocess
+
+        env = {k: v for k, v in os.environ.items() if k != "HANSA_DESK"}
+        cmd = [str(REPO_ROOT / "bin" / "hansa"), "--desk", str(self.desk.root), "coordinator", "--help"]
+        before = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertNotIn("SESSION_ID", before.stdout)  # a Claude Code coordinator: hansa's argparse help
+        self._configure_ag()
+        after = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertIn("[-c | -r SESSION_ID]", after.stdout)
+        self.assertIn("Antigravity", after.stdout)
+
+    def test_cli_forwards_only_explicit_model_and_resume_words(self) -> None:
+        from hansa import cli, up
+        from hansa.acp_host import runtime, tui
+
+        self._configure_ag()
+        calls: list = []
+
+        def fake_launch(desk, **kw):
+            calls.append(("tui", kw))
+            return 0
+
+        async def fake_one_off(desk, prompt, **kw):
+            calls.append(("one-off", prompt, kw))
+            return 0
+
+        with mock.patch.object(tui, "launch_tui", fake_launch), mock.patch.object(runtime, "run_one_off", fake_one_off):
+            for argv in (["--plain"], ["--plain", "-r", SID_OLD], ["--model", "gemini-4-hydrogen", "-c"],
+                         ["-p", "hi", "--resume", SID_OLD]):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main(["--desk", str(self.desk.root), "coordinator", *argv])
+                self.assertEqual(ctx.exception.code, 0, argv)
+        tui_kw = [c[1] for c in calls if c[0] == "tui"]
+        self.assertEqual([(k["model"], k["effort"], k["resume_session_id"], k["continue_last"]) for k in tui_kw],
+                         [("", "", "", False), ("", "", SID_OLD, False), ("gemini-4-hydrogen", "", "", True)])
+        one_off = [c for c in calls if c[0] == "one-off"]
+        self.assertEqual(one_off[0][1], "hi")
+        self.assertEqual((one_off[0][2]["model"], one_off[0][2]["resume_session_id"]), ("", SID_OLD))
+        # the last interactive start was recorded without its resume words
+        rec = up.read_coordinator(self.desk)
+        self.assertEqual(rec["words"], ["--model", "gemini-4-hydrogen"])
+        self.assertNotIn("--continue", rec["words"])
+
+    # ------------------------------------------------------------------ tui.py
+
+    def test_resume_lists_every_session(self) -> None:
+        import asyncio
+
+        from hansa.acp_host import tui
+
+        ids = [f"{i:08x}-0000-4000-8000-000000000000" for i in range(23)]
+        self._write_desk_sessions(*[(sid, 100.0 + i) for i, sid in enumerate(ids)])
+        host, _ = self._host(_FakeHostDriver(), write_status_file=False)
+        out: list = []
+        asyncio.run(tui._handle_slash_command(host, "/resume", out.append))
+        self.assertIn("(23, newest first)", out[0])
+        self.assertEqual(sum(1 for line in out[1:] if line.strip().split(" ")[0] in ids), 23)
+
+    def test_plain_cli_runs_a_slash_command_queued_during_a_turn(self) -> None:
+        import asyncio
+        import contextlib
+        import io
+
+        from hansa.acp_host import tui
+
+        events = {"gets": 0}
+
+        class CountingQueue(asyncio.Queue):
+            async def get(self):
+                events["gets"] += 1
+                return await super().get()
+
+        class FakeHost:
+            made: list = []
+
+            def __init__(self, desk, **kw):
+                self.kw = kw
+                self.prompts: list = []
+                self.switched: list = []
+                self.replayed_history = [{"role": "user", "text": "Earlier request"}]
+                FakeHost.made.append(self)
+
+            async def start(self):
+                return {"session_id": SID_OLD, "model": "gemini-4-neon"}
+
+            async def send_prompt(self, text, origin="principal"):
+                self.prompts.append(text)
+                # hold the turn until the CLI has read past "/resume …" (its 3rd queue read)
+                for _ in range(1000):
+                    if events["gets"] >= 3:
+                        break
+                    await asyncio.sleep(0.01)
+                return {"text": ""}
+
+            async def switch_session(self, target):
+                self.switched.append(target)
+                return {"ok": True, "session_id": target, "title": "", "replayed_count": 0, "replayed_messages": []}
+
+            async def close(self):
+                return None
+
+        lines = iter(["slow turn\n", f"/resume {SID_NEW}\n", ""])
+
+        class FakeStdin:
+            def readline(self):
+                return next(lines, "")
+
+        out = io.StringIO()
+        with mock.patch.object(tui, "AntigravityCoordinatorHost", FakeHost), \
+                mock.patch.object(asyncio, "Queue", CountingQueue), \
+                mock.patch("sys.stdin", FakeStdin()), contextlib.redirect_stdout(out):
+            code = asyncio.run(asyncio.wait_for(
+                tui.run_plain_cli(self.desk, resume_session_id=SID_OLD, continue_last=False), timeout=30))
+        self.assertEqual(code, 0)
+        host = FakeHost.made[0]
+        self.assertEqual(host.prompts, ["slow turn"])  # "/resume …" never went to the model
+        self.assertEqual(host.switched, [SID_NEW])
+        self.assertEqual((host.kw["resume_session_id"], host.kw["continue_last"]), (SID_OLD, False))
+        text = out.getvalue()
+        self.assertIn("you> Earlier request", text)  # startup recap
+        self.assertIn(f"Resumed session {SID_NEW}", text)
+
+    # ------------------------------------------------------------------ ui_bridge.py
+
+    def test_ui_bridge_init_sessions_list_and_status_after_resume(self) -> None:
+        import asyncio
+
+        from hansa.acp_host import ui_bridge
+
+        sent: list = []
+        state: dict = {}
+
+        class FakeBridge:
+            def __init__(self, path, *, on_client_message):
+                state["on_client"] = on_client_message
+
+            async def start(self):
+                return None
+
+            async def send(self, payload):
+                sent.append(payload)
+                if payload.get("type") == "shutdown":
+                    state["proc"].done.set()
+
+            async def close(self):
+                return None
+
+        class FakeProc:
+            def __init__(self):
+                self.done = asyncio.Event()
+                self.returncode = None
+
+            async def wait(self):
+                await self.done.wait()
+                self.returncode = 0
+                return 0
+
+        async def fake_exec(*args, **kw):
+            state["proc"] = FakeProc()
+            return state["proc"]
+
+        class FakeHost:
+            def __init__(self, desk, **kw):
+                state["host_kw"] = kw
+                state["on_event"] = kw["on_event"]
+                self.replayed_history = [{"role": "user", "text": "Plan the release"}]
+
+            async def start(self):
+                return {"session_id": SID_OLD}
+
+            def status_snapshot(self):
+                return {"session_id": SID_OLD}
+
+            def available_models(self):
+                return []
+
+            def available_efforts(self):
+                return []
+
+            async def list_resumable_sessions(self):
+                return [{"session_id": SID_OLD, "current": True}]
+
+            async def close(self):
+                return None
+
+        async def wait_for(pred):
+            for _ in range(1000):
+                if pred():
+                    return
+                await asyncio.sleep(0.01)
+            self.fail(f"timed out; sent {sent}")
+
+        async def run():
+            task = asyncio.create_task(ui_bridge._run_pi_tui_async(self.desk, resume_session_id=SID_OLD,
+                                                                   continue_last=False))
+            await wait_for(lambda: any(p.get("type") == "init" for p in sent))
+            init = next(p for p in sent if p.get("type") == "init")
+            self.assertEqual(init["replayed_messages"], [{"role": "user", "text": "Plan the release"}])
+            self.assertEqual(state["host_kw"]["resume_session_id"], SID_OLD)
+            await state["on_client"]({"type": "list_sessions"})
+            self.assertEqual(sent[-1], {"type": "sessions_list", "sessions": [{"session_id": SID_OLD, "current": True}]})
+            await state["on_event"]({"type": "session_resumed", "session_id": SID_NEW, "title": "", "replayed_messages": []})
+            self.assertEqual([p["type"] for p in sent[-2:]], ["session_resumed", "status"])
+            await state["on_client"]({"type": "quit"})
+            return await asyncio.wait_for(task, timeout=20)
+
+        with mock.patch.object(ui_bridge, "UIBridgeServer", FakeBridge), \
+                mock.patch.object(ui_bridge, "AntigravityCoordinatorHost", FakeHost), \
+                mock.patch.object(ui_bridge.shutil, "which", lambda name: "/usr/bin/node"), \
+                mock.patch.object(ui_bridge.asyncio, "create_subprocess_exec", fake_exec):
+            self.assertEqual(asyncio.run(run()), 0)
 
 
 if __name__ == "__main__":

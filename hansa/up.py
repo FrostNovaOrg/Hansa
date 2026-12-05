@@ -883,6 +883,23 @@ def conversation_line(plan: dict) -> str:
     return "conversation: a new one"
 
 
+def started_conversation_line(desk: Desk, plan: dict) -> str:
+    """conversation_line, for a coordinator hansa up just started, by what its start record says now: an
+    Antigravity coordinator records the session agy acp actually opened, which is a new one when the planned one
+    could not be resumed (agy no longer has it)."""
+    conv = plan.get("conversation") or {}
+    if plan.get("coordinator_kind") == "antigravity" and conv.get("how") in ("resume", "continue"):
+        cur = read_coordinator(desk).get("conversation")
+        got = cur.get("id") if isinstance(cur, dict) else None
+        if isinstance(got, str) and got and got != conv.get("id"):
+            if conv["how"] == "resume":
+                return (f"conversation: a new one, session id {got}: the coordinator's conversation {conv['id']} "
+                        "could not be resumed")
+            return (f"conversation: session id {got} (--continue: this desk's latest coordinator session, or a new "
+                    "one when that could not be resumed)")
+    return conversation_line(plan)
+
+
 def prints(words: list) -> bool:
     """Whether these words start claude with --print: a run that ends, not an interactive session."""
     return any(x in PRINTS for x in words[:words.index("--") if "--" in words else len(words)])
@@ -1829,7 +1846,7 @@ def coordinator_up(desk: Desk) -> bool:
         while not pane_ended(prefix, pane, env):
             if time.monotonic() >= end:
                 print(f"coordinator started in tmux, in {plan['folder']}: {shlex.join(plan['hand'])}")
-                print(conversation_line(plan))
+                print(started_conversation_line(desk, plan))
                 print("attach: " + attach_command(tmux, server, session, env))
                 return True
             time.sleep(0.25)

@@ -68,6 +68,11 @@ REPLAY_MAX_CHARS = 4000
 # Host-originated prompts that are not the principal's words (filtered from replay & transcript).
 KEEPALIVE_MARKER = "[hansa cache-keepalive]"
 HANSA_SYSTEM_PREFIX = "[hansa]"
+# project-memory's checkpoint prompt (project_memory.prompts) and agy's stop-hook continuation: host-made
+MEMORY_CHECKPOINT_PREFIXES = ("[Memory Checkpoint |", "Stop hook blocked termination:")
+MEMORY_CHECKPOINT_MARK = "[Memory Checkpoint | project="
+# the brief confirmation a checkpoint asks for ("已记录项目记忆" / "无新增记忆"): dropped from the recap with it
+MEMORY_ACK_MAX_CHARS = 200
 # JSON-RPC codes agy acp answers session/load & session/resume with.
 METHOD_NOT_FOUND = -32601
 SESSION_NOT_FOUND = -32002
@@ -80,21 +85,30 @@ def _clip(text: str, limit: int = REPLAY_MAX_CHARS) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
+def _is_memory_checkpoint(text: str) -> bool:
+    t = (text or "").strip()
+    return t.startswith(MEMORY_CHECKPOINT_PREFIXES) or MEMORY_CHECKPOINT_MARK in t
+
+
 def _filter_replayed_messages(raw: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Drop keepalive pings (and their '.' reply), keep the last REPLAY_MAX_MESSAGES, clip each body."""
+    """Drop keepalive pings (and their '.' reply) and project-memory checkpoints (and their brief confirmation),
+    keep the last REPLAY_MAX_MESSAGES, clip each body."""
     out: list[dict[str, str]] = []
-    skip_ack = False
+    skip_ack = ""  # "keepalive" | "memory" while the reply to a dropped host prompt may follow
     for msg in raw:
         role = msg.get("role")
         text = str(msg.get("text") or "").strip()
         if role == "user":
-            skip_ack = False
+            skip_ack = ""
             if text.startswith(KEEPALIVE_MARKER):
-                skip_ack = True
+                skip_ack = "keepalive"
+                continue
+            if _is_memory_checkpoint(text):
+                skip_ack = "memory"
                 continue
         elif role == "assistant" and skip_ack:
-            skip_ack = False
-            if text in (".", ""):
+            kind, skip_ack = skip_ack, ""
+            if text in (".", "") or (kind == "memory" and len(text) <= MEMORY_ACK_MAX_CHARS):
                 continue
         if not text:
             continue
@@ -103,9 +117,11 @@ def _filter_replayed_messages(raw: list[dict[str, str]]) -> list[dict[str, str]]
 
 
 def _is_principal_text(text: str) -> bool:
-    """A replayed user message the principal typed (not a keepalive ping, [hansa] post or /compact)."""
+    """A replayed user message the principal typed (not a keepalive ping, [hansa] post, memory checkpoint or
+    /compact)."""
     t = (text or "").strip()
-    return bool(t) and not t.startswith((KEEPALIVE_MARKER, HANSA_SYSTEM_PREFIX)) and t != "/compact"
+    return (bool(t) and not t.startswith((KEEPALIVE_MARKER, HANSA_SYSTEM_PREFIX)) and t != "/compact"
+            and not _is_memory_checkpoint(t))
 
 
 def _error_code(exc: BaseException) -> int | None:
@@ -555,6 +571,8 @@ class ACPProcessDriver:
         # session/load history replay: no live events, no watchdog/turn accounting while set.
         self._replaying_history: bool = False
         self._replay_raw: list[dict[str, str]] = []
+        # role of the message whose chunks are still arriving; "" once a turn boundary sealed it
+        self._replay_open_role: str = ""
         self._replay_updates: int = 0
         self._replay_transcript: TranscriptBuffer = TranscriptBuffer()
         self._replay_context_used: int | None = None
@@ -707,7 +725,7 @@ class ACPProcessDriver:
             for _ in range(20):  # bounded pagination
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    break
+                    return []  # out of time with pages left: no partial list
                 kwargs: dict[str, Any] = {"cwd": str(cwd) if cwd is not None else None, "archived": archived or None}
                 if cursor:
                     kwargs["cursor"] = cursor
@@ -729,12 +747,12 @@ class ACPProcessDriver:
                     )
                 cursor = str(dumped.get("nextCursor") or "") or None
                 if not cursor:
-                    break
+                    return out
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - -32601 unsupported, RequestError, timeout: enrichment only
-            return out
-        return out
+        except Exception:  # noqa: BLE001 - -32601 unsupported, RequestError, timeout on any page: enrichment only
+            return []
+        return []  # still more pages after the bound: no partial list
 
     async def resume_session(
         self,
@@ -775,6 +793,7 @@ class ACPProcessDriver:
         context_before = self.context_used
         if replay_history:
             self._replay_raw = []
+            self._replay_open_role = ""
             self._replay_updates = 0
             self._replay_transcript = replay_transcript
             self._replay_context_used = None
@@ -789,11 +808,8 @@ class ACPProcessDriver:
                 await self._settle_replay()
             finally:
                 self._replaying_history = False
+                self._seal_replay_message()
             replayed = _filter_replayed_messages(self._replay_raw)
-            for msg in self._replay_raw:
-                text = str(msg.get("text") or "").strip()
-                if msg.get("role") == "user" and _is_principal_text(text):
-                    replay_transcript.record_principal_request(text)
             ctx = self._replay_context_used
             self._replay_raw = []
         else:
@@ -828,6 +844,15 @@ class ACPProcessDriver:
                 return
             seen = self._replay_updates
 
+    def _seal_replay_message(self) -> None:
+        """Close the replayed message still receiving chunks; a closed principal request enters the transcript
+        right away, so it survives however much history follows (the recap buffer only keeps a tail)."""
+        role, self._replay_open_role = self._replay_open_role, ""
+        if role == "user" and self._replay_raw:
+            text = str(self._replay_raw[-1].get("text") or "").strip()
+            if _is_principal_text(text):
+                self._replay_transcript.record_principal_request(text)
+
     def _handle_replay_update(self, dumped: dict[str, Any], kind: str, update: Any) -> None:
         """One session/load history frame: recap + transcript only, never a live event."""
         self._replay_updates += 1
@@ -841,9 +866,11 @@ class ACPProcessDriver:
             txt = str(content.get("text") or "") if isinstance(content, dict) else ""
             if not txt:
                 return
-            if self._replay_raw and self._replay_raw[-1]["role"] == role:
+            if self._replay_open_role == role and self._replay_raw:
                 self._replay_raw[-1]["text"] += txt
             else:
+                self._seal_replay_message()
+                self._replay_open_role = role
                 self._replay_raw.append({"role": role, "text": txt})
                 # bounded memory: keep a generous tail; the recap keeps the last REPLAY_MAX_MESSAGES
                 if len(self._replay_raw) > 4 * REPLAY_MAX_MESSAGES + 64:
@@ -851,6 +878,10 @@ class ACPProcessDriver:
             if len(self._replay_raw[-1]["text"]) > 4 * REPLAY_MAX_CHARS:
                 self._replay_raw[-1]["text"] = self._replay_raw[-1]["text"][: 4 * REPLAY_MAX_CHARS]
             return
+        if kind in ("tool_call", "tool_call_update", "agent_thought_chunk", "usage_update") or isinstance(
+            update, (ToolCallStart, ToolCallProgress, AgentThoughtChunk, UsageUpdate)
+        ):
+            self._seal_replay_message()  # a turn boundary: the next text chunk starts a new message
         tb: TranscriptBuffer = self._replay_transcript
         if kind == "tool_call" or isinstance(update, ToolCallStart):
             args = dumped.get("rawInput") or dumped.get("args") or {}

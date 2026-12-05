@@ -889,8 +889,12 @@ class AntigravityCoordinatorHost:
         self.replayed_history = []
         target = self.resume_session_id
         if not target and self.continue_last:
-            latest = self._desk_coordinator_sessions()
-            target = latest[0]["id"] if latest else ""
+            # the same sessions /resume lists (archived ones left out), newest first
+            try:
+                latest = await self.list_resumable_sessions()
+            except Exception:  # noqa: BLE001
+                latest = []
+            target = latest[0]["session_id"] if latest else ""
             if not target:
                 await self._emit({"type": "system_log", "level": "warn",
                                   "text": "hansa: --continue: this desk has no earlier coordinator session; starting a new one"})
@@ -922,14 +926,14 @@ class AntigravityCoordinatorHost:
         self._sync_effective_model()
         self._record_antigravity_session(self.driver.session_id)
 
-    def _resolve_switch_target(self, target: str) -> tuple[str, str, list[str]]:
+    async def _resolve_switch_target(self, target: str) -> tuple[str, str, list[str]]:
         """(session id, error, candidates) for /resume TARGET: last|prev, an exact id or unique prefix (>= 6 chars)
-        among this desk's coordinator sessions, or a full conversation id."""
+        among the sessions /resume lists (this desk's, archived ones left out), or a full conversation id."""
         t = (target or "").strip()
         current = self.driver.session_id if self.driver is not None else ""
-        mine = [r["id"] for r in self._desk_coordinator_sessions()]
         if not t:
             return "", "no session given", []
+        mine = [r["session_id"] for r in await self.list_resumable_sessions()]
         if t.lower() in ("last", "prev", "previous"):
             others = [sid for sid in mine if sid != current]
             return (others[0], "", []) if others else ("", "this desk has no earlier coordinator session", [])
@@ -953,7 +957,7 @@ class AntigravityCoordinatorHost:
         if self.driver is None:
             return {"ok": False, "error": "coordinator session not running"}
         async with self._turn_lock:
-            sid, err, candidates = self._resolve_switch_target(target)
+            sid, err, candidates = await self._resolve_switch_target(target)
             if err:
                 return {"ok": False, "error": err, **({"candidates": candidates} if candidates else {})}
             prev_sid = self.driver.session_id
@@ -964,14 +968,15 @@ class AntigravityCoordinatorHost:
                 await self._flush_memory_if_warranted()
             except Exception as exc:  # noqa: BLE001
                 await self._emit({"type": "system_log", "text": f"hansa: pre-resume memory flush skipped ({exc})"})
-            await self.driver.close_session()
             try:
+                await self.driver.close_session()
                 res = await self._resume_driver_session(sid)
             except asyncio.CancelledError:
+                await self._recover_from_cancelled_switch(sid, prev_sid, prev_transcript, prev_ctx)
                 raise
             except Exception as exc:  # noqa: BLE001
                 error = f"could not resume session {sid} ({_describe_error(exc)})"
-                restored = await self._restore_after_failed_switch(prev_sid, prev_transcript, prev_ctx)
+                _, restored = await self._restore_after_failed_switch(prev_sid, prev_transcript, prev_ctx)
                 self._write_status_file()
                 return {"ok": False, "error": f"{error}; {restored}"}
             self.replayed_history = list(res.get("replayed_messages") or [])
@@ -989,7 +994,27 @@ class AntigravityCoordinatorHost:
             return {"ok": True, "session_id": sid, "title": title, "replayed_count": len(replayed),
                     "replayed_messages": replayed}
 
-    async def _restore_after_failed_switch(self, prev_sid: str, transcript: Any, context_used: int) -> str:
+    async def _recover_from_cancelled_switch(self, target: str, prev_sid: str, transcript: Any, context_used: int) -> None:
+        """A /resume cancelled after the old session closed: never leave the host without a session."""
+        drv = self.driver
+        if drv is None:
+            return
+        if drv.session_id:
+            if drv.session_id == target:  # the target was already reattached: keep it, recorded
+                self.replayed_history = []
+                self._after_session_change(context_used=drv.context_used)
+                self._record_antigravity_session(target)
+                self._write_status_file()
+            return
+        task = asyncio.ensure_future(self._restore_after_failed_switch(prev_sid, transcript, context_used))
+        try:
+            await asyncio.shield(task)
+        except BaseException:  # noqa: BLE001 - the cancellation is re-raised by the caller
+            pass
+        self._write_status_file()
+
+    async def _restore_after_failed_switch(self, prev_sid: str, transcript: Any, context_used: int) -> tuple[bool, str]:
+        """Reopen the previous session (no replay), else a fresh one. (a session is open, what happened)."""
         assert self.driver is not None
         if prev_sid:
             try:
@@ -997,16 +1022,25 @@ class AntigravityCoordinatorHost:
                 self.driver.transcript = transcript
                 self.driver.context_used = context_used
                 self._after_session_change(context_used=context_used)
-                return f"kept session {prev_sid}"
+                return True, f"kept session {prev_sid}"
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
                 pass
-        await self.driver.new_session(model=self.model, thought_level=self.thought_level, **self._session_kwargs())
+        self.replayed_history = []  # the earlier recap is not this session's
+        try:
+            await self.driver.new_session(model=self.model, thought_level=self.thought_level, **self._session_kwargs())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            message = (f"neither the previous session nor a new one could be opened ({_describe_error(exc)}); "
+                       "no coordinator session is open: use /clear or restart hansa coordinator")
+            await self._emit({"type": "system_log", "level": "error", "text": f"hansa: {message}"})
+            return False, message
         self._sync_effective_model()
         self._after_session_change(context_used=0)
         self._record_antigravity_session(self.driver.session_id)
-        return f"the previous session could not be restored; opened a new session {self.driver.session_id}"
+        return True, f"the previous session could not be restored; opened a new session {self.driver.session_id}"
 
     def _after_session_change(self, *, context_used: int) -> None:
         if self.lifecycle is not None:
