@@ -15,6 +15,7 @@ installed or `--plain` is requested.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import os
 import sys
@@ -317,6 +318,19 @@ def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | Non
     try:
         fd = stream.fileno()
         pending = bytearray()
+        # the stream's own text encoding and error handling (a Latin-1 terminal stays Latin-1), else UTF-8
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        errors = getattr(stream, "errors", None) or "replace"
+        if errors == "strict":
+            errors = "replace"  # one undecodable byte never stops the reader
+        try:
+            codecs.lookup(encoding)
+            codecs.lookup_error(errors)
+        except LookupError:
+            encoding, errors = "utf-8", "replace"
+
+        def decode(raw: bytes) -> str:
+            return codecs.getincrementaldecoder(encoding)(errors).decode(raw, final=True)
 
         def on_readable() -> None:
             try:
@@ -331,7 +345,7 @@ def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | Non
                 except Exception:  # noqa: BLE001
                     pass
                 if pending:
-                    deliver(pending.decode("utf-8", errors="replace"))
+                    deliver(decode(bytes(pending)))
                     pending.clear()
                 deliver(None)
                 return
@@ -342,7 +356,7 @@ def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | Non
                     break
                 line = bytes(pending[: nl + 1])
                 del pending[: nl + 1]
-                deliver(line.decode("utf-8", errors="replace"))
+                deliver(decode(line))
 
         loop.add_reader(fd, on_readable)
 

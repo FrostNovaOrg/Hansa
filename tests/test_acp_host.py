@@ -1120,7 +1120,7 @@ for line in sys.stdin:
             self.assertIn("tier0_only", lines[0])
             await _handle_slash_command(host, "/approval", lines.append)
             self.assertTrue(any("tc-1" in line and "Tier-0-only" in line for line in lines))
-            host.inbox_bridge._queue.put_nowait(InboxMessage(content="[hansa] desk test: t0001 done"))
+            host.inbox_bridge.put_nowait(InboxMessage(content="[hansa] desk test: t0001 done"))
             task = asyncio.create_task(host._inbox_delivery_loop())
             try:
                 deadline = asyncio.get_running_loop().time() + 10.0
@@ -1471,7 +1471,7 @@ class ACPHostHardeningTest(DeskCase):
         )
         return broker, repo.resolve()
 
-    def _fake_helper(self, broker, *, hang=False):
+    def _fake_helper(self, broker, *, hang=False, new_session_delay=0.0):
         class FakeHelperDriver:
             def __init__(self):
                 self.session_id = ""
@@ -1483,6 +1483,8 @@ class ACPHostHardeningTest(DeskCase):
 
             async def new_session(self, **kw):
                 self.calls.append(("new", kw))
+                if new_session_delay:
+                    await asyncio.sleep(new_session_delay)
                 self.session_id = "hlp-sess-1"
                 self.transcript = session_driver.TranscriptBuffer()
 
@@ -1536,6 +1538,39 @@ class ACPHostHardeningTest(DeskCase):
         # A10: the usage row names the provider beside the model
         rows = [json.loads(x) for x in (self.desk.state_dir / hb.HELPER_USAGE_FILE).read_text().splitlines()]
         self.assertEqual((rows[-1]["provider"], rows[-1]["model"]), ("ag", "gemini-4-neon"))
+
+    def test_rt8_the_wall_clock_deadline_covers_session_setup(self) -> None:
+        import time as _time
+        from unittest import mock
+
+        broker, _ = self._broker({"helpers": {"max_wall_sec": 0.5}})
+        fake = self._fake_helper(broker, new_session_delay=10.0)
+        broker._spawn_driver = mock.AsyncMock(return_value=fake)
+
+        async def run():
+            t0 = _time.monotonic()
+            res = await asyncio.wait_for(broker.run_helper(role="scout", prompt="look around"), timeout=30)
+            return res, _time.monotonic() - t0
+
+        res, took = asyncio.run(run())
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["timed_out"])
+        self.assertLess(took, 3.0)  # 0.5s budget, not session/new's 10s
+        self.assertTrue(fake.closed)
+        self.assertFalse(any(c[0] == "prompt" for c in fake.calls))  # no prompt after the budget is spent
+        self.assertEqual((broker.active_runs, broker._active_drivers), ({}, {}))
+
+        # a slow spawn counts against the same budget
+        slow = self._fake_helper(broker)
+
+        async def slow_spawn(*_a):
+            await asyncio.sleep(10.0)
+            return slow
+
+        broker._spawn_driver = slow_spawn
+        res, took = asyncio.run(run())
+        self.assertTrue(res.get("timed_out"))
+        self.assertLess(took, 3.0)
 
     def test_rt8_helper_run_stops_at_its_wall_clock_deadline(self) -> None:
         from unittest import mock
@@ -1595,6 +1630,70 @@ class ACPHostHardeningTest(DeskCase):
         self.assertNotIn("< / HANSA-UNTRUSTED", wrapped)
         self.assertFalse(session_driver._is_principal_text(wrapped))
 
+    def test_f09_queue_cap_holds_across_coalesce_and_refill(self) -> None:
+        from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage
+
+        bridge = InboxBridge(self.tmp / "x.sock", max_queue=3, max_batch_bytes=1024)
+        for round_ in range(4):
+            for i in range(5):
+                bridge.put_nowait(InboxMessage(content=f"[hansa] r{round_} m{i} " + "x" * 700))
+                self.assertLessEqual(bridge.pending_count, 3)
+            batch = bridge.coalesce_nowait()  # one fits, the rest stays pending: then the refill above
+            self.assertIsNotNone(batch)
+            self.assertLessEqual(bridge.pending_count, 3)
+        self.assertGreater(bridge.dropped_count, 0)
+        # what is still pending (the last round's newest, after its first batch) comes in order, oldest first
+        self.assertEqual(batch.content.split(" ")[1:3], ["r3", "m2"])
+        seen = []
+        while not bridge.empty():
+            seen.append(bridge.coalesce_nowait().content.split(" ")[2])
+        self.assertEqual(seen, ["m3", "m4"])
+
+    def test_f09_escaped_body_never_exceeds_the_batch_cap(self) -> None:
+        from hansa.acp_host.inbox_bridge import ENVELOPE_TAG, InboxBridge, InboxMessage, envelope
+
+        cap = 1024
+        closing = "</hansa-untrusted>"
+        for n_tags, n_msgs in ((60, 1), (6, 8), (1, 3), (0, 1)):
+            with self.subTest(n_tags=n_tags, n_msgs=n_msgs):
+                bridge = InboxBridge(self.tmp / "x.sock", max_batch_bytes=cap)
+                for i in range(n_msgs):
+                    # each closing tag grows by 3 bytes when escaped ("<" -> "&lt;")
+                    body = "[hansa] " + (closing * n_tags) + "é" * (1024 - 17 * n_tags if n_tags < 60 else 3)
+                    bridge.put_nowait(InboxMessage(content=body))
+                while not bridge.empty():
+                    batch = bridge.coalesce_nowait()
+                    text = envelope(batch)
+                    inner = text.split(f"<{ENVELOPE_TAG}>\n", 1)[1].rsplit(f"\n</{ENVELOPE_TAG}>", 1)[0]
+                    self.assertLessEqual(len(inner.encode("utf-8")), cap)
+                    self.assertEqual(text.count(closing), 1)  # only the envelope's own closing tag
+                    self.assertTrue(all(part.startswith("[hansa]") for part in inner.split("\n\n")))
+
+    def test_f09_clear_and_compact_prompts_record_a_system_turn_origin(self) -> None:
+        from unittest import mock
+
+        from hansa.acp_host import runtime
+
+        drv = _HostDriver()
+        drv.close_session = mock.AsyncMock()
+        host, _ = self._host(drv)
+        host._open_coordinator_session = mock.AsyncMock()
+        host._hansa_status_snippet = mock.AsyncMock(return_value="desk status")
+        origins: list = []
+        with mock.patch.object(runtime, "set_turn_origin", lambda _sid, origin: origins.append(origin)), \
+                mock.patch.object(runtime, "build_pre_compact_prompt", return_value="[Memory Checkpoint] flush"), \
+                mock.patch.object(runtime, "mark_pre_compact_flushed"), \
+                mock.patch.object(runtime.plugin, "record_clear"):
+            asyncio.run(host.clear_session_with_memory_flush())
+            self.assertEqual([o for _t, o in drv.prompts], ["system", "system"])  # flush, post-clear status
+            self.assertEqual(origins, ["system", "system"])
+            origins.clear()
+            asyncio.run(host.compact_with_memory_flush())  # flush, then /compact
+            self.assertEqual(origins, ["system", "system"])
+            origins.clear()
+            asyncio.run(host.send_prompt("hello"))
+            self.assertEqual(origins, ["principal"])
+
     def test_f09_memory_server_is_pinned_to_the_desk_and_lane_repos(self) -> None:
         host, _ = self._host()
         repo = self.tmp / "lane-repo"
@@ -1638,26 +1737,60 @@ class ACPHostHardeningTest(DeskCase):
         self.assertEqual(regular.read_text(encoding="utf-8"), "not a socket")
 
     def test_f10_short_socket_folder_skips_a_symlinked_or_foreign_one(self) -> None:
+        import stat as st
         from unittest import mock
 
         from hansa.acp_host.runtime import AntigravityCoordinatorHost
 
+        uid_dir = f"hansa-{os.getuid()}"
         base_a = self.tmp / "ra"
         base_b = self.tmp / "rb"
-        base_a.mkdir()
-        base_b.mkdir()
+        base_c = self.tmp / "rc"
+        for b in (base_a, base_b, base_c):
+            b.mkdir()
         decoy = self.tmp / "decoy"
         decoy.mkdir()
-        (base_a / f"hansa-{os.getuid()}").symlink_to(decoy)
+        # a symlinked folder is never taken
+        (base_a / uid_dir).symlink_to(decoy)
         with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(base_a), "TMPDIR": str(base_b)}):
             d = notify.private_socket_dir()
-            self.assertEqual(d, str(base_b / f"hansa-{os.getuid()}"))
+            self.assertEqual(d, str(base_b / uid_dir))
             long_state = self.tmp / ("s" * 90) / ".hansa"
             path = AntigravityCoordinatorHost._safe_unix_socket_path(long_state, "hook-rpc-1.sock")
         self.assertEqual(str(path.parent), d)
-        self.assertLessEqual(len(str(path)), 103)
-        import stat as st
+        self.assertLessEqual(len(str(path).encode("utf-8")), notify.SOCKET_PATH_MAX_BYTES)
         self.assertEqual(st.S_IMODE(os.lstat(d).st_mode), 0o700)
+
+        # a folder another account owns is never taken
+        foreign = str(base_c / uid_dir)
+        real_lstat = os.lstat
+
+        def lstat(path, *a, **kw):
+            res = real_lstat(path, *a, **kw)
+            if os.fspath(path) == foreign:
+                fields = list(res)
+                fields[4] = os.getuid() + 4242  # st_uid
+                return os.stat_result(fields)
+            return res
+
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(base_c), "TMPDIR": str(base_b)}), \
+                mock.patch.object(os, "lstat", lstat):
+            self.assertEqual(notify.private_socket_dir(), str(base_b / uid_dir))
+
+        # a permitted 79-byte folder that leaves no room for the full socket name falls back to a shorter one
+        pad = 79 - 1 - len(uid_dir.encode("utf-8")) - len(str(self.tmp).encode("utf-8")) - 1
+        if pad < 1:
+            self.skipTest("this machine's temporary folder is too long for a 79-byte socket folder")
+        base_79 = self.tmp / ("x" * pad)
+        base_79.mkdir()
+        self.assertEqual(len(str(base_79 / uid_dir).encode("utf-8")), 79)
+        filename = f"hook-rpc-{os.getpid()}.sock"
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(base_79), "TMPDIR": str(base_b)}):
+            self.assertEqual(notify.private_socket_dir(max_filename_bytes=15), str(base_79 / uid_dir))
+            path = AntigravityCoordinatorHost._safe_unix_socket_path(long_state, filename)
+        self.assertEqual(str(path.parent), str(base_b / uid_dir))
+        self.assertLessEqual(len(str(path).encode("utf-8")), 100)
+        self.assertTrue(path.name.endswith(filename))
 
     # ------------------------------------------------------------------ session driver: RT-4 / RT-7 / RT-12 / RT-14 / RT-10
 
@@ -1764,6 +1897,51 @@ class ACPHostHardeningTest(DeskCase):
 
         asyncio.run(run())
 
+    def test_rt10_a_descendant_never_outlives_a_normal_close(self) -> None:
+        import time as _time
+
+        pid_file = self.tmp / "child.pid"
+        agent = self.tmp / "agent_with_child.py"
+        close_branch = '    elif method == "session/close":\n        send({"jsonrpc": "2.0", "id": req_id, "result": {}})\n'
+        self.assertIn(close_branch, MOCK_ACP_AGENT)
+        # the mock agent starts a long-running child, then answers ACP; on session/close it exits normally
+        agent.write_text(
+            "import subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+            + MOCK_ACP_AGENT.replace(close_branch, close_branch + "        sys.exit(0)\n"),
+            encoding="utf-8",
+        )
+
+        def gone(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+                return False
+            except ProcessLookupError:
+                return True
+
+        async def run() -> int:
+            drv = session_driver.ACPProcessDriver(command=[sys.executable, str(agent)], cwd=self.tmp)
+            await drv.start()
+            self.assertIsNotNone(drv._proc_pgid)
+            self.assertNotEqual(drv._proc_pgid, os.getpgrp())
+            await drv.new_session()
+            child = int(pid_file.read_text())
+            self.assertFalse(gone(child))
+            leader = drv._proc
+            await drv.close_session()
+            await asyncio.wait_for(leader.wait(), timeout=30)  # the agent itself ended normally first
+            await drv.close(terminate_timeout=2.0)
+            self.assertIsNone(drv._proc_pgid)
+            return child
+
+        child = asyncio.run(run())
+        self.addCleanup(lambda: gone(child) or os.kill(child, 9))
+        end = _time.monotonic() + 15
+        while not gone(child) and _time.monotonic() < end:
+            _time.sleep(0.05)
+        self.assertTrue(gone(child), "the agent's child survived driver.close()")
+
     def test_rt10_driver_starts_its_own_process_group_and_closes_a_gone_process(self) -> None:
         from unittest import mock
 
@@ -1816,26 +1994,47 @@ class ACPHostHardeningTest(DeskCase):
     # ------------------------------------------------------------------ RT-3 / PM-1 / KA-3 / KA-4 / A12
 
     def test_rt3_a_wedged_process_respawns_on_every_coordinator_prompt_path(self) -> None:
+        """All five coordinator prompt paths: turn, keepalive ping, /compact, memory flush, post-clear status."""
         from unittest import mock
 
-        drv = _HostDriver([_stall(), _stall(), _stall()])
+        from hansa.acp_host import runtime
+
+        drv = _HostDriver([_stall() for _ in range(5)])
+        drv.close_session = mock.AsyncMock()
         host, events = self._host(drv)
         host._respawn_coordinator_driver = mock.AsyncMock()
+        host._open_coordinator_session = mock.AsyncMock()
+        host._hansa_status_snippet = mock.AsyncMock(return_value="desk status")
+        respawns = host._respawn_coordinator_driver
 
         async def run() -> None:
             res = await host.run_keepalive_ping("ping")
             self.assertFalse(res["ok"])
-            self.assertEqual(host._respawn_coordinator_driver.await_count, 1)
+            self.assertEqual(respawns.await_count, 1)
             with self.assertRaises(session_driver.ACPStallTimeoutError) as caught:
                 await host._compact_only_unlocked()
             self.assertTrue(caught.exception.respawned)
-            self.assertEqual(host._respawn_coordinator_driver.await_count, 2)
+            self.assertEqual(respawns.await_count, 2)
             with self.assertRaises(session_driver.ACPStallTimeoutError):
                 await host.send_prompt("hello", origin="principal")
-            self.assertEqual(host._respawn_coordinator_driver.await_count, 3)  # exactly once per wedge
+            self.assertEqual(respawns.await_count, 3)  # exactly once per wedge
+            with mock.patch.object(runtime, "build_pre_compact_prompt", return_value="[Memory Checkpoint] flush"), \
+                    mock.patch.object(runtime, "mark_pre_compact_flushed"):
+                with self.assertRaises(session_driver.ACPStallTimeoutError):
+                    await host._flush_memory_if_warranted()
+            self.assertEqual(respawns.await_count, 4)
+            with mock.patch.object(runtime.plugin, "record_clear"):
+                with self.assertRaises(session_driver.ACPStallTimeoutError):
+                    await host._clear_session_unlocked(skip_memory_flush=True)
+            self.assertEqual(respawns.await_count, 5)
 
         asyncio.run(run())
-        self.assertEqual(sum("wedged" in str(e.get("text")) for e in events), 3)
+        wedged = [str(e.get("text")) for e in events if "wedged" in str(e.get("text"))]
+        self.assertEqual(len(wedged), 5)
+        for what in ("keepalive ping", "/compact", "during turn", "memory flush", "post-clear status prompt"):
+            self.assertTrue(any(what in line for line in wedged), what)
+        self.assertEqual([o for _t, o in drv.prompts],
+                         ["hansa_keepalive", "system", "principal", "system", "system"])
         self.assertFalse(host._turn_lock.locked())
 
     def test_pm1_a_memory_state_write_failure_never_leaves_the_turn_busy(self) -> None:
@@ -1877,6 +2076,38 @@ class ACPHostHardeningTest(DeskCase):
         second = asyncio.run(host.run_keepalive_ping("ping"))
         self.assertEqual(second["cached_read_tokens"], 40_000)
 
+    def test_a12_early_cumulative_miss_and_per_turn_hits(self) -> None:
+        from hansa.acp_host.runtime import keepalive_cache_read_delta as delta
+
+        window = 100_000
+        base = {"cached_read": 20_000, "input": 30_000, "output": 500}
+        # flat cached read while input/output grew, far below 1.5x the window: a cumulative miss
+        self.assertEqual(delta({"cached_read": 20_000, "input": 31_000, "output": 600}, base, window), (0, True))
+        self.assertEqual(delta({"cached_read": 20_000, "input": 30_000, "output": 650}, base, window), (0, True))
+        # identical per-turn readings stay a hit, as do readings whose input or output went down
+        self.assertEqual(delta(dict(base), base, window), (20_000, False))
+        self.assertEqual(delta({"cached_read": 21_000, "input": 400, "output": 20}, base, window), (21_000, False))
+        self.assertEqual(delta({"cached_read": 20_000, "input": 31_000, "output": 100}, base, window), (20_000, False))
+        # growing cached read with growing input under the window: per turn, unless the session showed totals
+        grow = {"cached_read": 25_000, "input": 30_500, "output": 550}
+        self.assertEqual(delta(grow, base, window), (25_000, False))
+        self.assertEqual(delta(grow, base, window, known_cumulative=True), (5_000, True))
+        self.assertEqual(delta(grow, {}, window, known_cumulative=True), (25_000, False))  # no baseline yet
+
+        # the host keeps the flag for the session and drops it with the session
+        usage = lambda c, i, o: {"text": ".", "usage": {"cachedReadTokens": c, "inputTokens": i, "outputTokens": o}}  # noqa: E731
+        drv = _HostDriver([usage(20_000, 31_000, 600), usage(25_000, 31_500, 650)])
+        drv.context_used = window
+        host, _ = self._host(drv)
+        host._usage_baseline = {"cached_read": 20_000, "input": 30_000, "output": 500}
+        first = asyncio.run(host.run_keepalive_ping("ping"))
+        self.assertEqual((first["cached_read_tokens"], first["usage_cumulative"]), (0, True))
+        self.assertTrue(host._usage_is_cumulative)
+        second = asyncio.run(host.run_keepalive_ping("ping"))
+        self.assertEqual((second["cached_read_tokens"], second["usage_cumulative"]), (5_000, True))
+        host._after_session_change(context_used=0)
+        self.assertEqual((host._usage_baseline, host._usage_is_cumulative), ({}, False))
+
     def test_ka3_ka4_keepalive_syncs_context_and_yields_to_a_principal_prompt(self) -> None:
         from unittest import mock
 
@@ -1910,6 +2141,67 @@ class ACPHostHardeningTest(DeskCase):
         host.lifecycle.on_usage_update.assert_any_call(41_000, 1_048_576)
         host.keepalive.on_usage_update.assert_any_call(41_000)
 
+    def test_ka4_a_principal_prompt_never_waits_for_a_ping_that_ignores_cancel(self) -> None:
+        import time as _time
+        from unittest import mock
+
+        drv = _HostDriver()
+        ping_cancelled = []
+
+        async def ping_ignoring_cancel():
+            try:
+                await asyncio.sleep(10.0)  # session/cancel does not stop it
+            except asyncio.CancelledError:
+                ping_cancelled.append(True)
+                raise
+            return {"text": ".", "usage": {}}
+
+        drv.replies = [ping_ignoring_cancel, {"text": "answer", "usage": {}}]
+        host, _ = self._host(drv)
+        host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=False))
+        host.keepalive = mock.Mock()
+
+        async def run():
+            ping = asyncio.create_task(host.run_keepalive_ping("ping"))
+            for _ in range(200):
+                if host._keepalive_prompt_task is not None:
+                    break
+                await asyncio.sleep(0.01)
+            t0 = _time.monotonic()
+            answer = await asyncio.wait_for(host.send_prompt("real question", origin="principal"), timeout=10)
+            took = _time.monotonic() - t0
+            return await ping, answer, took
+
+        ping_res, answer, took = asyncio.run(run())
+        self.assertLess(took, 1.5)
+        self.assertEqual(answer["text"], "answer")
+        self.assertEqual(ping_res, {"ok": False, "skipped": True, "error": "preempted by a principal prompt"})
+        self.assertEqual((drv.cancels, ping_cancelled), (1, [True]))
+        self.assertIsNone(host._keepalive_prompt_task)
+        self.assertFalse(host._keepalive_in_progress)
+
+    def test_rt12_runtime_log_and_keepalive_callbacks_are_tracked(self) -> None:
+        from unittest import mock
+
+        host, events = self._host()
+        host.keepalive = mock.Mock(status_dict=mock.Mock(return_value={"enabled": True}))
+
+        async def run():
+            host._log_in_background("lifecycle says hi")
+            host._on_keepalive_state_change()
+            self.assertEqual(len(host._bg_tasks), 2)
+            await asyncio.gather(*list(host._bg_tasks))
+            self.assertEqual(host._bg_tasks, set())
+
+        asyncio.run(run())
+        self.assertEqual([e["type"] for e in events], ["system_log", "keepalive_update"])
+        # the lifecycle and keepalive managers get the tracked logger, not a bare create_task
+        from hansa.acp_host import runtime
+        import inspect
+        src = inspect.getsource(runtime.AntigravityCoordinatorHost)
+        self.assertNotIn("asyncio.create_task(self._emit", src)
+        self.assertEqual(src.count("on_log=self._log_in_background"), 2)
+
     def test_a09_status_snapshot_names_the_process_start(self) -> None:
         host, _ = self._host()
         snap = host.status_snapshot()
@@ -1942,6 +2234,37 @@ class ACPHostHardeningTest(DeskCase):
             return got
 
         self.assertEqual(asyncio.run(run()), ["one\n", "two", None])
+
+    def test_a03_stdin_reader_keeps_the_streams_own_encoding(self) -> None:
+        import io
+
+        from hansa.acp_host.tui import start_stdin_reader
+
+        def read_all(encoding: str, payload: bytes, errors: str = "strict") -> list:
+            r, w = os.pipe()
+            stream = io.TextIOWrapper(os.fdopen(r, "rb", buffering=0), encoding=encoding, errors=errors)
+            self.addCleanup(stream.close)
+
+            async def run() -> list:
+                q: asyncio.Queue = asyncio.Queue()
+                stop = start_stdin_reader(asyncio.get_running_loop(), q.put_nowait, stream)
+                os.write(w, payload)
+                os.close(w)
+                got = []
+                while True:
+                    item = await asyncio.wait_for(q.get(), timeout=10)
+                    got.append(item)
+                    if item is None:
+                        break
+                stop()
+                return got
+
+            return asyncio.run(run())
+
+        self.assertEqual(read_all("latin-1", "français\nnaïve".encode("latin-1")), ["français\n", "naïve", None])
+        self.assertEqual(read_all("utf-8", "日本語\n中文\n".encode("utf-8")), ["日本語\n", "中文\n", None])
+        # an undecodable byte is replaced, never stops the reader
+        self.assertEqual(read_all("utf-8", b"ok\xff\nnext\n"), ["ok\ufffd\n", "next\n", None])
 
     def test_a03_plain_cli_quit_exits_promptly_while_stdin_stays_open(self) -> None:
         import subprocess
@@ -1991,7 +2314,9 @@ class ACPHostHardeningTest(DeskCase):
 
         parse = cli._parse_antigravity_coordinator_args
         for words in (["--effort", "--plain"], ["--model"], ["--model", "-p"], ["--effort="], ["--model=  "],
-                      ["--plian"], ["--model", "m", "--bogus", "hi"], ["-x"]):
+                      ["--plian"], ["--model", "m", "--bogus", "hi"], ["-x"], ["--_plain"], ["--模型", "x"],
+                      ["--plain", "-é"], ["---"], ["--effort=--plain"], ["--model=-x"], ["--model", "--_m"],
+                      ["-p", "--_plain"]):
             with self.subTest(words=words):
                 with self.assertRaises(SystemExit) as caught:
                     parse(words)
@@ -2001,6 +2326,11 @@ class ACPHostHardeningTest(DeskCase):
         p = parse(["-p", "- check this", "--model", "gemini-4-hydrogen"])
         self.assertEqual((p["prompt"], p["model"]), ("- check this", "gemini-4-hydrogen"))
         self.assertEqual(parse(["fix", "the", "bug", "-"])["prompt"], "fix the bug -")
+        # a lone "-", "- bullet text" and every word after `--` stay prompt words
+        self.assertEqual(parse(["-", "- bullet text", "-- spaced"])["prompt"], "- - bullet text -- spaced")
+        after = parse(["--plain", "--", "--_plain", "--模型", "-x", "---", "-"])
+        self.assertEqual((after["plain"], after["prompt"]), (True, "--_plain --模型 -x --- -"))
+        self.assertEqual(parse(["-p", "--", "--模型"])["prompt"], "--模型")
         with self.assertRaises(SystemExit):
             parse(["-p", "--plian"])  # a typo after -p is no prompt either
         # --clear-daily is hansa's only before `--`

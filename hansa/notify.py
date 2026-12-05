@@ -1653,15 +1653,19 @@ def start(desk: Desk, sess: dict, sock: str, name: str = "", wait: bool = True, 
     return "unknown"
 
 
-def private_socket_dir() -> str:
+SOCKET_PATH_MAX_BYTES = 100  # a socket's whole path, in UTF-8 bytes: strictly under macOS's 104-byte sun_path
+
+
+def private_socket_dir(max_filename_bytes: int = 20) -> str:
     """A short folder only this account can open, for sockets: hansa-<uid> in XDG_RUNTIME_DIR, else TMPDIR, else
     /tmp. Each is taken only when it is a real directory (lstat: never a symlink) owned by this account and,
-    after any fix, mode 0700. RuntimeError when none is."""
+    after any fix, mode 0700, and when a socket name of max_filename_bytes (UTF-8 bytes) in it keeps the whole
+    path within SOCKET_PATH_MAX_BYTES. RuntimeError when none is."""
     for base in (os.environ.get("XDG_RUNTIME_DIR"), os.environ.get("TMPDIR"), "/tmp"):
         if not base or not os.path.isabs(base):
             continue
         d = os.path.join(base.rstrip("/"), f"hansa-{os.getuid()}")
-        if len(d) > 80:  # a socket's path stays under 104 bytes on macOS
+        if len(d.encode("utf-8")) + 1 + max(0, int(max_filename_bytes)) > SOCKET_PATH_MAX_BYTES:
             continue
         try:
             os.mkdir(d, 0o700)

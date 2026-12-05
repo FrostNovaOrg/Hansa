@@ -57,11 +57,31 @@ def _escape(text: str) -> str:
     return _TAG_RX.sub(lambda m: f"&lt;{m.group(1)}{ENVELOPE_TAG}", text)
 
 
+TRUNCATED_SUFFIX = " … [hansa: truncated]"
+
+
 def _clip_utf8(text: str, limit: int) -> str:
-    raw = text.encode("utf-8")
-    if len(raw) <= limit:
+    """text cut to at most limit UTF-8 bytes, the truncation mark included; escaped again after the cut so a cut
+    can never leave an envelope tag open or closed."""
+    limit = max(0, int(limit))
+    if len(text.encode("utf-8")) <= limit:
         return text
-    return raw[: max(0, limit - 32)].decode("utf-8", errors="ignore").rstrip() + " … [hansa: truncated]"
+    keep = limit - len(TRUNCATED_SUFFIX.encode("utf-8"))
+    if keep <= 0:  # no room for the mark: a bare cut
+        out = _escape(text.encode("utf-8")[:limit].decode("utf-8", errors="ignore"))
+        return out if len(out.encode("utf-8")) <= limit else ""
+    while keep > 0:
+        out = _escape(text.encode("utf-8")[:keep].decode("utf-8", errors="ignore").rstrip() + TRUNCATED_SUFFIX)
+        over = len(out.encode("utf-8")) - limit
+        if over <= 0:
+            return out
+        keep -= over
+    return ""
+
+
+def _delivered_parts(msg: "InboxMessage") -> list[str]:
+    """msg's notifications as delivered inside the envelope: [hansa]-prefixed and escaped."""
+    return [_escape(_with_prefix(t)) for t in msg.texts() if (t or "").strip()]
 
 
 def envelope(msg: InboxMessage) -> str:
@@ -73,79 +93,88 @@ def envelope(msg: InboxMessage) -> str:
 
 
 class InboxBridge:
-    """Receives Hansa follower notifications over AF_UNIX and queues them safely for ACP delivery."""
+    """Receives Hansa follower notifications over AF_UNIX and queues them safely for ACP delivery.
+
+    One bounded deque holds everything pending (also what a byte-capped batch left over), so pending_count never
+    exceeds max_queue; beyond it the oldest notifications are dropped (and counted)."""
 
     def __init__(self, socket_path: Path, *, max_queue: int = MAX_QUEUE_MESSAGES,
                  max_batch_bytes: int = MAX_BATCH_BYTES) -> None:
         self.socket_path = Path(socket_path)
         self.max_queue = max(1, int(max_queue))
         self.max_batch_bytes = max(1024, int(max_batch_bytes))
-        self._queue: asyncio.Queue[InboxMessage] = asyncio.Queue(maxsize=self.max_queue)
-        # messages a byte-capped batch left over: delivered first, in order
-        self._carry: deque[InboxMessage] = deque()
+        self._pending: deque[InboxMessage] = deque()
+        self._ready = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
         self.received_count = 0
         self.dropped_count = 0
 
     @property
     def pending_count(self) -> int:
-        return self._queue.qsize() + len(self._carry)
+        return len(self._pending)
 
     def empty(self) -> bool:
-        return self._queue.empty() and not self._carry
+        return not self._pending
 
     def put_nowait(self, msg: InboxMessage) -> None:
-        """Queue msg; when the queue is full the oldest queued message is dropped (and counted)."""
-        while True:
-            try:
-                self._queue.put_nowait(msg)
-                return
-            except asyncio.QueueFull:
-                try:
-                    self._queue.get_nowait()
-                    self.dropped_count += 1
-                except asyncio.QueueEmpty:
-                    return
+        """Queue msg; when max_queue are pending the oldest is dropped (and counted)."""
+        while len(self._pending) >= self.max_queue:
+            self._pending.popleft()
+            self.dropped_count += 1
+        self._pending.append(msg)
+        self._ready.set()
 
     async def get(self) -> InboxMessage:
-        if self._carry:
-            return self._carry.popleft()
-        return await self._queue.get()
+        while not self._pending:
+            self._ready.clear()
+            await self._ready.wait()
+        return self._pending.popleft()
 
     def drain_nowait(self) -> list[InboxMessage]:
-        items: list[InboxMessage] = list(self._carry)
-        self._carry.clear()
-        while True:
-            try:
-                items.append(self._queue.get_nowait())
-            except asyncio.QueueEmpty:
-                break
+        items = list(self._pending)
+        self._pending.clear()
         return items
 
     def coalesce_nowait(self) -> InboxMessage | None:
-        """Take queued notifications, oldest first, into one untrusted batch of at most max_batch_bytes; what does
-        not fit stays queued for the next batch. A single larger notification is clipped."""
-        items = self.drain_nowait()
-        if not items:
+        """Take pending notifications, oldest first, into one untrusted batch whose delivered body (each part
+        [hansa]-prefixed and escaped, joined by blank lines) is at most max_batch_bytes UTF-8 bytes; what does not
+        fit stays pending, first in line. A single larger notification is clipped to fit."""
+        if not self._pending:
             return None
-        batch: list[InboxMessage] = []
-        used = 0
-        for i, item in enumerate(items):
-            size = len(item.content.encode("utf-8")) + 2
-            if batch and used + size > self.max_batch_bytes:
-                self._carry.extend(items[i:])
-                break
-            batch.append(item)
-            used += size
+        cap = self.max_batch_bytes
         parts: list[str] = []
-        for item in batch:
-            parts.extend(item.texts())
-        if len(batch) == 1 and len(parts) == 1 and used <= self.max_batch_bytes:
-            return batch[0]
-        parts = [_clip_utf8(p, self.max_batch_bytes) for p in parts]
-        combined = "\n\n".join(parts)
-        return InboxMessage(content=combined, received_at=batch[-1].received_at, origin="hansa_untrusted",
-                            parts=parts)
+        used = 0
+        last: InboxMessage | None = None
+        while self._pending:
+            item = self._pending[0]
+            item_parts = _delivered_parts(item)
+            if not item_parts:
+                self._pending.popleft()
+                continue
+            sizes = [len(p.encode("utf-8")) for p in item_parts]
+            need = sum(sizes) + 2 * (len(item_parts) - 1) + (2 if parts else 0)
+            if parts and used + need > cap:
+                break  # the next batch starts with it
+            self._pending.popleft()
+            last = item
+            for part, size in zip(item_parts, sizes):
+                sep = 2 if parts else 0
+                room = cap - used - sep
+                if room <= 0:
+                    break
+                if size > room:
+                    part = _clip_utf8(part, room)
+                    if not part:
+                        break
+                    size = len(part.encode("utf-8"))
+                parts.append(part)
+                used += sep + size
+            if used >= cap:
+                break
+        if not parts:
+            return None
+        return InboxMessage(content="\n\n".join(parts), received_at=last.received_at if last else time.time(),
+                            origin="hansa_untrusted", parts=parts)
 
     async def start(self) -> Path:
         ensure_private_socket_dir(self.socket_path.parent)

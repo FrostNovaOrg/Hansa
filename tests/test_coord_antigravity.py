@@ -1304,6 +1304,55 @@ class AntigravityResumeFixesTest(DeskCase):
         s["coordinator"] = {"provider": "ag", "model": "gemini-4-neon", "effort": "high"}
         self.assertEqual(self.desk.save_settings(s), [])
 
+    def _coordinator_up(self):
+        """hansa up's coordinator part with tmux mocked: what it said, the tmux calls, its answer."""
+        import contextlib
+        import io
+        import subprocess
+
+        from hansa import notify, up
+
+        replies = iter([subprocess.CompletedProcess([], 1, "", ""), subprocess.CompletedProcess([], 0, "%5\n", ""),
+                        subprocess.CompletedProcess([], 0, "0\n", "")])
+        with mock.patch.object(up, "program", return_value="/tools/tmux"), \
+                mock.patch.object(up, "COORDINATOR_WAIT", 0), \
+                mock.patch.object(notify, "names", return_value=[]), \
+                mock.patch.object(up.subprocess, "run", side_effect=lambda *a, **kw: next(replies)) as ran, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            ok = up.coordinator_up(self.desk)
+        return out.getvalue(), ran.call_args_list, ok
+
+    def test_up_first_start_on_a_new_antigravity_desk_says_so(self) -> None:
+        from hansa import up
+
+        self.assertTrue(up.new_desk(self.desk))
+        said, calls, ok = self._coordinator_up()  # a Claude Code desk: the trust question
+        self.assertTrue(ok)
+        self.assertIn("starting hansa coordinator in the desk", said)
+        self.assertIn("trust", said)
+        self._configure_ag()
+        said, calls, ok = self._coordinator_up()
+        self.assertTrue(ok)
+        self.assertIn("No recorded coordinator start, and a new desk; starting Antigravity ACP coordinator", said)
+        self.assertNotIn("trust", said)
+        self.assertEqual(up.restart_plan(self.desk, {})["coordinator_kind"], "antigravity")
+
+    def test_up_replays_the_saved_antigravity_ui_choice(self) -> None:
+        from hansa import up
+
+        self._configure_ag()
+        with mock.patch.dict(os.environ, {"HANSA_ANTIGRAVITY_UI": "pi"}):
+            self.assertEqual(up.record_coordinator(self.desk, "", ["--plain"], coordinator_kind="antigravity"), "")
+        rec = up.read_coordinator(self.desk)
+        self.assertEqual(rec["env"].get("HANSA_ANTIGRAVITY_UI"), "pi")
+        self.assertEqual(up.clean_env(self.desk, rec["env"]).get("HANSA_ANTIGRAVITY_UI"), "pi")
+        with mock.patch.object(up, "still_runs", return_value=None):
+            said, calls, ok = self._coordinator_up()
+        self.assertTrue(ok, said)
+        create = next(c for c in calls if "new-session" in c.args[0] or "new-window" in c.args[0])
+        self.assertEqual(create.kwargs["env"].get("HANSA_ANTIGRAVITY_UI"), "pi")
+        self.assertIn("HANSA_ANTIGRAVITY_UI=pi", create.args[0][-1])
+
     def test_public_coordinator_help_on_an_antigravity_desk(self) -> None:
         import subprocess
 

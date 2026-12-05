@@ -110,25 +110,36 @@ def _usage_counters(usage: Any) -> dict[str, int]:
     }
 
 
-def keepalive_cache_read_delta(current: dict[str, int], baseline: dict[str, int], context_used: int) -> tuple[int, bool]:
-    """(cached tokens this keepalive turn read, whether the counters are cumulative).
+def keepalive_cache_read_delta(
+    current: dict[str, int], baseline: dict[str, int], context_used: int, *, known_cumulative: bool = False
+) -> tuple[int, bool]:
+    """(cached tokens this turn read, whether the counters are cumulative).
 
-    agy may report usage per turn or as running session totals. Per turn, one turn's input plus cached read
-    never exceeds the context window in use; running totals do once a few turns have passed, and never go
-    down. When they look cumulative, the turn's own cached read is the growth since the previous turn's
-    reading (baseline), so an earlier hit cannot hide a later miss."""
-    cur_cached = int(current.get("cached_read") or 0)
-    cur_input = int(current.get("input") or 0)
-    if not baseline:
-        return cur_cached, False
-    base_cached = int(baseline.get("cached_read") or 0)
-    base_input = int(baseline.get("input") or 0)
+    agy may report usage per turn or as running session totals. Running totals never go down, so the counters
+    are taken as cumulative only when none of cached read, input and output fell since the previous turn's
+    reading (baseline) and one of these holds:
+    - input plus cached read exceeds what one turn can read (1.5x the context window in use, plus slack);
+    - this session already showed cumulative counters (known_cumulative, reset with the session);
+    - cached read did not move while input or output grew (a cumulative miss: one turn's own cached read
+      would not repeat exactly while it read more new tokens).
+    Then the turn's own cached read is the growth since the baseline, so an earlier hit never hides a later
+    miss. Identical counters, or input/output that went down, are per-turn readings and count as they are."""
+    cur = {k: max(0, int(current.get(k) or 0)) for k in ("cached_read", "input", "output")}
+    if not baseline or not any(int(baseline.get(k) or 0) for k in ("cached_read", "input", "output")):
+        return cur["cached_read"], False
+    base = {k: max(0, int(baseline.get(k) or 0)) for k in ("cached_read", "input", "output")}
+    if cur == base:
+        return cur["cached_read"], False  # the same per-turn reading again: a hit as reported
+    monotonic = all(cur[k] >= base[k] for k in cur)
+    if not monotonic:
+        return cur["cached_read"], False
     window = max(0, int(context_used or 0))
-    monotonic = cur_cached >= base_cached and cur_input >= base_input and (base_cached or base_input)
-    over_window = window > 0 and (cur_input + cur_cached) > int(window * 1.5) + 1024
-    if monotonic and over_window:
-        return max(0, cur_cached - base_cached), True
-    return cur_cached, False
+    over_window = window > 0 and (cur["input"] + cur["cached_read"]) > int(window * 1.5) + 1024
+    flat_cache = base["cached_read"] > 0 and cur["cached_read"] == base["cached_read"] and (
+        cur["input"] > base["input"] or cur["output"] > base["output"])
+    if over_window or known_cumulative or flat_cache:
+        return max(0, cur["cached_read"] - base["cached_read"]), True
+    return cur["cached_read"], False
 
 
 def _describe_error(exc: BaseException) -> str:
@@ -235,8 +246,11 @@ class AntigravityCoordinatorHost:
         self._helper_rpc_token = secrets.token_urlsafe(32)
         # A real principal prompt cancels an in-flight keepalive ping (session/cancel) instead of waiting for it.
         self._keepalive_preempted = False
+        self._keepalive_prompt_task: asyncio.Future[dict[str, Any]] | None = None
         # Last usage counters a coordinator turn reported in this session (cumulative-counter detection).
         self._usage_baseline: dict[str, int] = {}
+        # A12: this session's usage counters showed running totals (sticky until the session changes)
+        self._usage_is_cumulative = False
         self.close_errors: list[str] = []  # RT-10: steps of the last close() that failed
 
     @staticmethod
@@ -247,11 +261,13 @@ class AntigravityCoordinatorHost:
         (notify.private_socket_dir: XDG_RUNTIME_DIR, then TMPDIR, then /tmp; owner and 0700 checked, never a
         symlink). The servers verify the folder again (owner, 0700, not a link) before they bind."""
         cand = state_dir / filename
-        if len(str(cand).encode("utf-8")) <= 92:
+        if len(str(cand).encode("utf-8")) <= notify.SOCKET_PATH_MAX_BYTES:
             return cand
         import hashlib
         tag = hashlib.sha256(str(state_dir).encode("utf-8")).hexdigest()[:8]
-        return Path(notify.private_socket_dir()) / f"{tag}-{filename}"
+        short_name = f"{tag}-{filename}"
+        # the folder is chosen for this socket name's full byte length, so the whole path stays within budget
+        return Path(notify.private_socket_dir(max_filename_bytes=len(short_name.encode("utf-8")))) / short_name
 
     def _build_acp_command(self, *, process_per_session: bool = False) -> list[str]:
         if self._agy_command_override is not None:
@@ -831,7 +847,7 @@ class AntigravityCoordinatorHost:
                 context_policy=self.policy.get("context") if isinstance(self.policy.get("context"), dict) else None,
                 on_compact=self.compact_with_memory_flush,
                 on_clear=self.clear_session_with_memory_flush,
-                on_log=lambda msg: asyncio.create_task(self._emit({"type": "system_log", "text": msg})),
+                on_log=self._log_in_background,
             )
             if self._enable_keepalive:
                 ka_cfg = self.policy.get("keepalive") if isinstance(self.policy.get("keepalive"), dict) else {}
@@ -840,7 +856,7 @@ class AntigravityCoordinatorHost:
                     on_ping=self.run_keepalive_ping,
                     can_ping=self._can_run_keepalive,
                     workers_active=self._workers_or_helpers_active,
-                    on_log=lambda msg: asyncio.create_task(self._emit({"type": "system_log", "text": msg})),
+                    on_log=self._log_in_background,
                     on_state_change=self._on_keepalive_state_change,
                 )
 
@@ -905,6 +921,7 @@ class AntigravityCoordinatorHost:
         await self.driver.start()
         await self._open_coordinator_session()
         self._usage_baseline = {}
+        self._usage_is_cumulative = False
         if self.lifecycle is not None:
             self.lifecycle.context_used = 0
             self.lifecycle.tried_compact = False
@@ -1125,6 +1142,7 @@ class AntigravityCoordinatorHost:
 
     def _after_session_change(self, *, context_used: int) -> None:
         self._usage_baseline = {}
+        self._usage_is_cumulative = False
         if self.lifecycle is not None:
             self.lifecycle.context_used = context_used
             self.lifecycle.tried_compact = False
@@ -1194,7 +1212,10 @@ class AntigravityCoordinatorHost:
             raise
 
     async def _driver_prompt(self, text: str, *, origin: str, what: str = "turn", **kwargs: Any) -> dict[str, Any]:
+        """Every coordinator prompt: project-memory learns its origin (PM-1, never blocking), then it runs under the
+        wedge guard (RT-3)."""
         assert self.driver is not None
+        self._set_memory_turn_origin(origin)
         return await self._guard_wedged(self.driver.prompt(text, origin=origin, **kwargs), what)
 
     def _set_memory_turn_origin(self, origin: str) -> None:
@@ -1211,17 +1232,26 @@ class AntigravityCoordinatorHost:
         if isinstance(res, dict):
             counters = _usage_counters(res.get("usage"))
             if any(counters.values()):
+                ctx = self.driver.context_used if self.driver is not None else 0
+                _, cumulative = keepalive_cache_read_delta(
+                    counters, self._usage_baseline, ctx, known_cumulative=self._usage_is_cumulative)
+                self._usage_is_cumulative = self._usage_is_cumulative or cumulative
                 self._usage_baseline = counters
 
     async def _preempt_keepalive(self) -> None:
         """KA-4: a real prompt arriving during a keepalive ping cancels the ping (session/cancel) instead of
         waiting up to its 35-45s limit."""
-        if self._keepalive_in_progress and self.driver is not None:
-            self._keepalive_preempted = True
-            try:
-                await self.driver.cancel()
-            except Exception:  # noqa: BLE001
-                pass
+        if not self._keepalive_in_progress or self.driver is None:
+            return
+        self._keepalive_preempted = True
+        try:
+            # tell the agent to stop the ping, but never wait long for it to answer
+            await asyncio.wait_for(self.driver.cancel(), timeout=1.0)
+        except Exception:  # noqa: BLE001 - timeout or a failed cancel: the ping task is cancelled below anyway
+            pass
+        task = self._keepalive_prompt_task
+        if task is not None and not task.done():
+            task.cancel()
 
     async def send_prompt(self, text: str, *, origin: str = "principal") -> dict[str, Any]:
         """Run one serialized turn against the coordinator ACP session with stall watchdog & active compaction."""
@@ -1238,8 +1268,8 @@ class AntigravityCoordinatorHost:
             if self.keepalive is not None:
                 self.keepalive.on_real_turn_start()
             try:
-                # PM-1: inside the try, so lifecycle/keepalive always see the turn end
-                self._set_memory_turn_origin(origin)
+                # PM-1: _driver_prompt records the turn origin inside this try, so lifecycle/keepalive always see
+                # the turn end
                 await self._emit({"type": "turn_start", "origin": origin, "text": text})
                 self._write_status_file()
                 res: dict[str, Any] | None = None
@@ -1297,16 +1327,16 @@ class AntigravityCoordinatorHost:
                     return True
         return False
 
+    def _log_in_background(self, msg: str) -> None:
+        """Lifecycle and keepalive log lines: emitted as tracked background tasks (RT-12)."""
+        if not self._closed:
+            self._spawn_bg(self._emit({"type": "system_log", "text": msg}))
+
     def _on_keepalive_state_change(self) -> None:
         self._write_status_file()
         if self.keepalive is not None and not self._closed:
-            try:
-                asyncio.get_running_loop()
-                asyncio.create_task(
-                    self._emit({"type": "keepalive_update", "keepalive": self.keepalive.status_dict()})
-                )
-            except RuntimeError:
-                pass
+            # RT-12: tracked in _bg_tasks (strong reference, cancelled by close()); no loop: nothing is started
+            self._spawn_bg(self._emit({"type": "keepalive_update", "keepalive": self.keepalive.status_dict()}))
 
     async def run_keepalive_ping(self, prompt_text: str) -> dict[str, Any]:
         """Run one silent, zero-tool prompt-cache keepalive ping without perturbing lifecycle or UI."""
@@ -1322,22 +1352,32 @@ class AntigravityCoordinatorHost:
                 return {"ok": False, "skipped": True, "error": "coordinator busy"}
             self._keepalive_in_progress = True
             self._keepalive_preempted = False
+            preempted = {"ok": False, "skipped": True, "error": "preempted by a principal prompt"}
             try:
-                self._set_memory_turn_origin("hansa_keepalive")
-                res = await self._driver_prompt(
+                # KA-4: the ping runs as its own task, so a principal prompt can cancel it outright
+                self._keepalive_prompt_task = asyncio.ensure_future(self._driver_prompt(
                     prompt_text,
                     origin="hansa_keepalive",
                     what="keepalive ping",
                     stall_warn_sec=0,
                     stall_abort_sec=35.0,
                     inspect_transcript_errors=False,
-                )
+                ))
+                try:
+                    res = await self._keepalive_prompt_task
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if self._keepalive_preempted and not (current is not None and current.cancelling()):
+                        return preempted
+                    raise
                 if self._keepalive_preempted:
                     # KA-4: a principal prompt cancelled it: neither a hit nor a miss
                     return {"ok": False, "skipped": True, "error": "preempted by a principal prompt"}
                 counters = _usage_counters(res.get("usage"))
                 ctx = self.driver.context_used if self.driver is not None else 0
-                cached_read, cumulative = keepalive_cache_read_delta(counters, self._usage_baseline, ctx)
+                cached_read, cumulative = keepalive_cache_read_delta(
+                    counters, self._usage_baseline, ctx, known_cumulative=self._usage_is_cumulative)
+                self._usage_is_cumulative = self._usage_is_cumulative or cumulative
                 if any(counters.values()):
                     self._usage_baseline = counters
                 return {
@@ -1353,6 +1393,10 @@ class AntigravityCoordinatorHost:
                     return {"ok": False, "skipped": True, "error": "preempted by a principal prompt"}
                 return {"ok": False, "error": str(exc)}
             finally:
+                task = self._keepalive_prompt_task
+                self._keepalive_prompt_task = None
+                if task is not None and not task.done():
+                    task.cancel()
                 self._keepalive_in_progress = False
                 self._keepalive_preempted = False
                 # KA-3: usage_update events were muted during the ping: sync context counts from the driver
@@ -1387,6 +1431,7 @@ class AntigravityCoordinatorHost:
 
     async def _compact_only_unlocked(self) -> dict[str, Any]:
         assert self.driver is not None
+        self._set_memory_turn_origin("system")
         res = await self._guard_wedged(self.driver.compact(**self._watchdog_kwargs()), "/compact")
         if self.auto_approve is not None:
             self.auto_approve.challenges.prune(
@@ -1490,6 +1535,7 @@ class AntigravityCoordinatorHost:
         await self.driver.close_session()
         await self._open_coordinator_session()
         self._usage_baseline = {}
+        self._usage_is_cumulative = False
         if self.lifecycle is not None:
             self.lifecycle.context_used = 0
             self.lifecycle.tried_compact = False

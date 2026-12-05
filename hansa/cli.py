@@ -2968,13 +2968,20 @@ def _antigravity_desk(desk_arg) -> bool:
         return False
 
 
-_AG_OPTION_LIKE = re.compile(r"--?[A-Za-z]")  # a word that reads as an option: -x, --xyz (not "-" or "- text")
+def _ag_option_like(word: str) -> bool:
+    """Whether a word before `--` reads as an option: it starts with "-", is longer than that and is not `--`
+    itself, and what follows its leading "-" or "--" is not whitespace (-x, --plian, --_plain, --模型, ---).
+    A lone "-" and "- bullet text" are prompt words."""
+    if not isinstance(word, str) or len(word) < 2 or word == "--" or not word.startswith("-"):
+        return False
+    rest = word[2:] if word.startswith("--") else word[1:]
+    return bool(rest) and not rest[0].isspace()
 
 
 def _ag_option_value(rest: list[str], i: int, flag: str) -> str:
     """The value after --model / --effort at rest[i]: refused when missing, empty or another option."""
     value = rest[i + 1] if i + 1 < len(rest) else None
-    if value is None or not value.strip() or value == "--" or _AG_OPTION_LIKE.match(value):
+    if value is None or not value.strip() or value == "--" or _ag_option_like(value):
         shown = f" (got {value!r})" if value else ""
         raise SystemExit(f"hansa: {flag} needs a value{shown}; e.g. {flag} "
                          f"{'gemini-4-neon' if flag == '--model' else 'high'}")
@@ -3024,7 +3031,7 @@ def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
         elif tok in ("-p", "--print"):
             out["print"] = True
             # the prompt may follow -p, even one starting with "- "; an option (or `--`) never is the prompt
-            if i + 1 < len(rest) and rest[i + 1] != "--" and not _AG_OPTION_LIKE.match(rest[i + 1]):
+            if i + 1 < len(rest) and rest[i + 1] != "--" and not _ag_option_like(rest[i + 1]):
                 prompt_parts.append(rest[i + 1])
                 i += 1
         elif tok in ("--model", "--effort"):
@@ -3034,8 +3041,10 @@ def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
             flag, _, value = tok.partition("=")
             if not value.strip():
                 raise SystemExit(f"hansa: {flag} needs a value (got an empty one)")
+            if _ag_option_like(value):
+                raise SystemExit(f"hansa: {flag} needs a value (got {value!r}, an option)")
             out[flag[2:]] = value
-        elif _AG_OPTION_LIKE.match(tok):
+        elif _ag_option_like(tok):
             raise SystemExit(
                 f"hansa: unknown option {tok!r} for the Antigravity coordinator; see hansa coordinator --help "
                 "(to send words starting with - as the prompt, put them after --)")

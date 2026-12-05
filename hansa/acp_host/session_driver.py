@@ -563,6 +563,8 @@ class ACPProcessDriver:
         self._pause_watchdog_fn = pause_watchdog_fn
 
         self._proc: asyncio.subprocess.Process | None = None
+        # RT-10: the agent's own process group (it starts a new session), recorded at spawn
+        self._proc_pgid: int | None = None
         self._conn: Any = None
         self._stderr_task: asyncio.Task[None] | None = None
         self.stderr_tail: list[str] = []
@@ -628,6 +630,13 @@ class ACPProcessDriver:
             # RT-10: its own process group, so close() ends the agent and every child it started
             start_new_session=True,
         )
+        self._proc_pgid = None
+        try:
+            pgid = os.getpgid(self._proc.pid)
+            if pgid == self._proc.pid and pgid != os.getpgrp():
+                self._proc_pgid = pgid
+        except OSError:
+            pass
         assert self._proc.stdin is not None and self._proc.stdout is not None and self._proc.stderr is not None
         try:
             self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
@@ -1350,6 +1359,9 @@ class ACPProcessDriver:
                         await asyncio.wait_for(self._proc.wait(), timeout=5.0)
                     except asyncio.TimeoutError:
                         pass
+            # RT-10: always end the recorded process group too, also when the agent itself already exited
+            # (session/close, stdin EOF): descendants it started never outlive the driver
+            await self._terminate_group(max(0.2, terminate_timeout))
             transport = getattr(self._proc, "_transport", None)
             if transport is not None:
                 try:
@@ -1371,21 +1383,34 @@ class ACPProcessDriver:
                 task.cancel()
         self._bg_tasks.clear()
 
-    def _signal_group(self, sig: int) -> None:
-        """Signal the agent's process group (only one of its own: never this process's group)."""
-        proc = self._proc
-        if proc is None:
-            return
-        try:
-            pgid = os.getpgid(proc.pid)
-        except (ProcessLookupError, PermissionError, OSError):
-            return
-        if pgid != proc.pid or pgid == os.getpgrp():
-            return
+    def _signal_group(self, sig: int) -> bool:
+        """Signal the agent's recorded process group (never this process's own). False once the group is gone."""
+        pgid = self._proc_pgid
+        if pgid is None or pgid == os.getpgrp():
+            return False
         try:
             os.killpg(pgid, sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+            return True
+        except ProcessLookupError:
+            return False
+        except (PermissionError, OSError):
+            return False
+
+    async def _terminate_group(self, timeout: float) -> None:
+        """SIGTERM the recorded process group, wait up to timeout for it to empty, then SIGKILL what is left."""
+        if self._proc_pgid is None:
+            return
+        try:
+            if not self._signal_group(signal.SIGTERM):
+                return
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                await asyncio.sleep(0.05)
+                if not self._signal_group(0):
+                    return
+            self._signal_group(signal.SIGKILL)
+        finally:
+            self._proc_pgid = None
 
     def _signal_proc(self, sig: int) -> None:
         """Signal the agent and its process group; a process that already ended is not an error."""
