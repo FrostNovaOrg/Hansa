@@ -577,21 +577,28 @@ class AutoApproveDeterministicTest(DeskCase):
         asyncio.run(run())
 
     def test_shared_deadline_covers_lock_wait_and_classifier_under_concurrency(self) -> None:
-        """Concurrent coordinator + operator calls against a hanging classifier all end near ONE deadline
-        (lock wait included), never one deadline for the lock plus another for the classifier."""
-        class Hanging:
+        """ONE deadline covers both the wait for _eval_lock and the classifier run.
+
+        The classifier takes 0.75 * timeout and allows. Call 1 holds the lock and finishes in time.
+        Call 2 waits ~0.75 * timeout for the lock, so only ~0.25 * timeout of its deadline is left:
+        it must be denied at ~1.0 * timeout. Separate lock and classifier timeouts (each the full
+        timeout) would let call 2 run to ~1.5 * timeout and come back auto_approve."""
+        timeout = 1.0
+        allow_json = json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok"})
+
+        class SlowAllow:
             calls = 0
 
             async def evaluate(self, stage, evidence_json, extra_policy=""):
-                Hanging.calls += 1
-                await asyncio.sleep(60)
-                return "", "m", 0.0
+                SlowAllow.calls += 1
+                await asyncio.sleep(0.75 * timeout)
+                return allow_json, "m", 0.0
 
             async def close(self):
                 return None
 
         async def run() -> None:
-            svc = self._svc(Hanging(), timeout_ms=2000)
+            svc = self._svc(SlowAllow(), timeout_ms=int(timeout * 1000))
             loop = asyncio.get_running_loop()
 
             async def one(i: int, role: str) -> tuple[dict, float]:
@@ -600,16 +607,23 @@ class AutoApproveDeterministicTest(DeskCase):
                                       call_id=f"c{i}", role=role)
                 return res, loop.time() - t0
 
-            results = await asyncio.gather(*(one(i, "coordinator" if i % 2 else "operator") for i in range(4)))
-            for res, took in results:
-                self.assertEqual(res["decision"], "deny")
-                self.assertIn("timed out", res["reason"])
-                # The old per-step timeouts let a queued call take 2x the deadline (4s); one shared
-                # deadline ends every call near 2s.
-                self.assertLess(took, 3.5)
-            self.assertEqual(Hanging.calls, 1)  # only the lock holder reached the classifier
+            first = asyncio.create_task(one(1, "coordinator"))
+            # Start call 2 only once call 1 holds the lock, so call 2 is the one that waits for it.
+            while not svc._eval_lock.locked():
+                self.assertFalse(first.done(), "call 1 finished without taking the lock")
+                await asyncio.sleep(0.005)
+            second = asyncio.create_task(one(2, "operator"))
+            (res1, took1), (res2, took2) = await asyncio.gather(first, second)
+
+            self.assertEqual(res1["decision"], "auto_approve")
+            self.assertLess(took1, timeout)
+            self.assertEqual(res2["decision"], "deny", res2)
+            self.assertIn("timed out", res2["reason"])
+            self.assertGreaterEqual(took2, 0.9 * timeout)
+            self.assertLess(took2, 1.4 * timeout)
+            self.assertEqual(SlowAllow.calls, 2)  # call 2 did reach the classifier, then ran out of time
             self.assertFalse(svc._eval_lock.locked())
-            self.assertEqual(svc.metrics.deadline_timeouts, 4)
+            self.assertEqual(svc.metrics.deadline_timeouts, 1)
 
         asyncio.run(run())
 
@@ -668,6 +682,49 @@ class AutoApproveDeterministicTest(DeskCase):
             )
             self.assertEqual(svc.metrics.ledger_hits, 1)
             self.assertIn(other["decision"], ("auto_approve", "deny"))
+
+        asyncio.run(run())
+
+    def test_verdict_ledger_not_reused_in_lockdown_and_expires_after_ttl(self) -> None:
+        allow_json = json.dumps({"decision": "allow", "risk": "medium", "authorization": "high", "reason": "ok"})
+        now = [1_800_000_000.0]
+
+        async def run() -> None:
+            backend = StubBackend([(allow_json, "m", 0.0) for _ in range(4)])
+            svc = AutoApprovalService(
+                desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                policy_config={"enabled": True, "two_stage": False, "ledger_ttl_sec": 60},
+                backend=backend, clock=lambda: now[0],
+            )
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Build it")
+
+            async def permission(call_id: str, command: str) -> dict:
+                return await svc.evaluate_permission_request(
+                    session_id="s-l", role="coordinator", tool_call_id=call_id, tool_name="run_command",
+                    args={"CommandLine": command}, cwd=self.desk.root, turn_origin="principal", transcript=tb,
+                )
+
+            # TTL: a verdict 59s old is reused; one 61s old is not (evaluated afresh by the classifier)
+            await self._ask(svc, "run_command", {"CommandLine": "make a"}, sid="s-l", call_id="t-a", tb=tb)
+            now[0] += 59
+            self.assertEqual((await permission("t-a", "make a"))["decision"], "auto_approve")
+            self.assertEqual((svc.metrics.ledger_hits, len(backend.calls)), (1, 1))
+            await self._ask(svc, "run_command", {"CommandLine": "make b"}, sid="s-l", call_id="t-b", tb=tb)
+            self.assertEqual(len(backend.calls), 2)
+            now[0] += 61
+            self.assertEqual((await permission("t-b", "make b"))["decision"], "auto_approve")
+            self.assertEqual((svc.metrics.ledger_hits, len(backend.calls)), (1, 3))
+
+            # Lockdown: an approval stored before lockdown is not reused; the prompt is denied
+            pre = await self._ask(svc, "run_command", {"CommandLine": "make c"}, sid="s-l", call_id="t-c", tb=tb)
+            self.assertEqual(pre["decision"], "auto_approve")
+            self.assertEqual(len(backend.calls), 4)
+            svc._enter_lockdown("s-l", "coordinator", "test lockdown")
+            res = await permission("t-c", "make c")
+            self.assertEqual(res["decision"], "deny")
+            self.assertIn("lockdown", res["reason"])
+            self.assertEqual((svc.metrics.ledger_hits, len(backend.calls)), (1, 4))
 
         asyncio.run(run())
 

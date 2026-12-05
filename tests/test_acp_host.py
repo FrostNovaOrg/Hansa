@@ -157,6 +157,7 @@ class ACPHostCoreTest(DeskCase):
             ("timeout", b"", None, socket.timeout("timed out")),
             ("empty reply", b"", None, None),
             ("error reply", b'{"error": "RuntimeError: boom"}\n', None, None),
+            ("error with allow", b'{"error": "boom", "decision": "auto_approve", "reason": "x"}\n', None, None),
             ("not json", b"<html>", None, None),
             ("force_ask reply", b'{"decision": "force_ask", "reason": "ask"}\n', None, None),
             ("no decision", b'{"reason": "x"}\n', None, None),
