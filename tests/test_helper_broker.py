@@ -15,7 +15,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from hansa.acp_host import helper_broker, hook_rpc  # noqa: E402
 from hansa.coord_antigravity import DEFAULT_POLICY  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
-from tests.kit import setUpModule  # noqa: E402,F401
+from tests.kit import setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
 
 MOCK_HELPER_ACP = """
 import json, sys
@@ -113,6 +113,7 @@ class HelperBrokerTest(DeskCase):
         self.assertEqual(thought_max, "xhigh")
 
     def test_broker_warm_pool_dispatch_usage_and_mcp_proxy(self) -> None:
+        skip_unless_unix_sockets(self)
         mock_script = self.tmp / "mock_helper_acp.py"
         mock_script.write_text(MOCK_HELPER_ACP, encoding="utf-8")
         repo_dir = self.tmp / "repo-a"

@@ -20,6 +20,7 @@ is what the tokens are worth, for comparing and spotting waste, not a bill.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -239,7 +240,7 @@ def records(f: Path, usage_only: bool = False):
                 continue
             try:
                 d = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(d, dict):
                 yield d
@@ -352,13 +353,11 @@ def cc_split_known(u) -> bool:
 
 def _ts(text) -> float:
     """Transcript timestamps are UTC ISO strings."""
-    if not text:
+    if not isinstance(text, str) or len(text) < 19 or text[10] != "T":
         return 0.0
     try:
-        if len(text) < 19 or text[10] != "T":
-            return 0.0
         return datetime.fromisoformat(text[:19]).replace(tzinfo=timezone.utc).timestamp()  # strptime's is slow
-    except (TypeError, ValueError):
+    except (ValueError, OverflowError, OSError):
         return 0.0
 
 
@@ -593,8 +592,9 @@ def _safe_int(val, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
     try:
-        return int(val)
-    except (ValueError, TypeError):
+        converted = int(val)
+        return converted if math.isfinite(converted) else default
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -602,14 +602,22 @@ def _safe_float(val, default: float = 0.0) -> float:
     if val is None or isinstance(val, bool):
         return default
     try:
-        return float(val)
-    except (ValueError, TypeError):
+        converted = float(val)
+        return converted if math.isfinite(converted) else default
+    except (ValueError, TypeError, OverflowError):
         return default
+
+
+def _usage_label(value, default: str) -> str:
+    return value.strip() if isinstance(value, str) and value.strip() else default
 
 
 def antigravity_rows(desk: Desk, since: float) -> list:
     """Cost rows for Antigravity ACP coordinator transcripts, pseudo-subagent helpers, and HTTP classifier."""
-    prices = desk.settings()["prices"]
+    settings = desk.settings()
+    prices = settings["prices"]
+    coordinator = settings.get("coordinator")
+    configured_provider = _usage_label(coordinator.get("provider") if isinstance(coordinator, dict) else None, "antigravity")
     per = defaultdict(lambda: {**{k: 0 for k in TOKEN_FIELDS}, "usd": 0.0, "priced_by": "no price", "turns": 0, "runs": 0})
 
     # 1. Antigravity coordinator transcripts recorded in .hansa/antigravity-sessions.json
@@ -617,14 +625,15 @@ def antigravity_rows(desk: Desk, since: float) -> list:
     seen_sids: set[str] = set()
     if isinstance(sessions, list):
         for entry in sessions:
-            if not isinstance(entry, dict) or not entry.get("id"):
+            if not isinstance(entry, dict):
                 continue
-            sid = str(entry["id"])
-            if sid in seen_sids:
+            sid = _usage_label(entry.get("id"), "")
+            if not sid or sid in seen_sids:
                 continue
             seen_sids.add(sid)
-            home = Path(str(entry.get("home") or os.path.expanduser("~")))
-            prov = str(entry.get("provider") or "antigravity")
+            home = Path(_usage_label(entry.get("home"), os.path.expanduser("~")))
+            prov = _usage_label(entry.get("provider"), configured_provider)
+            session_model = _usage_label(entry.get("model"), "?")
             tpath = home / ".gemini" / "antigravity-cli" / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
             if not tpath.is_file():
                 continue
@@ -633,9 +642,9 @@ def antigravity_rows(desk: Desk, since: float) -> list:
                     if not isinstance(rec, dict) or str(rec.get("type") or "").upper() != "PLANNER_RESPONSE":
                         continue
                     ts = _ts(rec.get("created_at") or rec.get("timestamp"))
-                    if ts < since:
+                    if not ts or ts < since:
                         continue
-                    model = str(rec.get("model") or entry.get("model") or "?")
+                    model = _usage_label(rec.get("model"), session_model)
                     think_tok = _safe_int(rec.get("thought_tokens") if rec.get("thought_tokens") is not None else rec.get("thinking_tokens"))
                     u = {
                         "in": _safe_int(rec.get("input_tokens")),
@@ -644,7 +653,7 @@ def antigravity_rows(desk: Desk, since: float) -> list:
                         "cache_write": _safe_int(rec.get("cache_write_tokens")),
                     }
                     usd, source, _ = pricing(model, u, prices)
-                    row = per[(_day(ts), "coordinator", model, prov)]
+                    row = per[(_day(ts), "coordinator", model, _usage_label(rec.get("provider"), prov), "")]
                     for k in TOKEN_FIELDS:
                         row[k] += u[k]
                     row["usd"] += usd or 0.0
@@ -656,25 +665,30 @@ def antigravity_rows(desk: Desk, since: float) -> list:
     # 2. Pseudo-subagent helper runs recorded in .hansa/helper-usage.jsonl
     helper_log = desk.state_dir / "helper-usage.jsonl"
     if helper_log.is_file():
-        co_prov = desk.settings().get("coordinator", {}).get("provider", "antigravity")
         try:
             for rec in records(helper_log):
                 if not isinstance(rec, dict):
                     continue
                 ts = _safe_float(rec.get("ts"))
-                if ts < since:
+                if not ts or ts < since:
                     continue
-                seat = str(rec.get("seat") or f"helper:{rec.get('role') or 'helper'}")
-                model = str(rec.get("model") or "?")
+                try:
+                    day = _day(ts)
+                except (ValueError, OverflowError, OSError):
+                    continue
+                role = _usage_label(rec.get("role"), "helper")
+                seat = _usage_label(rec.get("seat"), f"helper:{role}")
+                model = _usage_label(rec.get("model"), "?")
+                provider = _usage_label(rec.get("provider"), configured_provider)
                 u = rec.get("usage") if isinstance(rec.get("usage"), dict) else {}
                 norm_u = {k: _safe_int(u.get(k)) for k in TOKEN_FIELDS}
                 usd, source, _ = pricing(model, norm_u, prices)
-                row = per[(_day(ts), seat, model, co_prov)]
+                row = per[(day, seat, model, provider, "")]
                 for k in TOKEN_FIELDS:
                     row[k] += norm_u[k]
                 row["usd"] += usd or 0.0
                 row["priced_by"] = source
-                row["turns"] += _safe_int(rec.get("turns"))
+                # The helper log's legacy `turns` field counts tool calls. Only its run count is known.
                 row["runs"] += 1
         except OSError:
             pass
@@ -690,10 +704,12 @@ def antigravity_rows(desk: Desk, since: float) -> list:
                 if cost_usd <= 0.0:
                     continue
                 ts = _ts(rec.get("timestamp"))
-                if ts < since:
+                if not ts or ts < since:
                     continue
-                model = str(rec.get("model") or "classifier")
-                row = per[(_day(ts), "classifier", model, "auto-approve")]
+                model = _usage_label(rec.get("model"), "classifier")
+                stage = _usage_label(rec.get("stage"), "")
+                provider = _usage_label(rec.get("provider"), configured_provider)
+                row = per[(_day(ts), "classifier", model, provider, stage)]
                 row["usd"] += cost_usd
                 row["priced_by"] = "classifier estimate"
                 row["runs"] += 1
@@ -701,12 +717,13 @@ def antigravity_rows(desk: Desk, since: float) -> list:
             pass
 
     out = []
-    for (day, seat, model, provider), u in sorted(per.items()):
+    for (day, seat, model, provider, stage), u in sorted(per.items()):
         usd = None if u["priced_by"] == "no price" else u["usd"]
         out.append({
             "day": day, "seat": seat, "lane": "", "task": "", "goal": "", "provider": provider,
             "model": model, **{k: u[k] for k in TOKEN_FIELDS}, "usd": usd,
             "priced_by": u["priced_by"], "turns": u["turns"], "runs": u["runs"],
+            **({"stage": stage} if stage else {}),
         })
     return out
 

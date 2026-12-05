@@ -100,6 +100,47 @@ with open({str(self.calls)!r}, 'a') as out:
                 code = e.code
         return code, out.getvalue()
 
+    def test_antigravity_probes_acp_and_worker_tools_follow_the_desks_lanes(self):
+        agy = self.tool("agy", """
+            if sys.argv[1:] == ['--version']:
+                print('1.5.22')
+            elif sys.argv[1:] == ['acp', '--help']:
+                print('Usage: agy acp [flags]')
+            else:
+                sys.exit(2)
+        """)
+        sdk = self.tmp / "acp.py"
+        sdk.write_text("# importable SDK fixture\n", encoding="utf-8")
+        os.environ["PYTHONPATH"] = str(self.tmp)
+        for tool in ("node", "srt", "claude"):
+            (self.bin / tool).unlink()
+        desk = Desk(self.tmp / "desk")
+        settings = {"coordinator": {"provider": "ag"}, "lanes": {}, "providers": {
+            "ag": {"kind": "antigravity", "antigravity_path": str(agy)},
+            "claude": {"kind": "subscription"}, "codex": {"kind": "codex"}}}
+        with patch.object(desk, "settings", return_value=settings):
+            rows = self.rows(desk=desk)
+            self.assertEqual(rows["Antigravity (agy)"]["state"], "ok")
+            self.assertIn("ACP", rows["Antigravity (agy)"]["found"])
+            self.assertEqual(rows["Antigravity ACP SDK"]["state"], "ok")
+            self.assertTrue(any(c["name"] == "agy" and c["args"] == ["acp", "--help"] for c in self.recorded()))
+            self.assertEqual([rows[name]["state"] for name in ("Node", "srt", "Claude Code")], ["note"] * 3)
+
+            for provider, claude_state in (("claude", "fails"), ("codex", "note")):
+                with self.subTest(provider=provider):
+                    settings["lanes"] = {"worker": {"providers": [provider]}}
+                    rows = self.rows(desk=desk)
+                    self.assertEqual([rows[name]["state"] for name in ("Node", "srt")], ["fails", "fails"])
+                    self.assertEqual(rows["Claude Code"]["state"], claude_state)
+
+            sdk.write_text("raise ImportError('broken dependency fixture')\n", encoding="utf-8")
+            self.tool("agy", "print('Usage: agy [flags]')", path=agy)
+            rows = self.rows(desk=desk)
+            self.assertEqual(rows["Antigravity (agy)"]["state"], "fails")
+            self.assertIn("agy acp --help", rows["Antigravity (agy)"]["found"])
+            self.assertEqual(rows["Antigravity ACP SDK"]["state"], "fails")
+            self.assertIn("--seed", rows["Antigravity ACP SDK"]["fix"])
+
     def test_all_rows_and_commands_on_both_systems(self):
         for platform in ("darwin", "linux"):
             with self.subTest(platform=platform):

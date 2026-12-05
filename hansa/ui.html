@@ -723,6 +723,9 @@ const T = ZH ? {
   savedRest:"休息分钟数用于下次开始的休息，已有休息的结束时间不变。",
   savedSecurity:"禁读规则用于工作智能体、核验者和协调员的下次启动；正在运行的进程保留原有访问权限。",
   savedCoordinator:"协调员的设置在协调员下次启动时生效；如果会话是用 hansa coordinator 或 hansa up 启动的，有的从下一轮或下一个助手起就生效：hansa status 会说明是哪些。",
+  savedCoordAntigravity:"网页保存的模型和思考强度在 Antigravity 协调员下次启动时生效。要在当前会话切换，请在终端使用 /model 和 /effort。",
+  savedAntigravityCompact:"Antigravity 协调员在下次判断是否压缩时读取阈值，并遵循其策略中的上限和停用设置。",
+  keepalivePauseReasons:{idle:"空闲", idle_expired:"空闲超时", cache_misses:"连续未命中缓存", errors:"连续出错", rate_limited:"达到每小时上限", unknown:"原因未知"},
   savedCoordLaunchedNoPage:"协调员的会话是 hansa up 的启动器按记录的命令带着 Hansa 的 mod 启动的，但启动器没有把网页上协调员的任何设置交给 mod（旧版 hansa 的启动器，或者当时网页上协调员的模型或思考强度是 hansa 不接受的值）：协调员的模型、服务商和思考强度对正在运行的它不起作用。等网页上是 hansa 接受的值时 hansa up 再次启动它（Claude Code 2.1.306 或更新），或用 hansa coordinator 启动它后才生效。",
   savedCoordRecorded:"协调员的会话不是用 hansa coordinator 启动的，而是按记录的命令启动，hansa up 的启动器也没有带着 Hansa 的 mod 启动它：协调员的模型、服务商和思考强度对正在运行的它不起作用。等 hansa up 再次启动它（Claude Code 2.1.306 或更新），或用 hansa coordinator 启动它后才生效。",
   savedWorkingRecorded:"工作中压缩阈值对按记录的命令启动的会话不起作用（hansa up 的启动器不传它）：用 hansa coordinator 启动后才生效。",
@@ -973,6 +976,9 @@ const T = ZH ? {
   savedRest:"Rest minutes apply when the next rest begins; existing rest end times stay the same.",
   savedSecurity:"Not-read rules apply at the next worker, verifier or coordinator start; running processes keep their existing access.",
   savedCoordinator:"Coordinator settings apply at the coordinator's next start, and some sooner (from its next turn or next helper) in a session hansa coordinator or hansa up started: hansa status says which.",
+  savedCoordAntigravity:"The page's model and effort apply at the Antigravity coordinator's next start. Use /model and /effort in the TUI to switch during the current session.",
+  savedAntigravityCompact:"The Antigravity coordinator reads the thresholds at its next compaction decision and follows the limits and disabled settings in its policy.",
+  keepalivePauseReasons:{idle:"idle", idle_expired:"idle timeout", cache_misses:"consecutive cache misses", errors:"consecutive errors", rate_limited:"hourly limit reached", unknown:"unknown reason"},
   savedCoordLaunchedNoPage:"The coordinator's session was started by hansa up's launcher from a recorded command, with hansa's mod, but the launcher handed the mod none of the page's coordinator values (an older hansa's launcher, or the page then held a coordinator model or effort hansa does not accept): the coordinator's model, provider and effort do not reach it while it runs. They reach it once hansa up starts it again while the page holds values hansa accepts (Claude Code 2.1.306 or later), or you start it with hansa coordinator.",
   savedCoordRecorded:"The coordinator's session was started outside hansa coordinator, from a recorded command, and hansa up's launcher did not start it with hansa's mod: the coordinator's model, provider and effort do not reach it while it runs. They reach it once hansa up starts it again (Claude Code 2.1.306 or later) or you start it with hansa coordinator.",
   savedWorkingRecorded:"The working compaction threshold does not reach a session started from a recorded command (hansa up's launcher does not pass it): it applies once you start the session with hansa coordinator.",
@@ -2525,8 +2531,9 @@ function buildAntigravityCard(ag) {
   const tierCounts = T.autoReviewTiers(aa.tier0_allow || 0, aa.tier0_deny || 0, aa.tier1_cache_hit || 0,
     aa.tier2_allow || 0, aa.tier2_deny || 0);
   const locked = aa.lockdown || {};
+  const lockedSessions = Array.isArray(locked.sessions) ? locked.sessions : [];
   const reviewNotes = [aa.fallback_reason, ...(locked.count ? [
-    T.autoReviewLockdown(locked.count, aa.lockdown_denials || 0), ...new Set((locked.sessions || []).map(s => s.reason))
+    T.autoReviewLockdown(locked.count, aa.lockdown_denials || 0), ...new Set(lockedSessions.map(s => s?.reason))
   ] : [])].filter(Boolean);
   const helpers = Array.isArray(agLive.active_helpers) ? agLive.active_helpers : [];
   const title = ZH ? "Antigravity ACP 协调员（只读）" : "Antigravity ACP coordinator (read-only)";
@@ -2536,9 +2543,10 @@ function buildAntigravityCard(ag) {
       + (stall.last_upstream_error ? ` · ${stall.last_upstream_error}` : "")
     : (agLive.busy ? (ZH ? "运行中" : "busy") : (ZH ? "空闲" : "idle"));
   const thoughtLabel = agLive.thought_level || (ZH ? "默认" : "default");
-  const idleK = lim.idle_compact_tokens != null ? Math.round(Number(lim.idle_compact_tokens) / 1000) : null;
-  const workK = lim.working_compact_tokens != null ? Math.round(Number(lim.working_compact_tokens) / 1000) : null;
-  const limitNote = workK ? `${ZH ? "阈值" : "Limits"} ${idleK != null ? idleK + "k/" : ""}${workK}k` : "";
+  const limits = [lim.idle_compact_tokens, lim.working_compact_tokens].filter(Number.isFinite);
+  const limitLabel = tokens => tokens === 0 ? (ZH ? "停用" : "disabled")
+    : tokens < 1000 ? fmt(tokens) : `${Math.round(tokens / 1000)}k`;
+  const limitNote = limits.length ? `${ZH ? "阈值" : "Limits"} ${limits.map(limitLabel).join(" / ")}` : "";
   const ka = agLive.keepalive && typeof agLive.keepalive === "object" ? agLive.keepalive : null;
   const kaNote = ka ? (() => {
     const st = ka.state || (ka.enabled ? "standby" : "off");
@@ -2550,13 +2558,18 @@ function buildAntigravityCard(ag) {
       return ZH ? `缓存保活 ${cd} · 命中 ${hits}/${pings}` : `Cache keepalive ${cd} · hits ${hits}/${pings}`;
     }
     if (st === "pinging") return ZH ? "缓存保活探测中…" : "Cache keepalive pinging…";
-    if (st === "paused") return ZH ? `缓存保活已暂停 (${ka.paused_reason || "idle"})` : `Cache keepalive paused (${ka.paused_reason || "idle"})`;
+    if (st === "paused") {
+      const reason = ka.paused_reason || "idle", reasons = T.keepalivePauseReasons;
+      return `${ZH ? "缓存保活已暂停" : "Cache keepalive paused"} (${Object.hasOwn(reasons, reason) ? reasons[reason] : reasons.unknown})`;
+    }
     if (st === "standby") return ZH ? "缓存保活待机" : "Cache keepalive standby";
     return ZH ? "缓存保活关闭" : "Cache keepalive off";
   })() : "";
-  const stateSub = helpers.length
-    ? `${ZH ? "活跃助手" : "Helpers"}: ${helpers.map(x => x.role).join(", ")}`
-    : (kaNote || (ZH ? "通过终端 TUI 交互" : "Interact via terminal TUI"));
+  const helperNote = helpers.length ? `${ZH ? "活跃助手" : "Helpers"}: ${helpers.map(x => {
+    const label = `helper_${x?.role}`;
+    return Object.hasOwn(T, label) ? T[label] : T.seat_helper;
+  }).join(ZH ? "、" : ", ")}` : "";
+  const stateSub = [helperNote, kaNote].filter(Boolean).join(" · ") || (ZH ? "通过终端 TUI 交互" : "Interact via terminal TUI");
   return h("div", {id:"status-antigravity"}, dashboardPanel(title, "status", helpers.length,
     h("div", {class:"metric-grid"},
       summaryCard(ZH ? "模型" : "Model", `${agLive.model || "?"} (${thoughtLabel})`, agLive.provider || "antigravity", "status"),
@@ -2643,11 +2656,12 @@ async function renderStatus(force) {
         h("div", {class:"principal-actions"}, h("button", {disabled:SETTINGS_LOCKED, "data-outside-action":"", "data-status-focus":`top-up:${p.name}`,
           onclick:() => topUpProvider(p.name)}, T.toppedUp))))) : null) : null;
   statusPicture = h("div", {id:"status-picture"}, pipelineStrip(st), laneTracks(st), atWorkSection(st.at_work));
-  const hasAgProvider = Array.isArray(st.providers) && st.providers.some(p => p && p.kind === "antigravity");
-  if (!hasAgProvider) {
+  if (st.antigravity_coordinator !== true) {
     agStatusData = null;
+    agStatusFlight = null;
   } else if (!agStatusFlight) {
-    agStatusFlight = api("/api/antigravity-status").then(reply => {
+    const flight = api("/api/antigravity-status").then(reply => {
+      if (agStatusFlight !== flight) return;
       agStatusData = reply && reply.running ? reply : null;
       const curRoot = $("#tab-status"), curActive = document.activeElement;
       if (curRoot && curRoot.contains(curActive) && ["INPUT", "TEXTAREA", "SELECT"].includes(curActive.tagName)) return;
@@ -2657,12 +2671,14 @@ async function renderStatus(force) {
       else if (slot && !fresh) slot.remove();
       else if (!slot && fresh && pic && pic.parentNode) pic.parentNode.insertBefore(fresh, pic);
     }).catch(() => {
+      if (agStatusFlight !== flight) return;
       agStatusData = null;
       const curRoot = $("#tab-status"), curActive = document.activeElement;
       if (curRoot && curRoot.contains(curActive) && ["INPUT", "TEXTAREA", "SELECT"].includes(curActive.tagName)) return;
       const slot = $("#status-antigravity");
       if (slot) slot.remove();
-    }).finally(() => { agStatusFlight = null; });
+    }).finally(() => { if (agStatusFlight === flight) agStatusFlight = null; });
+    agStatusFlight = flight;
   }
   const agCard = buildAntigravityCard(agStatusData);
   $("#tab-status").replaceChildren(...shown([
@@ -3159,8 +3175,10 @@ const settingText = value => JSON.stringify(settingValue(value));
 // hansa/web.py, plugin.reach): r is undefined when the answer has none, and then one text true in every case is said.
 function coordinatorSavedNotes(c, r) {
   if (!r) return [c.model || c.effort ? T.savedCoordinator : null, c.working ? T.savedWorking : null,
-    c.helpers ? T.savedHelpersAbsent : null];
+    c.helpers ? T.savedHelpersAbsent : null, c.idle ? T.savedIdle : null];
   const model = c.model || (c.providers && r.moved), out = [];
+  if (r.session === "antigravity") return [model || c.effort ? T.savedCoordAntigravity : null,
+    c.working || c.idle ? T.savedAntigravityCompact : null, c.helpers ? T.savedHelpersCurrent : null];
   // a session hansa up's launcher started from a recorded command with hansa's mod: its model, effort and helpers as a
   // session hansa coordinator started; its working threshold as any session from a recorded command
   // launched_no_page: the launcher gave it the mod but none of the page's values, so the mod sends nothing
@@ -3185,6 +3203,7 @@ function coordinatorSavedNotes(c, r) {
     if (r.session === "mod" && r.helpers === "behind") out.push(T.savedHelpersModBehind(r.why || ""));
   } else if (c.helpers) out.push(recorded ? T.savedHelpersRecorded : r.helpers === "behind" ? T.savedHelpersBehind(r.why || "")
     : r.helpers === "absent" ? T.savedHelpersAbsent : T.savedHelpersCurrent);
+  if (c.idle) out.push(T.savedIdle);
   return out;
 }
 // What a save says, worked out before it from what it changes; the answer gives when the coordinator's settings apply
@@ -3195,14 +3214,14 @@ function settingsSavedMessage(settings) {
   const coordinatorChanged = key => settingText(settings.coordinator?.[key]) !== settingText(before.coordinator?.[key]);
   const compact = {...settingsDefaults.coordinator_compact, ...settings.coordinator_compact};
   const c = {model:coordinatorChanged("provider") || coordinatorChanged("model"), effort:coordinatorChanged("effort"),
-    working:compactChanged("working_at"), helpers:changed("helpers_model") || changed("helpers_effort"), providers:changed("providers")};
+    idle:compactChanged("idle_at"), working:compactChanged("working_at"),
+    helpers:changed("helpers_model") || changed("helpers_effort"), providers:changed("providers")};
   return reach => [T.saved,
     changed("prices") ? T.savedPrices : null,
     changed("providers") ? T.savedProviders : null,
     changed("cool_minutes") ? T.savedRest : null,
     changed("workers_may_not_read") ? T.savedSecurity : null,
     ...coordinatorSavedNotes(c, reach),
-    compactChanged("idle_at") ? T.savedIdle : null,
     GROUP_KEYS.releases.some(changed) ? T.savedReleases : null,
     (GROUP_KEYS.alerts.some(changed) || pushDraftDirty()) ? T.savedAlerts : null,
     compact.idle_at >= compact.working_at ? T.compactIdleWarning : null].filter(Boolean).join(" ");

@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from . import without_session
-from .desk import claude_bin, listed_desks, program
+from .desk import claude_bin, coordinator_adapter_kind, listed_desks, program, provider_entry
 from .menu import language
 
 
@@ -52,16 +52,12 @@ def package_version(executable):
     return ""
 
 
-def _desk_uses_claude(desk) -> bool:
+def _desk_uses_claude(settings: dict, coordinator) -> bool:
     """Return True if the desk's coordinator or any lane uses a Claude-based provider."""
     try:
-        from .desk import coordinator_adapter_kind, provider_entry
-        s = desk.settings()
-        coord_p = provider_entry(s, (s.get("coordinator") or {}).get("provider", ""))
-        if not coordinator_adapter_kind(coord_p):
+        if not coordinator_adapter_kind(coordinator):
             return True
-        providers = s.get("providers") or {}
-        for lane in (s.get("lanes") or {}).values():
+        for lane in (settings.get("lanes") or {}).values():
             if not isinstance(lane, dict):
                 continue
             raw_provs = lane.get("providers") or []
@@ -69,17 +65,9 @@ def _desk_uses_claude(desk) -> bool:
                 pname = item if isinstance(item, str) else (item.get("provider") if isinstance(item, dict) else "")
                 if not pname:
                     continue
-                try:
-                    p = provider_entry(s, pname)
-                except Exception:
-                    continue
-                if p.get("kind") in (None, "", "subscription", "compatible"):
+                p = provider_entry(settings, pname)
+                if isinstance(p, dict) and p.get("kind") in (None, "", "subscription", "compatible"):
                     return True
-        if not (s.get("lanes") or {}):
-            return any(
-                isinstance(p, dict) and p.get("kind") in (None, "", "subscription", "compatible")
-                for p in providers.values()
-            )
         return False
     except Exception:
         return True
@@ -93,17 +81,18 @@ def check(lang=None, *, desk=None, antigravity=False):
 
     ag_mode = bool(antigravity)
     ag_provider = None
+    claude_needed = worker_tools_needed = True
     if desk is not None:
         try:
-            from .desk import coordinator_adapter_kind, provider_entry
             s = desk.settings()
             coord_p = provider_entry(s, (s.get("coordinator") or {}).get("provider", ""))
+            claude_needed = _desk_uses_claude(s, coord_p)
             if coordinator_adapter_kind(coord_p) and coord_p.get("kind") == "antigravity":
                 ag_mode = True
                 ag_provider = coord_p
+                worker_tools_needed = bool(s.get("lanes"))
         except Exception:
             pass
-    claude_needed = True if desk is None else _desk_uses_claude(desk)
 
     def tr(en, zh):
         return zh if lang == "zh" else en
@@ -310,20 +299,23 @@ def check(lang=None, *, desk=None, antigravity=False):
         except OSError as e:
             row("Sandbox", "fails", str(e), need, repair)
 
-    # When checking an Antigravity-only desk (no Claude coordinator or Claude/compatible lanes),
-    # downgrade missing Claude Code / login from failing to informational notes.
-    if ag_mode and not claude_needed:
-        for r in rows:
-            if r["name"] in ("Claude Code", "Claude login") and r["state"] == "fails":
-                r["state"] = "note"
-                r["need"] = tr("only needed if you add Claude or Anthropic-compatible workers",
-                               "仅在配置 Claude 或 Anthropic 兼容工作智能体时需要")
+    for r in rows:
+        if r["state"] != "fails":
+            continue
+        if not claude_needed and r["name"] in ("Claude Code", "Claude login"):
+            r["state"] = "note"
+            r["need"] = tr("only needed if you add Claude or Anthropic-compatible workers",
+                           "仅在配置 Claude 或 Anthropic 兼容工作智能体时需要")
+        if not worker_tools_needed and r["name"] in ("Node", "srt", "Sandbox", "bubblewrap", "socat"):
+            r["state"] = "note"
+            r["need"] = (tr("used by worker lanes or the optional pi-tui", "工作线或可选的 pi-tui 需要")
+                         if r["name"] == "Node" else tr("used by worker lanes", "工作线需要"))
 
     if ag_mode:
         from . import acp_host, coord_antigravity
 
-        ag_fix = tr("Install Antigravity CLI (`agy`) or set provider antigravity_path / HANSA_ANTIGRAVITY_BIN",
-                    "安装 Antigravity CLI（agy）或配置服务商 antigravity_path / HANSA_ANTIGRAVITY_BIN")
+        ag_fix = tr("Install or update Antigravity CLI (`agy`), or set provider antigravity_path / HANSA_ANTIGRAVITY_BIN",
+                    "安装或更新 Antigravity CLI（agy），或配置服务商 antigravity_path / HANSA_ANTIGRAVITY_BIN")
         ag_need = tr("present (`agy acp` coordinator)", "已安装（用于 `agy acp` 协调席）")
         try:
             ag_bin = coord_antigravity.resolve_antigravity_bin(ag_provider, env=env)
@@ -334,17 +326,27 @@ def check(lang=None, *, desk=None, antigravity=False):
         else:
             ok, error, output = run([ag_bin, "--version"])
             found = f"{output} ({ag_bin})" if ok else f"{ag_bin}: {error}"
+            if ok:
+                help_ok, help_error, help_text = run([ag_bin, "acp", "--help"])
+                ok = help_ok and bool(re.search(r"(?im)^\s*usage:\s+(?:\S+\s+)?acp(?:\s|$)", help_text))
+                if ok:
+                    found += tr("; ACP subcommand available", "；支持 ACP 子命令")
+                else:
+                    found += tr("; `agy acp --help` did not confirm ACP support", "；`agy acp --help` 未确认支持 ACP")
+                    if help_error:
+                        found += f" ({help_error})"
             row("Antigravity (agy)", "ok" if ok else "fails", found, ag_need, ag_fix)
 
         req_fix = tr(
-            "uv venv --python 3.13 .venv && .venv/bin/pip install -r requirements-antigravity.txt",
-            "在仓库目录下创建 Python 3.10–3.15 虚拟环境：uv venv --python 3.13 .venv && .venv/bin/pip install -r requirements-antigravity.txt",
+            "uv venv --seed --python 3.13 .venv && .venv/bin/pip install -r requirements-antigravity.txt",
+            "在仓库目录下创建 Python 3.10–3.15 虚拟环境：uv venv --seed --python 3.13 .venv && .venv/bin/pip install -r requirements-antigravity.txt",
         )
-        acp_ok = acp_host.acp_available()
+        python_flags = ["-S"] if sys.flags.no_site else []
+        acp_ok, acp_error, _ = run([sys.executable, *python_flags, "-c", "import acp"], quiet=True)
         row("Antigravity ACP SDK",
             "ok" if acp_ok else "fails",
-            tr("agent-client-protocol installed", "已安装 agent-client-protocol") if acp_ok
-            else tr("missing agent-client-protocol", "缺少 agent-client-protocol"),
+            tr("agent-client-protocol imports successfully", "可导入 agent-client-protocol") if acp_ok
+            else tr(f"cannot import agent-client-protocol ({acp_error})", f"无法导入 agent-client-protocol（{acp_error}）"),
             tr("required for Antigravity ACP coordinator", "Antigravity ACP 协调席必需"),
             req_fix)
 

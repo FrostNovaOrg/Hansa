@@ -74,6 +74,7 @@ def build() -> str:
 
 
 SHIPPED = ("card.md", "ui.html", "no-signature")  # hansa's own files besides its Python sources and agents/*.md
+PI_TUI_SHIPPED = ("main.mjs", "package.json", "package-lock.json")
 # The coordinator's mod (plugin.py): its manifest, hooks file and script, which the session loads, and its own tests,
 # which Claude Code's test kit runs only from inside the mod's folder (claude plugin test hansa/mod)
 MOD_SHIPPED = ("mod/.claude-plugin/plugin.json", "mod/hooks/hooks.json", "mod/hooks/*.js", "mod/tests/*.test.ts")
@@ -85,6 +86,8 @@ def shipped(rel: Path) -> bool:
         return False
     if len(rel.parts) == 1:
         return rel.suffix == ".py" or rel.name in SHIPPED
+    if rel.parts[:2] == ("acp_host", "pi_tui"):
+        return len(rel.parts) == 3 and rel.name in PI_TUI_SHIPPED
     if rel.parts[0] in ("bench", "project_memory", "acp_host", "auto_approve"):
         return len(rel.parts) == 2 and rel.suffix == ".py"
     if rel.parts[0] == "example":  # the sample `hansa example` copies into a new folder
