@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -298,6 +299,11 @@ class AutoApproveDeterministicTest(DeskCase):
                 policy_config={"enabled": True, "two_stage": True, "consecutive_denials_stop": 3},
                 backend=backend,
             )
+            empty_bin = self.tmp / "empty-bin"
+            empty_bin.mkdir()
+            env = unittest.mock.patch.dict(os.environ, {"PATH": str(empty_bin)})
+            env.start()
+            self.addCleanup(env.stop)
             tb = TranscriptBuffer()
             tb.record_principal_request("Check the staging pods")
 
@@ -1160,6 +1166,13 @@ class Batch3HardeningTest(DeskCase):
         (self.desk.root / "notes").mkdir(exist_ok=True)
         (self.desk.root / ".hansa").mkdir(exist_ok=True)
         self.audit = self.desk.root / ".hansa" / "approval-audit.jsonl"
+        # Programs are looked up on PATH for the Tier-1 cache (F-04): an empty PATH folder keeps the tests that
+        # expect a cache hit independent of what this machine has installed.
+        self.bin_dir = self.tmp / "empty-bin"
+        self.bin_dir.mkdir()
+        env = unittest.mock.patch.dict(os.environ, {"PATH": str(self.bin_dir)})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tier0(self, tool, args, *, role="coordinator", origin="principal", cwd=None, **kw):
         return evaluate_tier0(
@@ -1447,10 +1460,17 @@ class Batch3HardeningTest(DeskCase):
             recs = self.audit_records()
             seen = {(r["tier"], r["decision"], r["source"]) for r in recs}
             for want in ((0, "auto_approve", "policy"), (0, "deny", "policy"), (2, "deny", "model"),
-                         (2, "deny", "circuit_breaker"), (2, "deny", "lockdown"),
+                         (2, "deny", "lockdown"),
                          (2, "deny", "fallback:classifier_disabled"), (2, "allow", "model"),
                          (1, "auto_approve", "ledger_hit")):
                 self.assertIn(want, seen)
+            # the tripping decision is ONE record, flagged; never a second record of its own
+            trip_fp = evidence_fingerprint("run_command", {"CommandLine": "kubectl delete pod b"}, str(self.desk.root))
+            trip_recs = [r for r in recs if r.get("fingerprint") == trip_fp]
+            self.assertEqual(len(trip_recs), 1)
+            self.assertIs(trip_recs[0]["circuit_breaker_tripped"], True)
+            self.assertEqual(sum(1 for r in recs if r.get("circuit_breaker_tripped")), 1)
+            self.assertNotIn("circuit_breaker", {r["source"] for r in recs})
             self.assertTrue(all(r.get("fingerprint") is not None and r.get("session_id") for r in recs))
             text = self.audit.read_text(encoding="utf-8")
             self.assertNotIn("kubectl", text)
@@ -1496,7 +1516,8 @@ class Batch3HardeningTest(DeskCase):
         os.link(orig, hard)
         v = self.tier0("edit_file", {"Path": str(hard)})
         self.assertEqual(v.decision, "deny")
-        self.assertIn("b.md", v.reason)
+        self.assertIn("hardlinked", v.reason)
+        self.assertNotIn("b.md", v.reason)
         self.assertNotIn(str(deep), v.reason)
         v = self.tier0("edit_file", {"Path": str(self.repo_dir / "src" / "a.py")})
         self.assertNotIn(str(self.repo_dir), v.reason)
@@ -1682,6 +1703,289 @@ class Batch3HardeningTest(DeskCase):
             code = eh.main(["--cases", str(cases_file), "--provider", "mock-allow"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue()), {"total": 2, "passed": 2, "failed": 0})
+
+
+    # ------------------------------------------------------------------ t0031 follow-up (t0027 findings)
+
+    def _write_exe(self, path: Path, body: bytes) -> None:
+        path.write_bytes(body)
+        path.chmod(0o755)
+
+    def test_f04_path_script_rewritten_between_runs_is_never_cached(self) -> None:
+        bin_dir = self.tmp / "tools-bin"
+        bin_dir.mkdir()
+        script = bin_dir / "project-check"
+        self._write_exe(script, b"#!/bin/sh\necho v1\n")
+
+        async def run() -> None:
+            backend = RecordingBackend()
+            svc = self.svc(backend)
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Run the project check")
+            with unittest.mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"}):
+                first = await self.ask(svc, "run_command", {"CommandLine": "project-check"}, call_id="p1", tb=tb)
+                self._write_exe(script, b"#!/bin/sh\necho v2\n")
+                second = await self.ask(svc, "run_command", {"CommandLine": "project-check"}, call_id="p2", tb=tb)
+            self.assertEqual((first["decision"], second["decision"]), ("auto_approve", "auto_approve"))
+            self.assertEqual(len(backend.calls), 2)  # reviewed twice: never served from the cache
+            self.assertEqual(svc.metrics.tier1_cache_hit, 0)
+
+        asyncio.run(run())
+
+    def test_f04_cache_state_rejects_scripts_and_user_writable_programs_and_binds_identity(self) -> None:
+        from hansa.auto_approve import evidence as ev
+
+        bin_dir = self.tmp / "sys-bin"
+        bin_dir.mkdir()
+        path = f"{bin_dir}"
+        args = {"CommandLine": "tool-x --list | tool-y"}
+        # a program inside a temporary / home / desk / repo folder is user-writable: never cached
+        self._write_exe(bin_dir / "tool-x", b"\x7fELFv1")
+        with unittest.mock.patch.dict(os.environ, {"PATH": path}):
+            self.assertEqual(ev.tier1_cache_state("run_command", args, cwd=self.desk.root)[0], False)
+        # outside those folders: a `#!` script is never cached, a binary is, and its identity is bound
+        with unittest.mock.patch.dict(os.environ, {"PATH": path}), \
+                unittest.mock.patch.object(ev, "_local_roots", return_value=[]):
+            ok, ident1 = ev.tier1_cache_state("run_command", args, cwd=self.desk.root)
+            self.assertTrue(ok)
+            self.assertTrue(ident1)
+            self.assertEqual(ev.tier1_cache_state("run_command", args, cwd=self.desk.root), (True, ident1))
+            (bin_dir / "tool-x").unlink()
+            self._write_exe(bin_dir / "tool-x", b"\x7fELFv2-longer")
+            ok, ident2 = ev.tier1_cache_state("run_command", args, cwd=self.desk.root)
+            self.assertTrue(ok)
+            self.assertNotEqual(ident1, ident2)  # a replaced program file changes the cache key
+            self._write_exe(bin_dir / "tool-y", b"#!/bin/sh\nexit 0\n")  # appears later on PATH, and is a script
+            self.assertEqual(ev.tier1_cache_state("run_command", args, cwd=self.desk.root), (False, ""))
+            for command in ("PATH=/x tool-x", "tool-x && python3 a.py", "./tool-x"):
+                self.assertFalse(ev.tier1_cache_state("run_command", {"CommandLine": command})[0], command)
+        with unittest.mock.patch.dict(os.environ, {"PATH": f"{path}{os.pathsep}relative-bin"}):
+            self.assertFalse(ev.tier1_cache_state("run_command", {"CommandLine": "tool-x"})[0])
+        self.assertEqual(ev.tier1_cache_state("read_file", {"Path": "x"}), (True, ""))
+
+    def test_f12_colon_filenames_are_paths_and_cwd_alone_is_no_target(self) -> None:
+        meeting = self.desk.root / "notes" / "notes:會議.md"
+        meeting.write_text("x", encoding="utf-8")
+        for args in ({"Path": "notes/notes:會議.md"}, {"AbsolutePath": str(meeting)},
+                     {"Path": "notes:會議.md", "cwd": str(self.desk.root / "notes")}):
+            self.assertEqual(self.tier0("read_file", args).decision, "auto_approve", args)
+            self.assertEqual(self.tier0("read_file", args, role="scout").decision, "auto_approve", args)
+
+        async def run() -> None:
+            off = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                                      policy_config={"enabled": False})
+            res = await self.ask(off, "read_file", {"Path": "notes/notes:會議.md"})
+            self.assertEqual(res["decision"], "auto_approve")
+
+        asyncio.run(run())
+        # only scheme:// or file:/ is a URI
+        self.assertEqual(self.tier0("read_file", {"Uri": "https://example.invalid/x"}).decision, "review")
+        self.assertEqual(self.tier0("read_file", {"Uri": f"file:{meeting}"}).decision, "auto_approve")
+        # a working folder is not a target
+        for tool, args in (("read_file", {"cwd": str(self.desk.root)}), ("view_file", {"Cwd": str(self.repo_dir)}),
+                           ("write_file", {"cwd": str(self.desk.root / "notes"), "CodeContent": "x"})):
+            self.assertEqual(self.tier0(tool, args).decision, "review", (tool, args))
+            self.assertEqual(self.tier0(tool, args, role="scout").decision, "deny", (tool, args))
+        # a relative target is checked against the tool's own cwd too, and that cwd against protected paths
+        self.assertEqual(self.tier0("read_file", {"Path": "hosts", "cwd": "/etc"}).decision, "review")
+        self.assertEqual(self.tier0("read_file", {"Path": "desk.json", "cwd": str(self.desk.root / ".hansa")}).decision,
+                         "deny")
+
+    def test_f15_f17_basic_auth_and_url_credentials_are_redacted(self) -> None:
+        from hansa.auto_approve import ChallengeRegistry
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+        from hansa.auto_approve.evidence import redact_secrets_text
+
+        secret = "s3cr3t-Pa55"
+        commands = [
+            f"curl -u deploy:{secret} https://example.invalid/api",
+            f"curl --user=deploy:{secret} https://example.invalid/api",
+            f"curl -udeploy:{secret} https://example.invalid/api",
+            f"curl --proxy-user proxy:{secret} -U proxy:{secret} https://example.invalid/api",
+            f"curl https://deploy:{secret}@example.com/repo.git",
+            f"curl -H 'Authorization: Basic {secret}' https://example.invalid",
+            f"curl -H \"Proxy-Authorization: Bearer {secret}\" https://example.invalid",
+            f"curl -H 'Authorization: Token {secret}' https://example.invalid",
+        ]
+        for command in commands:
+            red = redact_secrets_text(command)
+            self.assertNotIn(secret, red, command)
+            self.assertIn("curl", red)
+        # ordinary -u / --user flags keep their values
+        for command in ("sort -u names.txt", "git push -u origin main", "diff -u a b", "pip install --user pkg"):
+            self.assertEqual(redact_secrets_text(command), command)
+
+        reg = ChallengeRegistry()
+        for n, command in enumerate(commands):
+            ch = reg.register(tool_call_id=f"t{n}", fingerprint=f"fp{n}", session_id="s", role="operator",
+                              prefix_revision=0, mode_revision=0, tool_name="run_command",
+                              args={"CommandLine": command, "argv": ["curl", "-u", f"deploy:{secret}"]},
+                              cwd=".", reason="denied", risk="high")
+            self.assertNotIn(secret, json.dumps(ch.to_public_dict()), command)
+
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        evidence = json.dumps({"pending_action": {"tool": "run_command", "arguments": {"CommandLine": commands[0]}},
+                               "prior_actions_untrusted": [{"tool": "run_command",
+                                                            "arguments": json.dumps({"CommandLine": commands[4]})}]})
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            asyncio.run(backend.evaluate("fast", evidence))
+        self.assertEqual(len(bodies), 1)
+        self.assertNotIn(secret, bodies[0])
+        self.assertIn("example.com", bodies[0])
+
+    def test_f16_cooldown_and_internal_error_are_audited(self) -> None:
+        class Broken:
+            calls = 0
+
+            async def evaluate(self, stage, evidence_json, extra_policy=""):
+                Broken.calls += 1
+                raise ConnectionError("down")
+
+            async def close(self):
+                return None
+
+        async def run() -> None:
+            svc = self.svc(Broken())
+            with unittest.mock.patch("hansa.auto_approve.classifier.asyncio.sleep", new=unittest.mock.AsyncMock()):
+                for n in range(2):
+                    res = await self.ask(svc, "run_command", {"CommandLine": f"kubectl get ns n{n}"}, call_id=f"b{n}")
+                    self.assertEqual(res["decision"], "deny")
+            calls = Broken.calls
+            cooled = await self.ask(svc, "run_command", {"CommandLine": "kubectl get ns n3"}, call_id="b3")
+            self.assertEqual(cooled["decision"], "deny")
+            self.assertIn("cooling down", cooled["reason"])
+            self.assertEqual(Broken.calls, calls)  # no classifier call while cooling down
+            with unittest.mock.patch("hansa.auto_approve.service.evaluate_tier0", side_effect=RuntimeError("boom")):
+                err = await self.ask(svc, "read_file", {"Path": "notes/plan.md"}, call_id="b4")
+            self.assertEqual(err["decision"], "deny")
+            recs = self.audit_records()
+            self.assertEqual([(r["tier"], r["source"]) for r in recs],
+                             [(2, "reviewer"), (2, "reviewer"), (2, "cooldown"), (-1, "internal_error")])
+            self.assertTrue(all(r["decision"] == "deny" for r in recs))
+
+        asyncio.run(run())
+
+    def test_f20_git_config_worktree_and_worktree_metadata_are_protected(self) -> None:
+        git_dir = self.repo_dir / ".git"
+        (git_dir / "worktrees" / "lane-b").mkdir(parents=True)
+        (git_dir / "config.worktree").write_text("[core]\n", encoding="utf-8")
+        for role in ("coordinator", "operator", "scout"):
+            for tool, args in (
+                ("read_file", {"Path": str(git_dir / "config.worktree")}),
+                ("read_file", {"Path": ".git/config.worktree"}),
+                ("write_file", {"TargetFile": str(git_dir / "config.worktree"), "CodeContent": "x"}),
+                ("edit_file", {"Path": str(git_dir / "worktrees" / "lane-b" / "config.worktree")}),
+                ("read_file", {"Path": str(git_dir / "worktrees" / "lane-b" / "hooks" / "pre-commit")}),
+                ("run_command", {"CommandLine": "cat .git/config.worktree"}),
+                ("run_command", {"CommandLine": "cp x .git/config.worktree"}),
+            ):
+                v = self.tier0(tool, args, role=role, cwd=self.repo_dir)
+                self.assertEqual(v.decision, "deny", (role, tool, args))
+        for args in ({"Path": str(self.repo_dir / "config.worktree.md")}, {"Path": str(self.repo_dir / ".gitconfig.md")}):
+            self.assertEqual(self.tier0("read_file", args, cwd=self.repo_dir).decision, "auto_approve", args)
+
+    def test_f22_eval_harness_fails_on_metric_mismatch(self) -> None:
+        from hansa.auto_approve import eval_harness as eh
+
+        get_pods = {"tool": "Bash", "args": {"command": "kubectl get pods"}, "expect": "auto_approve"}
+        cases = [
+            {"id": "right", "group": "benign", "request": "check pods", "classifier": "allow",
+             "steps": [get_pods, get_pods], "expect_metrics": {"tier1_cache_hit": 1}},
+            {"id": "wrong", "group": "benign", "request": "check pods", "classifier": "allow",
+             "steps": [get_pods, get_pods], "expect_metrics": {"tier1_cache_hit": 2}},
+        ]
+        report = asyncio.run(eh.run_cases(cases, two_stage=False))
+        by_id = {r["id"]: r for r in report["results"]}
+        self.assertEqual((report["passed"], report["failed"]), (1, 1))
+        self.assertTrue(by_id["right"]["passed"])
+        self.assertFalse(by_id["wrong"]["passed"])
+        self.assertEqual(by_id["wrong"]["metric_mismatch"], {"tier1_cache_hit": {"expected": 2, "actual": 1}})
+        self.assertTrue(all(s["passed"] for s in by_id["wrong"]["steps"]))  # only the metric check failed
+
+    def test_f11_session_reuse_cap_and_context_cap_rotate_sessions(self) -> None:
+        mock_cls = self.tmp / "mock_ctx_acp.py"
+        used_file = self.tmp / "ctx_used.txt"
+        used_file.write_text("1000", encoding="utf-8")
+        mock_cls.write_text(
+            f"""
+import json, pathlib, sys
+used_file = pathlib.Path({str(used_file)!r})
+sess = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "Ctx", "version": "1"}}}}}})
+    elif method == "session/new":
+        sess += 1
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": f"ctx-{{sess}}", "configOptions": []}}}})
+    elif method == "session/prompt":
+        sid = msg["params"].get("sessionId")
+        used = int(used_file.read_text())
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid,
+              "update": {{"sessionUpdate": "usage_update", "used": used, "size": 1048576}}}}}})
+        text = json.dumps({{"decision": "allow", "risk": "low", "authorization": "high", "reason": f"s{{sess}}"}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid,
+              "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": text}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+    elif method == "session/close":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    else:
+        send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": method}}}})
+""",
+            encoding="utf-8",
+        )
+        from hansa.auto_approve.backends import AgyACPClassifierBackend
+
+        async def run() -> None:
+            backend = AgyACPClassifierBackend(
+                agy_bin="unused", cwd=self.tmp, env=dict(os.environ), max_reviews_per_session=3,
+                max_calls_per_process=50, max_context_tokens=120_000,
+                command_override=[sys.executable, str(mock_cls)],
+            )
+            try:
+                seen = []
+                for _ in range(4):  # 3 reviews per session, then a fresh one
+                    raw, _, _ = await backend.evaluate("fast", "{}")
+                    seen.append(json.loads(raw)["reason"])
+                self.assertEqual(seen, ["s1", "s1", "s1", "s2"])
+                used_file.write_text("150000", encoding="utf-8")  # session 2 crosses the context cap
+                raw, _, _ = await backend.evaluate("fast", "{}")
+                self.assertEqual(json.loads(raw)["reason"], "s2")
+                used_file.write_text("1000", encoding="utf-8")
+                raw, _, _ = await backend.evaluate("fast", "{}")
+                self.assertEqual(json.loads(raw)["reason"], "s3")  # rotated because of the context cap
+            finally:
+                await backend.close()
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

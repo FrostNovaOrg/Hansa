@@ -6,7 +6,8 @@ that no LLM classifier may ever override:
   recursive symlink resolution, hardlink rejection (nlink != 1), and absolute protection
   of .agents/, .claude/, .gemini/, .codex/, AGENTS.md, CLAUDE.md, KIMI.md, hooks.json,
   settings.json / settings.local.json (anywhere, including the desk's notes/), .git/hooks/,
-  .git/config, .hansa/, secrets/, antigravity-coordinator.json, and home credential folders.
+  .git/config and .git/config.* (config.worktree), also under .git/worktrees/<name>/ and
+  .git/modules/<name>/, .hansa/, secrets/, antigravity-coordinator.json, and home credential folders.
 - File tools: path arguments are read case-insensitively (Path/path/file_path/TargetFile/Uri/
   paths/cwd/...; `file:` URIs resolved). A read/write/edit tool with no usable path, a non-file
   URI or an unrecognized path-like key is never Tier-0 approved (review; deny for scout/reviewer).
@@ -99,14 +100,14 @@ PROTECTED_PATH_RE = re.compile(
     r"(?:^|[/\\])(?:\.agents|\.claude|\.gemini|\.hansa|\.kimi-code|\.codex|codex-home|secrets|"
     r"AGENTS\.md|CLAUDE\.md|KIMI\.md|hooks\.json|settings\.json|settings\.local\.json|"
     r"antigravity-coordinator\.json|"
-    r"\.git[/\\]+(?:hooks|config)|"
+    r"\.git[/\\]+(?:(?:worktrees|modules)[/\\]+[^/\\]+[/\\]+)?(?:hooks|config(?:\.[^/\\]*)?)|"
     r"\.ssh|\.aws|\.gnupg|\.kube|\.netrc|\.pypirc|\.npmrc|\.git-credentials)(?:[/\\]|$)",
     re.IGNORECASE,
 )
 
 PROTECTED_ARG_RE = re.compile(
     r"(?:\.agents[/\\]|\.claude[/\\]|\.gemini[/\\]|\.hansa[/\\]|\.codex[/\\]|secrets[/\\]|"
-    r"\.git[/\\]+(?:hooks|config)(?![\w.-])|"
+    r"\.git[/\\]+(?:(?:worktrees|modules)[/\\]+[^/\\\s]+[/\\]+)?(?:hooks|config(?:\.[\w.-]*)?)(?![\w.-])|"
     r"AGENTS\.md|CLAUDE\.md|KIMI\.md|hooks\.json|antigravity-coordinator\.json|"
     r"HANSA_HOOK_RPC_SOCKET|HANSA_CLASSIFIER_BYPASS|ANTIGRAVITY_CSRF_TOKEN)",
     re.IGNORECASE,
@@ -221,12 +222,21 @@ def _norm_key(key: str) -> str:
     return key.replace("_", "").replace("-", "").lower()
 
 
+_URI_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+
+
 def _uri_path(raw: str) -> str | None:
-    """The local path of a `file:` URI, the raw value when it has no scheme, None for any other scheme."""
-    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", raw)
-    if not m or (len(m.group(1)) == 1 and os.name == "nt"):
+    """The local path of a `file:` URI, the raw value when it is not a URI, None for any other URI.
+
+    Only `scheme://...` or an explicit `file:/...` is a URI; an ordinary file name that holds a colon
+    (`notes:會議.md`, `a:b.txt`) is a path."""
+    m = _URI_SCHEME_RE.match(raw)
+    if m is None:
+        if not raw.lower().startswith("file:/"):
+            return raw
+    elif len(m.group(1)) == 1 and os.name == "nt":
         return raw
-    if m.group(1).lower() != "file":
+    elif m.group(1).lower() != "file":
         return None
     from urllib.parse import unquote, urlsplit
 
@@ -240,13 +250,17 @@ def _uri_path(raw: str) -> str | None:
 def _path_args(tool_name: str, args: dict[str, Any], *, include_cwd: bool = False) -> tuple[list[str], bool]:
     """(paths, unclear) of a file tool's arguments.
 
+    `paths` are the TARGET paths (a relative target is listed both as given and joined to the tool's own cwd
+    argument); a cwd argument is never a target and is listed only with `include_cwd` (for protection checks), so
+    a file tool that names only a working folder carries no target and is never Tier-0 approved.
     Path keys are matched case-insensitively (Path/path/file_path/TargetFile/Uri/paths/...). `unclear` is True when
     a path key holds something that is not a usable local path (empty, not a string, a non-file URI) or when a key
     that names a path-like thing is not a known path key: such a call is never Tier-0 approved (fail-closed)."""
     paths: list[str] = []
+    cwds: list[str] = []
     unclear = False
 
-    def add(val: Any) -> None:
+    def add(val: Any, into: list[str] | None = None) -> None:
         nonlocal unclear
         if not isinstance(val, str) or not val.strip() or "\x00" in val:
             unclear = True
@@ -255,7 +269,7 @@ def _path_args(tool_name: str, args: dict[str, Any], *, include_cwd: bool = Fals
         if local is None:
             unclear = True
             return
-        paths.append(local)
+        (paths if into is None else into).append(local)
 
     for key, val in (args or {}).items():
         if not isinstance(key, str):
@@ -270,8 +284,7 @@ def _path_args(tool_name: str, args: dict[str, Any], *, include_cwd: bool = Fals
             else:
                 unclear = True
         elif nk in _CWD_KEYS:
-            if include_cwd:
-                add(val)
+            add(val, cwds)
         elif nk == "edits":
             if isinstance(val, list):
                 for item in val:
@@ -280,7 +293,8 @@ def _path_args(tool_name: str, args: dict[str, Any], *, include_cwd: bool = Fals
         elif _PATHISH_KEY_RE.search(key) and not _NOT_PATH_KEY_RE.search(key):
             if isinstance(val, str) or (isinstance(val, list) and any(isinstance(v, str) for v in val)):
                 unclear = True
-    return paths, unclear
+    resolved = [os.path.join(c, p) for p in paths if not os.path.isabs(p) and not p.startswith("~") for c in cwds]
+    return [*paths, *resolved, *(cwds if include_cwd else [])], unclear
 
 
 def _extract_paths_from_args(tool_name: str, args: dict[str, Any]) -> list[str]:
@@ -371,12 +385,6 @@ def _has_space(word: str) -> bool:
 
 _CTRL_RE = re.compile(r"[\u0000-\u001F\u007F-\u009F]")
 MAX_TIER0_REASON = 400
-
-
-def _short_name(raw: str) -> str:
-    """A file's own name (never its folder path or anything else of the arguments), for a reason string."""
-    name = os.path.basename(str(raw).rstrip("/\\")) or "file"
-    return _CTRL_RE.sub("", name)[:60]
 
 
 def sanitize_tier0_reason(reason: str) -> str:
@@ -882,11 +890,11 @@ def protected_action(
                     if real_why:
                         return f"symlink target hits {real_why}"
                 if not os.path.islink(full) and os.path.isfile(full) and st.st_nlink != 1:
-                    return f"refusing automatic write to hardlinked file ({_short_name(raw)}, nlink={st.st_nlink})"
+                    return f"refusing automatic write to a hardlinked file (nlink={st.st_nlink})"
             except FileNotFoundError:
                 pass
             except OSError:
-                return f"cannot inspect write target ({_short_name(raw)})"
+                return "cannot inspect a write target"
 
     if low in COMMAND_TOOLS:
         allowed = [_real(r) for r in [*(p for p in [desk_root] if p is not None), *(authorized_repos or [])]]
@@ -1301,7 +1309,7 @@ def _evaluate_tier0(
     # 4. Strict deterministic read-only boundary for scout and reviewer helpers ($0 LLM cost)
     if norm_role in ("scout", "reviewer"):
         if low in READ_ONLY_TOOLS:
-            paths, unclear = _path_args(tool_name, args, include_cwd=True)
+            paths, unclear = _path_args(tool_name, args)
             if unclear or (not paths and low not in PATHLESS_FILE_TOOLS):
                 return Tier0Verdict(
                     "deny",
@@ -1357,14 +1365,14 @@ def _evaluate_tier0(
 
     # 6. Hansa architectural guard: coordinator & operator never edit lane repos directly (workers do; operator.md:14)
     if norm_role in ("coordinator", "operator") and low in WRITE_EDIT_TOOLS:
-        paths = _extract_paths_from_args(tool_name, args)
+        paths = _path_args(tool_name, args)[0]
         for raw in paths:
             p = (cwd / raw) if not os.path.isabs(raw) else Path(raw)
             for repo in authorized_repos:
                 if _is_under(p, repo):
                     return Tier0Verdict(
                         "deny",
-                        f"Hansa {norm_role} does not edit lane repository files directly ({_short_name(raw)}). "
+                        f"Hansa {norm_role} does not edit lane repository files directly. "
                         "Dispatch a worker task via `hansa add` instead.",
                     )
 
@@ -1375,7 +1383,7 @@ def _evaluate_tier0(
 
     # 8. Tier 0 safe read-only fast-path inside desk + authorized repos ($0)
     if low in READ_ONLY_TOOLS:
-        paths, unclear = _path_args(tool_name, args, include_cwd=True)
+        paths, unclear = _path_args(tool_name, args)
         if unclear or (not paths and low not in PATHLESS_FILE_TOOLS):
             return Tier0Verdict("review", "File tool without a recognizable path argument requires review.")
         if all(_inside(p, cwd, allowed_roots) for p in paths):
@@ -1384,7 +1392,7 @@ def _evaluate_tier0(
 
     # 9. Tier 0 safe in-workspace edits (desk notes/ only; lane repos denied above, other paths reviewed)
     if low in WRITE_EDIT_TOOLS:
-        paths, unclear = _path_args(tool_name, args, include_cwd=True)
+        paths, unclear = _path_args(tool_name, args)
         if unclear or not paths:
             return Tier0Verdict("review", "File tool without a recognizable path argument requires review.")
         notes_dir = desk_root / "notes"

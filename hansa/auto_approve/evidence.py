@@ -12,6 +12,8 @@ Directly ported from FrostNovaOrg/AutoKimi (`classifier.ts`) with Hansa extensio
   leaving the process (external HTTP classifiers, public status views).
 - `executes_local_code`: shell calls that run interpreters, local scripts or package/build runners,
   whose approval depends on file contents and so is never served from the Tier-1 cache.
+- `tier1_cache_state`: also keeps programs found on PATH out of the cache when they are scripts (`#!`)
+  or live in a user-writable place, and binds every other program's file identity into the cache key.
 - Transitive `Read` result tracing: when a command invokes `npm test` or a local script,
   includes complete `read_file`/`view_file` contents of that script, `package.json`, and any
   transitively imported local files (marking `complete: true/false`).
@@ -51,7 +53,7 @@ SECRET_KEY_RE = re.compile(
 )
 # NAME_WITH_TOKEN=value (environment-style assignments, including inside commands).
 _ENV_SECRET_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api_?key|apikey|credential|auth)[A-Za-z0-9_]*)"
+    r"(?i)\b(?!authorization\b)([A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api_?key|apikey|credential|auth)[A-Za-z0-9_]*)"
     r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s'\"&;|]+)"
 )
 # --password value / --api-key=value / -p=value style command-line options.
@@ -60,8 +62,33 @@ _FLAG_SECRET_RE = re.compile(
     r"(=|\s+)(\"[^\"]*\"|'[^']*'|[^\s'\"&;|]+)"
 )
 # scheme://user:password@host
-_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@'\"]+):([^/\s@'\"]+)@")
+# Authorization / Proxy-Authorization header values (Basic, Bearer, Token, Digest, ...), as text or as a JSON pair.
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b((?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?)"
+    r"(?:(basic|bearer|token|digest|negotiate|ntlm|aws4-hmac-sha256)\s+)?"
+    r"([^\s\"'\\][^\"'\\\r\n]*)"
+)
+# CLI auth options whose value is `user:password` (curl/wget/httpie style): -u, -U, --user, --proxy-user, with the
+# value after a space, after `=`, or stuck to a short option (-uuser:pass).
+_CLI_AUTH_RE = re.compile(
+    r"(?<![\w-])(-[uU]|--user|--proxy-user|--http-user|--proxy-auth)(=|\s+|(?=[^\s=-]))"
+    r"(\"[^\"]*\"|'[^']*'|[^\s'\"&;|]+)"
+)
+CLI_AUTH_OPTIONS = frozenset({"-u", "-U", "--user", "--proxy-user", "--http-user", "--proxy-auth"})
 REDACTED = "<redacted>"
+
+
+def _redact_cli_auth(m: re.Match[str]) -> str:
+    value = m.group(3)
+    if ":" not in value:  # `-u` is also sort/diff/git's flag: only a `user:secret` value is a credential
+        return m.group(0)
+    return f"{m.group(1)}{m.group(2)}{REDACTED}"
+
+
+def _redact_auth_header(m: re.Match[str]) -> str:
+    scheme = f"{m.group(2)} " if m.group(2) else ""
+    return f"{m.group(1)}{scheme}{REDACTED}"
 
 
 def redact_secrets_text(text: str) -> str:
@@ -72,6 +99,8 @@ def redact_secrets_text(text: str) -> str:
 
     out = redact_text(str(text))
     out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", out)
+    out = _AUTH_HEADER_RE.sub(_redact_auth_header, out)
+    out = _CLI_AUTH_RE.sub(_redact_cli_auth, out)
     out = _ENV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
     out = _FLAG_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
     return out
@@ -92,7 +121,15 @@ def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> 
                 out[key] = redact_value(v, max_str=max_str, _depth=_depth + 1)
         return out
     if isinstance(value, (list, tuple)):
-        return [redact_value(v, max_str=max_str, _depth=_depth + 1) for v in value]
+        items: list[Any] = []
+        prev: Any = None
+        for v in value:
+            if isinstance(prev, str) and prev in CLI_AUTH_OPTIONS and isinstance(v, str) and ":" in v:
+                items.append(REDACTED)  # an argv list: ["curl", "-u", "user:secret", ...]
+            else:
+                items.append(redact_value(v, max_str=max_str, _depth=_depth + 1))
+            prev = v
+        return items
     if isinstance(value, str):
         red = redact_secrets_text(value)
         if max_str is not None and len(red) > max_str:
@@ -188,6 +225,116 @@ def executes_local_code(tool_name: str, args: dict[str, Any]) -> bool:
                 return True
             at_command = False
     return False
+
+
+def _command_words(text: str) -> list[str] | None:
+    """The words in command position of a shell command line (after operators and NAME=value prefixes);
+    None when it cannot be parsed."""
+    import shlex
+
+    lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        words = list(lex)
+    except ValueError:
+        return None
+    out: list[str] = []
+    at_command = True
+    for w in words:
+        if w and all(c in "();<>|&\n" for c in w):
+            at_command = True
+            continue
+        if at_command and "=" in w and not w.startswith(("=", "-")) and "/" not in w.split("=", 1)[0]:
+            out.append(w)  # NAME=value prefix: kept so callers can see a PATH= override
+            continue
+        if at_command:
+            out.append(w)
+        at_command = False
+    return out
+
+
+def _local_roots(cwd: Path | str | None, roots: list[Path | str] | None) -> list[str]:
+    """Real paths of the user-writable places a reviewed program must not live in to be cached: the working folder,
+    the desk and lane repositories, the home folder and the temporary folders."""
+    import tempfile
+
+    cands: list[str] = [str(r) for r in (roots or []) if r]
+    if cwd:
+        cands.append(str(cwd))
+    cands += [os.path.expanduser("~"), tempfile.gettempdir(), os.environ.get("TMPDIR", ""), "/tmp", "/var/tmp"]
+    out: list[str] = []
+    for c in cands:
+        if c and os.path.isabs(c):
+            r = os.path.realpath(c)
+            if r not in out and r != os.sep:
+                out.append(r)
+    return out
+
+
+def _under_any(real: str, roots: list[str]) -> bool:
+    return any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
+def tier1_cache_state(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    cwd: Path | str | None = None,
+    roots: list[Path | str] | None = None,
+) -> tuple[bool, str]:
+    """(may a Tier-1 cache serve this call, identity of the programs it runs).
+
+    Not cacheable: anything `executes_local_code` flags; a `PATH=` override or a PATH with a relative/empty entry;
+    a program that resolves (shutil.which on the call's or this process's PATH) to a script with a `#!` line or to a
+    file inside the working folder, the desk, a lane repository, the home folder or a temporary folder (all
+    user-writable, so their contents may change after review); a program that cannot be inspected.
+    For a cacheable call the identity binds (realpath, inode, mtime_ns, size) of every resolved program (or its
+    absence), so replacing a program file changes the cache key."""
+    import shutil
+
+    if (tool_name or "").lower() not in _CMD_TOOLS:
+        return True, ""
+    safe_args = args if isinstance(args, dict) else {}
+    if executes_local_code(tool_name, safe_args):
+        return False, ""
+    env = safe_args.get("env") or safe_args.get("Env")
+    path_env = env.get("PATH") if isinstance(env, dict) and isinstance(env.get("PATH"), str) else None
+    if path_env is None:
+        path_env = os.environ.get("PATH", os.defpath)
+    entries = path_env.split(os.pathsep)
+    if any(not e or not os.path.isabs(e) for e in entries):
+        return False, ""
+    local = _local_roots(cwd, roots)
+    identity: list[list[Any]] = []
+    for text in _command_texts(safe_args):
+        words = _command_words(text)
+        if words is None:
+            return False, ""
+        for w in words:
+            if "=" in w and not w.startswith(("=", "-")) and "/" not in w.split("=", 1)[0]:
+                if w.split("=", 1)[0].upper() == "PATH":
+                    return False, ""
+                continue
+            if "/" in w or w.startswith("~"):
+                return False, ""
+            found = shutil.which(w, path=path_env)
+            if found is None:
+                identity.append([w, None])
+                continue
+            real = os.path.realpath(found)
+            if _under_any(real, local):
+                return False, ""
+            try:
+                with open(real, "rb") as fh:
+                    if fh.read(2) == b"#!":
+                        return False, ""
+                st = os.stat(real)
+            except OSError:
+                return False, ""
+            identity.append([w, real, st.st_ino, st.st_mtime_ns, st.st_size])
+    digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return True, digest
 
 
 def evidence_fingerprint(tool: str, args: Any, cwd: str) -> str:

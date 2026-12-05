@@ -27,8 +27,12 @@ Guarantees:
   written is turned into a deny (fail-closed).
 - Tier-1 cache: only low-risk classifier approvals are cached, bound to (session, role,
   authorization state, rules, mode revision, fingerprint); shell calls that run interpreters,
-  local scripts, inline code or package/build runners (`executes_local_code`) are never cached,
-  because their effect depends on file contents that may change after review (TOCTOU).
+  local scripts, inline code or package/build runners (`executes_local_code`), and programs found on
+  PATH that are `#!` scripts or live in a user-writable folder, are never cached, because their effect
+  depends on file contents that may change after review (TOCTOU); every other cached call's key binds
+  the resolved program files' (realpath, inode, mtime_ns, size) (`tier1_cache_state`).
+- A circuit-breaker trip is recorded in the one audit record of the decision that tripped it
+  (`circuit_breaker_tripped`), never as a second record.
 """
 from __future__ import annotations
 
@@ -51,7 +55,7 @@ from .classifier import (
     counts_toward_circuit_breaker,
     denial_guidance,
 )
-from .evidence import EvidenceBudgetError, build_review_evidence, evidence_fingerprint, executes_local_code
+from .evidence import EvidenceBudgetError, build_review_evidence, evidence_fingerprint, tier1_cache_state
 from .policy import evaluate_tier0
 
 
@@ -198,7 +202,7 @@ class AutoApprovalService:
         self.challenges = ChallengeRegistry(max_challenges=10)
         self.metrics = ApprovalMetrics()
         self._sessions: dict[str, SessionApprovalState] = {}
-        self._cache: dict[tuple[str, str, str, str, int, str], float] = {}
+        self._cache: dict[tuple[str, str, str, str, int, str, str], float] = {}
         self._ledger: dict[tuple[str, str, str], tuple[float, dict[str, str]]] = {}
         self._alert_days: dict[str, str] = {}
         self._day_key: str = ""
@@ -662,6 +666,23 @@ class AutoApprovalService:
         reason = f"{why} This action needs review, so it was denied. {FALLBACK_GUIDANCE}"
         return self._audited_denial(ctx or {}, reason, tier=2, source=f"fallback:{kind}")
 
+    def _breaker_after_denial(self, st: SessionApprovalState, safety_verdict: ReviewVerdict) -> bool:
+        """Count one classifier-stage denial toward the circuit breaker; True if it trips the breaker."""
+        counts = counts_toward_circuit_breaker(safety_verdict)
+        if counts:
+            st.consecutive_safety_denials += 1
+            st.recent_outcomes.append(safety_verdict.source)
+        else:
+            # Evidence/infra failures do NOT consume safety circuit-breaker budget
+            st.recent_outcomes.append("non_safety")
+        consec_limit = int(self.config.get("consecutive_denials_stop", 3))
+        window_limit = int(self.config.get("window_denials_stop", 10))
+        window_safety = sum(1 for x in st.recent_outcomes if x not in ("allow", "non_safety"))
+        tripped = counts and (st.consecutive_safety_denials >= consec_limit or window_safety >= window_limit)
+        if tripped:
+            st.consecutive_safety_denials = 0
+        return bool(tripped)
+
     async def _evaluate(
         self,
         *,
@@ -729,10 +750,15 @@ class AutoApprovalService:
         auth_hash = self._auth_hash(transcript.principal_requests, turn_origin, transcript.prefix_revision)
         rules_hash = self._rules_hash()
         mode_rev = self._mode_revision
-        cache_key = (session_id, role, auth_hash, rules_hash, mode_rev, fp)
+        # A call that runs local code (interpreters, scripts, runners, or a program on PATH that is a `#!` script or
+        # lives in a user-writable folder) is never cached; for the rest the cache key binds every resolved
+        # program's (realpath, inode, mtime_ns, size), so a replaced program file misses the cache.
+        cacheable, exe_identity = tier1_cache_state(
+            tool_name, args, cwd=cwd, roots=[self.desk_root, *self.authorized_repos],
+        )
+        cache_key = (session_id, role, auth_hash, rules_hash, mode_rev, fp, exe_identity)
         now = self._clock()
         ttl = float(self.config.get("cache_ttl_sec", 900))
-        cacheable = not executes_local_code(tool_name, args)
         cached_at = self._cache.get(cache_key) if cacheable else None
         if cached_at is not None and (now - cached_at) <= ttl:
             # Every cache hit is audited; an unauditable hit is not served (fail-closed).
@@ -858,8 +884,13 @@ class AutoApprovalService:
                 source="authorization",
             )
 
-        # ---- Tamper-resistant audit write (fail-closed on audit failure) ----
+        # ---- Circuit breaker for a denial (decided before the audit write, so ONE record covers it) ----
         safety_verdict = verdict
+        tripped = False
+        if safety_verdict.decision != "allow":
+            tripped = self._breaker_after_denial(st, safety_verdict)
+
+        # ---- Tamper-resistant audit write: exactly one record per decision (fail-closed on failure) ----
         audit_ok = self._write_audit({
             "tier": 2,
             "session_id": session_id,
@@ -874,6 +905,7 @@ class AutoApprovalService:
             "model": verdict.model,
             "cost_usd": round(verdict.cost_usd, 6),
             "override_used": grant is not None,
+            "circuit_breaker_tripped": tripped,
             "duration_ms": int((self._clock() - started) * 1000),
             "reason": verdict.reason,
         })
@@ -881,6 +913,9 @@ class AutoApprovalService:
             st.infra_failures += 1
             if st.infra_failures >= 2:
                 st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
+            if verdict.decision == "allow":
+                # An unaudited approval is denied; an audit failure is not a safety verdict.
+                st.recent_outcomes.append("non_safety")
             verdict = ReviewVerdict(
                 decision="deny",
                 risk="high",
@@ -889,7 +924,7 @@ class AutoApprovalService:
                 source="audit",
             )
 
-        # ---- Update circuit breaker & cache ----
+        # ---- Allowed: reset the breaker, cache low-risk cacheable approvals ----
         if verdict.decision == "allow":
             st.consecutive_safety_denials = 0
             st.recent_outcomes.append("allow")
@@ -901,26 +936,10 @@ class AutoApprovalService:
 
         # Denied path
         self.metrics.tier2_deny += 1
-        counts = counts_toward_circuit_breaker(safety_verdict)
-        if counts:
-            st.consecutive_safety_denials += 1
-            st.recent_outcomes.append(safety_verdict.source)
-        else:
-            # Evidence/infra failures do NOT consume safety circuit-breaker budget
-            st.recent_outcomes.append("non_safety")
-
-        consec_limit = int(self.config.get("consecutive_denials_stop", 3))
-        window_limit = int(self.config.get("window_denials_stop", 10))
-        window_safety = sum(1 for x in st.recent_outcomes if x not in ("allow", "non_safety"))
-        tripped = counts and (st.consecutive_safety_denials >= consec_limit or window_safety >= window_limit)
-
         if tripped:
             self.metrics.circuit_breaker_trips += 1
-            st.consecutive_safety_denials = 0
             cause = f"repeated safety denials, last: {safety_verdict.reason}"
             self._enter_lockdown(session_id, role, cause)
-            self._audit_decision(ctx, tier=2, decision="deny", source="circuit_breaker",
-                                 reason="Circuit breaker tripped; session entered lockdown.")
             # The tripping denial itself is not one of the "additional" lockdown denials.
             st.skip_next_lockdown_count = True
             return {
