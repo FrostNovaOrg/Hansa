@@ -869,11 +869,12 @@ for line in sys.stdin:
         conf.update(cfg)
         host.auto_approve = AutoApprovalService(
             desk_root=self.desk.root, authorized_repos=[], policy_config=conf, backend=backend,
-            on_lockdown=host._on_lockdown_event, on_alert=host._on_alert_event,
+            on_challenge=host._on_denial_challenge, on_lockdown=host._on_lockdown_event, on_alert=host._on_alert_event,
         )
         host.driver = SimpleNamespace(
             session_id="coord-1", transcript=session_driver.TranscriptBuffer(), turn_origin="principal",
-            cancel=mock.AsyncMock(),
+            cancel=mock.AsyncMock(), current_model="test-model", current_thought_level="low", current_mode="default",
+            context_used=0, context_size=10_000, is_stalled=False, stall_elapsed_sec=0, last_upstream_error="",
         )
         host.driver.transcript.record_principal_request("Keep the desk moving")
         return host, events
@@ -939,6 +940,7 @@ for line in sys.stdin:
             self.assertEqual(SlowDeny.calls, 1)
             self.assertTrue(seen_pending)
             self.assertEqual(set(seen_pending), {0})
+            await self._drain_bg(host)
             decisions = [e for e in events if e.get("type") == "auto_approve_decision"]
             self.assertEqual([(e["source"], e["decision"]) for e in decisions],
                              [("permission", "deny"), ("permission", "auto_approve")])
@@ -965,9 +967,10 @@ for line in sys.stdin:
 
     def test_inbox_delivery_is_not_blocked_after_a_denial(self) -> None:
         from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage
+        from hansa.acp_host.tui import _approval_notice, _handle_slash_command
 
         async def run() -> None:
-            host, _ = self._autonomous_host(None)  # no backend: Tier-0-only fallback denies
+            host, events = self._autonomous_host(None)  # no backend: Tier-0-only fallback denies
             delivered: list[tuple[str, str]] = []
 
             async def fake_send_prompt(text, *, origin="principal"):
@@ -978,6 +981,16 @@ for line in sys.stdin:
             host.inbox_bridge = InboxBridge(self.tmp / "unused-inbox.sock")  # never started: no socket
             self.assertIs(await host._handle_permission(self._perm("npm run build", "tc-1")), False)
             self.assertEqual(host._pending_permissions_count, 0)
+            await self._drain_bg(host)
+            banners = [_approval_notice(e) for e in events if e["type"] == "approval_alert"]
+            self.assertEqual(len(banners), 1)
+            self.assertIn("Tier-0", banners[0])
+            self.assertIn("hansa ask", banners[0])
+            lines = []
+            await _handle_slash_command(host, "/autoreview status", lines.append)
+            self.assertIn("tier0_only", lines[0])
+            await _handle_slash_command(host, "/approval", lines.append)
+            self.assertTrue(any("tc-1" in line and "Tier-0-only" in line for line in lines))
             host.inbox_bridge._queue.put_nowait(InboxMessage(content="[hansa] desk test: t0001 done"))
             task = asyncio.create_task(host._inbox_delivery_loop())
             try:
@@ -993,6 +1006,8 @@ for line in sys.stdin:
         asyncio.run(run())
 
     def test_runtime_lockdown_banner_single_ask_and_turn_cancel(self) -> None:
+        from hansa.acp_host.tui import _approval_notice
+
         deny_json = json.dumps({"decision": "deny", "risk": "high", "authorization": "low", "reason": "unsafe"})
 
         class AlwaysDeny:
@@ -1011,9 +1026,10 @@ for line in sys.stdin:
             self.assertIs(await host._handle_permission(self._perm("terraform apply", "t0")), False)
             await self._drain_bg(host)
             self.assertTrue(host.auto_approve.is_locked_down("coord-1"))
-            self.assertTrue(any(e.get("type") == "approval_lockdown" for e in events))
-            banners = [e for e in events if e.get("type") == "system_log" and "LOCKDOWN" in e.get("text", "")]
+            banners = [_approval_notice(e) for e in events if e.get("type") == "approval_lockdown"]
             self.assertEqual(len(banners), 1)
+            self.assertIn("LOCKDOWN", banners[0])
+            self.assertIn("/approval", banners[0])
             self.assertEqual(len(self.desk.asks()) - asks_before, 1)
             self.assertIn("locked down", self.desk.asks()[-1]["text"])
 
@@ -1030,6 +1046,56 @@ for line in sys.stdin:
             host.driver.cancel.assert_awaited_once()
             self.assertEqual(host._pending_permissions_count, 0)
             self.assertEqual(host.auto_approve.lockdown_sessions(), ["coord-1"])
+
+        asyncio.run(run())
+
+    def test_autoreview_status_unlock_and_passive_challenge(self) -> None:
+        from hansa.acp_host.tui import _approval_notice, _handle_slash_command
+
+        class Reviewer:
+            async def evaluate(self, stage, evidence_json, extra_policy=""):
+                approved = bool(json.loads(evidence_json).get("verified_one_time_user_approval"))
+                return json.dumps({"decision": "allow" if approved else "deny", "risk": "high",
+                                   "authorization": "high" if approved else "low", "reason": "example review"}), "m", 0.0
+
+        async def run() -> None:
+            host, events = self._autonomous_host(Reviewer(), consecutive_denials_stop=2)
+
+            async def slash(command):
+                lines = []
+                self.assertFalse(await _handle_slash_command(host, command, lines.append))
+                return "\n".join(lines)
+
+            send_notice = asyncio.Event()
+            record_event = host._on_event
+
+            async def slow_frontend(event):
+                if event["type"] == "auto_approve_decision":
+                    await send_notice.wait()
+                record_event(event)
+
+            host._on_event = slow_frontend
+            first = self._perm("make deploy", "retry-id")
+            self.assertFalse(await asyncio.wait_for(host._handle_permission(first), timeout=10))
+            self.assertIn("make deploy", await slash("/approval retry-id"))
+            self.assertIn("retry-id", await slash("/autoreview"))
+            self.assertFalse(await host._handle_permission(self._perm("make release", "trip-id")))
+            snapshot = host.status_snapshot()["auto_approve"]
+            self.assertEqual((snapshot["mode"], snapshot["lockdown"]["count"], snapshot["tier2_deny"]), ("lockdown", 1, 2))
+            self.assertIn("example review", snapshot["lockdown"]["sessions"][0]["reason"])
+            locked = await slash("/autoreview status")
+            for word in ("lockdown", "Tier 0", "Tier 1", "Tier 2", "Daily HTTP budget", "retry-id"):
+                self.assertIn(word, locked)
+            self.assertIn("Unlock coord-1", await slash("/approve retry-id"))
+            self.assertIn("No active lockdown", await slash("/autoreview unlock another-session"))
+            self.assertIn("autonomous", await slash("/autoreview unlock"))
+            self.assertTrue(await host._handle_permission(self._perm("make deploy", "new-call-id")))
+            self.assertFalse(await host._handle_permission(self._perm("make deploy", "next-call-id")))
+            send_notice.set()
+            await self._drain_bg(host)
+            banner = next(_approval_notice(e) for e in events if e["type"] == "approval_lockdown")
+            self.assertIn("retry-id", banner)
+            self.assertIn("/approval", banner)
 
         asyncio.run(run())
 

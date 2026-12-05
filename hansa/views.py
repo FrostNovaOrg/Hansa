@@ -27,6 +27,30 @@ from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, re
 from .states import REVIEW, STATES, UNFINISHED, awaiting_review, lane_occupied, occupied_lane
 
 
+def antigravity_status(desk: Desk) -> dict:
+    """Read the live coordinator snapshot for the read-only Antigravity card."""
+    from .coord_antigravity import load_policy
+    from .run_processes import alive
+
+    live = read_json(desk.state_dir / "coordinator-status.json", None)
+    running = False
+    if isinstance(live, dict):
+        pid, updated_at = live.get("pid"), live.get("updated_at")
+        fresh = not isinstance(updated_at, (int, float)) or time.time() - updated_at <= 120
+        running = fresh and isinstance(pid, int) and pid > 0 and alive(pid, "")
+    aa = load_policy(desk).get("auto_approve")
+    aa = aa if isinstance(aa, dict) else {}
+    return {
+        "running": running,
+        "status": live if running else {},
+        "auto_approve": {
+            "enabled": bool(aa.get("enabled", True)),
+            "backend": str(aa.get("backend", "agy_acp")),
+            "two_stage": bool(aa.get("two_stage", True)),
+        },
+    }
+
+
 def plain(line: str, width: int | None = 200, *, indent: str | None = None) -> str:
     """Text with terminal sequences removed and other controls written out.
 

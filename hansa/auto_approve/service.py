@@ -55,6 +55,10 @@ FINAL_DECISIONS = ("auto_approve", "deny")
 
 ALERT_CLASSIFIER_DISABLED = "classifier_disabled"
 ALERT_BUDGET_EXCEEDED = "budget_exceeded"
+FALLBACK_MESSAGES = {
+    ALERT_CLASSIFIER_DISABLED: "Auto-approval classifier is disabled or unavailable (Tier-0-only mode).",
+    ALERT_BUDGET_EXCEEDED: "The classifier's daily USD budget (max_usd_per_day) is used up for today (Tier-0-only mode).",
+}
 
 LOCKDOWN_GUIDANCE = (
     "Auto-review is in lockdown for this session after repeated safety denials, so every action "
@@ -71,6 +75,10 @@ FALLBACK_GUIDANCE = (
 
 class _DeadlineExceeded(Exception):
     """The shared per-call deadline ran out while waiting for the lock or the classifier."""
+
+
+class _ClassifierFallback(Exception):
+    """The classifier entered Tier-0-only fallback while this call was waiting."""
 
 
 @dataclass
@@ -220,6 +228,30 @@ class AutoApprovalService:
     def lockdown_sessions(self) -> list[str]:
         return [sid for sid, st in self._sessions.items() if st.lockdown]
 
+    def status_dict(self, session_ids: set[str]) -> dict[str, Any]:
+        """Current approval mode for the coordinator and its active helpers, plus process counters."""
+        locked = [
+            {"session_id": sid, "reason": st.lockdown_reason}
+            for sid, st in self._sessions.items() if st.lockdown and sid in session_ids
+        ]
+        fallback = self._fallback_kind()
+        bills_usd = self._backend_bills_usd()
+        return {
+            **self.metrics.to_dict(),
+            "mode": "lockdown" if locked else "tier0_only" if fallback else "autonomous",
+            "fallback_reason": FALLBACK_MESSAGES.get(fallback, ""),
+            "lockdown": {"count": len(locked), "sessions": locked},
+            "http_budget": {
+                "active": bills_usd,
+                "spent_usd": round(self._day_usd, 6) if bills_usd else 0.0,
+                "limit_usd": self._budget_limit() if bills_usd else None,
+            },
+        }
+
+    def announce_fallback(self) -> None:
+        if kind := self._fallback_kind():
+            self._note_alert(kind, FALLBACK_MESSAGES[kind])
+
     def _rules_hash(self) -> str:
         relevant = {
             "enabled": self.config.get("enabled", True),
@@ -251,18 +283,25 @@ class AutoApprovalService:
         """Only the opt-in HTTP backend spends money; the warm `agy acp` backend reports $0."""
         return isinstance(self.backend, HTTPClassifierBackend)
 
-    def _budget_exceeded(self) -> bool:
-        if not self._backend_bills_usd():
-            return False
+    def _roll_budget_day(self) -> None:
         today = self._today()
         if today != self._day_key:
             self._day_key = today
             self._day_usd = 0.0
+
+    def _budget_limit(self) -> float:
         try:
-            cap = float(self.config.get("max_usd_per_day", 0.50))
+            return float(self.config.get("max_usd_per_day", 0.50))
         except (TypeError, ValueError):
-            cap = 0.50
-        return cap > 0 and self._day_usd >= cap
+            return 0.50
+
+    def _fallback_kind(self) -> str:
+        self._roll_budget_day()
+        if not self.config.get("enabled", True) or self.backend is None:
+            return ALERT_CLASSIFIER_DISABLED
+        if self._backend_bills_usd() and 0 < self._budget_limit() <= self._day_usd:
+            return ALERT_BUDGET_EXCEEDED
+        return ""
 
     def _record_cost(self, cost_usd: float) -> None:
         if cost_usd <= 0:
@@ -270,11 +309,9 @@ class AutoApprovalService:
         self.metrics.estimated_usd += cost_usd
         if not self._backend_bills_usd():
             return
-        today = self._today()
-        if today != self._day_key:
-            self._day_key = today
-            self._day_usd = 0.0
+        self._roll_budget_day()
         self._day_usd += cost_usd
+        self.announce_fallback()
 
     def _note_alert(self, kind: str, message: str) -> bool:
         """Track a once-per-day alert per kind; True (and a non-blocking on_alert) the first time today."""
@@ -530,6 +567,8 @@ class AutoApprovalService:
         deadline = loop.time() + self._timeout_sec()
         await self._acquire_eval_lock(deadline)
         try:
+            if kind := self._fallback_kind():
+                raise _ClassifierFallback(kind)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise _DeadlineExceeded()
@@ -540,7 +579,8 @@ class AutoApprovalService:
         finally:
             self._eval_lock.release()
 
-    def _fallback_deny(self, kind: str, why: str) -> dict[str, str]:
+    def _fallback_deny(self, kind: str) -> dict[str, str]:
+        why = FALLBACK_MESSAGES[kind]
         self.metrics.fallback_denials += 1
         self._note_alert(kind, why)
         return {"decision": "deny", "reason": f"{why} This action needs review, so it was denied. {FALLBACK_GUIDANCE}"}
@@ -609,12 +649,9 @@ class AutoApprovalService:
                 "reason": f"{LOCKDOWN_GUIDANCE} (Lockdown cause: {st.lockdown_reason})",
             }
 
-        # ---- Classifier disabled or no backend -> Tier-0-only fallback (fail-closed) ----
-        if not self.config.get("enabled", True) or self.backend is None:
-            return self._fallback_deny(
-                ALERT_CLASSIFIER_DISABLED,
-                "Auto-approval classifier is disabled or unavailable (Tier-0-only mode).",
-            )
+        # ---- Classifier disabled, unavailable or over budget -> Tier-0-only fallback ----
+        if kind := self._fallback_kind():
+            return self._fallback_deny(kind)
 
         # ---- Tier 1: State-bound canonical decision cache ($0, <1ms) ----
         auth_hash = self._auth_hash(transcript.principal_requests, turn_origin, transcript.prefix_revision)
@@ -638,13 +675,6 @@ class AutoApprovalService:
                 return {"decision": "deny", "reason": reason}
             st.infra_failures = 0
             st.infra_retry_after = 0.0
-
-        # ---- Daily USD budget cap (HTTP backend only) -> Tier-0-only fallback ----
-        if self._budget_exceeded():
-            return self._fallback_deny(
-                ALERT_BUDGET_EXCEEDED,
-                "The classifier's daily USD budget (max_usd_per_day) is used up for today (Tier-0-only mode).",
-            )
 
         # ---- Atomic one-time Principal challenge grant redemption ----
         grant = self.challenges.consume_grant(
@@ -698,6 +728,10 @@ class AutoApprovalService:
                 st.infra_failures = 0
                 st.infra_retry_after = 0.0
                 self._record_cost(verdict.cost_usd)
+            except _ClassifierFallback as exc:
+                if grant is not None:
+                    self.challenges.restore_grant(grant)
+                return self._fallback_deny(str(exc))
             except _DeadlineExceeded:
                 if grant is not None:
                     self.challenges.restore_grant(grant)

@@ -2,12 +2,11 @@
 
 Primary UX: Rich Textual terminal TUI (`HansaCoordinatorApp`) with:
 - Live top status bar (desk name, model, thought_level, context %, hansa serve summary,
-  active helpers, Auto-Approval Allow/Deny/Ask/Challenges counters).
+  active helpers, auto-approval mode and counters).
 - Streaming conversation & tool call log with badged `[hansa]` untrusted inbox posts and
   `[helper:scout|reviewer|operator]` activity.
-- Escalated permission prompt banner (shows exact tool, args, cwd, role) with keyboard
-  approval (`y`/`a` Allow Once, `n`/`d` Deny) whenever `force_ask` or circuit breaker fires.
-- Slash commands: `/approval`, `/approve <id>`, `/compact`, `/clear`, `/model <m>`,
+- Passive notices for denials, retry challenges, Tier-0-only fallback and lockdown.
+- Slash commands: `/approval`, `/approve <id>`, `/autoreview`, `/compact`, `/clear`, `/model <m>`,
   `/effort <low|medium|high|xhigh>`, `/status`, `/cancel`, `/quit`.
 
 Fallback UX: Zero-dependency plain ANSI asyncio CLI (`run_plain_cli`) if `textual` is not
@@ -27,7 +26,6 @@ from .. import plugin
 from ..desk import Desk, read_json
 from . import pi_tui_available, textual_available
 from .runtime import AntigravityCoordinatorHost
-from .session_driver import PermissionPromptEvent
 
 
 def _format_status_line(desk: Desk, snap: dict[str, Any]) -> str:
@@ -36,8 +34,7 @@ def _format_status_line(desk: Desk, snap: dict[str, Any]) -> str:
     pct = (used / size) * 100.0
     aa = snap.get("auto_approve") or {}
     allow_n = int(aa.get("tier0_allow", 0)) + int(aa.get("tier1_cache_hit", 0)) + int(aa.get("tier2_allow", 0))
-    deny_n = int(aa.get("tier0_deny", 0)) + int(aa.get("tier2_deny", 0))
-    ask_n = int(aa.get("tier0_ask", 0)) + int(aa.get("circuit_breaker_trips", 0))
+    deny_n = sum(int(aa.get(key, 0)) for key in ("tier0_deny", "tier2_deny", "fallback_denials", "lockdown_denials"))
     ch_n = len(snap.get("challenges") or [])
     helpers = snap.get("active_helpers") or []
     h_str = f" | helpers:{len(helpers)}" if helpers else ""
@@ -72,8 +69,48 @@ def _format_status_line(desk: Desk, snap: dict[str, Any]) -> str:
     return (
         f"hansa-acp{serve_tag}{counts_tag} | {snap.get('model') or '?'} ({snap.get('thought_level') or 'default'}) "
         f"| ctx {used:,}/{size:,} ({pct:.1f}%){ctx_flag} "
-        f"| auto A:{allow_n} D:{deny_n} Q:{ask_n} ch:{ch_n}{h_str}{stall_flag}"
+        f"| auto {aa.get('mode', '…')} A:{allow_n} D:{deny_n} ch:{ch_n}{h_str}{stall_flag}"
     )
+
+
+def _approval_notice(ev: dict[str, Any]) -> str:
+    match ev.get("type"):
+        case "auto_approve_decision" if ev.get("decision") == "deny":
+            reason = " ".join(ev["reason"].split())
+            if len(reason) > 180:
+                reason = reason[:177].rstrip() + "…"
+            return f"[auto-review denied] {ev.get('tool_name') or 'tool'} ({ev['role']}) — {reason} See /approval."
+        case "approval_challenge":
+            return (f"[approval challenge] {ev['tool_name']} ({ev['risk']}) · ID {ev['tool_call_id']}. "
+                    f"Inspect with /approval {ev['tool_call_id']} or grant one retry with /approve {ev['tool_call_id']}.")
+        case "approval_alert":
+            return f"[auto-review Tier-0 only] {ev['message']} See /autoreview or record what is needed with hansa ask."
+        case "approval_lockdown":
+            ids = ev.get("challenge_ids") or []
+            challenges = f" Challenge IDs: {', '.join(ids)}." if ids else ""
+            return (f"[auto-review LOCKDOWN] {ev['role']} ({ev['session_id']}) — {ev['reason']}."
+                    f"{challenges} Tier 0 remains active. See /approval, /autoreview or hansa ask.")
+    return ""
+
+
+def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
+    snap = host.status_snapshot()
+    aa = snap["auto_approve"]
+    locked = aa["lockdown"]
+    emit_fn(f"[autoreview] {aa['mode']} · lockdown {locked['count']} active, {aa['circuit_breaker_trips']} trips")
+    for session in locked["sessions"]:
+        emit_fn(f"  {session['session_id']} — {session['reason']}")
+    if aa["fallback_reason"]:
+        emit_fn(f"  {aa['fallback_reason']}")
+    emit_fn(f"  Tier 0: {aa['tier0_allow']} allow, {aa['tier0_deny']} deny · Tier 1: {aa['tier1_cache_hit']} cache hits"
+            f" · Tier 2: {aa['tier2_allow']} allow, {aa['tier2_deny']} deny")
+    emit_fn(f"  Fallback denials: {aa['fallback_denials']} · Lockdown denials: {aa['lockdown_denials']}")
+    budget = aa["http_budget"]
+    limit = budget["limit_usd"]
+    limit_text = f"${limit:.6f} limit" if limit is not None and limit > 0 else "no cap" if budget["active"] else "inactive"
+    emit_fn(f"  Daily HTTP budget: ${budget['spent_usd']:.6f} spent / {limit_text}")
+    ids = [c["tool_call_id"] for c in snap["challenges"]]
+    emit_fn(f"  Active passive challenges ({len(ids)}): {', '.join(ids) or 'none'} · /approval")
 
 
 async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emit_fn: Any) -> bool:
@@ -115,25 +152,50 @@ async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emi
         emit_fn("[status] " + _format_status_line(host.desk, snap))
         emit_fn(json.dumps(snap.get("auto_approve") or {}, ensure_ascii=False))
         return False
-    if cmd in ("/approval", "/approve"):
-        if not arg:
-            challenges = host.auto_approve.challenges.list_challenges() if host.auto_approve else []
-            if not challenges:
-                emit_fn("[approval] No pending one-time denial challenges.")
+    if cmd == "/autoreview":
+        sub = arg.split(None, 1)
+        if host.auto_approve is None:
+            emit_fn("[autoreview] Auto-approval service unavailable.")
+        elif not sub or arg.lower() == "status":
+            _show_autoreview(host, emit_fn)
+        elif sub[0].lower() == "unlock":
+            sid = sub[1] if len(sub) == 2 else ""
+            label = sid or "coordinator"
+            if host.unlock_auto_review(sid):
+                emit_fn(f"[autoreview] Cleared lockdown for {label}.")
             else:
-                emit_fn("[approval] Denied actions available for explicit one-time retry (`/approve <tool_call_id>`):")
-                for c in challenges:
-                    emit_fn(
-                        f"  - id={c.tool_call_id} role={c.role} risk={c.risk} tool={c.tool_name} "
-                        f"cwd={c.cwd} args={json.dumps(c.args, ensure_ascii=False)[:180]} | why: {c.reason}"
-                    )
+                emit_fn(f"[autoreview] No active lockdown for {label}.")
+            _show_autoreview(host, emit_fn)
         else:
-            ok = host.approve_challenge_once(arg)
-            emit_fn(
-                f"[approval] Granted ONE-TIME exact-fingerprint retry for {arg}. Ask the coordinator to retry."
-                if ok
-                else f"[approval] No active challenge found for {arg!r}."
-            )
+            emit_fn("[autoreview] Usage: /autoreview [status|unlock [session-id]]")
+        return False
+    if cmd in ("/approval", "/approve"):
+        aa = host.auto_approve
+        challenges = aa.challenges.list_challenges() if aa else []
+        if arg:
+            ch = next((c for c in challenges if arg in (c.tool_call_id, c.challenge)), None)
+            if ch is None:
+                emit_fn(f"[approval] No active challenge found for {arg!r}.")
+            elif cmd == "/approval":
+                emit_fn(f"[approval] {ch.tool_call_id} · {ch.role} · {ch.risk} · {ch.tool_name}\n"
+                        f"  cwd={ch.cwd}\n  args={json.dumps(ch.args, ensure_ascii=False)}\n  why: {ch.reason}")
+            elif host.approve_challenge_once(arg):
+                emit_fn(f"[approval] Granted one exact-fingerprint retry for {ch.tool_call_id}. "
+                        "The retry goes through auto-review.")
+                if aa.is_locked_down(ch.session_id):
+                    emit_fn(f"[approval] Unlock {ch.session_id} with /autoreview unlock {ch.session_id} before retrying.")
+                elif aa.status_dict({ch.session_id})["mode"] == "tier0_only":
+                    emit_fn("[approval] Retry when auto-review is available. See /autoreview.")
+                else:
+                    emit_fn("[approval] Ask the coordinator to retry.")
+            return False
+        emit_fn(f"[approval] Active passive challenges ({len(challenges)}) · /approval <id> · /approve <id>")
+        for ch in challenges:
+            emit_fn(f"  {ch.tool_call_id} · {ch.role} · {ch.risk} · {ch.tool_name} — {ch.reason}")
+        if host.recent_approval_denials:
+            emit_fn("[approval] Recent automatic denials (newest first)")
+            for ev in reversed(host.recent_approval_denials):
+                emit_fn(f"  {ev['tool_call_id'] or '—'} · {ev['role']} · {ev['tool_name'] or 'tool'} — {ev['reason']}")
         return False
     if cmd == "/keepalive":
         from .keepalive import parse_duration_minutes
@@ -173,7 +235,8 @@ async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emi
         emit_fn("[keepalive] Usage: /keepalive [on|off|status|now|30m|1h|2h]")
         return False
     emit_fn(
-        "[help] Commands: /approval, /approve <id>, /keepalive [on|off|30m|1h|now], /compact, /clear, /model <id>, /effort <level>, /status, /cancel, /quit"
+        "[help] Commands: /approval [id], /approve <id>, /autoreview [status|unlock], /keepalive [on|off|30m|1h|now], "
+        "/compact, /clear, /model <id>, /effort <level>, /status, /cancel, /quit"
     )
     return False
 
@@ -195,7 +258,9 @@ async def run_plain_cli(
 
     async def on_event(ev: dict[str, Any]) -> None:
         etype = ev.get("type")
-        if etype == "text_chunk":
+        if notice := _approval_notice(ev):
+            write_line(notice)
+        elif etype == "text_chunk":
             if ev.get("role") == "coordinator":
                 sys.stdout.write(str(ev.get("text") or ""))
                 sys.stdout.flush()
@@ -203,9 +268,6 @@ async def run_plain_cli(
             write_line("")
         elif etype == "tool_call":
             write_line(f"\n[{ev.get('role')}] tool: {ev.get('name')} ({ev.get('title')})")
-        elif etype == "auto_approve_decision":
-            if ev.get("decision") in ("deny", "force_ask"):
-                write_line(f"[auto-approve:{ev.get('decision')}] {ev.get('tool_name')}: {ev.get('reason')}")
         elif etype == "inbox_received":
             write_line(f"\n[inbox:untrusted]\n{ev.get('text')}\n")
         elif etype == "system_log":
@@ -226,38 +288,6 @@ async def run_plain_cli(
                 f"{ev.get('message')}"
             )
 
-    pending_perms: list[tuple[PermissionPromptEvent, asyncio.Future[str | None]]] = []
-
-    def _resolve_next_permission(ans: str) -> None:
-        if not pending_perms:
-            return
-        ev, fut = pending_perms.pop(0)
-        if not fut.done():
-            if ans.strip().lower() in ("y", "yes", "a", "allow"):
-                opt = next(
-                    (o["optionId"] for o in ev.options if "allow" in o["kind"] or o["optionId"] == "allow"),
-                    "allow",
-                )
-                fut.set_result(opt)
-            else:
-                fut.set_result(None)
-
-    def _cancel_all_permissions() -> None:
-        while pending_perms:
-            _, fut = pending_perms.pop(0)
-            if not fut.done():
-                fut.set_result(None)
-
-    async def on_permission(ev: PermissionPromptEvent) -> str | None:
-        fut: asyncio.Future[str | None] = loop.create_future()
-        pending_perms.append((ev, fut))
-        write_line(
-            f"\n=== PERMISSION REQUIRED [{ev.role}] ===\n"
-            f"Tool: {ev.tool_name}\nTitle: {ev.title}\nArgs: {json.dumps(ev.args, ensure_ascii=False)[:400]}\n"
-            "Allow once? Type 'y' to allow or 'n' to deny, then press Enter:"
-        )
-        return await fut
-
     host = AntigravityCoordinatorHost(
         desk,
         provider_name=provider_name,
@@ -265,14 +295,11 @@ async def run_plain_cli(
         effort_override=effort,
         clear_daily=clear_daily,
         on_event=on_event,
-        on_permission=on_permission,
     )
     snap = await host.start()
     write_line(_format_status_line(desk, snap))
     write_line("Type a prompt or /help for commands. Ctrl-D or /quit to exit.")
 
-    # Single serialized stdin reader prevents concurrent input() contention when background
-    # [hansa] turns trigger permission prompts while the REPL is waiting for input.
     line_queue: asyncio.Queue[str | None] = asyncio.Queue()
     stop_reading = False
 
@@ -302,7 +329,7 @@ async def run_plain_cli(
             write_line(f"[error] {exc}")
 
     def _print_prompt() -> None:
-        if not pending_perms and active_turn is None and not eof_seen:
+        if active_turn is None and not eof_seen:
             sys.stdout.write("\nyou> ")
             sys.stdout.flush()
 
@@ -347,22 +374,16 @@ async def run_plain_cli(
                 raw_line = get_line_task.result()
                 if raw_line is None:
                     eof_seen = True
-                    _cancel_all_permissions()
                     if active_turn is None and not queued_prompts:
                         break
                     continue
                 text = raw_line.strip()
-                if pending_perms:
-                    _resolve_next_permission(text)
-                    if not pending_perms and active_turn is None:
-                        _print_prompt()
-                    continue
                 if not text:
                     _print_prompt()
                     continue
                 if text.startswith("/"):
                     cmd = text.split(None, 1)[0].lower()
-                    if active_turn is not None and cmd not in ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve"):
+                    if active_turn is not None and cmd not in ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve", "/autoreview"):
                         queued_prompts.append(text)
                         continue
                     try:
@@ -380,7 +401,6 @@ async def run_plain_cli(
                     active_turn = asyncio.create_task(_run_turn(text))
     finally:
         stop_reading = True
-        _cancel_all_permissions()
         if active_turn is not None and not active_turn.done():
             active_turn.cancel()
             try:
@@ -402,9 +422,9 @@ def run_textual_tui(
     clear_daily: str = "",
 ) -> int:
     """Launch the rich Textual TUI for Hansa's Antigravity ACP Coordinator."""
+    from rich.text import Text
     from textual.app import App, ComposeResult
-    from textual.containers import Horizontal, Vertical
-    from textual.widgets import Button, Footer, Input, RichLog, Static
+    from textual.widgets import Footer, Input, RichLog, Static
 
     class HansaCoordinatorApp(App[int]):
         CSS = """
@@ -419,20 +439,6 @@ def run_textual_tui(
             border: solid $primary;
             padding: 0 1;
         }
-        #perm_box {
-            height: auto;
-            display: none;
-            border: heavy $warning;
-            background: $surface;
-            padding: 1;
-        }
-        #perm_box.visible {
-            display: block;
-        }
-        #perm_actions {
-            height: auto;
-            margin-top: 1;
-        }
         #prompt_input {
             dock: bottom;
         }
@@ -446,21 +452,15 @@ def run_textual_tui(
         def __init__(self) -> None:
             super().__init__()
             self.host: AntigravityCoordinatorHost | None = None
-            self._perm_queue: list[tuple[PermissionPromptEvent, asyncio.Future[str | None]]] = []
             self._stream_buf: str = ""
 
         def compose(self) -> ComposeResult:
             yield Static("Starting Hansa Antigravity ACP Host...", id="status_bar")
             yield RichLog(id="transcript", wrap=True, highlight=True, markup=False)
-            with Vertical(id="perm_box"):
-                yield Static("", id="perm_text")
-                with Horizontal(id="perm_actions"):
-                    yield Button("Allow Once", id="btn_allow", variant="success")
-                    yield Button("Deny", id="btn_deny", variant="error")
-            yield Input(placeholder="Message coordinator, or /approval /compact /clear /model /effort /status /quit", id="prompt_input")
+            yield Input(placeholder="Message coordinator, or /help /approval /autoreview", id="prompt_input")
             yield Footer()
 
-        def _log(self, text: str) -> None:
+        def _log(self, text: str | Text) -> None:
             self.query_one("#transcript", RichLog).write(text)
 
         def _refresh_status(self) -> None:
@@ -469,6 +469,7 @@ def run_textual_tui(
             self.query_one("#status_bar", Static).update(_format_status_line(desk, self.host.status_snapshot()))
 
         async def on_mount(self) -> None:
+            self.query_one("#prompt_input", Input).focus()
             self.host = AntigravityCoordinatorHost(
                 desk,
                 provider_name=provider_name,
@@ -476,10 +477,6 @@ def run_textual_tui(
                 effort_override=effort,
                 clear_daily=clear_daily,
                 on_event=self._on_host_event,
-                on_permission=self._on_permission_request,
-                on_challenge=lambda ch: self._log(
-                    f"[challenge] Denied {ch.tool_name} ({ch.risk}). Run `/approve {ch.tool_call_id}` to grant one exact retry."
-                ),
             )
             try:
                 await self.host.start()
@@ -490,16 +487,17 @@ def run_textual_tui(
                 self._log(f"[error] Failed to start ACP coordinator: {exc}")
 
         async def on_unmount(self) -> None:
-            while self._perm_queue:
-                _, fut = self._perm_queue.pop(0)
-                if not fut.done():
-                    fut.set_result(None)
             if self.host is not None:
                 await self.host.close()
 
         async def _on_host_event(self, ev: dict[str, Any]) -> None:
             etype = ev.get("type")
-            if etype == "text_chunk" and ev.get("role") == "coordinator":
+            if notice := _approval_notice(ev):
+                badge_end = notice.index("]") + 1
+                color = "bold red" if etype in ("approval_lockdown", "auto_approve_decision") else "bold yellow"
+                self._log(Text.assemble((notice[:badge_end], color), notice[badge_end:]))
+                self._refresh_status()
+            elif etype == "text_chunk" and ev.get("role") == "coordinator":
                 self._stream_buf += str(ev.get("text") or "")
                 while "\n" in self._stream_buf:
                     line, self._stream_buf = self._stream_buf.split("\n", 1)
@@ -511,11 +509,6 @@ def run_textual_tui(
                 self._refresh_status()
             elif etype == "tool_call":
                 self._log(f"[{ev.get('role')}] -> {ev.get('name')}: {ev.get('title')}")
-            elif etype == "auto_approve_decision":
-                dec = ev.get("decision")
-                if dec in ("deny", "force_ask"):
-                    self._log(f"[auto-approve:{dec}] {ev.get('tool_name')} — {ev.get('reason')}")
-                self._refresh_status()
             elif etype == "inbox_received":
                 self._log(f"[hansa inbox]\n{ev.get('text')}")
             elif etype == "system_log":
@@ -538,66 +531,8 @@ def run_textual_tui(
                     f"{ev.get('message')}"
                 )
                 self._refresh_status()
-            elif etype == "usage_update":
+            elif etype in ("usage_update", "auto_approve_decision"):
                 self._refresh_status()
-
-        def _render_active_permission(self) -> None:
-            box = self.query_one("#perm_box", Vertical)
-            if not self._perm_queue:
-                box.remove_class("visible")
-                return
-            ev, _ = self._perm_queue[0]
-            txt = (
-                f"PERMISSION ESCALATION [{ev.role}] ({len(self._perm_queue)} pending)\n"
-                f"Tool: {ev.tool_name} | {ev.title}\n"
-                f"Args: {json.dumps(ev.args, ensure_ascii=False)[:350]}"
-            )
-            self.query_one("#perm_text", Static).update(txt)
-            box.add_class("visible")
-
-        async def _on_permission_request(self, ev: PermissionPromptEvent) -> str | None:
-            fut: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
-            self._perm_queue.append((ev, fut))
-            self._render_active_permission()
-            return await fut
-
-        def _resolve_permission(self, allow: bool) -> None:
-            if not self._perm_queue:
-                return
-            ev, fut = self._perm_queue.pop(0)
-            if not fut.done():
-                if allow:
-                    opt_id = next(
-                        (o["optionId"] for o in ev.options if "allow" in o["kind"] or o["optionId"] == "allow"),
-                        "allow",
-                    )
-                    fut.set_result(opt_id)
-                else:
-                    fut.set_result(None)
-            self._render_active_permission()
-            self._refresh_status()
-
-        def on_button_pressed(self, event: Button.Pressed) -> None:
-            if event.button.id == "btn_allow":
-                self._resolve_permission(True)
-            elif event.button.id == "btn_deny":
-                self._resolve_permission(False)
-
-        def on_key(self, event: Any) -> None:
-            if not self._perm_queue:
-                return
-            key = getattr(event, "key", "")
-            if key not in ("y", "a", "n", "d"):
-                return
-            try:
-                inp = self.query_one("#prompt_input", Input)
-                if inp.has_focus and inp.value:
-                    return
-            except Exception:
-                pass
-            event.prevent_default()
-            event.stop()
-            self._resolve_permission(key in ("y", "a"))
 
         async def on_input_submitted(self, event: Input.Submitted) -> None:
             text = event.value.strip()
