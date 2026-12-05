@@ -3241,5 +3241,120 @@ class Batch3HardeningTest(DeskCase):
         self.assertEqual(_candidate_refusal("/pri*/tmp/no-read-0073", Path("."), no_read_roots=[], homes=[],
                                             hard=hard), "a configured no-read path")
 
+
+class _FakeClassifierDriver:
+    """Stands in for ACPProcessDriver inside AgyACPClassifierBackend (no agy acp process)."""
+
+    made: list = []
+
+    def __init__(self, *, command, cwd, env, role, client_name, on_permission):
+        self.env = dict(env)
+        self.role = role
+        self.is_running = False
+        self.session_id = ""
+        self.context_used = 0
+        self.closed = 0
+        self.fail_close = False
+        self.gate: asyncio.Event | None = None
+        self.prompting = asyncio.Event()
+        _FakeClassifierDriver.made.append(self)
+
+    async def start(self):
+        self.is_running = True
+
+    async def new_session(self, **kw):
+        self.session_id = f"cls-{len(_FakeClassifierDriver.made)}"
+
+    async def close_session(self, **kw):
+        self.session_id = ""
+
+    async def prompt(self, text, **kw):
+        self.prompting.set()
+        if self.gate is not None:
+            await self.gate.wait()
+        return {"text": '{"decision": "allow", "risk": "low", "reason": "ok"}', "model": "gemini-4-hydrogen"}
+
+    async def close(self, **kw):
+        self.closed += 1
+        self.is_running = False
+        if self.fail_close:
+            raise RuntimeError("agy acp did not exit cleanly")
+
+
+class ClassifierBackendResetTest(DeskCase):
+    """g4 Part 2: /login and /reconnect replace the classifier's warm agy acp processes with fresh ones."""
+
+    def _backend(self, env):
+        from hansa.auto_approve import backends
+
+        _FakeClassifierDriver.made = []
+        return backends, backends.AgyACPClassifierBackend(agy_bin="agy", cwd=self.tmp, env=env)
+
+    def test_reset_closes_both_stages_and_the_next_review_spawns_with_the_new_env(self) -> None:
+        backends, b = self._backend({"HOME": "/old/home", "PATH": "/bin"})
+
+        async def run() -> None:
+            await b.evaluate("fast", "{}")
+            await b.evaluate("full", "{}")
+            fast, full = _FakeClassifierDriver.made
+            self.assertEqual(b._call_counts, {"fast": 1, "full": 1})
+            full.fail_close = True  # a failing close never stops the reset
+            await b.reset(env={"HOME": "/new/home", "PATH": "/bin"})
+            self.assertEqual((fast.closed, full.closed), (1, 1))
+            self.assertEqual(b._drivers, {})
+            self.assertEqual(b._call_counts, {"fast": 0, "full": 0})
+            self.assertEqual(b._session_counts, {"fast": 0, "full": 0})
+            self.assertEqual(b.base_env["HOME"], "/new/home")
+            await b.evaluate("fast", "{}")
+            fresh = _FakeClassifierDriver.made[-1]
+            self.assertEqual(len(_FakeClassifierDriver.made), 3)  # a fresh process, not the closed one
+            self.assertEqual(fresh.env["HOME"], "/new/home")
+            # the classifier's hard locks are re-applied on top of the refreshed env
+            self.assertEqual(fresh.env["HANSA_CLASSIFIER_BYPASS"], "1")
+            self.assertEqual(fresh.env["PROJECT_MEMORY_MODE"], "off")
+            await b.close()
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", _FakeClassifierDriver):
+            asyncio.run(run())
+
+    def test_reset_without_env_keeps_the_env_and_an_empty_backend_resets_cleanly(self) -> None:
+        backends, b = self._backend({"HOME": "/same"})
+
+        async def run() -> None:
+            await b.reset()  # nothing cached yet
+            self.assertEqual(b.base_env, {"HOME": "/same"})
+            await b.evaluate("fast", "{}")
+            await b.reset()
+            self.assertEqual(_FakeClassifierDriver.made[0].closed, 1)
+            self.assertEqual(b.base_env, {"HOME": "/same"})
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", _FakeClassifierDriver):
+            asyncio.run(run())
+
+    def test_reset_waits_for_a_review_in_flight_on_that_stage(self) -> None:
+        backends, b = self._backend({"HOME": "/old"})
+
+        async def run() -> None:
+            await b.evaluate("fast", "{}")
+            drv = _FakeClassifierDriver.made[0]
+            drv.gate = asyncio.Event()
+            drv.prompting.clear()
+            review = asyncio.create_task(b.evaluate("fast", "{}"))
+            await asyncio.wait_for(drv.prompting.wait(), timeout=10)
+            reset = asyncio.create_task(b.reset(env={"HOME": "/new"}))
+            await asyncio.sleep(0.05)
+            self.assertFalse(reset.done())  # the stage lock is held by the running review
+            self.assertEqual(drv.closed, 0)
+            drv.gate.set()
+            raw, _, _ = await asyncio.wait_for(review, timeout=10)
+            self.assertIn("allow", raw)  # the review finished on its own process
+            await asyncio.wait_for(reset, timeout=10)
+            self.assertEqual(drv.closed, 1)
+            self.assertNotIn("fast", b._drivers)
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", _FakeClassifierDriver):
+            asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()

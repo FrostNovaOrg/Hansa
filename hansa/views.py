@@ -2755,6 +2755,25 @@ def lane_release_counts(tasks: list, ln: dict) -> list:
                " touch may be wider than that (hansa help release-files)."] if counts[0][1] >= 3 else [])]
 
 
+def coordinator_login_line(desk: Desk, p: dict) -> str:
+    """For an Antigravity provider whose coordinator signs in under another HOME than the workers' antigravity_home
+    (coordinator_antigravity_env keeps a signed-in account's own HOME): where the coordinator's login goes. '' when
+    both are the same folder, for any other kind, or when it cannot be worked out."""
+    if not isinstance(p, dict) or p.get("kind") != "antigravity":
+        return ""
+    try:
+        from .coord_antigravity import coordinator_antigravity_env
+
+        home = str(coordinator_antigravity_env(desk, p).get("HOME") or "")
+    except Exception:  # noqa: BLE001 - the explanation goes on without this line
+        return ""
+    worker_home = str(p.get("antigravity_home") or "")
+    if not home or (worker_home and os.path.normpath(home) == os.path.normpath(worker_home)):
+        return ""
+    cmd = f"HOME={shlex.quote(home)} {shlex.quote(str(p.get('antigravity_path') or 'agy'))} acp --login"
+    return f"  coordinator login: in-TUI /login (uses HOME={shlex.quote(home)}, or /reconnect after `{cmd}`)"
+
+
 def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False) -> str:
     """hansa explain. whole (--all): for a lane, the built-in list of what workers may not read, name by name."""
     s = desk.settings()
@@ -2885,7 +2904,8 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             said = adapter_name(p["kind"])
             access = [f"  {said} program: {p[adapter_program_field(kind)]}",
                       f"  {kind['home_label']}: {p[kind['home_field']]}",
-                      f"  {said}'s own login: `{ADAPTERS[p['kind']]['login'](p)}`"]
+                      f"  {said}'s own login: `{ADAPTERS[p['kind']]['login'](p)}`",
+                      *([line] if (line := coordinator_login_line(desk, p)) else [])]
         elif p["kind"] == "subscription":
             access = [f"  login: {p.get('config_dir') or 'the default Claude Code login'}"]
         else:

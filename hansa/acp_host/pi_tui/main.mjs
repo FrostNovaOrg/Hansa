@@ -83,6 +83,20 @@ const MARKDOWN_THEME = {
 
 const RESUME_LOADING_MESSAGE = "正在获取历史会话…";
 
+// turn_end error kinds that switching accounts (/login, /reconnect) can fix
+const AUTH_ERROR_WHAT = {
+  rate_limit: "额度或速率已用尽",
+  authentication_failed: "登录已失效",
+  billing_error: "计费出现问题",
+};
+
+function authErrorNotice(kind) {
+  const what = AUTH_ERROR_WHAT[kind];
+  if (!what) return "";
+  return `当前 Antigravity 账号${what}（${kind}）。请直接在本终端输入 /login 切换账号（登录成功后自动重连）；`
+    + "若已在其他终端完成 agy 登录，输入 /reconnect。待投递的收件箱通知均已保留，重连后会自动投递。";
+}
+
 // ── CLI arg parsing ─────────────────────────────────────────────────────────
 function parseArgs(argv) {
   let socketPath = "";
@@ -608,6 +622,13 @@ function main() {
   const tui = new TuiMainScreen(terminal, true);
   tui.setClearOnShrink(true);
 
+  // /login: while agy's sign-in owns the terminal nothing is drawn (events still update state, rendered on resume)
+  let ttySuspended = false;
+  const renderNow = tui.requestRender.bind(tui);
+  tui.requestRender = (...args) => {
+    if (!ttySuspended) renderNow(...args);
+  };
+
   const headerBanner = new HeaderBanner(state);
   const transcriptContainer = new Container();
   const activityContainer = new Container();
@@ -635,6 +656,11 @@ function main() {
   // Slash-command pickers
   let activeOverlayHandle = null;
   let pendingResume = false;
+
+  // the account notice (quota / sign-in / billing) is shown once per turn, whichever of turn_end and the host's
+  // auth_notice brings it first
+  let turnSeq = 0;
+  let authNoticeTurn = -1;
 
   // Socket connection to Python Host
   let sock = null;
@@ -729,6 +755,8 @@ function main() {
           return items.filter((i) => i.value.startsWith(prefix.toLowerCase()));
         },
       },
+      { name: "login", description: "在本终端登录 Antigravity 以切换账号，成功后自动重连" },
+      { name: "reconnect", description: "在别处登录后重连：重启协调席、分类器与助手的 agy 进程" },
       { name: "status", description: "查看工作台与自动批准详细状态" },
       { name: "tools", description: "展开或折叠全部工具调用详情 (Ctrl+O)" },
       { name: "cancel", description: "取消当前正在进行的轮次 (Esc)" },
@@ -957,6 +985,45 @@ function main() {
     });
   }
 
+  function showAuthNotice(kind, text) {
+    if (authNoticeTurn === turnSeq) return;
+    const body = text ? String(text).replace(/^\[账号\]\s*/, "") : authErrorNotice(String(kind || ""));
+    if (!body) return;
+    authNoticeTurn = turnSeq;
+    finalizeMarkdown();
+    transcriptContainer.addChild(new NoticeBlock(cBoldYellow("[账号]"), body, cYellow));
+    tui.requestRender();
+  }
+
+  // /login: give the terminal to agy's sign-in, then take it back
+  function suspendTty() {
+    ttySuspended = true; // first, so nothing below (or any later event) draws over the login
+    closeOverlay();
+    hideLoader();
+    try {
+      tui.stop();
+    } catch {
+      // the terminal is restored as far as it can be
+    }
+    sendJson({ type: "tty_suspended" });
+  }
+
+  function resumeTty() {
+    if (!ttySuspended) return;
+    ttySuspended = false;
+    try {
+      tui.start();
+    } catch {
+      // keep going: the next render tries again
+    }
+    if (state.busy) {
+      // the loader was hidden for the login; the coordinator is still busy (the reconnect, say)
+      showLoader("协调席运行中…");
+      updateLoaderText();
+    }
+    tui.requestRender();
+  }
+
   function toggleToolDetails() {
     state.showToolDetails = !state.showToolDetails;
     for (const tb of allToolBlocks) tb.invalidate();
@@ -1081,6 +1148,7 @@ function main() {
             [
               "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 展开/折叠工具 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
               "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve <id> · /autoreview [status|unlock] · /compact · /clear · /resume [id|last] · /status · /tools · /cancel · /quit",
+              "账号：/login 在本终端登录以切换账号（成功后自动重连）· /reconnect 在别处登录后重连协调席、分类器与助手进程（收件箱通知会保留）",
             ].join("\n"),
             cDim,
           ),
@@ -1203,6 +1271,7 @@ function main() {
     }
 
     if (t === "turn_start") {
+      turnSeq += 1;
       finalizeMarkdown();
       state.busy = true;
       state.busySince = Date.now();
@@ -1279,8 +1348,25 @@ function main() {
 
     if (t === "turn_end") {
       // A06: a failed turn ends with turn_end too (its error field set); the failure itself is reported by the
-      // caller's own system_log, so here it only ends the busy state
+      // caller's own system_log, so here it only ends the busy state, and for an account error (quota, sign-in,
+      // billing; inbox turns included) says how to switch accounts
       endBusy();
+      if (AUTH_ERROR_WHAT[msg.error_kind]) showAuthNotice(msg.error_kind);
+      return;
+    }
+
+    if (t === "auth_notice") {
+      showAuthNotice(msg.error_kind, msg.text);
+      return;
+    }
+
+    if (t === "suspend_tty") {
+      suspendTty();
+      return;
+    }
+
+    if (t === "resume_tty") {
+      resumeTty();
       return;
     }
 
@@ -1433,10 +1519,14 @@ function main() {
   });
 
   process.on("SIGTERM", () => requestQuit());
-  process.on("SIGINT", () => requestQuit());
+  // during /login a Ctrl+C is the sign-in's to handle (it ends with a non-zero code), never a reason to quit
+  process.on("SIGINT", () => {
+    if (!ttySuspended) requestQuit();
+  });
 }
 
 export {
+  AUTH_ERROR_WHAT,
   FooterBar,
   FramedOverlay,
   HeaderBanner,
@@ -1445,6 +1535,7 @@ export {
   RuleLine,
   ToolCallBlock,
   UserMessageBlock,
+  authErrorNotice,
   clampLines,
   toolBlockKey,
 };

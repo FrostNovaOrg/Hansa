@@ -90,11 +90,15 @@ async function launch() {
     write(line) { sent.push(JSON.parse(line)); },
   });
   let screen;
+  const signals = {};
   const imports = {
     "node:fs": { default: { readFileSync: () => "tok", unlinkSync() {} } },
     "node:net": { default: { createConnection: () => socket } },
     "node:process": {
-      default: { argv: ["node", "main.mjs", "--socket", "s", "--token-file", "t"], cwd: () => "/desk", on() {} },
+      default: {
+        argv: ["node", "main.mjs", "--socket", "s", "--token-file", "t"], cwd: () => "/desk",
+        on(name, fn) { signals[name] = fn; },
+      },
     },
     "@earendil-works/pi-tui": {
       Container, Markdown, Text, Spacer: class {}, ProcessTerminal: class {},
@@ -118,9 +122,10 @@ async function launch() {
         constructor() { super(); screen = this; }
         setClearOnShrink() {}
         setFocus(component) { this.focus = component; }
-        requestRender() {}
+        requestRender() { this.renders = (this.renders || 0) + 1; }
         addInputListener(fn) { this.input = fn; }
-        start() {}
+        start() { this.starts = (this.starts || 0) + 1; }
+        stop() { this.stops = (this.stops || 0) + 1; }
         showOverlay(overlay) {
           this.overlay = overlay;
           return { hide: () => { this.overlay = null; } };
@@ -141,7 +146,7 @@ async function launch() {
   await entry.evaluate();
   const [, transcript, , activity, editor] = screen.children;
   return {
-    mod: entry.namespace, screen, sent, editor, transcript, activity,
+    mod: entry.namespace, screen, sent, editor, transcript, activity, signals,
     reply: (type, fields) => socket.emit("data", JSON.stringify({ type, ...fields }) + "\n"),
     raw: (chunk) => socket.emit("data", chunk),
   };
@@ -276,5 +281,65 @@ ui.reply("init", { replayed_messages: [null] });
 const notice = ui.transcript.children.at(-1);
 assert.match(String(notice.badge), /frontend/);
 assert.match(notice.text, /init/);
+
+// ── g4 Part 2: /login and /reconnect are offered, explained and sent to the host ──
+const acct = await launch();
+acct.reply("init", { snapshot: { session_id: "s1", busy: false }, models: [{ value: "m1" }, { value: "m2" }] });
+const names = Array.from(acct.editor.autocomplete.commands, (c) => c.name);
+assert(names.includes("login") && names.includes("reconnect"), names.join(","));
+acct.editor.onSubmit("/help");
+const helpText = acct.transcript.children.at(-1).text;
+assert.match(helpText, /\/login/);
+assert.match(helpText, /\/reconnect/);
+acct.editor.onSubmit("/login");
+assert.deepEqual(acct.sent.at(-1), { type: "slash", line: "/login" });
+acct.editor.onSubmit("/reconnect");
+assert.deepEqual(acct.sent.at(-1), { type: "slash", line: "/reconnect" });
+
+// ── /login hands the terminal over (suspend_tty) and takes it back (resume_tty); nothing draws meanwhile ──
+acct.editor.onSubmit("/model");  // an open picker
+assert(acct.screen.overlay);
+acct.reply("status", { snapshot: { session_id: "s1", busy: true } });  // the loader shows
+assert.equal(acct.activity.children.length, 1);
+const startsBefore = acct.screen.starts;
+acct.reply("suspend_tty", {});
+assert.equal(acct.screen.stops, 1);
+assert.equal(acct.screen.overlay, null);  // overlays closed
+assert.equal(acct.activity.children.length, 0);  // loader hidden
+assert.deepEqual(acct.sent.at(-1), { type: "tty_suspended" });
+const rendersSuspended = acct.screen.renders;
+acct.reply("system_log", { text: "an event during the login" });
+acct.reply("status", { snapshot: { session_id: "s1", busy: true } });
+assert.equal(acct.screen.renders, rendersSuspended);  // never drawn over the login
+const sentBeforeSigint = acct.sent.length;
+acct.signals.SIGINT();  // Ctrl+C in the login is the login's: the frontend does not quit
+assert.equal(acct.sent.length, sentBeforeSigint);
+acct.reply("resume_tty", {});
+assert.equal(acct.screen.starts, startsBefore + 1);
+assert(acct.screen.renders > rendersSuspended);
+assert.equal(acct.activity.children.length, 1);  // still busy (the reconnect): the loader is back
+assert.match(acct.transcript.children.at(-1).text, /an event during the login/);  // kept, drawn now
+acct.reply("resume_tty", {});  // a second resume is harmless
+assert.equal(acct.screen.starts, startsBefore + 1);
+acct.reply("status", { snapshot: { session_id: "s1", busy: false } });
+
+// ── quota / sign-in / billing failures say how to switch accounts, once per turn ──
+const accountNotices = () => acct.transcript.children.filter((b) => String(b.badge || "").includes("[账号]"));
+acct.reply("turn_start", { origin: "hansa_untrusted" });  // an inbox turn too
+acct.reply("turn_end", { result: null, error: "RuntimeError: 429", error_kind: "rate_limit" });
+assert.equal(accountNotices().length, 1);
+for (const word of [/\/login/, /\/reconnect/, /收件箱/, /保留/, /rate_limit/]) assert.match(accountNotices()[0].text, word);
+acct.reply("auth_notice", { error_kind: "rate_limit", text: "[账号] same turn again" });
+assert.equal(accountNotices().length, 1);  // the host's notice for the same turn is not shown twice
+acct.reply("turn_start", {});
+acct.reply("turn_end", { result: null, error: "x", error_kind: "overloaded" });
+assert.equal(accountNotices().length, 1);  // other failures get no account notice
+acct.reply("auth_notice", { error_kind: "billing_error", text: "[账号] billing notice from the host" });
+assert.equal(accountNotices().length, 2);
+assert.equal(accountNotices()[1].text, "billing notice from the host");
+assert.equal(m.authErrorNotice("server_error"), "");
+for (const width of [20, 40, 80]) {
+  for (const line of accountNotices()[0].render(width)) assert(visibleWidth(line) <= width, line);
+}
 
 process.stdout.write(`ok ${checked} rendered lines within width (${real ? "real pi-tui" : "stand-in"} width helpers)\n`);
