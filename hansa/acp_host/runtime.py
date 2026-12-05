@@ -28,7 +28,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .. import notify, plugin
+from .. import notify, plugin, up
 from ..auto_approve import AutoApprovalService, DenialChallenge
 from ..auto_approve.backends import AgyACPClassifierBackend, ClassifierBackend, HTTPClassifierBackend
 from ..coord_antigravity import (
@@ -54,6 +54,43 @@ ANTIGRAVITY_SESSIONS_FILE = "antigravity-sessions.json"
 COORDINATOR_STATUS_FILE = "coordinator-status.json"
 
 
+def _iso_ts(value: str) -> float:
+    """Epoch seconds of an ISO-8601 time agy acp gives (updatedAt); 0.0 when it is not one."""
+    if not value:
+        return 0.0
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+async def _run_shielded(coro: Awaitable[Any]) -> tuple[Any, bool]:
+    """Run coro to its end however often the caller is cancelled meanwhile: (its result, whether the caller was
+    cancelled). The caller re-raises the cancellation once the work is done."""
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while True:
+        try:
+            return await asyncio.shield(task), cancelled
+        except asyncio.CancelledError:
+            if task.done():
+                if task.cancelled():
+                    return None, True
+                return task.result(), True
+            cancelled = True
+
+
+def _describe_error(exc: BaseException) -> str:
+    """Short text for a failed session/load or session/resume (JSON-RPC code and message)."""
+    code = getattr(exc, "code", None)
+    msg = str(getattr(exc, "message", "") or exc or type(exc).__name__).strip()
+    if isinstance(code, int):
+        return f"error {code}: {msg[:200]}"
+    return f"{type(exc).__name__}: {msg[:200]}" if msg else type(exc).__name__
+
+
 class AntigravityCoordinatorHost:
     """Full Route 2A runtime driving Antigravity (`agy acp`) as a Hansa coordinator."""
 
@@ -73,8 +110,17 @@ class AntigravityCoordinatorHost:
         enable_notify_follower: bool = True,
         write_status_file: bool = True,
         enable_keepalive: bool = True,
+        resume_session_id: str = "",
+        continue_last: bool = False,
     ) -> None:
         self.desk = desk
+        # Startup-only: reattach to this coordinator session (or the desk's latest) instead of session/new.
+        self.resume_session_id = (resume_session_id or "").strip()
+        self.continue_last = bool(continue_last)
+        self.replayed_history: list[dict[str, str]] = []
+        # Only an explicit --model / --effort overrides a resumed session's own (prompt-cache key).
+        self._explicit_model_override = bool((model_override or "").strip())
+        self._explicit_effort_override = bool((effort_override or "").strip())
         self.clear_daily = clear_daily
         self._on_event = on_event
         # Kept for API compatibility only: permission prompts are never routed to an interactive
@@ -227,20 +273,79 @@ class AntigravityCoordinatorHost:
             known = read_json(path, [])
             if not isinstance(known, list):
                 known = []
-            if any(isinstance(x, dict) and x.get("id") == session_id for x in known):
-                return
-            known.append(
-                {
-                    "id": session_id,
-                    "provider": self.provider_name,
-                    "model": self.model,
-                    "home": self.env.get("HOME") or os.path.expanduser("~"),
-                    "at": time.time(),
-                }
-            )
+            entry = next((x for x in known if isinstance(x, dict) and x.get("id") == session_id), None)
+            if entry is not None:
+                # a resumed session: refresh when it was last used and its model, no second entry
+                entry["at"] = time.time()
+                entry["model"] = self.model
+            else:
+                known.append(
+                    {
+                        "id": session_id,
+                        "provider": self.provider_name,
+                        "model": self.model,
+                        "home": self.env.get("HOME") or os.path.expanduser("~"),
+                        "at": time.time(),
+                    }
+                )
             write_json(path, known)
         except OSError:
             pass
+        if self._write_status_file_enabled:
+            try:
+                up.record_antigravity_conversation(self.desk, os.getpid(), session_id, home=self.env.get("HOME") or "")
+            except Exception:  # noqa: BLE001 - the restart record is best-effort
+                pass
+
+    def _desk_coordinator_sessions(self) -> list[dict[str, Any]]:
+        """This desk's coordinator sessions (antigravity-sessions.json), newest first, one per id."""
+        known = read_json(self.desk.state_dir / ANTIGRAVITY_SESSIONS_FILE, [])
+        by_id: dict[str, dict[str, Any]] = {}
+        for x in known if isinstance(known, list) else []:
+            if not isinstance(x, dict) or not isinstance(x.get("id"), str) or not x["id"]:
+                continue
+            at = x.get("at") if isinstance(x.get("at"), (int, float)) else 0.0
+            prev = by_id.get(x["id"])
+            if prev is None or at >= prev["at"]:
+                by_id[x["id"]] = {"id": x["id"], "at": float(at), "model": str(x.get("model") or "")}
+        return sorted(by_id.values(), key=lambda r: r["at"], reverse=True)
+
+    async def list_resumable_sessions(self) -> list[dict[str, Any]]:
+        """Coordinator sessions of this desk the principal can /resume, newest first.
+
+        antigravity-sessions.json is the allowlist: agy acp's session/list also returns its classifier,
+        helper and other folders' sessions, so it only enriches entries (title, updated_at, archived).
+        """
+        mine = self._desk_coordinator_sessions()
+        if not mine:
+            return []
+        listed: dict[str, dict[str, Any]] = {}
+        agent_answered = False
+        if self.driver is not None:
+            for item in await self.driver.list_sessions(cwd=self.desk.root, archived="include"):
+                listed[str(item.get("session_id") or "")] = item
+            agent_answered = bool(listed)
+        current = self.driver.session_id if self.driver is not None else ""
+        out: list[dict[str, Any]] = []
+        for rec in mine:
+            sid = rec["id"]
+            info = listed.get(sid) or {}
+            if info.get("archived") is True:
+                continue
+            out.append(
+                {
+                    "session_id": sid,
+                    "title": str(info.get("title") or ""),
+                    "updated_at": str(info.get("updated_at") or ""),
+                    "at": rec["at"],
+                    "model": rec["model"],
+                    "archived": False,
+                    "exists_on_agent": (sid in listed) if agent_answered else None,
+                    "current": bool(current) and sid == current,
+                }
+            )
+        out.sort(key=lambda r: (_iso_ts(r["updated_at"]) or r["at"]), reverse=True)
+        return out
 
     def _approval_session_ids(self) -> set[str]:
         ids = set(self.helper_broker.active_runs) if self.helper_broker else set()
@@ -753,33 +858,224 @@ class AntigravityCoordinatorHost:
         if self.auto_approve is not None:
             self.auto_approve.bump_mode_revision()
 
-    async def _open_coordinator_session(self) -> None:
-        assert self.driver is not None
+    def _system_prompt_append(self) -> str:
         # card.md and notes/PROJECT.md are already loaded via <desk>/.agents/rules/;
         # append only the concise Antigravity ACP runtime bridge to avoid double token usage.
-        sys_append = self.card_append_prompt or (
+        return self.card_append_prompt or (
             "[Hansa Coordinator — Antigravity ACP Runtime]\n"
             "You are running inside the Hansa Python ACP Host.\n"
             "- Use `hansa_helper` MCP tool for scout, reviewer, and operator helpers (never native invoke_subagent/swarm).\n"
             "- Never edit lane repositories directly; dispatch workers via `hansa add`."
         )
-        await self.driver.new_session(
-            cwd=self.desk.root,
-            additional_directories=[str(r) for r in self.repos] or None,
-            mcp_servers=self._coordinator_mcp_servers(),
-            system_prompt_append=sys_append,
-            model=self.model,
-            thought_level=self.thought_level,
-            lock_mode="default",
-        )
-        # Sync effective model & thought level back from agy acp (e.g. when requested model fell back).
+
+    def _session_kwargs(self) -> dict[str, Any]:
+        return {
+            "cwd": self.desk.root,
+            "additional_directories": [str(r) for r in self.repos] or None,
+            "mcp_servers": self._coordinator_mcp_servers(),
+            "system_prompt_append": self._system_prompt_append(),
+            "lock_mode": "default",
+        }
+
+    def _sync_effective_model(self) -> None:
+        """Sync effective model & thought level back from agy acp (fallbacks, resumed sessions)."""
+        assert self.driver is not None
         if self.driver.current_model:
             self.model = self.driver.current_model
             if self.helper_broker is not None:
                 self.helper_broker.coordinator_model = self.model
         if self.driver.current_thought_level:
             self.thought_level = self.driver.current_thought_level
+
+    async def _resume_driver_session(self, session_id: str, *, replay_history: bool = True) -> dict[str, Any]:
+        """Reattach the coordinator driver to session_id; keeps its model/thought level unless explicitly overridden."""
+        assert self.driver is not None
+        res = await self.driver.resume_session(
+            session_id,
+            model=self.model if self._explicit_model_override else "",
+            thought_level=self.thought_level if self._explicit_effort_override else "",
+            replay_history=replay_history,
+            **self._session_kwargs(),
+        )
+        self._sync_effective_model()
+        return res
+
+    async def _open_coordinator_session(self) -> None:
+        assert self.driver is not None
+        self.replayed_history = []
+        target = self.resume_session_id
+        if not target and self.continue_last:
+            # the same sessions /resume lists (archived ones left out), newest first
+            try:
+                latest = await self.list_resumable_sessions()
+            except Exception:  # noqa: BLE001
+                latest = []
+            target = latest[0]["session_id"] if latest else ""
+            if not target:
+                await self._emit({"type": "system_log", "level": "warn",
+                                  "text": "hansa: --continue: this desk has no earlier coordinator session; starting a new one"})
+        # startup only: a later /clear, rotation or respawn opens a fresh session
+        self.resume_session_id = ""
+        self.continue_last = False
+        if target:
+            try:
+                res = await self._resume_driver_session(target)
+                self.replayed_history = list(res.get("replayed_messages") or [])
+                if self.lifecycle is not None:
+                    self.lifecycle.context_used = self.driver.context_used
+                self._record_antigravity_session(self.driver.session_id)
+                await self._emit({"type": "system_log",
+                                  "text": f"hansa: resumed coordinator session {target} "
+                                          f"({len(self.replayed_history)} recent messages)"})
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - missing (-32002) or failing session: start fresh
+                await self._emit({"type": "system_log", "level": "warn",
+                                  "text": f"hansa: could not resume coordinator session {target} ({_describe_error(exc)}); "
+                                          "starting a new session"})
+        await self.driver.new_session(
+            model=self.model,
+            thought_level=self.thought_level,
+            **self._session_kwargs(),
+        )
+        self._sync_effective_model()
         self._record_antigravity_session(self.driver.session_id)
+
+    async def _resolve_switch_target(self, target: str) -> tuple[str, str, list[str]]:
+        """(session id, error, candidates) for /resume TARGET: last|prev, an exact id or unique prefix (>= 6 chars)
+        among the sessions /resume lists (this desk's, archived ones left out), or a full conversation id."""
+        t = (target or "").strip()
+        current = self.driver.session_id if self.driver is not None else ""
+        if not t:
+            return "", "no session given", []
+        mine = [r["session_id"] for r in await self.list_resumable_sessions()]
+        if t.lower() in ("last", "prev", "previous"):
+            others = [sid for sid in mine if sid != current]
+            return (others[0], "", []) if others else ("", "this desk has no earlier coordinator session", [])
+        if t in mine:
+            return t, "", []
+        if len(t) >= 6:
+            matches = [sid for sid in mine if sid.startswith(t)]
+            if len(matches) == 1:
+                return matches[0], "", []
+            if len(matches) > 1:
+                return "", f"{t!r} matches {len(matches)} sessions; give more of the id", matches
+        if up.CONVERSATION_ID.fullmatch(t):
+            return t, "", []
+        return "", f"no coordinator session of this desk matches {t!r}", []
+
+    async def switch_session(self, target: str) -> dict[str, Any]:
+        """Switch the live coordinator to another session of this desk (/resume), serialized with turns.
+
+        Never leaves the host session-less: when the target cannot be resumed it restores the previous
+        session (without replay), or opens a fresh one if that fails too."""
+        if self.driver is None:
+            return {"ok": False, "error": "coordinator session not running"}
+        async with self._turn_lock:
+            sid, err, candidates = await self._resolve_switch_target(target)
+            if err:
+                return {"ok": False, "error": err, **({"candidates": candidates} if candidates else {})}
+            prev_sid = self.driver.session_id
+            if sid == prev_sid:
+                return {"ok": False, "error": f"session {sid} is already the active coordinator session"}
+            prev_transcript, prev_ctx = self.driver.transcript, self.driver.context_used
+            prev_ctx_size = self.driver.context_size
+            try:
+                await self._flush_memory_if_warranted()
+            except Exception as exc:  # noqa: BLE001
+                await self._emit({"type": "system_log", "text": f"hansa: pre-resume memory flush skipped ({exc})"})
+            try:
+                await self.driver.close_session()
+                res = await self._resume_driver_session(sid)
+            except asyncio.CancelledError:
+                await self._recover_from_cancelled_switch(sid, prev_sid, prev_transcript, prev_ctx, prev_ctx_size)
+                raise
+            except Exception as exc:  # noqa: BLE001
+                error = f"could not resume session {sid} ({_describe_error(exc)})"
+                # the old session is closed: restoring runs to its end even when the caller is cancelled meanwhile
+                outcome, cancelled = await _run_shielded(
+                    self._restore_after_failed_switch(prev_sid, prev_transcript, prev_ctx, prev_ctx_size))
+                self._write_status_file()
+                if cancelled:
+                    raise asyncio.CancelledError
+                restored = outcome[1] if outcome else "the previous session could not be restored"
+                return {"ok": False, "error": f"{error}; {restored}"}
+            self.replayed_history = list(res.get("replayed_messages") or [])
+            self._after_session_change(context_used=self.driver.context_used)
+            self._record_antigravity_session(sid)
+            self._write_status_file()
+            title = ""
+            try:
+                title = next((s["title"] for s in await self.list_resumable_sessions() if s["session_id"] == sid), "")
+            except Exception:  # noqa: BLE001 - title is cosmetic
+                title = ""
+            replayed = self.replayed_history
+            await self._emit({"type": "session_resumed", "session_id": sid, "title": title,
+                              "replayed_messages": replayed})
+            return {"ok": True, "session_id": sid, "title": title, "replayed_count": len(replayed),
+                    "replayed_messages": replayed}
+
+    async def _recover_from_cancelled_switch(
+        self, target: str, prev_sid: str, transcript: Any, context_used: int, context_size: int
+    ) -> None:
+        """A /resume cancelled after the old session closed: never leave the host without a session."""
+        drv = self.driver
+        if drv is None:
+            return
+        if drv.session_id:
+            if drv.session_id == target:  # the target was already reattached: keep it, recorded
+                self.replayed_history = []
+                self._after_session_change(context_used=drv.context_used)
+                self._record_antigravity_session(target)
+                self._write_status_file()
+            return
+        try:
+            await _run_shielded(self._restore_after_failed_switch(prev_sid, transcript, context_used, context_size))
+        except Exception:  # noqa: BLE001 - the cancellation is re-raised by the caller
+            pass
+        self._write_status_file()
+
+    async def _restore_after_failed_switch(
+        self, prev_sid: str, transcript: Any, context_used: int, context_size: int
+    ) -> tuple[bool, str]:
+        """Reopen the previous session (no replay), else a fresh one. (a session is open, what happened)."""
+        assert self.driver is not None
+        if prev_sid:
+            try:
+                await self._resume_driver_session(prev_sid, replay_history=False)
+                self.driver.transcript = transcript
+                self.driver.context_used = context_used
+                self.driver.context_size = context_size
+                self._after_session_change(context_used=context_used)
+                return True, f"kept session {prev_sid}"
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+        self.replayed_history = []  # the earlier recap is not this session's
+        try:
+            await self.driver.new_session(model=self.model, thought_level=self.thought_level, **self._session_kwargs())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            message = (f"neither the previous session nor a new one could be opened ({_describe_error(exc)}); "
+                       "no coordinator session is open: use /clear or restart hansa coordinator")
+            await self._emit({"type": "system_log", "level": "error", "text": f"hansa: {message}"})
+            return False, message
+        self._sync_effective_model()
+        self._after_session_change(context_used=0)
+        self._record_antigravity_session(self.driver.session_id)
+        return True, f"the previous session could not be restored; opened a new session {self.driver.session_id}"
+
+    def _after_session_change(self, *, context_used: int) -> None:
+        if self.lifecycle is not None:
+            self.lifecycle.context_used = context_used
+            self.lifecycle.tried_compact = False
+        if self.keepalive is not None:
+            self.keepalive.on_session_reset()
+        if self.auto_approve is not None:
+            self.auto_approve.bump_mode_revision()
 
     def _config_option_choices(self, *keys: str) -> list[dict[str, str]]:
         drv = self.driver
@@ -1212,7 +1508,16 @@ class AntigravityCoordinatorHost:
                 pass
 
 
-async def run_one_off(desk: Desk, prompt_text: str, *, provider_name: str = "", model: str = "", effort: str = "") -> int:
+async def run_one_off(
+    desk: Desk,
+    prompt_text: str,
+    *,
+    provider_name: str = "",
+    model: str = "",
+    effort: str = "",
+    resume_session_id: str = "",
+    continue_last: bool = False,
+) -> int:
     """Execute a single headless coordinator prompt (`hansa coordinator -p ...`) over Antigravity ACP."""
     host = AntigravityCoordinatorHost(
         desk,
@@ -1222,6 +1527,8 @@ async def run_one_off(desk: Desk, prompt_text: str, *, provider_name: str = "", 
         enable_notify_follower=False,
         write_status_file=False,
         enable_keepalive=False,
+        resume_session_id=resume_session_id,
+        continue_last=continue_last,
     )
     await host.start()
     try:

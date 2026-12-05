@@ -15,6 +15,7 @@
 # and Antigravity adapters' suites (worker runs with fakes, on Ubuntu and macOS). They use stand-ins too; installing Claude Code's
 # test kit needs no login. HANSA_TESTS_NEED_CLAUDE_PLUGIN makes the plugin's two tests fail rather than skip without a claude that can
 # run them.
+# A separate Ubuntu job installs the optional ACP SDK and runs the coordinator host, helper and end-to-end suites.
 # Tool versions and the upgrade checks are recorded in docs/sandbox.md, under Tools and upgrades.
 # The tests a sandboxed run cannot run are the ones that call skip_in_sandbox or skip_unless_ports
 # (tests/kit.py): they listen on the loopback, make a Unix socket or run the real srt. Unlike a sandboxed
@@ -80,3 +81,23 @@ jobs:
         run: npm install -g @anthropic-ai/sandbox-runtime@0.0.79
       - name: Run the tests
         run: python3 tests/run_parallel.py --jobs 3 --slowest 15
+
+  antigravity_acp:
+    name: Optional Antigravity ACP, Python 3.13
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HANSA_TESTS_NEED_PORTS: "1"
+      HANSA_TESTS_NEED_UNIX_SOCKETS: "1"
+      HANSA_TESTS_NEED_PROCESSES: "1"
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.13"
+      - name: Install ACP dependencies
+        run: python3 -m pip install -r requirements-antigravity.txt
+      - name: Run the ACP tests
+        run: python3 -m unittest tests.test_acp_host tests.test_helper_broker tests.test_antigravity_e2e

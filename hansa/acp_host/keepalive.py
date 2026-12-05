@@ -29,6 +29,8 @@ DEFAULT_KEEPALIVE_PROMPT = (
 )
 MIN_IDLE_MINUTES = 1.0
 MAX_IDLE_MINUTES = 480.0  # hard 8-hour ceiling against runaway unattended sessions
+# Auto-pauses that a real principal/inbox turn or a session reset clears (KA-2).
+_AUTO_RESUME_REASONS = ("idle_expired", "cache_misses", "errors", "rate_limited")
 
 
 def parse_duration_minutes(spec: str) -> float | None:
@@ -112,9 +114,17 @@ class CacheKeepaliveManager:
             self._ping_timestamps = [t for t in self._ping_timestamps if t >= cutoff]
 
     def _cancel_timer(self) -> None:
-        if self._timer_task is not None and not self._timer_task.done():
-            self._timer_task.cancel()
+        # Never cancel the task we are running in (matches lifecycle.py): a timer task that
+        # re-arms itself or awaits a ping must not cancel its own in-flight work (KA-1).
+        task = self._timer_task
         self._timer_task = None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
 
     def _notify_change(self) -> None:
         try:
@@ -135,8 +145,8 @@ class CacheKeepaliveManager:
         self.last_cache_touch_ts = now_ts
         if context_used is not None:
             self.context_used = max(0, int(context_used))
-        # A real user/inbox turn re-arms idle/miss/error pauses automatically
-        if self.paused_reason in ("idle_expired", "cache_misses", "errors"):
+        # A real user/inbox turn re-arms idle/miss/error/rate-limit pauses automatically
+        if self.paused_reason in _AUTO_RESUME_REASONS:
             self.paused_reason = ""
             self.consecutive_misses = 0
             self.consecutive_errors = 0
@@ -155,7 +165,7 @@ class CacheKeepaliveManager:
         self.last_cache_touch_ts = 0.0
         self.consecutive_misses = 0
         self.consecutive_errors = 0
-        if self.paused_reason in ("idle_expired", "cache_misses", "errors"):
+        if self.paused_reason in _AUTO_RESUME_REASONS:
             self.paused_reason = ""
         self._notify_change()
 
@@ -270,10 +280,26 @@ class CacheKeepaliveManager:
             )
         self._notify_change()
 
+    def _arm_retry(self, delay: float) -> None:
+        """Re-arm a deferred check after `delay` seconds (used for busy/skip backoff)."""
+        self._cancel_timer()
+        if self._closed or not self.enabled:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._timer_task = asyncio.create_task(self._wait_and_fire(delay))
+
     async def _wait_and_fire(self, delay: float) -> None:
         try:
             if delay > 0:
                 await asyncio.sleep(delay)
+            # KA-1: the sleep is over, so this task is no longer a cancellable pending timer.
+            # Detach it before doing anything that may call _cancel_timer()/reschedule()
+            # (ping_now does both) so the in-flight ping can never cancel itself.
+            if self._timer_task is asyncio.current_task():
+                self._timer_task = None
             if self._closed or not self.enabled or self.busy or self.pinging:
                 return
             decision, wait_sec = self._evaluate(self._clock())
@@ -287,10 +313,15 @@ class CacheKeepaliveManager:
                 return
             if not self._can_ping():
                 # Defer briefly while permissions/inbox/turn are in flight
-                self._timer_task = asyncio.create_task(self._wait_and_fire(10.0))
+                self._arm_retry(10.0)
                 return
-            self._ping_task = asyncio.create_task(self.ping_now(force=False))
-            await self._ping_task
+            ping = asyncio.create_task(self.ping_now(force=False))
+            self._ping_task = ping
+            try:
+                await ping
+            finally:
+                if self._ping_task is ping:
+                    self._ping_task = None
         except asyncio.CancelledError:
             return
 
@@ -326,8 +357,15 @@ class CacheKeepaliveManager:
             self.pinging = False
 
         done_ts = self._clock()
+        if not isinstance(res, dict):
+            res = {"ok": False, "error": "keepalive ping returned no result"}
         if res.get("skipped"):
-            self.reschedule()
+            # Back off instead of re-arming an immediate ping: last_cache_touch_ts did not move,
+            # so reschedule() would fire again at once and spin while the coordinator is busy.
+            if self.busy:
+                self._cancel_timer()
+            else:
+                self._arm_retry(10.0)
             self._notify_change()
             return res
 

@@ -93,6 +93,83 @@ for line in sys.stdin:
 """
 
 
+MOCK_RESUME_AGENT = """
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+def update(sid, upd):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+
+def text(kind, t):
+    return {"sessionUpdate": kind, "content": {"type": "text", "text": t}}
+
+CONFIG = [
+    {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-hydrogen",
+     "options": [{"value": "gemini-4-neon", "name": "Neon"}, {"value": "gemini-4-hydrogen", "name": "Hydrogen"}]},
+    {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+     "options": [{"value": "default", "name": "Default"}]},
+]
+KNOWN = "0a0a0a0a-1111-4222-8333-444455556666"
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1,
+              "agentCapabilities": {"loadSession": True}, "agentInfo": {"name": "MockResume", "version": "1"}}})
+    elif method == "session/list":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": [
+            {"sessionId": KNOWN, "cwd": params.get("cwd"), "title": "Release plan", "updatedAt": "2026-12-01T00:00:00Z"},
+            {"sessionId": "classifier-x", "cwd": params.get("cwd"), "title": "classifier"},
+        ]}})
+    elif method == "session/load":
+        sid = params["sessionId"]
+        if sid != KNOWN:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": "Session not found"}})
+            continue
+        for i in range(30):
+            update(sid, text("user_message_chunk", f"question {i}"))
+            update(sid, text("agent_thought_chunk", "thinking"))
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": f"tc-{i}", "title": "view_file",
+                         "rawInput": {"AbsolutePath": "/f"}, "status": "in_progress"})
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": f"tc-{i}", "status": "completed",
+                         "rawOutput": "body"})
+            update(sid, text("agent_message_chunk", f"answer {i}"))
+            if i == 15:
+                update(sid, text("user_message_chunk", '[hansa cache-keepalive] Reply "." only.'))
+                update(sid, text("agent_message_chunk", "."))
+        update(sid, {"sessionUpdate": "usage_update", "used": 77000, "size": 1048576})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": CONFIG}})
+    elif method == "session/resume":
+        if params["sessionId"] != KNOWN:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "Internal error"}})
+            continue
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": CONFIG}})
+    elif method == "session/set_config_option":
+        cid, val = params["configId"], params["value"]
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [
+            {"id": cid, "name": cid, "category": cid, "type": "select", "currentValue": val,
+             "options": [{"value": v, "name": v} for v in ("gemini-4-neon", "gemini-4-hydrogen", "default")]}]}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        update(sid, {"sessionUpdate": "usage_update", "used": 78000, "size": 1048576})
+        update(sid, text("agent_message_chunk", "ECHO:" + params["prompt"][0]["text"]))
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
+"""
+
+
 class ACPHostCoreTest(DeskCase):
     def test_hook_shim_classifier_bypass_hard_denies_all_tools(self) -> None:
         res = hook_shim.handle_pre_tool_use(
@@ -280,6 +357,58 @@ class ACPHostCoreTest(DeskCase):
                 res2 = await drv.prompt("[hansa] t1 done", origin="hansa_untrusted")
                 self.assertEqual(res2["text"], "ECHO:[hansa] t1 done")
                 self.assertEqual(drv.transcript.principal_requests, ["hello world"])
+            finally:
+                await drv.close()
+
+        asyncio.run(run())
+
+    def test_session_driver_load_list_and_resume_over_the_wire(self) -> None:
+        """session/load replays history through real session/update frames: recap + transcript, no live events;
+        session/resume reattaches silently; -32002 / -32603 surface as errors; session/list is normalized."""
+        script = self.tmp / "mock_resume_acp.py"
+        script.write_text(MOCK_RESUME_AGENT, encoding="utf-8")
+        sid = "0a0a0a0a-1111-4222-8333-444455556666"
+
+        async def run() -> None:
+            from acp import RequestError
+
+            events: list[dict] = []
+            drv = session_driver.ACPProcessDriver(
+                command=[sys.executable, str(script)], cwd=self.tmp, on_event=lambda ev: events.append(ev),
+            )
+            await drv.start()
+            try:
+                self.assertTrue(drv.agent_capabilities.get("loadSession"))
+                listed = await drv.list_sessions(cwd=self.tmp)
+                self.assertEqual([s["session_id"] for s in listed], [sid, "classifier-x"])
+                self.assertEqual(listed[0]["title"], "Release plan")
+
+                res = await drv.resume_session(sid, system_prompt_append="bridge")
+                self.assertEqual(events, [])
+                self.assertEqual(len(res["replayed_messages"]), session_driver.REPLAY_MAX_MESSAGES)
+                self.assertEqual(res["replayed_messages"][-1], {"role": "assistant", "text": "answer 29"})
+                self.assertFalse(any("keepalive" in m["text"] for m in res["replayed_messages"]))
+                self.assertEqual(drv.transcript.principal_requests[-1], "question 29")
+                self.assertNotIn('[hansa cache-keepalive] Reply "." only.', drv.transcript.principal_requests)
+                self.assertEqual(len(drv.transcript.tool_calls), 30)
+                self.assertEqual(drv.context_used, 77_000)
+                self.assertEqual(drv.current_model, "gemini-4-hydrogen")  # kept: no model passed
+                self.assertEqual(drv.session_id, sid)
+
+                # live turn after replay streams normally
+                out = await drv.prompt("next", origin="principal")
+                self.assertEqual(out["text"], "ECHO:next")
+                self.assertEqual([e["type"] for e in events], ["usage_update", "text_chunk"])
+
+                with self.assertRaises(RequestError) as missing_load:
+                    await drv.resume_session("missing-1")
+                self.assertEqual(missing_load.exception.code, -32002)
+                with self.assertRaises(RequestError) as missing_resume:
+                    await drv.resume_session("missing-1", replay_history=False)
+                self.assertEqual(missing_resume.exception.code, -32603)
+                res2 = await drv.resume_session(sid, replay_history=False, model="gemini-4-neon")
+                self.assertEqual(res2["replayed_messages"], [])
+                self.assertEqual(drv.current_model, "gemini-4-neon")
             finally:
                 await drv.close()
 

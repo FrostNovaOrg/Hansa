@@ -2676,12 +2676,7 @@ def cmd_coordinator(a):
         coord_antigravity.assert_not_cross_account_root(desk)
         opts = _parse_antigravity_coordinator_args(rest)
         if opts["help"]:
-            print(
-                "usage: hansa [--desk DIR] coordinator [--plain] [--clear-daily HH-HH] "
-                "[--model MODEL] [--effort LEVEL] [-p PROMPT]\n\n"
-                "Antigravity ACP coordinator seat (Route 2A). Interactive mode opens the terminal TUI "
-                "(or --plain ANSI CLI); -p/--print runs a single headless turn."
-            )
+            print(ANTIGRAVITY_COORDINATOR_HELP)
             raise SystemExit(0)
         if opts["version"]:
             print(f"hansa {build()} (antigravity ACP coordinator)")
@@ -2700,6 +2695,13 @@ def cmd_coordinator(a):
         plain = bool(opts["plain"])
         eff_model = opts["model"] or str(plan.get("model") or "")
         eff_effort = opts["effort"] or str(plan.get("effort") or "")
+        resume_id = str(opts["resume"] or "")
+        continue_last = bool(opts["continue_last"])
+        # Only the principal's own --model / --effort reach the host as overrides: it takes the desk's settings
+        # for a new session by itself, and a resumed session (at start or by a later /resume) keeps its own
+        # model & effort, which agy's prompt cache is keyed by. eff_model / eff_effort are for the mod's record.
+        host_model = opts["model"]
+        host_effort = opts["effort"]
         if opts["print"]:
             prompt_text = opts["prompt"].strip() or sys.stdin.read().strip()
             raise SystemExit(
@@ -2708,8 +2710,10 @@ def cmd_coordinator(a):
                         desk,
                         prompt_text,
                         provider_name=str(plan.get("provider") or ""),
-                        model=eff_model,
-                        effort=eff_effort,
+                        model=host_model,
+                        effort=host_effort,
+                        resume_session_id=resume_id,
+                        continue_last=continue_last,
                     )
                 )
             )
@@ -2735,6 +2739,12 @@ def cmd_coordinator(a):
             rec_words += ["--model", opts["model"]]
         if opts["effort"]:
             rec_words += ["--effort", opts["effort"]]
+        # the resume words seed the record's conversation (an explicit id) and are not kept as its words:
+        # the host records the session it actually opens, which hansa up resumes
+        if resume_id:
+            rec_words += ["--resume", resume_id]
+        elif continue_last:
+            rec_words.append("--continue")
         unrecorded = up.record_coordinator(desk, clear, rec_words, coordinator_kind="antigravity")
         if unrecorded:
             print(f"hansa: hansa up will not start this session again after a restart: {unrecorded}; nothing was "
@@ -2743,10 +2753,12 @@ def cmd_coordinator(a):
             launch_tui(
                 desk,
                 provider_name=str(plan.get("provider") or ""),
-                model=eff_model,
-                effort=eff_effort,
+                model=host_model,
+                effort=host_effort,
                 clear_daily=clear,
                 plain=plain,
+                resume_session_id=resume_id,
+                continue_last=continue_last,
             )
         )
 
@@ -2936,9 +2948,30 @@ def own_folder_rules(env: dict) -> list:
     return [f"{tool}(//{p.lstrip('/')})" for p in dict.fromkeys(paths) for tool in ("Read", "Edit")]
 
 
+ANTIGRAVITY_COORDINATOR_HELP = (
+    "usage: hansa [--desk DIR] coordinator [--plain] [--clear-daily HH-HH] "
+    "[--model MODEL] [--effort LEVEL] [-c | -r SESSION_ID] [-p PROMPT]\n\n"
+    "Antigravity ACP coordinator seat (Route 2A). Interactive mode opens the terminal TUI "
+    "(or --plain ANSI CLI); -p/--print runs a single headless turn.\n"
+    "-c/--continue resumes this desk's latest coordinator session; -r/--resume SESSION_ID resumes "
+    "that one (a bare -r continues the latest). A resumed session keeps its own model and effort "
+    "unless --model/--effort are given; /resume switches sessions from inside the TUI."
+)
+
+
+def _antigravity_desk(desk_arg) -> bool:
+    """Whether the desk hansa coordinator would start on runs an Antigravity coordinator; False when it cannot tell."""
+    try:
+        s = Desk.find(desk_arg).settings()
+        return bool(coordinator_adapter_kind(provider_entry(s, s["coordinator"]["provider"])))
+    except (SystemExit, SettingsError, OSError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
     """Parse Antigravity coordinator CLI flags cleanly without conflating option values or prompts."""
-    out = {"plain": False, "print": False, "help": False, "version": False, "model": "", "effort": "", "prompt": ""}
+    out = {"plain": False, "print": False, "help": False, "version": False, "model": "", "effort": "", "prompt": "",
+           "resume": "", "continue_last": False}
     prompt_parts: list[str] = []
     i = 0
     after_sep = False
@@ -2958,11 +2991,26 @@ def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
             out["help"] = True
         elif tok in ("-v", "--version"):
             out["version"] = True
+        elif tok in ("-c", "--continue"):
+            out["continue_last"] = True
+        elif tok in ("-r", "--resume"):
+            # -r ID resumes that session; a bare -r (last word, or an option next) continues the latest
+            if i + 1 < len(rest) and rest[i + 1] and not rest[i + 1].startswith("-"):
+                out["resume"] = rest[i + 1]
+                i += 1
+            else:
+                out["continue_last"] = True
+        elif tok.startswith("--resume="):
+            value = tok.partition("=")[2].strip()
+            if not value:
+                raise SystemExit("hansa: --resume= needs a session id (or use --continue for the latest session)")
+            out["resume"] = value
         elif tok in ("-p", "--print"):
             out["print"] = True
             if i + 1 < len(rest) and rest[i + 1] not in (
-                "--plain", "--model", "--effort", "-h", "--help", "-v", "--version", "--"
-            ) and not rest[i + 1].startswith(("--model=", "--effort=")):
+                "--plain", "--model", "--effort", "-h", "--help", "-v", "--version", "--",
+                "-c", "--continue", "-r", "--resume",
+            ) and not rest[i + 1].startswith(("--model=", "--effort=", "--resume=")):
                 prompt_parts.append(rest[i + 1])
                 i += 1
         elif tok == "--model" and i + 1 < len(rest):
@@ -2979,6 +3027,8 @@ def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
             prompt_parts.append(tok)
         i += 1
     out["prompt"] = " ".join(prompt_parts)
+    if out["resume"]:
+        out["continue_last"] = False  # an explicit id wins over -c / --continue
     return out
 
 
@@ -5369,7 +5419,10 @@ def main(argv=None):
     a.commands, a.visible, a.lane_commands = sub.choices, visible, lane.choices
     a.goal_commands = goal_commands.choices
     if a.cmd == "coordinator" and ("--help" in rest or "-h" in rest):  # hansa's help, not claude's
-        sub.choices["coordinator"].print_help()
+        if _antigravity_desk(a.desk):
+            print(ANTIGRAVITY_COORDINATOR_HELP)
+        else:
+            sub.choices["coordinator"].print_help()
         return 0
     if a.cmd == "bench" and a.bench_command == "run":
         from .bench.channel import command

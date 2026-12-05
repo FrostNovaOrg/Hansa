@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
 git_env.apply()
 
-from hansa import alert, cli  # noqa: E402
+from hansa import alert, cli, notify, plugin, shipped, up, views, web  # noqa: E402
 from hansa.desk import Desk, provider_entry, public_settings, validate, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem, waiting_reason  # noqa: E402
 from tests.kit import setUpModule, as_home  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
@@ -46,6 +47,135 @@ class AntigravitySettingsTest(DeskCase):
 
     def said(self, s, name):
         return [str(p) for p in self.refused(s, name)]
+
+    def test_dependency_free_suite_loads_without_acp_and_counts_vendored_memory_once(self):
+        check = """
+import importlib.util
+import sys
+import unittest
+from tests import test_hansa
+from tests.test_project_memory import VendoredMemoryTest
+
+assert importlib.util.find_spec('acp') is None
+assert not {'tests.test_acp_host', 'tests.test_helper_broker', 'tests.test_antigravity_e2e'} & sys.modules.keys()
+loader = unittest.TestLoader()
+memory = [test.id() for suite in loader.loadTestsFromModule(test_hansa) for test in suite
+          if type(test) is VendoredMemoryTest]
+assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCase(VendoredMemoryTest)), memory
+"""
+        result = subprocess.run([sys.executable, "-E", "-S", "-c", check], cwd=Path(__file__).resolve().parents[1],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_pi_tui_includes_only_its_tracked_assets_in_shipped_code(self):
+        prefix = Path("acp_host/pi_tui")
+        for asset in ("main.mjs", "package.json", "package-lock.json"):
+            self.assertTrue(shipped(prefix / asset), asset)
+        for extra in ("main.mjs~", "node_modules/package.json", "._package.json"):
+            self.assertFalse(shipped(prefix / extra), extra)
+
+    def test_antigravity_page_changes_wait_for_next_start_and_compaction_uses_live_limits(self):
+        from hansa import coord_antigravity
+
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag", "model": "gemini-4-neon", "effort": "low"}
+        s["coordinator_compact"] = {"idle_at": 200_000, "working_at": 300_000}
+        self.assertEqual(self.desk.save_settings(s, by="page"), [])
+        started_at = time.time()
+        write_json(self.desk.state_dir / "coordinator.json", {"kind": "antigravity", "at": started_at})
+        self.desk.mod_dir.mkdir(parents=True, exist_ok=True)
+        write_json(self.desk.mod_dir / "start.json", {"start": started_at, "kind": "antigravity", "provider": "ag",
+                   "model": "gemini-4-neon", "effort": "low", "page_provider": "ag", "page_model": "gemini-4-neon",
+                   "page_effort": "low"})
+        path = coord_antigravity.policy_path(self.desk)
+        write_json(path, {"context": {"idle_compact_tokens": 0, "working_compact_tokens": 350_000,
+                                      "hard_rotate_tokens": 0}})
+        st = plugin.status(self.desk)
+        line = plugin.settings_line(s, st)
+        for words in ("idle disabled", "working at 300,000", "hard rotate disabled"):
+            self.assertIn(words, line)
+        write_json(path, {"context": {"idle_compact_tokens": 180_000, "working_compact_tokens": 0,
+                                      "hard_rotate_tokens": float("inf")}})
+        line = plugin.settings_line(s, plugin.status(self.desk))
+        for words in ("idle at 180,000", "working disabled", "hard rotate at 440,000"):
+            self.assertIn(words, line)
+        updated = self.desk.settings()
+        updated["coordinator"].update(model="gemini-4-hydrogen", effort="high")
+        reach = plugin.reach(updated, st)
+        self.assertEqual((reach["session"], reach["model"], reach["effort"]), ("antigravity", "start", "start"))
+        saved = web._save_settings(self.desk, {"settings": updated})
+        self.assertTrue(saved["ok"], saved)
+        self.assertEqual(saved["coordinator_reach"]["session"], "antigravity")
+        self.assertEqual(saved["coordinator_reach"]["effort"], "start")
+
+    def test_live_snapshot_rejects_stale_timestamps_and_checks_process_start(self):
+        path = self.desk.state_dir / "coordinator-status.json"
+        fixture = {"pid": os.getpid(), "busy": True}
+        for extra in ({}, {"updated_at": False}, {"updated_at": time.time() - 180}, {"updated_at": time.time() + 180},
+                      *({"updated_at": x} for x in (float("nan"), float("inf"), float("-inf")))):
+            with self.subTest(extra=extra):
+                write_json(path, {**fixture, **extra})
+                self.assertFalse(web._antigravity_status(self.desk)["running"])
+                self.assertIsNone(notify._antigravity_status_row(self.desk, os.getpid()))
+        write_json(path, {**fixture, "updated_at": time.time(), "pid_start": "seen-start"})
+        with unittest.mock.patch.object(notify, "alive", side_effect=lambda pid, start: start == "seen-start") as alive:
+            self.assertTrue(web._antigravity_status(self.desk)["running"])
+            alive.assert_called_with(os.getpid(), "seen-start")
+            self.assertIsNone(notify._antigravity_status_row(self.desk, os.getpid(), "another-start"))
+        write_json(path, {**fixture, "updated_at": time.time()})
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {"kind": "coordinator", "coordinator_kind": "antigravity",
+                   "session": {"pid": os.getpid(), "start": "old-start"}})
+        with unittest.mock.patch.object(notify, "alive", return_value=False) as alive:
+            self.assertFalse(web._antigravity_status(self.desk)["running"])
+            alive.assert_called_once_with(os.getpid(), "old-start")
+
+    def test_page_polls_for_the_antigravity_coordinator_and_localizes_its_status_and_save(self):
+        if not shutil.which("node"):
+            self.skipTest("needs node to run the page's script")
+        s = self.ag_settings()
+        s["lanes"]["a"]["providers"] = ["ag"]
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assertFalse(web._antigravity_coordinator(s))
+        worker_status = {**views.status(self.desk), "antigravity_coordinator": False}
+        s["coordinator"]["provider"] = "ag"
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assertTrue(web._antigravity_coordinator(s))
+        outcome = web._coordinator_reach(self.desk, {**s, "coordinator": {"provider": "default"}})
+        snapshot = {"running": True, "status": {"model": "gemini-4-neon", "active_helpers": [{"role": "scout"}],
+                    "context_limits": {"idle_compact_tokens": 500, "working_compact_tokens": 0},
+                    "keepalive": {"state": "paused", "paused_reason": "cache_misses"}}}
+        scenario = '''
+    } else if (ask === "settings-fix-acp-status") {
+      const path = "/api/antigravity-status", zh = process.argv[4] === "zh";
+      await run("renderStatus(true)");
+      check(!apiGets.includes(path), "an Antigravity worker triggered coordinator polling");
+      given["/api/status"].antigravity_coordinator = true;
+      await run("renderStatus(true)");
+      await run("agStatusFlight");
+      check(apiGets.filter(p => p === path).length === 1, "the coordinator poll did not run");
+      const card = ids["#status-antigravity"].textContent;
+      for (const part of zh ? ["调研助手", "连续未命中缓存", "500 / 停用"] : ["scout", "consecutive cache misses", "500 / disabled"])
+        check(card.includes(part), "missing status text: " + part);
+      run('S.coordinator.effort = "high"');
+      settingsPostReply = {ok:true, coordinator_reach:given.reach};
+      await run("saveSettings()");
+      const feedback = run("settingsSaveState.textContent");
+      for (const part of [zh ? "下次启动" : "next start", "/model", "/effort"])
+        check(feedback.includes(part), "missing save feedback: " + part);
+      check(!feedback.includes(zh ? "下一轮" : "next turn"), "save promised a next-turn change");
+'''
+        marker = '    } else throw new Error("unknown regression scenario: " + ask);'
+        script = self.tmp / "acp-status-page.js"
+        script.write_text(self.PAGE_HARNESS.replace(marker, scenario + marker), encoding="utf-8")
+        replies = {"/api/status": worker_status, "/api/settings": public_settings(self.desk),
+                   "/api/antigravity-status": snapshot, "reach": outcome}
+        page = Path(__file__).resolve().parents[1] / "hansa" / "ui.html"
+        for lang in ("en", "zh"):
+            with self.subTest(lang=lang):
+                result = subprocess.run(["node", str(script), str(page), "settings-fix-acp-status", lang],
+                                        input=json.dumps(replies), text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)["ok"])
 
     def test_good_fields_load_and_save_with_no_key_and_not_for_the_coordinator(self):
         s = self.ag_settings()

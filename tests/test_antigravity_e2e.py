@@ -91,6 +91,82 @@ for line in sys.stdin:
 """
 
 
+MOCK_RESUME_COORD_ACP = """
+import json, os, sys, uuid
+
+STORE = "@STORE@"
+
+def load():
+    try:
+        with open(STORE) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+def save(db):
+    with open(STORE, "w") as fh:
+        json.dump(db, fh)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+def update(sid, upd):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": upd}})
+
+CONFIG = [{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+           "options": [{"value": "default", "name": "Default"}]}]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if req_id is None:
+        continue
+    db = load()
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1,
+              "agentCapabilities": {"loadSession": True}, "agentInfo": {"name": "MockAgy", "version": "1.5.24"}}})
+    elif method == "session/new":
+        sid = str(uuid.uuid4())
+        db[sid] = []
+        save(db)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid, "configOptions": CONFIG}})
+    elif method == "session/list":
+        rows = [{"sessionId": s, "cwd": params.get("cwd"), "title": "t-" + s[:4]} for s in db]
+        rows.append({"sessionId": str(uuid.uuid4()), "cwd": params.get("cwd"), "title": "classifier"})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": rows}})
+    elif method == "session/load":
+        sid = params["sessionId"]
+        if sid not in db:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": "Session not found"}})
+            continue
+        for kind, text in db[sid]:
+            update(sid, {"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": CONFIG}})
+    elif method == "session/resume":
+        if params["sessionId"] not in db:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "Internal error"}})
+            continue
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": CONFIG}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": CONFIG}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        txt = params["prompt"][0]["text"]
+        db.setdefault(sid, []).extend([["user_message_chunk", txt], ["agent_message_chunk", "ACK:" + txt[:40]]])
+        save(db)
+        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ACK:" + txt[:40]}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    else:
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
+"""
+
+
 class MockClassifier:
     async def evaluate(self, stage: str, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
         return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok"}), "mock-cls", 0.0002
@@ -126,6 +202,164 @@ class AntigravityE2ETest(DeskCase):
         self.assertEqual(plan["coordinator_kind"], "antigravity")
         self.assertEqual(plan["provider"], "ag")
         self.assertEqual(plan["model"], "gemini-4-neon")
+
+    def test_agy_acp_classifier_backend_evicts_on_timeout_and_rotates_on_context(self) -> None:
+        from hansa.auto_approve.backends import AgyACPClassifierBackend
+
+        mock_cls = self.tmp / "mock_cls_acp.py"
+        counter_file = self.tmp / "cls_starts.txt"
+        closed_file = self.tmp / "cls_closed.txt"
+        mock_cls.write_text(
+            f"""
+import json, pathlib, sys, time
+cf = pathlib.Path({str(counter_file)!r})
+n = int(cf.read_text().strip()) + 1 if cf.exists() else 1
+cf.write_text(str(n))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+sess = 0
+closed = pathlib.Path({str(closed_file)!r})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "ClsMock", "version": "1"}}}}}})
+    elif method == "session/new":
+        sess += 1
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": f"cls-{{n}}-{{sess}}", "configOptions": []}}}})
+    elif method == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        if n == 1:
+            time.sleep(5.0)
+        used = 150000 if n == 2 else 1000
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": f"cls-{{n}}-{{sess}}", "update": {{"sessionUpdate": "usage_update", "used": used, "size": 1048576}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": f"cls-{{n}}-{{sess}}", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": json.dumps({{"decision": "allow", "risk": "low", "authorization": "high", "reason": f"proc-{{n}}-s{{sess}}"}})}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+    elif method == "session/close":
+        with closed.open("a") as fh:
+            fh.write(str(msg["params"].get("sessionId")) + "\\n")
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    else:
+        send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": method}}}})
+""",
+            encoding="utf-8",
+        )
+
+        async def run() -> None:
+            backend = AgyACPClassifierBackend(
+                agy_bin="unused",
+                cwd=self.tmp,
+                env=dict(os.environ),
+                max_calls_per_process=2,
+                max_context_tokens=120_000,
+                command_override=[sys.executable, str(mock_cls)],
+            )
+            self.assertEqual(backend.max_reviews_per_session, 1)  # F-11: stateless by default
+            try:
+                # Call 1 times out -> wedged proc #1 MUST be evicted & closed
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(backend.evaluate("fast", "{}"), timeout=0.35)
+                self.assertNotIn("fast", backend._drivers)
+
+                # Call 2 spawns fresh proc #2 and succeeds in its first session
+                raw2, _, _ = await backend.evaluate("fast", "{}")
+                self.assertIn("proc-2-s1", raw2)
+
+                # Call 3: same warm process, but the previous review's session is closed and a FRESH one opened
+                raw3, _, _ = await backend.evaluate("fast", "{}")
+                self.assertIn("proc-2-s2", raw3)
+                self.assertIn("cls-2-1", closed_file.read_text().split())
+
+                # Call 4: proc #2 reached max_calls_per_process -> a new process
+                raw4, _, _ = await backend.evaluate("fast", "{}")
+                self.assertIn("proc-3-s1", raw4)
+            finally:
+                await backend.close()
+
+        asyncio.run(run())
+
+    def test_f11_session_reuse_cap_and_context_cap_rotate_sessions(self) -> None:
+        mock_cls = self.tmp / "mock_ctx_acp.py"
+        used_file = self.tmp / "ctx_used.txt"
+        used_file.write_text("1000", encoding="utf-8")
+        mock_cls.write_text(
+            f"""
+import json, pathlib, sys
+used_file = pathlib.Path({str(used_file)!r})
+sess = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "Ctx", "version": "1"}}}}}})
+    elif method == "session/new":
+        sess += 1
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": f"ctx-{{sess}}", "configOptions": []}}}})
+    elif method == "session/prompt":
+        sid = msg["params"].get("sessionId")
+        used = int(used_file.read_text())
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid,
+              "update": {{"sessionUpdate": "usage_update", "used": used, "size": 1048576}}}}}})
+        text = json.dumps({{"decision": "allow", "risk": "low", "authorization": "high", "reason": f"s{{sess}}"}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid,
+              "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": text}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+    elif method == "session/close":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    else:
+        send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": method}}}})
+""",
+            encoding="utf-8",
+        )
+        from hansa.auto_approve.backends import AgyACPClassifierBackend
+
+        async def run() -> None:
+            backend = AgyACPClassifierBackend(
+                agy_bin="unused", cwd=self.tmp, env=dict(os.environ), max_reviews_per_session=3,
+                max_calls_per_process=50, max_context_tokens=120_000,
+                command_override=[sys.executable, str(mock_cls)],
+            )
+            try:
+                seen = []
+                for _ in range(4):  # 3 reviews per session, then a fresh one
+                    raw, _, _ = await backend.evaluate("fast", "{}")
+                    seen.append(json.loads(raw)["reason"])
+                self.assertEqual(seen, ["s1", "s1", "s1", "s2"])
+                used_file.write_text("150000", encoding="utf-8")  # session 2 crosses the context cap
+                raw, _, _ = await backend.evaluate("fast", "{}")
+                self.assertEqual(json.loads(raw)["reason"], "s2")
+                used_file.write_text("1000", encoding="utf-8")
+                raw, _, _ = await backend.evaluate("fast", "{}")
+                self.assertEqual(json.loads(raw)["reason"], "s3")  # rotated because of the context cap
+            finally:
+                await backend.close()
+
+        asyncio.run(run())
 
     def test_full_runtime_inbox_slash_commands_and_cost_attribution(self) -> None:
         skip_unless_unix_sockets(self)
@@ -496,6 +730,60 @@ for line in sys.stdin:
 
         asyncio.run(run())
 
+    def test_runtime_continue_resume_and_clear_across_processes(self) -> None:
+        """A second host --continue's the desk's last coordinator session (history replayed, no live events),
+        /clear opens a fresh one, /resume switches back, and session/list's foreign sessions never show."""
+        skip_unless_unix_sockets(self)
+        self._configure_ag_coordinator()
+        store = self.tmp / "mock-sessions.json"
+        mock_acp = self.tmp / "mock_resume_coord.py"
+        mock_acp.write_text(MOCK_RESUME_COORD_ACP.replace("@STORE@", str(store)), encoding="utf-8")
+
+        def host_for(events: list, **kw) -> runtime.AntigravityCoordinatorHost:
+            return runtime.AntigravityCoordinatorHost(
+                self.desk, on_event=events.append, classifier_backend=MockClassifier(),
+                agy_command_override=[sys.executable, str(mock_acp)], enable_notify_follower=False,
+                enable_keepalive=False, **kw,
+            )
+
+        async def run() -> None:
+            ev1: list = []
+            h1 = host_for(ev1)
+            await h1.start()
+            try:
+                first = h1.driver.session_id
+                await h1.send_prompt("Plan the release", origin="principal")
+            finally:
+                await h1.close()
+
+            ev2: list = []
+            h2 = host_for(ev2, continue_last=True)
+            await h2.start()
+            try:
+                self.assertEqual(h2.driver.session_id, first)
+                self.assertEqual(h2.replayed_history[0], {"role": "user", "text": "Plan the release"})
+                self.assertFalse(any(e.get("type") in ("text_chunk", "tool_call") for e in ev2))
+                self.assertEqual(h2.driver.transcript.principal_requests, ["Plan the release"])
+                listed = await h2.list_resumable_sessions()
+                self.assertEqual([s["session_id"] for s in listed], [first])
+                logs: list[str] = []
+                await tui._handle_slash_command(h2, "/resume last", logs.append)
+                self.assertIn("Not switched", "\n".join(logs))
+                await tui._handle_slash_command(h2, "/clear", logs.append)
+                second = h2.driver.session_id
+                self.assertNotEqual(second, first)
+                res = await h2.switch_session(first[:8])
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(h2.driver.session_id, first)
+                self.assertTrue(any(e.get("type") == "session_resumed" for e in ev2))
+                res = await h2.switch_session("99999999-0000-4000-8000-000000000000")
+                self.assertFalse(res["ok"])
+                self.assertEqual(h2.driver.session_id, first)
+            finally:
+                await h2.close()
+
+        asyncio.run(run())
+
     def test_web_ui_includes_lean_readonly_antigravity_status_card(self) -> None:
         ui_html = (REPO_ROOT / "hansa" / "ui.html").read_text(encoding="utf-8")
         self.assertIn("/api/antigravity-status", ui_html)
@@ -525,15 +813,17 @@ for line in sys.stdin:
             self.assertIsNone(notify.session_here())
 
         # _antigravity_status_row reads coordinator-status.json without invoking claude
+        snapshot = {"pid": os.getpid(), "updated_at": time.time(), "busy": True,
+                    "provider": "ag", "model": "gemini-4-neon"}
         write_json(
             self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE,
-            {"pid": os.getpid(), "busy": True, "pending_permissions": 0, "provider": "ag", "model": "gemini-4-neon"},
+            {**snapshot, "pending_permissions": 0},
         )
         row = notify._antigravity_status_row(self.desk, os.getpid())
         self.assertEqual(row, {"pid": os.getpid(), "status": "busy", "name": "ag:gemini-4-neon"})
         write_json(
             self.desk.state_dir / runtime.COORDINATOR_STATUS_FILE,
-            {"pid": os.getpid(), "busy": True, "pending_permissions": 1, "provider": "ag", "model": "gemini-4-neon"},
+            {**snapshot, "pending_permissions": 1},
         )
         self.assertEqual(notify._antigravity_status_row(self.desk, os.getpid())["status"], "waiting")
         self.assertIsNone(notify._antigravity_status_row(self.desk, os.getpid() + 999999))

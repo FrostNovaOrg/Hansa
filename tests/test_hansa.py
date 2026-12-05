@@ -4355,6 +4355,76 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertEqual(up.attach_command("/tools/tmux", ["-L", "default"], "main", {}),
                          "/tools/tmux attach -t main")  # tmux's default server
 
+    AG_OLD = "11111111-aaaa-4aaa-8aaa-000000000001"
+    AG_NEW = "22222222-bbbb-4bbb-8bbb-000000000002"
+
+    def antigravity_up(self, conversation, *, opens, at_look, known=()):
+        """hansa up for an Antigravity coordinator's record (conversation: its 'conversation', or None to leave the
+        key out, as an older record): the started coordinator records that it opened session `opens` (None: it
+        never does) when hansa up looks at its pane for the at_look-th time (0: as tmux starts the pane).
+        known: the desk's coordinator sessions before the start. What hansa up said, and its answer."""
+        from hansa import up
+        rec = {"kind": "coordinator", "coordinator_kind": "antigravity", "hansa": "/opt/hansa/bin/hansa",
+               "clear_daily": "", "words": ["--plain"], "folder": str(self.desk.root),
+               "tmux": {"server": ["-L", "work"], "session": "main"}, "env": {"PATH": "/bin"}, "session": self.SESS,
+               **({"conversation": conversation} if conversation is not None else {})}
+        write_json(self.desk.state_dir / "coordinator-start.json", rec)
+        write_json(self.desk.state_dir / up.ANTIGRAVITY_SESSIONS,
+                   [{"id": sid, "provider": "ag", "model": "m", "home": str(self.tmp), "at": 1.0} for sid in known])
+        looks = []
+
+        def child_opened():  # what hansa coordinator writes: its start, then its status once its session is open
+            write_json(self.desk.state_dir / "coordinator-start.json",
+                       {**rec, "session": {"pid": 5151, "start": "boot:99"}, "conversation": None})
+            write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {"pid": 5151, "session_id": opens})
+
+        def run(argv, **kw):
+            if "has-session" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            if "new-session" in argv or "new-window" in argv:
+                if opens is not None and at_look == 0:
+                    child_opened()
+                return subprocess.CompletedProcess(argv, 0, "%5\n", "")
+            looks.append(argv)
+            if opens is not None and len(looks) == at_look:
+                child_opened()
+            return subprocess.CompletedProcess(argv, 0, "0\n", "")
+        with unittest.mock.patch.object(up, "program", return_value="/tools/tmux"), \
+                unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
+                unittest.mock.patch.object(up, "ANTIGRAVITY_OPEN_WAIT", 1.5), \
+                unittest.mock.patch.object(notify, "names", return_value=[]), \
+                unittest.mock.patch.object(up.subprocess, "run", side_effect=run), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            ok = up.coordinator_up(self.desk)
+        return out.getvalue(), ok
+
+    def test_up_says_which_session_an_antigravity_coordinator_opened_not_the_one_it_asked_for(self):
+        conv = {"id": self.AG_OLD, "transcript": ""}
+        said, ok = self.antigravity_up(conv, opens=self.AG_OLD, at_look=0)
+        self.assertTrue(ok)
+        self.assertIn(f"--plain --resume {self.AG_OLD}", said)
+        self.assertIn(f"conversation: it resumed the coordinator's own, session id {self.AG_OLD}", said)
+        for at_look in (0, 3):  # agy says -32002 at once, or after hansa up's usual wait (a slow load)
+            with self.subTest(at_look=at_look):
+                said, ok = self.antigravity_up(conv, opens=self.AG_NEW, at_look=at_look)
+                self.assertTrue(ok)
+                self.assertIn(f"conversation: a new one, session id {self.AG_NEW}", said)
+                self.assertIn(f"{self.AG_OLD} could not be resumed", said)
+                self.assertNotIn("resumed the coordinator's own", said)
+        said, ok = self.antigravity_up(conv, opens=None, at_look=0)  # still connecting when hansa up stops waiting
+        self.assertTrue(ok)
+        self.assertIn(f"asked to resume the coordinator's session {self.AG_OLD}; it is still connecting", said)
+        self.assertNotIn("resumed the coordinator's own", said)
+
+    def test_up_says_whether_an_older_antigravity_record_continued_or_started_anew(self):
+        said, ok = self.antigravity_up(None, opens=self.AG_OLD, at_look=2, known=(self.AG_OLD,))
+        self.assertTrue(ok)
+        self.assertIn("--plain --continue", said)
+        self.assertIn(f"conversation: it continued this desk's latest coordinator session, session id {self.AG_OLD}",
+                      said)
+        said, ok = self.antigravity_up(None, opens=self.AG_NEW, at_look=2, known=())
+        self.assertIn(f"conversation: a new one, session id {self.AG_NEW}", said)
+
     def test_up_starts_a_notify_on_record_through_the_launcher_in_its_folder(self):
         from hansa import up
         folder = self.own_folder()
@@ -15172,6 +15242,8 @@ class OnlyUnsandboxedTest(unittest.TestCase):
 class WorkflowTest(unittest.TestCase):
     """The CI contract, alongside the suite's selection and runner tests; no YAML dependency needed."""
 
+    ACP_SUITES = ("tests.test_acp_host", "tests.test_helper_broker", "tests.test_antigravity_e2e")
+
     def setUp(self):
         self.workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/tests.yml").read_text()
         self.jobs = re.findall(r"(?ms)^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)",
@@ -15202,21 +15274,20 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(imports, [])
 
     def test_installed_tools_have_exact_versions_and_an_explicit_node(self):
-        for name, job in self.jobs:
-            with self.subTest(job=name):
-                self.assertRegex(job, r"uses: actions/setup-node@[0-9a-f]{40}")
-                node = re.search(r'node-version: "(\d+\.\d+\.\d+)"', job)
-                self.assertIsNotNone(node)
-                self.assertGreaterEqual(tuple(map(int, node[1].split("."))), (22, 12, 0))
-                installs = re.findall(r"npm install -g (.+)", job)
-                self.assertTrue(installs)
-                for package in " ".join(installs).split():
-                    self.assertRegex(package, r"^@anthropic-ai/[\w-]+@\d+\.\d+\.\d+$")
+        job = dict(self.jobs)["test"]
+        self.assertRegex(job, r"uses: actions/setup-node@[0-9a-f]{40}")
+        node = re.search(r'node-version: "(\d+\.\d+\.\d+)"', job)
+        self.assertIsNotNone(node)
+        self.assertGreaterEqual(tuple(map(int, node[1].split("."))), (22, 12, 0))
+        installs = re.findall(r"npm install -g (.+)", job)
+        self.assertTrue(installs)
+        for package in " ".join(installs).split():
+            self.assertRegex(package, r"^@anthropic-ai/[\w-]+@\d+\.\d+\.\d+$")
         self.assertRegex(self.workflow, r"@anthropic-ai/sandbox-runtime@\d+\.\d+\.\d+")
 
     def test_push_and_manual_run_all_suites_on_ubuntu_and_macos_and_prs_on_ubuntu_only(self):
         jobs = dict(self.jobs)
-        self.assertEqual(set(jobs), {"test"})
+        self.assertEqual(set(jobs), {"test", "antigravity_acp"})
         self.assertRegex(self.workflow, r"(?m)^on:\n  push:\n    branches: \[main\]\n"
                                        r"  pull_request:\n  workflow_dispatch:\n")
         self.assertNotRegex(jobs["test"], r"(?m)^    if:")
@@ -15235,9 +15306,24 @@ class WorkflowTest(unittest.TestCase):
         self.assertRegex(jobs["test"], r"- name: Install srt, the sandbox runtime \(macOS\)\n"
                                       r"        if: runner.os == 'macOS'\n"
                                       r"        run: npm install -g @anthropic-ai/sandbox-runtime@")
-        for name, job in self.jobs:
-            with self.subTest(job=name):
-                self.assertIn("npm install -g @anthropic-ai/claude-code@", job)  # the claude tests.test_mod runs
+        self.assertIn("npm install -g @anthropic-ai/claude-code@", jobs["test"])  # tests.test_mod runs Claude
+
+    def test_acp_suites_run_in_their_own_job(self):
+        jobs = dict(self.jobs)
+        job = jobs["antigravity_acp"]
+        python = re.search(r'python-version: "(\d+)\.(\d+)"', job)
+        self.assertIsNotNone(python)
+        self.assertGreaterEqual(tuple(map(int, python.groups())), (3, 12))
+        self.assertIn("python3 -m pip install -r requirements-antigravity.txt", job)
+        self.assertNotIn("requirements-antigravity.txt", jobs["test"])
+        steps = re.findall(r"run: python3 -m unittest (.+)", job)
+        self.assertEqual(steps, [" ".join(self.ACP_SUITES)])
+
+    def core_test_modules(self, root, files):
+        for path in files:
+            name = ".".join(path.relative_to(root).with_suffix("").parts)
+            if name not in self.ACP_SUITES:
+                yield importlib.import_module(name)
 
     def test_ci_runs_the_suites_a_run_of_the_runner_with_no_names_runs(self):
         from tests import run_parallel
@@ -15268,8 +15354,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(root / "tests/bench/test_11.py", files)
         self.assertIn(root / "contrib/projectmap/tests/test_projectmap.py", files)
         missing = []
-        for path in files:
-            module = importlib.import_module(".".join(path.relative_to(root).with_suffix("").parts))
+        for module in self.core_test_modules(root, files):
             for name, case in vars(module).items():
                 if (isinstance(case, type) and issubclass(case, unittest.TestCase) and case.__module__ ==
                         module.__name__ and unittest.TestLoader().getTestCaseNames(case) and
@@ -15292,7 +15377,7 @@ class WorkflowTest(unittest.TestCase):
         files = (sorted(root.glob("tests/**/test_*.py")) + sorted(root.glob("contrib/codex/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/antigravity/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/projectmap/tests/**/test_*.py")))
-        modules = [importlib.import_module(".".join(p.relative_to(root).with_suffix("").parts)) for p in files]
+        modules = list(self.core_test_modules(root, files))
         self.assertIn("tests.test_changelog", [m.__name__ for m in modules])
         self.assertEqual(lacking(modules), [])
         without = types.ModuleType("tests.test_without")
@@ -18954,10 +19039,7 @@ from tests.test_page import PageChineseWordsTest  # noqa: E402 - the page's Chin
 from tests.test_antigravity_page import AntigravityPageTest  # noqa: E402 - kind antigravity on the page and in messages
 from tests.test_project_memory import VendoredMemoryTest  # noqa: E402 - vendored project-memory with readonly/untrusted guards
 from tests.test_coord_antigravity import CoordAntigravityTest  # noqa: E402 - Antigravity ACP coordinator desk prep and policy
-from tests.test_acp_host import ACPHostCoreTest  # noqa: E402 - Python ACP Host core (hook_shim, hook_rpc, inbox, lifecycle, driver)
-from tests.test_auto_approve import AutoApproveDeterministicTest  # noqa: E402 - three-tier auto-approval deterministic & mock tests
-from tests.test_helper_broker import HelperBrokerTest  # noqa: E402 - pseudo-subagent HelperBroker and helper_mcp
-from tests.test_antigravity_e2e import AntigravityE2ETest  # noqa: E402 - Antigravity ACP coordinator end-to-end & cost attribution
+from tests.test_auto_approve import AutoApproveDeterministicTest, Tier0PolicyPhase2Test  # noqa: E402 - deterministic auto-approval tests
 from tests.test_notify import NotifyTest  # noqa: E402 - the coordinator's session, notifying and posts, split out of DeskTest
 from tests.bench.test_1 import BenchChannelTest  # noqa: E402 - local bench queue, no VM
 from tests.bench.test_2 import BenchSnapshotTest  # noqa: E402 - local admission snapshots, no VM

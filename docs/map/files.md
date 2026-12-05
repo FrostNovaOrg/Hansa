@@ -373,6 +373,7 @@
 - `tests/git_env.py`
 - `tests/kit.py`
 - `tests/linux_sandbox_probe.sh`
+- `tests/pi_tui_resume.mjs`
 - `tests/run_parallel.py`
 - `tests/test_acp_host.py`
 - `tests/test_alerts.py`
@@ -393,6 +394,7 @@
 - `tests/test_hansa.py`
 - `tests/test_helper_broker.py`
 - `tests/test_install.py`
+- `tests/test_keepalive.py`
 - `tests/test_lanes.py`
 - `tests/test_menu.py`
 - `tests/test_merge.py`

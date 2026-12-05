@@ -445,11 +445,7 @@ def status(desk: Desk) -> dict | None:
             "why": None,
             "autocompact": None,
             "clear": _clear(desk, clear_rec, start, True),
-            "context": {
-                "idle_compact_tokens": int(ctx.get("idle_compact_tokens") or 320_000),
-                "working_compact_tokens": int(ctx.get("working_compact_tokens") or 380_000),
-                "hard_rotate_tokens": int(ctx.get("hard_rotate_tokens") or 0),
-            },
+            "context": _antigravity_compaction(ctx),
             **{k: _started(k, r.get(k)) if k in r else None for k in (*STARTED_WITH, *PAGE_AT_START)},
         }
     loaded = r.get("loaded") if isinstance(r.get("loaded"), bool) else None
@@ -539,6 +535,22 @@ def clear_line(st: dict) -> str:
     return f"daily clear {w}: {said}."
 
 
+def _antigravity_compaction(context) -> dict:
+    """Read compaction limits as the ACP lifecycle does. Doctor diagnoses invalid policy."""
+    from .coord_antigravity import DEFAULT_POLICY
+
+    context = context if isinstance(context, dict) else {}
+    limits = {}
+    for key in ("idle_compact_tokens", "working_compact_tokens", "hard_rotate_tokens"):
+        default = DEFAULT_POLICY["context"][key]
+        raw = context.get(key)
+        try:
+            limits[key] = default if isinstance(raw, bool) else max(0, int(raw))
+        except (TypeError, ValueError, OverflowError):
+            limits[key] = default
+    return limits
+
+
 def settings_line(s: dict, st: dict | None) -> str:
     """hansa status's line on the desk's compaction settings for this session, in their words: idle_at, which the mod
     reads at each decision; working_at, passed as --autocompact at a start (none for a session hansa up starts from
@@ -546,13 +558,16 @@ def settings_line(s: dict, st: dict | None) -> str:
     if not st:
         return ""
     if st.get("kind") == "antigravity":
-        ctx = st.get("context") if isinstance(st.get("context"), dict) else {}
-        idle_t = int(ctx.get("idle_compact_tokens") or 320_000)
-        work_t = int(ctx.get("working_compact_tokens") or 380_000)
-        rot_t = int(ctx.get("hard_rotate_tokens") or 0)
-        rot_part = f"; hard rotate at {rot_t:,} tokens" if rot_t else ""
-        return (f"coordinator's compaction (Antigravity ACP policy): idle at {idle_t:,} tokens; "
-                f"working at {work_t:,} tokens{rot_part}")
+        limits = _antigravity_compaction(st.get("context"))
+        explicit = s.get("coordinator_compact")
+        thresholds = compact_settings(s)
+        for desk_key, policy_key in (("idle_at", "idle_compact_tokens"), ("working_at", "working_compact_tokens")):
+            if isinstance(explicit, dict) and desk_key in explicit:
+                limits[policy_key] = min(thresholds[desk_key], limits[policy_key])
+        summary = [f"{label} at {limits[key]:,} tokens" if limits[key] else f"{label} disabled"
+                   for label, key in (("idle", "idle_compact_tokens"), ("working", "working_compact_tokens"),
+                                      ("hard rotate", "hard_rotate_tokens"))]
+        return "coordinator's compaction (Antigravity ACP policy): " + "; ".join(summary)
     notify_session = st.get("kind") == "notify"
     if notify_session and not st.get("mod"):
         return ""
@@ -658,10 +673,12 @@ def reach(s: dict, st: dict | None) -> dict:
     the page's values: an older launcher, or the page then held a coordinator model or effort hansa does not accept;
     the mod sends nothing until hansa up starts it again with values hansa accepts), 'recorded' (a session recorded
     with hansa notify on that hansa up's launcher did not start with the mod: the page's coordinator model, provider,
-    effort and working threshold do not reach it while it runs) or 'none' (no start recorded). For 'mod' and 'launched', model and effort: 'turn' (the mod
+    effort and working threshold do not reach it while it runs), 'antigravity' (ACP, where changes on the page take
+    effect at the next start) or 'none' (no start recorded). For 'mod' and 'launched', model and effort: 'turn' (the mod
     sends the page's from the session's next turn), 'same' (the page holds what it held at the start: the mod sends
     nothing, so the session is on what it started with) or 'start' (a provider on another endpoint or login, a cleared
-    effort, or a value the mod would not send: it waits for the next start); else None. provider, model (its provider's when the page left it
+    effort, or a value the mod would not send: it waits for the next start). For 'antigravity', both are 'start';
+    otherwise both are None. provider, model (its provider's when the page left it
     blank) and effort: the page's now; at_start: what the page held at the start, started: what the session started
     with, each {provider, model, effort} or None."""
     page = page_coordinator(s)
@@ -672,13 +689,17 @@ def reach(s: dict, st: dict | None) -> dict:
         return out
     at = {k: st.get(f"page_{k}") for k in STARTED_WITH}
     whole = bool(at["provider"]) and bool(at["model"]) and at["effort"] is not None
+    started = {k: st.get(k) for k in STARTED_WITH}
+    if st.get("kind") == "antigravity":
+        return {**out, "session": "antigravity", "model": "start", "effort": "start",
+                "at_start": at if whole else None,
+                "started": started if all(isinstance(v, str) for v in started.values()) else None}
     if st.get("kind") == "notify":
         # hansa up's launcher started it with the mod and handed over what the page held then: as hansa coordinator's
         if not st.get("mod"):
             return {**out, "session": "recorded"}  # without the mod: nothing is sent
         if not whole:  # the mod, but none of the page's values from its launcher: the mod sends nothing
             return {**out, "session": "launched_no_page"}
-    started = {k: st.get(k) for k in STARTED_WITH}
     out["started"] = started if all(isinstance(v, str) for v in started.values()) else None
     if st.get("kind") != "notify" and (st.get("loaded") is not True or not whole):
         return {**out, "session": "start"}  # without what the page held, the mod sends nothing

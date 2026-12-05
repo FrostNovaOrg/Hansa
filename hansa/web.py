@@ -30,7 +30,7 @@ import urllib.parse
 from pathlib import Path
 
 from . import alert, cost, disk, gaps, goals, history, notes, pictures, release, views
-from .desk import Desk, KeyScrubError, SettingsError, account_web_token, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
+from .desk import Desk, KeyScrubError, SettingsError, account_web_token, compact_settings, coordinator_adapter_kind, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
 from .run import CHECK_PROVIDER_TIMEOUT, check_provider
 from .run_providers import run_output_hidden
 from .run_results import quiet_process_event
@@ -289,6 +289,26 @@ def _save_settings(desk: Desk, body: dict) -> dict:
             **({"coordinator_reach": reach} if reach else {})}
 
 
+def _antigravity_coordinator(settings: dict) -> bool:
+    from .plugin import page_coordinator
+
+    provider = page_coordinator(settings)["own"]
+    return bool(coordinator_adapter_kind(provider)) and provider.get("kind") == "antigravity"
+
+
+def _antigravity_status(desk: Desk) -> dict:
+    from .coord_antigravity import load_policy
+    from .notify import live_antigravity_status
+
+    live = live_antigravity_status(desk)
+    aa = load_policy(desk).get("auto_approve")
+    aa = aa if isinstance(aa, dict) else {}
+    return {"running": live is not None, "status": live or {}, "auto_approve": {
+        "enabled": bool(aa.get("enabled", True)), "backend": str(aa.get("backend", "agy_acp")),
+        "two_stage": bool(aa.get("two_stage", True)),
+    }}
+
+
 def _coordinator_reach(desk: Desk, before: dict) -> dict:
     """For the page's note after a save that changed the coordinator's or the helpers' settings, its provider's or the
     working threshold: when they reach the
@@ -300,11 +320,16 @@ def _coordinator_reach(desk: Desk, before: dict) -> dict:
     try:
         s = desk.settings()
         keys = ("coordinator", "helpers_model", "helpers_effort", "providers")
-        from .desk import compact_settings
-        working = [compact_settings(x)["working_at"] for x in (s, before)]
-        if all(s.get(k) == before.get(k) for k in keys) and working[0] == working[1]:
-            return {}  # the idle threshold alone: read at the mod's next decision, as the page says
-        r, was = plugin.reach(s, plugin.status(desk)), plugin.reach(before, None)
+        st = plugin.status(desk)
+        if not st and _antigravity_coordinator(s):
+            st = {"kind": "antigravity"}
+        ag = (st or {}).get("kind") == "antigravity"
+        changed_limits = (s.get("coordinator_compact") != before.get("coordinator_compact") if ag else
+                          compact_settings(s)["working_at"] != compact_settings(before)["working_at"])
+        if not changed_limits and all(s.get(k) == before.get(k) for k in keys):
+            return {}
+        r = plugin.reach(s, st)
+        was = plugin.reach(before, None)
         h = helpers_state(desk, s)
         return {"session": r["session"], "model": r["model"], "effort": r["effort"],
                 "model_why": r.get("model_why", ""),
@@ -648,9 +673,11 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 except (OSError, ValueError):
                     return self._send(404, {"error": "note unavailable"})
             if url.path == "/api/status":
-                return self._send(200, views.status(desk), conditional=True)
+                status = views.status(desk)
+                status["antigravity_coordinator"] = _antigravity_coordinator(desk.settings())
+                return self._send(200, status, conditional=True)
             if url.path == "/api/antigravity-status":
-                return self._send(200, views.antigravity_status(desk))
+                return self._send(200, _antigravity_status(desk))
             if url.path == "/api/desks":
                 if not self._account_authed(self.headers.get("Authorization", "").encode()):
                     return self._send(200, {"account": False, "desks": []}, conditional=True)

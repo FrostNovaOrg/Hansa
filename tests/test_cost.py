@@ -31,6 +31,56 @@ from tests.desk_case import DeskCase, probe_minutes  # noqa: E402
 
 
 class CostTest(DeskCase):
+    def test_antigravity_cost_keeps_recorded_attribution_and_ignores_nonfinite_usage(self):
+        now = time.time()
+        iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        bad = (float("nan"), float("inf"), float("-inf"), "NaN", "Infinity", 10**400)
+        for value in bad:
+            with self.subTest(value=value):
+                self.assertEqual(cost._safe_float(value, -1), -1)
+                self.assertEqual(cost._safe_int(value, -1), -1)
+
+        def write_rows(path, rows):
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        transcript = self.tmp / ".gemini/antigravity-cli/brain/example-session/.system_generated/logs/transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        write_json(self.desk.state_dir / "antigravity-sessions.json", [
+            {"id": "example-session", "home": str(self.tmp), "provider": "session-provider", "model": "gemini-recorded"},
+        ])
+        base = {"type": "PLANNER_RESPONSE", "created_at": iso, "input_tokens": 120, "output_tokens": float("inf")}
+        write_rows(transcript, [{**base, "provider": "old-coordinator"}, {**base, "created_at": float("nan")}])
+        write_rows(self.desk.state_dir / "helper-usage.jsonl", [
+            {"ts": now, "role": "scout", "provider": "old-helper", "model": "gemini-helper", "turns": 9,
+             "usage": {"in": 25, "out": float("nan"), "cache_read": float("-inf")}},
+            {"ts": now, "role": "scout", "tool_calls_count": 12},
+            *({"ts": timestamp, "role": "ignored", "usage": {"in": 1000}} for timestamp in (*bad, 1e100)),
+        ])
+        write_rows(self.desk.state_dir / "approval-audit.jsonl", [
+            {"timestamp": iso, "stage": "fast", "provider": "review-provider", "model": "gemini-fast", "cost_usd": 0.01},
+            {"timestamp": iso, "stage": "full", "provider": "review-provider", "model": "gemini-fast", "cost_usd": 0.02},
+            {"timestamp": iso, "stage": [], "model": {}, "cost_usd": 0.03},
+            {"timestamp": float("inf"), "cost_usd": 1.0},
+            {"timestamp": {str(i): "T" for i in range(20)}, "cost_usd": 1.0},
+            *({"timestamp": iso, "model": "ignored", "cost_usd": amount} for amount in bad),
+        ])
+        report = cost.report(self.desk, days=None)
+        json.dumps(report, allow_nan=False)
+        configured = self.desk.settings()["coordinator"]["provider"]
+        coordinator, = [r for r in report["rows"] if r["seat"] == "coordinator"]
+        self.assertEqual((coordinator["provider"], coordinator["in"], coordinator["out"]), ("old-coordinator", 120, 0))
+        helpers = {r["provider"]: r for r in report["rows"] if r["seat"].startswith("helper:")}
+        self.assertEqual(set(helpers), {"old-helper", configured})
+        self.assertTrue(all(r["runs"] == 1 and r["turns"] == 0 for r in helpers.values()))
+        self.assertEqual(helpers["old-helper"]["in"], 25)
+        reviews = {r.get("stage"): (r["provider"], r["model"], r["usd"]) for r in report["rows"] if r["seat"] == "classifier"}
+        self.assertEqual(reviews, {"fast": ("review-provider", "gemini-fast", 0.01),
+                                   "full": ("review-provider", "gemini-fast", 0.02),
+                                   None: (configured, "classifier", 0.03)})
+        self.assertAlmostEqual(report["total"]["usd"], 0.06)
+        shown = json.loads(self.hansa("cost", "--json", "--rows"))
+        self.assertAlmostEqual(shown["total"]["usd"], 0.06)
+
     # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_page_token_and_release_key_are_replaced_in_output_and_events(self):
         from hansa import release

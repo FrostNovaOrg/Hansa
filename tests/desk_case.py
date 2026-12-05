@@ -154,7 +154,12 @@ class DeskCase(unittest.TestCase):
         os.environ.update(HANSA_TESTS="1", HANSA_NOTIFY_CAPTURE=str(self.tmp / "posted.jsonl"), HANSA_NOTIFY_POLL="0.2",
                           HANSA_NOTIFY_GATHER="0.5",
                           XDG_STATE_HOME=str(self.tmp / "state"),  # serve never writes the account's real desk list
-                          XDG_RUNTIME_DIR=str(self.tmp))  # the inboxes' folder (notify.socket_path), not the account's
+                          XDG_RUNTIME_DIR=str(self.tmp),  # the inboxes' folder (notify.socket_path), not the account's
+                          # project-memory's data/runtime home (hansa/project_memory/project.py: get_data_root), so
+                          # hooks, MCP and pre-compact flushes run by a test never write the account's ~/.agent-memory
+                          PROJECT_MEMORY_HOME=str(self.tmp / "agent-memory"))
+        for k in ("HANSA_MEMORY_ALLOWED_ROOTS", "PROJECT_MEMORY_DEFAULT_CWD", "PROJECT_MEMORY_MODE"):
+            os.environ.pop(k, None)  # nor the memory confinement / mode of a session the tests run in
         self.desk = init_desk(self.tmp / "desk", str(self.repo), "a")
         # free space as the tests set it (self.free, in bytes, or by path: self.free_at), never the machine's: hansa
         # serve starts nothing new under the desk's floor of free space (hansa/disk.py). The volumes' size: self.total

@@ -205,6 +205,8 @@ async def _run_pi_tui_async(
     model: str = "",
     effort: str = "",
     clear_daily: str = "",
+    resume_session_id: str = "",
+    continue_last: bool = False,
 ) -> int:
     from .tui import _handle_slash_command
 
@@ -246,6 +248,15 @@ async def _run_pi_tui_async(
             await prompt_queue.put(text)
             await bridge.send({"type": "queue_update", "count": queued_count})
             return
+        if mtype == "list_sessions":
+            sessions: list[dict[str, Any]] = []
+            if host_ready.is_set() and host is not None:
+                try:
+                    sessions = await host.list_resumable_sessions()
+                except Exception as exc:  # noqa: BLE001
+                    await bridge.send({"type": "system_log", "level": "warn", "text": f"无法列出会话：{exc}"})
+            await bridge.send({"type": "sessions_list", "sessions": sessions})
+            return
         if mtype == "slash":
             line = str(msg.get("line") or "").strip()
             if not line:
@@ -258,7 +269,8 @@ async def _run_pi_tui_async(
                 return
             lines_out: list[str] = []
             try:
-                should_exit = await _handle_slash_command(host, line, lines_out.append)
+                # pi-tui renders the structured session_resumed event itself.
+                should_exit = await _handle_slash_command(host, line, lines_out.append, resume_recap=False)
             except Exception as exc:  # noqa: BLE001
                 lines_out.append(f"[error] {exc}")
                 should_exit = False
@@ -309,6 +321,7 @@ async def _run_pi_tui_async(
             "stall_warning",
             "stall_timeout",
             "keepalive_update",
+            "session_resumed",
         ):
             await bridge.send(_status_payload())
 
@@ -346,6 +359,8 @@ async def _run_pi_tui_async(
             effort_override=effort,
             clear_daily=clear_daily,
             on_event=on_host_event,
+            resume_session_id=resume_session_id,
+            continue_last=continue_last,
         )
         host = h
         try:
@@ -360,6 +375,7 @@ async def _run_pi_tui_async(
                 "serve_summary": _serve_summary(desk),
                 "models": h.available_models(),
                 "efforts": h.available_efforts(),
+                "replayed_messages": list(h.replayed_history),
             })
         except Exception as exc:  # noqa: BLE001
             await bridge.send({
@@ -441,6 +457,8 @@ def run_pi_tui(
     model: str = "",
     effort: str = "",
     clear_daily: str = "",
+    resume_session_id: str = "",
+    continue_last: bool = False,
 ) -> int:
     """Launch the MIT `@earendil-works/pi-tui` frontend backed by `AntigravityCoordinatorHost`."""
     return asyncio.run(
@@ -450,5 +468,7 @@ def run_pi_tui(
             model=model,
             effort=effort,
             clear_daily=clear_daily,
+            resume_session_id=resume_session_id,
+            continue_last=continue_last,
         )
     )
