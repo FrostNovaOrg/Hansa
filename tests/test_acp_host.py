@@ -1743,6 +1743,23 @@ class ACPHostHardeningTest(DeskCase):
         from hansa.acp_host.runtime import AntigravityCoordinatorHost
 
         uid_dir = f"hansa-{os.getuid()}"
+        long_state = self.tmp / ("s" * 90) / ".hansa"
+        pid = os.getpid()
+        hook_name, inbox_name = f"hook-rpc-{pid}.sock", f"coord-acp-{pid}.sock"
+        # the fallback name is compact (like notify.socket_path's c<pid>.sock) for every pid up to 7 digits,
+        # one per kind, and never in notify.socket_path's own c<pid> form
+        for p in (1, pid, 4194304):
+            h = AntigravityCoordinatorHost._compact_socket_name(long_state, f"hook-rpc-{p}.sock")
+            i = AntigravityCoordinatorHost._compact_socket_name(long_state, f"coord-acp-{p}.sock")
+            self.assertLessEqual(len(h.encode("utf-8")), 17)
+            self.assertLessEqual(len(i.encode("utf-8")), 17)
+            self.assertNotEqual(h, i)
+            self.assertTrue(h.startswith("h") and i.startswith("i") and h.endswith(f"{p}.sock"), (h, i))
+        other = AntigravityCoordinatorHost._compact_socket_name(self.tmp / "other" / ".hansa", hook_name)
+        self.assertNotEqual(other, AntigravityCoordinatorHost._compact_socket_name(long_state, hook_name))
+
+        if len(str(self.tmp / "rb" / uid_dir).encode("utf-8")) + 1 + 20 > notify.SOCKET_PATH_MAX_BYTES:
+            self.skipTest("this machine's temporary folder is too long for the test's own short socket folders")
         base_a = self.tmp / "ra"
         base_b = self.tmp / "rb"
         base_c = self.tmp / "rc"
@@ -1755,7 +1772,6 @@ class ACPHostHardeningTest(DeskCase):
         with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(base_a), "TMPDIR": str(base_b)}):
             d = notify.private_socket_dir()
             self.assertEqual(d, str(base_b / uid_dir))
-            long_state = self.tmp / ("s" * 90) / ".hansa"
             path = AntigravityCoordinatorHost._safe_unix_socket_path(long_state, "hook-rpc-1.sock")
         self.assertEqual(str(path.parent), d)
         self.assertLessEqual(len(str(path).encode("utf-8")), notify.SOCKET_PATH_MAX_BYTES)
@@ -1777,20 +1793,36 @@ class ACPHostHardeningTest(DeskCase):
                 mock.patch.object(os, "lstat", lstat):
             self.assertEqual(notify.private_socket_dir(), str(base_b / uid_dir))
 
-        # a permitted 79-byte folder that leaves no room for the full socket name falls back to a shorter one
-        pad = 79 - 1 - len(uid_dir.encode("utf-8")) - len(str(self.tmp).encode("utf-8")) - 1
-        if pad < 1:
-            self.skipTest("this machine's temporary folder is too long for a 79-byte socket folder")
-        base_79 = self.tmp / ("x" * pad)
-        base_79.mkdir()
-        self.assertEqual(len(str(base_79 / uid_dir).encode("utf-8")), 79)
-        filename = f"hook-rpc-{os.getpid()}.sock"
+        def base_for(total: int, ch: str) -> Path:
+            """a folder whose hansa-<uid> subfolder is total UTF-8 bytes long (skips when self.tmp is too long)"""
+            pad = total - 1 - len(uid_dir.encode("utf-8")) - len(str(self.tmp).encode("utf-8")) - 1
+            if pad < 1:
+                self.skipTest(f"this machine's temporary folder is too long for a {total}-byte socket folder")
+            base = self.tmp / (ch * pad)
+            base.mkdir()
+            self.assertEqual(len(str(base / uid_dir).encode("utf-8")), total)
+            return base
+
+        # (a) a permitted 79-byte folder (the check sandbox's TMPDIR/hansa-<uid> is 72-80 bytes) is taken as is,
+        # and the whole socket path stays within the budget
+        base_79 = base_for(79, "x")
         with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(base_79), "TMPDIR": str(base_b)}):
-            self.assertEqual(notify.private_socket_dir(max_filename_bytes=15), str(base_79 / uid_dir))
-            path = AntigravityCoordinatorHost._safe_unix_socket_path(long_state, filename)
+            hook = AntigravityCoordinatorHost._safe_unix_socket_path(long_state, hook_name)
+            inbox = AntigravityCoordinatorHost._safe_unix_socket_path(long_state, inbox_name)
+            # (b) the same folder leaves no room for a 30-byte name: a shorter one is taken
+            self.assertEqual(notify.private_socket_dir(max_filename_bytes=30), str(base_b / uid_dir))
+        for path in (hook, inbox):
+            self.assertEqual(str(path.parent), str(base_79 / uid_dir))
+            self.assertLessEqual(len(str(path).encode("utf-8")), notify.SOCKET_PATH_MAX_BYTES)
+        self.assertNotEqual(hook, inbox)
+
+        # (b) an 88-byte folder leaves no room for even the compact name: the shorter one is taken
+        base_88 = base_for(88, "y")
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(base_88), "TMPDIR": str(base_b)}):
+            path = AntigravityCoordinatorHost._safe_unix_socket_path(long_state, hook_name)
         self.assertEqual(str(path.parent), str(base_b / uid_dir))
-        self.assertLessEqual(len(str(path).encode("utf-8")), 100)
-        self.assertTrue(path.name.endswith(filename))
+        self.assertLessEqual(len(str(path).encode("utf-8")), notify.SOCKET_PATH_MAX_BYTES)
+        self.assertFalse((base_88 / uid_dir).exists())  # never made: it could not hold the socket
 
     # ------------------------------------------------------------------ session driver: RT-4 / RT-7 / RT-12 / RT-14 / RT-10
 

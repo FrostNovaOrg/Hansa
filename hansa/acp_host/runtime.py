@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -263,11 +264,30 @@ class AntigravityCoordinatorHost:
         cand = state_dir / filename
         if len(str(cand).encode("utf-8")) <= notify.SOCKET_PATH_MAX_BYTES:
             return cand
-        import hashlib
-        tag = hashlib.sha256(str(state_dir).encode("utf-8")).hexdigest()[:8]
-        short_name = f"{tag}-{filename}"
+        short_name = AntigravityCoordinatorHost._compact_socket_name(state_dir, filename)
         # the folder is chosen for this socket name's full byte length, so the whole path stays within budget
         return Path(notify.private_socket_dir(max_filename_bytes=len(short_name.encode("utf-8")))) / short_name
+
+    # one letter per socket kind in the shared short folder; never "c", which notify.socket_path's c<pid>.sock uses
+    _SOCKET_KIND_LETTER = {"hook-rpc": "h", "coord-acp": "i"}
+
+    @staticmethod
+    def _compact_socket_name(state_dir: Path, filename: str) -> str:
+        """A short name (at most 17 UTF-8 bytes for any pid up to 7 digits) for filename in the shared short socket
+        folder, like notify.socket_path's c<pid>.sock: a kind letter, 4 hex of the desk's state folder, the pid,
+        ".sock". So a folder of up to 82 bytes still keeps the whole path within SOCKET_PATH_MAX_BYTES."""
+        import hashlib
+        tag = hashlib.sha256(str(state_dir).encode("utf-8")).hexdigest()[:4]
+        m = re.fullmatch(r"(.*?)-?(\d+)\.sock", filename)
+        if m:
+            kind, ident = m.group(1), m.group(2)
+        else:
+            kind, ident = filename, hashlib.sha256(filename.encode("utf-8")).hexdigest()[:4]
+        letter = AntigravityCoordinatorHost._SOCKET_KIND_LETTER.get(kind)
+        if letter is None:
+            first = (kind[:1] or "s").lower()
+            letter = first if first.isascii() and first.isalpha() and first not in "chi" else "s"
+        return f"{letter}{tag}{ident}.sock"
 
     def _build_acp_command(self, *, process_per_session: bool = False) -> list[str]:
         if self._agy_command_override is not None:
