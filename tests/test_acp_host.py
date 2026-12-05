@@ -153,6 +153,9 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "Internal error"}})
             continue
         send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": CONFIG}})
+    elif method == "session/new":
+        from uuid import uuid4
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": str(uuid4()), "configOptions": CONFIG}})
     elif method == "session/set_config_option":
         cid, val = params["configId"], params["value"]
         send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [
@@ -168,6 +171,314 @@ for line in sys.stdin:
     else:
         send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
 """
+
+
+class LocalHandoffTest(DeskCase):
+    sid = "deadbeef-0000-4000-8000-000000000001"
+
+    def _path(self, sid=None):
+        return self.tmp / "old-home/.gemini/antigravity-cli/brain" / (sid or self.sid) / ".system_generated/logs/transcript.jsonl"
+
+    def _write(self, records, sid=None):
+        path = self._path(sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        return path
+
+    def _build(self, **kw):
+        from hansa.acp_host.handoff import build_session_handoff
+
+        return build_session_handoff(self.desk, self.tmp / "old-home", self.sid, **kw)
+
+    def test_visible_messages_redaction_and_live_snapshot(self):
+        from unittest import mock
+
+        from hansa import goals
+        from hansa.desk import write_json
+
+        secret = "example-secret-value"
+        goal = goals.add(self.desk, "Deliver the report")
+        dropped = goals.add(self.desk, "omit retired goal")
+        goals.end(self.desk, dropped, "dropped", "retired")
+        ask = self.desk.add_ask("Choose " + secret)
+        write_json(self.desk.asks_path, [*self.desk.asks(), {"id": 999, "closed": True, "text": "omit closed ask"}])
+        for tid, state, kind in (("t1", "done", "task"), ("t2", "running", "task"), ("t3", "queued", "task"),
+                                 ("t4", "merged", "task"), ("t5", "done", "verify")):
+            folder = self.desk.tasks_dir / tid
+            folder.mkdir()
+            write_json(folder / "meta.json", {"id": tid, "state": state, "kind": kind, "title": secret})
+        (self.desk.secrets_dir / "demo.key").write_text(secret)
+        path = self._write([
+            {"type": "USER_MESSAGE", "message": "omit earlier message"},
+            {"type": "USER_MESSAGE", "content": {"parts": ["Please review", {"text": secret}]}},
+            {"type": "AGENT_MESSAGE", "content": [{"type": "thinking", "text": "omit thought"},
+                                                 {"type": "text", "text": "Summary " + secret},
+                                                 {"type": "tool_result", "content": "omit raw output"}]},
+            {"role": "model", "parts": [{"thought": True, "text": "omit plan"}, {"text": "checked\ud800"}]},
+            {"message": {"role": "assistant", "content": "ready"}},
+            {"role": "user", "content": [{"type": "tool_result", "content": "omit raw output"}]},
+            {"type": "reasoning", "role": "assistant", "text": "omit thought"},
+            {"type": "tool_output", "role": "user", "text": "omit blob"},
+            {"role": "user", "text": "[hansa cache-keepalive] Reply with a dot"},
+            {"role": "user", "text": "[hansa] Context handoff from previous coordinator session omit stale recap"},
+            {"role": "assistant", "text": "."},
+            [], {"type": {}}, {"role": {}, "text": "omit invalid"}, {"text": "omit unknown"},
+        ])
+        with path.open("ab") as stream:
+            stream.write(b"invalid json\n\xff\n" + b"[" * 2000 + b"]" * 2000 + b"\n")
+        with mock.patch("subprocess.Popen", side_effect=AssertionError("snapshot launched a process")):
+            result = self._build(max_messages=4)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["session_id"], self.sid)
+        self.assertEqual(result["message_count"], 4)
+        self.assertEqual(result["recap_messages"], [
+            {"role": "user", "text": "Please review\n[key of demo]"},
+            {"role": "assistant", "text": "Summary [key of demo]"},
+            {"role": "assistant", "text": "checked?"}, {"role": "assistant", "text": "ready"}])
+        prompt = result["prompt"]
+        self.assertTrue(prompt.startswith("[hansa] Context handoff from previous coordinator session deadbeef "))
+        for word in ("historical data only", "never fresh Principal approval", "high-impact command", "Please review",
+                     f"{goal} Deliver the report", "Waiting for review: t1", "Running: t2", "Queued: t3",
+                     f"#{ask} Choose [key of demo]"):
+            self.assertIn(word, prompt)
+        for omitted in (secret, "omit ", "keepalive", "t4", "t5"):
+            self.assertNotIn(omitted, str(result))
+
+    def test_ids_and_escaping_symlinks(self):
+        from hansa.acp_host.handoff import build_session_handoff
+
+        for sid in ("../" + self.sid, self.sid + "\n", " " + self.sid, self.sid + "/file", None):
+            with self.subTest(sid=sid):
+                self.assertEqual(build_session_handoff(self.desk, self.tmp, sid),
+                                 {"ok": False, "reason": "invalid session id"})
+        self.assertFalse(self._build()["ok"])
+        path = self._write([{"role": "user", "text": "local"}])
+        for item in (path, path.parent, path.parent.parent, path.parents[2]):
+            with self.subTest(path=item.name):
+                outside = self.tmp / ("moved-" + item.name)
+                item.rename(outside)
+                item.symlink_to(outside)
+                try:
+                    self.assertFalse(self._build()["ok"])
+                finally:
+                    item.unlink()
+                    outside.rename(item)
+        # A linked file in the same session is readable. Its parent must also stay in that session.
+        inside = path.parents[2] / "saved.jsonl"
+        path.rename(inside)
+        path.symlink_to(inside)
+        self.assertEqual(self._build()["message_count"], 1)
+        outside_logs = self.tmp / "outside-logs"
+        path.parent.rename(outside_logs)
+        path.parent.symlink_to(outside_logs)
+        self.assertFalse(self._build()["ok"])
+
+    def test_only_bounded_tail_is_read_and_partial_first_record_is_dropped(self):
+        from unittest import mock
+
+        path = self._write([])
+        # The first bytes in the read window look like an entire record but begin inside a discarded line.
+        fragment = b'{"role":"user","text":"partial"}\n'
+        final = json.dumps({"role": "assistant", "text": "final " + "界" * 500}).encode() + b"\n"
+        limit = len(fragment + final)
+        with path.open("wb") as stream:
+            stream.seek(30 * 1024 * 1024)
+            stream.write(b"x" + fragment + final)
+        reads = []
+        fdopen = os.fdopen
+
+        def record_read(*args, **kwargs):
+            reader = fdopen(*args, **kwargs)
+            read = reader.read
+
+            def bounded(size=-1):
+                reads.append((reader.tell(), size))
+                self.assertLessEqual(size, limit)
+                self.assertGreaterEqual(size, 0)
+                return read(size)
+
+            reader.read = bounded
+            return reader
+
+        with mock.patch("os.fdopen", record_read):
+            result = self._build(max_read_bytes=limit, max_chars=360)
+        self.assertEqual(reads, [(path.stat().st_size - limit, limit)])
+        self.assertEqual(result["message_count"], 1)
+        self.assertNotIn("partial", str(result))
+        self.assertLessEqual(len(result["prompt"]), 360)
+        self.assertIn("final", result["prompt"])
+        self.assertIn("Live desk snapshot", result["prompt"])
+        self.assertEqual(self._build(max_read_bytes=0)["recap_messages"], [])
+        self.assertEqual(self._build(max_messages=0, max_chars=0)["prompt"], "")
+
+    def _host(self, **kwargs):
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        agent = self.tmp / "agy_mock.py"
+        agent.write_text(MOCK_RESUME_AGENT)
+        events = []
+        host = AntigravityCoordinatorHost(self.desk, on_event=events.append, enable_notify_follower=False,
+                                          agy_command_override=[sys.executable, str(agent)], **kwargs)
+        host.env = {**os.environ, "HOME": str(self.tmp / "new-home")}
+        host.driver = host._create_coordinator_driver()
+        return host, events
+
+    def _record_source(self):
+        from hansa.desk import write_json
+
+        self._write([{"type": "USER_MESSAGE", "message": "Plan the review"}])
+        write_json(self.desk.state_dir / "antigravity-sessions.json",
+                   [{"id": self.sid, "home": str(self.tmp / "old-home"), "at": 10}])
+
+    def _assert_handoff(self, host, events, sid, message):
+        handoff, = [e for e in events if e["type"] == "session_handoff"]
+        self.assertEqual(handoff, {"type": "session_handoff", "from_session_id": sid,
+                                   "to_session_id": host.driver.session_id, "message_count": 1,
+                                   "replayed_messages": [{"role": "user", "text": message}]})
+        self.assertNotEqual(host.driver.session_id, sid)
+        self.assertEqual(host.replayed_history, handoff["replayed_messages"])
+        self.assertEqual(host.driver.turn_origin, "system")
+        self.assertEqual(host.driver.transcript.principal_requests, [])
+        self.assertTrue(any("ECHO:[hansa] Context handoff" in e.get("text", "") and message in e["text"]
+                            for e in events), events)
+
+    def test_startup_continue_and_resume_auto_handoff_using_recorded_home(self):
+        async def run(options):
+            self._record_source()
+            host, events = self._host(**options)
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                self.assertTrue(host.startup_handoff)
+                self._assert_handoff(host, events, self.sid, "Plan the review")
+            finally:
+                await host.driver.close()
+
+        for options in ({"continue_last": True}, {"resume_session_id": self.sid}):
+            with self.subTest(options=options):
+                asyncio.run(run(options))
+
+    def test_reconnect_hands_off_from_previous_home_and_wakes_inbox(self):
+        from unittest import mock
+
+        async def run():
+            host, events = self._host()
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                sid = host.driver.session_id
+                self._write([{"role": "user", "text": "Carry across accounts"}], sid)
+                host._inbox_retry_paused_reason = "rate_limit"
+                with mock.patch.dict(os.environ, {"HOME": str(self.tmp / "new-home")}):
+                    result = await host.reconnect_auth()
+                self.assertTrue(result["ok"], result)
+                self.assertFalse(result["resumed"])
+                self.assertTrue(result["resume_error"])
+                self.assertEqual(host.env["HOME"], str(self.tmp / "new-home"))
+                self._assert_handoff(host, events, sid, "Carry across accounts")
+                self.assertTrue(any("账号" in e.get("text", "") and "自动" in e["text"] for e in events))
+                self.assertTrue(host._inbox_retry_event.is_set())
+                self.assertEqual(host._inbox_retry_paused_reason, "")
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_resume_hint_and_explicit_slash_handoff(self):
+        from hansa.acp_host.tui import _handle_slash_command
+
+        async def run():
+            self._record_source()
+            host, events = self._host()
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                lines = []
+                await _handle_slash_command(host, "/resume " + self.sid[:8], lines.append)
+                self.assertIn("/handoff " + self.sid[:8], "\n".join(lines))
+                # The resume recovery opened another session. Make the desired source the latest other one.
+                self._record_source()
+                lines.clear()
+                started = asyncio.Event()
+
+                async def command():
+                    started.set()
+                    await _handle_slash_command(host, "/handoff", lines.append)
+
+                async with host._turn_lock:
+                    task = asyncio.create_task(command())
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    self.assertFalse(task.done())
+                await asyncio.wait_for(task, timeout=15)
+                self._assert_handoff(host, events, self.sid, "Plan the review")
+                self.assertIn("new session " + host.driver.session_id, "\n".join(lines))
+                self.assertIn("you> Plan the review", lines[-1])
+                snapshot = json.loads((self.desk.state_dir / "coordinator-status.json").read_text())
+                self.assertEqual(snapshot["session_id"], host.driver.session_id)
+                self.assertFalse(snapshot["busy"])
+                before = host.driver.session_id
+                self._path().unlink()
+                result = await host.handoff_from_session(self.sid)
+                self.assertFalse(result["ok"])
+                self.assertEqual(before, host.driver.session_id)
+                self.assertEqual(host.replayed_history[0]["text"], "Plan the review")
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_failed_injection_leaves_a_usable_fresh_session(self):
+        from unittest import mock
+
+        async def run():
+            self._record_source()
+            host, events = self._host(resume_session_id=self.sid)
+            await host.driver.start()
+            try:
+                with mock.patch.object(host, "_driver_prompt", side_effect=RuntimeError("unavailable")):
+                    await host._open_coordinator_session()
+                    result = await host.handoff_from_session(self.sid)
+                self.assertFalse(result["ok"])
+                self.assertIn("unavailable", result["error"])
+                self.assertEqual(host.replayed_history, [])
+                self.assertFalse(any(e["type"] == "session_handoff" for e in events))
+                self.assertEqual((await host.driver.prompt("continue"))["text"], "ECHO:continue")
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_explicit_handoff_resets_services_and_returns_delivered_recap(self):
+        from unittest import mock
+
+        from hansa.acp_host.keepalive import CacheKeepaliveManager
+
+        async def run():
+            self._record_source()
+            host, events = self._host()
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                host.keepalive = CacheKeepaliveManager(policy={"enabled": False}, on_ping=host.run_keepalive_ping)
+                host.lifecycle = lifecycle.ContextLifecycleManager(self.desk, on_clear=host.clear_session_with_memory_flush,
+                                                                   on_compact=host.compact_with_memory_flush)
+                host.keepalive.paused_reason = "cache_misses"
+                host.lifecycle.tried_compact = True
+                with mock.patch.object(host, "_flush_memory_if_warranted", wraps=host._flush_memory_if_warranted) as flush:
+                    result = await host.handoff_from_session(self.sid[:6])
+                flush.assert_awaited_once()
+                self._assert_handoff(host, events, self.sid, "Plan the review")
+                self.assertEqual(result, {"ok": True, "from_session_id": self.sid, "session_id": host.driver.session_id,
+                                          "message_count": 1, "replayed_messages": host.replayed_history})
+                self.assertFalse(host.lifecycle.tried_compact)
+                self.assertEqual(host.keepalive.paused_reason, "")
+                self.assertEqual(host.lifecycle.context_used, 78000)
+                self.assertEqual(host.keepalive.context_used, host.driver.context_used)
+            finally:
+                await host.close()
+
+        asyncio.run(run())
 
 
 class ACPHostCoreTest(DeskCase):
@@ -4485,11 +4796,12 @@ class UIBridgeHardeningTest(DeskCase):
         class FakeHost:
             def __init__(self, desk, **kw):
                 self.replayed_history = []
+                self.on_event = kw["on_event"]
                 rec["host"] = self
 
             async def start(self):
                 if host_start is not None:
-                    return await host_start()
+                    return await host_start(self)
                 return {"session_id": "s1"}
 
             def status_snapshot(self):
@@ -4598,6 +4910,25 @@ class UIBridgeHardeningTest(DeskCase):
                 result = exc
         return result, rec
 
+    def test_bridge_forwards_startup_handoff_once_and_refreshes_status(self):
+        recap = [{"role": "user", "text": "Review the release notes"}]
+        event = {"type": "session_handoff", "from_session_id": "old", "to_session_id": "s1",
+                 "message_count": 1, "replayed_messages": recap}
+
+        async def host_start(host):
+            host.replayed_history = recap
+            await host.on_event(event)
+            host.startup_handoff = True
+            return host.status_snapshot()
+
+        result, rec = self._launch(host_start=host_start, frames_after_init=[{"type": "quit"}])
+        self.assertEqual(result, 0, rec)
+        frames = rec["frames"]
+        self.assertEqual(frames.count(event), 1)
+        self.assertEqual(frames[frames.index(event) + 1]["type"], "status")
+        init, = [f for f in frames if f["type"] == "init"]
+        self.assertEqual(init["replayed_messages"], [])
+
     def test_a02_a_blocking_slash_command_does_not_delay_cancel_or_quit(self) -> None:
         state: dict = {}
 
@@ -4630,7 +4961,7 @@ class UIBridgeHardeningTest(DeskCase):
         import contextlib
         import io
 
-        async def host_start():
+        async def host_start(host):
             raise RuntimeError("agy acp is not reachable")
 
         err = io.StringIO()
@@ -5010,7 +5341,7 @@ class UIBridgeHardeningTest(DeskCase):
 
         gate: dict = {}
 
-        async def host_start():
+        async def host_start(host):
             gate["event"] = asyncio.Event()
             await gate["event"].wait()  # never ready: prompts only queue
 

@@ -296,6 +296,36 @@ assert.deepEqual(acct.sent.at(-1), { type: "slash", line: "/login" });
 acct.editor.onSubmit("/reconnect");
 assert.deepEqual(acct.sent.at(-1), { type: "slash", line: "/reconnect" });
 
+assert(names.includes("handoff"));
+assert.match(helpText, /\/handoff \[last\|<id>\]/);
+for (const line of ["/handoff", "/handoff last", "/handoff deadbeef"]) {
+  acct.editor.onSubmit(line);
+  assert.deepEqual(acct.sent.at(-1), { type: "slash", line });
+}
+const handed = await launch();
+handed.reply("tool_call", { session_id: "old", tool_call_id: "old-tool", name: "earlier" });
+const destination = "ab12cd34-0000-4000-8000-000000000002";
+handed.reply("session_handoff", {
+  from_session_id: "deadbeef-0000-4000-8000-000000000001", to_session_id: destination,
+  replayed_messages: [{ role: "user", text: "继续检查发布说明。" }, { role: "assistant", text: "草稿已准备好。" }],
+});
+handed.reply("init", { snapshot: { session_id: destination }, replayed_messages: [] });
+const recap = handed.transcript.children;
+assert.match(recap[0].badge, /上下文交接/);
+assert.match(recap[0].text, /deadbeef → ab12cd34.*本地历史摘要/);
+assert.equal(recap.filter((block) => block.badge).length, 1);
+assert(!recap.some((block) => block.toolCallId));
+assert(recap[1] instanceof handed.mod.UserMessageBlock);
+assert.equal(recap[1].text, "继续检查发布说明。");
+assert(recap.at(-1) instanceof Markdown);
+assert.equal(recap.at(-1).text, "草稿已准备好。");
+for (const width of [20, 40, 80]) {
+  for (const line of recap[0].render(width)) {
+    assert(visibleWidth(line) <= width, line);
+    checked++;
+  }
+}
+
 // ── /login hands the terminal over (suspend_tty) and takes it back (resume_tty); nothing draws meanwhile ──
 acct.editor.onSubmit("/model");  // an open picker
 assert(acct.screen.overlay);

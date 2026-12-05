@@ -737,6 +737,7 @@ function main() {
       { name: "compact", description: "保存项目记忆并压缩上下文" },
       { name: "clear", description: "保存项目记忆并开启全新会话" },
       { name: "resume", description: "恢复或切换历史协调席会话（无参数打开选择器）", argumentHint: "[id|last]" },
+      { name: "handoff", description: "将本地会话摘要交接到新会话（默认最近一次）", argumentHint: "[last|<id>]" },
       {
         name: "keepalive",
         description: "管理 5 分钟上下文缓存保活（on/off/30m/1h/now）",
@@ -774,7 +775,7 @@ function main() {
     activeMarkdownBuf = "";
   }
 
-  function renderReplayedHistory(messages, sessionId, title, { clearTranscript }) {
+  function renderReplayedHistory(messages, sessionId, title, { clearTranscript, handoffFrom }) {
     if (clearTranscript) {
       finalizeMarkdown();
       transcriptContainer.clear();
@@ -787,9 +788,12 @@ function main() {
     const replay = Array.isArray(messages) ? messages : [];
     const recent = replay.slice(-12);
     const omitted = replay.length - recent.length;
-    const banner = [String(sessionId || "").slice(0, 8), oneLine(title)];
+    const destination = String(sessionId || "").slice(0, 8);
+    const banner = [handoffFrom ? `${handoffFrom.slice(0, 8)} → ${destination}` : destination, oneLine(title)];
+    if (handoffFrom) banner.push("本地历史摘要");
     if (omitted > 0) banner.push(`共 ${replay.length} 条消息，省略较早的 ${omitted} 条`);
-    transcriptContainer.addChild(new NoticeBlock(cBoldCyan("[已恢复会话]"), banner.filter(Boolean).join(" · ")));
+    const badge = handoffFrom ? "[上下文交接]" : "[已恢复会话]";
+    transcriptContainer.addChild(new NoticeBlock(cBoldCyan(badge), banner.filter(Boolean).join(" · ")));
 
     for (const { role, text } of recent) {
       if (role === "user") {
@@ -1149,6 +1153,7 @@ function main() {
               "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 展开/折叠工具 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
               "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve <id> · /autoreview [status|unlock] · /compact · /clear · /resume [id|last] · /status · /tools · /cancel · /quit",
               "账号：/login 在本终端登录以切换账号（成功后自动重连）· /reconnect 在别处登录后重连协调席、分类器与助手进程（收件箱通知会保留）",
+              "交接：/handoff [last|<id>] 将本地历史摘要带入新会话",
             ].join("\n"),
             cDim,
           ),
@@ -1231,8 +1236,10 @@ function main() {
       return;
     }
 
-    if (t === "session_resumed") {
-      renderReplayedHistory(msg.replayed_messages, msg.session_id, msg.title, { clearTranscript: true });
+    if (t === "session_resumed" || t === "session_handoff") {
+      renderReplayedHistory(msg.replayed_messages, msg.to_session_id || msg.session_id, msg.title, {
+        clearTranscript: true, handoffFrom: msg.from_session_id,
+      });
       tui.requestRender();
       return;
     }

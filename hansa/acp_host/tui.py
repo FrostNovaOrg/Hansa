@@ -6,7 +6,7 @@ Primary UX: Rich Textual terminal TUI (`HansaCoordinatorApp`) with:
 - Streaming conversation & tool call log with badged `[hansa]` untrusted inbox posts and
   `[helper:scout|reviewer|operator]` activity.
 - Passive notices for denials, retry challenges, Tier-0-only fallback and lockdown.
-- Slash commands: `/approval`, `/approve <id>`, `/autoreview`, `/compact`, `/clear`, `/resume [last|id]`, `/model <m>`,
+- Slash commands: `/approval`, `/approve <id>`, `/autoreview`, `/compact`, `/clear`, `/resume [last|id]`, `/handoff [last|id]`, `/model <m>`,
   `/effort <low|medium|high|xhigh>`, `/status`, `/cancel`, `/login`, `/reconnect`, `/quit`.
 - `/login` signs the coordinator's agy in on this terminal (pi-tui and the plain CLI hand it the terminal), then
   `/reconnect` runs on its own; `/reconnect` alone reloads the coordinator, classifier and helper `agy acp` processes
@@ -143,6 +143,12 @@ def _session_line(s: dict[str, Any]) -> str:
         tags += " [not listed by agy]"
     model = f" · {s['model']}" if s.get("model") else ""
     return f"  {s['session_id']} · {when}{model}{title}{tags}"
+
+
+def _startup_recap_header(host: AntigravityCoordinatorHost, sid: str) -> str:
+    if getattr(host, "startup_handoff", False):
+        return f"[handoff] Local context handed off to session {sid} — recent messages:"
+    return f"[resume] Resumed session {sid} — recent messages:"
 
 
 async def _handle_resume_command(host: AntigravityCoordinatorHost, arg: str, emit_fn: Any, *, resume_recap: bool) -> None:
@@ -335,6 +341,18 @@ async def _handle_slash_command(
     if cmd == "/resume":
         await _handle_resume_command(host, arg, emit_fn, resume_recap=resume_recap)
         return False
+    if cmd == "/handoff":
+        res = await host.handoff_from_session(arg or "last")
+        if not res["ok"]:
+            emit_fn(f"[handoff] {res['error']}")
+            for sid in res.get("candidates", []):
+                emit_fn(f"  {sid}")
+        elif resume_recap:
+            emit_fn(f"[handoff] Local context from {res['from_session_id'][:8]} handed off to "
+                    f"new session {res['session_id']} ({res['message_count']} recent messages).")
+            for line in _recap_lines(res["replayed_messages"]):
+                emit_fn(line)
+        return False
     if cmd == "/model":
         if not arg:
             avail = host.available_models()
@@ -440,7 +458,8 @@ async def _handle_slash_command(
         return False
     emit_fn(
         "[help] Commands: /approval [id], /approve <id>, /autoreview [status|unlock], /keepalive [on|off|30m|1h|now], "
-        "/compact, /clear, /resume [last|<id>], /model <id>, /effort <level>, /status, /cancel, "
+        "/compact, /clear, /resume [last|<id>], /handoff [last|<id>] (carry local context into a fresh session), "
+        "/model <id>, /effort <level>, /status, /cancel, "
         "/login (switch the Antigravity account), /reconnect (reload agy after a login elsewhere), /quit"
     )
     return False
@@ -587,7 +606,7 @@ async def run_plain_cli(
             if ev.get("role") == "coordinator":
                 sys.stdout.write(str(ev.get("text") or ""))
                 sys.stdout.flush()
-        elif etype == "turn_end":
+        elif etype in ("turn_end", "session_handoff"):
             write_line("")
             if hint := auth_error_notice(str(ev.get("error_kind") or "")):
                 write_line(hint)
@@ -626,7 +645,7 @@ async def run_plain_cli(
     snap = await host.start()
     write_line(_format_status_line(desk, snap))
     if host.replayed_history:
-        write_line(f"[resume] Resumed session {snap.get('session_id')} — recent messages:")
+        write_line(_startup_recap_header(host, snap.get("session_id", "")))
         for recap in _recap_lines(host.replayed_history):
             write_line(recap)
     write_line("Type a prompt or /help for commands. Ctrl-D or /quit to exit.")
@@ -863,7 +882,7 @@ def run_textual_tui(
                 self._log(f"Connected to Antigravity ACP ({self.host.model} / {self.host.thought_level or 'default'}).")
                 if self.host.replayed_history:
                     sid = self.host.driver.session_id if self.host.driver is not None else ""
-                    self._log(f"[resume] Resumed session {sid} — recent messages:")
+                    self._log(_startup_recap_header(self.host, sid))
                     for recap in _recap_lines(self.host.replayed_history):
                         self._log(recap)
                 self.set_interval(5.0, self._refresh_status)
@@ -886,7 +905,7 @@ def run_textual_tui(
                 while "\n" in self._stream_buf:
                     line, self._stream_buf = self._stream_buf.split("\n", 1)
                     self._log(line)
-            elif etype == "turn_end":
+            elif etype in ("turn_end", "session_handoff"):
                 if self._stream_buf:
                     self._log(self._stream_buf)
                     self._stream_buf = ""
