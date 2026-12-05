@@ -8,7 +8,8 @@ Replaces native Antigravity subagents for Hansa's three roles (`scout`, `reviewe
 - Isolates helpers with `PROJECT_MEMORY_MODE=readonly` (no Stop-hook hijacking), `mcp_servers=[]`
   (no recursive subagent spawning), and routes every tool call through the ACP Host's
   `AutoApprovalService` (`scout`/`reviewer` hard read-only via `helper_bash.py`; `operator`
-  governed by the 3-tier classifier with permission bubbling to the main TUI).
+  governed by the 3-tier classifier; its ACP permission prompts resolve autonomously through the
+  host's AutoApprovalService handler, never an interactive TUI prompt).
 - Records per-run token usage to `<desk>/.hansa/helper-usage.jsonl` for exact `hansa cost` attribution.
 """
 from __future__ import annotations
@@ -183,15 +184,30 @@ class HelperBroker:
         return drv
 
     def _wrap_permission(self, role: str) -> PermissionHandler:
-        async def _handle(ev: PermissionPromptEvent) -> str | None:
-            # Read-only helpers never prompt humans (any non-approved action is hard-denied)
-            if role in ("scout", "reviewer"):
-                return None
-            if self._on_permission is not None:
-                return await self._on_permission(ev)
-            return None
+        async def _handle(ev: PermissionPromptEvent) -> bool:
+            # Read-only helpers are hard-denied: anything Tier 0 did not approve is rejected.
+            if role in ("scout", "reviewer") or role not in HELPER_ROLES:
+                return False
+            if self._on_permission is None:
+                return False
+            try:
+                # The host's handler is the autonomous AutoApprovalService route (non-blocking).
+                return (await self._on_permission(ev)) is True
+            except Exception:  # noqa: BLE001 - fail-closed
+                return False
 
         return _handle
+
+    async def cancel_session(self, session_id: str) -> bool:
+        """Cancel the active turn of the helper running in session_id (lockdown turn-cancel signal)."""
+        ctx = self.active_runs.get(session_id)
+        if ctx is None:
+            return False
+        drv = self._active_drivers.get(ctx.run_id)
+        if drv is None:
+            return False
+        await drv.cancel()
+        return True
 
     async def warm_up(self) -> None:
         """Pre-start one warm standby `agy acp --process-per-session` process in the background."""

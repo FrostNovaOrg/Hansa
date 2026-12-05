@@ -9,7 +9,7 @@ hansa's own test suite and its runner: the tests of every module but the adapter
 - `tests/run_parallel.py::SUITES`: what a run with no names runs, and what every CI job runs.
 - `tests/test_hansa.py`: the main suite; it imports the split subject files and the bench classes at its end.
 - `tests/desk_case.py::DeskCase` and `tests/kit.py::setUpModule`: the base of a subject file and the suite's environment.
-- `tests/kit.py::skip_in_sandbox` and `tests/kit.py::skip_unless_ports`: tests a sandbox cannot run.
+- `tests/kit.py::skip_in_sandbox`, `tests/kit.py::skip_unless_ports` and `tests/kit.py::skip_unless_unix_sockets`: tests a sandbox cannot run.
 - `tests/kit.py::until`: the one wait a new test uses.
 - `tests/git_env.py`: Git with no identity from the account, as on GitHub's machines.
 - `tests/test_docs.py`: Markdown links, Chinese twins, the page's and docs' vocabulary, and this map.

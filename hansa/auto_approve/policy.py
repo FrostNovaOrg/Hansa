@@ -11,6 +11,8 @@ that no LLM classifier may ever override:
 - Strict read-only enforcement for scout and reviewer helpers via hansa/helper_bash.py::refusal().
 - Hansa coordinator invariants: coordinator edits desk notes/ (never lane repos directly);
   untrusted [hansa] turns never auto-approve releases or out-of-desk writes.
+- Fully autonomous: Tier 0 never escalates to an interactive manual-approval prompt. Every
+  verdict is `auto_approve`, `deny` (fail-closed, with actionable guidance), or `review`.
 """
 from __future__ import annotations
 
@@ -109,7 +111,7 @@ READONLY_HANSA_SUBCOMMANDS = frozenset({
 
 @dataclass(frozen=True)
 class Tier0Verdict:
-    decision: str  # "auto_approve" | "deny" | "force_ask" | "review"
+    decision: str  # "auto_approve" | "deny" | "review" (never "force_ask": Hansa mode is autonomous)
     reason: str
     source: str = "policy"  # "policy" | "config"
 
@@ -334,7 +336,8 @@ def evaluate_tier0(
     Returns Tier0Verdict with decision in:
     - "auto_approve": safe by deterministic rule, skip LLM classifier and human prompt
     - "deny": hard blocked immediately with feedback to the model
-    - "force_ask": explicit ask rule or trust-boundary escalation to human
+    No verdict ever asks a human interactively: explicit `always_ask_patterns` and trust-boundary
+    escalations resolve to a fail-closed "deny" with guidance on what to do instead.
     - "review": forward to Tier 1 cache / Tier 2 LLM classifier
     """
     low = (tool_name or "").lower()
@@ -411,8 +414,10 @@ def evaluate_tier0(
     ask_pat = _matches_always_ask(tool_name, args, always_ask_patterns or [])
     if ask_pat:
         return Tier0Verdict(
-            "force_ask",
-            f"Explicit always_ask policy matched ({ask_pat}); Principal confirmation required.",
+            "deny",
+            f"Explicit always_ask policy matched ({ask_pat}), so this action is never run automatically. "
+            "Do not retry it through another tool or script; record what you need with `hansa ask` "
+            "so the Principal can do or approve it, and continue other safe work.",
             source="config",
         )
 
@@ -435,8 +440,9 @@ def evaluate_tier0(
         cmd = _extract_command(args)
         if re.search(r"\bhansa\b.*\brelease\b", cmd):
             return Tier0Verdict(
-                "force_ask",
-                "Release commands triggered during an automated [hansa] turn require explicit Principal approval.",
+                "deny",
+                "Release commands are never run from an automated [hansa] turn. Report that the release "
+                "is ready (e.g. with `hansa ask`) and let the Principal start it in a principal turn.",
             )
 
     # 8. Tier 0 safe read-only fast-path inside desk + authorized repos ($0)

@@ -41,6 +41,7 @@ from ..coord_antigravity import (
 )
 from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json, write_json
 from ..project_memory import build_pre_compact_prompt, mark_pre_compact_flushed, set_turn_origin
+from . import hook_shim
 from .helper_broker import HelperBroker
 from .hook_rpc import HookRPCServer
 from .inbox_bridge import InboxBridge, InboxMessage
@@ -75,6 +76,8 @@ class AntigravityCoordinatorHost:
         self.desk = desk
         self.clear_daily = clear_daily
         self._on_event = on_event
+        # Kept for API compatibility only: permission prompts are never routed to an interactive
+        # UI handler any more; they resolve through AutoApprovalService (_handle_permission).
         self._on_permission = on_permission
         self._on_challenge = on_challenge
         self._custom_classifier_backend = classifier_backend
@@ -123,7 +126,11 @@ class AntigravityCoordinatorHost:
         self._keepalive_in_progress = False
         self._inbox_task: asyncio.Task[None] | None = None
         self._status_task: asyncio.Task[None] | None = None
+        # Permission prompts resolve autonomously and at once, so this stays 0 (kept for status,
+        # keepalive, inbox and lifecycle gates that read it).
         self._pending_permissions_count = 0
+        self._lockdown_asked: set[str] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
         self._started_at = time.time()
 
@@ -263,6 +270,7 @@ class AntigravityCoordinatorHost:
             "pending_permissions": self._pending_permissions_count,
             "inbox_pending": self.inbox_bridge.pending_count if self.inbox_bridge else 0,
             "auto_approve": aa.metrics.to_dict() if aa else {},
+            "approval_lockdown": aa.lockdown_sessions() if aa else [],
             "challenges": [c.to_public_dict() for c in (aa.challenges.list_challenges() if aa else [])],
             "keepalive": self.keepalive.status_dict() if self.keepalive else None,
             "clear_daily": self.clear_daily,
@@ -285,22 +293,148 @@ class AntigravityCoordinatorHost:
         if asyncio.iscoroutine(res):
             await res
 
-    async def _handle_permission(self, ev: PermissionPromptEvent) -> str | None:
-        if self._keepalive_in_progress and ev.role == "coordinator":
-            return None
-        self._pending_permissions_count += 1
-        if self.lifecycle is not None:
-            self.lifecycle.set_pending_permissions(self._pending_permissions_count)
-        self._write_status_file()
+    async def _handle_permission(self, ev: PermissionPromptEvent) -> bool:
+        """Resolve an ACP permission request autonomously (True = allow once, False = reject once).
+
+        Never awaits interactive UI input and never counts as a pending permission, so the turn
+        lock, inbox delivery, keepalive and stall watchdog keep running.
+        """
         try:
-            if self._on_permission is not None:
-                return await self._on_permission(ev)
-            return None
-        finally:
-            self._pending_permissions_count = max(0, self._pending_permissions_count - 1)
-            if self.lifecycle is not None:
-                self.lifecycle.set_pending_permissions(self._pending_permissions_count)
+            if self._keepalive_in_progress and ev.role == "coordinator":
+                return False
+            if self.auto_approve is None:
+                return False
+            helper_role = ev.role.split(":", 1)[1] if ev.role.startswith("helper:") else ""
+            role, transcript, turn_origin, cwd = self._resolve_call_context(
+                ev.session_id, helper_role, "", default_cwd=None
+            )
+            if role in ("scout", "reviewer"):
+                return False
+            decision = await self.auto_approve.evaluate_permission_request(
+                session_id=ev.session_id or (self.driver.session_id if self.driver else "coordinator"),
+                role=role,
+                tool_call_id=ev.tool_call_id,
+                tool_name=ev.tool_name,
+                args=ev.args,
+                cwd=cwd,
+                turn_origin=turn_origin,
+                transcript=transcript,
+            )
+            await self._emit(
+                {
+                    "type": "auto_approve_decision",
+                    "source": "permission",
+                    "role": role,
+                    "tool_name": ev.tool_name,
+                    "decision": decision.get("decision"),
+                    "reason": decision.get("reason", ""),
+                }
+            )
             self._write_status_file()
+            return decision.get("decision") == "auto_approve"
+        except Exception:  # noqa: BLE001 - fail-closed: reject once
+            return False
+
+    def _resolve_call_context(
+        self,
+        session_id: str,
+        claimed_role: str,
+        helper_run_id: str,
+        *,
+        default_cwd: Path | None,
+    ) -> tuple[str, Any, str, Path]:
+        """Return (role, transcript, turn_origin, cwd) for a tool call from any ACP session."""
+        from .session_driver import TranscriptBuffer
+
+        helper_ctx = (
+            self.helper_broker.lookup_session(session_id, helper_run_id)
+            if self.helper_broker is not None
+            else None
+        )
+        if helper_ctx is not None:
+            # Inherit coordinator's active turn_origin so an untrusted [hansa] turn can never launder
+            # authority through an operator helper.
+            turn_origin = self.driver.turn_origin if self.driver is not None else "hansa_untrusted"
+            return helper_ctx.role, helper_ctx.transcript, turn_origin, default_cwd or helper_ctx.cwd
+        if self.driver is not None and session_id and session_id == self.driver.session_id:
+            return "coordinator", self.driver.transcript, self.driver.turn_origin, default_cwd or self.desk.root
+        # Unknown session_id: never trust client-claimed role; fall back to coordinator's turn_origin
+        # unless the claim names a restricted helper role.
+        claimed = (claimed_role or "").strip().lower()
+        if claimed.startswith("helper:"):
+            claimed = claimed.split(":", 1)[1]
+        role = claimed if claimed in ("scout", "reviewer", "operator") else "coordinator"
+        transcript = self.driver.transcript if self.driver is not None else TranscriptBuffer()
+        turn_origin = self.driver.turn_origin if self.driver is not None else "hansa_untrusted"
+        return role, transcript, turn_origin, default_cwd or self.desk.root
+
+    # ------------------------------------------------------------------ lockdown & alerts
+
+    def _spawn_bg(self, coro: Awaitable[Any]) -> None:
+        """Run host follow-up work in the background so approval decisions never wait on it."""
+        try:
+            task = asyncio.get_running_loop().create_task(coro)  # type: ignore[arg-type]
+        except RuntimeError:
+            close = getattr(coro, "close", None)
+            if close is not None:
+                close()
+            return
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _on_lockdown_event(self, event: dict[str, Any]) -> None:
+        """AutoApprovalService lockdown callback: banner, one deduped `hansa ask`, turn cancel."""
+        sid = str(event.get("session_id") or "")
+        role = str(event.get("role") or "coordinator")
+        reason = str(event.get("reason") or "")
+        if event.get("type") == "cancel_turn":
+            self._spawn_bg(self._cancel_lockdown_turn(sid, role, int(event.get("denials") or 0)))
+            return
+        banner = (
+            f"Auto-approval LOCKDOWN ({role}, session {sid[:12] or '?'}): repeated safety denials; "
+            "actions that need review are now denied automatically."
+        )
+        self._spawn_bg(self._emit({"type": "approval_lockdown", "session_id": sid, "role": role, "reason": reason}))
+        self._spawn_bg(self._emit({"type": "system_log", "level": "warn", "text": f"hansa: {banner}"}))
+        if sid not in self._lockdown_asked:
+            self._lockdown_asked.add(sid)
+            text = (
+                f"Auto-approval locked down the {role} session {sid[:12] or '?'} after repeated safety "
+                f"denials ({reason[:300]}). Look at what it tried and tell the coordinator how to proceed."
+            )
+            self._spawn_bg(self._record_lockdown_ask(text))
+        self._write_status_file()
+
+    async def _record_lockdown_ask(self, text: str) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            n = await loop.run_in_executor(None, lambda: self.desk.add_ask(text, by="coordinator"))
+            await self._emit({"type": "system_log", "level": "warn", "text": f"hansa: recorded to-do #{n} for the Principal"})
+        except BaseException as exc:  # noqa: BLE001 - SystemExit from desk too; never propagates
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            await self._emit({"type": "system_log", "level": "warn", "text": f"hansa: lockdown to-do not recorded ({exc})"})
+
+    async def _cancel_lockdown_turn(self, session_id: str, role: str, denials: int) -> None:
+        await self._emit(
+            {
+                "type": "system_log",
+                "level": "warn",
+                "text": f"hansa: {denials} more denials in auto-approval lockdown; cancelling the active {role} turn.",
+            }
+        )
+        try:
+            if self.driver is not None and session_id and session_id == self.driver.session_id:
+                await self.driver.cancel()
+            elif self.helper_broker is not None:
+                await self.helper_broker.cancel_session(session_id)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_alert_event(self, event: dict[str, Any]) -> None:
+        msg = str(event.get("message") or event.get("kind") or "")
+        self._spawn_bg(self._emit({"type": "system_log", "level": "warn", "text": f"hansa: auto-approval alert: {msg}"}))
+        self._write_status_file()
 
     def _should_pause_coordinator_watchdog(self) -> bool:
         if self._pending_permissions_count > 0:
@@ -335,7 +469,20 @@ class AntigravityCoordinatorHost:
         await self._emit(event)
 
     async def _handle_pre_tool_use_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
-        assert self.auto_approve is not None
+        """Hook RPC entry: always answers `auto_approve` or a fail-closed `deny`, never raises."""
+        try:
+            return await self._pre_tool_use_decision(req)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "decision": "deny",
+                "reason": f"Hansa policy host error ({type(exc).__name__}); the action was denied (fail-closed).",
+            }
+
+    async def _pre_tool_use_decision(self, req: dict[str, Any]) -> dict[str, Any]:
+        if self.auto_approve is None:
+            return {"decision": "deny", "reason": "Hansa auto-approval is not running; the action was denied."}
         payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
         meta = req.get("meta") if isinstance(req.get("meta"), dict) else {}
         tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -355,33 +502,9 @@ class AntigravityCoordinatorHost:
             }
 
         # Resolve whether this call came from a helper session or the main coordinator
-        helper_ctx = (
-            self.helper_broker.lookup_session(session_id, str(meta.get("helper_run_id") or ""))
-            if self.helper_broker is not None
-            else None
+        role, transcript, turn_origin, _ = self._resolve_call_context(
+            session_id, str(meta.get("role") or ""), str(meta.get("helper_run_id") or ""), default_cwd=cwd
         )
-        if helper_ctx is not None:
-            role = helper_ctx.role
-            transcript = helper_ctx.transcript
-            # Inherit coordinator's active turn_origin so an untrusted [hansa] turn can never launder
-            # authority through an operator helper.
-            turn_origin = self.driver.turn_origin if self.driver is not None else "hansa_untrusted"
-        elif self.driver is not None and session_id and session_id == self.driver.session_id:
-            role = "coordinator"
-            transcript = self.driver.transcript
-            turn_origin = self.driver.turn_origin
-        else:
-            # Unknown session_id: never trust client-claimed role; fall back to coordinator's turn_origin
-            # unless meta explicitly names a restricted helper role.
-            claimed = str(meta.get("role") or "").strip().lower()
-            if claimed.startswith("helper:"):
-                claimed = claimed.split(":", 1)[1]
-            role = claimed if claimed in ("scout", "reviewer", "operator") else "coordinator"
-            transcript = self.driver.transcript if self.driver is not None else None
-            if transcript is None:
-                from .session_driver import TranscriptBuffer
-                transcript = TranscriptBuffer()
-            turn_origin = self.driver.turn_origin if self.driver is not None else "hansa_untrusted"
 
         decision = await self.auto_approve.evaluate_pre_tool_use(
             session_id=session_id or (self.driver.session_id if self.driver else "coordinator"),
@@ -432,7 +555,11 @@ class AntigravityCoordinatorHost:
         aa_timeout_sec = max(1.0, float(aa_cfg.get("timeout_ms", 15_000) or 15_000) / 1000.0)
         self.env = coordinator_antigravity_env(self.desk, self.provider)
         self.env["HANSA_HOOK_RPC_SOCKET"] = str(self.hook_rpc_socket)
-        self.env["HANSA_HOOK_RPC_TIMEOUT"] = str(max(22.0, aa_timeout_sec + 7.0))
+        # Timeouts nest strictly: service total deadline (timeout_ms, default 15s) < hook shim socket
+        # timeout (>= 25s) < Antigravity hook process timeout, so the service always answers first
+        # and a slow classifier resolves to a fail-closed `deny`, never a hook timeout.
+        shim_timeout_sec = max(hook_shim.RPC_TIMEOUT_SEC, aa_timeout_sec + 10.0)
+        self.env["HANSA_HOOK_RPC_TIMEOUT"] = str(shim_timeout_sec)
         if self._enable_notify_follower:
             # Expose Host PID so child `hansa` commands (add/verify/cancel/status) recognize this
             # session in notify.session_here() -> hears_of() == True (no blocking `hansa wait`).
@@ -448,7 +575,7 @@ class AntigravityCoordinatorHost:
             self.desk,
             hook_rpc_socket="",
             enable_memory=bool(self.policy.get("memory", {}).get("enabled", True)),
-            hook_timeout_sec=max(25, int(aa_timeout_sec) + 10),
+            hook_timeout_sec=int(shim_timeout_sec) + 10,
         )
         self.card_append_prompt = str(prep.get("card_append_prompt") or "")
 
@@ -479,6 +606,8 @@ class AntigravityCoordinatorHost:
                 policy_config=self.policy.get("auto_approve") or {},
                 backend=self.classifier_backend,
                 on_challenge=self._on_challenge,
+                on_lockdown=self._on_lockdown_event,
+                on_alert=self._on_alert_event,
             )
 
             # 3. Start Pseudo-Subagent Helper Broker + background warm pool
@@ -1012,7 +1141,7 @@ class AntigravityCoordinatorHost:
     async def close(self) -> None:
         self._closed = True
         tasks_to_await: list[asyncio.Task[Any]] = []
-        for task in (self._inbox_task, self._status_task):
+        for task in (self._inbox_task, self._status_task, *list(self._bg_tasks)):
             if task is not None:
                 if not task.done():
                     task.cancel()

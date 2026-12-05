@@ -9,8 +9,12 @@ Security invariants:
 - If HANSA_CLASSIFIER_BYPASS=1 is set (reserved exclusively for Zero-Key `agy acp`
   internal classifier sessions), hard-DENY every tool call so a classifier session
   can never execute tools even under adversarial input.
-- Fail-safe: if the RPC socket is missing, times out, or returns malformed JSON,
-  never fail-open — always return `force_ask` so the Principal decides manually.
+- Fail-closed and never blocking: if the RPC socket is missing, the connection fails, the
+  call times out, or the reply is empty, malformed, an `{"error": ...}` object, or carries any
+  decision other than `auto_approve` / `deny`, return `deny` with the reason. Hansa coordinator
+  mode never falls back to an interactive manual-approval prompt (`force_ask`).
+- The socket timeout (RPC_TIMEOUT_SEC, 25s) stays strictly above the Auto-Approval service's
+  total per-call deadline (`timeout_ms`, 15s by default), so the service always answers first.
 """
 from __future__ import annotations
 
@@ -21,11 +25,16 @@ import sys
 from typing import Any
 
 
-RPC_TIMEOUT_SEC = 22.0
+RPC_TIMEOUT_SEC = 25.0
+VALID_DECISIONS = ("auto_approve", "deny")
 
 
 def _fail_safe(reason: str) -> dict[str, Any]:
-    return {"decision": "force_ask", "reason": reason}
+    """Fail-closed decision: deny the tool call and tell the model why (never an interactive ask)."""
+    return {
+        "decision": "deny",
+        "reason": f"{reason} The tool call was denied (fail-closed); retry shortly or continue other safe work.",
+    }
 
 
 def _rpc_timeout(env: dict[str, str] | None = None) -> float:
@@ -33,7 +42,7 @@ def _rpc_timeout(env: dict[str, str] | None = None) -> float:
     raw = (e.get("HANSA_HOOK_RPC_TIMEOUT") or "").strip()
     if raw:
         try:
-            return max(5.0, float(raw))
+            return max(RPC_TIMEOUT_SEC, float(raw))
         except ValueError:
             pass
     return RPC_TIMEOUT_SEC
@@ -56,9 +65,13 @@ def _call_rpc(sock_path: str, request: dict[str, Any], *, timeout_sec: float = R
     if not text:
         return _fail_safe("Hansa policy RPC returned an empty response.")
     data = json.loads(text)
-    if not isinstance(data, dict) or "decision" not in data:
+    if not isinstance(data, dict):
         return _fail_safe("Hansa policy RPC returned an invalid decision object.")
-    return data
+    if data.get("error"):
+        return _fail_safe(f"Hansa policy RPC reported an error ({str(data.get('error'))[:200]}).")
+    if data.get("decision") not in VALID_DECISIONS:
+        return _fail_safe("Hansa policy RPC returned an invalid decision object.")
+    return {"decision": data["decision"], "reason": str(data.get("reason") or "")}
 
 
 def handle_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -71,7 +84,7 @@ def handle_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = No
         }
     sock_path = (e.get("HANSA_HOOK_RPC_SOCKET") or "").strip()
     if not sock_path:
-        return _fail_safe("HANSA_HOOK_RPC_SOCKET is not set; manual approval required.")
+        return _fail_safe("HANSA_HOOK_RPC_SOCKET is not set, so the Hansa policy engine cannot be reached.")
     req = {
         "event": "pre_tool_use",
         "payload": payload,
@@ -85,7 +98,7 @@ def handle_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = No
     try:
         return _call_rpc(sock_path, req, timeout_sec=_rpc_timeout(e))
     except Exception as exc:  # noqa: BLE001
-        return _fail_safe(f"Hansa policy RPC error ({type(exc).__name__}); manual approval required.")
+        return _fail_safe(f"Hansa policy RPC error ({type(exc).__name__}).")
 
 
 def main() -> int:

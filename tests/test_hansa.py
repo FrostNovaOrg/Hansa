@@ -18976,13 +18976,15 @@ ONLY_UNSANDBOXED = "HANSA_TESTS_ONLY_UNSANDBOXED=1 runs only the tests a sandbox
 
 
 def unsandboxed(test) -> bool:
-    """Whether a test calls skip_in_sandbox or skip_unless_ports itself, in its body or a function in it."""
+    """Whether a test calls skip_in_sandbox, skip_unless_ports or skip_unless_unix_sockets itself, in its body or a
+    function in it."""
     def names(code):
         yield from code.co_names
         for c in code.co_consts:
             if isinstance(c, types.CodeType):
                 yield from names(c)
-    return bool({"skip_in_sandbox", "skip_unless_ports"} & set(names(inspect.unwrap(test).__code__)))
+    return bool({"skip_in_sandbox", "skip_unless_ports", "skip_unless_unix_sockets"}
+                & set(names(inspect.unwrap(test).__code__)))
 
 
 def only_unsandboxed(case):
