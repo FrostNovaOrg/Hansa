@@ -65,14 +65,15 @@ except Exception:  # noqa: BLE001 - older SDKs: match replayed user chunks by se
 # Replayed history (session/load) kept for the UI recap: last N messages, each body capped.
 REPLAY_MAX_MESSAGES = 24
 REPLAY_MAX_CHARS = 4000
+DEFAULT_CONTEXT_SIZE = 1_048_576  # context capacity until the session's own usage_update reports it
 # Host-originated prompts that are not the principal's words (filtered from replay & transcript).
 KEEPALIVE_MARKER = "[hansa cache-keepalive]"
 HANSA_SYSTEM_PREFIX = "[hansa]"
 # project-memory's checkpoint prompt (project_memory.prompts) and agy's stop-hook continuation: host-made
 MEMORY_CHECKPOINT_PREFIXES = ("[Memory Checkpoint |", "Stop hook blocked termination:")
 MEMORY_CHECKPOINT_MARK = "[Memory Checkpoint | project="
-# the brief confirmation a checkpoint asks for ("已记录项目记忆" / "无新增记忆"): dropped from the recap with it
-MEMORY_ACK_MAX_CHARS = 200
+# the brief confirmations a checkpoint asks for: dropped from the recap with it (any other reply is kept)
+MEMORY_ACKS = frozenset({"已记录项目记忆", "无新增记忆", "已整理并记录项目记忆", "已更新项目记忆", "skipped", "skip"})
 # JSON-RPC codes agy acp answers session/load & session/resume with.
 METHOD_NOT_FOUND = -32601
 SESSION_NOT_FOUND = -32002
@@ -90,30 +91,48 @@ def _is_memory_checkpoint(text: str) -> bool:
     return t.startswith(MEMORY_CHECKPOINT_PREFIXES) or MEMORY_CHECKPOINT_MARK in t
 
 
-def _filter_replayed_messages(raw: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Drop keepalive pings (and their '.' reply) and project-memory checkpoints (and their brief confirmation),
-    keep the last REPLAY_MAX_MESSAGES, clip each body."""
-    out: list[dict[str, str]] = []
-    skip_ack = ""  # "keepalive" | "memory" while the reply to a dropped host prompt may follow
-    for msg in raw:
-        role = msg.get("role")
-        text = str(msg.get("text") or "").strip()
+def _is_memory_ack(text: str) -> bool:
+    t = (text or "").strip().strip("`").rstrip("。.!！").strip()
+    return t in MEMORY_ACKS or t.lower() in MEMORY_ACKS
+
+
+class _ReplayRecap:
+    """The recap of a replayed session, built one closed message at a time: keepalive pings (and their '.' reply)
+    and project-memory checkpoints (and their exact confirmation) are dropped as they close, so however many of
+    them follow, they never push the real exchanges out of the last REPLAY_MAX_MESSAGES kept."""
+
+    def __init__(self) -> None:
+        self.messages: list[dict[str, str]] = []
+        self._skip_ack = ""  # "keepalive" | "memory" while the reply to a dropped host prompt may follow
+
+    def add(self, role: str, text: str) -> None:
+        text = (text or "").strip()
         if role == "user":
-            skip_ack = ""
+            self._skip_ack = ""
             if text.startswith(KEEPALIVE_MARKER):
-                skip_ack = "keepalive"
-                continue
+                self._skip_ack = "keepalive"
+                return
             if _is_memory_checkpoint(text):
-                skip_ack = "memory"
-                continue
-        elif role == "assistant" and skip_ack:
-            kind, skip_ack = skip_ack, ""
-            if text in (".", "") or (kind == "memory" and len(text) <= MEMORY_ACK_MAX_CHARS):
-                continue
+                self._skip_ack = "memory"
+                return
+        elif role == "assistant" and self._skip_ack:
+            kind, self._skip_ack = self._skip_ack, ""
+            if text in (".", "") if kind == "keepalive" else (not text or _is_memory_ack(text)):
+                return
         if not text:
-            continue
-        out.append({"role": str(role), "text": _clip(text)})
-    return out[-REPLAY_MAX_MESSAGES:]
+            return
+        self.messages.append({"role": str(role), "text": _clip(text)})
+        if len(self.messages) > REPLAY_MAX_MESSAGES:
+            del self.messages[: len(self.messages) - REPLAY_MAX_MESSAGES]
+
+
+def _filter_replayed_messages(raw: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Drop keepalive pings (and their '.' reply) and project-memory checkpoints (and their exact confirmation),
+    keep the last REPLAY_MAX_MESSAGES, clip each body."""
+    recap = _ReplayRecap()
+    for msg in raw:
+        recap.add(str(msg.get("role") or ""), str(msg.get("text") or ""))
+    return recap.messages
 
 
 def _is_principal_text(text: str) -> bool:
@@ -552,7 +571,7 @@ class ACPProcessDriver:
         self.current_thought_level: str = ""
         self.current_mode: str = "default"
         self.context_used: int = 0
-        self.context_size: int = 1_048_576
+        self.context_size: int = DEFAULT_CONTEXT_SIZE
         self.turn_origin: str = "principal"
         self.transcript = TranscriptBuffer()
 
@@ -570,11 +589,13 @@ class ACPProcessDriver:
 
         # session/load history replay: no live events, no watchdog/turn accounting while set.
         self._replaying_history: bool = False
-        self._replay_raw: list[dict[str, str]] = []
+        self._replay_recap: _ReplayRecap = _ReplayRecap()
+        self._replay_open_text: str = ""
         # role of the message whose chunks are still arriving; "" once a turn boundary sealed it
         self._replay_open_role: str = ""
         self._replay_updates: int = 0
         self._replay_transcript: TranscriptBuffer = TranscriptBuffer()
+        self._replay_context_size: int | None = None
         self._replay_context_used: int | None = None
 
     @property
@@ -720,9 +741,10 @@ class ACPProcessDriver:
             return []
         out: list[dict[str, Any]] = []
         cursor: str | None = None
+        seen_cursors: set[str] = set()
         deadline = time.monotonic() + max(0.1, timeout)
         try:
-            for _ in range(20):  # bounded pagination
+            while True:  # every page while time is left; a cursor seen before ends it as a failure
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return []  # out of time with pages left: no partial list
@@ -748,11 +770,13 @@ class ACPProcessDriver:
                 cursor = str(dumped.get("nextCursor") or "") or None
                 if not cursor:
                     return out
+                if cursor in seen_cursors:
+                    return []  # the agent loops on its cursors: no partial list
+                seen_cursors.add(cursor)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - -32601 unsupported, RequestError, timeout on any page: enrichment only
             return []
-        return []  # still more pages after the bound: no partial list
 
     async def resume_session(
         self,
@@ -792,8 +816,10 @@ class ACPProcessDriver:
         replayed: list[dict[str, str]] = []
         context_before = self.context_used
         if replay_history:
-            self._replay_raw = []
+            self._replay_recap = _ReplayRecap()
+            self._replay_open_text = ""
             self._replay_open_role = ""
+            self._replay_context_size = None
             self._replay_updates = 0
             self._replay_transcript = replay_transcript
             self._replay_context_used = None
@@ -809,15 +835,20 @@ class ACPProcessDriver:
             finally:
                 self._replaying_history = False
                 self._seal_replay_message()
-            replayed = _filter_replayed_messages(self._replay_raw)
+            replayed = list(self._replay_recap.messages)
             ctx = self._replay_context_used
-            self._replay_raw = []
+            ctx_size = self._replay_context_size
+            self._replay_recap = _ReplayRecap()
         else:
             resp = await asyncio.wait_for(self._conn.resume_session(**common), timeout=timeout)
             ctx = None
+            ctx_size = None
         dumped = _to_plain_dict(resp)
         self.transcript = replay_transcript
         self.context_used = int(ctx) if ctx is not None else (0 if replay_history else context_before)
+        if replay_history:
+            # this session's capacity as its own usage reported it, else the default: never another session's
+            self.context_size = int(ctx_size) if ctx_size else DEFAULT_CONTEXT_SIZE
         self._text_chunks = []
         self._tool_calls_this_turn = 0
         self._max_tool_calls_turn = None
@@ -848,10 +879,12 @@ class ACPProcessDriver:
         """Close the replayed message still receiving chunks; a closed principal request enters the transcript
         right away, so it survives however much history follows (the recap buffer only keeps a tail)."""
         role, self._replay_open_role = self._replay_open_role, ""
-        if role == "user" and self._replay_raw:
-            text = str(self._replay_raw[-1].get("text") or "").strip()
-            if _is_principal_text(text):
-                self._replay_transcript.record_principal_request(text)
+        text, self._replay_open_text = self._replay_open_text.strip(), ""
+        if not role:
+            return
+        if role == "user" and _is_principal_text(text):
+            self._replay_transcript.record_principal_request(text)
+        self._replay_recap.add(role, text)
 
     def _handle_replay_update(self, dumped: dict[str, Any], kind: str, update: Any) -> None:
         """One session/load history frame: recap + transcript only, never a live event."""
@@ -866,17 +899,11 @@ class ACPProcessDriver:
             txt = str(content.get("text") or "") if isinstance(content, dict) else ""
             if not txt:
                 return
-            if self._replay_open_role == role and self._replay_raw:
-                self._replay_raw[-1]["text"] += txt
-            else:
+            if self._replay_open_role != role:
                 self._seal_replay_message()
                 self._replay_open_role = role
-                self._replay_raw.append({"role": role, "text": txt})
-                # bounded memory: keep a generous tail; the recap keeps the last REPLAY_MAX_MESSAGES
-                if len(self._replay_raw) > 4 * REPLAY_MAX_MESSAGES + 64:
-                    self._replay_raw = self._replay_raw[-(2 * REPLAY_MAX_MESSAGES + 32):]
-            if len(self._replay_raw[-1]["text"]) > 4 * REPLAY_MAX_CHARS:
-                self._replay_raw[-1]["text"] = self._replay_raw[-1]["text"][: 4 * REPLAY_MAX_CHARS]
+            if len(self._replay_open_text) < 4 * REPLAY_MAX_CHARS:  # bounded memory per message
+                self._replay_open_text = (self._replay_open_text + txt)[: 4 * REPLAY_MAX_CHARS]
             return
         if kind in ("tool_call", "tool_call_update", "agent_thought_chunk", "usage_update") or isinstance(
             update, (ToolCallStart, ToolCallProgress, AgentThoughtChunk, UsageUpdate)
@@ -907,7 +934,7 @@ class ACPProcessDriver:
             self._replay_context_used = int(dumped.get("used") or 0)
             size = int(dumped.get("size") or 0)
             if size > 0:
-                self.context_size = size
+                self._replay_context_size = size
             return
         if kind == "config_option_update" or isinstance(update, ConfigOptionUpdate):
             self._ingest_config_options(dumped.get("configOptions") or [])

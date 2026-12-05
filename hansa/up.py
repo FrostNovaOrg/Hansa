@@ -26,6 +26,10 @@ LOG_LIMIT = 20 * 1024 * 1024
 START_WAIT = 8.0
 COORDINATOR_START = "coordinator-start.json"
 COORDINATOR_WAIT = 3.0  # seconds a started coordinator's pane must last to count as started
+# seconds more hansa up waits for a started Antigravity coordinator to say which session it opened (resume/continue)
+ANTIGRAVITY_OPEN_WAIT = 5.0
+ANTIGRAVITY_SESSIONS = "antigravity-sessions.json"  # the desk's coordinator sessions (acp_host.runtime writes it)
+COORDINATOR_STATUS = "coordinator-status.json"  # the running Antigravity coordinator's status (acp_host.runtime)
 # in .hansa/: what the coordinator's pane showed last as it ended, written by the pane itself, so the reason a start
 # failed is not lost with the pane
 PANE_OUTPUT = "coordinator-pane.txt"
@@ -883,21 +887,48 @@ def conversation_line(plan: dict) -> str:
     return "conversation: a new one"
 
 
-def started_conversation_line(desk: Desk, plan: dict) -> str:
-    """conversation_line, for a coordinator hansa up just started, by what its start record says now: an
-    Antigravity coordinator records the session agy acp actually opened, which is a new one when the planned one
-    could not be resumed (agy no longer has it)."""
+def antigravity_desk_sessions(desk: Desk) -> set:
+    """The coordinator sessions an Antigravity coordinator recorded on this desk (ANTIGRAVITY_SESSIONS)."""
+    known = read_json(desk.state_dir / ANTIGRAVITY_SESSIONS, [])
+    return {x["id"] for x in known if isinstance(x, dict) and isinstance(x.get("id"), str)} \
+        if isinstance(known, list) else set()
+
+
+def antigravity_opened(desk: Desk, old_pid) -> str:
+    """The session id the Antigravity coordinator hansa up just started says it opened, once it does: its start
+    record names a process other than the earlier one (old_pid), and its status file (COORDINATOR_STATUS, written
+    once its session is open) is that process's. '' until then."""
+    rec = read_coordinator(desk)
+    sess = rec.get("session") if isinstance(rec.get("session"), dict) else {}
+    pid = sess.get("pid")
+    if rec.get("coordinator_kind") != "antigravity" or not isinstance(pid, int) or pid == old_pid:
+        return ""
+    status = read_json(desk.state_dir / COORDINATOR_STATUS, {})
+    if not isinstance(status, dict) or status.get("pid") != pid:
+        return ""
+    sid = status.get("session_id")
+    return sid if isinstance(sid, str) else ""
+
+
+def started_conversation_line(plan: dict, opened: str, known: set = frozenset()) -> str:
+    """conversation_line for an Antigravity coordinator hansa up just started to resume or continue a conversation,
+    by the session it reported it opened (antigravity_opened; '' while it has not yet): a new one when the planned
+    one could not be resumed (agy no longer has it). known: the desk's coordinator sessions before the start."""
     conv = plan.get("conversation") or {}
-    if plan.get("coordinator_kind") == "antigravity" and conv.get("how") in ("resume", "continue"):
-        cur = read_coordinator(desk).get("conversation")
-        got = cur.get("id") if isinstance(cur, dict) else None
-        if isinstance(got, str) and got and got != conv.get("id"):
-            if conv["how"] == "resume":
-                return (f"conversation: a new one, session id {got}: the coordinator's conversation {conv['id']} "
-                        "could not be resumed")
-            return (f"conversation: session id {got} (--continue: this desk's latest coordinator session, or a new "
-                    "one when that could not be resumed)")
-    return conversation_line(plan)
+    if not opened:
+        what = f"to resume the coordinator's session {conv['id']}" if conv.get("how") == "resume" else \
+            "to continue this desk's latest coordinator session"
+        return (f"conversation: asked {what}; it is still connecting, so which session it opened is not known yet "
+                "(hansa status shows it)")
+    if conv.get("how") == "resume":
+        if opened == conv.get("id"):
+            return conversation_line(plan)
+        return (f"conversation: a new one, session id {opened}: the coordinator's conversation {conv['id']} could "
+                "not be resumed")
+    if opened in known:
+        return f"conversation: it continued this desk's latest coordinator session, session id {opened}"
+    return (f"conversation: a new one, session id {opened}: this desk had no earlier coordinator session it could "
+            "continue")
 
 
 def prints(words: list) -> bool:
@@ -1834,6 +1865,10 @@ def coordinator_up(desk: Desk) -> bool:
     session = saved.get("session") or "coordinator"
     prefix = [tmux, *server]
     out = desk.state_dir / PANE_OUTPUT
+    watch_open = plan.get("coordinator_kind") == "antigravity" and \
+        (plan.get("conversation") or {}).get("how") in ("resume", "continue")
+    old_pid = (rec.get("session") or {}).get("pid") if isinstance(rec.get("session"), dict) else None
+    known = antigravity_desk_sessions(desk) if watch_open else set()
     try:
         desk.state_dir.mkdir(mode=0o700, exist_ok=True)
         out.unlink(missing_ok=True)  # an earlier pane's: not this start's reason
@@ -1845,8 +1880,20 @@ def coordinator_up(desk: Desk) -> bool:
         end = time.monotonic() + COORDINATOR_WAIT
         while not pane_ended(prefix, pane, env):
             if time.monotonic() >= end:
+                line = conversation_line(plan)
+                if watch_open:  # say the session it opened, not the one asked for: agy may no longer have that
+                    wait_end = time.monotonic() + ANTIGRAVITY_OPEN_WAIT
+                    opened = antigravity_opened(desk, old_pid)
+                    while not opened and time.monotonic() < wait_end:
+                        time.sleep(0.25)
+                        if pane_ended(prefix, pane, env):
+                            break
+                        opened = antigravity_opened(desk, old_pid)
+                    if not opened and pane_ended(prefix, pane, env):
+                        break
+                    line = started_conversation_line(plan, opened, known)
                 print(f"coordinator started in tmux, in {plan['folder']}: {shlex.join(plan['hand'])}")
-                print(started_conversation_line(desk, plan))
+                print(line)
                 print("attach: " + attach_command(tmux, server, session, env))
                 return True
             time.sleep(0.25)

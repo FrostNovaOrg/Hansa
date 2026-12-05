@@ -291,6 +291,10 @@ async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emi
     return False
 
 
+# slash commands the plain CLI runs at once, even during a turn or ahead of queued input
+IMMEDIATE_COMMANDS = ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve", "/autoreview")
+
+
 async def run_plain_cli(
     desk: Desk,
     *,
@@ -460,9 +464,12 @@ async def run_plain_cli(
                 if not text:
                     _print_prompt()
                     continue
+                # FIFO: while a turn runs or older input still waits (a turn may have ended in this same
+                # wakeup), new input queues behind it; only the immediate commands run at once
+                busy = active_turn is not None or bool(queued_prompts)
                 if text.startswith("/"):
                     cmd = text.split(None, 1)[0].lower()
-                    if active_turn is not None and cmd not in ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve", "/autoreview"):
+                    if busy and cmd not in IMMEDIATE_COMMANDS:
                         queued_prompts.append(text)
                         continue
                     should_exit = await _dispatch_slash(text)
@@ -470,7 +477,7 @@ async def run_plain_cli(
                         break
                     _print_prompt()
                     continue
-                if active_turn is not None:
+                if busy:
                     queued_prompts.append(text)
                 else:
                     active_turn = asyncio.create_task(_run_turn(text))

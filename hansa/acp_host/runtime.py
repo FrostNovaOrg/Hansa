@@ -66,6 +66,22 @@ def _iso_ts(value: str) -> float:
         return 0.0
 
 
+async def _run_shielded(coro: Awaitable[Any]) -> tuple[Any, bool]:
+    """Run coro to its end however often the caller is cancelled meanwhile: (its result, whether the caller was
+    cancelled). The caller re-raises the cancellation once the work is done."""
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while True:
+        try:
+            return await asyncio.shield(task), cancelled
+        except asyncio.CancelledError:
+            if task.done():
+                if task.cancelled():
+                    return None, True
+                return task.result(), True
+            cancelled = True
+
+
 def _describe_error(exc: BaseException) -> str:
     """Short text for a failed session/load or session/resume (JSON-RPC code and message)."""
     code = getattr(exc, "code", None)
@@ -976,8 +992,13 @@ class AntigravityCoordinatorHost:
                 raise
             except Exception as exc:  # noqa: BLE001
                 error = f"could not resume session {sid} ({_describe_error(exc)})"
-                _, restored = await self._restore_after_failed_switch(prev_sid, prev_transcript, prev_ctx)
+                # the old session is closed: restoring runs to its end even when the caller is cancelled meanwhile
+                outcome, cancelled = await _run_shielded(
+                    self._restore_after_failed_switch(prev_sid, prev_transcript, prev_ctx))
                 self._write_status_file()
+                if cancelled:
+                    raise asyncio.CancelledError
+                restored = outcome[1] if outcome else "the previous session could not be restored"
                 return {"ok": False, "error": f"{error}; {restored}"}
             self.replayed_history = list(res.get("replayed_messages") or [])
             self._after_session_change(context_used=self.driver.context_used)
@@ -1006,10 +1027,9 @@ class AntigravityCoordinatorHost:
                 self._record_antigravity_session(target)
                 self._write_status_file()
             return
-        task = asyncio.ensure_future(self._restore_after_failed_switch(prev_sid, transcript, context_used))
         try:
-            await asyncio.shield(task)
-        except BaseException:  # noqa: BLE001 - the cancellation is re-raised by the caller
+            await _run_shielded(self._restore_after_failed_switch(prev_sid, transcript, context_used))
+        except Exception:  # noqa: BLE001 - the cancellation is re-raised by the caller
             pass
         self._write_status_file()
 
