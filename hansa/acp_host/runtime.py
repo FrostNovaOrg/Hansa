@@ -6,7 +6,7 @@ Connects every subsystem into a single clean asyncio lifecycle:
 - Private 0600 `HookRPCServer` serving `pre_tool_use`, `helper_call`, `status`, `challenges`,
   and `approve_challenge`.
 - `InboxBridge` compatible with `hansa/notify.py` + automatic follower start, delivering
-  `[hansa]` notifications only when idle & no pending permissions, tagged `hansa_untrusted`.
+  `[hansa]` notifications when idle, tagged `hansa_untrusted`.
 - Three-tier `AutoApprovalService` defaulting to Zero-Key warm `agy acp` classifier
   (`gemini-4-hydrogen` low -> `gemini-4-neon` medium) with opt-in HTTP API backend.
 - `HelperBroker` with warm `agy acp --process-per-session` standby pool & `helper_mcp.py`
@@ -24,6 +24,7 @@ import os
 import subprocess
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -126,9 +127,9 @@ class AntigravityCoordinatorHost:
         self._keepalive_in_progress = False
         self._inbox_task: asyncio.Task[None] | None = None
         self._status_task: asyncio.Task[None] | None = None
-        # Permission prompts resolve autonomously and at once, so this stays 0 (kept for status,
-        # keepalive, inbox and lifecycle gates that read it).
+        # Older status readers still expect a pending_permissions counter.
         self._pending_permissions_count = 0
+        self.recent_approval_denials: deque[dict[str, Any]] = deque(maxlen=10)
         self._lockdown_asked: set[str] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
@@ -241,6 +242,11 @@ class AntigravityCoordinatorHost:
         except OSError:
             pass
 
+    def _approval_session_ids(self) -> set[str]:
+        ids = set(self.helper_broker.active_runs) if self.helper_broker else set()
+        ids.add(self.driver.session_id if self.driver and self.driver.session_id else "coordinator")
+        return ids
+
     def status_snapshot(self) -> dict[str, Any]:
         drv = self.driver
         aa = self.auto_approve
@@ -269,7 +275,7 @@ class AntigravityCoordinatorHost:
             ],
             "pending_permissions": self._pending_permissions_count,
             "inbox_pending": self.inbox_bridge.pending_count if self.inbox_bridge else 0,
-            "auto_approve": aa.metrics.to_dict() if aa else {},
+            "auto_approve": aa.status_dict(self._approval_session_ids()) if aa else {},
             "approval_lockdown": aa.lockdown_sessions() if aa else [],
             "challenges": [c.to_public_dict() for c in (aa.challenges.list_challenges() if aa else [])],
             "keepalive": self.keepalive.status_dict() if self.keepalive else None,
@@ -310,8 +316,9 @@ class AntigravityCoordinatorHost:
             )
             if role in ("scout", "reviewer"):
                 return False
+            session_id = ev.session_id or (self.driver.session_id if self.driver else "coordinator")
             decision = await self.auto_approve.evaluate_permission_request(
-                session_id=ev.session_id or (self.driver.session_id if self.driver else "coordinator"),
+                session_id=session_id,
                 role=role,
                 tool_call_id=ev.tool_call_id,
                 tool_name=ev.tool_name,
@@ -321,17 +328,7 @@ class AntigravityCoordinatorHost:
                 transcript=transcript,
                 active_conversation_id=self._active_conversation_id(ev.session_id, role),
             )
-            await self._emit(
-                {
-                    "type": "auto_approve_decision",
-                    "source": "permission",
-                    "role": role,
-                    "tool_name": ev.tool_name,
-                    "decision": decision.get("decision"),
-                    "reason": decision.get("reason", ""),
-                }
-            )
-            self._write_status_file()
+            self._report_approval_decision(decision, session_id, role, ev.tool_name, ev.tool_call_id, source="permission")
             return decision.get("decision") == "auto_approve"
         except Exception:  # noqa: BLE001 - fail-closed: reject once
             return False
@@ -382,6 +379,38 @@ class AntigravityCoordinatorHost:
 
     # ------------------------------------------------------------------ lockdown & alerts
 
+    def _report_approval_decision(
+        self, decision: dict[str, str], session_id: str, role: str, tool_name: str, tool_call_id: str, *, source: str
+    ) -> None:
+        event = {
+            "type": "auto_approve_decision",
+            "source": source,
+            "session_id": session_id,
+            "role": role,
+            "tool_name": tool_name,
+            "tool_call_id": tool_call_id,
+            **decision,
+        }
+        if decision.get("decision") == "deny":
+            # A permission notice matching a recent hook denial is shown once.
+            duplicate_hook = source == "permission" and tool_call_id and any(
+                previous["source"] == "pre_tool_use"
+                and all(previous[key] == event[key] for key in ("session_id", "tool_call_id", "tool_name", "reason"))
+                for previous in self.recent_approval_denials
+            )
+            if not duplicate_hook:
+                self.recent_approval_denials.append(event)
+                self._spawn_bg(self._emit(event))
+        else:
+            self._spawn_bg(self._emit(event))
+        self._write_status_file()
+
+    def _on_denial_challenge(self, ch: DenialChallenge) -> None:
+        self._spawn_bg(self._emit({"type": "approval_challenge", "tool_call_id": ch.tool_call_id,
+                                   "tool_name": ch.tool_name, "risk": ch.risk}))
+        if self._on_challenge is not None:
+            self._on_challenge(ch)
+
     def _spawn_bg(self, coro: Awaitable[Any]) -> None:
         """Run host follow-up work in the background so approval decisions never wait on it."""
         try:
@@ -402,12 +431,9 @@ class AntigravityCoordinatorHost:
         if event.get("type") == "cancel_turn":
             self._spawn_bg(self._cancel_lockdown_turn(sid, role, int(event.get("denials") or 0)))
             return
-        banner = (
-            f"Auto-approval LOCKDOWN ({role}, session {sid[:12] or '?'}): repeated safety denials; "
-            "actions that need review are now denied automatically."
-        )
-        self._spawn_bg(self._emit({"type": "approval_lockdown", "session_id": sid, "role": role, "reason": reason}))
-        self._spawn_bg(self._emit({"type": "system_log", "level": "warn", "text": f"hansa: {banner}"}))
+        challenges = self.auto_approve.challenges.list_challenges(sid) if self.auto_approve else []
+        self._spawn_bg(self._emit({"type": "approval_lockdown", "session_id": sid, "role": role, "reason": reason,
+                                   "challenge_ids": [ch.tool_call_id for ch in challenges]}))
         if sid not in self._lockdown_asked:
             self._lockdown_asked.add(sid)
             text = (
@@ -444,13 +470,10 @@ class AntigravityCoordinatorHost:
             pass
 
     def _on_alert_event(self, event: dict[str, Any]) -> None:
-        msg = str(event.get("message") or event.get("kind") or "")
-        self._spawn_bg(self._emit({"type": "system_log", "level": "warn", "text": f"hansa: auto-approval alert: {msg}"}))
+        self._spawn_bg(self._emit(event))
         self._write_status_file()
 
     def _should_pause_coordinator_watchdog(self) -> bool:
-        if self._pending_permissions_count > 0:
-            return True
         if self.helper_broker is not None and bool(self.helper_broker.active_runs):
             return True
         return False
@@ -518,8 +541,9 @@ class AntigravityCoordinatorHost:
             session_id, str(meta.get("role") or ""), str(meta.get("helper_run_id") or ""), default_cwd=cwd
         )
 
+        approval_session = session_id or (self.driver.session_id if self.driver else "coordinator")
         decision = await self.auto_approve.evaluate_pre_tool_use(
-            session_id=session_id or (self.driver.session_id if self.driver else "coordinator"),
+            session_id=approval_session,
             role=role,
             tool_call_id=tool_call_id,
             tool_name=tool_name,
@@ -529,16 +553,7 @@ class AntigravityCoordinatorHost:
             transcript=transcript,
             active_conversation_id=self._active_conversation_id(session_id, role),
         )
-        await self._emit(
-            {
-                "type": "auto_approve_decision",
-                "role": role,
-                "tool_name": tool_name,
-                "decision": decision.get("decision"),
-                "reason": decision.get("reason", ""),
-            }
-        )
-        self._write_status_file()
+        self._report_approval_decision(decision, approval_session, role, tool_name, tool_call_id, source="pre_tool_use")
         return decision
 
     async def _handle_helper_call_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -618,7 +633,7 @@ class AntigravityCoordinatorHost:
                 no_read_roots=self.no_read_roots,
                 policy_config=self.policy.get("auto_approve") or {},
                 backend=self.classifier_backend,
-                on_challenge=self._on_challenge,
+                on_challenge=self._on_denial_challenge,
                 on_lockdown=self._on_lockdown_event,
                 on_alert=self._on_alert_event,
                 agy_home=self.env.get("HOME") or os.path.expanduser("~"),
@@ -668,6 +683,7 @@ class AntigravityCoordinatorHost:
             self.driver = self._create_coordinator_driver()
             await self.driver.start()
             await self._open_coordinator_session()
+            self.auto_approve.announce_fallback()
 
             if self._enable_notify_follower:
                 try:
@@ -862,7 +878,7 @@ class AntigravityCoordinatorHost:
     def _can_run_keepalive(self) -> bool:
         if self._closed or self.driver is None or not self.driver.is_running:
             return False
-        if self._turn_lock.locked() or self._pending_permissions_count > 0:
+        if self._turn_lock.locked():
             return False
         if self.inbox_bridge is not None and not self.inbox_bridge.empty():
             return False
@@ -894,13 +910,13 @@ class AntigravityCoordinatorHost:
         """Run one silent, zero-tool prompt-cache keepalive ping without perturbing lifecycle or UI."""
         if self._closed or self.driver is None or not self.driver.is_running:
             return {"ok": False, "error": "coordinator session not running"}
-        if self._turn_lock.locked() or self._pending_permissions_count > 0:
+        if self._turn_lock.locked():
             return {"ok": False, "skipped": True, "error": "coordinator busy"}
 
         async with self._turn_lock:
             if self._closed or self.driver is None or not self.driver.is_running:
                 return {"ok": False, "error": "coordinator session not running"}
-            if self._pending_permissions_count > 0 or (self.inbox_bridge is not None and not self.inbox_bridge.empty()):
+            if self.inbox_bridge is not None and not self.inbox_bridge.empty():
                 return {"ok": False, "skipped": True, "error": "coordinator busy"}
             self._keepalive_in_progress = True
             try:
@@ -1119,6 +1135,13 @@ class AntigravityCoordinatorHost:
         self._write_status_file()
         return grant is not None
 
+    def unlock_auto_review(self, session_id: str = "") -> bool:
+        sid = session_id or (self.driver.session_id if self.driver and self.driver.session_id else "coordinator")
+        if self.auto_approve is None or sid not in self._approval_session_ids() or not self.auto_approve.clear_lockdown(sid):
+            return False
+        self._write_status_file()
+        return True
+
     async def cancel_turn(self) -> None:
         if self.driver is not None:
             await self.driver.cancel()
@@ -1129,7 +1152,7 @@ class AntigravityCoordinatorHost:
                 await asyncio.sleep(0.5)
                 if self.inbox_bridge is None or self.inbox_bridge.empty():
                     continue
-                if self._turn_lock.locked() or self._pending_permissions_count > 0:
+                if self._turn_lock.locked():
                     continue
                 if self.helper_broker is not None and self.helper_broker.active_runs:
                     continue

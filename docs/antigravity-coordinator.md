@@ -53,7 +53,7 @@ In the desk's `settings.json` (or via Settings in `hansa web`), configure an `an
 ## 3. Launch & Interactive Commands
 
 ```bash
-# Rich Textual TUI (falls back automatically to --plain when textual is absent or non-TTY)
+# pi-tui, with Textual and plain CLI fallbacks
 hansa --desk /path/to/desk coordinator
 
 # Plain ANSI CLI (ideal for SSH / minimal terminals)
@@ -67,12 +67,23 @@ hansa --desk /path/to/desk coordinator --clear-daily 03-05
 ```
 
 Built-in TUI/CLI slash commands:
-- `/approval` — list passive one-time denial challenges
-- `/approve <tool_call_id>` — grant one exact-fingerprint retry for a denied action
+- `/approval` — list recent automatic denials and active passive challenges. Use `/approval <id>` to inspect the exact tool arguments and working directory for a challenge.
+- `/approve <id>` — authorize one exact-fingerprint retry for auto-review. The grant is bound to the action and session. Ask the coordinator to retry after granting it.
+- `/autoreview` or `/autoreview status` — show the mode (`autonomous`, `tier0_only`, or `lockdown`), Tier 0 and 2 allow/deny counts, Tier 1 cache hits, current challenges, daily HTTP spend and limit, and the active lockdowns.
+- `/autoreview unlock [session-id]` — reset the circuit breaker for the current coordinator session or the named active session after inspecting the denials. Any classifier or budget fallback still applies.
 - `/compact` — flush vendored `project-memory` (if warranted) and run `/compact`
 - `/clear` — flush `project-memory`, rotate to a fresh ACP session, and inject `hansa status`
 - `/model <id>` / `/effort <low|medium|high|xhigh>` — switch model or thinking level live
+- `/keepalive [on|off|status|30m|1h|now]`
 - `/status` / `/cancel` / `/quit`
+
+### Autonomous auto-approval
+
+Both `PreToolUse` and ACP permission requests resolve automatically to allow once or deny. The terminal keeps accepting input while it shows passive denial, fallback, and lockdown notices. A denial never opens a manual approval prompt or leaves the coordinator waiting for a keypress.
+
+- **Tier 0** applies deterministic rules at no model cost. Its safe `hansa` command list is shared with [`up.py`](../hansa/up.py), so both coordinator launch paths recognize the same built-in operations. Tier 1 reuses a valid cached approval, and Tier 2 runs an independent classifier when review is needed.
+- **Tier-0-only fallback** keeps deterministic operations available when the classifier is disabled, unavailable, or has reached its optional HTTP daily USD limit. Actions that need review are denied. Use `hansa ask` to record what is needed. The default warm `agy acp` backend has no HTTP budget.
+- **Lockdown** starts for a session after repeated safety denials. Tier 0 stays available and the host records one `hansa ask` for the session. Further denials can cancel the active turn. The banner shows any active challenge IDs. Inspect the attempt with `/approval`, then use `/autoreview unlock` if review should resume. A passive `/approve <id>` grant applies to a subsequent identical review after the session is unlocked. Critical and deterministic denials have no challenge.
 
 ## 4. Principal Policy (`.hansa/antigravity-coordinator.json`)
 
@@ -137,7 +148,7 @@ Owned by the principal (`0600`) under `<desk>/.hansa/antigravity-coordinator.jso
 
 ### Key Safeguards
 - **Host-enforced context budgeting**: `agy acp` ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE`, so Hansa strips it and enforces `idle_compact_tokens` (60s idle), `working_compact_tokens` (immediate between-turn flush + `/compact`), and `hard_rotate_tokens` (fallback `/clear` session rotation only if `/compact` fails or fails to shrink below the threshold; set `0` to disable).
-- **Model-wait stall watchdog**: tracks silent gaps only while waiting for the model (pausing during tool execution, active `hansa_helper` runs, and human permission prompts), tails `transcript.jsonl` read-only for hidden `ERROR_MESSAGE` retries, and retries at most once strictly when `0` tool calls have started in the turn.
+- **Model-wait stall watchdog**: tracks silent gaps only while waiting for the model (pausing during tool execution and active `hansa_helper` runs), tails `transcript.jsonl` read-only for hidden `ERROR_MESSAGE` retries, and retries at most once strictly when `0` tool calls have started in the turn.
 - **Pseudo-subagent isolation**: `hansa_helper` (`scout`, `reviewer`, `operator`) runs in warm `agy acp --process-per-session` workers with `PROJECT_MEMORY_MODE=readonly`, `mcp_servers=[]`, hard read-only enforcement for `scout`/`reviewer`, and inherited coordinator `turn_origin`.
 - **Prompt-cache keepalive (`hansa/acp_host/keepalive.py`)**: adapted from MIT keepalive patterns (`cache-warm` / `opencode-cache-manager`) for `agy`'s ~5-minute implicit cache TTL. Sends silent, zero-tool same-session pings every `240s` when `context_used >= 16k` (without resetting idle-compaction timers or triggering `project-memory` checkpoints), extends automatically while Hansa workers/helpers are running, stops after `max_idle_minutes` (default `30m`), caps at `15 pings/hr`, and auto-pauses on consecutive cache misses (`cachedReadTokens == 0`). Control live in the TUI with `/keepalive [on|off|status|30m|1h|now]`.
-- **Lean Web monitoring**: `hansa serve` exposes read-only `GET /api/antigravity-status` and the web UI (`hansa web`) renders a compact status card on the Status tab when an Antigravity coordinator is active (interactive chat stays in the terminal TUI).
+- **Web monitoring**: `hansa serve` exposes read-only `GET /api/antigravity-status`. Its `status.auto_approve` object gives the mode, tier counters, and lockdown count and reasons. The Status tab in `hansa web` displays these when an Antigravity coordinator is active. Run slash commands in the terminal.

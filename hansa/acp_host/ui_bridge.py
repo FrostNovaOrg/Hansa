@@ -15,14 +15,12 @@ import shutil
 import signal
 import tempfile
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
 from .. import plugin
 from ..desk import Desk, read_json
 from .runtime import AntigravityCoordinatorHost
-from .session_driver import PermissionPromptEvent
 
 PI_TUI_DIR = Path(__file__).resolve().parent / "pi_tui"
 PI_TUI_ENTRY = PI_TUI_DIR / "main.mjs"
@@ -215,7 +213,6 @@ async def _run_pi_tui_async(
     quit_event = asyncio.Event()
     host_ready = asyncio.Event()
     prompt_queue: asyncio.Queue[str] = asyncio.Queue()
-    pending_perms: dict[str, tuple[PermissionPromptEvent, asyncio.Future[str | None]]] = {}
     queued_count = 0
     host: AntigravityCoordinatorHost | None = None
 
@@ -240,22 +237,6 @@ async def _run_pi_tui_async(
             if host is not None:
                 await host.cancel_turn()
                 await bridge.send({"type": "system_log", "level": "warn", "text": "已请求取消当前轮次。"})
-            return
-        if mtype == "permission_response":
-            req_id = str(msg.get("req_id") or "")
-            entry = pending_perms.pop(req_id, None)
-            if entry is not None:
-                ev, fut = entry
-                if not fut.done():
-                    if msg.get("allow"):
-                        opt_id = str(msg.get("option_id") or "") or next(
-                            (o["optionId"] for o in ev.options if "allow" in o["kind"] or o["optionId"] == "allow"),
-                            "allow",
-                        )
-                        fut.set_result(opt_id)
-                    else:
-                        fut.set_result(None)
-            await bridge.send(_status_payload())
             return
         if mtype == "prompt":
             text = str(msg.get("text") or "").strip()
@@ -322,36 +303,14 @@ async def _run_pi_tui_async(
             "usage_update",
             "config_update",
             "auto_approve_decision",
+            "approval_alert",
+            "approval_challenge",
+            "approval_lockdown",
             "stall_warning",
             "stall_timeout",
             "keepalive_update",
         ):
             await bridge.send(_status_payload())
-
-    async def on_permission(ev: PermissionPromptEvent) -> str | None:
-        req_id = uuid.uuid4().hex[:10]
-        fut: asyncio.Future[str | None] = loop.create_future()
-        pending_perms[req_id] = (ev, fut)
-        await bridge.send({
-            "type": "permission_request",
-            "req_id": req_id,
-            "role": ev.role,
-            "tool_call_id": ev.tool_call_id,
-            "tool_name": ev.tool_name,
-            "title": ev.title,
-            "args": ev.args,
-            "options": ev.options,
-        })
-        await bridge.send(_status_payload())
-        return await fut
-
-    def on_challenge(ch: Any) -> None:
-        asyncio.create_task(
-            bridge.send({
-                "type": "challenge",
-                "challenge": ch.to_public_dict() if hasattr(ch, "to_public_dict") else {},
-            })
-        )
 
     async def prompt_worker() -> None:
         nonlocal queued_count
@@ -387,8 +346,6 @@ async def _run_pi_tui_async(
             effort_override=effort,
             clear_daily=clear_daily,
             on_event=on_host_event,
-            on_permission=on_permission,
-            on_challenge=on_challenge,
         )
         host = h
         try:
@@ -451,10 +408,6 @@ async def _run_pi_tui_async(
             quit_event.set()
     finally:
         quit_event.set()
-        for _, fut in list(pending_perms.values()):
-            if not fut.done():
-                fut.set_result(None)
-        pending_perms.clear()
         for task in (worker_task, status_task, start_task, proc_wait_task, quit_wait_task):
             if not task.done():
                 task.cancel()

@@ -5,13 +5,16 @@
 Antigravity support covers two seats:
 
 1. **Workers (`contrib/antigravity`)**: The optional Antigravity worker adapter on macOS (`agy -p` inside `srt` sandbox), shaped as the Codex adapter is. Choosing the adapter and its environment is [run providers](run-providers.md)'s; provider settings and set-up suggestions are [desk](desk.md)'s.
-2. **Coordinator (Route 2A ACP Host)**: `hansa/coord_antigravity.py`, `hansa/acp_host`, `hansa/auto_approve`, and vendored `hansa/project_memory` run an `antigravity` provider as the desk's coordinator over `agy acp` using `agentclientprotocol/python-sdk` (Apache-2.0), with a Textual TUI frontend, `notify.py`-compatible inbox bridge, context lifecycle automation (`/compact` and `--clear-daily` with Pre-Compact memory flush), three-tier Auto-Approval (Tier 0 deterministic + Tier 1 cache + Tier 2 two-stage independent LLM classifier defaulting to Zero-Key warm `agy acp`), and isolated `agy acp --process-per-session` pseudo-subagent helpers (`scout`, `reviewer`, `operator`).
+2. **Coordinator (Route 2A ACP Host)**: `hansa/coord_antigravity.py`, `hansa/acp_host`, `hansa/auto_approve`, and vendored `hansa/project_memory` run an `antigravity` provider as the desk's coordinator over `agy acp` using `agentclientprotocol/python-sdk` (Apache-2.0). It has pi-tui, Textual and plain terminal frontends, a `notify.py`-compatible inbox bridge, context lifecycle automation, and isolated `agy acp --process-per-session` helpers (`scout`, `reviewer`, `operator`).
+
+   Auto-approval resolves `PreToolUse` and ACP permission requests with zero blocking prompts. Tier 0's safe Hansa command rules share `up.py`'s allow-list. Tier 1 caches approvals and Tier 2 uses an independent classifier, defaulting to warm `agy acp`. Classifier disablement, unavailability, or HTTP budget exhaustion produces a Tier-0-only fallback. Repeated safety denials produce per-session lockdown and one `hansa ask`. The terminal shows passive notices. `/approval` inspects recent denials, `/approve <id>` authorizes one exact retry for review, and `/autoreview [status|unlock]` reports or resets lockdown. Read-only web status shows the mode, tier counters, and lockdown state.
 
 ## Where to enter
 
 - Worker adapter: `contrib/antigravity/shim/hansa_antigravity_shim.py::main`, `call_kind`, `run_agy`, `agy_argv`, `Events`, `run_check`, `srt_settings`, `classify`, `final_error`; `contrib/antigravity/bin/claude-or-agy`; `hansa/run_providers.py::ANTIGRAVITY_ADAPTER` and `hansa/desk.py::antigravity_suggestion`.
 - Coordinator desk prep & policy: `hansa/coord_antigravity.py::prepare_antigravity_desk`, `split_card_rules`, `load_policy`, `assert_not_cross_account_root`.
 - ACP Host runtime & TUI: `hansa/acp_host/runtime.py::AntigravityCoordinatorHost`, `hansa/acp_host/session_driver.py::ACPProcessDriver`, `hansa/acp_host/inbox_bridge.py::InboxBridge`, `hansa/acp_host/lifecycle.py::ContextLifecycleManager`, `hansa/acp_host/keepalive.py::CacheKeepaliveManager`, `hansa/acp_host/hook_rpc.py::HookRPCServer`, `hansa/acp_host/hook_shim.py`, `hansa/acp_host/ui_bridge.py::UIBridgeServer` & `run_pi_tui` (driving MIT `@earendil-works/pi-tui` in `hansa/acp_host/pi_tui/main.mjs`), `hansa/acp_host/tui.py::launch_tui`.
+- Approval status: `hansa/acp_host/runtime.py::AntigravityCoordinatorHost.status_snapshot`, `hansa/acp_host/tui.py::_handle_slash_command`, `hansa/views.py::antigravity_status`, `hansa/ui.html::buildAntigravityCard`.
 - Pseudo-subagent broker: `hansa/acp_host/helper_broker.py::HelperBroker`, `hansa/acp_host/helper_mcp.py`.
 - Three-tier Auto-Approval: `hansa/auto_approve/policy.py::evaluate_tier0` & `protected_action` (hansa commands: `classify_hansa_command`, the allow-list shared with `hansa/up.py::ALLOWED_WHOLE`; the active conversation's truncated-output read: `active_output_path_ok`), `hansa/auto_approve/evidence.py::build_review_evidence`, `hansa/auto_approve/classifier.py::classify_approval`, `hansa/auto_approve/backends.py`, `hansa/auto_approve/challenges.py::ChallengeRegistry`, `hansa/auto_approve/audit.py::write_audit_record`, `hansa/auto_approve/service.py::AutoApprovalService`, `hansa/auto_approve/eval_harness.py`.
 - Vendored project memory: `hansa/project_memory/project.py`, `store.py`, `trigger.py`, `prompts.py`, `agy_hook.py`, `mcp_server.py`.
@@ -37,4 +40,4 @@ Antigravity support covers two seats:
 
 ## Documentation
 
-[The Antigravity adapter's README](../../contrib/antigravity/README.md), [Antigravity](../antigravity.md).
+[The Antigravity adapter's README](../../contrib/antigravity/README.md), [Antigravity](../antigravity.md), [Antigravity ACP coordinator guide](../antigravity-coordinator.md).

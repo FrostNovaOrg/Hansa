@@ -43,7 +43,6 @@ const cMagenta = sgr("35");
 const cCyan = sgr("36");
 const cGray = sgr("90");
 const cBoldCyan = sgr("1;36");
-const cBoldGreen = sgr("1;32");
 const cBoldYellow = sgr("1;33");
 const cBoldRed = sgr("1;31");
 const cBoldMagenta = sgr("1;35");
@@ -405,15 +404,15 @@ class FooterBar {
     const aa = snap.auto_approve || {};
     const allowN =
       Number(aa.tier0_allow || 0) + Number(aa.tier1_cache_hit || 0) + Number(aa.tier2_allow || 0);
-    const denyN = Number(aa.tier0_deny || 0) + Number(aa.tier2_deny || 0);
-    const askN = Number(aa.tier0_ask || 0) + Number(aa.circuit_breaker_trips || 0);
+    const denyN = Number(aa.tier0_deny || 0) + Number(aa.tier2_deny || 0)
+      + Number(aa.fallback_denials || 0) + Number(aa.lockdown_denials || 0);
     const chN = Array.isArray(snap.challenges) ? snap.challenges.length : 0;
     const helpers = Array.isArray(snap.active_helpers) ? snap.active_helpers : [];
     const stall = snap.stall || {};
 
     const parts2 = [
       cGray(
-        `auto A:${allowN} D:${denyN} Q:${askN}` + (chN > 0 ? ` ch:${chN}` : ""),
+        `auto ${aa.mode || "…"} A:${allowN} D:${denyN}` + (chN > 0 ? ` ch:${chN}` : ""),
       ),
     ];
     const ka = snap.keepalive;
@@ -449,7 +448,7 @@ class FooterBar {
     const left2 = `   ${parts2.join(cGray(" · "))}`;
     const right2 = this.state.ctrlCHint
       ? `${cYellow("再按一次 Ctrl+C 退出")} `
-      : `${cGray("Ctrl+O 工具 · /model · /approval · /quit")} `;
+      : `${cGray("Ctrl+O 工具 · /autoreview · /quit")} `;
 
     const wL2 = visibleWidth(left2);
     const wR2 = visibleWidth(right2);
@@ -465,20 +464,17 @@ class FooterBar {
 }
 
 class FramedOverlay {
-  constructor({ title, subtitle = "", bodyLines = [], list, borderColorFn = cCyan, footerHint = "" }) {
+  constructor({ title, subtitle = "", list, borderColorFn = cCyan, footerHint = "" }) {
     this.title = title;
     this.subtitle = subtitle;
-    this.bodyLines = bodyLines;
     this.list = list;
     this.borderColorFn = borderColorFn;
     this.footerHint = footerHint;
-    this.onKey = null;
   }
   invalidate() {
     this.list?.invalidate();
   }
   handleInput(data) {
-    if (this.onKey && this.onKey(data) === true) return;
     this.list?.handleInput(data);
   }
   render(width) {
@@ -499,14 +495,6 @@ class FramedOverlay {
 
     if (this.subtitle) {
       pushRow(cDim(this.subtitle));
-    }
-    for (const raw of this.bodyLines) {
-      for (const wrapped of wrapTextWithAnsi(raw, inner)) {
-        pushRow(wrapped);
-      }
-    }
-    if (this.bodyLines.length > 0 && this.list) {
-      out.push(b("├" + "─".repeat(w - 2) + "┤"));
     }
     if (this.list) {
       for (const line of this.list.render(inner)) {
@@ -576,10 +564,8 @@ function main() {
   const toolBlocks = new Map();
   const allToolBlocks = [];
 
-  // Overlays & permission queue
+  // Model and effort pickers
   let activeOverlayHandle = null;
-  let activeOverlayKind = "";
-  const permQueue = [];
 
   // Socket connection to Python Host
   let sock = null;
@@ -628,7 +614,16 @@ function main() {
           return items.filter((i) => i.value.toLowerCase().startsWith(low));
         },
       },
-      { name: "approval", description: "查看自动批准状态与待确认挑战" },
+      { name: "approval", description: "查看最近的拒绝和一次性挑战", argumentHint: "[id]" },
+      {
+        name: "autoreview",
+        description: "查看自动批准状态、计数、预算或解除锁定",
+        argumentHint: "[status|unlock [session-id]]",
+        getArgumentCompletions: (prefix) => [
+          { value: "status", label: "status", description: "查看自动批准状态" },
+          { value: "unlock", label: "unlock", description: "解除协调席会话锁定" },
+        ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
+      },
       {
         name: "approve",
         description: "一次性放行指定被拒绝的调用",
@@ -730,7 +725,6 @@ function main() {
     if (activeOverlayHandle) {
       activeOverlayHandle.hide();
       activeOverlayHandle = null;
-      activeOverlayKind = "";
       tui.setFocus(editor);
       tui.requestRender();
     }
@@ -768,7 +762,6 @@ function main() {
       borderColorFn: cCyan,
       footerHint: "↑↓ 选择 · Enter 确认 · Esc 取消",
     });
-    activeOverlayKind = "picker";
     activeOverlayHandle = tui.showOverlay(overlay, {
       anchor: "center",
       width: "65%",
@@ -802,88 +795,11 @@ function main() {
       borderColorFn: cCyan,
       footerHint: "↑↓ 选择 · Enter 确认 · Esc 取消",
     });
-    activeOverlayKind = "picker";
     activeOverlayHandle = tui.showOverlay(overlay, {
       anchor: "center",
       width: "55%",
       minWidth: 38,
       maxHeight: "50%",
-    });
-  }
-
-  function showNextPermissionOverlay() {
-    if (activeOverlayKind === "permission" || permQueue.length === 0) return;
-    if (activeOverlayHandle) closeOverlay();
-    const req = permQueue[0];
-    let argsStr = "";
-    try {
-      argsStr = JSON.stringify(req.args || {}, null, 2);
-    } catch {
-      argsStr = String(req.args || "");
-    }
-    const argLines = argsStr.split("\n").slice(0, 6);
-    if (argsStr.split("\n").length > 6) argLines.push("…");
-    const bodyLines = [
-      `${cBold("角色:")} ${req.role}   ${cBold("工具:")} ${cYellow(req.tool_name)}`,
-      ...(req.title && req.title !== req.tool_name ? [`${cBold("标题:")} ${oneLine(req.title, 120)}`] : []),
-      ...argLines.map((l) => cDim(l)),
-    ];
-
-    const resolvePerm = (allow) => {
-      permQueue.shift();
-      closeOverlay();
-      const allowOpt = (req.options || []).find(
-        (o) => String(o.kind || "").includes("allow") || o.optionId === "allow",
-      );
-      sendJson({
-        type: "permission_response",
-        req_id: req.req_id,
-        allow,
-        option_id: allow ? allowOpt?.optionId || "allow" : "",
-      });
-      transcriptContainer.addChild(
-        new NoticeBlock(
-          allow ? cBoldGreen("[批准]") : cBoldRed("[拒绝]"),
-          `${req.role} · ${req.tool_name}${req.title ? ` (${oneLine(req.title, 80)})` : ""}`,
-          allow ? cGreen : cRed,
-        ),
-      );
-      tui.requestRender();
-      if (permQueue.length > 0) showNextPermissionOverlay();
-    };
-
-    const items = [
-      { value: "allow", label: "允许本次 (y)", description: "仅本次工具调用放行" },
-      { value: "deny", label: "拒绝 (n)", description: "阻止本次调用" },
-    ];
-    const list = new SelectList(items, 2, SELECT_LIST_THEME);
-    list.onSelect = (item) => resolvePerm(item.value === "allow");
-    list.onCancel = () => resolvePerm(false);
-
-    const overlay = new FramedOverlay({
-      title: `需要人工确认 (${permQueue.length} 待处理)`,
-      bodyLines,
-      list,
-      borderColorFn: cYellow,
-      footerHint: "y 允许 · n / Esc 拒绝 · ↑↓ + Enter 选择",
-    });
-    overlay.onKey = (data) => {
-      if (data === "y" || data === "Y" || data === "a" || data === "A") {
-        resolvePerm(true);
-        return true;
-      }
-      if (data === "n" || data === "N" || data === "d" || data === "D") {
-        resolvePerm(false);
-        return true;
-      }
-      return false;
-    };
-    activeOverlayKind = "permission";
-    activeOverlayHandle = tui.showOverlay(overlay, {
-      anchor: "center",
-      width: "75%",
-      minWidth: 50,
-      maxHeight: "70%",
     });
   }
 
@@ -913,8 +829,7 @@ function main() {
 
   // ── Global keyboard shortcuts ────────────────────────────────────────────
   tui.addInputListener((data) => {
-    // Ctrl+O toggles tool call expansion everywhere (except inside permission dialog)
-    if (matchesKey(data, "ctrl+o") && activeOverlayKind !== "permission") {
+    if (matchesKey(data, "ctrl+o")) {
       toggleToolDetails();
       return { consume: true };
     }
@@ -939,17 +854,7 @@ function main() {
     // Smart Ctrl+C: close overlay -> clear non-empty editor -> cancel busy turn -> double-tap quit
     if (matchesKey(data, "ctrl+c")) {
       if (activeOverlayHandle) {
-        if (activeOverlayKind === "permission") {
-          // Let permission overlay treat Ctrl+C as deny
-          const cur = permQueue.shift();
-          closeOverlay();
-          if (cur) {
-            sendJson({ type: "permission_response", req_id: cur.req_id, allow: false });
-          }
-          if (permQueue.length > 0) showNextPermissionOverlay();
-        } else {
-          closeOverlay();
-        }
+        closeOverlay();
         return { consume: true };
       }
       if (editor.getText().length > 0) {
@@ -1010,7 +915,7 @@ function main() {
             cBoldCyan("[help]"),
             [
               "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 展开/折叠工具 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
-              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval · /approve <id> · /compact · /clear · /status · /tools · /cancel · /quit",
+              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve <id> · /autoreview [status|unlock] · /compact · /clear · /status · /tools · /cancel · /quit",
             ].join("\n"),
             cDim,
           ),
@@ -1171,39 +1076,39 @@ function main() {
       return;
     }
 
-    if (t === "auto_approve_decision") {
-      const dec = String(msg.decision || "");
-      if (dec === "deny" || dec === "force_ask") {
-        finalizeMarkdown();
-        transcriptContainer.addChild(
-          new NoticeBlock(
-            dec === "deny" ? cBoldRed("[自动拒绝]") : cBoldYellow("[转人工确认]"),
-            `${msg.tool_name || "tool"} — ${msg.reason || ""}`,
-            dec === "deny" ? cRed : cYellow,
-          ),
-        );
-        tui.requestRender();
-      }
-      return;
-    }
-
-    if (t === "challenge") {
-      const ch = msg.challenge || {};
-      finalizeMarkdown();
-      transcriptContainer.addChild(
-        new NoticeBlock(
-          cBoldYellow("[拒绝挑战]"),
-          `${ch.tool_name || "tool"} (${ch.risk || "risk"})：若确需放行一次，执行 /approve ${ch.tool_call_id || ""}`,
-          cYellow,
-        ),
+    let approvalNotice;
+    if (t === "auto_approve_decision" && msg.decision === "deny") {
+      approvalNotice = new NoticeBlock(
+        cBoldRed("[自动拒绝]"),
+        `${msg.tool_name || "tool"} (${msg.role}) · ${oneLine(msg.reason, 180)} · /approval`,
+        cRed,
       );
-      tui.requestRender();
-      return;
+    } else if (t === "approval_challenge") {
+      const id = msg.tool_call_id;
+      approvalNotice = new NoticeBlock(
+        cBoldYellow("[拒绝挑战]"),
+        `${msg.tool_name} (${msg.risk}) · ID ${id} · /approval ${id} 查看 · /approve ${id} 允许重试一次`,
+        cYellow,
+      );
+    } else if (t === "approval_alert") {
+      approvalNotice = new NoticeBlock(
+        cBoldYellow("[仅限第 0 层]"),
+        `${msg.message} · /autoreview 查看状态 · 需要协助时使用 hansa ask`,
+        cYellow,
+      );
+    } else if (t === "approval_lockdown") {
+      const ids = msg.challenge_ids || [];
+      const challenges = ids.length ? ` · 挑战 ID ${ids.join(", ")}` : "";
+      approvalNotice = new NoticeBlock(
+        cBoldRed("[自动批准已锁定]"),
+        `${msg.role} (${msg.session_id}) · ${msg.reason}${challenges} · 第 0 层继续运行 · /approval · /autoreview · hansa ask`,
+        cRed,
+      );
     }
-
-    if (t === "permission_request") {
-      permQueue.push(msg);
-      showNextPermissionOverlay();
+    if (approvalNotice) {
+      finalizeMarkdown();
+      transcriptContainer.addChild(approvalNotice);
+      tui.requestRender();
       return;
     }
 

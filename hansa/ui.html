@@ -665,6 +665,9 @@ const T = ZH ? {
   antigravityEffort:"模型名用 agy 的 id，例如 gemini-4-neon-high：以级别（-low、-medium、-high、-xhigh）结尾的名称自带思考强度，此时不再传入任务的思考强度。",
   antigravityHomeKept:"hansa 会自动让其他服务商上的工作智能体读不到这个目录，只有这家服务商的 agy 运行才会打开它。",
   coordinatorNoAntigravity:"不可选：协调员的会话是 Claude Code，不能用 Antigravity",
+  autoReviewModes:{autonomous:"自主运行", tier0_only:"仅限第 0 层", lockdown:"已锁定", unknown:"等待状态"},
+  autoReviewTiers:(a, d, cache, a2, d2) => `第 0 层 ${a} 放行 / ${d} 拒绝 · 第 1 层 ${cache} 命中 · 第 2 层 ${a2} 放行 / ${d2} 拒绝`,
+  autoReviewLockdown:(n, denials) => `${n} 个会话已锁定 · 锁定后拒绝 ${denials} 次`,
   effortDefault:"默认", endpoint:"接口地址", loginDir:"登录目录（空＝默认）", key:"密钥", keySet:"已填", keyMissing:"未填",
   saveKey:"保存密钥", clearKey:"清除密钥", keyHint:"在这里输入密钥", check:"Ping", checking:"Ping 中…",
   keyUse:"保存在本机；网页不回显已保存的内容。运行 Hansa 的系统账号及工作智能体或适配器可读取密钥。请求会把密钥发给上方的服务商接口地址。",
@@ -923,6 +926,9 @@ const T = ZH ? {
   antigravityEffort:"Model names are agy's ids, such as gemini-4-neon-high: a name that ends in a level (-low, -medium, -high, -xhigh) carries its effort, and the task's effort is then not passed.",
   antigravityHomeKept:"hansa keeps this folder from workers on other providers by itself: only this provider's agy runs open it.",
   coordinatorNoAntigravity:"not offered: the coordinator's session is Claude Code, not Antigravity",
+  autoReviewModes:{autonomous:"Autonomous", tier0_only:"Tier 0 only", lockdown:"Lockdown", unknown:"Awaiting status"},
+  autoReviewTiers:(a, d, cache, a2, d2) => `Tier 0 ${a} allow / ${d} deny · Tier 1 ${cache} hits · Tier 2 ${a2} allow / ${d2} deny`,
+  autoReviewLockdown:(n, denials) => `${n} locked sessions · ${denials} lockdown denials`,
   effortDefault:"default", endpoint:"Endpoint", loginDir:"Login directory (blank = default)", key:"Key", keySet:"set", keyMissing:"missing",
   saveKey:"Save key", clearKey:"Clear key", keyHint:"Enter a key here", check:"Ping", checking:"pinging…",
   keyUse:"Saved on this machine; the page does not show the saved value. The OS account running hansa and its worker or adapter can read it. Requests send it to the provider endpoint above.",
@@ -2514,10 +2520,14 @@ function buildAntigravityCard(ag) {
   const highCtx = warnTok > 0 && used >= warnTok;
   const stall = agLive.stall || {};
   const aa = agLive.auto_approve || {};
-  const allowN = Number(aa.tier0_allow || 0) + Number(aa.tier1_cache_hit || 0) + Number(aa.tier2_allow || 0);
-  const denyN = Number(aa.tier0_deny || 0) + Number(aa.tier2_deny || 0);
-  const askN = Number(aa.tier0_ask || 0) + Number(aa.circuit_breaker_trips || 0);
-  const chN = Array.isArray(agLive.challenges) ? agLive.challenges.length : 0;
+  const modes = T.autoReviewModes;
+  const mode = Object.hasOwn(modes, aa.mode) ? modes[aa.mode] : modes.unknown;
+  const tierCounts = T.autoReviewTiers(aa.tier0_allow || 0, aa.tier0_deny || 0, aa.tier1_cache_hit || 0,
+    aa.tier2_allow || 0, aa.tier2_deny || 0);
+  const locked = aa.lockdown || {};
+  const reviewNotes = [aa.fallback_reason, ...(locked.count ? [
+    T.autoReviewLockdown(locked.count, aa.lockdown_denials || 0), ...new Set((locked.sessions || []).map(s => s.reason))
+  ] : [])].filter(Boolean);
   const helpers = Array.isArray(agLive.active_helpers) ? agLive.active_helpers : [];
   const title = ZH ? "Antigravity ACP 协调员（只读）" : "Antigravity ACP coordinator (read-only)";
   const ctxText = `${fmt(used)} / ${fmt(size)} (${pct}%)` + (highCtx ? (ZH ? " · 高上下文" : " · HIGH CTX") : "");
@@ -2525,9 +2535,6 @@ function buildAntigravityCard(ag) {
     ? (ZH ? `停滞 ${Math.round(Number(stall.elapsed_sec || 0))}s` : `STALL ${Math.round(Number(stall.elapsed_sec || 0))}s`)
       + (stall.last_upstream_error ? ` · ${stall.last_upstream_error}` : "")
     : (agLive.busy ? (ZH ? "运行中" : "busy") : (ZH ? "空闲" : "idle"));
-  const aaText = (ZH ? `放行:${allowN} 拒绝:${denyN} 询问:${askN}` : `A:${allowN} D:${denyN} Q:${askN}`)
-    + (chN ? (ZH ? ` · 待申诉:${chN}` : ` · ch:${chN}`) : "")
-    + (ag.auto_approve && ag.auto_approve.backend ? ` (${ag.auto_approve.backend})` : "");
   const thoughtLabel = agLive.thought_level || (ZH ? "默认" : "default");
   const idleK = lim.idle_compact_tokens != null ? Math.round(Number(lim.idle_compact_tokens) / 1000) : null;
   const workK = lim.working_compact_tokens != null ? Math.round(Number(lim.working_compact_tokens) / 1000) : null;
@@ -2554,10 +2561,10 @@ function buildAntigravityCard(ag) {
     h("div", {class:"metric-grid"},
       summaryCard(ZH ? "模型" : "Model", `${agLive.model || "?"} (${thoughtLabel})`, agLive.provider || "antigravity", "status"),
       summaryCard(ZH ? "上下文" : "Context", ctxText, limitNote, highCtx ? "error" : "status"),
-      summaryCard(ZH ? "自动批准" : "Auto-approval", aaText,
-        aa.estimated_usd ? money(aa.estimated_usd) : "$0.00", denyN || askN ? "security" : "check"),
+      summaryCard(ZH ? "自动批准" : "Auto-approval", mode, tierCounts, reviewNotes.length ? "security" : "check"),
       summaryCard(ZH ? "运行状态" : "State", stallText, stateSub,
-        stall.stalled ? "error" : "check"))));
+        stall.stalled ? "error" : "check")),
+    reviewNotes.map(note => h("div", {class:"field-note"}, note))));
 }
 async function renderStatus(force) {
   // Status offers Ping and top-ups before Settings is opened. Read the existing settings reply for the rule,

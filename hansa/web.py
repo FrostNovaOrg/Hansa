@@ -650,26 +650,7 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
             if url.path == "/api/status":
                 return self._send(200, views.status(desk), conditional=True)
             if url.path == "/api/antigravity-status":
-                from . import coord_antigravity
-                from .run_processes import alive
-                live = read_json(desk.state_dir / "coordinator-status.json", None)
-                live_ok = False
-                if isinstance(live, dict):
-                    pid = live.get("pid")
-                    upd = live.get("updated_at")
-                    fresh = not isinstance(upd, (int, float)) or (time.time() - float(upd)) <= 120.0
-                    live_ok = isinstance(pid, int) and pid > 0 and alive(pid, "") and fresh
-                pol = coord_antigravity.load_policy(desk)
-                aa = pol.get("auto_approve") if isinstance(pol.get("auto_approve"), dict) else {}
-                return self._send(200, {
-                    "running": live_ok,
-                    "status": live if live_ok else {},
-                    "auto_approve": {
-                        "enabled": bool(aa.get("enabled", True)),
-                        "backend": str(aa.get("backend", "agy_acp")),
-                        "two_stage": bool(aa.get("two_stage", True)),
-                    },
-                })
+                return self._send(200, views.antigravity_status(desk))
             if url.path == "/api/desks":
                 if not self._account_authed(self.headers.get("Authorization", "").encode()):
                     return self._send(200, {"account": False, "desks": []}, conditional=True)

@@ -3,6 +3,7 @@ card and form, its refusals in both languages, the rules every adapter kind shar
 (hansa/page_messages.py) and the model alert (hansa/alert.py). Each is held beside Codex's, which stays as it was."""
 import copy
 import json
+import os
 import re
 import shlex
 import shutil
@@ -19,7 +20,7 @@ import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git 
 git_env.apply()
 
 from hansa import alert, views  # noqa: E402
-from hansa.desk import public_settings, validate  # noqa: E402
+from hansa.desk import public_settings, validate, write_json  # noqa: E402
 from tests.kit import setUpModule, as_home  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
 
@@ -28,6 +29,26 @@ PAGE = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
 # The scenarios below run inside the settings-fix part of DeskCase.PAGE_HARNESS (its find, run, check, change, has,
 # visibleText, given, posted and settingsPostReply), before its last "unknown scenario" branch.
 SCENARIOS = r'''
+    } else if (ask === "settings-fix-antigravity-autoreview") {
+      const reply = given["/api/antigravity-status"];
+      const zh = process.argv[4] === "zh";
+      const card = status => run(`buildAntigravityCard(${JSON.stringify(status)})`);
+      const locked = card(reply);
+      for (const part of zh ? ["已锁定", "第 0 层 12", "第 1 层 4", "第 2 层 3", "拒绝 6 次"]
+                           : ["Lockdown", "Tier 0 12", "Tier 1 4", "Tier 2 3", "6 lockdown denials"]) {
+        check(locked.textContent.includes(part), "auto-review status missing " + part);
+      }
+      check(locked.textContent.includes("Repeated safety denials"), "lockdown reason missing");
+      check(!find(el => ["button", "input"].includes(el.tag), locked), "the status card offers a control");
+      for (const mode of ["autonomous", "tier0_only"]) {
+        const snapshot = {...reply.status, auto_approve:{...reply.status.auto_approve, mode, lockdown:{count:0}}};
+        const next = card({...reply, status:snapshot});
+        check(next.textContent.includes(run(`T.autoReviewModes.${mode}`)), "mode missing: " + mode);
+        check(!next.textContent.includes("Repeated safety denials"), "old lockdown reason after mode change");
+      }
+      check(!card({running:false, status:{}}), "inactive coordinator has a status card");
+      console.log(JSON.stringify({ok:true}));
+      return;
     } else if (ask.startsWith("settings-fix-antigravity-")) {
       const zh = process.argv[4] === "zh";
       run('showSettingsGroup("providers")');
@@ -226,6 +247,18 @@ class AntigravityPageTest(DeskCase):
 
     def test_the_form_fills_the_suggestion_and_saves_only_the_kinds_fields_with_its_help_and_command(self):
         self.page_scenario("antigravity-card")
+
+    def test_read_only_antigravity_card_shows_live_autoreview_status_in_both_languages(self):
+        path = self.desk.state_dir / "coordinator-status.json"
+        self.assertFalse(views.antigravity_status(self.desk)["running"])
+        write_json(path, {"pid": os.getpid(), "updated_at": time.time(), "model": "test-model", "auto_approve": {
+            "mode": "lockdown", "tier0_allow": 12, "tier0_deny": 2, "tier1_cache_hit": 4, "tier2_allow": 3,
+            "tier2_deny": 5, "lockdown_denials": 6,
+            "lockdown": {"count": 1, "sessions": [{"session_id": "test-session", "reason": "Repeated safety denials"}]},
+        }})
+        reply = views.antigravity_status(self.desk)
+        self.assertTrue(reply["running"])
+        self.page_scenario("antigravity-autoreview", **{"/api/antigravity-status": reply})
 
     def test_switching_kinds_sends_none_of_the_other_kinds_fields(self):
         self.page_scenario("antigravity-switch")

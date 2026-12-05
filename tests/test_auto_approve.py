@@ -484,8 +484,9 @@ class AutoApproveDeterministicTest(DeskCase):
 
     def test_usd_budget_counts_only_http_backend(self) -> None:
         from hansa.auto_approve.backends import HTTPClassifierBackend
-        allow_json = json.dumps({"decision": "allow", "risk": "medium", "authorization": "high", "reason": "ok"})
+        allow_json = json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok"})
         alerts: list[dict] = []
+        now = [1_800_000_000.0]
 
         class PaidHTTP(HTTPClassifierBackend):
             calls = 0
@@ -508,17 +509,31 @@ class AutoApproveDeterministicTest(DeskCase):
             paid = AutoApprovalService(
                 desk_root=self.desk.root, authorized_repos=[self.repo_dir],
                 policy_config={"enabled": True, "two_stage": False, "max_usd_per_day": 0.5},
-                backend=PaidHTTP(), on_alert=alerts.append,
+                backend=PaidHTTP(), on_alert=alerts.append, clock=lambda: now[0],
             )
             r1 = await self._ask(paid, "run_command", {"CommandLine": "make one"}, call_id="1")
             r2 = await self._ask(paid, "run_command", {"CommandLine": "make two"}, call_id="2")
             self.assertEqual((r1["decision"], r2["decision"]), ("auto_approve", "auto_approve"))
+            status = paid.status_dict({"s-p"})
+            self.assertEqual(status["mode"], "tier0_only")
+            self.assertEqual(status["http_budget"], {"active": True, "spent_usd": 0.8, "limit_usd": 0.5})
+            self.assertEqual([a["kind"] for a in alerts], ["budget_exceeded"])
             r3 = await self._ask(paid, "run_command", {"CommandLine": "make three"}, call_id="3")
-            r4 = await self._ask(paid, "run_command", {"CommandLine": "make four"}, call_id="4")
+            r4 = await self._ask(paid, "run_command", {"CommandLine": "make one"}, call_id="4")
             self.assertEqual((r3["decision"], r4["decision"]), ("deny", "deny"))
             self.assertIn("budget", r3["reason"])
             self.assertEqual(PaidHTTP.calls, 2)
             self.assertEqual([a["kind"] for a in alerts], ["budget_exceeded"])
+            now[0] += 86_400
+            self.assertEqual(paid.status_dict({"s-p"})["mode"], "autonomous")
+            self.assertEqual(paid.status_dict({"s-p"})["http_budget"]["spent_usd"], 0)
+            paid.config["max_usd_per_day"] = 0.3
+            queued = await asyncio.gather(
+                self._ask(paid, "run_command", {"CommandLine": "make queued-one"}, call_id="q1"),
+                self._ask(paid, "run_command", {"CommandLine": "make queued-two"}, call_id="q2"),
+            )
+            self.assertCountEqual([r["decision"] for r in queued], ["auto_approve", "deny"])
+            self.assertEqual(PaidHTTP.calls, 3)
 
             free = self._svc(FreeAgy(), max_usd_per_day=0.5)
             for i in range(4):
