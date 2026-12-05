@@ -2264,5 +2264,81 @@ for line in sys.stdin:
         self.assertEqual(len(bodies), len(cases))
 
 
+    # ------------------------------------------------------------------ t0052 follow-up (t0049 finding)
+
+    def test_f15_f17_unclosed_quoted_secret_values_are_redacted(self) -> None:
+        from hansa.auto_approve import ChallengeRegistry
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+        from hansa.auto_approve.evidence import redact_secrets_text
+
+        tok = "TOKEN-unclosed-0052"
+        curl_texts = [f'curl -u "{tok} https://example.invalid',
+                      f"curl -u '{tok} https://example.invalid",
+                      f'curl --user="{tok}',
+                      f"curl -u'{tok}"]
+        other_texts = [f'API_TOKEN="{tok} curl https://example.invalid',
+                       f"export DB_PASSWORD='{tok}",
+                       f'deploy --password "{tok} --verbose',
+                       f"deploy --api-key='{tok}"]
+        texts = curl_texts + other_texts
+        for text in texts:
+            out = redact_secrets_text(text)
+            self.assertNotIn(tok, out, text)
+            self.assertIn("<redacted>", out, text)
+        # an unclosed value ends at its line: the next line stays visible to the reviewer
+        out = redact_secrets_text(f'curl -u "{tok}\nls -la reports')
+        self.assertNotIn(tok, out)
+        self.assertIn("ls -la reports", out)
+        # closed quoted values still stop at their closing quote (also across a newline inside the quotes)
+        self.assertEqual(redact_secrets_text(f'curl -u "a {tok}" https://example.invalid --fail'),
+                         "curl -u <redacted> https://example.invalid --fail")
+        self.assertEqual(redact_secrets_text(f"deploy --token 'l1\n{tok}' next"), "deploy --token <redacted> next")
+        # non-auth -u keeps its (unclosed) value
+        self.assertEqual(redact_secrets_text('sort -u "abc'), 'sort -u "abc')
+
+        # public challenge status (the coordinator status file serializes to_public_dict())
+        cases = [{"CommandLine": t} for t in texts]
+        reg = ChallengeRegistry()
+        for n, args in enumerate(cases):
+            ch = reg.register(tool_call_id=f"u{n}", fingerprint=f"fu{n}", session_id="s", role="coordinator",
+                              prefix_revision=0, mode_revision=0, tool_name="run_command", args=args, cwd=".",
+                              reason="denied", risk="high")
+            self.assertNotIn(tok, json.dumps(ch.to_public_dict()), args)
+
+        # HTTP classifier evidence, built the way the service builds it
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        # the option or variable name stays visible to the classifier; only its value is masked
+        markers = ["curl -u", "curl -u", "curl --user=", "curl -u", "API_TOKEN=", "DB_PASSWORD=", "--password",
+                   "--api-key="]
+        for args, marker in zip(cases, markers):
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Fetch the status page")
+            tb.record_tool_start("h1", "run_command", dict(args))
+            evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
+                                             tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
+            self.assertIn(tok, evidence)  # the fixture really carries it before redaction
+            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+                asyncio.run(backend.evaluate("fast", evidence))
+            self.assertNotIn(tok, bodies[-1], args)
+            self.assertIn(marker, bodies[-1], args)
+        self.assertEqual(len(bodies), len(cases))
+
+
 if __name__ == "__main__":
     unittest.main()

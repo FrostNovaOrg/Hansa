@@ -51,15 +51,21 @@ SECRET_KEY_RE = re.compile(
     r"private[_-]?key|access[_-]?key|session[_-]?key|client[_-]?secret|bearer|csrf)",
     re.IGNORECASE,
 )
+# The value of a secret option or assignment: a closed double- or single-quoted string (stopping at its closing
+# quote), an UNCLOSED quoted string (no closing quote anywhere after it: matched up to the end of its line, never
+# across CR/LF), or a bare word. The closed form is tried first, so a properly quoted value still ends at its quote;
+# the unclosed form makes sure a value whose closing quote is missing is still matched (and redacted) rather than
+# skipped.
+_SECRET_VALUE = r"(\"[^\"]*\"|\"[^\"\r\n]*|'[^']*'|'[^'\r\n]*|[^\s'\"&;|]+)"
 # NAME_WITH_TOKEN=value (environment-style assignments, including inside commands).
 _ENV_SECRET_RE = re.compile(
     r"(?i)\b(?!authorization\b)([A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api_?key|apikey|credential|auth)[A-Za-z0-9_]*)"
-    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s'\"&;|]+)"
+    r"(\s*[:=]\s*)" + _SECRET_VALUE
 )
 # --password value / --api-key=value / -p=value style command-line options.
 _FLAG_SECRET_RE = re.compile(
     r"(?i)(--?[A-Za-z0-9-]*(?:token|secret|passw(?:or)?d|api-?key|apikey|credential|auth)[A-Za-z0-9-]*)"
-    r"(=|\s+)(\"[^\"]*\"|'[^']*'|[^\s'\"&;|]+)"
+    r"(=|\s+)" + _SECRET_VALUE
 )
 # scheme://user:password@host
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@'\"]+):([^/\s@'\"]+)@")
@@ -74,8 +80,7 @@ _AUTH_HEADER_RE = re.compile(
 # or a standalone token) and is redacted, except `-u` given to a program whose -u means something else (sort -u,
 # git push -u, diff -u, ...) with a value holding no colon.
 _CLI_AUTH_RE = re.compile(
-    r"(?<![\w-])(-[uU]|--user|--proxy-user|--http-user|--proxy-auth)(=|\s+|(?=[^\s=-]))"
-    r"(\"[^\"]*\"|'[^']*'|[^\s'\"&;|]+)"
+    r"(?<![\w-])(-[uU]|--user|--proxy-user|--http-user|--proxy-auth)(=|\s+|(?=[^\s=-]))" + _SECRET_VALUE
 )
 CLI_AUTH_OPTIONS = frozenset({"-u", "-U", "--user", "--proxy-user", "--http-user", "--proxy-auth"})
 # Programs whose `-u` is not a credential option (its value is kept unless it holds a colon).
