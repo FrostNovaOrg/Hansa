@@ -9,6 +9,10 @@ session_id, role, prefix_revision, mode_revision)` is passively listed in the TU
 If the Principal inspects the exact arguments and explicitly approves once, a single-use
 `OneTimeGrant` is minted and atomically consumed on the exact identical retry (invalidated
 immediately on compaction, clear, session reset, or mode switch).
+
+`DenialChallenge.to_public_dict()` feeds JSON status files and the web/TUI views: its `args` are a
+redacted, size-capped preview (secret-named keys masked, token/password/key-looking values replaced),
+never the raw arguments.
 """
 from __future__ import annotations
 
@@ -16,6 +20,11 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
+
+from .evidence import redact_secrets_text, redact_value
+
+PUBLIC_ARG_STR_MAX = 600
+PUBLIC_ARGS_JSON_MAX = 4000
 
 
 @dataclass
@@ -42,12 +51,27 @@ class DenialChallenge:
             "session_id": self.session_id,
             "role": self.role,
             "tool_name": self.tool_name,
-            "args": self.args,
+            "args": public_args_preview(self.args),
             "cwd": self.cwd,
-            "reason": self.reason,
+            "reason": redact_secrets_text(self.reason),
             "risk": self.risk,
             "created_at": self.created_at,
         }
+
+
+def public_args_preview(args: Any) -> dict[str, Any]:
+    """A redacted, size-capped copy of tool arguments that is safe to show in status files and web views."""
+    import json
+
+    red = redact_value(args if isinstance(args, dict) else {}, max_str=PUBLIC_ARG_STR_MAX)
+    try:
+        size = len(json.dumps(red, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return {"_preview": "[arguments not serializable]"}
+    if size > PUBLIC_ARGS_JSON_MAX:
+        text = json.dumps(red, ensure_ascii=False)
+        return {"_preview": text[: PUBLIC_ARGS_JSON_MAX - 1] + "…", "_truncated": True}
+    return red
 
 
 @dataclass(frozen=True)

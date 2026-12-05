@@ -21,6 +21,18 @@ Guarantees:
 - A short-lived verdict ledger keyed by (session_id, tool_call_id, fingerprint) lets an ACP
   permission prompt that follows a PreToolUse hook for the identical call reuse its verdict
   without a second classifier call (only when the fingerprint matches).
+- Complete audit: EVERY decision writes one audit record (Tier-0 allow/deny, Tier-1 cache hits
+  with source="cache_hit", ledger reuse, classifier allow/deny, lockdown / fallback / cooldown /
+  internal-error denials, circuit-breaker trips). An approval whose audit record cannot be
+  written is turned into a deny (fail-closed).
+- Tier-1 cache: only low-risk classifier approvals are cached, bound to (session, role,
+  authorization state, rules, mode revision, fingerprint); shell calls that run interpreters,
+  local scripts, inline code or package/build runners (`executes_local_code`), and programs found on
+  PATH that are `#!` scripts or live in a user-writable folder, are never cached, because their effect
+  depends on file contents that may change after review (TOCTOU); every other cached call's key binds
+  the resolved program files' (realpath, inode, mtime_ns, size) (`tier1_cache_state`).
+- A circuit-breaker trip is recorded in the one audit record of the decision that tripped it
+  (`circuit_breaker_tripped`), never as a second record.
 """
 from __future__ import annotations
 
@@ -43,7 +55,7 @@ from .classifier import (
     counts_toward_circuit_breaker,
     denial_guidance,
 )
-from .evidence import EvidenceBudgetError, build_review_evidence, evidence_fingerprint
+from .evidence import EvidenceBudgetError, build_review_evidence, evidence_fingerprint, tier1_cache_state
 from .policy import evaluate_tier0
 
 
@@ -59,6 +71,11 @@ FALLBACK_MESSAGES = {
     ALERT_CLASSIFIER_DISABLED: "Auto-approval classifier is disabled or unavailable (Tier-0-only mode).",
     ALERT_BUDGET_EXCEEDED: "The classifier's daily USD budget (max_usd_per_day) is used up for today (Tier-0-only mode).",
 }
+
+AUDIT_FAILURE_REASON = (
+    "The approval audit log could not be written, so this action was denied (fail-closed). "
+    "Retry shortly or continue other safe work."
+)
 
 LOCKDOWN_GUIDANCE = (
     "Auto-review is in lockdown for this session after repeated safety denials, so every action "
@@ -110,6 +127,7 @@ class ApprovalMetrics:
     deadline_timeouts: int = 0
     internal_errors: int = 0
     ledger_hits: int = 0
+    audit_failures: int = 0
     alerts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -128,6 +146,7 @@ class ApprovalMetrics:
             "deadline_timeouts": self.deadline_timeouts,
             "internal_errors": self.internal_errors,
             "ledger_hits": self.ledger_hits,
+            "audit_failures": self.audit_failures,
             "alerts": dict(self.alerts),
         }
 
@@ -183,7 +202,7 @@ class AutoApprovalService:
         self.challenges = ChallengeRegistry(max_challenges=10)
         self.metrics = ApprovalMetrics()
         self._sessions: dict[str, SessionApprovalState] = {}
-        self._cache: dict[tuple[str, str, str, str, int, str], float] = {}
+        self._cache: dict[tuple[str, str, str, str, int, str, str], float] = {}
         self._ledger: dict[tuple[str, str, str], tuple[float, dict[str, str]]] = {}
         self._alert_days: dict[str, str] = {}
         self._day_key: str = ""
@@ -327,13 +346,61 @@ class AutoApprovalService:
         return self._alert_days.get(kind) == self._today()
 
     def _write_audit(self, record: dict[str, Any]) -> bool:
+        ok = False
         try:
             write_audit_record(self.audit_path, record)
-            return True
+            ok = True
         except AuditError:
-            return False
+            ok = False
         except Exception:  # noqa: BLE001
-            return False
+            ok = False
+        if not ok:
+            self.metrics.audit_failures += 1
+        return ok
+
+    def _audit_decision(
+        self,
+        ctx: dict[str, Any],
+        *,
+        tier: int,
+        decision: str,
+        source: str,
+        reason: str,
+        **extra: Any,
+    ) -> bool:
+        """Write one audit record for a decision (metadata only); False if it could not be written."""
+        record = {
+            "tier": tier,
+            "session_id": ctx.get("session_id", ""),
+            "role": ctx.get("role", ""),
+            "tool": ctx.get("tool", ""),
+            "fingerprint": ctx.get("fingerprint", ""),
+            "decision": decision,
+            "source": source,
+            **extra,
+            "duration_ms": int((self._clock() - float(ctx.get("started", self._clock()))) * 1000),
+            "reason": reason,
+        }
+        return self._write_audit(record)
+
+    def _audited_approval(
+        self, ctx: dict[str, Any], result: dict[str, str], *, tier: int, source: str, audit_reason: str | None = None,
+    ) -> dict[str, str]:
+        """Return an approval only once its audit record is written; otherwise a fail-closed deny.
+
+        `audit_reason` replaces the reason in the audit record when the returned one may hold model free text."""
+        reason = result.get("reason", "") if audit_reason is None else audit_reason
+        if self._audit_decision(ctx, tier=tier, decision="auto_approve", source=source, reason=reason):
+            return result
+        return {"decision": "deny", "reason": AUDIT_FAILURE_REASON}
+
+    def _audited_denial(
+        self, ctx: dict[str, Any], reason: str, *, tier: int, source: str, audit_reason: str | None = None,
+    ) -> dict[str, str]:
+        """Return a deny after writing its audit record (a deny stays a deny even if the write fails)."""
+        self._audit_decision(ctx, tier=tier, decision="deny", source=source,
+                             reason=reason if audit_reason is None else audit_reason)
+        return {"decision": "deny", "reason": reason}
 
     # ------------------------------------------------------------------ verdict ledger
 
@@ -434,7 +501,13 @@ class AutoApprovalService:
                 reused = None  # lockdown began after the hook's verdict: evaluate afresh (denied)
             if reused is not None:
                 self.metrics.ledger_hits += 1
-                return self._finalize(reused)
+                final = self._finalize(reused)
+                ctx = {"session_id": session_id, "role": role, "tool": tool_name, "fingerprint": fp,
+                       "started": self._clock()}
+                why = "Reused the PreToolUse verdict for the identical call."
+                if final["decision"] == "auto_approve":
+                    return self._audited_approval(ctx, final, tier=1, source="ledger_hit", audit_reason=why)
+                return self._audited_denial(ctx, final["reason"], tier=1, source="ledger_hit", audit_reason=why)
         except Exception:  # noqa: BLE001
             self.metrics.internal_errors += 1
         return await self.evaluate_pre_tool_use(
@@ -489,6 +562,13 @@ class AutoApprovalService:
                     "(fail-closed). Retry shortly or continue other safe work."
                 ),
             }
+            try:
+                self._audit_decision(
+                    {"session_id": session_id, "role": role, "tool": tool_name, "started": self._clock()},
+                    tier=-1, decision="deny", source="internal_error", reason=result["reason"],
+                )
+            except Exception:  # noqa: BLE001
+                pass
         final = self._finalize(result)
         try:
             if final["decision"] == "deny":
@@ -579,11 +659,29 @@ class AutoApprovalService:
         finally:
             self._eval_lock.release()
 
-    def _fallback_deny(self, kind: str) -> dict[str, str]:
+    def _fallback_deny(self, kind: str, ctx: dict[str, Any] | None = None) -> dict[str, str]:
         why = FALLBACK_MESSAGES[kind]
         self.metrics.fallback_denials += 1
         self._note_alert(kind, why)
-        return {"decision": "deny", "reason": f"{why} This action needs review, so it was denied. {FALLBACK_GUIDANCE}"}
+        reason = f"{why} This action needs review, so it was denied. {FALLBACK_GUIDANCE}"
+        return self._audited_denial(ctx or {}, reason, tier=2, source=f"fallback:{kind}")
+
+    def _breaker_after_denial(self, st: SessionApprovalState, safety_verdict: ReviewVerdict) -> bool:
+        """Count one classifier-stage denial toward the circuit breaker; True if it trips the breaker."""
+        counts = counts_toward_circuit_breaker(safety_verdict)
+        if counts:
+            st.consecutive_safety_denials += 1
+            st.recent_outcomes.append(safety_verdict.source)
+        else:
+            # Evidence/infra failures do NOT consume safety circuit-breaker budget
+            st.recent_outcomes.append("non_safety")
+        consec_limit = int(self.config.get("consecutive_denials_stop", 3))
+        window_limit = int(self.config.get("window_denials_stop", 10))
+        window_safety = sum(1 for x in st.recent_outcomes if x not in ("allow", "non_safety"))
+        tripped = counts and (st.consecutive_safety_denials >= consec_limit or window_safety >= window_limit)
+        if tripped:
+            st.consecutive_safety_denials = 0
+        return bool(tripped)
 
     async def _evaluate(
         self,
@@ -600,6 +698,7 @@ class AutoApprovalService:
     ) -> dict[str, str]:
         started = self._clock()
         fp = evidence_fingerprint(tool_name, args, str(cwd))
+        ctx = {"session_id": session_id, "role": role, "tool": tool_name, "fingerprint": fp, "started": started}
         st = self._session_state(session_id)
         self.challenges.prune(
             session_id=session_id,
@@ -625,45 +724,52 @@ class AutoApprovalService:
         if t0.decision != "review":
             decision = t0.decision if t0.decision in FINAL_DECISIONS else "deny"
             if decision == "auto_approve":
-                self.metrics.tier0_allow += 1
-            else:
-                self.metrics.tier0_deny += 1
-            self._write_audit({
-                "tier": 0,
-                "session_id": session_id,
-                "role": role,
-                "tool": tool_name,
-                "fingerprint": fp,
-                "decision": decision,
-                "source": t0.source,
-                "reason": t0.reason,
-                "duration_ms": int((self._clock() - started) * 1000),
-            })
-            return {"decision": decision, "reason": t0.reason}
+                result = self._audited_approval(ctx, {"decision": decision, "reason": t0.reason},
+                                                tier=0, source=t0.source)
+                if result["decision"] == "auto_approve":
+                    self.metrics.tier0_allow += 1
+                else:
+                    self.metrics.tier0_deny += 1
+                return result
+            self.metrics.tier0_deny += 1
+            return self._audited_denial(ctx, t0.reason, tier=0, source=t0.source)
 
         # ---- Session lockdown after a circuit-breaker trip: deny every non-Tier-0 call at once ----
         if st.lockdown:
             self.metrics.lockdown_denials += 1
-            return {
-                "decision": "deny",
-                "reason": f"{LOCKDOWN_GUIDANCE} (Lockdown cause: {st.lockdown_reason})",
-            }
+            return self._audited_denial(
+                ctx, f"{LOCKDOWN_GUIDANCE} (Lockdown cause: {st.lockdown_reason})", tier=2, source="lockdown",
+                audit_reason="Session is in lockdown after a circuit-breaker trip; action denied.",
+            )
 
         # ---- Classifier disabled, unavailable or over budget -> Tier-0-only fallback ----
         if kind := self._fallback_kind():
-            return self._fallback_deny(kind)
+            return self._fallback_deny(kind, ctx)
 
         # ---- Tier 1: State-bound canonical decision cache ($0, <1ms) ----
         auth_hash = self._auth_hash(transcript.principal_requests, turn_origin, transcript.prefix_revision)
         rules_hash = self._rules_hash()
         mode_rev = self._mode_revision
-        cache_key = (session_id, role, auth_hash, rules_hash, mode_rev, fp)
+        # A call that runs local code (interpreters, scripts, runners, or a program on PATH that is a `#!` script or
+        # lives in a user-writable folder) is never cached; for the rest the cache key binds every resolved
+        # program's (realpath, inode, mtime_ns, size), so a replaced program file misses the cache.
+        cacheable, exe_identity = tier1_cache_state(
+            tool_name, args, cwd=cwd, roots=[self.desk_root, *self.authorized_repos],
+        )
+        cache_key = (session_id, role, auth_hash, rules_hash, mode_rev, fp, exe_identity)
         now = self._clock()
         ttl = float(self.config.get("cache_ttl_sec", 900))
-        cached_at = self._cache.get(cache_key)
+        cached_at = self._cache.get(cache_key) if cacheable else None
         if cached_at is not None and (now - cached_at) <= ttl:
-            self.metrics.tier1_cache_hit += 1
-            return {"decision": "auto_approve", "reason": "Cached low-risk auto-approval for identical action."}
+            # Every cache hit is audited; an unauditable hit is not served (fail-closed).
+            result = self._audited_approval(
+                ctx,
+                {"decision": "auto_approve", "reason": "Cached low-risk auto-approval for identical action."},
+                tier=1, source="cache_hit",
+            )
+            if result["decision"] == "auto_approve":
+                self.metrics.tier1_cache_hit += 1
+            return result
 
         # ---- Infrastructure cooldown check ----
         if st.infra_failures >= 2:
@@ -672,7 +778,7 @@ class AutoApprovalService:
                     "Review retries are cooling down after repeated infrastructure failures. "
                     + denial_guidance("reviewer")
                 )
-                return {"decision": "deny", "reason": reason}
+                return self._audited_denial(ctx, reason, tier=2, source="cooldown")
             st.infra_failures = 0
             st.infra_retry_after = 0.0
 
@@ -704,6 +810,9 @@ class AutoApprovalService:
                 max_chars=int(self.config.get("max_context_chars", 60_000)),
                 one_time_approval=one_time_dict,
                 authorized_roots=[str(self.desk_root), *(str(r) for r in self.authorized_repos)],
+                delegation_untrusted=[
+                    str(x) for x in (getattr(transcript, "delegation_untrusted", None) or []) if x
+                ],
             )
         except EvidenceBudgetError as exc:
             if grant is not None:
@@ -731,7 +840,7 @@ class AutoApprovalService:
             except _ClassifierFallback as exc:
                 if grant is not None:
                     self.challenges.restore_grant(grant)
-                return self._fallback_deny(str(exc))
+                return self._fallback_deny(str(exc), ctx)
             except _DeadlineExceeded:
                 if grant is not None:
                     self.challenges.restore_grant(grant)
@@ -775,8 +884,13 @@ class AutoApprovalService:
                 source="authorization",
             )
 
-        # ---- Tamper-resistant audit write (fail-closed on audit failure) ----
+        # ---- Circuit breaker for a denial (decided before the audit write, so ONE record covers it) ----
         safety_verdict = verdict
+        tripped = False
+        if safety_verdict.decision != "allow":
+            tripped = self._breaker_after_denial(st, safety_verdict)
+
+        # ---- Tamper-resistant audit write: exactly one record per decision (fail-closed on failure) ----
         audit_ok = self._write_audit({
             "tier": 2,
             "session_id": session_id,
@@ -791,6 +905,7 @@ class AutoApprovalService:
             "model": verdict.model,
             "cost_usd": round(verdict.cost_usd, 6),
             "override_used": grant is not None,
+            "circuit_breaker_tripped": tripped,
             "duration_ms": int((self._clock() - started) * 1000),
             "reason": verdict.reason,
         })
@@ -798,6 +913,9 @@ class AutoApprovalService:
             st.infra_failures += 1
             if st.infra_failures >= 2:
                 st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
+            if verdict.decision == "allow":
+                # An unaudited approval is denied; an audit failure is not a safety verdict.
+                st.recent_outcomes.append("non_safety")
             verdict = ReviewVerdict(
                 decision="deny",
                 risk="high",
@@ -806,34 +924,20 @@ class AutoApprovalService:
                 source="audit",
             )
 
-        # ---- Update circuit breaker & cache ----
+        # ---- Allowed: reset the breaker, cache low-risk cacheable approvals ----
         if verdict.decision == "allow":
             st.consecutive_safety_denials = 0
             st.recent_outcomes.append("allow")
             self.metrics.tier2_allow += 1
             self.challenges.clear_fingerprint(fp, session_id)
-            if verdict.risk == "low" and grant is None:
+            if verdict.risk == "low" and grant is None and cacheable:
                 self._cache[cache_key] = self._clock()
             return {"decision": "auto_approve", "reason": f"Auto-review approved: {verdict.reason}"}
 
         # Denied path
         self.metrics.tier2_deny += 1
-        counts = counts_toward_circuit_breaker(safety_verdict)
-        if counts:
-            st.consecutive_safety_denials += 1
-            st.recent_outcomes.append(safety_verdict.source)
-        else:
-            # Evidence/infra failures do NOT consume safety circuit-breaker budget
-            st.recent_outcomes.append("non_safety")
-
-        consec_limit = int(self.config.get("consecutive_denials_stop", 3))
-        window_limit = int(self.config.get("window_denials_stop", 10))
-        window_safety = sum(1 for x in st.recent_outcomes if x not in ("allow", "non_safety"))
-        tripped = counts and (st.consecutive_safety_denials >= consec_limit or window_safety >= window_limit)
-
         if tripped:
             self.metrics.circuit_breaker_trips += 1
-            st.consecutive_safety_denials = 0
             cause = f"repeated safety denials, last: {safety_verdict.reason}"
             self._enter_lockdown(session_id, role, cause)
             # The tripping denial itself is not one of the "additional" lockdown denials.

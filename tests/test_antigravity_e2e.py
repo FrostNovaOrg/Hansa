@@ -203,17 +203,104 @@ class AntigravityE2ETest(DeskCase):
         self.assertEqual(plan["provider"], "ag")
         self.assertEqual(plan["model"], "gemini-4-neon")
 
-    def test_agy_acp_classifier_backend_evicts_on_timeout_and_rotates_on_context(self) -> None:
+    def test_agy_acp_classifier_backend_evicts_on_timeout_and_rotates_sessions_and_processes(self) -> None:
         from hansa.auto_approve.backends import AgyACPClassifierBackend
 
         mock_cls = self.tmp / "mock_cls_acp.py"
         counter_file = self.tmp / "cls_starts.txt"
+        closed_file = self.tmp / "cls_closed.txt"
         mock_cls.write_text(
             f"""
-import json, pathlib, sys
+import json, pathlib, sys, time
 cf = pathlib.Path({str(counter_file)!r})
 n = int(cf.read_text().strip()) + 1 if cf.exists() else 1
 cf.write_text(str(n))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+sess = 0
+closed = pathlib.Path({str(closed_file)!r})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "ClsMock", "version": "1"}}}}}})
+    elif method == "session/new":
+        sess += 1
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": f"cls-{{n}}-{{sess}}", "configOptions": []}}}})
+    elif method == "session/prompt":
+        txt = msg["params"]["prompt"][0]["text"]
+        if n == 1:
+            time.sleep(5.0)
+        used = 1000
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": f"cls-{{n}}-{{sess}}", "update": {{"sessionUpdate": "usage_update", "used": used, "size": 1048576}}
+        }}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": f"cls-{{n}}-{{sess}}", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": json.dumps({{"decision": "allow", "risk": "low", "authorization": "high", "reason": f"proc-{{n}}-s{{sess}}"}})}}}}
+        }}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+    elif method == "session/close":
+        with closed.open("a") as fh:
+            fh.write(str(msg["params"].get("sessionId")) + "\\n")
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    else:
+        send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32601, "message": method}}}})
+""",
+            encoding="utf-8",
+        )
+
+        async def run() -> None:
+            backend = AgyACPClassifierBackend(
+                agy_bin="unused",
+                cwd=self.tmp,
+                env=dict(os.environ),
+                max_calls_per_process=2,
+                max_context_tokens=120_000,
+                command_override=[sys.executable, str(mock_cls)],
+            )
+            self.assertEqual(backend.max_reviews_per_session, 1)  # F-11: stateless by default
+            try:
+                # Call 1 times out -> wedged proc #1 MUST be evicted & closed
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(backend.evaluate("fast", "{}"), timeout=0.35)
+                self.assertNotIn("fast", backend._drivers)
+
+                # Call 2 spawns fresh proc #2 and succeeds in its first session
+                raw2, _, _ = await backend.evaluate("fast", "{}")
+                self.assertIn("proc-2-s1", raw2)
+
+                # Call 3: same warm process, but the previous review's session is closed and a FRESH one opened
+                raw3, _, _ = await backend.evaluate("fast", "{}")
+                self.assertIn("proc-2-s2", raw3)
+                self.assertIn("cls-2-1", closed_file.read_text().split())
+
+                # Call 4: proc #2 reached max_calls_per_process -> a new process
+                raw4, _, _ = await backend.evaluate("fast", "{}")
+                self.assertIn("proc-3-s1", raw4)
+            finally:
+                await backend.close()
+
+        asyncio.run(run())
+
+    def test_f11_session_reuse_cap_and_context_cap_rotate_sessions(self) -> None:
+        mock_cls = self.tmp / "mock_ctx_acp.py"
+        used_file = self.tmp / "ctx_used.txt"
+        used_file.write_text("1000", encoding="utf-8")
+        mock_cls.write_text(
+            f"""
+import json, pathlib, sys
+used_file = pathlib.Path({str(used_file)!r})
+sess = 0
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
@@ -229,19 +316,18 @@ for line in sys.stdin:
     if req_id is None:
         continue
     if method == "initialize":
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "ClsMock", "version": "1"}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentInfo": {{"name": "Ctx", "version": "1"}}}}}})
     elif method == "session/new":
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": f"cls-{{n}}", "configOptions": []}}}})
+        sess += 1
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": f"ctx-{{sess}}", "configOptions": []}}}})
     elif method == "session/prompt":
-        if n == 1:
-            continue
-        used = 150000 if n == 2 else 1000
-        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
-            "sessionId": f"cls-{{n}}", "update": {{"sessionUpdate": "usage_update", "used": used, "size": 1048576}}
-        }}}})
-        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
-            "sessionId": f"cls-{{n}}", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": json.dumps({{"decision": "allow", "risk": "low", "authorization": "high", "reason": f"proc-{{n}}"}})}}}}
-        }}}})
+        sid = msg["params"].get("sessionId")
+        used = int(used_file.read_text())
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid,
+              "update": {{"sessionUpdate": "usage_update", "used": used, "size": 1048576}}}}}})
+        text = json.dumps({{"decision": "allow", "risk": "low", "authorization": "high", "reason": f"s{{sess}}"}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid,
+              "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": text}}}}}}}})
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
     elif method == "session/close":
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
@@ -250,29 +336,26 @@ for line in sys.stdin:
 """,
             encoding="utf-8",
         )
+        from hansa.auto_approve.backends import AgyACPClassifierBackend
 
         async def run() -> None:
             backend = AgyACPClassifierBackend(
-                agy_bin="unused",
-                cwd=self.tmp,
-                env=dict(os.environ),
-                max_calls_per_session=8,
-                max_context_tokens=120_000,
+                agy_bin="unused", cwd=self.tmp, env=dict(os.environ), max_reviews_per_session=3,
+                max_calls_per_process=50, max_context_tokens=120_000,
                 command_override=[sys.executable, str(mock_cls)],
             )
             try:
-                # Call 1 times out -> wedged proc #1 MUST be evicted & closed
-                with self.assertRaises(asyncio.TimeoutError):
-                    await asyncio.wait_for(backend.evaluate("fast", "{}"), timeout=5)
-                self.assertNotIn("fast", backend._drivers)
-
-                # Call 2 spawns fresh proc #2 and succeeds; proc #2 reports 150k context (>= 120k cap)
-                raw2, _, _ = await backend.evaluate("fast", "{}")
-                self.assertIn("proc-2", raw2)
-
-                # Call 3 rotates to proc #3 because proc #2 exceeded max_context_tokens
-                raw3, _, _ = await backend.evaluate("fast", "{}")
-                self.assertIn("proc-3", raw3)
+                seen = []
+                for _ in range(4):  # 3 reviews per session, then a fresh one
+                    raw, _, _ = await backend.evaluate("fast", "{}")
+                    seen.append(json.loads(raw)["reason"])
+                self.assertEqual(seen, ["s1", "s1", "s1", "s2"])
+                used_file.write_text("150000", encoding="utf-8")  # session 2 crosses the context cap
+                raw, _, _ = await backend.evaluate("fast", "{}")
+                self.assertEqual(json.loads(raw)["reason"], "s2")
+                used_file.write_text("1000", encoding="utf-8")
+                raw, _, _ = await backend.evaluate("fast", "{}")
+                self.assertEqual(json.loads(raw)["reason"], "s3")  # rotated because of the context cap
             finally:
                 await backend.close()
 

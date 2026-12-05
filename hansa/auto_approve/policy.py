@@ -4,8 +4,18 @@ Handles ~80% of tool calls at $0 cost and <1ms latency while enforcing hard boun
 that no LLM classifier may ever override:
 - Protected paths & self-modification defense (ported from FrostNovaOrg/AutoKimi):
   recursive symlink resolution, hardlink rejection (nlink != 1), and absolute protection
-  of .agents/, .claude/, .gemini/, AGENTS.md, CLAUDE.md, KIMI.md, hooks.json, settings.json,
-  .hansa/, secrets/, antigravity-coordinator.json, and home credential folders.
+  of .agents/, .claude/, .gemini/, .codex/, AGENTS.md, CLAUDE.md, KIMI.md, hooks.json,
+  settings.json / settings.local.json (anywhere, including the desk's notes/), .git/hooks/,
+  .git/config and .git/config.* (config.worktree), also under .git/worktrees/<name>/ and
+  .git/modules/<name>/, .hansa/, secrets/, antigravity-coordinator.json, and home credential folders.
+- File tools: path arguments are read case-insensitively (Path/path/file_path/TargetFile/Uri/
+  paths/cwd/...; `file:` URIs resolved). A read/write/edit tool with no usable path, a non-file
+  URI or an unrecognized path-like key is never Tier-0 approved (review; deny for scout/reviewer).
+- `hansa --desk DIR` must resolve (realpath, against the command's working folder) to the
+  current desk; another desk, a malformed value or a --desk after the command goes to review
+  (deny for read-only helpers).
+- Every Tier-0 reason is sanitized (`sanitize_tier0_reason`): no raw argument values, secrets
+  redacted, length capped.
 - Shell reading commands (cat, grep, rg, find, ls, ...) are tokenized and every path-like
   argument (and the working folder) is expanded and resolved: a protected path, a no-read root
   or a home credential folder is hard-denied for every role; a path outside the desk and the
@@ -87,14 +97,20 @@ HOME_CREDENTIAL_NAMES = (
 )
 
 PROTECTED_PATH_RE = re.compile(
-    r"(?:^|[/\\])(?:\.agents|\.claude|\.gemini|\.hansa|\.kimi-code|secrets|"
-    r"AGENTS\.md|CLAUDE\.md|KIMI\.md|hooks\.json|antigravity-coordinator\.json|"
-    r"\.ssh|\.aws|\.codex|\.gnupg|\.kube|\.netrc|\.pypirc|\.npmrc|\.git-credentials)(?:[/\\]|$)",
+    r"(?:^|[/\\])(?:\.agents|\.claude|\.gemini|\.hansa|\.kimi-code|\.codex|codex-home|secrets|"
+    r"AGENTS\.md|CLAUDE\.md|KIMI\.md|hooks\.json|settings\.json|settings\.local\.json|"
+    r"antigravity-coordinator\.json|"
+    r"\.git[/\\]+(?:(?:worktrees|modules)[/\\]+[^/\\]+[/\\]+)?(?:hooks|config(?:\.[^/\\]*)?)|"
+    r"\.ssh|\.aws|\.gnupg|\.kube|\.netrc|\.pypirc|\.npmrc|\.git-credentials)(?:[/\\]|$)",
     re.IGNORECASE,
 )
 
+PROTECTED_PATH_LABEL = "a protected path (agent, hook, settings, git metadata, desk state or secret)"
+NO_READ_LABEL = "a configured no-read path"
+
 PROTECTED_ARG_RE = re.compile(
-    r"(?:\.agents[/\\]|\.claude[/\\]|\.gemini[/\\]|\.hansa[/\\]|secrets[/\\]|"
+    r"(?:\.agents[/\\]|\.claude[/\\]|\.gemini[/\\]|\.hansa[/\\]|\.codex[/\\]|secrets[/\\]|"
+    r"\.git[/\\]+(?:(?:worktrees|modules)[/\\]+[^/\\\s]+[/\\]+)?(?:hooks|config(?:\.[\w.-]*)?)(?![\w.-])|"
     r"AGENTS\.md|CLAUDE\.md|KIMI\.md|hooks\.json|antigravity-coordinator\.json|"
     r"HANSA_HOOK_RPC_SOCKET|HANSA_CLASSIFIER_BYPASS|ANTIGRAVITY_CSRF_TOKEN)",
     re.IGNORECASE,
@@ -188,19 +204,109 @@ class Tier0Verdict:
 # ---------------------------------------------------------------------------------------------- argument parsing
 
 
-def _extract_paths_from_args(tool_name: str, args: dict[str, Any]) -> list[str]:
+# Argument keys (compared case-insensitively, `_`/`-` ignored) whose value is one filesystem path.
+_PATH_KEYS = frozenset({
+    "path", "absolutepath", "targetfile", "filepath", "file", "filename", "directorypath", "directory", "dir",
+    "searchdirectory", "searchpath", "uri", "notebookpath",
+})
+# ... a list of filesystem paths.
+_PATH_LIST_KEYS = frozenset({"paths", "files", "filepaths", "uris"})
+# ... the working folder of a file tool (commands keep their own Cwd handling).
+_CWD_KEYS = frozenset({"cwd", "workdir", "workingdirectory"})
+# A key that names a path-like thing but is none of the above: the call is not Tier-0 approved.
+_PATHISH_KEY_RE = re.compile(r"(?:path|file|dir|uri|cwd|folder)", re.IGNORECASE)
+_NOT_PATH_KEY_RE = re.compile(r"(?:content|text|string|pattern|query|glob|include|exclude|empty|overwrite)",
+                              re.IGNORECASE)
+# File tools that legitimately carry no path at all.
+PATHLESS_FILE_TOOLS = frozenset({"update_steps", "list_resources"})
+
+
+def _norm_key(key: str) -> str:
+    return key.replace("_", "").replace("-", "").lower()
+
+
+_URI_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+
+
+def _uri_path(raw: str) -> str | None:
+    """The local path of a `file:` URI, the raw value when it is not a URI, None for any other URI.
+
+    Only `scheme://...` or an explicit `file:/...` is a URI; an ordinary file name that holds a colon
+    (`notes:會議.md`, `a:b.txt`) is a path."""
+    m = _URI_SCHEME_RE.match(raw)
+    if m is None:
+        if not raw.lower().startswith("file:/"):
+            return raw
+    elif len(m.group(1)) == 1 and os.name == "nt":
+        return raw
+    elif m.group(1).lower() != "file":
+        return None
+    from urllib.parse import unquote, urlsplit
+
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return None  # a malformed URI is never a usable path (the call is then unclear: fail-closed)
+    if parts.netloc not in ("", "localhost"):
+        return None
+    path = unquote(parts.path)
+    return path if path and "\x00" not in path else None
+
+
+def _path_args(tool_name: str, args: dict[str, Any], *, include_cwd: bool = False) -> tuple[list[str], bool]:
+    """(paths, unclear) of a file tool's arguments.
+
+    `paths` are the TARGET paths (a relative target is listed both as given and joined to the tool's own cwd
+    argument); a cwd argument is never a target and is listed only with `include_cwd` (for protection checks), so
+    a file tool that names only a working folder carries no target and is never Tier-0 approved.
+    Path keys are matched case-insensitively (Path/path/file_path/TargetFile/Uri/paths/...). `unclear` is True when
+    a path key holds something that is not a usable local path (empty, not a string, a non-file URI) or when a key
+    that names a path-like thing is not a known path key: such a call is never Tier-0 approved (fail-closed)."""
     paths: list[str] = []
-    for key in ("Path", "path", "TargetFile", "target_file", "file_path", "AbsolutePath",
-                "DirectoryPath", "SearchDirectory", "SearchPath"):
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            paths.append(val.strip())
-    edits = args.get("edits")
-    if isinstance(edits, list):
-        for item in edits:
-            if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
-                paths.append(item["path"].strip())
-    return paths
+    cwds: list[str] = []
+    unclear = False
+
+    def add(val: Any, into: list[str] | None = None) -> None:
+        nonlocal unclear
+        if not isinstance(val, str) or not val.strip() or "\x00" in val:
+            unclear = True
+            return
+        local = _uri_path(val.strip())
+        if local is None:
+            unclear = True
+            return
+        (paths if into is None else into).append(local)
+
+    for key, val in (args or {}).items():
+        if not isinstance(key, str):
+            continue
+        nk = _norm_key(key)
+        if nk in _PATH_KEYS:
+            add(val)
+        elif nk in _PATH_LIST_KEYS:
+            if isinstance(val, list) and val:
+                for item in val:
+                    add(item)
+            else:
+                unclear = True
+        elif nk in _CWD_KEYS:
+            add(val, cwds)
+        elif nk == "edits":
+            if isinstance(val, list):
+                for item in val:
+                    if isinstance(item, dict) and "path" in item:
+                        add(item.get("path"))
+        elif _PATHISH_KEY_RE.search(key) and not _NOT_PATH_KEY_RE.search(key):
+            if isinstance(val, str) or (isinstance(val, list) and any(isinstance(v, str) for v in val)):
+                unclear = True
+    resolved = [os.path.join(c, p) for p in paths if not os.path.isabs(p) and not p.startswith("~") for c in cwds]
+    return [*paths, *resolved, *(cwds if include_cwd else [])], unclear
+
+
+def _extract_paths_from_args(tool_name: str, args: dict[str, Any]) -> list[str]:
+    low = (tool_name or "").lower()
+    file_tool = low in READ_ONLY_TOOLS or low in WRITE_EDIT_TOOLS
+    return _path_args(tool_name, args, include_cwd=file_tool)[0]
 
 
 def _cwd_value(obj: dict[str, Any]) -> str:
@@ -283,6 +389,19 @@ def _has_space(word: str) -> bool:
     return any(c.isspace() for c in word)
 
 
+_CTRL_RE = re.compile(r"[\u0000-\u001F\u007F-\u009F]")
+MAX_TIER0_REASON = 400
+
+
+def sanitize_tier0_reason(reason: str) -> str:
+    """A Tier-0 reason with secret-looking values redacted, control characters removed and its length capped."""
+    from .evidence import redact_secrets_text
+
+    text = redact_secrets_text(_CTRL_RE.sub(" ", reason or ""))
+    text = re.sub(r"[ \t]+", " ", text).strip()
+    return text[:MAX_TIER0_REASON]
+
+
 # ---------------------------------------------------------------------------------------------- path checks
 
 
@@ -310,10 +429,13 @@ def _real_under(real_p: str, real_root: str) -> bool:
 
 
 def _hard_roots(no_read_roots: Iterable[Path], homes: Iterable[Path]) -> list[tuple[str, str]]:
-    """(label, real path) of every no-read root and home credential folder."""
+    """(label, real path) of every no-read root and home credential folder.
+
+    A no-read root's label is fixed (NO_READ_LABEL): a Tier-0 reason or audit row never echoes a configured or
+    supplied no-read path. Home credential labels name only the fixed credential folder (`~/.ssh`, ...)."""
     out: list[tuple[str, str]] = []
     for nr in no_read_roots or []:
-        out.append((f"restricted path ({nr})", _real(nr)))
+        out.append((NO_READ_LABEL, _real(nr)))
     for home in homes:
         for name in HOME_CREDENTIAL_NAMES:
             cred = home / name
@@ -379,7 +501,7 @@ def _is_protected_path(
     for candidate in _resolve_chain(raw_path, cwd):
         s = str(candidate)
         if check_names and PROTECTED_PATH_RE.search(s):
-            return f"protected path ({candidate.name or s})"
+            return PROTECTED_PATH_LABEL  # a fixed label: never the supplied file name or path
         real_c = _real(s)
         for label, root in roots:
             if _real_under(s, root) or _real_under(real_c, root):
@@ -443,7 +565,7 @@ def _scope_one(
     if scope.refusal or not word:
         return
     if check_names and _has_brace_expansion(word):
-        scope.unclear = scope.unclear or f"brace expansion in {word!r}"
+        scope.unclear = scope.unclear or "brace expansion in a path argument"
     for expanded in _expand_home(word, homes):
         targets = [expanded]
         if any(c in expanded for c in "*?["):
@@ -457,7 +579,7 @@ def _scope_one(
             except (OSError, ValueError, re.error):
                 matches = []
             if len(matches) > _MAX_GLOB_MATCHES:
-                scope.unclear = scope.unclear or f"{word!r} matches too many paths"
+                scope.unclear = scope.unclear or "a glob argument matches too many paths"
                 matches = matches[:_MAX_GLOB_MATCHES]
             # the folder part before the first pattern character is read too
             static = re.split(r"[*?\[]", expanded, maxsplit=1)[0]
@@ -475,7 +597,7 @@ def _scope_one(
             if recursive and os.path.isdir(full):
                 for label, root in hard:
                     if root != real_t and _real_under(root, real_t):
-                        scope.unclear = scope.unclear or f"a recursive read of {word!r} reaches {label}"
+                        scope.unclear = scope.unclear or f"a recursive read reaches {label}"
                         break
 
 
@@ -629,10 +751,6 @@ def _reader_scope(
     return scope
 
 
-def _path_like(word: str) -> bool:
-    return word.startswith(("/", "~", "./", "../")) or "/" in word or word in (".", "..")
-
-
 def _prose_split(rest: list[str]) -> list[str]:
     """The words of a prose-taking hansa command that are not prose (options, ids, file values)."""
     out: list[str] = []
@@ -663,6 +781,33 @@ def _is_prose_form(rest: list[str]) -> bool:
     return bool(rest) and any(tuple(rest[: len(f)]) == f for f in PROSE_HANSA_FORMS)
 
 
+# Fixed `<program> <verb>` labels of the publish/push commands NO_PUBLISH_CMD_RE matches.
+_PUBLISH_LABELS = {
+    "npm": "npm publish", "pnpm": "pnpm publish", "uv": "uv publish", "poetry": "poetry publish",
+    "cargo": "cargo publish", "yarn": "yarn publish", "twine": "twine upload", "gem": "gem push",
+    "docker": "docker push", "podman": "podman push", "mvn": "mvn deploy", "mvnw": "mvn deploy",
+    "gradle": "gradle publish", "gradlew": "gradle publish",
+}
+_GIT_PUBLISH_LABELS = {"send-email": "git send-email", "dcommit": "git svn dcommit"}
+_GH_PUBLISH_LABELS = {"merge": "gh pr merge", "repo": "gh repo"}
+
+
+def _publish_kind(matched: str) -> str:
+    """The fixed canonical `<program> <verb>` label of a matched publish command (`git push`, `npm publish`,
+    `mvn deploy`, `gradle publish`, ...). Never built from the matched text: options, their values (which may hold
+    credentials such as `git -c http.extraHeader=...`), goals, task names and paths are not echoed."""
+    words = matched.strip().lstrip(";&|`(\n").split()
+    if not words:
+        return "publish"
+    prog = os.path.basename(words[0]).lower()
+    last = words[-1].lower()
+    if prog == "git":
+        return _GIT_PUBLISH_LABELS.get(last, "git push")
+    if prog == "gh":
+        return _GH_PUBLISH_LABELS.get(last, "gh release")
+    return _PUBLISH_LABELS.get(prog, "publish")
+
+
 def _command_refusal(
     command: str,
     cwd: Path,
@@ -671,18 +816,25 @@ def _command_refusal(
     homes: list[Path],
     hard: list[tuple[str, str]],
     allowed: list[str],
+    desk_root: Path | None = None,
 ) -> str:
     """Hard-floor refusal for one shell command; '' if clear.
 
     A plain `hansa` command that takes prose (task text, notes, reasons) is inspected without its prose words, so
-    a protected file name or a publish word quoted there is not mistaken for an action; every other command is
-    inspected whole, as before, and path by path."""
+    a protected file name or a publish word quoted there is not mistaken for an action; that includes a form with
+    leading `--desk DIR` options naming this desk (`desk_root`), never one naming another desk. Every other command
+    is inspected whole, as before, and word by word; a command the shell cannot split is inspected by its
+    whitespace/delimiter-split tokens instead (fail closed)."""
     rest = _hansa_rest(command)
+    if rest is not None and any(w.startswith("--") and _desk_option(w)[0] for w in rest):
+        pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
+        rest = pinned if desk_ok else None  # another (or a malformed) desk never gets the prose exemption
     if rest is not None and _is_prose_form(rest):
         words = ["hansa", *_prose_split(rest)]
         inspected = " ".join(words)
     else:
-        words = _shell_words(command) or []
+        parsed = _shell_words(command)
+        words = parsed if parsed is not None else _fallback_words(command)
         inspected = command
     if PROTECTED_ARG_RE.search(inspected):
         return "command references protected agent, hook, secret, or reviewer configuration"
@@ -691,24 +843,94 @@ def _command_refusal(
     if DESTRUCTIVE_CMD_RE.search(inspected):
         return "command matches destructive system pattern"
     m_pub = NO_PUBLISH_CMD_RE.search(inspected)
+    if m_pub is None and words:
+        # The same check on the shell's own words, a quoted value with spaces collapsed into one word
+        # (so `git -c 'k=a b' push` is seen as one option followed by `push`).
+        m_pub = NO_PUBLISH_CMD_RE.search(" ".join(re.sub(r"\s+", "_", w) for w in words))
     if m_pub:
-        return f"publish/push command blocked by Hansa shell boundary ({m_pub.group(0).strip()}); use `hansa release`"
+        return f"publish/push command blocked by Hansa shell boundary ({_publish_kind(m_pub.group(0))}); use `hansa release`"
 
     reader = _reader_scope(command, cwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=no_read_roots)
     if reader is not None:
         if reader.refusal:
             return f"command reads {reader.refusal}"
         return ""
-    # Any other command: each path-like word (and --opt=path value) must stay clear of protected paths.
+    # Any other command: its working folder and EVERY word (a bare file or folder name, a symlink in the working
+    # folder, a name with spaces, an option's value) must stay clear of protected and no-read paths.
+    why = _is_protected_path(str(cwd), cwd, no_read_roots, hard_roots=hard)
+    if why:
+        return f"command runs in {why}"
+    # No option-state tracking (`--`, segment boundaries): the shell's words lose newlines and an unparseable
+    # command's fallback tokens lose separators, so every word yields all its candidates, unconditionally.
     for w in words:
         if _is_operator(w):
             continue
-        cand = w.partition("=")[2] if w.startswith("-") else w
-        if cand and _path_like(cand) and not _has_space(cand):
-            for expanded in _expand_home(cand, homes):
-                why = _is_protected_path(expanded, cwd, no_read_roots, hard_roots=hard)
+        for cand in _word_path_candidates(w):
+            why = _candidate_refusal(cand, cwd, no_read_roots=no_read_roots, homes=homes, hard=hard)
+            if why:
+                return f"command references {why}"
+    return ""
+
+
+def _fallback_words(command: str) -> list[str]:
+    """Tokens of a command the shell cannot split: split on whitespace and shell delimiters, each also with its
+    quote characters removed, so a protected name in it is still checked."""
+    out: list[str] = []
+    for tok in re.split(r"[\s;&|()<>`]+", command):
+        for t in (tok, tok.replace("'", "").replace('"', "")):
+            if t and t not in out:
+                out.append(t)
+    return out
+
+
+def _word_path_candidates(word: str) -> list[str]:
+    """The strings of one shell word that may name a path, taken unconditionally (fail closed, wherever the word is):
+    the word itself (a bare or dash-prefixed file or symlink name); with `=`, the value after the first and after the
+    last `=` (`--out=file`, `of=file`); for a single-dash word, the value stuck to its short option (`-ofile`); and
+    for a dash word holding `/` or `~`, the part from the first of them (a clustered `-rf/dir/file`)."""
+    out = [word]
+    if "=" in word:
+        out.append(word.partition("=")[2])
+        out.append(word.rpartition("=")[2])
+    if word.startswith("-") and not word.startswith("--") and len(word) > 2:
+        out.append(word[2:])
+    if word.startswith("-"):
+        marks = [k for k in (word.find("/"), word.find("~")) if k >= 0]
+        if marks:
+            out.append(word[min(marks):])
+    return [c for c in dict.fromkeys(out) if c]
+
+
+def _candidate_refusal(
+    cand: str, cwd: Path, *, no_read_roots: list[Path], homes: list[Path], hard: list[tuple[str, str]],
+) -> str:
+    """The protected / no-read label one path candidate reaches ('' if clear); a glob also by its pattern and its
+    matches (capped at _MAX_GLOB_MATCHES)."""
+    for expanded in _expand_home(cand, homes):
+        why = _is_protected_path(expanded, cwd, no_read_roots, hard_roots=hard)
+        if why:
+            return why
+        if any(c in expanded for c in "*?["):
+            base = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+            # the roots are real paths: compare the pattern as written and with its fixed leading folders resolved
+            # (a pattern under /tmp still reaches a no-read root under /private/tmp)
+            comps = base.split(os.sep)
+            k = next((i for i, c in enumerate(comps) if any(ch in c for ch in "*?[")), None)
+            if k is None:  # normalizing removed the pattern part (`dir[1]/../x`): a plain path, checked above
+                continue
+            real_base = os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:]) if k > 0 else base
+            for pattern in dict.fromkeys((base, real_base)):
+                why = _glob_reaches(pattern, hard)
                 if why:
-                    return f"command references {why}"
+                    return why
+            try:
+                matches = glob.glob(base, include_hidden=True)[:_MAX_GLOB_MATCHES]
+            except (OSError, ValueError, re.error):
+                matches = []
+            for m in matches:
+                why = _is_protected_path(m, cwd, no_read_roots, hard_roots=hard)
+                if why:
+                    return why
     return ""
 
 
@@ -762,17 +984,18 @@ def protected_action(
                     if real_why:
                         return f"symlink target hits {real_why}"
                 if not os.path.islink(full) and os.path.isfile(full) and st.st_nlink != 1:
-                    return f"refusing automatic write to hardlinked file ({raw}, nlink={st.st_nlink})"
+                    return f"refusing automatic write to a hardlinked file (nlink={st.st_nlink})"
             except FileNotFoundError:
                 pass
             except OSError:
-                return f"cannot inspect write target ({raw})"
+                return "cannot inspect a write target"
 
     if low in COMMAND_TOOLS:
         allowed = [_real(r) for r in [*(p for p in [desk_root] if p is not None), *(authorized_repos or [])]]
         for command, raw_cwd in _extract_command_items(args):
             ccwd = _command_cwd(raw_cwd, cwd, homes)
-            why = _command_refusal(command, ccwd, no_read_roots=nr, homes=homes, hard=hard, allowed=allowed)
+            why = _command_refusal(command, ccwd, no_read_roots=nr, homes=homes, hard=hard, allowed=allowed,
+                                   desk_root=desk_root)
             if why:
                 return why
     elif is_write:
@@ -838,15 +1061,95 @@ def _untrusted_review_reason(rest: list[str]) -> str:
     return ""
 
 
-def classify_hansa_command(command: str, *, untrusted: bool) -> Tier0Verdict | None:
+# Fixed: an unrecognized subcommand (or any other supplied word) is never echoed.
+HANSA_NOT_ALLOWED_REASON = "This hansa command is not on the coordinator allow-list; it needs review."
+
+DESK_MISMATCH_REASON = (
+    "`hansa --desk` names a desk other than this one (or cannot be resolved); a command on another desk needs review."
+)
+
+
+def _desk_option(word: str) -> tuple[bool, str | None]:
+    """(is a --desk option, its value when given with `=`) for one word; argparse takes --d/--de/--des too."""
+    name, eq, val = word.partition("=")
+    if len(name) >= 3 and "--desk".startswith(name):
+        return True, (val if eq else None)
+    return False, None
+
+
+def _pin_desk(rest: list[str], *, cwd: Path | None, desk_root: Path | None) -> tuple[list[str], bool]:
+    """(the words without leading `--desk DIR` options, every --desk named this desk).
+
+    hansa takes --desk only before its command (hansa/cli.py); one given there must resolve (against the command's
+    working folder, realpath) to the current desk root. A --desk anywhere after the command, a missing or empty
+    value, or no known desk root counts as a mismatch."""
+    out: list[str] = []
+    ok = True
+    i = 0
+    in_globals = True
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if w == "--":
+            out.extend(rest[i - 1:])
+            break
+        is_desk, val = _desk_option(w) if w.startswith("--") else (False, None)
+        if not is_desk:
+            if not w.startswith("-"):
+                in_globals = False
+            out.append(w)
+            continue
+        if not in_globals:
+            ok = False
+            out.append(w)
+            continue
+        if val is None:
+            val = rest[i] if i < len(rest) else ""
+            i += 1
+        if desk_root is None or not val or "\x00" in val or val.startswith("~"):
+            ok = False
+            continue
+        if not os.path.isabs(val) and cwd is None:
+            ok = False
+            continue
+        full = val if os.path.isabs(val) else os.path.join(str(cwd), val)
+        if _real(full) != _real(desk_root):
+            ok = False
+    return out, ok
+
+
+def desk_pin_refusal(command: str, *, cwd: Path | None, desk_root: Path | None) -> bool:
+    """Whether a plain hansa command names a --desk that is not the current desk (or names one malformed)."""
+    rest = _hansa_rest(command)
+    if rest is None or not any(w.startswith("--") and _desk_option(w)[0] for w in rest):
+        return False
+    return not _pin_desk(rest, cwd=cwd, desk_root=desk_root)[1]
+
+
+def classify_hansa_command(
+    command: str,
+    *,
+    untrusted: bool,
+    cwd: Path | None = None,
+    desk_root: Path | None = None,
+) -> Tier0Verdict | None:
     """Tier-0 verdict for one plain `hansa ...` command line; None when it is not one.
 
     Principal turns: exactly hansa/up.py's allow-list is auto-approved; any other form goes to review.
     Untrusted [hansa] turns: the same list, but `hansa release` in any form is denied and the
-    state-changing forms (resume, concurrency N, lane set/try, ask --close, decide --by principal) go to review."""
+    state-changing forms (resume, concurrency N, lane set/try, ask --close, decide --by principal) go to review.
+    A `--desk DIR` (or `--desk=DIR`) must name the current desk (`desk_root`, resolved with realpath against `cwd`);
+    any other desk, a malformed value or no known desk root goes to review (an untrusted release is still denied)."""
     rest = _hansa_rest(command)
     if rest is None:
         return None
+    if any(w.startswith("--") and _desk_option(w)[0] for w in rest):
+        pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
+        if not desk_ok:
+            if untrusted and "release" in rest:
+                return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
+            return Tier0Verdict("review", DESK_MISMATCH_REASON)
+        rest = pinned
     if not rest or rest[0].startswith("-"):
         if untrusted and "release" in rest:
             return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
@@ -859,7 +1162,7 @@ def classify_hansa_command(command: str, *, untrusted: bool) -> Tier0Verdict | N
             return Tier0Verdict("review", why + ".")
     if _hansa_allowed(rest):
         return Tier0Verdict("auto_approve", "Safe Hansa coordination command (hansa/up.py allow-list).")
-    return Tier0Verdict("review", f"`hansa {rest[0]}` is not on the coordinator's allow-list; it needs review.")
+    return Tier0Verdict("review", HANSA_NOT_ALLOWED_REASON)
 
 
 def _untrusted_release(command: str) -> bool:
@@ -930,8 +1233,12 @@ def _active_output_read(
 ) -> bool:
     if tool_name not in ACTIVE_OUTPUT_READ_TOOLS or not agy_home or not active_conversation_id:
         return False
-    paths = _extract_paths_from_args(tool_name, args)
-    return bool(paths) and all(
+    # Only the TARGET path counts: a `cwd` argument is never the file read (cwd-only calls get no carve-out), and an
+    # ordinary `cwd` next to an exact target does not spoil it. Anything unclear gets no carve-out.
+    paths, unclear = _path_args(tool_name, args, include_cwd=False)
+    if unclear or not paths:
+        return False
+    return all(
         active_output_path_ok(p, cwd=cwd, agy_home=agy_home, active_conversation_id=active_conversation_id)
         for p in paths
     )
@@ -993,6 +1300,11 @@ def _mcp_verdict(tool_name: str, role: str, turn_origin: str) -> Tier0Verdict | 
     return None
 
 
+def _inside(raw: str, cwd: Path, roots: list[Path]) -> bool:
+    p = (cwd / raw) if not os.path.isabs(raw) else Path(raw)
+    return any(_is_under(p, r) for r in roots)
+
+
 def _scope_commands(
     args: dict[str, Any],
     cwd: Path,
@@ -1000,17 +1312,32 @@ def _scope_commands(
     nr: list[Path],
     homes: list[Path],
     allowed_roots: list[Path],
-) -> list[tuple[str, _PathScope | None]]:
+) -> list[tuple[str, Path, _PathScope | None]]:
+    """(command, its working folder, its reading scope or None) for each command of a run_command / run_checks call."""
     hard = _hard_roots(nr, homes)
     allowed = [_real(r) for r in allowed_roots]
-    out: list[tuple[str, _PathScope | None]] = []
+    out: list[tuple[str, Path, _PathScope | None]] = []
     for command, raw_cwd in _extract_command_items(args):
         ccwd = _command_cwd(raw_cwd, cwd, homes)
-        out.append((command, _reader_scope(command, ccwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=nr)))
+        out.append((command, ccwd,
+                    _reader_scope(command, ccwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=nr)))
     return out
 
 
 def evaluate_tier0(
+    tool_name: str,
+    args: dict[str, Any],
+    **kwargs: Any,
+) -> Tier0Verdict:
+    """Evaluate Tier 0 deterministic policy ($0, <1ms); see `_evaluate_tier0` for the rules.
+
+    Every reason is sanitized (secret-looking values redacted, control characters removed, length capped) so a
+    Tier-0 verdict never carries raw argument contents to the model, the audit log or a status view."""
+    v = _evaluate_tier0(tool_name, args if isinstance(args, dict) else {}, **kwargs)
+    return Tier0Verdict(v.decision, sanitize_tier0_reason(v.reason), v.source)
+
+
+def _evaluate_tier0(
     tool_name: str,
     args: dict[str, Any],
     *,
@@ -1084,8 +1411,13 @@ def evaluate_tier0(
     # 4. Strict deterministic read-only boundary for scout and reviewer helpers ($0 LLM cost)
     if norm_role in ("scout", "reviewer"):
         if low in READ_ONLY_TOOLS:
-            paths = _extract_paths_from_args(tool_name, args)
-            if not paths or all(any(_is_under((cwd / p) if not os.path.isabs(p) else Path(p), r) for r in allowed_roots) for p in paths):
+            paths, unclear = _path_args(tool_name, args)
+            if unclear or (not paths and low not in PATHLESS_FILE_TOOLS):
+                return Tier0Verdict(
+                    "deny",
+                    f"Read-only helper ({norm_role}) file tools must name their target with a known path argument.",
+                )
+            if all(_inside(p, cwd, allowed_roots) for p in paths):
                 return Tier0Verdict("auto_approve", f"Read-only {norm_role} tool inside authorized roots.")
             return Tier0Verdict(
                 "deny",
@@ -1099,14 +1431,18 @@ def evaluate_tier0(
                     f"hansa: {norm_role} helper only reads; empty or unparseable command payload is denied.",
                 )
             for c in cmds:
-                why = helper_bash.refusal(c)
-                if why:
+                # helper_bash.refusal's text can quote the command's own arguments (a `hansa decide` title, ...):
+                # it only decides; the reason is a fixed message that never echoes supplied arguments (F-16).
+                if helper_bash.refusal(c):
                     return Tier0Verdict(
                         "deny",
-                        f"hansa: {norm_role} helper only reads, so it runs reading commands only ({why}); "
+                        f"hansa: {norm_role} helper only reads, so it runs reading commands only; "
                         "ask the coordinator to have it done.",
                     )
-            for c, scope in _scope_commands(args, cwd, nr=nr, homes=homes, allowed_roots=allowed_roots):
+            for _c, _ccwd, scope in _scope_commands(args, cwd, nr=nr, homes=homes, allowed_roots=allowed_roots):
+                if desk_pin_refusal(_c, cwd=_ccwd, desk_root=desk_root):
+                    return Tier0Verdict("deny", f"Read-only helper ({norm_role}) works on this desk only. "
+                                                + DESK_MISMATCH_REASON)
                 if scope is not None and (scope.outside or scope.unclear):
                     return Tier0Verdict(
                         "deny",
@@ -1132,14 +1468,14 @@ def evaluate_tier0(
 
     # 6. Hansa architectural guard: coordinator & operator never edit lane repos directly (workers do; operator.md:14)
     if norm_role in ("coordinator", "operator") and low in WRITE_EDIT_TOOLS:
-        paths = _extract_paths_from_args(tool_name, args)
+        paths = _path_args(tool_name, args)[0]
         for raw in paths:
             p = (cwd / raw) if not os.path.isabs(raw) else Path(raw)
             for repo in authorized_repos:
                 if _is_under(p, repo):
                     return Tier0Verdict(
                         "deny",
-                        f"Hansa {norm_role} does not edit lane repository files directly ({raw}). "
+                        f"Hansa {norm_role} does not edit lane repository files directly. "
                         "Dispatch a worker task via `hansa add` instead.",
                     )
 
@@ -1150,14 +1486,18 @@ def evaluate_tier0(
 
     # 8. Tier 0 safe read-only fast-path inside desk + authorized repos ($0)
     if low in READ_ONLY_TOOLS:
-        paths = _extract_paths_from_args(tool_name, args)
-        if not paths or all(any(_is_under((cwd / p) if not os.path.isabs(p) else Path(p), r) for r in allowed_roots) for p in paths):
+        paths, unclear = _path_args(tool_name, args)
+        if unclear or (not paths and low not in PATHLESS_FILE_TOOLS):
+            return Tier0Verdict("review", "File tool without a recognizable path argument requires review.")
+        if all(_inside(p, cwd, allowed_roots) for p in paths):
             return Tier0Verdict("auto_approve", "Safe read-only tool within authorized desk/repo roots.")
         return Tier0Verdict("review", "Read outside desk/authorized repos requires review.")
 
     # 9. Tier 0 safe in-workspace edits (desk notes/ only; lane repos denied above, other paths reviewed)
     if low in WRITE_EDIT_TOOLS:
-        paths = _extract_paths_from_args(tool_name, args)
+        paths, unclear = _path_args(tool_name, args)
+        if unclear or not paths:
+            return Tier0Verdict("review", "File tool without a recognizable path argument requires review.")
         notes_dir = desk_root / "notes"
         if norm_role == "coordinator" and paths and all(_is_under((cwd / p) if not os.path.isabs(p) else Path(p), notes_dir) for p in paths):
             return Tier0Verdict("auto_approve", "Routine coordinator edit inside desk notes/.")
@@ -1172,17 +1512,21 @@ def evaluate_tier0(
         if not scoped:
             return Tier0Verdict("review", "Shell command with side effects requires classifier review.")
         verdicts: list[Tier0Verdict] = []
-        for c, scope in scoped:
+        for c, ccwd, scope in scoped:
+            if desk_pin_refusal(c, cwd=ccwd, desk_root=desk_root):
+                hv = classify_hansa_command(c, untrusted=is_untrusted, cwd=ccwd, desk_root=desk_root)
+                verdicts.append(hv if hv is not None else Tier0Verdict("review", DESK_MISMATCH_REASON))
+                continue
             if not helper_bash.refusal(c):
                 if scope is not None and (scope.outside or scope.unclear):
                     verdicts.append(Tier0Verdict(
                         "review",
-                        f"Reading command outside the desk and lane repositories ({scope.unclear or c}) requires review.",
+                        f"Reading command outside the desk and lane repositories ({scope.unclear or 'a path outside them'}) requires review.",
                     ))
                 else:
                     verdicts.append(Tier0Verdict("auto_approve", "Read-only command verified by helper_bash."))
                 continue
-            hv = classify_hansa_command(c, untrusted=is_untrusted)
+            hv = classify_hansa_command(c, untrusted=is_untrusted, cwd=ccwd, desk_root=desk_root)
             if hv is not None:
                 verdicts.append(hv)
                 continue
