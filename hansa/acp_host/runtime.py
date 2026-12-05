@@ -49,6 +49,7 @@ from ..coord_antigravity import (
 from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json, write_json
 from ..project_memory import build_pre_compact_prompt, mark_pre_compact_flushed, set_turn_origin
 from . import hook_shim
+from .handoff import build_session_handoff
 from .helper_broker import HelperBroker
 from .hook_rpc import HookRPCServer, ensure_private_socket_dir
 from .inbox_bridge import InboxBridge, InboxMessage, envelope
@@ -232,6 +233,7 @@ class AntigravityCoordinatorHost:
         self.resume_session_id = (resume_session_id or "").strip()
         self.continue_last = bool(continue_last)
         self.replayed_history: list[dict[str, str]] = []
+        self.startup_handoff = False
         # Only an explicit --model / --effort overrides a resumed session's own (prompt-cache key).
         self._explicit_model_override = bool((model_override or "").strip())
         self._explicit_effort_override = bool((effort_override or "").strip())
@@ -465,8 +467,15 @@ class AntigravityCoordinatorHost:
             at = x.get("at") if isinstance(x.get("at"), (int, float)) else 0.0
             prev = by_id.get(x["id"])
             if prev is None or at >= prev["at"]:
-                by_id[x["id"]] = {"id": x["id"], "at": float(at), "model": str(x.get("model") or "")}
+                by_id[x["id"]] = {"id": x["id"], "at": float(at), "model": str(x.get("model") or ""),
+                                  "home": x.get("home")}
         return sorted(by_id.values(), key=lambda r: r["at"], reverse=True)
+
+    def _session_recorded_home(self, session_id: str) -> str:
+        for rec in self._desk_coordinator_sessions():
+            if rec["id"] == session_id and isinstance(rec["home"], str) and rec["home"]:
+                return rec["home"]
+        return self.env.get("HOME") or os.path.expanduser("~")
 
     async def list_resumable_sessions(self) -> list[dict[str, Any]]:
         """Coordinator sessions of this desk the principal can /resume, newest first.
@@ -1084,6 +1093,7 @@ class AntigravityCoordinatorHost:
         # startup only: a later /clear, rotation or respawn opens a fresh session
         self.resume_session_id = ""
         self.continue_last = False
+        resume_error = ""
         if target:
             try:
                 res = await self._resume_driver_session(target)
@@ -1098,9 +1108,16 @@ class AntigravityCoordinatorHost:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - missing (-32002) or failing session: start fresh
+                resume_error = _describe_error(exc)
                 await self._emit({"type": "system_log", "level": "warn",
-                                  "text": f"hansa: could not resume coordinator session {target} ({_describe_error(exc)}); "
+                                  "text": f"hansa: could not resume coordinator session {target} ({resume_error}); "
                                           "starting a new session"})
+        await self._new_coordinator_session()
+        if resume_error:
+            self.startup_handoff = await self._after_failed_reconnect_resume(target, "", resume_error)
+
+    async def _new_coordinator_session(self) -> None:
+        assert self.driver is not None
         await self.driver.new_session(
             model=self.model,
             thought_level=self.thought_level,
@@ -1167,7 +1184,11 @@ class AntigravityCoordinatorHost:
                 if cancelled:
                     raise asyncio.CancelledError
                 restored = outcome[1] if outcome else "the previous session could not be restored"
-                return {"ok": False, "error": f"{error}; {restored}"}
+                short = sid[:8]
+                matches = [r["id"] for r in self._desk_coordinator_sessions() if r["id"].startswith(short)]
+                hint = short if matches == [sid] else sid
+                return {"ok": False, "error": f"{error}; {restored}. Use /handoff {hint} "
+                                               "to carry local context into a fresh session."}
             self.replayed_history = list(res.get("replayed_messages") or [])
             self._after_session_change(context_used=self.driver.context_used)
             self._record_antigravity_session(sid)
@@ -1183,18 +1204,69 @@ class AntigravityCoordinatorHost:
             return {"ok": True, "session_id": sid, "title": title, "replayed_count": len(replayed),
                     "replayed_messages": replayed}
 
+    async def _inject_session_handoff(self, handoff: dict[str, Any]) -> dict[str, Any]:
+        assert self.driver is not None
+        res = await self._driver_prompt(handoff["prompt"], origin="system", what="handoff", **self._watchdog_kwargs())
+        self._note_turn_usage(res)
+        recap = self.replayed_history = handoff["recap_messages"]
+        sid = self.driver.session_id
+        details = {"from_session_id": handoff["session_id"], "message_count": len(recap), "replayed_messages": recap}
+        await self._emit({"type": "session_handoff", "to_session_id": sid, **details})
+        return {"ok": True, "session_id": sid, **details}
+
+    async def handoff_from_session(self, target: str = "last") -> dict[str, Any]:
+        """Open a fresh session with a local recap. Validate the source before closing the current session."""
+        try:
+            async with self._turn_lock:
+                if self.driver is None:
+                    return {"ok": False, "error": "coordinator session not running"}
+                sid, error, candidates = await self._resolve_switch_target(target or "last")
+                if error:
+                    return {"ok": False, "error": error, "candidates": candidates}
+                handoff = build_session_handoff(self.desk, self._session_recorded_home(sid), sid)
+                if not handoff["ok"]:
+                    return {"ok": False, "error": handoff["reason"]}
+                try:
+                    await self._flush_memory_if_warranted()
+                except Exception as exc:  # noqa: BLE001
+                    await self._emit({"type": "system_log", "text": f"hansa: pre-handoff memory flush skipped ({exc})"})
+                drv = self.driver  # a wedged memory flush may have respawned the driver
+                if drv is None:
+                    return {"ok": False, "error": "coordinator session not running"}
+                prev = (drv.session_id, drv.transcript, drv.context_used, drv.context_size)
+                try:
+                    await drv.close_session()
+                    await self._new_coordinator_session()
+                except asyncio.CancelledError:
+                    await self._recover_from_cancelled_switch(None, *prev)
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    restored, cancelled = await _run_shielded(self._restore_after_failed_switch(*prev))
+                    if cancelled:
+                        raise asyncio.CancelledError
+                    return {"ok": False, "error": f"could not open a handoff session ({_describe_error(exc)}); {restored[1]}"}
+                self.replayed_history = []
+                self._after_session_change(context_used=0)
+                try:
+                    return await self._inject_session_handoff(handoff)
+                except Exception as exc:  # noqa: BLE001 - a wedged driver may already have been replaced
+                    return {"ok": False, "session_id": self.driver.session_id if self.driver else "",
+                            "error": f"could not deliver local context ({_describe_error(exc)})"}
+        finally:
+            self._write_status_file()  # publish the idle state once the lock is released
+
     async def _recover_from_cancelled_switch(
-        self, target: str, prev_sid: str, transcript: Any, context_used: int, context_size: int
+        self, target: str | None, prev_sid: str, transcript: Any, context_used: int, context_size: int
     ) -> None:
         """A /resume cancelled after the old session closed: never leave the host without a session."""
         drv = self.driver
         if drv is None:
             return
         if drv.session_id:
-            if drv.session_id == target:  # the target was already reattached: keep it, recorded
+            if drv.session_id == target or (target is None and drv.session_id != prev_sid):
                 self.replayed_history = []
                 self._after_session_change(context_used=drv.context_used)
-                self._record_antigravity_session(target)
+                self._record_antigravity_session(drv.session_id)
                 self._write_status_file()
             return
         try:
@@ -1808,11 +1880,19 @@ class AntigravityCoordinatorHost:
         return env
 
     async def _after_failed_reconnect_resume(self, prev_sid: str, prev_home: str, resume_error: str) -> bool:
-        """Called once a reconnect could not reattach prev_sid (recorded under prev_home) and opened a fresh session.
-
-        Returns whether it handed the earlier session's context over. Part 2 hands nothing over (False); a later
-        handoff overrides this."""
-        return False
+        """Try the previous account's local history once the fresh session is ready."""
+        try:
+            handoff = build_session_handoff(self.desk, prev_home or self._session_recorded_home(prev_sid), prev_sid)
+            if not handoff["ok"]:
+                return False
+            await self._inject_session_handoff(handoff)
+        except Exception as exc:  # noqa: BLE001 - keep the fresh session available
+            await self._emit({"type": "system_log", "level": "warn",
+                              "text": f"hansa: local context handoff failed ({_describe_error(exc)})"})
+            return False
+        await self._emit({"type": "system_log",
+                          "text": f"当前账号无法恢复旧会话 {prev_sid[:8]}，已自动将本地上下文交接到新会话。"})
+        return True
 
     async def _reset_helper_process_groups(self) -> dict[str, str]:
         """Point the classifier and the helper warm pool at self.env: their warm processes are replaced, so the
@@ -1939,11 +2019,17 @@ class AntigravityCoordinatorHost:
             except Exception as exc:  # noqa: BLE001 - the fresh session stands either way
                 await self._emit({"type": "system_log", "level": "warn",
                                   "text": f"hansa: reconnect handoff skipped ({_describe_error(exc)})"})
+        # The handoff prompt's watchdog can respawn a wedged replacement.
+        session_id = self.driver.session_id if self.driver else ""
+        if not session_id:
+            groups["coordinator"] = "failed to respawn"
+            self._write_status_file()
+            return {"ok": False, "error": "no coordinator session is open after reconnect; use /reconnect to retry",
+                    "previous_session_id": prev_sid, "process_groups": groups}
         self._last_turn_failed = False
         self._last_turn_error_kind = ""
         self.trigger_inbox_retry()
         self._write_status_file()
-        session_id = replacement.session_id
         inbox_pending = self.inbox_bridge.pending_count if self.inbox_bridge is not None else 0
         await self._emit({
             "type": "auth_reloaded",

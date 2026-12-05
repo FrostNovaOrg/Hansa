@@ -289,6 +289,13 @@ def check_links(root):
 
 
 class DocsTest(unittest.TestCase):
+    def test_coordinator_guide_covers_account_handoff_and_inbox_retry(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        for term in ("/login", "/reconnect", "/handoff [last|<id>]", "--continue", "--resume",
+                     "automatic local handoff", "fresh Principal approval", "front of the queue", "backoff"):
+            with self.subTest(term=term):
+                self.assertIn(term, guide)
+
     def test_workers_sandbox_help_explains_the_session_checklist_on_2_1_329(self):
         from hansa.cli import topic_text
         topic = topic_text("workers-sandbox")

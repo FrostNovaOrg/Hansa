@@ -570,7 +570,7 @@ async def _run_pi_tui_async(
                     await run_login()
                     should_exit = False
                 else:
-                    # pi-tui renders the structured session_resumed event itself.
+                    # pi-tui renders structured resume and handoff events itself.
                     should_exit = await _handle_slash_command(host, line, lines_out.append, resume_recap=False)
             except asyncio.CancelledError:
                 raise
@@ -725,6 +725,7 @@ async def _run_pi_tui_async(
             "stall_timeout",
             "keepalive_update",
             "session_resumed",
+            "session_handoff",
             "auth_reloaded",
         ):
             await bridge.send(_status_payload())
@@ -791,7 +792,8 @@ async def _run_pi_tui_async(
             "serve_summary": _serve_summary(desk),
             "models": h.available_models(),
             "efforts": h.available_efforts(),
-            "replayed_messages": list(h.replayed_history),
+            # A startup handoff already reached the frontend in its own labeled frame.
+            "replayed_messages": [] if getattr(h, "startup_handoff", False) else list(h.replayed_history),
         })
 
     # Forward SIGTERM / SIGHUP (tmux pane closed) cleanly so the terminal is restored and the host closed

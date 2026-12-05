@@ -89,15 +89,20 @@ Built-in TUI/CLI slash commands:
 - `/clear` — flush `project-memory`, rotate to a fresh ACP session, and inject `hansa status`
 - `/resume` — open the interactive session picker in pi-tui or list sessions in the plain CLI.
 - `/resume last` — switch to the newest other coordinator session. `/resume <id-or-prefix>` switches by full ID or a unique prefix of at least six characters.
+- `/handoff [last|<id>]` — carry local context into a fresh coordinator session. With no argument, use the newest other session recorded for this desk. A full ID or unique prefix works too. If the transcript is missing, the command leaves the current session open.
 - `/model <id>` / `/effort <low|medium|high|xhigh>` — switch model or thinking level live
 - `/keepalive [on|off|status|30m|1h|now]`
 - `/login` — switch the Antigravity account without restarting. In pi-tui and the plain CLI on a terminal, the frontend hands the terminal to `agy acp --login` (run with the coordinator's own `HOME`) and takes it back afterwards. A successful login runs `/reconnect` on its own; a failed one leaves the current session as it is. Without a terminal, it prints the exact command to run.
-- `/reconnect` — after a login done elsewhere, restart the coordinator and classifier `agy acp` processes on the refreshed credentials and refresh the idle helper warm pool. A helper that is already running finishes on its current process; later helpers use the refreshed credentials. The previous session is reattached when the account can resume it; otherwise a fresh session opens. Pending inbox notifications are kept and their delivery resumes on its own (after any helper that is still running finishes). After a quota, sign-in, or billing failure, the TUI names both commands.
+- `/reconnect` — after signing in elsewhere, reload the coordinator, classifier and idle helper pool. Running helpers finish on their current processes. If the new account cannot resume the previous session, Hansa opens a fresh session and automatically hands off context from the previous account’s readable local transcript.
 - `/status` / `/cancel` / `/quit`
 
 ### Resume at startup
 
 Run `hansa coordinator --continue` (`-c`) to open the latest coordinator session for this desk. Use `hansa coordinator --resume [ID]` (`-r [ID]`) to resume by full session ID. Omit the ID to resume the latest session. On a successful resume, pi-tui shows up to 12 recent messages above the live interaction.
+
+After an account switch, both startup options try the same automatic local handoff if resume fails. Hansa reads the last 256 KiB of the transcript under the session’s recorded home. The recap includes up to 12 visible user and assistant messages plus a live snapshot of active goals, tasks waiting for review, queued or running tasks, and open principal to-dos. Desk secrets are redacted. A handoff is historical context. High-impact commands need fresh Principal approval.
+
+Pending inbox notifications survive a failed turn and an account reconnect while the host is running. The host puts a failed batch back at the front of the queue. Transient errors retry with backoff up to 60 seconds. Quota, sign-in, billing or unavailable-model errors pause delivery until recovery. The terminal names `/login` and `/reconnect` after a quota, sign-in or billing failure. A successful reconnect wakes delivery as soon as the coordinator and helpers are idle.
 
 When `hansa up` restarts an Antigravity coordinator, it automatically resumes the last recorded conversation. If its transcript is missing, Hansa starts a fresh session.
 
