@@ -134,23 +134,6 @@ def _read_bytes_or_none(path: Path) -> Optional[bytes]:
         return None
 
 
-def _restore_bytes(path: Path, content: Optional[bytes]) -> None:
-    """Best-effort rollback of a file to its previous bytes (None: it did not exist)."""
-    try:
-        if content is None:
-            if path.exists():
-                path.unlink()
-            return
-        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.rollback")
-        with open(tmp_path, "wb") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except OSError:
-        pass
-
-
 def _load_meta(project: ProjectContext) -> Dict[str, Any]:
     meta_path = project.memory_dir / "meta.json"
     if meta_path.is_file():
@@ -833,7 +816,10 @@ def apply_checkpoint(
         # the staged meta.json replaces it FIRST and the staged index.md replaces index.md
         # SECOND. If the meta rename fails, index.md was never touched; if the index rename
         # fails, meta.json is put back from the backup (the backup stays on disk if even that
-        # rename fails). Old snapshots are pruned only after both renames succeeded.
+        # rename fails). If the save is interrupted after the index rename already completed,
+        # index.md is put back from the new snapshot (or removed when there was none before);
+        # the snapshot stays on disk if that rename fails. Old snapshots are pruned only after
+        # both renames succeeded.
         snap_dir = project.memory_dir / "snapshots"
         snap_dir_existed = snap_dir.is_dir()
         meta_tmp: Optional[Path] = None
@@ -842,13 +828,15 @@ def apply_checkpoint(
         new_snapshot: Optional[Path] = None
         episode_file: Optional[Path] = None
         episode_prior: Optional[int] = None
+        keep_snapshot = False  # set when it is the only copy of the old index.md
 
         def _undo_staging() -> None:
             _unlink_quiet(meta_tmp)
             _unlink_quiet(index_tmp)
             if episode_file is not None:
                 _truncate_back(episode_file, episode_prior)
-            _unlink_quiet(new_snapshot)
+            if not keep_snapshot:
+                _unlink_quiet(new_snapshot)
             if not snap_dir_existed:
                 try:
                     snap_dir.rmdir()
@@ -878,6 +866,17 @@ def apply_checkpoint(
         except BaseException:
             if meta_tmp is not None and not os.path.lexists(meta_tmp):
                 meta_tmp = None  # interrupted right after the meta rename
+            if index_tmp is not None and not os.path.lexists(index_tmp):
+                index_tmp = None  # interrupted right after the index rename
+            if write_index and index_tmp is None:  # index.md was replaced: put the old one back
+                if prev_index is None:
+                    _unlink_quiet(index_path)
+                elif new_snapshot is not None:
+                    try:
+                        os.replace(new_snapshot, index_path)
+                        new_snapshot = None
+                    except OSError:
+                        keep_snapshot = True  # the old index.md survives only as this snapshot
             if meta_tmp is None:  # meta.json was replaced: put the old one back
                 if meta_backup is not None:
                     try:

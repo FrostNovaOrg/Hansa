@@ -1,19 +1,11 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .project import (
-    DEFAULT_CONFIG,
-    ProjectContext,
-    _same_store,
-    allowed_roots_from_env,
-    default_cwd_reaches,
-    path_within_roots,
-    prompt_cwd_for,
-    prompt_cwd_info,
-)
+from .project import DEFAULT_CONFIG, ProjectContext, default_cwd_reaches, prompt_cwd_for, prompt_cwd_info
 from .store import truncate_utf8
 
 _EMPTY_MARKER_RE = re.compile(r"^\s*<!--\s*empty\s*-->\s*$", re.MULTILINE)
@@ -38,6 +30,9 @@ _PARTIAL_ENTITY_RE = re.compile(r"&[A-Za-z#0-9]{0,6}$")
 _CLOSING = "\n</project-memory>\n"
 # Longest first: the first one that fits is used whenever memory had to be cut.
 _NOTICES = ("\n" + TRUNCATION_NOTICE, "\n[project-memory truncated]", "\n[truncated]")
+# When no allowed `cwd` reaches this store, the notice must not send the caller to memory_search.
+UNREACHABLE_TRUNCATION_NOTICE = "[project-memory truncated: SessionStart byte budget reached]"
+_UNREACHABLE_NOTICES = ("\n" + UNREACHABLE_TRUNCATION_NOTICE,) + _NOTICES[1:]
 
 
 def _nbytes(text: str) -> int:
@@ -114,12 +109,13 @@ def build_session_start_context(
     dropped, the opening tag loses attributes (name/root first shortened with an ellipsis), and
     finally only the closing tag remains. A cap of 0 or less gives "".
 
-    The root attribute shows `prompt_cwd` (else prompt_cwd_info(project)). The `memory_search`
-    line points at the root only when the full root reaches this project's memory store. When
-    allowed roots are set and no candidate cwd reaches it, the line says L2 search is unavailable
-    (never "omit cwd", which would search another store). When the root is ellipsized, it says to
-    omit `cwd` only if PROJECT_MEMORY_DEFAULT_CWD reaches this store, else to pass the full
-    workspace path."""
+    The root attribute shows the cwd prompt_cwd_info(project, prompt_cwd) picks: a path the
+    memory tools accept that reaches this project's store, when there is one. The
+    `memory_search` line then points at the root when it is shown in full; when it is shortened
+    with an ellipsis, it says to omit `cwd` if PROJECT_MEMORY_DEFAULT_CWD reaches this store
+    (within the allowed roots), else to pass the full accepted path. When no allowed cwd reaches
+    the store, it says L2 search is unavailable (never "omit cwd", which would search another
+    store), and a truncation notice does not point at memory_search either."""
     try:
         cap = int(max_bytes if max_bytes is not None else DEFAULT_CONFIG["max_session_start_bytes"])
     except (TypeError, ValueError, OverflowError):
@@ -131,15 +127,9 @@ def build_session_start_context(
 
     # The root shown is the cwd the memory tools should get: this checkout's own store, within
     # the allowed roots when they are known (prompt_cwd_for), not merely the canonical git root.
-    if prompt_cwd:
-        display_root = prompt_cwd
-        roots = allowed_roots_from_env()
-        reachable = not roots or (
-            path_within_roots(display_root, roots) is not None and _same_store(display_root, project)
-        )
-    else:
-        display_root, reachable = prompt_cwd_info(project)
-    min_notice = _nbytes(_NOTICES[-1])
+    display_root, reachable = prompt_cwd_info(project, prompt_cwd)
+    notices = _NOTICES if reachable else _UNREACHABLE_NOTICES
+    min_notice = _nbytes(notices[-1])
     chosen: Optional[Tuple[str, bool]] = None
     for head, root_full in _head_candidates(project, stats, cap, display_root):
         if _nbytes(head) + _nbytes(_CLOSING) + min_notice <= cap:
@@ -156,13 +146,13 @@ def build_session_start_context(
     elif default_cwd_reaches(project):
         cwd_line = _OMIT_CWD_LINE
     else:
-        cwd_line = _FULL_PATH_CWD_LINE
+        cwd_line = _full_path_cwd_line(display_root)
     instr = _instructions(cwd_line)
 
     avail = cap - _nbytes(head) - _nbytes(_CLOSING)  # for body (+ notice) and instructions
     if _nbytes(body) + _nbytes(instr) <= avail:
         return head + body + _CLOSING + instr
-    notice = next(n for n in _NOTICES if _nbytes(n) <= avail)  # min_notice fits by construction
+    notice = next(n for n in notices if _nbytes(n) <= avail)  # min_notice fits by construction
     if _nbytes(instr) + _nbytes(notice) > avail:
         instr, _ = truncate_utf8(instr, max(0, avail - _nbytes(notice)), at_line=True)
     body_room = avail - _nbytes(instr) - _nbytes(notice)
@@ -177,13 +167,23 @@ _ROOT_CWD_LINE = (
     "or `query=\"*\"` for recent episodes.\n"
 )
 _OMIT_CWD_LINE = (
-    "- Use `memory_search` (omit `cwd`, or pass the full workspace path — not the `root` shown above) anytime "
+    "- Use `memory_search` (omit `cwd` — not the shortened `root` shown above) anytime "
     "you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
 )
-_FULL_PATH_CWD_LINE = (
-    "- Use `memory_search` (pass `cwd` = the full workspace path — the `root` shown above is shortened) anytime "
-    "you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
-)
+
+
+def _full_path_cwd_line(path: str) -> str:
+    """memory_search advice naming the full accepted `cwd` (the root attribute is shortened).
+
+    The path is a JSON string literal (what the tool call takes) with < and > as \\u escapes,
+    so a path can never form markup in the injected text."""
+    literal = json.dumps(path, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+    return (
+        f"- Use `memory_search` (pass `cwd` = {literal}, the full path of the `root` shortened above) "
+        "anytime you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
+    )
+
+
 _UNAVAILABLE_CWD_LINE = (
     "- L2 `memory_search` for this checkout is unavailable under the current allowed-roots confinement "
     "(no allowed `cwd` reaches this checkout's memory store); rely on the memories above.\n"

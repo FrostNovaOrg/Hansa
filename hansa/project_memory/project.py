@@ -176,10 +176,16 @@ def _clean_path(raw: Optional[str]) -> str:
 
 
 def default_cwd_reaches(project: "ProjectContext") -> bool:
-    """True when PROJECT_MEMORY_DEFAULT_CWD (what the memory tools use when `cwd` is omitted)
-    resolves to this project's memory directory."""
+    """True when omitting `cwd` reaches this project's store: PROJECT_MEMORY_DEFAULT_CWD (what
+    the memory tools use then) resolves to this project's memory directory and, when allowed
+    roots are set, lies within them (else the memory tools refuse it)."""
     default_cwd = _clean_path(os.environ.get(DEFAULT_CWD_ENV))
-    return bool(default_cwd) and _same_store(default_cwd, project)
+    if not default_cwd:
+        return False
+    roots = allowed_roots_from_env()
+    if roots and path_within_roots(default_cwd, roots) is None:
+        return False
+    return _same_store(default_cwd, project)
 
 
 def prompt_cwd_info(project: "ProjectContext", workspace_cwd: Optional[str] = None) -> Tuple[str, bool]:

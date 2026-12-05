@@ -463,6 +463,53 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertEqual(after[backups[0]], before["meta.json"])  # kept for recovery
         self.assertEqual([e["summary"] for e in search_memory(proj, "*")["episodes"]], ["first"])
 
+    def test_interrupt_right_after_index_rename_rolls_everything_back(self) -> None:
+        """PM-4 phase 2: a KeyboardInterrupt immediately after os.replace(index_tmp, index.md)
+        puts index.md back from the new snapshot, and meta.json and the episode log back too.
+        With no prior index.md the new one is removed; when the snapshot cannot be renamed back
+        it stays on disk holding the old index.md."""
+        from hansa.project_memory import store
+
+        real_replace = os.replace
+
+        def interrupt_after_index(fail_restore=False):
+            def fake(src, dst, *args, **kwargs):
+                if fail_restore and Path(src).parent.name == "snapshots":
+                    raise OSError("EIO on snapshot restore")
+                real_replace(src, dst, *args, **kwargs)
+                if Path(dst).name == "index.md" and Path(src).name.startswith(".index.md."):
+                    raise KeyboardInterrupt
+            return fake
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        # No index.md before the save: everything it created goes away again.
+        empty = self._memory_files(proj)
+        with mock.patch.object(store.os, "replace", interrupt_after_index()):
+            with self.assertRaises(KeyboardInterrupt):
+                apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Gone."}],
+                                 episode_summary="gone", conversation_id="c")
+        self.assertEqual(self._memory_files(proj), empty)
+
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Kept."}],
+                         episode_summary="first", conversation_id="c")
+        before = self._memory_files(proj)
+        with mock.patch.object(store.os, "replace", interrupt_after_index()):
+            with self.assertRaises(KeyboardInterrupt):
+                apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                 episode_summary="second", conversation_id="c")
+        self.assertEqual(self._memory_files(proj), before)  # index.md, meta.json, episodes, snapshots
+        self.assertNotIn("Lost.", read_index(proj))
+        self.assertEqual([e["summary"] for e in search_memory(proj, "*")["episodes"]], ["first"])
+
+        with mock.patch.object(store.os, "replace", interrupt_after_index(fail_restore=True)):
+            with self.assertRaises(KeyboardInterrupt):
+                apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                 episode_summary="third", conversation_id="c")
+        after = self._memory_files(proj)
+        kept = {k: v for k, v in after.items() if k.startswith("snapshots/") and k not in before}
+        self.assertEqual(list(kept.values()), [before["index.md"]])  # the old index.md survives
+        self.assertEqual(after["meta.json"], before["meta.json"])
+
     def test_locked_sqlite_writer_then_next_save_indexes_earlier_episode(self) -> None:
         import sqlite3
 
@@ -687,7 +734,7 @@ class VendoredMemoryTest(unittest.TestCase):
 
         use_root = "passing `cwd` = this project's `root`"
         omit = "omit `cwd`"
-        full_path = "pass `cwd` = the full workspace path"
+        full_path = "pass `cwd` = "
         unavailable = "unavailable under the current allowed-roots confinement"
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
         msg = build_session_start_context(proj, "", {}, prompt_cwd=str(self.desk_dir))
@@ -704,7 +751,7 @@ class VendoredMemoryTest(unittest.TestCase):
             os.environ.pop(var, None)
         msg = build_session_start_context(long_proj, "", {}, max_bytes=2048, prompt_cwd=str(deep))
         self.assertIn('root="…', msg)
-        self.assertIn(full_path, msg)
+        self.assertIn(full_path + json.dumps(str(deep.resolve())), msg)
         self.assertNotIn(omit, msg)
         self.assertNotIn(use_root, msg)
         # ... nor when PROJECT_MEMORY_DEFAULT_CWD names another store (with it as allowed root
@@ -745,6 +792,158 @@ class VendoredMemoryTest(unittest.TestCase):
                            {"PROJECT_MEMORY_DEFAULT_CWD": str(deep)})
         found = json.loads(res[0]["result"]["content"][0]["text"])
         self.assertEqual([e["summary"] for e in found["episodes"]], ["deep path episode"])
+
+    def _session_start_text(self, cwd: Path, env: dict, conv: str) -> str:
+        with mock.patch.dict(os.environ, env):
+            out = agy_hook.handle_session_start({"cwd": str(cwd), "conversationId": conv})
+        return out["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    @staticmethod
+    def _advised_cwd(text: str):
+        """The cwd the memory_search line tells the agent to pass: a JSON literal, the full
+        root attribute, or None for "omit cwd"; raises when the line gives no usable advice."""
+        import re as re_mod
+
+        line = next(l for l in text.splitlines() if "memory_search" in l and l.startswith("- "))
+        literal = re_mod.search(r'pass `cwd` = ("(?:[^"\\]|\\.)*")', line)
+        if literal:
+            return json.loads(literal.group(1))
+        if "passing `cwd` = this project's `root`" in line:
+            return re_mod.search(r' root="([^"]*)"', text).group(1)
+        if "omit `cwd`" in line:
+            return None
+        raise AssertionError(line)
+
+    def _follow(self, cwd, env: dict) -> dict:
+        args = {"query": "*"} if cwd is None else {"query": "*", "cwd": cwd}
+        return self.run_mcp([self.tool_call(1, "memory_search", args)], env)[0]["result"]
+
+    def _deep_repo(self) -> Path:
+        """A git repo at a path long enough that a 2048-byte SessionStart shortens its root."""
+        main = self.tmp
+        for i in range(3):
+            main = main / (f"{i}" + "y" * 190)
+        main.mkdir(parents=True)
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q", "-b", "main", str(main)], check=True, capture_output=True)
+        (main / ".agents" / "memory").mkdir(parents=True)
+        cfg = json.loads((self.data_root / "config.json").read_text())
+        cfg["max_session_start_bytes"] = 2048
+        (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        return main.resolve()
+
+    def test_session_start_out_of_roots_same_store_default_never_says_omit_cwd(self) -> None:
+        """(a)+(c) A same-store PROJECT_MEMORY_DEFAULT_CWD outside the allowed roots must not
+        trigger "omit cwd" (the server refuses it); the shortened root is followed by the full
+        accepted path, which the MCP server accepts for this store."""
+        from hansa.project_memory.project import default_cwd_reaches
+
+        main = self._deep_repo()
+        (main / "sub-a").mkdir()
+        (main / "sub-b").mkdir()
+        proj = resolve_project(str(main))
+        apply_checkpoint(proj, ops=[], episode_summary="deep repo episode", conversation_id="c")
+        env = {"PROJECT_MEMORY_DEFAULT_CWD": str(main / "sub-a"),
+               "HANSA_MEMORY_ALLOWED_ROOTS": str(main / "sub-b")}
+        with mock.patch.dict(os.environ, env):
+            self.assertFalse(default_cwd_reaches(proj))
+        text = self._session_start_text(main, env, "c-a")
+        self.assertIn('root="…', text)
+        self.assertNotIn("omit `cwd`", text)
+        cwd = self._advised_cwd(text)
+        self.assertEqual(cwd, str(main / "sub-b"))
+        res = self._follow(cwd, env)
+        self.assertFalse(res["isError"], res)
+        self.assertEqual([e["summary"] for e in json.loads(res["content"][0]["text"])["episodes"]],
+                         ["deep repo episode"])
+        self.assertIn("denied", self._follow(None, env)["content"][0]["text"])  # why not "omit"
+        # A same-store default within the roots still gets "omit cwd", and that works.
+        inside = {"PROJECT_MEMORY_DEFAULT_CWD": str(main / "sub-b")}
+        text = self._session_start_text(main, inside, "c-a2")
+        self.assertIsNone(self._advised_cwd(text))
+        res = self._follow(None, inside)
+        self.assertFalse(res["isError"], res)
+        self.assertIn("deep repo episode", res["content"][0]["text"])
+
+    def test_session_start_out_of_roots_workspace_advises_accepted_full_path(self) -> None:
+        """(c) No default cwd, workspace outside the roots, shortened root: the advice names the
+        accepted allowed subdirectory, never the workspace path the server would deny."""
+        main = self._deep_repo()
+        (main / "allowed").mkdir()
+        proj = resolve_project(str(main))
+        apply_checkpoint(proj, ops=[], episode_summary="subdir reach episode", conversation_id="c")
+        os.environ.pop("PROJECT_MEMORY_DEFAULT_CWD", None)  # restored by setUp's patch
+        env = {"HANSA_MEMORY_ALLOWED_ROOTS": str(main / "allowed")}
+        from hansa.project_memory import build_session_start_context
+
+        with mock.patch.dict(os.environ, env):  # direct caller passing the raw workspace
+            direct = build_session_start_context(proj, "", {}, max_bytes=2048, prompt_cwd=str(main))
+        text = self._session_start_text(main, env, "c-c")
+        for shown in (direct, text):
+            self.assertIn('root="…', shown)
+            self.assertEqual(self._advised_cwd(shown), str(main / "allowed"))
+        cwd = self._advised_cwd(text)
+        res = self._follow(cwd, env)
+        self.assertFalse(res["isError"], res)
+        self.assertIn("subdir reach episode", res["content"][0]["text"])
+        self.assertIn("denied", self._follow(str(main), env)["content"][0]["text"])
+
+    def test_direct_session_start_with_out_of_roots_prompt_cwd_finds_allowed_subdir(self) -> None:
+        """(b) build_session_start_context(prompt_cwd=<workspace outside the roots>) resolves the
+        root through prompt_cwd_info, so it finds the allowed same-store subdirectory instead of
+        declaring L2 unavailable; the hook does the same."""
+        from hansa.project_memory import build_session_start_context
+
+        main, _, _ = self._git_worktrees()
+        (main / ".agents" / "memory").mkdir(parents=True)
+        sub = (main / "subdir")
+        sub.mkdir()
+        proj = resolve_project(str(main))
+        apply_checkpoint(proj, ops=[], episode_summary="direct builder episode", conversation_id="c")
+        env = {"HANSA_MEMORY_ALLOWED_ROOTS": str(sub)}
+        with mock.patch.dict(os.environ, env):
+            direct = build_session_start_context(proj, "", {}, prompt_cwd=str(main))
+        hook = self._session_start_text(main, env, "c-b")
+        for text in (direct, hook):
+            self.assertNotIn("unavailable", text)
+            self.assertIn(f'root="{sub.resolve()}"', text)
+            cwd = self._advised_cwd(text)
+            self.assertEqual(cwd, str(sub.resolve()))
+            res = self._follow(cwd, env)
+            self.assertFalse(res["isError"], res)
+            self.assertIn("direct builder episode", res["content"][0]["text"])
+
+    def test_unreachable_truncated_session_start_never_points_at_memory_search(self) -> None:
+        """(d) No allowed cwd reaches the worktree's own store and L1 is truncated: the notice says
+        the budget was reached without sending the caller to memory_search, which here would be
+        denied (worktree) or search the main checkout's store (omitted cwd)."""
+        from hansa.project_memory.prompts import UNREACHABLE_TRUNCATION_NOTICE
+
+        main, wt, _ = self._git_worktrees()
+        (main / ".agents" / "memory").mkdir(parents=True)
+        (wt / ".agents" / "memory").mkdir(parents=True)
+        cfg = json.loads((self.data_root / "config.json").read_text())
+        cfg["max_session_start_bytes"] = 2048
+        (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        apply_checkpoint(resolve_project(str(wt)), ops=[
+            {"action": "add", "section": "decisions", "text": f"Worktree decision number {i} with detail."}
+            for i in range(80)], episode_summary="worktree episode", conversation_id="c")
+        apply_checkpoint(resolve_project(str(main)), ops=[], episode_summary="main episode", conversation_id="c")
+        env = {"HANSA_MEMORY_ALLOWED_ROOTS": str(main)}
+        text = self._session_start_text(wt, env, "c-d")
+        self.assertLessEqual(len(text.encode("utf-8")), 2048)
+        self.assertIn(UNREACHABLE_TRUNCATION_NOTICE, text)
+        self.assertIn("unavailable under the current allowed-roots confinement", text)
+        self.assertNotIn("for the remaining entries", text)
+        for line in text.splitlines():
+            if "memory_search" in line:
+                self.assertIn("unavailable", line)
+        self.assertIn("denied", self._follow(str(wt), env)["content"][0]["text"])
+        omitted = self._follow(None, {**env, "PROJECT_MEMORY_DEFAULT_CWD": str(main)})
+        self.assertNotIn("worktree episode", omitted["content"][0]["text"])  # other store
+        # Reachable stores keep the notice that points at memory_search.
+        reach = self._session_start_text(wt, {"HANSA_MEMORY_ALLOWED_ROOTS": str(wt)}, "c-d2")
+        self.assertIn("for the remaining entries", reach)
 
     def test_line_separator_episode_survives_every_search(self) -> None:
         """U+2028/U+2029 inside a record must not split the JSONL line (str.splitlines does)."""
