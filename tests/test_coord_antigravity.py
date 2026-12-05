@@ -1482,6 +1482,15 @@ class AntigravityResumeFixesTest(DeskCase):
             async def list_resumable_sessions(self):
                 return [{"session_id": SID_OLD, "current": True}]
 
+            async def switch_session(self, target):
+                if target != SID_NEW:
+                    return {"ok": False, "error": "session missing"}
+                messages = [{"role": "assistant", "text": "Switched conversation"}]
+                event = {"type": "session_resumed", "session_id": target, "title": "Other plan", "replayed_messages": messages}
+                await state["on_event"](event)
+                return {"ok": True, "session_id": target, "title": event["title"], "replayed_count": 1,
+                        "replayed_messages": messages}
+
             async def close(self):
                 return None
 
@@ -1501,8 +1510,17 @@ class AntigravityResumeFixesTest(DeskCase):
             self.assertEqual(state["host_kw"]["resume_session_id"], SID_OLD)
             await state["on_client"]({"type": "list_sessions"})
             self.assertEqual(sent[-1], {"type": "sessions_list", "sessions": [{"session_id": SID_OLD, "current": True}]})
-            await state["on_event"]({"type": "session_resumed", "session_id": SID_NEW, "title": "", "replayed_messages": []})
-            self.assertEqual([p["type"] for p in sent[-2:]], ["session_resumed", "status"])
+            before_switch = len(sent)
+            await state["on_client"]({"type": "slash", "line": f"/resume {SID_NEW}"})
+            switched = sent[before_switch:]
+            self.assertEqual(switched[0]["type"], "session_resumed")
+            self.assertEqual(switched[0]["session_id"], SID_NEW)
+            self.assertEqual(switched[0]["replayed_messages"], [{"role": "assistant", "text": "Switched conversation"}])
+            self.assertTrue(all(p["type"] == "status" for p in switched[1:]))
+            self.assertEqual(switched[-1]["type"], "status")
+            await state["on_client"]({"type": "slash", "line": f"/resume {SID_MISSING}"})
+            self.assertEqual(sent[-2]["type"], "command_result")
+            self.assertIn("session missing", sent[-2]["text"])
             await state["on_client"]({"type": "quit"})
             return await asyncio.wait_for(task, timeout=20)
 

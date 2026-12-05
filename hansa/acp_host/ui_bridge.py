@@ -269,7 +269,8 @@ async def _run_pi_tui_async(
                 return
             lines_out: list[str] = []
             try:
-                should_exit = await _handle_slash_command(host, line, lines_out.append)
+                # pi-tui renders the structured session_resumed event itself.
+                should_exit = await _handle_slash_command(host, line, lines_out.append, resume_recap=False)
             except Exception as exc:  # noqa: BLE001
                 lines_out.append(f"[error] {exc}")
                 should_exit = False

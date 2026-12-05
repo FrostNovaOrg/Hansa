@@ -73,9 +73,19 @@ Built-in TUI/CLI slash commands:
 - `/autoreview unlock [session-id]` — reset the circuit breaker for the current coordinator session or the named active session after inspecting the denials. Any classifier or budget fallback still applies.
 - `/compact` — flush vendored `project-memory` (if warranted) and run `/compact`
 - `/clear` — flush `project-memory`, rotate to a fresh ACP session, and inject `hansa status`
+- `/resume` — open the interactive session picker in pi-tui or list sessions in the plain CLI.
+- `/resume last` — switch to the newest other coordinator session. `/resume <id-or-prefix>` switches by full ID or a unique prefix of at least six characters.
 - `/model <id>` / `/effort <low|medium|high|xhigh>` — switch model or thinking level live
 - `/keepalive [on|off|status|30m|1h|now]`
 - `/status` / `/cancel` / `/quit`
+
+### Resume at startup
+
+Run `hansa coordinator --continue` (`-c`) to open the latest coordinator session for this desk. Use `hansa coordinator --resume [ID]` (`-r [ID]`) to resume by full session ID. Omit the ID to resume the latest session. On a successful resume, pi-tui shows up to 12 recent messages above the live interaction.
+
+When `hansa up` restarts an Antigravity coordinator, it automatically resumes the last recorded conversation. If its transcript is missing, Hansa starts a fresh session.
+
+The `/resume` picker, plain CLI list, prefix lookup, and `last` shortcut, along with `--continue`, only expose coordinator sessions recorded for this desk. Classifier, helper, and other desks' sessions are excluded from discovery.
 
 ### Autonomous auto-approval
 

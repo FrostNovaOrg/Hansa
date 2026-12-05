@@ -493,5 +493,17 @@ class AntigravityPageTest(DeskCase):
         self.assertEqual(sent["ag"]["zh"].replace(" ag：", " cx："), sent["cx"]["zh"])
 
 
+class PiTuiResumeTest(unittest.TestCase):
+    def test_resume_picker_and_replayed_transcript(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("needs node to run the pi-tui frontend")
+        script = Path(__file__).with_name("pi_tui_resume.mjs")
+        entry = PAGE.parent / "acp_host" / "pi_tui" / "main.mjs"
+        result = subprocess.run([node, "--experimental-vm-modules", str(script), str(entry)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
