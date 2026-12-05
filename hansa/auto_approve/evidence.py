@@ -5,7 +5,13 @@ Directly ported from FrostNovaOrg/AutoKimi (`classifier.ts`) with Hansa extensio
 - Strict separation of trusted authorization (`genuine_user_requests`,
   `verified_one_time_user_approval`, `verified_human_approvals`, `human_question_answers`)
   from untrusted behavioral evidence (`prior_actions_untrusted`, `prior_read_results_untrusted`,
-  `verification_results_untrusted`, `turn_origin`).
+  `verification_results_untrusted`, `delegation_untrusted`, `turn_origin`).
+- `delegation_untrusted`: model-authored delegation context (helper briefs) kept apart from the
+  Principal's genuine requests; it never grants authorization.
+- Secret redaction (`redact_secrets_text`, `redact_value`, `redact_evidence_json`) for anything
+  leaving the process (external HTTP classifiers, public status views).
+- `executes_local_code`: shell calls that run interpreters, local scripts or package/build runners,
+  whose approval depends on file contents and so is never served from the Tier-1 cache.
 - Transitive `Read` result tracing: when a command invokes `npm test` or a local script,
   includes complete `read_file`/`view_file` contents of that script, `package.json`, and any
   transitively imported local files (marking `complete: true/false`).
@@ -24,6 +30,8 @@ from typing import Any
 from ..acp_host.session_driver import ToolCallRecord
 
 PKG_CMD_RE = re.compile(r"(?:^|[\s;&|])(?:npm|pnpm|yarn|uv|pytest|poetry)(?:\s|$)")
+MAX_DELEGATION_ITEMS = 4
+MAX_DELEGATION_CHARS = 4000
 VERIF_CMD_RE = re.compile(
     r"(?:^|[\s;&|])(?:npm\s+(?:run\s+)?(?:test|check|build|lint)|pytest|python3?\s+-m\s+unittest)(?:\s|$)"
 )
@@ -31,6 +39,155 @@ VERIF_CMD_RE = re.compile(
 
 class EvidenceBudgetError(ValueError):
     """Raised when required trusted authorization or pending action exceeds max_chars."""
+
+
+# ---------------------------------------------------------------------------------------------- redaction
+
+# A key whose value is a credential (compared case-insensitively, anywhere in the key).
+SECRET_KEY_RE = re.compile(
+    r"(?:token|secret|passw(?:or)?d|passphrase|api[_-]?key|apikey|credential|cookie|authorization|auth[_-]?header|"
+    r"private[_-]?key|access[_-]?key|session[_-]?key|client[_-]?secret|bearer|csrf)",
+    re.IGNORECASE,
+)
+# NAME_WITH_TOKEN=value (environment-style assignments, including inside commands).
+_ENV_SECRET_RE = re.compile(
+    r"(?i)\b([A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api_?key|apikey|credential|auth)[A-Za-z0-9_]*)"
+    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s'\"&;|]+)"
+)
+# --password value / --api-key=value / -p=value style command-line options.
+_FLAG_SECRET_RE = re.compile(
+    r"(?i)(--?[A-Za-z0-9-]*(?:token|secret|passw(?:or)?d|api-?key|apikey|credential|auth)[A-Za-z0-9-]*)"
+    r"(=|\s+)(\"[^\"]*\"|'[^']*'|[^\s'\"&;|]+)"
+)
+# scheme://user:password@host
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+REDACTED = "<redacted>"
+
+
+def redact_secrets_text(text: str) -> str:
+    """Redact secret-looking values (keys, tokens, passwords, private keys, URL credentials) in free text."""
+    if not text:
+        return ""
+    from ..project_memory.store import redact_text
+
+    out = redact_text(str(text))
+    out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", out)
+    out = _ENV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
+    out = _FLAG_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
+    return out
+
+
+def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> Any:
+    """A copy of a JSON-like value with secret-named keys masked and every string passed through
+    `redact_secrets_text` (optionally capped at `max_str` characters)."""
+    if _depth > 12:
+        return "[nested value omitted]"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key = str(k)
+            if SECRET_KEY_RE.search(key) and v not in (None, "", [], {}) and not isinstance(v, bool):
+                out[key] = REDACTED
+            else:
+                out[key] = redact_value(v, max_str=max_str, _depth=_depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [redact_value(v, max_str=max_str, _depth=_depth + 1) for v in value]
+    if isinstance(value, str):
+        red = redact_secrets_text(value)
+        if max_str is not None and len(red) > max_str:
+            red = red[: max(0, max_str - 1)] + "…"
+        return red
+    return value
+
+
+def redact_evidence_json(evidence_json: str) -> str:
+    """Evidence JSON with secret-looking values redacted (structure kept); text redaction if it is not JSON."""
+    try:
+        obj = json.loads(evidence_json)
+    except (TypeError, ValueError):
+        return redact_secrets_text(evidence_json)
+    return json.dumps(redact_value(obj), ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------------------------- local code
+
+# Programs that run code from a local file or from their arguments (interpreters, shells, package/build runners
+# and command wrappers): an approval of such a command depends on file contents that can change after review.
+LOCAL_CODE_PROGRAMS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "ash", "busybox",
+    "python", "pypy", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua", "rscript", "osascript",
+    "awk", "gawk", "mawk", "nawk", "java", "dotnet", "swift", "tsx", "ts-node",
+    "env", "exec", "eval", "source", ".", "xargs", "nohup", "timeout", "nice", "time", "stdbuf", "watch",
+    "command", "builtin", "sudo", "doas", "su",
+    "npm", "npx", "pnpm", "pnpx", "yarn", "make", "gmake", "cmake", "ninja", "pytest", "tox", "nox", "uv", "uvx",
+    "poetry", "pipenv", "pip", "pip3", "cargo", "go", "gradle", "gradlew", "mvn", "mvnw", "rake", "bundle", "just",
+    "task", "docker", "podman",
+})
+_VERSIONED_PROGRAM_RE = re.compile(r"^(python|pypy|ruby|perl|php|node|lua|pip)[0-9.]*$", re.IGNORECASE)
+_CMD_TOOLS = ("run_command", "run_checks", "bash")
+
+
+def _program_name(word: str) -> str:
+    base = os.path.basename(word).lower()
+    m = _VERSIONED_PROGRAM_RE.match(base)
+    return m.group(1) if m else base
+
+
+def _command_texts(args: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for key in ("CommandLine", "command", "cmd"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            out.append(val)
+    batch = args.get("commands")
+    if isinstance(batch, list):
+        for item in batch:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict):
+                for key in ("command", "CommandLine", "cmd"):
+                    if isinstance(item.get(key), str):
+                        out.append(item[key])
+                        break
+    return out
+
+
+def executes_local_code(tool_name: str, args: dict[str, Any]) -> bool:
+    """Whether a shell tool call runs a local script, an interpreter, inline code or a package/build runner.
+
+    Conservative by design (any doubt is True): an unparseable command, command substitution, a program named by a
+    path (`./run.sh`, `scripts/x`), or any word naming an interpreter/runner/wrapper anywhere in the command."""
+    import shlex
+
+    if (tool_name or "").lower() not in _CMD_TOOLS:
+        return False
+    texts = _command_texts(args if isinstance(args, dict) else {})
+    if not texts:
+        return True
+    for text in texts:
+        if any(c in text for c in ("`", "$(", "<(", ">(")):
+            return True
+        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        try:
+            words = list(lex)
+        except ValueError:
+            return True
+        at_command = True
+        for w in words:
+            if w and all(c in "();<>|&\n" for c in w):
+                at_command = True
+                continue
+            if at_command and "=" in w and not w.startswith(("=", "-")) and "/" not in w.split("=", 1)[0]:
+                continue  # NAME=value prefix: the command word follows
+            if _program_name(w) in LOCAL_CODE_PROGRAMS:
+                return True
+            if at_command and ("/" in w or w.startswith("~")):
+                return True
+            at_command = False
+    return False
 
 
 def evidence_fingerprint(tool: str, args: Any, cwd: str) -> str:
@@ -187,8 +344,13 @@ def build_review_evidence(
     human_approvals: list[dict[str, Any]] | None = None,
     question_answers: list[dict[str, Any]] | None = None,
     authorized_roots: list[str] | None = None,
+    delegation_untrusted: list[str] | None = None,
 ) -> str:
-    """Build strict JSON evidence payload for the two-stage LLM classifier."""
+    """Build strict JSON evidence payload for the two-stage LLM classifier.
+
+    `delegation_untrusted` holds model-authored delegation context (e.g. a coordinator's helper brief). It is kept
+    apart from `genuine_user_requests`, never counts as Principal authorization, and is dropped first (before any
+    other untrusted evidence) when the payload exceeds `max_chars`."""
     if not user_requests and turn_origin != "hansa_untrusted":
         raise EvidenceBudgetError("No verified human request is available")
 
@@ -240,29 +402,44 @@ def build_review_evidence(
     pkg_cmd = tool_name.lower() in ("run_command", "run_checks", "bash") and bool(PKG_CMD_RE.search(cmd))
     reads = _relevant_read_results(tool_calls, pending, cwd, pkg_cmd)
     verifs = _verification_results(tool_calls) if tool_name.lower() in ("run_command", "run_checks", "bash") else []
+    delegation = [
+        (d if len(d) <= MAX_DELEGATION_CHARS else d[: MAX_DELEGATION_CHARS - 1] + "…")
+        for d in (str(x).strip() for x in (delegation_untrusted or []))
+        if d
+    ][-MAX_DELEGATION_ITEMS:]
 
-    # Fit untrusted secondary evidence into budget without ever truncating base or pending_action
+    # Fit untrusted secondary evidence into budget without ever truncating base or pending_action;
+    # model-authored delegation context is the first thing dropped.
     for read_count in range(len(reads), -1, -1):
         sel_reads = reads[-read_count:] if read_count else []
         for include_actions in (True, False):
             for verif_count in range(len(verifs), -1, -1):
                 sel_verifs = verifs[-verif_count:] if verif_count else []
-                ev = dict(base)
-                if include_actions and prior_actions:
-                    ev["prior_actions_untrusted"] = prior_actions
-                elif prior_actions:
-                    ev["prior_actions_omitted"] = True
-                if sel_reads:
-                    ev["prior_read_results_untrusted"] = sel_reads
-                if read_count < len(reads):
-                    ev["prior_read_results_omitted"] = len(reads) - read_count
-                if sel_verifs:
-                    ev["verification_results_untrusted"] = sel_verifs
-                if verif_count < len(verifs):
-                    ev["verification_results_omitted"] = len(verifs) - verif_count
-                ev["pending_action"] = pending
-                serialized = json.dumps(ev, ensure_ascii=False)
-                if len(serialized) <= max_chars:
-                    return serialized
+                for include_delegation in ((True, False) if delegation else (False,)):
+                    ev = dict(base)
+                    if include_delegation:
+                        ev["delegation_untrusted"] = delegation
+                    elif delegation:
+                        ev["delegation_untrusted_omitted"] = len(delegation)
+                    if include_actions and prior_actions:
+                        ev["prior_actions_untrusted"] = prior_actions
+                    elif prior_actions:
+                        ev["prior_actions_omitted"] = True
+                    if sel_reads:
+                        ev["prior_read_results_untrusted"] = sel_reads
+                    if read_count < len(reads):
+                        ev["prior_read_results_omitted"] = len(reads) - read_count
+                    if sel_verifs:
+                        ev["verification_results_untrusted"] = sel_verifs
+                    if verif_count < len(verifs):
+                        ev["verification_results_omitted"] = len(verifs) - verif_count
+                    ev["pending_action"] = pending
+                    serialized = json.dumps(ev, ensure_ascii=False)
+                    if len(serialized) <= max_chars:
+                        return serialized
 
     return core_serialized
+
+
+# Name used by callers that package evidence for one review (helper_broker wires delegation_untrusted).
+build_evidence_packet = build_review_evidence

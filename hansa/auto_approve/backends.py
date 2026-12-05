@@ -6,12 +6,17 @@ Two built-in backends:
    subscription (`HANSA_CLASSIFIER_BYPASS=1`, `PROJECT_MEMORY_MODE=off`, `mcp_servers=[]`):
    - Stage 1 (`fast`): `gemini-4-hydrogen` + `thought_level="low"`
    - Stage 2 (`full`): `gemini-4-neon` + `thought_level="medium"` (lazy-started only when Stage 1 flags)
-   Automatically rotates each session every `max_calls_per_session` (default 20) calls to
-   prevent context accumulation while preserving prompt cache on the static REVIEW_POLICY.
+   Stateless reviews: the `agy acp` PROCESS stays warm, but every review runs in a FRESH ACP session
+   (`max_reviews_per_session=1` by default: the previous session is closed and `session/new` opens a
+   clean one), so evidence from one review (possibly injected by an untrusted tool result) never carries
+   into a later review of another session or role. The process itself is restarted every
+   `max_calls_per_process` reviews (default 20) and after any failure.
 2. `HTTPClassifierBackend` (**Opt-in**):
    Stdlib `urllib.request` direct HTTP backend supporting Gemini API (`GEMINI_API_KEY`),
    Anthropic API (`ANTHROPIC_API_KEY`), and any OpenAI-compatible endpoint (DeepSeek, Qwen,
-   local Ollama/vLLM) with exact token/USD estimation.
+   local Ollama/vLLM) with exact token/USD estimation. API keys travel only in request headers
+   (`x-goog-api-key`, `x-api-key`, `Authorization`), never in the URL, and the evidence is passed
+   through secret redaction before it leaves the machine.
 """
 from __future__ import annotations
 
@@ -25,6 +30,7 @@ from typing import Any, Protocol
 
 from ..acp_host.session_driver import ACPProcessDriver
 from .classifier import ReviewStage, build_stage_prompt
+from .evidence import redact_evidence_json
 
 
 class ClassifierBackend(Protocol):
@@ -49,9 +55,11 @@ class AgyACPClassifierBackend:
         fast_thought_level: str = "low",
         full_model: str = "gemini-4-neon",
         full_thought_level: str = "medium",
-        max_calls_per_session: int = 8,
+        max_calls_per_session: int | None = None,
         max_context_tokens: int = 120_000,
         command_override: list[str] | None = None,
+        max_reviews_per_session: int = 1,
+        max_calls_per_process: int = 20,
     ) -> None:
         self.agy_bin = agy_bin
         self.cwd = Path(cwd)
@@ -60,12 +68,17 @@ class AgyACPClassifierBackend:
         self.fast_thought_level = fast_thought_level
         self.full_model = full_model
         self.full_thought_level = full_thought_level
-        self.max_calls_per_session = max(1, max_calls_per_session)
+        # `max_calls_per_session` is the older name of the per-process review cap.
+        self.max_calls_per_process = max(1, int(max_calls_per_session if max_calls_per_session is not None
+                                                else max_calls_per_process))
+        self.max_calls_per_session = self.max_calls_per_process
+        self.max_reviews_per_session = max(1, int(max_reviews_per_session))
         self.max_context_tokens = max(10_000, max_context_tokens)
         self._command_override = list(command_override) if command_override is not None else None
 
         self._drivers: dict[ReviewStage, ACPProcessDriver] = {}
-        self._call_counts: dict[ReviewStage, int] = {"fast": 0, "full": 0}
+        self._call_counts: dict[ReviewStage, int] = {"fast": 0, "full": 0}  # reviews on the current process
+        self._session_counts: dict[ReviewStage, int] = {"fast": 0, "full": 0}  # reviews on the current session
         self._locks: dict[ReviewStage, asyncio.Lock] = {"fast": asyncio.Lock(), "full": asyncio.Lock()}
 
     def _stage_spec(self, stage: ReviewStage) -> tuple[str, str]:
@@ -73,16 +86,46 @@ class AgyACPClassifierBackend:
             return self.fast_model, self.fast_thought_level
         return self.full_model, self.full_thought_level
 
-    async def _ensure_driver(self, stage: ReviewStage, system_prompt: str) -> ACPProcessDriver:
-        drv = self._drivers.get(stage)
+    async def _open_session(self, drv: ACPProcessDriver, stage: ReviewStage, system_prompt: str) -> None:
         model, thought = self._stage_spec(stage)
+        await drv.new_session(
+            cwd=self.cwd,
+            mcp_servers=[],
+            system_prompt_append=system_prompt,
+            model=model,
+            thought_level=thought,
+            lock_mode="default",
+        )
+        self._session_counts[stage] = 0
+
+    async def _ensure_driver(self, stage: ReviewStage, system_prompt: str) -> ACPProcessDriver:
+        """A running driver with a session that holds no earlier review (by default a brand-new session)."""
+        drv = self._drivers.get(stage)
         if (
             drv is not None
             and drv.is_running
-            and self._call_counts[stage] < self.max_calls_per_session
-            and drv.context_used < self.max_context_tokens
+            and self._call_counts[stage] < self.max_calls_per_process
         ):
-            return drv
+            if (
+                drv.session_id
+                and self._session_counts[stage] < self.max_reviews_per_session
+                and drv.context_used < self.max_context_tokens
+            ):
+                return drv
+            # Stateless review: drop the previous review's session and open a clean one on the warm process.
+            try:
+                await drv.close_session()
+                await self._open_session(drv, stage, system_prompt)
+                return drv
+            except BaseException:
+                if self._drivers.get(stage) is drv:
+                    self._drivers.pop(stage, None)
+                    self._call_counts[stage] = 0
+                try:
+                    await drv.close(terminate_timeout=1.0, skip_close_session=True)
+                except BaseException:
+                    pass
+                raise
 
         if drv is not None:
             self._drivers.pop(stage, None)
@@ -107,14 +150,7 @@ class AgyACPClassifierBackend:
         )
         try:
             await drv.start()
-            await drv.new_session(
-                cwd=self.cwd,
-                mcp_servers=[],
-                system_prompt_append=system_prompt,
-                model=model,
-                thought_level=thought,
-                lock_mode="default",
-            )
+            await self._open_session(drv, stage, system_prompt)
         except BaseException:
             try:
                 await drv.close(terminate_timeout=1.0, skip_close_session=True)
@@ -146,6 +182,7 @@ class AgyACPClassifierBackend:
                     pass
                 raise
             self._call_counts[stage] += 1
+            self._session_counts[stage] += 1
             model_name = res.get("model") or self._stage_spec(stage)[0]
             return str(res.get("text") or ""), str(model_name), 0.0
 
@@ -154,6 +191,7 @@ class AgyACPClassifierBackend:
             async with self._locks[stage]:
                 drv = self._drivers.pop(stage, None)
                 self._call_counts[stage] = 0
+                self._session_counts[stage] = 0
                 if drv is not None:
                     try:
                         await drv.close()
@@ -211,7 +249,8 @@ class HTTPClassifierBackend:
         return os.environ.get(defaults.get(self.provider, ""), "")
 
     def _call_sync(self, stage: ReviewStage, evidence_json: str, extra_policy: str) -> tuple[str, str, float]:
-        system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy)
+        # Evidence leaves the machine here: redact secret-looking values first (structure is kept).
+        system_prompt, user_prompt = build_stage_prompt(redact_evidence_json(evidence_json), stage, extra_policy)
         model = self.fast_model if stage == "fast" else self.full_model
         key = self._api_key()
         max_tokens = 256 if stage == "fast" else 512
@@ -220,7 +259,7 @@ class HTTPClassifierBackend:
             if not key:
                 raise RuntimeError("GEMINI_API_KEY is not set for HTTP Gemini classifier")
             base = self.base_url or "https://generativelanguage.googleapis.com/v1beta"
-            url = f"{base}/models/{model}:generateContent?key={key}"
+            url = f"{base}/models/{model}:generateContent"  # the key goes in a header, never the URL
             body = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -233,7 +272,7 @@ class HTTPClassifierBackend:
             req = urllib.request.Request(
                 url,
                 data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": key},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:

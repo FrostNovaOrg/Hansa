@@ -3,9 +3,11 @@
 Ported from FrostNovaOrg/AutoKimi (`approvalReviewService.ts::audit`):
 - Opens `<desk>/.hansa/approval-audit.jsonl` with O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW
   and mode 0o600.
-- Verifies `stat.S_ISREG` and `st_nlink == 1` before writing (rejects symlinks and hardlinks).
+- Verifies `stat.S_ISREG` and `st_nlink == 1` before writing (rejects symlinks and hardlinks) and
+  tightens a pre-existing file to mode 0600.
 - Records only metadata, fingerprint, verdict, risk, authorization, model, duration, and cost;
-  never writes raw command arguments or untrusted model free text.
+  never writes raw command arguments or untrusted model free text; every other reason is passed
+  through secret redaction and capped.
 - Raises `AuditError` on failure so callers fail-closed.
 """
 from __future__ import annotations
@@ -16,6 +18,10 @@ import os
 import stat
 from pathlib import Path
 from typing import Any
+
+from .evidence import redact_secrets_text
+
+MAX_REASON_CHARS = 400
 
 
 class AuditError(OSError):
@@ -33,6 +39,8 @@ def write_audit_record(audit_path: Path, record: dict[str, Any]) -> None:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise AuditError(f"Unsafe approval audit file: {audit_path}")
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
             payload = {
                 "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
                 **record,
@@ -40,8 +48,11 @@ def write_audit_record(audit_path: Path, record: dict[str, Any]) -> None:
             # Never persist raw free-text reasons from model decisions in the audit file
             if payload.get("source") == "model":
                 payload["reason"] = "Model decision; see session transcript for reason."
+            elif isinstance(payload.get("reason"), str):
+                payload["reason"] = redact_secrets_text(payload["reason"])[:MAX_REASON_CHARS]
             line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-            os.write(fd, line)
+            if os.write(fd, line) != len(line):
+                raise AuditError(f"Short write to approval audit file: {audit_path}")
         finally:
             os.close(fd)
     except AuditError:
