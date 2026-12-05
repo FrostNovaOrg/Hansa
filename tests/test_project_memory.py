@@ -510,29 +510,86 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertEqual(list(kept.values()), [before["index.md"]])  # the old index.md survives
         self.assertEqual(after["meta.json"], before["meta.json"])
 
-    def test_unreadable_legacy_index_is_restored_not_deleted_after_interrupt(self) -> None:
-        """An existing legacy index.md (no meta.json) that fails one read with EIO is still an
-        existing index: a KeyboardInterrupt right after the index rename puts it back intact
-        (and searchable) instead of deleting it as if it had never existed."""
-        import errno
+    def _legacy_index_only(self, retain: int = 1):
+        """A store holding only a legacy index.md (no meta.json, snapshots, episodes or SQLite)
+        with one manual entry; snapshot_retain set to `retain`."""
         import shutil as shutil_mod
 
-        from hansa.project_memory import store
-
+        cfg = json.loads((self.data_root / "config.json").read_text())
+        cfg["snapshot_retain"] = retain
+        (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
         apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Seed."}],
                          conversation_id="c")
-        index_path = proj.memory_dir / "index.md"
         legacy = read_index(proj).replace("Seed.", "Legacy manual zebra entry.")
-        for name in ("meta.json",):
-            (proj.memory_dir / name).unlink()
+        (proj.memory_dir / "meta.json").unlink()
         for d in ("snapshots", "episodes"):
             shutil_mod.rmtree(proj.memory_dir / d, ignore_errors=True)
         for f in proj.memory_dir.glob("search.sqlite*"):
             f.unlink()
-        index_path.write_text(legacy, encoding="utf-8")
+        (proj.memory_dir / "index.md").write_text(legacy, encoding="utf-8")
+        self.assertEqual(sorted(self._memory_files(proj)), ["index.md"])
+        return proj, legacy
+
+    def test_read_error_on_existing_index_aborts_save_and_keeps_legacy_entries(self) -> None:
+        """PM-4 rare case (2): EIO/EACCES reading an existing index.md aborts apply_checkpoint
+        before anything is staged (index.md, meta.json, snapshots and episodes unchanged, no temp
+        files); later normal saves with snapshot_retain=1 keep every prior L1 entry."""
+        import errno
+
+        from hansa.project_memory import store
+
+        proj, legacy = self._legacy_index_only(retain=1)
         before = self._memory_files(proj)
-        self.assertEqual(sorted(before), ["index.md"])
+        real_open = Path.open
+        for code in (errno.EIO, errno.EACCES):
+            with self.subTest(errno=errno.errorcode[code]):
+                failed = []
+
+                def fail_once(path, mode="r", *args, **kwargs):
+                    if path.name == "index.md" and "r" in mode and not failed:
+                        failed.append(path)
+                        raise OSError(code, os.strerror(code), str(path))
+                    return real_open(path, mode, *args, **kwargs)
+
+                with mock.patch.object(Path, "open", fail_once), \
+                        mock.patch.object(store, "_stage_snapshot", wraps=store._stage_snapshot) as snap, \
+                        mock.patch.object(store, "_stage_text", wraps=store._stage_text) as stage, \
+                        mock.patch.object(store, "_write_episode_jsonl", wraps=store._write_episode_jsonl) as ep:
+                    with self.assertRaises(OSError) as ctx:
+                        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "New A."}],
+                                         episode_summary="aborted", conversation_id="c")
+                self.assertEqual(ctx.exception.errno, code)
+                self.assertTrue(failed)
+                for staged in (snap, stage, ep):
+                    staged.assert_not_called()
+                self.assertEqual(self._memory_files(proj), before)
+        # Normal saves afterwards (each prunes snapshots down to one) keep the legacy entry.
+        for text in ("New B.", "New C."):
+            apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": text}],
+                             episode_summary=text, conversation_id="c")
+        index_text = read_index(proj)
+        for text in ("Legacy manual zebra entry.", "New B.", "New C."):
+            self.assertIn(text, index_text)
+        self.assertNotIn("New A.", index_text)
+        self.assertEqual(len(list((proj.memory_dir / "snapshots").glob("index-*.md"))), 1)
+        found = search_memory(proj, "zebra")
+        self.assertTrue(any("Legacy manual zebra entry." in str(m) for m in found["index_matches"]), found)
+        # A missing index.md (FileNotFoundError) is not an error: the save creates a new index.
+        (proj.memory_dir / "index.md").unlink()
+        res = apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Fresh."}],
+                               conversation_id="c")
+        self.assertEqual(res["status"], "saved")
+        self.assertIn("Fresh.", read_index(proj))
+
+    def test_interrupt_after_index_rename_restores_legacy_index_byte_for_byte(self) -> None:
+        """PM-4 rare case (3): a normal save of a legacy store interrupted right after
+        os.replace(index_tmp, index.md) puts index.md back from the snapshot and removes the
+        meta.json and episode the save created: every file is as it was, byte for byte."""
+        from hansa.project_memory import store
+
+        proj, legacy = self._legacy_index_only(retain=1)
+        before = self._memory_files(proj)
         real_replace = os.replace
 
         def interrupt_after_index(src, dst, *args, **kwargs):
@@ -540,33 +597,15 @@ class VendoredMemoryTest(unittest.TestCase):
             if Path(dst).name == "index.md" and Path(src).name.startswith(".index.md."):
                 raise KeyboardInterrupt
 
-        # os.path.lexists reports False when lstat fails (e.g. EIO): the rollback must still put
-        # the snapshot back rather than delete index.md as newly created.
-        for reader in ("read_bytes", "read_text", "lexists"):
-            with self.subTest(failing_read=reader):
-                owner = os.path if reader == "lexists" else Path
-                real_read = getattr(owner, reader)
-                failed = []
-
-                def eio_once(path, *args, **kwargs):
-                    if Path(path).name == "index.md" and not failed:
-                        failed.append(path)
-                        if reader == "lexists":
-                            return False
-                        raise OSError(errno.EIO, "Input/output error", str(path))
-                    return real_read(path, *args, **kwargs)
-
-                with mock.patch.object(owner, reader, eio_once), \
-                        mock.patch.object(store.os, "replace", interrupt_after_index):
-                    with self.assertRaises(KeyboardInterrupt):
-                        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
-                                         episode_summary="interrupted", conversation_id="c")
-                after = self._memory_files(proj)
-                self.assertEqual(after.get("index.md"), legacy.encode("utf-8"))
-                self.assertEqual(after, before)
-                found = search_memory(proj, "zebra")
-                self.assertTrue(any("Legacy manual zebra entry." in str(m) for m in found["index_matches"]), found)
-                self.assertEqual(search_memory(proj, "*")["episodes"], [])
+        with mock.patch.object(store.os, "replace", interrupt_after_index):
+            with self.assertRaises(KeyboardInterrupt):
+                apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Lost."}],
+                                 episode_summary="interrupted", conversation_id="c")
+        self.assertEqual(self._memory_files(proj), before)
+        self.assertEqual(read_index(proj), legacy)
+        found = search_memory(proj, "zebra")
+        self.assertTrue(any("Legacy manual zebra entry." in str(m) for m in found["index_matches"]), found)
+        self.assertEqual(search_memory(proj, "*")["episodes"], [])
 
     def test_locked_sqlite_writer_then_next_save_indexes_earlier_episode(self) -> None:
         import sqlite3

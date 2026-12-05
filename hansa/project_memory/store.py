@@ -693,7 +693,16 @@ def apply_checkpoint(
 
     with _project_lock(project.memory_dir):
         meta = _load_meta(project)
-        existing_text = read_index(project)
+        # Read index.md directly: only a missing file means "no index yet". Any other read error
+        # (EIO, EACCES, undecodable bytes) propagates and aborts the save here, before anything
+        # is staged, so an existing index is never taken as empty and overwritten.
+        index_path = project.memory_dir / "index.md"
+        try:
+            existing_text = index_path.read_text(encoding="utf-8")
+            index_had_file = True
+        except FileNotFoundError:
+            existing_text = ""
+            index_had_file = False
         sections = _parse_index(existing_text) if existing_text else {k: [] for k in SECTION_ORDER}
         seq = _sync_next_seq(meta, sections)
 
@@ -777,11 +786,7 @@ def apply_checkpoint(
             else:
                 warnings.append(f"Unknown action ignored: {action!r}")
 
-        index_path = project.memory_dir / "index.md"
         meta_path = project.memory_dir / "meta.json"
-        # Whether index.md exists, by name only: a file that cannot be read right now (EIO) is
-        # still an existing index and must never be treated as missing (and deleted) on rollback.
-        index_had_file = os.path.lexists(index_path)
         write_index = mutated_index or not index_had_file
         rendered = ""
         if write_index:
