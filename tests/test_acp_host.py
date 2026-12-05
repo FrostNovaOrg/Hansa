@@ -2891,6 +2891,66 @@ class ACPHostHardeningTest(DeskCase):
         self.assertIsNone(ends[0]["result"])
         self.assertIn("respawn failed", ends[0]["error"])
 
+    def test_a06_a_replacement_that_cannot_open_a_session_fails_the_turn(self) -> None:
+        """After a wedged proactive /compact the replacement driver starts (is_running) but session/new is refused:
+        the half-started driver is closed, self.driver is None, and send_prompt raises with one failed turn_end."""
+        from unittest import mock
+
+        made: list = []
+
+        class _NoSession(_HostDriver):
+            def __init__(self):
+                super().__init__()
+                self.session_id = ""
+                self.is_running = False
+                self.closed = 0
+                made.append(self)
+
+            async def start(self):
+                self.is_running = True  # initialize worked
+
+            async def new_session(self, **kw):
+                raise RuntimeError("session/new refused")
+
+            async def close(self, **kw):
+                self.closed += 1
+                self.is_running = False
+
+        drv = _HostDriver([{"text": "answer", "usage": {}}, _stall(wedged=True)])
+        drv.context_used = 500_000
+        host, events = self._host(drv)
+        host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=True),
+                                   current_working_at=mock.Mock(return_value=320_000),
+                                   hard_rotate_tokens=mock.Mock(return_value=0))
+        host._flush_memory_if_warranted = mock.AsyncMock(return_value=False)
+        host._create_coordinator_driver = _NoSession  # the real _open_coordinator_session calls new_session
+
+        async def run():
+            try:
+                return await host.send_prompt("question")
+            except BaseException as exc:  # noqa: BLE001
+                return exc
+
+        result = asyncio.run(run())
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn("respawn failed", str(result))
+        self.assertEqual(len(made), 1)
+        self.assertEqual(made[0].closed, 1)  # the half-started replacement was closed
+        self.assertIsNone(host.driver)
+        logs = [str(e.get("text")) for e in events if e.get("type") == "system_log"]
+        self.assertTrue(any("respawn failed" in t and "session/new refused" in t for t in logs), logs)
+        ends = [e for e in events if e.get("type") == "turn_end"]
+        self.assertEqual(len(ends), 1)
+        self.assertIsNone(ends[0]["result"])
+        self.assertIn("respawn failed", ends[0]["error"])
+        self.assertFalse(host._turn_lock.locked())
+
+        # a running driver without a session counts as a failed respawn too
+        host2, _ = self._host(_HostDriver())
+        self.assertTrue(host2._driver_has_live_session())
+        host2.driver.session_id = ""
+        self.assertFalse(host2._driver_has_live_session())
+
     def test_a06_row2_an_escaping_compaction_error_fails_the_turn_once(self) -> None:
         """Row 2: an exception escapes _enforce_working_context_budget_unlocked(): send_prompt raises it and sends
         one turn_end with result=None and the error, never a successful turn_end first."""
@@ -3660,6 +3720,72 @@ class UIBridgeHardeningTest(DeskCase):
 
         asyncio.run(run())
 
+    def test_f01_a_peer_whose_account_cannot_be_read_is_refused(self) -> None:
+        from unittest import mock
+
+        async def run() -> None:
+            received: list = []
+            bridge = self._bridge(received)
+            writer = _BridgeWriter()
+            with mock.patch.object(self.ub, "_writer_peer_uid", lambda w: None):
+                await bridge._handle_client(
+                    _client_reader({"type": "auth", "token": self.TOKEN}, {"type": "quit"}), writer)
+            self.assertTrue(writer.closed)
+            self.assertIn("peer credentials unavailable", bridge.rejected[-1])
+            self.assertEqual(received, [])
+            self.assertFalse(bridge.connected)
+
+        asyncio.run(run())
+
+    def test_f01_two_clients_authenticating_at_once_only_the_first_claims_the_slot(self) -> None:
+        async def run() -> None:
+            received: list = []
+            bridge = self._bridge(received)
+            await bridge.send({"type": "boot"})
+            real_auth = bridge._authenticate
+            arrived: list = []
+            both = asyncio.Event()
+            second_go = asyncio.Event()
+
+            async def auth_then_wait(reader, writer):
+                why = await real_auth(reader, writer)  # both pass: neither has claimed the slot yet
+                arrived.append(writer)
+                if len(arrived) == 2:
+                    both.set()
+                    await second_go.wait()  # the second claims only after the first holds the slot
+                await both.wait()
+                return why
+
+            bridge._authenticate = auth_then_wait
+            first_reader = _client_reader({"type": "auth", "token": self.TOKEN}, eof=False)
+            first, second = _BridgeWriter(), _BridgeWriter()
+            t1 = asyncio.create_task(bridge._handle_client(first_reader, first))
+            await asyncio.sleep(0)  # the first one reaches the slot first
+            t2 = asyncio.create_task(bridge._handle_client(
+                _client_reader({"type": "auth", "token": self.TOKEN}, {"type": "quit"}, eof=False), second))
+            await asyncio.wait_for(both.wait(), timeout=5)
+            for _ in range(500):
+                if bridge.connected:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(bridge.connected)
+            second_go.set()
+            await asyncio.wait_for(t2, timeout=5)
+            self.assertEqual([w is first for w in arrived], [True, False])
+            self.assertTrue(second.closed)
+            self.assertEqual(second.buf, b"")
+            self.assertIn("another client", bridge.rejected[-1])
+            # the first stays the live client, got the backlog, and is still served
+            self.assertTrue(bridge.connected)
+            self.assertFalse(first.closed)
+            self.assertEqual(first.frames(), [{"type": "boot"}])
+            first_reader.feed_data(b'{"type": "cancel"}\n')
+            first_reader.feed_eof()
+            await asyncio.wait_for(t1, timeout=5)
+            self.assertEqual(received, [{"type": "cancel"}])  # the second's quit never reached the host
+
+        asyncio.run(run())
+
     def test_f01_an_empty_token_is_never_accepted_by_the_server(self) -> None:
         with self.assertRaises(ValueError):
             self.ub.UIBridgeServer(self.tmp / "ui.sock", on_client_message=print, token="")
@@ -4205,6 +4331,24 @@ class UIBridgeHardeningTest(DeskCase):
     def test_a02_a_slow_session_list_does_not_delay_quit(self) -> None:
         self._assert_quit_not_held_by({"type": "list_sessions"}, host_list=True)
 
+    def test_a02_pending_session_lists_never_crowd_out_a_cancel(self) -> None:
+        async def stuck(rec):
+            rec["lists"] = rec.get("lists", 0) + 1
+            await asyncio.Event().wait()
+
+        def cancel_acknowledged(frames):
+            return any(f.get("type") == "system_log" and "已请求取消" in f.get("text", "") for f in frames)
+
+        frames = tuple({"type": "list_sessions"} for _ in range(self.ub.MAX_PENDING_LISTS + 1))
+        frames += ({"type": "cancel"}, {"type": "slash", "line": "/cancel"})
+        result, rec = self._launch(frames_after_init=frames, host_list=stuck, quit_when=cancel_acknowledged)
+        self.assertEqual(result, 0, rec)
+        self.assertEqual(rec["lists"], self.ub.MAX_PENDING_LISTS)  # the 17th was refused, not queued
+        self.assertGreaterEqual(rec["cancels"], 1)  # the cancel reached the host despite 16 pending lists
+        warn = [f for f in rec["frames"] if f.get("type") == "system_log" and "会话列表请求过多" in f.get("text", "")]
+        self.assertEqual(len(warn), 1)
+        self.assertIn({"type": "sessions_list", "sessions": []}, rec["frames"])  # the picker's wait still ends
+
     def test_a02_cancel_and_session_list_errors_are_reported(self) -> None:
         async def fails(rec):
             raise RuntimeError("host unreachable")
@@ -4220,6 +4364,43 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertTrue(any("取消当前轮次失败" in t and "host unreachable" in t for t in logs), logs)
         self.assertTrue(any("无法列出会话" in t and "host unreachable" in t for t in logs), logs)
         self.assertIn({"type": "sessions_list", "sessions": []}, rec["frames"])
+
+    def test_a05_a_forced_launch_probes_pi_tui_availability_once(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        from hansa.acp_host import tui
+
+        opened: list = []
+        answers = iter([True, False, False])  # a second probe would disagree with the first
+        probes: list = []
+
+        def available():
+            probes.append(1)
+            return next(answers)
+
+        async def fake_plain(desk, **kw):
+            opened.append("plain")
+            return 0
+
+        def fake_pi(desk, **kw):
+            opened.append("pi-tui")
+            return 0
+
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"HANSA_ANTIGRAVITY_UI": "pi-tui"}), \
+                mock.patch.object(tui.sys.stdin, "isatty", lambda: True), \
+                mock.patch.object(tui.sys.stdout, "isatty", lambda: True), \
+                mock.patch.object(tui, "pi_tui_available", available), \
+                mock.patch.object(tui, "textual_available", lambda: False), \
+                mock.patch.object(tui, "run_plain_cli", fake_plain), \
+                mock.patch.object(self.ub, "run_pi_tui", fake_pi), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(tui.launch_tui(self.desk), 0)
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(opened, ["pi-tui"])
+        self.assertEqual(err.getvalue(), "")
 
     def test_a05_forced_pi_tui_without_a_terminal_exits_non_zero(self) -> None:
         """HANSA_ANTIGRAVITY_UI forcing pi-tui with piped stdin/stdout (plain=False) opens no plain CLI: exit 1 with a

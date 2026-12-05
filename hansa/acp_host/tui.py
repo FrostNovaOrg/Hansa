@@ -777,10 +777,12 @@ def launch_tui(
     pref = os.environ.get("HANSA_ANTIGRAVITY_UI", "").strip().lower()
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
     forced_pi = pref in ("pi", "pi-tui")
+    # A05: one availability decision for the whole launch, so a forced pi-tui cannot pass one probe and fail another
+    has_pi = pi_tui_available() if pref in ("", "pi", "pi-tui") else False
     # A05 decision order: --plain / plain first; a forced pi-tui never opens anything else (missing prerequisites
     # or no interactive terminal end with exit 1); without a TTY the plain CLI; else pi-tui -> Textual -> plain
     if not (plain or pref == "plain") and forced_pi:
-        if not pi_tui_available():
+        if not has_pi:
             print("hansa: the pi-tui frontend is unavailable: it needs Node 22.19.0 or newer and an installed "
                   "hansa/acp_host/pi_tui/node_modules (npm --prefix hansa/acp_host/pi_tui install); "
                   f"HANSA_ANTIGRAVITY_UI={pref} allows no other frontend", file=sys.stderr)
@@ -801,7 +803,7 @@ def launch_tui(
                 continue_last=continue_last,
             )
         )
-    if pref in ("", "pi", "pi-tui") and pi_tui_available():
+    if pref in ("", "pi", "pi-tui") and has_pi:
         from .ui_bridge import PiTuiStartError, run_pi_tui
 
         try:

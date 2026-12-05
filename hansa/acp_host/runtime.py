@@ -971,9 +971,20 @@ class AntigravityCoordinatorHost:
                 await old.close(terminate_timeout=1.5)
             except Exception:
                 pass
-        self.driver = self._create_coordinator_driver()
-        await self.driver.start()
-        await self._open_coordinator_session()
+        replacement = self._create_coordinator_driver()
+        self.driver = replacement
+        try:
+            await replacement.start()
+            await self._open_coordinator_session()
+        except BaseException:
+            # A06: a half-started replacement (its process up, session/new refused) is closed and dropped, so the
+            # host never keeps a driver without a session
+            self.driver = None
+            try:
+                await replacement.close(terminate_timeout=1.5)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         self._usage_baseline = {}
         self._usage_is_cumulative = False
         if self.lifecycle is not None:
@@ -1544,6 +1555,11 @@ class AntigravityCoordinatorHost:
         await self._flush_memory_if_warranted()
         return await self._compact_only_unlocked()
 
+    def _driver_has_live_session(self) -> bool:
+        """A06: a coordinator driver that is running and has an open session."""
+        drv = self.driver
+        return drv is not None and bool(drv.is_running) and bool(getattr(drv, "session_id", ""))
+
     async def _enforce_working_context_budget_unlocked(self) -> None:
         assert self.driver is not None and self.lifecycle is not None
         before = self.driver.context_used
@@ -1563,7 +1579,7 @@ class AntigravityCoordinatorHost:
             flushed = await self._flush_memory_if_warranted()
         except Exception as exc:  # noqa: BLE001
             await self._emit({"type": "system_log", "text": f"hansa: pre-compact memory flush skipped ({exc})"})
-        if self.driver is None or not self.driver.is_running:
+        if not self._driver_has_live_session():
             # A06: the flush wedged and its respawn failed: no live session to compact; the turn fails
             raise RuntimeError("coordinator respawn failed")
 
@@ -1574,7 +1590,7 @@ class AntigravityCoordinatorHost:
         except ACPStallTimeoutError as exc:
             compact_failed = True
             await self._emit({"type": "system_log", "text": f"hansa: proactive /compact stalled: {exc}"})
-            if self.driver is None or not self.driver.is_running:
+            if not self._driver_has_live_session():
                 # A06: _guard_wedged's respawn failed: never report the turn as a success with a dead driver
                 if exc.wedged:
                     raise RuntimeError("coordinator respawn failed") from exc

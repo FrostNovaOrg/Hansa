@@ -41,7 +41,8 @@ WRITE_TIMEOUT_SEC = 5.0  # A06: a client that does not drain a frame within this
 MAX_BACKLOG = 512  # frames kept for the frontend before it connects
 MAX_QUEUED_PROMPTS = 64  # A06: principal prompts waiting behind the running turn
 MAX_PENDING_SLASH = 16  # A02: slash commands waiting behind the running one
-MAX_PENDING_CONTROL = 16  # A02: cancel / list_sessions requests in flight at once
+MAX_PENDING_CONTROL = 16  # A02: cancel requests in flight at once (their own set: never crowded out)
+MAX_PENDING_LISTS = 16  # A02: list_sessions requests in flight at once
 CONNECT_TIMEOUT_SEC = 20.0  # A05: how long the Node frontend has to connect and authenticate
 SHUTDOWN_GRACE_SEC = 2.0  # how long the frontend has to exit after "shutdown", then after SIGTERM
 UI_SOCKET_LETTER = "u"  # one letter per socket kind in the shared short folder (runtime uses h and i, notify c)
@@ -249,7 +250,9 @@ class UIBridgeServer:
             uid = _writer_peer_uid(writer)
         except OSError as exc:
             return f"peer credentials unavailable: {exc}"
-        if uid is not None and uid != os.getuid():
+        if uid is None:  # F-01: fail closed where the peer's account cannot be verified
+            return "peer credentials unavailable"
+        if uid != os.getuid():
             return "peer runs as another account"
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=self._auth_timeout)
@@ -292,21 +295,30 @@ class UIBridgeServer:
             return
         # Authenticated: become the one live client and flush buffered startup frames in order
         async with self._send_lock:
-            self._writer = writer
-            self._connected.set()
-            pending = list(self._backlog)
-            self._backlog.clear()
-            dropped, self.backlog_dropped = self.backlog_dropped, 0
-            if dropped:
-                pending.append({
-                    "type": "system_log",
-                    "level": "warn",
-                    "text": f"前端连接前缓冲已满，已丢弃 {dropped} 条较新的事件。",
-                    "overflow": dropped,
-                })
-            for payload in pending:
-                if not await self._write_unlocked(writer, payload):
-                    break
+            # F-01: claim the single client slot atomically: another connection may have authenticated meanwhile;
+            # the newcomer is refused and the live client is never replaced or disconnected
+            if self._closed or self._writer is not None:
+                why = "bridge closed" if self._closed else "another client is connected"
+            else:
+                self._writer = writer
+                self._connected.set()
+                pending = list(self._backlog)
+                self._backlog.clear()
+                dropped, self.backlog_dropped = self.backlog_dropped, 0
+                if dropped:
+                    pending.append({
+                        "type": "system_log",
+                        "level": "warn",
+                        "text": f"前端连接前缓冲已满，已丢弃 {dropped} 条较新的事件。",
+                        "overflow": dropped,
+                    })
+                for payload in pending:
+                    if not await self._write_unlocked(writer, payload):
+                        break
+        if why:
+            self._reject(why)
+            await self._drop(writer)
+            return
         try:
             while not self._closed and self._writer is writer:
                 try:
@@ -430,7 +442,8 @@ async def _run_pi_tui_async(
     start_error = ""
     slash_lock = asyncio.Lock()
     slash_tasks: set[asyncio.Task[Any]] = set()
-    control_tasks: set[asyncio.Task[Any]] = set()
+    control_tasks: set[asyncio.Task[Any]] = set()  # cancel and /cancel
+    list_tasks: set[asyncio.Task[Any]] = set()  # list_sessions
 
     def _status_payload() -> dict[str, Any]:
         snap = host.status_snapshot() if host is not None else {}
@@ -494,16 +507,29 @@ async def _run_pi_tui_async(
                 await bridge.send({"type": "system_log", "level": "warn", "text": f"无法列出会话：{exc}"})
         await bridge.send({"type": "sessions_list", "sessions": sessions})
 
-    def spawn_control(coro: Any) -> asyncio.Task[Any] | None:
+    def spawn_tracked(coro: Any, bucket: set[asyncio.Task[Any]], cap: int) -> asyncio.Task[Any] | None:
         # A02: cancel and list_sessions run off the NDJSON reader as tracked tasks, so a quit frame behind a slow
         # one is read (and sets quit_event) at once; teardown cancels whatever is still running
-        if len(control_tasks) >= MAX_PENDING_CONTROL:
+        if len(bucket) >= cap:
             coro.close()
             return None
         task = asyncio.create_task(coro)
-        control_tasks.add(task)
-        task.add_done_callback(control_tasks.discard)
+        bucket.add(task)
+        task.add_done_callback(bucket.discard)
         return task
+
+    def spawn_cancel() -> asyncio.Task[Any] | None:
+        # A02: cancels have their own set, so pending session lists can never crowd one out; with MAX_PENDING_CONTROL
+        # cancels already in flight the newest of them stands for this one (cancel_turn is idempotent)
+        task = spawn_tracked(cancel_turn(), control_tasks, MAX_PENDING_CONTROL)
+        if task is None and control_tasks:
+            task = next(iter(control_tasks))
+        return task
+
+    async def sessions_list_full() -> None:
+        await bridge.send({"type": "system_log", "level": "warn",
+                           "text": f"会话列表请求过多（{MAX_PENDING_LISTS} 条进行中），请稍后重试。"})
+        await bridge.send({"type": "sessions_list", "sessions": []})
 
     async def on_client_message(msg: dict[str, Any]) -> asyncio.Task[Any] | None:
         nonlocal queued_count
@@ -512,7 +538,7 @@ async def _run_pi_tui_async(
             quit_event.set()
             return None
         if mtype == "cancel":
-            return spawn_control(cancel_turn())
+            return spawn_cancel()
         if mtype == "prompt":
             text = str(msg.get("text") or "").strip()
             if not text:
@@ -530,7 +556,10 @@ async def _run_pi_tui_async(
             await bridge.send({"type": "queue_update", "count": queued_count})
             return None
         if mtype == "list_sessions":
-            return spawn_control(send_sessions_list())
+            task = spawn_tracked(send_sessions_list(), list_tasks, MAX_PENDING_LISTS)
+            if task is None:
+                await sessions_list_full()
+            return task
         if mtype == "slash":
             line = str(msg.get("line") or "").strip()
             if not line:
@@ -543,7 +572,7 @@ async def _run_pi_tui_async(
                 await bridge.send({"type": "system_log", "level": "warn", "text": "协调席仍在连接中，请稍候…"})
                 return None
             if cmd == "/cancel":
-                return spawn_control(cancel_turn())
+                return spawn_cancel()
             task = dispatch_slash(line)
             if task is None:
                 await bridge.send({
@@ -727,9 +756,9 @@ async def _run_pi_tui_async(
     finally:
         quit_event.set()
         remove_token_file(token_path)
-        for task in [*slash_tasks, *control_tasks]:
+        for task in [*slash_tasks, *control_tasks, *list_tasks]:
             task.cancel()
-        for task in [*tasks, *list(slash_tasks), *list(control_tasks)]:
+        for task in [*tasks, *list(slash_tasks), *list(control_tasks), *list(list_tasks)]:
             if not task.done():
                 task.cancel()
             try:
