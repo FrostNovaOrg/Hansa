@@ -116,31 +116,33 @@ def keepalive_cache_read_delta(
 ) -> tuple[int, bool]:
     """(cached tokens this turn read, whether the counters are cumulative).
 
-    agy may report usage per turn or as running session totals. Running totals never go down, so the counters
-    are taken as cumulative only when none of cached read, input and output fell since the previous turn's
-    reading (baseline) and one of these holds:
-    - input plus cached read exceeds what one turn can read (1.5x the context window in use, plus slack);
-    - this session already showed cumulative counters (known_cumulative, reset with the session);
-    - cached read did not move while input or output grew (a cumulative miss: one turn's own cached read
-      would not repeat exactly while it read more new tokens).
-    Then the turn's own cached read is the growth since the baseline, so an earlier hit never hides a later
-    miss. Identical counters, or input/output that went down, are per-turn readings and count as they are."""
-    cur = {k: max(0, int(current.get(k) or 0)) for k in ("cached_read", "input", "output")}
-    if not baseline or not any(int(baseline.get(k) or 0) for k in ("cached_read", "input", "output")):
+    agy may report usage per turn or as running session totals. With base the previous turn's reading:
+    (a) no baseline (empty or all zero): (cached_read, False);
+    (b) any counter went down: per-turn proof, (cached_read, False);
+    (c) known_cumulative and every counter monotonic (unchanged totals included): the growth
+        cached_read - base cached_read, True, so unchanged totals read 0 and never mask a miss;
+    (d) not known yet and monotonic: cumulative (the growth, True) only when the window is positive and
+        max(cached_read, input) exceeds int(window * 1.5) + 1024 (max, not the sum: a per-turn input that
+        already includes the cached tokens never looks cumulative), or when the base cached read is positive,
+        cached read did not move and input grew by at least that cached prefix (an early cumulative miss);
+    (e) otherwise (flat cached read with modest growth, or an identical reading): per-turn, (cached_read, False)."""
+    keys = ("cached_read", "input", "output")
+    cur = {k: max(0, int(current.get(k) or 0)) for k in keys}
+    base = {k: max(0, int((baseline or {}).get(k) or 0)) for k in keys}
+    if not any(base.values()):  # (a)
         return cur["cached_read"], False
-    base = {k: max(0, int(baseline.get(k) or 0)) for k in ("cached_read", "input", "output")}
-    if cur == base:
-        return cur["cached_read"], False  # the same per-turn reading again: a hit as reported
-    monotonic = all(cur[k] >= base[k] for k in cur)
-    if not monotonic:
+    if any(cur[k] < base[k] for k in keys):  # (b)
         return cur["cached_read"], False
+    growth = cur["cached_read"] - base["cached_read"]
+    if known_cumulative:  # (c)
+        return growth, True
     window = max(0, int(context_used or 0))
-    over_window = window > 0 and (cur["input"] + cur["cached_read"]) > int(window * 1.5) + 1024
-    flat_cache = base["cached_read"] > 0 and cur["cached_read"] == base["cached_read"] and (
-        cur["input"] > base["input"] or cur["output"] > base["output"])
-    if over_window or known_cumulative or flat_cache:
-        return max(0, cur["cached_read"] - base["cached_read"]), True
-    return cur["cached_read"], False
+    over_window = window > 0 and max(cur["cached_read"], cur["input"]) > int(window * 1.5) + 1024
+    early_miss = (base["cached_read"] > 0 and cur["cached_read"] == base["cached_read"]
+                  and cur["input"] - base["input"] >= base["cached_read"])
+    if over_window or early_miss:  # (d)
+        return growth, True
+    return cur["cached_read"], False  # (e)
 
 
 def _describe_error(exc: BaseException) -> str:
@@ -1255,7 +1257,7 @@ class AntigravityCoordinatorHost:
                 ctx = self.driver.context_used if self.driver is not None else 0
                 _, cumulative = keepalive_cache_read_delta(
                     counters, self._usage_baseline, ctx, known_cumulative=self._usage_is_cumulative)
-                self._usage_is_cumulative = self._usage_is_cumulative or cumulative
+                self._usage_is_cumulative = cumulative  # a drop (per-turn proof) resets it
                 self._usage_baseline = counters
 
     async def _preempt_keepalive(self) -> None:
@@ -1397,8 +1399,8 @@ class AntigravityCoordinatorHost:
                 ctx = self.driver.context_used if self.driver is not None else 0
                 cached_read, cumulative = keepalive_cache_read_delta(
                     counters, self._usage_baseline, ctx, known_cumulative=self._usage_is_cumulative)
-                self._usage_is_cumulative = self._usage_is_cumulative or cumulative
-                if any(counters.values()):
+                if any(counters.values()):  # a reply without usage is no reading: it changes neither
+                    self._usage_is_cumulative = cumulative  # a drop (per-turn proof) resets it
                     self._usage_baseline = counters
                 return {
                     "ok": True,

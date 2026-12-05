@@ -190,11 +190,17 @@ class HelperBroker:
         self._closed = False
 
     def lookup_session(self, session_id: str, run_id: str = "") -> HelperSessionContext | None:
-        if session_id and session_id in self.active_runs:
-            return self.active_runs[session_id]
-        if run_id and run_id in self._by_run_id:
-            return self._by_run_id[run_id]
-        return None
+        """The helper run a tool call belongs to, placed only by its exact ACP session id (registered before any
+        prompt). A run id never places a call on its own: a missing or stale session id is unknown (None, so the
+        host gives the restricted role) even while a run with that id is active; a given run id must match."""
+        if not session_id:
+            return None
+        ctx = self.active_runs.get(session_id)
+        if ctx is None:
+            return None
+        if run_id and ctx.run_id != run_id:
+            return None
+        return ctx
 
     def _max_wall_sec(self) -> float:
         helpers_cfg = self.policy.get("helpers") if isinstance(self.policy.get("helpers"), dict) else {}
@@ -515,7 +521,7 @@ class HelperBroker:
                 try:
                     if timed_out:
                         # a runaway helper: no polite session/close, end its process (group) quickly
-                        await drv.close(terminate_timeout=1.0, skip_close_session=True)
+                        await drv.close(terminate_timeout=0.5, skip_close_session=True)
                     else:
                         await drv.close()
                 except BaseException:

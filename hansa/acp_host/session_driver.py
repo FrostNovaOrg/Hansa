@@ -652,7 +652,9 @@ class ACPProcessDriver:
             )
             self.initialized = True
         except BaseException:
-            await self.close()
+            # never initialized (failed, cancelled or past a deadline): no session to close politely, and the
+            # process may ignore SIGTERM, so it is ended quickly instead of after the default 5s grace
+            await self.close(terminate_timeout=0.3, skip_close_session=True)
             raise
         dumped = _to_plain_dict(init_resp)
         self.agent_info = dumped.get("agentInfo") or {}

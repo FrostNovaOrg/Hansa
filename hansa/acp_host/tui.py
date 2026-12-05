@@ -317,7 +317,6 @@ def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | Non
 
     try:
         fd = stream.fileno()
-        pending = bytearray()
         # the stream's own text encoding and error handling (a Latin-1 terminal stays Latin-1), else UTF-8
         encoding = getattr(stream, "encoding", None) or "utf-8"
         errors = getattr(stream, "errors", None) or "replace"
@@ -329,8 +328,22 @@ def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | Non
         except LookupError:
             encoding, errors = "utf-8", "replace"
 
-        def decode(raw: bytes) -> str:
-            return codecs.getincrementaldecoder(encoding)(errors).decode(raw, final=True)
+        # one persistent incremental decoder: bytes are decoded first (a character split across reads, or a
+        # multi-byte encoding such as UTF-16 whose newline is not a lone 0x0A byte, is never mangled) and lines
+        # are split in the decoded text
+        decoder = codecs.getincrementaldecoder(encoding)(errors)
+        pending: list[str] = [""]
+
+        def flush_lines() -> None:
+            buf = pending[0]
+            while True:
+                nl = buf.find("\n")
+                if nl < 0:
+                    break
+                line, buf = buf[: nl + 1], buf[nl + 1:]
+                pending[0] = buf
+                deliver(line)
+            pending[0] = buf
 
         def on_readable() -> None:
             try:
@@ -344,19 +357,15 @@ def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | Non
                     loop.remove_reader(fd)
                 except Exception:  # noqa: BLE001
                     pass
-                if pending:
-                    deliver(decode(bytes(pending)))
-                    pending.clear()
+                pending[0] += decoder.decode(b"", final=True)
+                flush_lines()
+                if pending[0]:
+                    deliver(pending[0])
+                    pending[0] = ""
                 deliver(None)
                 return
-            pending.extend(chunk)
-            while True:
-                nl = pending.find(b"\n")
-                if nl < 0:
-                    break
-                line = bytes(pending[: nl + 1])
-                del pending[: nl + 1]
-                deliver(decode(line))
+            pending[0] += decoder.decode(chunk)
+            flush_lines()
 
         loop.add_reader(fd, on_readable)
 

@@ -1691,8 +1691,10 @@ def private_socket_dir(max_filename_bytes: int = 20) -> str:
 
 def socket_path(pid: int) -> str:
     """A short inbox path for a session hansa starts, in a folder only this account can open."""
-    d = private_socket_dir()
-    path = os.path.join(d, f"c{pid}.sock")
+    name = f"c{pid}.sock"
+    # the folder is chosen for this name's real byte length (not a fixed reserve), so a long TMPDIR still fits
+    d = private_socket_dir(max_filename_bytes=len(name.encode("utf-8")))
+    path = os.path.join(d, name)
     try:
         if stat.S_ISSOCK(os.lstat(path).st_mode):  # left by an earlier process with this pid
             os.unlink(path)

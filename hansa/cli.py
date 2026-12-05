@@ -2656,6 +2656,12 @@ def cmd_coordinator(a):
     # a run that ends by itself (-p ...): neither refused beside a running session nor recorded as the session's start
     talk = up.interactive(rest)
     theirs = account.desk_account(desk.root)
+    ag_opts = None
+    if not theirs and up.desk_coordinator_kind(desk) == "antigravity":
+        # A08: the Antigravity words are checked (and --help / --version answered) before coordinator_desk
+        # prepares anything, so a refused word leaves a new desk exactly as it was (no coordinator.json)
+        ag_opts = _antigravity_preflight(desk, rest)
+        talk = not ag_opts["print"]
     if theirs:
         # root on the account's desk: the account may have put links where hansa expects files, so root
         # neither reads nor writes there. The account's hansa does the desk's part and says how to start
@@ -2673,25 +2679,12 @@ def cmd_coordinator(a):
             print(line, file=sys.stderr)  # each starts with hansa's name
     # Route 2A: Antigravity ACP coordinator (TUI-first Python ACP Host + Auto-Approval + Helper Broker)
     if plan.get("coordinator_kind") == "antigravity":
-        coord_antigravity.assert_not_cross_account_root(desk)
-        opts = _parse_antigravity_coordinator_args(rest)
-        if opts["help"]:
-            print(ANTIGRAVITY_COORDINATOR_HELP)
-            raise SystemExit(0)
-        if opts["version"]:
-            print(f"hansa {build()} (antigravity ACP coordinator)")
-            raise SystemExit(0)
+        opts = ag_opts if ag_opts is not None else _antigravity_preflight(desk, rest)
 
         import asyncio
-        from .acp_host import acp_available
         from .acp_host.runtime import run_one_off
         from .acp_host.tui import launch_tui
 
-        if not acp_available():
-            raise SystemExit(
-                "hansa: Antigravity coordinator requires the `agent-client-protocol` Python package "
-                "(create a Python 3.10-3.15 .venv and run: .venv/bin/pip install -r requirements-antigravity.txt)"
-            )
         plain = bool(opts["plain"])
         eff_model = opts["model"] or str(plan.get("model") or "")
         eff_effort = opts["effort"] or str(plan.get("effort") or "")
@@ -2986,6 +2979,26 @@ def _ag_option_value(rest: list[str], i: int, flag: str) -> str:
         raise SystemExit(f"hansa: {flag} needs a value{shown}; e.g. {flag} "
                          f"{'gemini-4-neon' if flag == '--model' else 'high'}")
     return value
+
+
+def _antigravity_preflight(desk: Desk, rest: list[str]) -> dict:
+    """The Antigravity coordinator's checks that change nothing: its words (a refused one ends here), --help and
+    --version, root on another account's desk, and the ACP package. The parsed words, when it may start."""
+    opts = _parse_antigravity_coordinator_args(rest)
+    if opts["help"]:
+        print(ANTIGRAVITY_COORDINATOR_HELP)
+        raise SystemExit(0)
+    if opts["version"]:
+        print(f"hansa {build()} (antigravity ACP coordinator)")
+        raise SystemExit(0)
+    coord_antigravity.assert_not_cross_account_root(desk)
+    from .acp_host import acp_available
+    if not acp_available():
+        raise SystemExit(
+            "hansa: Antigravity coordinator requires the `agent-client-protocol` Python package "
+            "(create a Python 3.10-3.15 .venv and run: .venv/bin/pip install -r requirements-antigravity.txt)"
+        )
+    return opts
 
 
 def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:

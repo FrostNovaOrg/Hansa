@@ -1572,7 +1572,75 @@ class ACPHostHardeningTest(DeskCase):
         self.assertTrue(res.get("timed_out"))
         self.assertLess(took, 3.0)
 
+    def test_f13_a_missing_or_stale_session_id_never_borrows_an_active_helper_run(self) -> None:
+        from hansa.acp_host.helper_broker import HelperSessionContext
+        from hansa.acp_host.runtime import RESTRICTED_ROLE
+
+        broker, _ = self._broker()
+        transcript = session_driver.TranscriptBuffer()
+        transcript.record_principal_request("Genuine request")
+        ctx = HelperSessionContext(run_id="r-op", role="operator", session_id="hlp-live", cwd=self.desk.root,
+                                   transcript=transcript)
+        broker.active_runs["hlp-live"] = ctx
+        broker._by_run_id["r-op"] = ctx
+        # placed only by the exact session id, and a given run id must match it
+        self.assertIs(broker.lookup_session("hlp-live"), ctx)
+        self.assertIs(broker.lookup_session("hlp-live", "r-op"), ctx)
+        for sid, run_id in (("", "r-op"), ("hlp-stale", "r-op"), ("hlp-live", "r-other"), ("", "")):
+            with self.subTest(sid=sid, run_id=run_id):
+                self.assertIsNone(broker.lookup_session(sid, run_id))
+
+        host, _ = self._host(_HostDriver())
+        host.helper_broker = broker
+        for sid in ("", "hlp-stale"):
+            for claimed in ("helper:operator", "operator", ""):
+                with self.subTest(sid=sid, claimed=claimed):
+                    role, got, origin, _ = host._resolve_call_context(sid, claimed, "r-op", default_cwd=None)
+                    self.assertEqual(role, RESTRICTED_ROLE)
+                    self.assertEqual(got.principal_requests, [])
+                    self.assertEqual(origin, "hansa_untrusted")
+        role, got, _, _ = host._resolve_call_context("hlp-live", "", "r-op", default_cwd=None)
+        self.assertEqual((role, got), ("operator", transcript))
+
+    def test_rt8_a_helper_stuck_in_initialize_ends_promptly_at_its_deadline(self) -> None:
+        """A real agent process that never answers initialize and ignores SIGTERM: a 0.5s helper deadline returns
+        well before the driver's default 5s grace, and the process is gone."""
+        import time as _time
+
+        from hansa.acp_host.helper_broker import HelperBroker
+
+        pid_file = self.tmp / "stuck.pid"
+        agent = self.tmp / "stuck_agent.py"
+        agent.write_text(
+            "import os, signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+            "while True:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        broker = HelperBroker(
+            desk=self.desk, command_factory=lambda _r: [sys.executable, str(agent)], base_env=dict(os.environ),
+            hook_rpc_socket="", authorized_repos=[], policy={"helpers": {"max_wall_sec": 0.5}},
+            coordinator_model="gemini-4-neon", warm_pool=False, provider_name="ag",
+        )
+
+        async def run():
+            t0 = _time.monotonic()
+            res = await asyncio.wait_for(broker.run_helper(role="scout", prompt="look around"), timeout=30)
+            return res, _time.monotonic() - t0
+
+        res, took = asyncio.run(run())
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("timed_out"), res)
+        self.assertLess(took, 2.5)
+        self.assertEqual((broker.active_runs, broker._active_drivers), ({}, {}))
+        if pid_file.exists():  # the agent had started: it was ended (SIGKILL after the short grace) and reaped
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
+
     def test_rt8_helper_run_stops_at_its_wall_clock_deadline(self) -> None:
+        import time as _time
         from unittest import mock
 
         broker, _ = self._broker({"helpers": {"max_wall_sec": 1}})
@@ -1580,9 +1648,14 @@ class ACPHostHardeningTest(DeskCase):
         broker._spawn_driver = mock.AsyncMock(return_value=fake)
 
         async def run():
-            return await asyncio.wait_for(broker.run_helper(role="scout", prompt="look around"), timeout=30)
+            t0 = _time.monotonic()
+            res = await asyncio.wait_for(broker.run_helper(role="scout", prompt="look around"), timeout=30)
+            return res, _time.monotonic() - t0
 
-        res = asyncio.run(run())
+        res, took = asyncio.run(run())
+        # stopped at the configured 1s limit, not later and not before
+        self.assertGreaterEqual(took, 0.9)
+        self.assertLess(took, 2.0)
         self.assertFalse(res["ok"])
         self.assertTrue(res["timed_out"])
         self.assertIn("wall-clock", res["error"])
@@ -1736,6 +1809,77 @@ class ACPHostHardeningTest(DeskCase):
         asyncio.run(run())
         self.assertEqual(regular.read_text(encoding="utf-8"), "not a socket")
 
+    def test_f10_f18_servers_verify_the_folder_at_bind_time_and_never_touch_umask(self) -> None:
+        """The successful start() path of HookRPCServer and InboxBridge (the bind itself mocked, so this runs in a
+        sandbox without sockets): the folder is verified (made 0700, never a link) before the bind, the socket is
+        made 0600, and the process-wide umask is never changed."""
+        import stat as st
+        from unittest import mock
+
+        class FakeServer:
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                pass
+
+        binds: list = []
+
+        async def fake_start_unix_server(handler, path=None, **kw):
+            parent = os.path.dirname(path)
+            pst = os.lstat(parent)
+            binds.append({"path": path, "parent_mode": st.S_IMODE(pst.st_mode), "parent_uid": pst.st_uid,
+                          "parent_is_link": st.S_ISLNK(pst.st_mode), "limit": kw.get("limit")})
+            with open(path, "w", encoding="utf-8"):  # stands in for the bound socket, so the chmod is seen
+                pass
+            os.chmod(path, 0o644)
+            return FakeServer()
+
+        makers = {
+            "hook_rpc": lambda p: hook_rpc.HookRPCServer(p),
+            "inbox": lambda p: inbox_bridge.InboxBridge(p),
+        }
+        for name, make in makers.items():
+            with self.subTest(server=name):
+                binds.clear()
+                base = self.tmp / f"bind-{name}"
+                base.mkdir()
+                umask = mock.Mock(wraps=os.umask)
+                with mock.patch.object(asyncio, "start_unix_server", fake_start_unix_server), \
+                        mock.patch.object(os, "umask", umask):
+                    # 1. a missing folder is made 0700 before the bind
+                    fresh = base / "fresh" / "s.sock"
+                    srv = make(fresh)
+                    self.assertEqual(asyncio.run(srv.start()), fresh)
+                    asyncio.run(srv.close())
+                    # 2. a loose (0755) folder is tightened to 0700 before the bind
+                    loose = base / "loose"
+                    loose.mkdir(mode=0o755)
+                    os.chmod(loose, 0o755)
+                    srv = make(loose / "s.sock")
+                    asyncio.run(srv.start())
+                    self.assertEqual(st.S_IMODE(os.stat(loose / "s.sock").st_mode), 0o600)
+                    asyncio.run(srv.close())
+                    # 3. a symlinked folder is refused: no bind at all
+                    real = base / "real"
+                    real.mkdir(mode=0o700)
+                    (base / "link").symlink_to(real, target_is_directory=True)
+                    with self.assertRaises(OSError):
+                        asyncio.run(make(base / "link" / "s.sock").start())
+                    # 4. a non-socket already at the path is never replaced: no bind
+                    taken = base / "taken"
+                    taken.mkdir(mode=0o700)
+                    (taken / "s.sock").write_text("not a socket", encoding="utf-8")
+                    with self.assertRaises(FileExistsError):
+                        asyncio.run(make(taken / "s.sock").start())
+                umask.assert_not_called()
+                self.assertEqual([b["path"] for b in binds], [str(fresh), str(loose / "s.sock")])
+                for b in binds:
+                    self.assertEqual((b["parent_mode"], b["parent_uid"], b["parent_is_link"]), (0o700, os.getuid(), False))
+                    self.assertIsNotNone(b["limit"])
+                self.assertEqual(st.S_IMODE(os.lstat(loose).st_mode), 0o700)
+                self.assertEqual((taken / "s.sock").read_text(encoding="utf-8"), "not a socket")
+
     def test_f10_short_socket_folder_skips_a_symlinked_or_foreign_one(self) -> None:
         import stat as st
         from unittest import mock
@@ -1823,6 +1967,58 @@ class ACPHostHardeningTest(DeskCase):
         self.assertEqual(str(path.parent), str(base_b / uid_dir))
         self.assertLessEqual(len(str(path).encode("utf-8")), notify.SOCKET_PATH_MAX_BYTES)
         self.assertFalse((base_88 / uid_dir).exists())  # never made: it could not hold the socket
+
+    def test_f10_claude_inbox_socket_path_fits_an_80_byte_tmpdir_folder(self) -> None:
+        """notify.socket_path budgets for its own c<pid>.sock name, not a fixed 20 bytes: an 80-byte
+        TMPDIR/hansa-<uid> (XDG unset, /tmp unusable) still gives a path of at most 100 bytes."""
+        import stat as st
+        from unittest import mock
+
+        uid_dir = f"hansa-{os.getuid()}"
+        fake_base = "/" + "q" * (80 - 1 - len(uid_dir) - 1)
+        folder = f"{fake_base}/{uid_dir}"
+        self.assertEqual(len(folder.encode("utf-8")), 80)
+        real_lstat = os.lstat
+        seen: list[str] = []
+
+        def mkdir(path, *a, **kw):
+            seen.append(os.fspath(path))
+            if os.fspath(path) == folder:
+                raise FileExistsError(path)
+            raise PermissionError(path)  # /tmp (and anything else) is unusable here
+
+        def lstat(path, *a, **kw):
+            if os.fspath(path) == folder:
+                return os.stat_result((st.S_IFDIR | 0o700, 0, 0, 2, os.getuid(), os.getgid(), 64, 0, 0, 0))
+            if os.fspath(path).startswith(folder + "/"):
+                raise FileNotFoundError(path)
+            return real_lstat(path, *a, **kw)
+
+        env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+        env["TMPDIR"] = fake_base
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(os, "mkdir", mkdir), \
+                mock.patch.object(os, "lstat", lstat), mock.patch.object(os, "utime", lambda *a, **kw: None):
+            path = notify.socket_path(12345)
+            # a name that does not fit is still refused rather than overflowing the budget
+            with self.assertRaises(RuntimeError):
+                notify.private_socket_dir(max_filename_bytes=20)
+        self.assertEqual(path, f"{folder}/c12345.sock")
+        self.assertEqual(len(path.encode("utf-8")), 92)
+        self.assertLessEqual(len(path.encode("utf-8")), notify.SOCKET_PATH_MAX_BYTES)
+        self.assertIn(folder, seen)
+
+        # the same with a real 80-byte folder, when this machine's temporary folder is short enough to build one
+        pad = 80 - 1 - len(uid_dir) - len(str(self.tmp).encode("utf-8")) - 1
+        if pad < 1:
+            self.skipTest("this machine's temporary folder is too long for a real 80-byte socket folder")
+        base = self.tmp / ("t" * pad)
+        base.mkdir()
+        env["TMPDIR"] = str(base)
+        with mock.patch.dict(os.environ, env, clear=True):
+            path = notify.socket_path(12345)
+        self.assertEqual(os.path.dirname(path), str(base / uid_dir))
+        self.assertLessEqual(len(path.encode("utf-8")), notify.SOCKET_PATH_MAX_BYTES)
+        self.assertEqual(st.S_IMODE(real_lstat(os.path.dirname(path)).st_mode), 0o700)
 
     # ------------------------------------------------------------------ session driver: RT-4 / RT-7 / RT-12 / RT-14 / RT-10
 
@@ -2091,16 +2287,16 @@ class ACPHostHardeningTest(DeskCase):
         # per-turn counters: the value itself
         self.assertEqual(keepalive_cache_read_delta({"cached_read": 39_500, "input": 600},
                                                     {"cached_read": 39_000, "input": 1_000}, 40_000), (39_500, False))
-        # running totals: only the growth counts; no growth is a miss
+        # running totals past what one turn can read: only the growth counts; no growth is a miss
         base = {"cached_read": 50_000, "input": 60_000}
-        self.assertEqual(keepalive_cache_read_delta({"cached_read": 50_000, "input": 61_000}, base, 40_000), (0, True))
-        self.assertEqual(keepalive_cache_read_delta({"cached_read": 90_000, "input": 61_500}, base, 40_000),
+        self.assertEqual(keepalive_cache_read_delta({"cached_read": 50_000, "input": 61_000}, base, 30_000), (0, True))
+        self.assertEqual(keepalive_cache_read_delta({"cached_read": 90_000, "input": 61_500}, base, 30_000),
                          (40_000, True))
         self.assertEqual(keepalive_cache_read_delta({"cached_read": 7, "input": 1}, {}, 40_000), (7, False))
 
         usage = lambda cached, inp: {"text": ".", "usage": {"cachedReadTokens": cached, "inputTokens": inp}}  # noqa: E731
         drv = _HostDriver([usage(50_000, 61_000), usage(90_000, 61_500)])
-        drv.context_used = 40_000
+        drv.context_used = 30_000
         host, _ = self._host(drv)
         host._usage_baseline = dict(base)
         first = asyncio.run(host.run_keepalive_ping("ping"))
@@ -2108,35 +2304,78 @@ class ACPHostHardeningTest(DeskCase):
         second = asyncio.run(host.run_keepalive_ping("ping"))
         self.assertEqual(second["cached_read_tokens"], 40_000)
 
-    def test_a12_early_cumulative_miss_and_per_turn_hits(self) -> None:
+    def test_a12_acceptance_table(self) -> None:
+        """The five cases of keepalive_cache_read_delta, (a) to (e)."""
         from hansa.acp_host.runtime import keepalive_cache_read_delta as delta
 
         window = 100_000
         base = {"cached_read": 20_000, "input": 30_000, "output": 500}
-        # flat cached read while input/output grew, far below 1.5x the window: a cumulative miss
-        self.assertEqual(delta({"cached_read": 20_000, "input": 31_000, "output": 600}, base, window), (0, True))
-        self.assertEqual(delta({"cached_read": 20_000, "input": 30_000, "output": 650}, base, window), (0, True))
-        # identical per-turn readings stay a hit, as do readings whose input or output went down
+        # (a) empty or all-zero baseline: the reading as it is, never cumulative
+        for empty in ({}, {"cached_read": 0, "input": 0, "output": 0}):
+            self.assertEqual(delta({"cached_read": 25_000, "input": 30_500}, empty, window), (25_000, False))
+            self.assertEqual(delta({"cached_read": 25_000, "input": 30_500}, empty, window, known_cumulative=True),
+                             (25_000, False))
+        # (b) any counter that went down proves per-turn counters, also when the session looked cumulative
+        for cur in ({"cached_read": 21_000, "input": 400, "output": 20},
+                    {"cached_read": 20_000, "input": 31_000, "output": 100},
+                    {"cached_read": 19_000, "input": 90_000, "output": 900}):
+            self.assertEqual(delta(cur, base, window), (cur["cached_read"], False))
+            self.assertEqual(delta(cur, base, window, known_cumulative=True), (cur["cached_read"], False))
+        # (c) known cumulative and monotonic: the growth, unchanged totals included (0: a miss, never masked)
+        self.assertEqual(delta(dict(base), base, window, known_cumulative=True), (0, True))
+        self.assertEqual(delta({"cached_read": 25_000, "input": 30_500, "output": 550}, base, window,
+                               known_cumulative=True), (5_000, True))
+        # (d) not known yet: past 1.5x the window (max, not the sum) ...
+        self.assertEqual(delta({"cached_read": 20_000, "input": 160_000, "output": 600}, base, window), (0, True))
+        self.assertEqual(delta({"cached_read": 170_000, "input": 30_000, "output": 600}, base, window),
+                         (150_000, True))
+        # ... where a per-turn input that includes the cached tokens never looks cumulative
+        self.assertEqual(delta({"cached_read": 90_000, "input": 100_000, "output": 600}, base, window),
+                         (90_000, False))
+        self.assertEqual(delta({"cached_read": 25_000, "input": 160_000}, base, 0), (25_000, False))  # no window
+        # ... or an early miss: cached read flat while input grew by at least the cached prefix
+        self.assertEqual(delta({"cached_read": 20_000, "input": 50_000, "output": 600}, base, window), (0, True))
+        self.assertEqual(delta({"cached_read": 20_000, "input": 50_000, "output": 500}, base, window), (0, True))
+        # (e) ambiguous, taken as per-turn: flat cached read with modest growth, or an identical reading
+        self.assertEqual(delta({"cached_read": 20_000, "input": 31_000, "output": 600}, base, window),
+                         (20_000, False))
+        self.assertEqual(delta({"cached_read": 20_000, "input": 49_999, "output": 500}, base, window),
+                         (20_000, False))
         self.assertEqual(delta(dict(base), base, window), (20_000, False))
-        self.assertEqual(delta({"cached_read": 21_000, "input": 400, "output": 20}, base, window), (21_000, False))
-        self.assertEqual(delta({"cached_read": 20_000, "input": 31_000, "output": 100}, base, window), (20_000, False))
-        # growing cached read with growing input under the window: per turn, unless the session showed totals
-        grow = {"cached_read": 25_000, "input": 30_500, "output": 550}
-        self.assertEqual(delta(grow, base, window), (25_000, False))
-        self.assertEqual(delta(grow, base, window, known_cumulative=True), (5_000, True))
-        self.assertEqual(delta(grow, {}, window, known_cumulative=True), (25_000, False))  # no baseline yet
+        self.assertEqual(delta({"cached_read": 25_000, "input": 30_500, "output": 550}, base, window),
+                         (25_000, False))
 
-        # the host keeps the flag for the session and drops it with the session
+    def test_a12_per_turn_hits_and_cumulative_misses_through_the_host(self) -> None:
         usage = lambda c, i, o: {"text": ".", "usage": {"cachedReadTokens": c, "inputTokens": i, "outputTokens": o}}  # noqa: E731
-        drv = _HostDriver([usage(20_000, 31_000, 600), usage(25_000, 31_500, 650)])
-        drv.context_used = window
-        host, _ = self._host(drv)
-        host._usage_baseline = {"cached_read": 20_000, "input": 30_000, "output": 500}
-        first = asyncio.run(host.run_keepalive_ping("ping"))
-        self.assertEqual((first["cached_read_tokens"], first["usage_cumulative"]), (0, True))
+
+        def pings(readings, window):
+            drv = _HostDriver([usage(*r) for r in readings])
+            drv.context_used = window
+            host, _ = self._host(drv)
+            out = [asyncio.run(host.run_keepalive_ping("ping")) for _ in readings]
+            return host, [(r["cached_read_tokens"], r["usage_cumulative"]) for r in out]
+
+        # per-turn counters, a constant 20000 cached tokens with modest input/output growth: three hits
+        host, got = pings([(20_000, 1_000, 100), (20_000, 1_200, 150), (20_000, 1_300, 200)], 30_000)
+        self.assertEqual([g[0] for g in got], [20_000, 20_000, 20_000])
+        self.assertFalse(host._usage_is_cumulative)
+        # known cumulative totals that stop growing: 20000, then misses (0, 0)
+        host, got = pings([(20_000, 60_000, 500), (20_000, 61_000, 600), (20_000, 61_000, 600)], 30_000)
+        self.assertEqual(got, [(20_000, False), (0, True), (0, True)])
         self.assertTrue(host._usage_is_cumulative)
-        second = asyncio.run(host.run_keepalive_ping("ping"))
-        self.assertEqual((second["cached_read_tokens"], second["usage_cumulative"]), (5_000, True))
+        # a later drop proves per-turn counters and resets the flag
+        drv = _HostDriver([usage(5_000, 2_000, 50)])
+        drv.context_used = 30_000
+        host.driver = drv
+        res = asyncio.run(host.run_keepalive_ping("ping"))
+        self.assertEqual((res["cached_read_tokens"], res["usage_cumulative"]), (5_000, False))
+        self.assertFalse(host._usage_is_cumulative)
+        # a real turn's reading updates the flag the same way
+        host._note_turn_usage(usage(20_000, 60_000, 600))
+        host._note_turn_usage(usage(20_000, 61_000, 700))
+        self.assertTrue(host._usage_is_cumulative)
+        host._note_turn_usage(usage(3_000, 500, 20))
+        self.assertFalse(host._usage_is_cumulative)
         host._after_session_change(context_used=0)
         self.assertEqual((host._usage_baseline, host._usage_is_cumulative), ({}, False))
 
@@ -2297,6 +2536,98 @@ class ACPHostHardeningTest(DeskCase):
         self.assertEqual(read_all("utf-8", "日本語\n中文\n".encode("utf-8")), ["日本語\n", "中文\n", None])
         # an undecodable byte is replaced, never stops the reader
         self.assertEqual(read_all("utf-8", b"ok\xff\nnext\n"), ["ok\ufffd\n", "next\n", None])
+        # UTF-16LE: its newline is two bytes (0a 00); lines are split after decoding, never at a raw 0x0a byte
+        text = "\u65e5\u672c\u8a9e fran\u00e7ais\n\u4e2d\u6587 \u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac\n/quit\n"
+        self.assertEqual(read_all("utf-16-le", text.encode("utf-16-le")),
+                         ["\u65e5\u672c\u8a9e fran\u00e7ais\n", "\u4e2d\u6587 \u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac\n", "/quit\n", None])
+        # a character whose bytes arrive in two reads (one decoder for the whole stream)
+        self.assertEqual(read_all("utf-16-le", "\u9996\n".encode("utf-16-le") + "\u0a0a".encode("utf-16-le")),
+                         ["\u9996\n", "\u0a0a", None])
+
+    def test_a03_stdin_reader_decodes_a_character_split_across_reads(self) -> None:
+        import io
+
+        from hansa.acp_host.tui import start_stdin_reader
+
+        for encoding, text in (("utf-16-le", "\u65e5\u672c \u4e2d\u6587\n/quit\n"), ("utf-8", "\u65e5\u672c \u4e2d\u6587\n/quit\n")):
+            with self.subTest(encoding=encoding):
+                payload = text.encode(encoding)
+                r, w = os.pipe()
+                stream = io.TextIOWrapper(os.fdopen(r, "rb", buffering=0), encoding=encoding)
+                self.addCleanup(stream.close)
+
+                async def run() -> list:
+                    q: asyncio.Queue = asyncio.Queue()
+                    stop = start_stdin_reader(asyncio.get_running_loop(), q.put_nowait, stream)
+                    got = []
+                    # one byte per read: every multi-byte character and newline is split across reads
+                    for i in range(len(payload)):
+                        os.write(w, payload[i:i + 1])
+                        await asyncio.sleep(0)
+                        await asyncio.sleep(0)
+                        while not q.empty():
+                            got.append(q.get_nowait())
+                    os.close(w)
+                    while not got or got[-1] is not None:
+                        got.append(await asyncio.wait_for(q.get(), timeout=10))
+                    stop()
+                    return got
+
+                self.assertEqual(asyncio.run(run()), ["\u65e5\u672c \u4e2d\u6587\n", "/quit\n", None])
+
+    def test_a03_plain_cli_quit_exits_on_a_utf16le_pipe_with_multilingual_input(self) -> None:
+        import subprocess
+        import time as _time
+
+        prompts = self.tmp / "prompts.json"
+        script = self.tmp / "plain_quit_utf16.py"
+        script.write_text(
+            "import asyncio, json, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "sys.stdin.reconfigure(encoding='utf-16-le')\n"
+            "from hansa.desk import Desk\n"
+            "from hansa.acp_host import tui\n"
+            "seen = []\n"
+            "class FakeHost:\n"
+            "    def __init__(self, desk, **kw):\n"
+            "        self.replayed_history = []\n"
+            "    async def start(self):\n"
+            "        return {'session_id': 's'}\n"
+            "    async def send_prompt(self, text, **kw):\n"
+            "        seen.append(text)\n"
+            f"        open({str(prompts)!r}, 'w', encoding='utf-8').write(json.dumps(seen))\n"
+            "        return {'text': 'ok'}\n"
+            "    async def close(self):\n"
+            "        return None\n"
+            "tui.AntigravityCoordinatorHost = FakeHost\n"
+            "code = asyncio.run(tui.run_plain_cli(Desk.find(sys.argv[1])))\n"
+            "print('EXITED', code, flush=True)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen([sys.executable, str(script), str(self.desk.root)], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        try:
+            proc.stdin.write("\u65e5\u672c\u8a9e fran\u00e7ais \u4e2d\u6587\n".encode("utf-16-le"))
+            proc.stdin.flush()
+            deadline = _time.monotonic() + 60  # wait for the prompt itself, with seconds of room
+            while not prompts.exists() and _time.monotonic() < deadline and proc.poll() is None:
+                _time.sleep(0.05)
+            proc.stdin.write("/quit\n".encode("utf-16-le"))
+            proc.stdin.flush()  # stdin stays open: the CLI must not wait for EOF
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.fail("the plain CLI did not exit after /quit on a UTF-16LE pipe")
+            out = proc.stdout.read().decode("utf-8", errors="replace")
+            err = proc.stderr.read().decode("utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("EXITED 0", out)
+            self.assertEqual(json.loads(prompts.read_text(encoding="utf-8")), ["\u65e5\u672c\u8a9e fran\u00e7ais \u4e2d\u6587"])
+        finally:
+            proc.stdin.close()
 
     def test_a03_plain_cli_quit_exits_promptly_while_stdin_stays_open(self) -> None:
         import subprocess
@@ -2322,6 +2653,8 @@ class ACPHostHardeningTest(DeskCase):
         )
         proc = subprocess.Popen([sys.executable, str(script), str(self.desk.root)], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(proc.stdout.close)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         try:
             proc.stdin.write(b"/quit\n")

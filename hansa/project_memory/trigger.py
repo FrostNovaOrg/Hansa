@@ -505,6 +505,12 @@ def _evaluate_stop_locked(
             state["awaiting_checkpoint_reply"] = False
             save_runtime_state(state, data_root)
         return False, "untrusted_turn", state
+    if effective_origin != "principal":
+        # every other non-principal turn (system, coordinator_delegation, ...) never asks for a checkpoint
+        if state.get("awaiting_checkpoint_reply"):
+            state["awaiting_checkpoint_reply"] = False
+            save_runtime_state(state, data_root)
+        return False, "non_principal_turn", state
 
     if continuation_active:
         state["awaiting_checkpoint_reply"] = False

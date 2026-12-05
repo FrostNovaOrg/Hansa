@@ -1337,6 +1337,42 @@ class AntigravityResumeFixesTest(DeskCase):
         self.assertNotIn("trust", said)
         self.assertEqual(up.restart_plan(self.desk, {})["coordinator_kind"], "antigravity")
 
+    def test_a08_a_refused_word_or_help_leaves_a_new_antigravity_desk_untouched(self) -> None:
+        """A08: hansa coordinator on a fresh Antigravity desk checks its words (and answers --help / --version, and
+        refuses without the ACP package) before preparing the desk: nothing is written, the desk stays new, and
+        hansa up's first start still says so."""
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        from hansa import acp_host, cli, up
+
+        self._configure_ag()
+        self.assertTrue(up.new_desk(self.desk))
+        before = sorted(str(p.relative_to(self.desk.root)) for p in self.desk.root.rglob("*"))
+        cases = [(["--plian"], "unknown option"), (["--effort", "--plain"], "needs a value"),
+                 (["--model"], "needs a value"), (["--help"], None), (["--version"], None),
+                 (["--plain"], "agent-client-protocol")]
+        for words, said in cases:
+            with self.subTest(words=words):
+                out = io.StringIO()
+                with mock.patch.object(acp_host, "acp_available", return_value=False), \
+                        mock.patch.object(cli, "coordinator_desk", wraps=cli.coordinator_desk) as prepared, \
+                        contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as caught:
+                    cli.cmd_coordinator(SimpleNamespace(desk=str(self.desk.root), rest=list(words)))
+                prepared.assert_not_called()
+                if said is None:
+                    self.assertEqual(caught.exception.code, 0)
+                    self.assertTrue(out.getvalue().strip())
+                else:
+                    self.assertIn(said, str(caught.exception.code))
+                self.assertTrue(up.new_desk(self.desk))
+                self.assertEqual(up.read_coordinator(self.desk), {})
+                self.assertEqual(sorted(str(p.relative_to(self.desk.root)) for p in self.desk.root.rglob("*")), before)
+        said, _, ok = self._coordinator_up()
+        self.assertTrue(ok)
+        self.assertIn("No recorded coordinator start, and a new desk; starting Antigravity ACP coordinator", said)
+
     def test_up_replays_the_saved_antigravity_ui_choice(self) -> None:
         from hansa import up
 
