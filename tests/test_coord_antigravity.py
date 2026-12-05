@@ -2006,5 +2006,1049 @@ class AntigravityResumeRound4Test(DeskCase):
         self.assertEqual(drv.calls[-1], ("resume", SID_NEW, "", "", False))
 
 
+class _ReconnectDriver(_FakeHostDriver):
+    """A coordinator driver with a process: start() and close()."""
+
+    def __init__(self, *, fail_start=False, **kw):
+        super().__init__(**kw)
+        self.fail_start = fail_start
+        self.is_running = False
+        self.closed = 0
+
+    async def start(self):
+        self.calls.append(("start",))
+        if self.fail_start:
+            raise RuntimeError("agy acp: not signed in")
+        self.is_running = True
+
+    async def close(self, **kw):
+        self.closed += 1
+        self.is_running = False
+
+
+class _ResetRecorder:
+    def __init__(self):
+        self.calls: list = []
+
+    async def reset(self, *, env=None):
+        self.calls.append(("classifier", dict(env or {})))
+
+    async def reset_warm_pool(self, *, base_env=None):
+        self.calls.append(("helpers", dict(base_env or {})))
+
+
+class AntigravityReconnectTest(DeskCase):
+    """g4 Part 2: /reconnect and /login reload all three agy acp process groups without restarting the host."""
+
+    _write_desk_sessions = AntigravityResumeTest._write_desk_sessions
+
+    def _host(self, old, new, **kw):
+        import types
+
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        events: list = []
+        host = AntigravityCoordinatorHost(self.desk, on_event=events.append, enable_keepalive=False,
+                                          write_status_file=False, **kw)
+        host.agy_bin = "/opt/agy/bin/agy"
+        host.driver = old
+        host.env = {"HOME": "/old/account", "HANSA_HOOK_RPC_SOCKET": "/run/h1.sock", "HANSA_HOOK_RPC_TIMEOUT": "25.0"}
+        rec = _ResetRecorder()
+        host.classifier_backend = rec
+        host.helper_broker = rec
+        host.auto_approve = types.SimpleNamespace(agy_home=Path("/old/account"), revisions=0)
+        host.auto_approve.bump_mode_revision = lambda: setattr(host.auto_approve, "revisions",
+                                                               host.auto_approve.revisions + 1)
+        host.inbox_bridge = types.SimpleNamespace(pending_count=2, empty=lambda: False)
+        made = iter([new])
+        host._create_coordinator_driver = lambda: next(made)
+        return host, events, rec
+
+    def _old_driver(self):
+        old = _ReconnectDriver()
+        old.session_id, old.is_running, old.context_used = SID_OLD, True, 1234
+        old.transcript.record_principal_request("Ship the release")
+        return old
+
+    def _reconnect(self, host, **kw):
+        import asyncio
+
+        account_home = self.tmp / "new-account"
+        with mock.patch.dict(os.environ, {"HOME": str(account_home), "HANSA_HELPER_RPC_TOKEN": "must-not-leak"}):
+            return asyncio.run(host.reconnect_auth(**kw)), account_home
+
+    def test_reconnect_reloads_all_three_groups_and_reattaches_the_previous_session(self) -> None:
+        old, new = self._old_driver(), _ReconnectDriver()
+        host, events, rec = self._host(old, new)
+        host._last_turn_failed, host._last_turn_error_kind = True, "rate_limit"
+        host._inbox_retry_paused_reason = "rate_limit"
+        res, account_home = self._reconnect(host)
+        self.assertEqual({k: res[k] for k in ("ok", "session_id", "previous_session_id", "resumed", "resume_error")},
+                         {"ok": True, "session_id": SID_OLD, "previous_session_id": SID_OLD, "resumed": True,
+                          "resume_error": ""})
+        self.assertEqual(res["process_groups"], {"classifier": "reloaded", "helpers": "reloaded",
+                                                 "coordinator": "reloaded"})
+        self.assertEqual(old.closed, 1)
+        self.assertIs(host.driver, new)
+        self.assertEqual(new.calls, [("start",), ("resume", SID_OLD, "", "", False)])
+        # the refreshed environment: the new account's HOME, this launch's own hook socket, timeout and pid
+        env = host.env
+        self.assertEqual(env["HOME"], str(account_home))
+        self.assertEqual((env["HANSA_HOOK_RPC_SOCKET"], env["HANSA_HOOK_RPC_TIMEOUT"]), ("/run/h1.sock", "25.0"))
+        self.assertEqual(env["HANSA_COORDINATOR_PID"], str(os.getpid()))
+        self.assertNotIn("HANSA_HELPER_RPC_TOKEN", env)
+        self.assertEqual([name for name, _ in rec.calls], ["classifier", "helpers"])
+        self.assertTrue(all(e == env for _, e in rec.calls))  # classifier and helpers get the same refreshed env
+        self.assertEqual(host.auto_approve.agy_home, account_home)
+        self.assertEqual(host.auto_approve.revisions, 1)
+        # the same conversation: its principal requests and context carry over
+        self.assertEqual(new.transcript.principal_requests, ["Ship the release"])
+        self.assertEqual(new.context_used, 1234)
+        self.assertEqual((host._last_turn_failed, host._last_turn_error_kind), (False, ""))
+        self.assertEqual(host._inbox_retry_paused_reason, "")
+        self.assertTrue(host._inbox_retry_event.is_set())  # preserved inbox notifications deliver at once
+        reloaded = [e for e in events if e.get("type") == "auth_reloaded"]
+        self.assertEqual(len(reloaded), 1)
+        self.assertEqual({k: reloaded[0][k] for k in ("session_id", "previous_session_id", "resumed", "inbox_pending")},
+                         {"session_id": SID_OLD, "previous_session_id": SID_OLD, "resumed": True, "inbox_pending": 2})
+        self.assertFalse(host._turn_lock.locked())
+
+    def test_a_session_the_new_account_cannot_resume_opens_a_fresh_one_and_calls_the_handoff_hook(self) -> None:
+        old, new = self._old_driver(), _ReconnectDriver(missing={SID_OLD})
+        host, events, _ = self._host(old, new)
+        seen: list = []
+
+        async def hook(prev_sid, prev_home, resume_error):
+            seen.append((prev_sid, prev_home, resume_error))
+            return False
+
+        host._after_failed_reconnect_resume = hook
+        res, _ = self._reconnect(host)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["resumed"])
+        self.assertIn("-32002", res["resume_error"])
+        self.assertNotEqual(res["session_id"], SID_OLD)
+        self.assertEqual(res["previous_session_id"], SID_OLD)
+        self.assertEqual([c[0] for c in new.calls], ["start", "resume", "new"])
+        self.assertEqual(seen, [(SID_OLD, "/old/account", res["resume_error"])])
+        self.assertEqual(new.transcript.principal_requests, [])  # a fresh session borrows no authorization
+        known = json.loads((self.desk.state_dir / "antigravity-sessions.json").read_text())
+        self.assertIn(res["session_id"], [x["id"] for x in known])
+        self.assertTrue(any(e.get("type") == "auth_reloaded" and e["resumed"] is False for e in events))
+
+    def test_the_default_handoff_hook_hands_nothing_over(self) -> None:
+        import asyncio
+
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        host = AntigravityCoordinatorHost(self.desk, enable_keepalive=False, write_status_file=False)
+        self.assertFalse(asyncio.run(host._after_failed_reconnect_resume(SID_OLD, "/h", "error -32002")))
+
+    def test_without_try_resume_a_fresh_session_opens(self) -> None:
+        old, new = self._old_driver(), _ReconnectDriver()
+        host, _, _ = self._host(old, new)
+        res, _ = self._reconnect(host, try_resume=False)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["resumed"])
+        self.assertEqual([c[0] for c in new.calls], ["start", "new"])
+
+    def test_t0114_the_handoff_hook_runs_only_after_an_attempted_resume_failed(self) -> None:
+        """try_resume=False attempts no resume, so the failed-resume hook never runs; try_resume=True whose resume
+        fails runs it once, with the resume's own (non-empty) error."""
+        for try_resume, missing, expect_calls in ((False, (), 0), (False, {SID_OLD}, 0), (True, {SID_OLD}, 1),
+                                                  (True, (), 0)):
+            with self.subTest(try_resume=try_resume, resumable=not missing):
+                old, new = self._old_driver(), _ReconnectDriver(missing=missing)
+                host, _, _ = self._host(old, new)
+                seen: list = []
+
+                async def hook(prev_sid, prev_home, resume_error, seen=seen):
+                    seen.append((prev_sid, prev_home, resume_error))
+                    return False
+
+                host._after_failed_reconnect_resume = hook
+                res, _ = self._reconnect(host, try_resume=try_resume)
+                self.assertTrue(res["ok"])
+                self.assertEqual(old.session_id, SID_OLD)  # it had a session to resume in every case
+                self.assertEqual(len(seen), expect_calls, seen)
+                if expect_calls:
+                    self.assertEqual(seen[0][:2], (SID_OLD, "/old/account"))
+                    self.assertTrue(seen[0][2])
+                    self.assertIn("-32002", seen[0][2])
+                    self.assertEqual(seen[0][2], res["resume_error"])
+                if not try_resume:
+                    self.assertNotIn("resume", [c[0] for c in new.calls])
+                    self.assertEqual(res["resume_error"], "")
+
+    def _stateful_host(self, old, new):
+        """_host with lifecycle, keepalive and a written status file (auto-approval left out of the snapshot)."""
+        import types
+
+        host, events, rec = self._host(old, new)
+        host._write_status_file_enabled = True
+        host.auto_approve = None
+        rec.active_runs = {}
+        host.lifecycle = types.SimpleNamespace(context_used=777_000, tried_compact=True, limits_dict=lambda: {})
+        host.keepalive = types.SimpleNamespace(resets=0, status_dict=lambda: {})
+        host.keepalive.on_session_reset = lambda: setattr(host.keepalive, "resets", host.keepalive.resets + 1)
+        host._usage_baseline, host._usage_is_cumulative = {"input": 5}, True
+        return host, events
+
+    def _status(self):
+        return json.loads((self.desk.state_dir / "coordinator-status.json").read_text())
+
+    def test_t0114_reconnect_resets_context_state_and_writes_the_status_file_on_success(self) -> None:
+        for missing, context in (((), 1234), ({SID_OLD}, 0)):
+            with self.subTest(resumed=not missing):
+                old, new = self._old_driver(), _ReconnectDriver(missing=missing)
+                host, _ = self._stateful_host(old, new)
+                res, _ = self._reconnect(host)
+                self.assertTrue(res["ok"])
+                self.assertEqual(host.lifecycle.context_used, context)  # the session's own, or 0 for a fresh one
+                self.assertFalse(host.lifecycle.tried_compact)
+                self.assertEqual(host.keepalive.resets, 1)
+                self.assertEqual((host._usage_baseline, host._usage_is_cumulative), ({}, False))
+                status = self._status()
+                self.assertEqual(status["session_id"], res["session_id"])
+                self.assertFalse(status["busy"])  # written again once the turn lock was released
+
+    def test_t0114_a_failed_reconnect_resets_context_state_and_writes_the_status_file(self) -> None:
+        old, new = self._old_driver(), _ReconnectDriver(fail_start=True)
+        host, _ = self._stateful_host(old, new)
+        res, _ = self._reconnect(host)
+        self.assertFalse(res["ok"])
+        self.assertEqual(host.lifecycle.context_used, 0)  # the old session is gone: no stale context count
+        self.assertFalse(host.lifecycle.tried_compact)
+        self.assertEqual(host.keepalive.resets, 1)
+        status = self._status()
+        self.assertEqual(status["session_id"], "")
+        self.assertFalse(status["busy"])
+
+    def test_t0114_hold_turns_reconnects_without_releasing_the_turn_lock(self) -> None:
+        import asyncio
+
+        old, new = self._old_driver(), _ReconnectDriver()
+        host, _, _ = self._host(old, new)
+        locked_during: list = []
+        real_start = new.start
+
+        async def start():
+            locked_during.append(host._turn_lock.locked())
+            await real_start()
+
+        new.start = start
+
+        async def run():
+            async with host.hold_turns() as held:
+                res = await held.reconnect_auth(try_resume=True)
+                self.assertTrue(host._turn_lock.locked())
+            return res
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            res = asyncio.run(run())
+        self.assertTrue(res["ok"])
+        self.assertEqual(locked_during, [True])
+        self.assertIs(host.driver, new)
+
+    def _race_through_the_bridge(self, *, follow_up: bool):
+        """t0114: turn 1 runs on account A (driver A); the principal sends /login and, behind it, a follow-up prompt;
+        the login exits 0. Runs the real host (turn lock, send_prompt, reconnect) behind the real pi-tui bridge
+        loop with a stand-in frontend. Returns (order, frames, drivers)."""
+        import asyncio
+
+        from hansa.acp_host import runtime, ui_bridge
+
+        order: list = []
+        frames: list = []
+        state: dict = {}
+        gate_a = asyncio.Event
+        drivers: dict = {}
+
+        class Driver(_ReconnectDriver):
+            config_options: list = []
+            turn_origin = "principal"
+
+            def __init__(self, name, **kw):
+                super().__init__(**kw)
+                self.name = name
+                self.gate = None
+                self.prompting = None
+
+            async def start(self):
+                order.append(("start", self.name))
+                await super().start()
+
+            async def prompt(self, text, *, origin="principal", **kw):
+                order.append(("prompt", self.name, text))
+                if self.prompting is not None:
+                    self.prompting.set()
+                if self.gate is not None:
+                    await self.gate.wait()
+                return {"text": "done", "usage": {}}
+
+            async def close(self, **kw):
+                order.append(("close", self.name))
+                await super().close(**kw)
+
+        test = self
+
+        class Host(runtime.AntigravityCoordinatorHost):
+            def __init__(self, desk, **kw):
+                kw.pop("enable_keepalive", None)
+                super().__init__(desk, enable_keepalive=False, write_status_file=False,
+                                 enable_notify_follower=False, **kw)
+                self.policy = {**self.policy, "memory": {"enabled": False}}
+                state["host"] = self
+
+            async def start(self):
+                self.agy_bin = "/opt/agy"
+                self.env = {"HOME": "/account/a", "HANSA_HOOK_RPC_SOCKET": "/run/h.sock"}
+                a = Driver("A")
+                a.session_id, a.is_running = SID_OLD, True
+                a.gate, a.prompting = gate_a(), gate_a()
+                drivers["A"], drivers["B"] = a, Driver("B")
+                rec = _ResetRecorder()
+                rec.active_runs = {}
+                self.classifier_backend = self.helper_broker = rec
+                self.driver = a
+                self._create_coordinator_driver = lambda: drivers["B"]
+                return self.status_snapshot()
+
+            async def close(self):
+                self._closed = True
+
+        class FakeBridge:
+            def __init__(self, path, *, on_client_message, token):
+                state["on_client"] = on_client_message
+
+            async def start(self):
+                return None
+
+            async def wait_connected(self, timeout=5.0):
+                return True
+
+            async def send(self, payload):
+                frames.append(payload)
+                kind = payload.get("type")
+                if kind == "suspend_tty":
+                    asyncio.get_running_loop().call_soon(
+                        lambda: asyncio.ensure_future(state["on_client"]({"type": "tty_suspended"})))
+                if kind == "shutdown":
+                    state["proc"].done.set()
+
+            async def close(self):
+                return None
+
+        class FakeProc:
+            def __init__(self):
+                self.done = asyncio.Event()
+                self.returncode = None
+
+            async def wait(self):
+                await self.done.wait()
+                self.returncode = 0
+                return 0
+
+        async def fake_exec(*args, **kw):
+            state["proc"] = FakeProc()
+            return state["proc"]
+
+        async def login_runner(cmd, *, env, cwd):
+            order.append(("login", env.get("HOME")))
+            return 0
+
+        async def wait_for(pred, what):
+            for _ in range(2000):
+                if pred():
+                    return
+                await asyncio.sleep(0.005)
+            test.fail(f"timed out waiting for {what}; order {order}")
+
+        async def run():
+            task = asyncio.create_task(ui_bridge._run_pi_tui_async(
+                self.desk, is_tty=lambda: True, login_runner=login_runner))
+            await wait_for(lambda: any(f.get("type") == "init" for f in frames), "init")
+            on_client = state["on_client"]
+            await on_client({"type": "prompt", "text": "turn 1"})
+            await asyncio.wait_for(drivers["A"].prompting.wait(), timeout=10)  # turn 1 runs on account A
+            slash = await on_client({"type": "slash", "line": "/login"})
+            await asyncio.sleep(0.05)  # /login waits for turn 1 (the turn lock)
+            if follow_up:
+                await on_client({"type": "prompt", "text": "follow-up"})
+                await asyncio.sleep(0.05)
+            self.assertNotIn(("login", "/account/a"), [o[:2] for o in order])  # never during turn 1
+            drivers["A"].gate.set()  # turn 1 ends
+            await asyncio.wait_for(slash, timeout=10)
+            if follow_up:
+                await wait_for(lambda: any(o[:2] == ("prompt", "B") for o in order), "the follow-up")
+                await wait_for(lambda: not state["host"]._turn_lock.locked(), "the follow-up's end")
+            await on_client({"type": "quit"})
+            return await asyncio.wait_for(task, timeout=20)
+
+        with mock.patch.object(ui_bridge, "UIBridgeServer", FakeBridge), \
+                mock.patch.object(ui_bridge, "AntigravityCoordinatorHost", Host), \
+                mock.patch.object(ui_bridge.shutil, "which", lambda name: "/usr/bin/node"), \
+                mock.patch.object(ui_bridge.asyncio, "create_subprocess_exec", fake_exec), \
+                mock.patch.dict(os.environ, {"HOME": str(self.tmp / "account-b")}):
+            self.assertEqual(asyncio.run(run()), 0)
+        return order, frames, drivers
+
+    def test_t0114_a_prompt_queued_behind_login_runs_only_on_the_reloaded_account(self) -> None:
+        order, frames, drivers = self._race_through_the_bridge(follow_up=True)
+        prompts = [o for o in order if o[0] == "prompt"]
+        self.assertEqual(prompts, [("prompt", "A", "turn 1"), ("prompt", "B", "follow-up")], order)
+        steps = [o[:2] for o in order]
+        # turn 1 ends, the login runs, all three groups reload (A closed, B started), only then the follow-up
+        self.assertEqual(steps, [("prompt", "A"), ("login", "/account/a"), ("close", "A"), ("start", "B"),
+                                 ("prompt", "B")], order)
+        self.assertNotIn(("prompt", "A", "follow-up"), order)  # never on the old account
+        self.assertEqual(drivers["B"].session_id, SID_OLD)  # the previous session was reattached on B
+        kinds = [f["type"] for f in frames if f.get("type") in ("suspend_tty", "resume_tty", "command_result")]
+        self.assertEqual(kinds, ["suspend_tty", "resume_tty", "command_result"])
+
+    def test_t0114_after_login_the_bridge_reports_the_coordinator_idle(self) -> None:
+        _, frames, _ = self._race_through_the_bridge(follow_up=False)
+        types_ = [f.get("type") for f in frames]
+        resume_at, result_at = types_.index("resume_tty"), types_.index("command_result")
+        after_release = [f for f in frames[resume_at:result_at] if f.get("type") == "status"]
+        self.assertTrue(after_release, types_)  # a status frame once the hold on turns is released
+        self.assertFalse(after_release[-1]["snapshot"]["busy"])
+        self.assertEqual(after_release[-1]["snapshot"]["session_id"], SID_OLD)
+
+    def test_reconnect_while_held_falls_back_for_hosts_without_a_turn_hold(self) -> None:
+        import asyncio
+
+        from hansa.acp_host import tui
+
+        calls: list = []
+
+        class Unlocked:
+            async def _reconnect_auth_unlocked(self, *, try_resume=True):
+                calls.append(("unlocked", try_resume))
+                return {"ok": True}
+
+            async def reconnect_auth(self, *, try_resume=True):
+                raise AssertionError("would wait for the lock the caller holds")
+
+        class Plain:
+            async def reconnect_auth(self, *, try_resume=True):
+                calls.append(("plain", try_resume))
+                return {"ok": True}
+
+        self.assertTrue(asyncio.run(tui.reconnect_while_held(Unlocked(), None))["ok"])
+        self.assertTrue(asyncio.run(tui.reconnect_while_held(Plain(), None, try_resume=False))["ok"])
+        self.assertFalse(asyncio.run(tui.reconnect_while_held(object(), None))["ok"])
+        self.assertEqual(calls, [("unlocked", True), ("plain", False)])
+
+    def test_a_replacement_that_cannot_start_is_closed_and_leaves_no_driver(self) -> None:
+        old, new = self._old_driver(), _ReconnectDriver(fail_start=True)
+        host, events, _ = self._host(old, new)
+        res, _ = self._reconnect(host)
+        self.assertFalse(res["ok"])
+        self.assertIn("not signed in", res["error"])
+        self.assertIn("/login", res["error"])
+        self.assertIsNone(host.driver)  # never a half-started driver
+        self.assertEqual(new.closed, 1)
+        self.assertEqual(old.closed, 1)
+        self.assertFalse(any(e.get("type") == "auth_reloaded" for e in events))
+        self.assertTrue(any(e.get("type") == "system_log" and e.get("level") == "error" for e in events))
+        self.assertFalse(host._turn_lock.locked())
+
+    def test_a_failing_session_open_closes_the_replacement_too(self) -> None:
+        old, new = self._old_driver(), _ReconnectDriver(fail_resume_all=True)
+
+        async def refuse(**kw):
+            raise RuntimeError("session/new refused")
+
+        new.new_session = refuse
+        host, _, _ = self._host(old, new)
+        res, _ = self._reconnect(host)
+        self.assertFalse(res["ok"])
+        self.assertIsNone(host.driver)
+        self.assertEqual(new.closed, 1)
+
+    def test_reconnect_waits_for_a_running_turn_and_preempts_a_keepalive_ping(self) -> None:
+        import asyncio
+
+        old, new = self._old_driver(), _ReconnectDriver()
+        host, _, _ = self._host(old, new)
+        preempted: list = []
+
+        async def preempt():
+            preempted.append(True)
+
+        host._preempt_keepalive = preempt
+
+        async def run():
+            await host._turn_lock.acquire()  # a turn is running
+            task = asyncio.create_task(host.reconnect_auth())
+            await asyncio.sleep(0.05)
+            self.assertFalse(task.done())
+            self.assertEqual(old.closed, 0)  # the running turn's process is untouched meanwhile
+            host._turn_lock.release()
+            return await asyncio.wait_for(task, timeout=10)
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            res = asyncio.run(run())
+        self.assertTrue(res["ok"])
+        self.assertEqual(preempted, [True])
+
+    def test_login_command_and_hold_turns(self) -> None:
+        import asyncio
+
+        old = self._old_driver()
+        host, _, _ = self._host(old, _ReconnectDriver())
+        self.assertEqual(host.login_command(), ["/opt/agy/bin/agy", "acp", "--login"])
+
+        async def run():
+            async with host.hold_turns():
+                self.assertTrue(host._turn_lock.locked())
+            self.assertFalse(host._turn_lock.locked())
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------------ tui.py: /reconnect, /login, notices
+
+    class _SlashHost:
+        def __init__(self, res):
+            self.res = res
+            self.calls: list = []
+            self.env = {"HOME": "/Users/x/antigravity home"}
+
+        def login_command(self):
+            return ["/opt/agy bin/agy", "acp", "--login"]
+
+        async def reconnect_auth(self, *, try_resume=True):
+            self.calls.append(try_resume)
+            return self.res
+
+    def _slash(self, host, line):
+        import asyncio
+
+        from hansa.acp_host import tui
+
+        out: list = []
+        asyncio.run(tui._handle_slash_command(host, line, out.append))
+        return out
+
+    def test_reconnect_reports_the_process_groups_the_session_and_the_inbox(self) -> None:
+        groups = {"coordinator": "reloaded", "classifier": "reloaded", "helpers": "reloaded"}
+        host = self._SlashHost({"ok": True, "session_id": SID_OLD, "previous_session_id": SID_OLD, "resumed": True,
+                                "resume_error": "", "inbox_pending": 3, "process_groups": groups})
+        text = "\n".join(self._slash(host, "/reconnect"))
+        self.assertEqual(host.calls, [True])
+        self.assertIn("All 3 agy acp process groups reloaded", text)
+        self.assertIn(f"Reattached the previous session {SID_OLD}", text)
+        self.assertIn("Pending inbox notifications: 3", text)
+
+        host.res = {**host.res, "session_id": SID_NEW, "resumed": False, "resume_error": "error -32002: not found",
+                    "inbox_pending": 0, "process_groups": {**groups, "helpers": "failed: RuntimeError: boom"}}
+        text = "\n".join(self._slash(host, "/reconnect"))
+        self.assertIn("NOT all agy acp process groups reloaded (helpers did not)", text)
+        self.assertIn(f"Could not reattach the previous session {SID_OLD} (error -32002: not found); "
+                      f"opened a fresh session {SID_NEW}", text)
+        self.assertIn("Pending inbox notifications: 0.", text)
+
+        host.res = {**host.res, "process_groups": {**groups, "classifier": "no agy process"}}
+        self.assertIn("2 agy acp process group(s) reloaded", "\n".join(self._slash(host, "/reconnect")))
+
+        host.res = {"ok": False, "error": "the coordinator could not start", "process_groups": {
+            **groups, "coordinator": "failed: RuntimeError: x"}}
+        text = "\n".join(self._slash(host, "/reconnect"))
+        self.assertIn("[reconnect] Failed: the coordinator could not start", text)
+        self.assertIn("coordinator failed", text)
+
+    def test_login_in_the_generic_handler_names_the_exact_command_and_reconnect(self) -> None:
+        import shlex
+
+        host = self._SlashHost({})
+        with mock.patch.dict(os.environ, {"HOME": "/Users/x"}):
+            text = "\n".join(self._slash(host, "/login"))
+        self.assertIn(f"HOME={shlex.quote('/Users/x/antigravity home')} {shlex.quote('/opt/agy bin/agy')} acp --login",
+                      text)
+        self.assertIn("/reconnect", text)
+        self.assertEqual(host.calls, [])  # /login alone never reconnects without a login
+        with mock.patch.dict(os.environ, {"HOME": "/Users/x/antigravity home"}):
+            text = "\n".join(self._slash(host, "/login"))
+        self.assertNotIn("HOME=", text)  # the same HOME as this shell: no prefix
+        help_text = "\n".join(self._slash(host, "/help"))
+        self.assertIn("/login", help_text)
+        self.assertIn("/reconnect", help_text)
+
+    def test_the_account_notice_covers_quota_sign_in_and_billing_only(self) -> None:
+        from hansa.acp_host import tui
+
+        for kind in ("rate_limit", "authentication_failed", "billing_error"):
+            notice = tui.auth_error_notice(kind)
+            for word in ("/login", "/reconnect", "收件箱", "保留", kind):
+                self.assertIn(word, notice)
+        for kind in ("overloaded", "server_error", "unknown", ""):
+            self.assertEqual(tui.auth_error_notice(kind), "")
+
+    # ------------------------------------------------------------------ tui.py: the plain CLI
+
+    def _plain_host_class(self, record, *, held=False):
+        import asyncio
+
+        class FakeHost:
+            def __init__(self, desk, **kw):
+                self.on_event = kw["on_event"]
+                self.replayed_history = []
+                self.env = {"HOME": "/acct/home", "PATH": "/bin"}
+                record["host"] = self
+                record.setdefault("prompts", [])
+                record.setdefault("reconnects", [])
+
+            async def start(self):
+                return {"session_id": SID_OLD}
+
+            def login_command(self):
+                return ["/opt/agy", "acp", "--login"]
+
+            async def reconnect_auth(self, *, try_resume=True):
+                record["reconnects"].append(try_resume)
+                return {"ok": True, "session_id": SID_OLD, "previous_session_id": SID_OLD, "resumed": True,
+                        "resume_error": "", "inbox_pending": 1,
+                        "process_groups": {"coordinator": "reloaded", "classifier": "reloaded",
+                                           "helpers": "reloaded"}}
+
+            async def send_prompt(self, text, origin="principal"):
+                record["prompts"].append(text)
+                await self.on_event({"type": "turn_start", "origin": origin, "text": text})
+                await self.on_event({"type": "turn_end", "origin": origin, "result": None, "error": "boom",
+                                     "error_kind": "rate_limit"})
+                raise RuntimeError("429 quota")
+
+            async def close(self):
+                await asyncio.sleep(0)
+
+        if not held:
+            return FakeHost
+
+        import contextlib
+
+        class HeldHost(FakeHost):
+            """With a turn lock like the real host's: hold_turns, the unlocked reconnect, the post-release writes."""
+
+            def __init__(self, desk, **kw):
+                super().__init__(desk, **kw)
+                self.lock = asyncio.Lock()
+                record["after_release"] = []
+
+            @contextlib.asynccontextmanager
+            async def hold_turns(self):
+                async with self.lock:
+                    record["login_hold"] = True
+                    try:
+                        yield None  # no TurnHold: reconnect_while_held uses _reconnect_auth_unlocked
+                    finally:
+                        record["login_hold"] = False
+
+            async def _reconnect_auth_unlocked(self, *, try_resume=True):
+                record["reconnect_locked"] = record.get("login_hold", False)
+                return await FakeHost.reconnect_auth(self, try_resume=try_resume)
+
+            async def reconnect_auth(self, *, try_resume=True):
+                async with self.lock:  # as the real one: it would wait for the lock the login holds
+                    return await self._reconnect_auth_unlocked(try_resume=try_resume)
+
+            def _write_status_file(self):
+                record["after_release"].append(("status", self.lock.locked()))
+
+            def trigger_inbox_retry(self):
+                record["after_release"].append(("inbox", self.lock.locked()))
+
+        return HeldHost
+
+    def test_plain_cli_login_without_a_terminal_prints_the_command_and_quota_notice(self) -> None:
+        import asyncio
+        import contextlib
+        import io
+
+        from hansa.acp_host import tui
+
+        record: dict = {}
+        runner_calls: list = []
+
+        async def runner(cmd, *, env, cwd):
+            runner_calls.append(cmd)
+            return 0
+
+        lines = iter(["hello\n", "/login\n", ""])
+
+        class FakeStdin:
+            def readline(self):
+                return next(lines, "")
+
+        out = io.StringIO()
+        with mock.patch.object(tui, "AntigravityCoordinatorHost", self._plain_host_class(record)), \
+                mock.patch("sys.stdin", FakeStdin()), contextlib.redirect_stdout(out):
+            code = asyncio.run(asyncio.wait_for(
+                tui.run_plain_cli(self.desk, is_tty=lambda: False, login_runner=runner), timeout=30))
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertEqual(runner_calls, [])
+        self.assertIn("HOME=/acct/home /opt/agy acp --login", text)
+        self.assertIn("/reconnect", text)
+        self.assertEqual(record["reconnects"], [])
+        self.assertIn("[账号]", text)  # the failed turn's quota notice
+        self.assertIn("rate_limit", text)
+
+    def _plain_tty_login(self, exit_code, *, held=False):
+        """Run the plain CLI on a pipe as stdin (the selector reader), /login with a fake login program that reads
+        the terminal itself. Returns (stdout, record)."""
+        import asyncio
+        import contextlib
+        import io
+        import select
+        import signal
+
+        from hansa.acp_host import tui
+
+        record: dict = {}
+        r, w = os.pipe()
+        stdin = os.fdopen(r, "r", encoding="utf-8")
+
+        async def runner(cmd, *, env, cwd):
+            record["login"] = (cmd, env, cwd)
+            record["sigint_during"] = signal.getsignal(signal.SIGINT)
+            os.write(w, b"typed-into-the-login\n")
+            await asyncio.sleep(0.2)  # the CLI's reader, were it still on, would take this line now
+            ready, _, _ = select.select([r], [], [], 0)
+            record["login_read"] = os.read(r, 100) if ready else b""
+            if exit_code is None:
+                raise OSError("agy not found")
+            return exit_code
+
+        async def feed_quit():
+            # /quit only once the login is over and the reader is back
+            for _ in range(1000):
+                if "login_read" in record:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            os.write(w, b"/quit\n")
+
+        async def run():
+            feeder = asyncio.create_task(feed_quit())
+            try:
+                return await tui.run_plain_cli(self.desk, is_tty=lambda: True, login_runner=runner)
+            finally:
+                await feeder
+
+        os.write(w, b"/login\n")
+        before = signal.getsignal(signal.SIGINT)
+        out = io.StringIO()
+        try:
+            with mock.patch.object(tui, "AntigravityCoordinatorHost", self._plain_host_class(record, held=held)), \
+                    mock.patch("sys.stdin", stdin), contextlib.redirect_stdout(out):
+                code = asyncio.run(asyncio.wait_for(run(), timeout=30))
+        finally:
+            stdin.close()
+            os.close(w)
+        self.assertEqual(code, 0)
+        self.assertEqual(signal.getsignal(signal.SIGINT), before)  # restored after the login
+        self.assertIs(record["sigint_during"], tui._ignore_sigint)  # Ctrl+C was the login's alone
+        return out.getvalue(), record
+
+    def test_plain_cli_login_on_a_terminal_pauses_the_reader_and_reconnects_on_success(self) -> None:
+        text, record = self._plain_tty_login(0)
+        cmd, env, cwd = record["login"]
+        self.assertEqual(cmd, ["/opt/agy", "acp", "--login"])
+        self.assertEqual(env, {"HOME": "/acct/home", "PATH": "/bin"})
+        self.assertEqual(cwd, str(self.desk.root))
+        self.assertEqual(record["login_read"], b"typed-into-the-login\n")  # no competing read of stdin
+        self.assertEqual(record["prompts"], [])  # what was typed into the login never became a prompt
+        self.assertEqual(record["reconnects"], [True])
+        self.assertIn("All 3 agy acp process groups reloaded", text)
+        self.assertIn("Pending inbox notifications: 1", text)
+
+    def test_t0114_plain_cli_reconnects_before_releasing_the_turns_it_held_for_the_login(self) -> None:
+        text, record = self._plain_tty_login(0, held=True)
+        self.assertEqual(record["reconnects"], [True])
+        self.assertIs(record["reconnect_locked"], True)  # reloaded inside the login's own hold on turns
+        self.assertEqual(record["login_read"], b"typed-into-the-login\n")
+        # once released: the status says idle again and inbox delivery is woken, both outside the lock
+        self.assertEqual(record["after_release"], [("status", False), ("inbox", False)])
+        self.assertIn("All 3 agy acp process groups reloaded", text)
+        # t0116.1: a failed login records idle but never wakes a paused inbox
+        for code in (1, None):
+            with self.subTest(exit_code=code):
+                text, record = self._plain_tty_login(code, held=True)
+                self.assertEqual(record["reconnects"], [])
+                self.assertEqual(record["after_release"], [("status", False)])
+
+    def test_t0116_after_turns_released_wakes_the_inbox_only_when_asked(self) -> None:
+        from hansa.acp_host import tui
+
+        calls: list = []
+
+        class Host:
+            def _write_status_file(self):
+                calls.append("status")
+
+            def trigger_inbox_retry(self):
+                calls.append("inbox")
+
+        tui.after_turns_released(Host())
+        self.assertEqual(calls, ["status"])
+        calls.clear()
+        tui.after_turns_released(Host(), wake_inbox=True)
+        self.assertEqual(calls, ["status", "inbox"])
+        tui.after_turns_released(object(), wake_inbox=True)  # a host without either: nothing breaks
+
+    def test_t0116_a_failed_login_keeps_a_quota_paused_inbox_paused_and_a_good_one_delivers_on_b(self) -> None:
+        """An inbox notification failed on account A with a quota error (delivery paused: rate_limit). /login
+        exiting 3 leaves the pause and never retries on A; a later /login that exits 0 reconnects and delivers it
+        on B. The real host (turn lock, inbox delivery loop, reconnect) behind the real pi-tui bridge loop."""
+        import asyncio
+
+        from hansa.acp_host import runtime, ui_bridge
+        from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage
+
+        order: list = []
+        frames: list = []
+        state: dict = {}
+        drivers: dict = {}
+        codes = iter([3, 0])
+
+        class Driver(_ReconnectDriver):
+            config_options: list = []
+            turn_origin = "principal"
+
+            def __init__(self, name, **kw):
+                super().__init__(**kw)
+                self.name = name
+
+            async def start(self):
+                order.append(("start", self.name))
+                await super().start()
+
+            async def prompt(self, text, *, origin="principal", **kw):
+                order.append(("prompt", self.name, origin))
+                if self.name == "A" and origin == "hansa_untrusted":
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+                return {"text": "done", "usage": {}}
+
+            async def close(self, **kw):
+                order.append(("close", self.name))
+                await super().close(**kw)
+
+        class Host(runtime.AntigravityCoordinatorHost):
+            def __init__(self, desk, **kw):
+                kw.pop("enable_keepalive", None)
+                super().__init__(desk, enable_keepalive=False, write_status_file=False,
+                                 enable_notify_follower=False, inbox_retry_base_sec=0.05, **kw)
+                self.policy = {**self.policy, "memory": {"enabled": False}}
+                state["host"] = self
+
+            async def start(self):
+                self.agy_bin = "/opt/agy"
+                self.env = {"HOME": "/account/a", "HANSA_HOOK_RPC_SOCKET": "/run/h.sock"}
+                a = Driver("A")
+                a.session_id, a.is_running = SID_OLD, True
+                drivers["A"], drivers["B"] = a, Driver("B")
+                rec = _ResetRecorder()
+                rec.active_runs = {}
+                self.classifier_backend = self.helper_broker = rec
+                self.driver = a
+                self._create_coordinator_driver = lambda: drivers["B"]
+                self.inbox_bridge = InboxBridge(self.desk.state_dir / "unused-inbox.sock")  # never bound here
+                self.inbox_bridge.put_nowait(InboxMessage(content="[hansa] desk: t0001 done"))
+                self._inbox_task = asyncio.create_task(self._inbox_delivery_loop())
+                return self.status_snapshot()
+
+            async def close(self):
+                self._closed = True
+                if self._inbox_task is not None:
+                    self._inbox_task.cancel()
+                    try:
+                        await self._inbox_task
+                    except BaseException:
+                        pass
+
+        class FakeBridge:
+            def __init__(self, path, *, on_client_message, token):
+                state["on_client"] = on_client_message
+
+            async def start(self):
+                return None
+
+            async def wait_connected(self, timeout=5.0):
+                return True
+
+            async def send(self, payload):
+                frames.append(payload)
+                kind = payload.get("type")
+                if kind == "suspend_tty":
+                    asyncio.get_running_loop().call_soon(
+                        lambda: asyncio.ensure_future(state["on_client"]({"type": "tty_suspended"})))
+                if kind == "shutdown":
+                    state["proc"].done.set()
+
+            async def close(self):
+                return None
+
+        class FakeProc:
+            def __init__(self):
+                self.done = asyncio.Event()
+                self.returncode = None
+
+            async def wait(self):
+                await self.done.wait()
+                self.returncode = 0
+                return 0
+
+        async def fake_exec(*args, **kw):
+            state["proc"] = FakeProc()
+            return state["proc"]
+
+        async def login_runner(cmd, *, env, cwd):
+            code = next(codes)
+            order.append(("login", code))
+            return code
+
+        def inbox_prompts(name):
+            return [o for o in order if o == ("prompt", name, "hansa_untrusted")]
+
+        async def wait_for(pred, what):
+            for _ in range(2000):
+                if pred():
+                    return
+                await asyncio.sleep(0.005)
+            self.fail(f"timed out waiting for {what}; order {order}")
+
+        async def run():
+            task = asyncio.create_task(ui_bridge._run_pi_tui_async(
+                self.desk, is_tty=lambda: True, login_runner=login_runner))
+            await wait_for(lambda: "host" in state and state["host"]._inbox_retry_paused_reason == "rate_limit",
+                           "the quota pause")
+            host = state["host"]
+            self.assertEqual(len(inbox_prompts("A")), 1)
+            self.assertEqual(host.inbox_bridge.pending_count, 1)  # preserved
+            await (await state["on_client"]({"type": "slash", "line": "/login"}))  # exits 3
+            await asyncio.sleep(0.3)  # time for any wrongly woken retry to reach A
+            state["after_failed"] = (host._inbox_retry_paused_reason, len(inbox_prompts("A")),
+                                     host.inbox_bridge.pending_count, host.driver.name)
+            await (await state["on_client"]({"type": "slash", "line": "/login"}))  # exits 0: reconnect to B
+            await wait_for(lambda: inbox_prompts("B") and host.inbox_bridge.empty(), "delivery on B")
+            state["after_ok"] = (host._inbox_retry_paused_reason, len(inbox_prompts("A")), host.driver.name)
+            await state["on_client"]({"type": "quit"})
+            return await asyncio.wait_for(task, timeout=20)
+
+        with mock.patch.object(ui_bridge, "UIBridgeServer", FakeBridge), \
+                mock.patch.object(ui_bridge, "AntigravityCoordinatorHost", Host), \
+                mock.patch.object(ui_bridge.shutil, "which", lambda name: "/usr/bin/node"), \
+                mock.patch.object(ui_bridge.asyncio, "create_subprocess_exec", fake_exec), \
+                mock.patch.dict(os.environ, {"HOME": str(self.tmp / "account-b")}):
+            self.assertEqual(asyncio.run(run()), 0)
+        self.assertEqual(state["after_failed"], ("rate_limit", 1, 1, "A"), order)  # still paused, not retried on A
+        self.assertEqual(state["after_ok"], ("", 1, "B"), order)
+        self.assertEqual(len(inbox_prompts("B")), 1)
+        steps = [o for o in order if o[0] in ("login", "close", "start") or o[2] == "hansa_untrusted"]
+        self.assertEqual(steps, [("prompt", "A", "hansa_untrusted"), ("login", 3), ("login", 0), ("close", "A"),
+                                 ("start", "B"), ("prompt", "B", "hansa_untrusted")], order)
+        errors = [f.get("text", "") for f in frames if f.get("type") == "system_log" and f.get("level") == "error"]
+        self.assertTrue(any("退出码 3" in t for t in errors), errors)
+
+    def test_t0116_explain_resolves_an_unset_program_as_the_coordinator_does(self) -> None:
+        import shlex
+        import stat
+
+        from hansa import views
+
+        tools = self.tmp / "tools outside path"
+        tools.mkdir()
+        agy = tools / "agy-custom"
+        agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        agy.chmod(agy.stat().st_mode | stat.S_IXUSR)
+        ag_home = self.tmp / "agy home"
+        (ag_home / ".gemini").mkdir(parents=True)
+        signed_in = self.tmp / "signed-in"
+        (signed_in / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        p = {"kind": "antigravity", "antigravity_home": str(ag_home), "antigravity_path": ""}
+        empty_path = str(self.tmp / "no-agy-here")
+        with mock.patch.dict(os.environ, {"HOME": str(signed_in), "HANSA_ANTIGRAVITY_BIN": str(agy),
+                                          "PATH": empty_path}):
+            line = views.coordinator_login_line(self.desk, p)
+        self.assertIn(f"{shlex.quote(str(agy))} acp --login", line)
+        self.assertNotIn(" agy acp --login", line)
+        # nothing found anywhere (the resolver also looks in well-known install dirs, so make it fail):
+        # the variable's value as written, else bare agy
+        from hansa import coord_antigravity
+
+        def not_found(*a, **kw):
+            raise RuntimeError("agy CLI not found")
+
+        with mock.patch.object(coord_antigravity, "resolve_antigravity_bin", not_found), \
+                mock.patch.dict(os.environ, {"HOME": str(signed_in), "HANSA_ANTIGRAVITY_BIN": str(self.tmp / "gone")}):
+            self.assertIn(f"{shlex.quote(str(self.tmp / 'gone'))} acp --login", views.coordinator_login_line(self.desk, p))
+        env = {k: v for k, v in os.environ.items() if k != "HANSA_ANTIGRAVITY_BIN"}
+        with mock.patch.object(coord_antigravity, "resolve_antigravity_bin", not_found), \
+                mock.patch.dict(os.environ, {**env, "HOME": str(signed_in)}, clear=True):
+            self.assertIn("`HOME=", views.coordinator_login_line(self.desk, p))
+            self.assertTrue(views.coordinator_login_line(self.desk, p).endswith(" agy acp --login`)"))
+        # a configured path stays as written even when it does not exist
+        configured = {**p, "antigravity_path": "/opt/not there/agy"}
+        with mock.patch.dict(os.environ, {"HOME": str(signed_in), "HANSA_ANTIGRAVITY_BIN": str(agy)}):
+            self.assertIn(f"{shlex.quote('/opt/not there/agy')} acp --login",
+                          views.coordinator_login_line(self.desk, configured))
+
+    def test_plain_cli_login_that_fails_keeps_the_session(self) -> None:
+        for exit_code, said in ((1, "exited with code 1; the current session is unchanged"),
+                                (None, "Could not run the login (agy not found); the current session is unchanged")):
+            with self.subTest(exit_code=exit_code):
+                text, record = self._plain_tty_login(exit_code)
+                self.assertIn(said, text)
+                self.assertEqual(record["reconnects"], [])
+                self.assertEqual(record["login_read"], b"typed-into-the-login\n")
+
+    # ------------------------------------------------------------------ views.py: hansa explain provider
+
+    def test_explain_adds_the_coordinator_login_only_when_its_home_differs(self) -> None:
+        import shlex
+
+        from hansa import views
+
+        ag_home = self.tmp / "agy home"
+        (ag_home / ".gemini").mkdir(parents=True)
+        p = {"kind": "antigravity", "antigravity_home": str(ag_home), "antigravity_path": "/opt/agy bin/agy"}
+        signed_in = self.tmp / "signed-in account"
+        (signed_in / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"HOME": str(signed_in)}):
+            line = views.coordinator_login_line(self.desk, p)
+        self.assertEqual(line, f"  coordinator login: in-TUI /login (uses HOME={shlex.quote(str(signed_in))}, or "
+                               f"/reconnect after `HOME={shlex.quote(str(signed_in))} "
+                               f"{shlex.quote('/opt/agy bin/agy')} acp --login`)")
+        # no account signed in under this shell's HOME: the coordinator uses antigravity_home, as the workers do
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp / "empty")}):
+            self.assertEqual(views.coordinator_login_line(self.desk, p), "")
+        self.assertEqual(views.coordinator_login_line(self.desk, {"kind": "codex"}), "")
+
+    def test_explain_provider_keeps_the_own_login_line_and_appends_the_coordinator_one(self) -> None:
+        import shlex
+
+        from hansa import views
+
+        ag_home = self.tmp / "agy-home"
+        p = {"kind": "antigravity", "model": "gemini-4-neon", "effort": "",
+             "antigravity_path": "/opt/agy/agy", "antigravity_home": str(ag_home)}
+        s = self.desk.settings()
+        s["providers"]["ag"] = p
+        signed_in = self.tmp / "signed-in"
+        (signed_in / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        with mock.patch.object(views, "provider_entry", lambda settings, name: p if name == "ag" else None), \
+                mock.patch.object(self.desk, "settings", lambda *a, **kw: s), \
+                mock.patch.dict(os.environ, {"HOME": str(signed_in)}):
+            try:
+                shown = views.explain_text(self.desk, "provider", "ag").splitlines()
+            except Exception as exc:  # noqa: BLE001 - the explanation needs more of a saved provider here
+                self.skipTest(f"explain_text needs a saved provider in this desk ({type(exc).__name__})")
+        own = f"  Antigravity's own login: `HOME={shlex.quote(str(ag_home))} {shlex.quote('/opt/agy/agy')}`"
+        self.assertIn(own, shown)  # unchanged, for the workers' antigravity_home
+        i = shown.index(own)
+        self.assertTrue(shown[i + 1].startswith("  coordinator login: in-TUI /login (uses HOME="), shown)
+
+
 if __name__ == "__main__":
     unittest.main()

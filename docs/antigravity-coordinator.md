@@ -91,6 +91,8 @@ Built-in TUI/CLI slash commands:
 - `/resume last` — switch to the newest other coordinator session. `/resume <id-or-prefix>` switches by full ID or a unique prefix of at least six characters.
 - `/model <id>` / `/effort <low|medium|high|xhigh>` — switch model or thinking level live
 - `/keepalive [on|off|status|30m|1h|now]`
+- `/login` — switch the Antigravity account without restarting. In pi-tui and the plain CLI on a terminal, the frontend hands the terminal to `agy acp --login` (run with the coordinator's own `HOME`) and takes it back afterwards. A successful login runs `/reconnect` on its own; a failed one leaves the current session as it is. Without a terminal, it prints the exact command to run.
+- `/reconnect` — after a login done elsewhere, restart the coordinator and classifier `agy acp` processes on the refreshed credentials and refresh the idle helper warm pool. A helper that is already running finishes on its current process; later helpers use the refreshed credentials. The previous session is reattached when the account can resume it; otherwise a fresh session opens. Pending inbox notifications are kept and their delivery resumes on its own (after any helper that is still running finishes). After a quota, sign-in, or billing failure, the TUI names both commands.
 - `/status` / `/cancel` / `/quit`
 
 ### Resume at startup

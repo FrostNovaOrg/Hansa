@@ -186,6 +186,25 @@ class AgyACPClassifierBackend:
             model_name = res.get("model") or self._stage_spec(stage)[0]
             return str(res.get("text") or ""), str(model_name), 0.0
 
+    async def reset(self, *, env: dict[str, str] | None = None) -> None:
+        """Drop both stages' warm `agy acp` processes (after an account switch), so the next review of each
+        stage spawns a fresh process with env (when given) and its refreshed credentials.
+
+        Each stage is reset under its own lock, so a review in flight finishes on its old process first; a
+        failing close never stops the reset."""
+        if env is not None:
+            self.base_env = dict(env)
+        for stage in ("fast", "full"):
+            async with self._locks[stage]:
+                drv = self._drivers.pop(stage, None)
+                self._call_counts[stage] = 0
+                self._session_counts[stage] = 0
+                if drv is not None:
+                    try:
+                        await drv.close(terminate_timeout=1.5)
+                    except Exception:  # noqa: BLE001 - a failing close never stops the reset
+                        pass
+
     async def close(self) -> None:
         for stage in ("fast", "full"):
             async with self._locks[stage]:

@@ -46,6 +46,22 @@ MAX_PENDING_LISTS = 16  # A02: list_sessions requests in flight at once
 CONNECT_TIMEOUT_SEC = 20.0  # A05: how long the Node frontend has to connect and authenticate
 SHUTDOWN_GRACE_SEC = 2.0  # how long the frontend has to exit after "shutdown", then after SIGTERM
 UI_SOCKET_LETTER = "u"  # one letter per socket kind in the shared short folder (runtime uses h and i, notify c)
+TTY_SUSPEND_TIMEOUT_SEC = 3.0  # /login: how long the frontend has to give the terminal up (tty_suspended)
+
+
+def _stdio_is_tty() -> bool:
+    """Whether this process's stdin and stdout are a terminal an interactive /login can use."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+async def _run_login_process(cmd: list[str], *, env: dict[str, str], cwd: str) -> int:
+    """The interactive login on the inherited terminal; its exit code."""
+    from .tui import run_login_process
+
+    return await run_login_process(cmd, env=env, cwd=cwd)
 
 
 class PiTuiStartError(RuntimeError):
@@ -439,9 +455,23 @@ async def _run_pi_tui_async(
     resume_session_id: str = "",
     continue_last: bool = False,
     connect_timeout: float = CONNECT_TIMEOUT_SEC,
+    is_tty: Any = None,
+    login_runner: Any = None,
 ) -> int:
-    from .tui import _handle_slash_command
+    from .runtime import _classify_turn_error
+    from .tui import (
+        _handle_slash_command,
+        _turns_held,
+        after_turns_released,
+        auth_error_notice,
+        login_command_text,
+        reconnect_report_lines,
+        reconnect_while_held,
+        sigint_to_login_only,
+    )
 
+    tty_check = is_tty or _stdio_is_tty
+    run_login_cmd = login_runner or _run_login_process
     node_bin = shutil.which("node")
     if not node_bin:
         raise PiTuiStartError("node is not installed on PATH")
@@ -462,6 +492,8 @@ async def _run_pi_tui_async(
     control_tasks: set[asyncio.Task[Any]] = set()  # cancel and /cancel
     list_tasks: set[asyncio.Task[Any]] = set()  # list_sessions
     overflow_tasks: set[asyncio.Task[Any]] = set()  # at most one "too many session lists" answer in flight
+    slash_overflow_tasks: set[asyncio.Task[Any]] = set()  # at most one "too many commands" answer in flight
+    tty_suspended = asyncio.Event()  # /login: the frontend has stopped drawing and given the terminal up
 
     def _status_payload() -> dict[str, Any]:
         snap = host.status_snapshot() if host is not None else {}
@@ -474,6 +506,59 @@ async def _run_pi_tui_async(
             "queued_prompts": queued_count,
         }
 
+    async def run_login() -> None:
+        """/login: the frontend gives the terminal up, agy's sign-in runs on it, the frontend always gets it back;
+        a successful sign-in reconnects at once, a failed one leaves the live session as it is."""
+        assert host is not None
+        cmd_text = login_command_text(host)
+        if not tty_check():
+            await bridge.send({"type": "system_log", "level": "warn",
+                               "text": f"这里不是交互式终端，无法直接登录。请在终端运行：{cmd_text}\n"
+                                       "登录完成后在此输入 /reconnect，协调席、分类器和助手进程会切换到新账号"
+                                       "（待投递的收件箱通知会保留）。"})
+            return
+        code: int | None = None
+        failure = ""
+        res: dict[str, Any] | None = None
+        try:
+            # no turn, keepalive ping or inbox delivery while the login owns the terminal, nor before its reconnect
+            async with _turns_held(host) as held:
+                tty_suspended.clear()
+                try:
+                    await bridge.send({"type": "suspend_tty"})
+                    try:
+                        await asyncio.wait_for(tty_suspended.wait(), timeout=TTY_SUSPEND_TIMEOUT_SEC)
+                    except asyncio.TimeoutError:
+                        failure = (f"前端没有交出终端，未运行登录。请在另一个终端运行：{cmd_text}，"
+                                   "然后在此输入 /reconnect。")
+                    else:
+                        try:
+                            with sigint_to_login_only():
+                                code = int(await run_login_cmd(host.login_command(), env=host.env,
+                                                               cwd=str(desk.root)))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            failure = f"登录命令未能运行（{exc}），当前会话保持不变。"
+                finally:
+                    await bridge.send({"type": "resume_tty"})
+                if not failure and code == 0:
+                    # turns stay held: a prompt or inbox turn queued meanwhile runs only on the reloaded account
+                    await bridge.send({"type": "system_log", "text": "登录成功，正在重新连接协调席、分类器和助手进程…"})
+                    res = await reconnect_while_held(host, held, try_resume=True)
+        finally:
+            after_turns_released(host, wake_inbox=bool(res and res.get("ok")))
+            await bridge.send(_status_payload())  # busy again false once the hold is released
+        if failure:
+            await bridge.send({"type": "system_log", "level": "error", "text": failure})
+            return
+        if code != 0:
+            await bridge.send({"type": "system_log", "level": "error",
+                               "text": f"登录未完成（退出码 {code}），当前会话保持不变。可再次输入 /login，"
+                                       "或在其他终端登录后输入 /reconnect。"})
+            return
+        await bridge.send({"type": "command_result", "text": "\n".join(reconnect_report_lines(res or {}))})
+
     async def run_slash(line: str) -> None:
         # A02: one slash command at a time, off the NDJSON reader, so cancel and quit frames are read meanwhile
         async with slash_lock:
@@ -481,8 +566,12 @@ async def _run_pi_tui_async(
                 return
             lines_out: list[str] = []
             try:
-                # pi-tui renders the structured session_resumed event itself.
-                should_exit = await _handle_slash_command(host, line, lines_out.append, resume_recap=False)
+                if line.split(None, 1)[0].lower() == "/login":
+                    await run_login()
+                    should_exit = False
+                else:
+                    # pi-tui renders the structured session_resumed event itself.
+                    should_exit = await _handle_slash_command(host, line, lines_out.append, resume_recap=False)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -549,11 +638,21 @@ async def _run_pi_tui_async(
                            "text": f"会话列表请求过多（{MAX_PENDING_LISTS} 条进行中），请稍后重试。"})
         await bridge.send({"type": "sessions_list", "sessions": []})
 
+    async def slash_queue_full() -> None:
+        await bridge.send({
+            "type": "system_log",
+            "level": "warn",
+            "text": f"等待执行的命令已达上限（{MAX_PENDING_SLASH} 条），本条未执行。",
+        })
+
     async def on_client_message(msg: dict[str, Any]) -> asyncio.Task[Any] | None:
         nonlocal queued_count
         mtype = str(msg.get("type") or "")
         if mtype == "quit":
             quit_event.set()
+            return None
+        if mtype == "tty_suspended":
+            tty_suspended.set()  # /login waits for this; set at once, never behind another frame's work
             return None
         if mtype == "cancel":
             return spawn_cancel()
@@ -597,11 +696,11 @@ async def _run_pi_tui_async(
                 return spawn_cancel()
             task = dispatch_slash(line)
             if task is None:
-                await bridge.send({
-                    "type": "system_log",
-                    "level": "warn",
-                    "text": f"等待执行的命令已达上限（{MAX_PENDING_SLASH} 条），本条未执行。",
-                })
+                # t0107.1: the overflow warning is written off the reader too (a stalled write never holds up a
+                # buffered cancel or quit); one in flight answers every overflowing command meanwhile
+                task = spawn_tracked(slash_queue_full(), slash_overflow_tasks, 1)
+                if task is None and slash_overflow_tasks:
+                    task = next(iter(slash_overflow_tasks))
             return task
         return None
 
@@ -626,6 +725,7 @@ async def _run_pi_tui_async(
             "stall_timeout",
             "keepalive_update",
             "session_resumed",
+            "auth_reloaded",
         ):
             await bridge.send(_status_payload())
 
@@ -644,6 +744,10 @@ async def _run_pi_tui_async(
                 raise
             except Exception as exc:  # noqa: BLE001
                 await bridge.send({"type": "system_log", "level": "error", "text": f"请求失败: {exc}"})
+                kind = str(getattr(host, "_last_turn_error_kind", "") or "") or _classify_turn_error(exc)
+                if notice := auth_error_notice(kind):
+                    # quota / sign-in / billing: say how to switch accounts (the frontend shows it once per turn)
+                    await bridge.send({"type": "auth_notice", "error_kind": kind, "text": notice})
                 await bridge.send(_status_payload())
 
     async def status_pusher() -> None:
@@ -778,9 +882,10 @@ async def _run_pi_tui_async(
     finally:
         quit_event.set()
         remove_token_file(token_path)
-        for task in [*slash_tasks, *control_tasks, *list_tasks, *overflow_tasks]:
+        for task in [*slash_tasks, *control_tasks, *list_tasks, *overflow_tasks, *slash_overflow_tasks]:
             task.cancel()
-        for task in [*tasks, *list(slash_tasks), *list(control_tasks), *list(list_tasks), *list(overflow_tasks)]:
+        for task in [*tasks, *list(slash_tasks), *list(control_tasks), *list(list_tasks), *list(overflow_tasks),
+                     *list(slash_overflow_tasks)]:
             if not task.done():
                 task.cancel()
             try:

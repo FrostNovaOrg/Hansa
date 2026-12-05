@@ -7,7 +7,10 @@ Primary UX: Rich Textual terminal TUI (`HansaCoordinatorApp`) with:
   `[helper:scout|reviewer|operator]` activity.
 - Passive notices for denials, retry challenges, Tier-0-only fallback and lockdown.
 - Slash commands: `/approval`, `/approve <id>`, `/autoreview`, `/compact`, `/clear`, `/resume [last|id]`, `/model <m>`,
-  `/effort <low|medium|high|xhigh>`, `/status`, `/cancel`, `/quit`.
+  `/effort <low|medium|high|xhigh>`, `/status`, `/cancel`, `/login`, `/reconnect`, `/quit`.
+- `/login` signs the coordinator's agy in on this terminal (pi-tui and the plain CLI hand it the terminal), then
+  `/reconnect` runs on its own; `/reconnect` alone reloads the coordinator, classifier and helper `agy acp` processes
+  after a login done elsewhere, without restarting the host.
 
 Fallback UX: Zero-dependency plain ANSI asyncio CLI (`run_plain_cli`) if `textual` is not
 installed or `--plain` is requested.
@@ -16,8 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import contextlib
 import json
 import os
+import shlex
+import signal
 import sys
 import threading
 import time
@@ -164,6 +170,138 @@ async def _handle_resume_command(host: AntigravityCoordinatorHost, arg: str, emi
             emit_fn(line)
 
 
+# turn_end error kinds that switching accounts (/login, /reconnect) can fix
+AUTH_ERROR_KINDS = ("rate_limit", "authentication_failed", "billing_error")
+_AUTH_ERROR_WHAT = {"rate_limit": "额度或速率已用尽", "authentication_failed": "登录已失效", "billing_error": "计费出现问题"}
+_PROCESS_GROUPS = ("coordinator", "classifier", "helpers")
+_GROUP_NOT_NEEDED = ("not used", "no agy process")  # a group this host does not run as an agy acp process
+
+
+def auth_error_notice(kind: str) -> str:
+    """The actionable notice for a turn that failed on the account (quota, sign-in, billing); '' for other kinds."""
+    if kind not in AUTH_ERROR_KINDS:
+        return ""
+    return (f"[账号] 当前 Antigravity 账号{_AUTH_ERROR_WHAT[kind]}（{kind}）。请直接在本终端输入 /login 切换账号"
+            "（登录成功后自动重连）；若已在其他终端完成 agy 登录，输入 /reconnect。"
+            "待投递的收件箱通知均已保留，重连后会自动投递。")
+
+
+def login_command_text(host: Any) -> str:
+    """The exact shell command that signs the coordinator's agy in, with HOME= when it is not this shell's HOME."""
+    cmd = shlex.join(str(part) for part in host.login_command())
+    home = str((getattr(host, "env", None) or {}).get("HOME") or "")
+    if home and home != os.environ.get("HOME"):
+        return f"HOME={shlex.quote(home)} {cmd}"
+    return cmd
+
+
+def login_hint_lines(host: Any) -> list[str]:
+    return [f"[login] Sign in from a terminal: {login_command_text(host)}",
+            "[login] Then type /reconnect to reload the coordinator, classifier and helpers on the new account "
+            "(pending inbox notifications are kept)."]
+
+
+def reconnect_report_lines(res: dict[str, Any]) -> list[str]:
+    """What /reconnect did: the three agy acp process groups, the session, and the inbox."""
+    groups = res.get("process_groups") or {}
+    detail = " · ".join(f"{g} {groups.get(g, 'unknown')}" for g in _PROCESS_GROUPS)
+    if not res.get("ok"):
+        out = [f"[reconnect] Failed: {res.get('error') or 'unknown error'}"]
+        if groups:
+            out.append(f"[reconnect] agy acp process groups: {detail}")
+        return out
+    reloaded = [g for g in _PROCESS_GROUPS if groups.get(g) == "reloaded"]
+    problems = [g for g in _PROCESS_GROUPS if g not in reloaded and groups.get(g) not in _GROUP_NOT_NEEDED]
+    if len(reloaded) == len(_PROCESS_GROUPS):
+        head = "All 3 agy acp process groups reloaded"
+    elif problems:
+        head = f"NOT all agy acp process groups reloaded ({', '.join(problems)} did not)"
+    else:
+        head = f"{len(reloaded)} agy acp process group(s) reloaded; the others are not used by this coordinator"
+    out = [f"[reconnect] {head}: {detail}."]
+    sid, prev = res.get("session_id") or "", res.get("previous_session_id") or ""
+    if res.get("resumed"):
+        out.append(f"[reconnect] Reattached the previous session {sid}.")
+    elif prev:
+        why = res.get("resume_error") or "not resumable on this account"
+        out.append(f"[reconnect] Could not reattach the previous session {prev} ({why}); opened a fresh session {sid}.")
+    else:
+        out.append(f"[reconnect] Opened a fresh session {sid}.")
+    pending = int(res.get("inbox_pending") or 0)
+    out.append(f"[reconnect] Pending inbox notifications: {pending}" + (" (delivery resumes now)." if pending else "."))
+    return out
+
+
+async def run_login_process(cmd: list[str], *, env: dict[str, str], cwd: str) -> int:
+    """Run the interactive login on the inherited terminal (stdin, stdout, stderr) and return its exit code.
+    Cancelled, it ends the login process before it re-raises."""
+    proc = await asyncio.create_subprocess_exec(*cmd, env=env, cwd=cwd)
+    try:
+        return int(await proc.wait())
+    except BaseException:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except BaseException:  # noqa: BLE001
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+        raise
+
+
+def _ignore_sigint(_signum: int, _frame: Any) -> None:
+    return None
+
+
+@contextlib.contextmanager
+def sigint_to_login_only() -> Any:
+    """While an interactive login runs in the foreground, Ctrl+C ends the login (a non-zero exit) and never the
+    coordinator. A no-op Python handler, not SIG_IGN, which the login process would inherit."""
+    try:
+        prev = signal.signal(signal.SIGINT, _ignore_sigint)
+    except (ValueError, OSError, TypeError):  # not the main thread: nothing to change
+        prev = None
+    try:
+        yield
+    finally:
+        if prev is not None:
+            try:
+                signal.signal(signal.SIGINT, prev)
+            except (ValueError, OSError, TypeError):
+                pass
+
+
+def _turns_held(host: Any) -> Any:
+    """host.hold_turns() (turns held, a TurnHold yielded); a host without it holds nothing and yields None."""
+    hold = getattr(host, "hold_turns", None)
+    return hold() if callable(hold) else contextlib.nullcontext()
+
+
+async def reconnect_while_held(host: Any, held: Any, *, try_resume: bool = True) -> dict[str, Any]:
+    """Reconnect without releasing the turns held by _turns_held(host) (held: what it yielded), so a queued prompt
+    or inbox turn never runs on the old account between a login and the reload. A host without a TurnHold (a
+    stand-in) reconnects through its own unlocked or plain reconnect_auth."""
+    for target, name in ((held, "reconnect_auth"), (host, "_reconnect_auth_unlocked"), (host, "reconnect_auth")):
+        fn = getattr(target, name, None) if target is not None else None
+        if callable(fn):
+            return await fn(try_resume=try_resume)
+    return {"ok": False, "error": "this coordinator cannot reconnect"}
+
+
+def after_turns_released(host: Any, *, wake_inbox: bool = False) -> None:
+    """Once a /login's hold on turns is released: record the coordinator as no longer busy and, only when wake_inbox
+    (the login and its reconnect succeeded), wake inbox delivery so a notification waiting behind the login goes
+    out on the new account. A failed login leaves a quota/auth/billing pause on the old account as it is."""
+    for name in ("_write_status_file", *(("trigger_inbox_retry",) if wake_inbox else ())):
+        fn = getattr(host, name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 - best effort; the next heartbeat or poll catches up
+                pass
+
+
 async def _handle_slash_command(
     host: AntigravityCoordinatorHost, line: str, emit_fn: Any, *, resume_recap: bool = True
 ) -> bool:
@@ -174,6 +312,16 @@ async def _handle_slash_command(
 
     if cmd in ("/quit", "/exit"):
         return True
+    if cmd == "/reconnect":
+        res = await host.reconnect_auth(try_resume=True)
+        for out_line in reconnect_report_lines(res):
+            emit_fn(out_line)
+        return False
+    if cmd == "/login":
+        # frontends that own the terminal (pi-tui, the plain CLI) run the login themselves; here only the command
+        for out_line in login_hint_lines(host):
+            emit_fn(out_line)
+        return False
     if cmd == "/cancel":
         await host.cancel_turn()
         emit_fn("[system] Cancelled active turn.")
@@ -292,7 +440,8 @@ async def _handle_slash_command(
         return False
     emit_fn(
         "[help] Commands: /approval [id], /approve <id>, /autoreview [status|unlock], /keepalive [on|off|30m|1h|now], "
-        "/compact, /clear, /resume [last|<id>], /model <id>, /effort <level>, /status, /cancel, /quit"
+        "/compact, /clear, /resume [last|<id>], /model <id>, /effort <level>, /status, /cancel, "
+        "/login (switch the Antigravity account), /reconnect (reload agy after a login elsewhere), /quit"
     )
     return False
 
@@ -377,6 +526,9 @@ def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | Non
             except Exception:  # noqa: BLE001
                 pass
 
+        # stopping it leaves no read pending on stdin, so another program (an interactive /login) can own the
+        # terminal meanwhile; the thread reader below cannot promise that (its readline() may still be blocked)
+        stop_selector.pausable = True  # type: ignore[attr-defined]
         return stop_selector
     except (AttributeError, OSError, ValueError, NotImplementedError, RuntimeError):
         pass
@@ -413,9 +565,15 @@ async def run_plain_cli(
     clear_daily: str = "",
     resume_session_id: str = "",
     continue_last: bool = False,
+    is_tty: Callable[[], bool] | None = None,
+    login_runner: Callable[..., Any] | None = None,
 ) -> int:
-    """Zero-dependency plain ANSI asyncio CLI fallback for SSH or headless terminals."""
+    """Zero-dependency plain ANSI asyncio CLI fallback for SSH or headless terminals.
+
+    is_tty and login_runner stand in for the terminal check and the interactive login process (tests)."""
     loop = asyncio.get_running_loop()
+    tty_check = is_tty or (lambda: sys.stdin.isatty() and sys.stdout.isatty())
+    run_login = login_runner or run_login_process
 
     def write_line(msg: str) -> None:
         sys.stdout.write(msg + "\n")
@@ -431,6 +589,8 @@ async def run_plain_cli(
                 sys.stdout.flush()
         elif etype == "turn_end":
             write_line("")
+            if hint := auth_error_notice(str(ev.get("error_kind") or "")):
+                write_line(hint)
         elif etype == "tool_call":
             write_line(f"\n[{ev.get('role')}] tool: {ev.get('name')} ({ev.get('title')})")
         elif etype == "inbox_received":
@@ -489,8 +649,49 @@ async def run_plain_cli(
             sys.stdout.write("\nyou> ")
             sys.stdout.flush()
 
+    async def _login() -> None:
+        """/login: hand the terminal to agy's sign-in (the stdin reader paused, turns held), then reconnect."""
+        nonlocal stop_reading
+        if not (tty_check() and getattr(stop_reading, "pausable", False)):
+            for out_line in login_hint_lines(host):
+                write_line(out_line)
+            return
+        code: int | None = None
+        res: dict[str, Any] | None = None
+        try:
+            async with _turns_held(host) as held:
+                stop_reading()  # no competing read: the login alone reads the terminal
+                write_line(f"[login] Running {login_command_text(host)} — the coordinator waits; "
+                           "Ctrl+C ends only the login.")
+                try:
+                    with sigint_to_login_only():
+                        code = int(await run_login(host.login_command(), env=host.env, cwd=str(desk.root)))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    write_line(f"[login] Could not run the login ({exc}); the current session is unchanged.")
+                finally:
+                    stop_reading = start_stdin_reader(loop, line_queue.put_nowait)
+                if code == 0:
+                    # still holding turns: nothing queued meanwhile runs on the old account before the reload
+                    write_line("[login] Signed in; reloading the agy acp processes …")
+                    res = await reconnect_while_held(host, held, try_resume=True)
+        finally:
+            after_turns_released(host, wake_inbox=bool(res and res.get("ok")))
+        if code is None:
+            return
+        if code != 0:
+            write_line(f"[login] The login exited with code {code}; the current session is unchanged. "
+                       "Try /login again, or /reconnect after signing in elsewhere.")
+            return
+        for out_line in reconnect_report_lines(res or {}):
+            write_line(out_line)
+
     async def _dispatch_slash(text: str) -> bool:
         try:
+            if text.split(None, 1)[0].lower() == "/login":
+                await _login()
+                return False
             return bool(await _handle_slash_command(host, text, write_line))
         except Exception as exc:  # noqa: BLE001
             write_line(f"[error] {exc}")
@@ -633,7 +834,7 @@ def run_textual_tui(
         def compose(self) -> ComposeResult:
             yield Static("Starting Hansa Antigravity ACP Host...", id="status_bar")
             yield RichLog(id="transcript", wrap=True, highlight=True, markup=False)
-            yield Input(placeholder="Message coordinator, or /help /approval /autoreview", id="prompt_input")
+            yield Input(placeholder="Message coordinator, or /help /approval /autoreview /reconnect", id="prompt_input")
             yield Footer()
 
         def _log(self, text: str | Text) -> None:
@@ -689,6 +890,8 @@ def run_textual_tui(
                 if self._stream_buf:
                     self._log(self._stream_buf)
                     self._stream_buf = ""
+                if hint := auth_error_notice(str(ev.get("error_kind") or "")):
+                    self._log(Text(hint, style="bold yellow"))
                 self._refresh_status()
             elif etype == "tool_call":
                 self._log(f"[{ev.get('role')}] -> {ev.get('name')}: {ev.get('title')}")

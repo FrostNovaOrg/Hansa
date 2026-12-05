@@ -4451,7 +4451,8 @@ class UIBridgeHardeningTest(DeskCase):
 
     def _launch(self, *, host_start=None, slash=None, node_connects=True, node_exit_code=None,
                 node_ignores_shutdown=False, connect_timeout=5.0, client_frames=(), frames_after_init=(),
-                host_cancel=None, host_list=None, quit_when=None, frame_hook=None, drain_hook=None):
+                host_cancel=None, host_list=None, quit_when=None, frame_hook=None, drain_hook=None,
+                host_prompt=None, is_tty=None, login_runner=None, ack_suspend=True):
         """Run _run_pi_tui_async with a fake Node process and host; the real UIBridgeServer serves the fake
         frontend's connection through its own reader loop. Returns (result or exception, record)."""
         from unittest import mock
@@ -4512,6 +4513,20 @@ class UIBridgeHardeningTest(DeskCase):
 
             async def send_prompt(self, text, origin="principal"):
                 rec.setdefault("prompts", []).append(text)
+                if host_prompt is not None:
+                    await host_prompt(rec, text)
+
+            env = {"HOME": "/acct/antigravity home", "PATH": "/bin"}
+
+            def login_command(self):
+                return ["/opt/agy", "acp", "--login"]
+
+            async def reconnect_auth(self, *, try_resume=True):
+                rec.setdefault("reconnects", []).append(try_resume)
+                return {"ok": True, "session_id": "s1", "previous_session_id": "s1", "resumed": True,
+                        "resume_error": "", "inbox_pending": 2,
+                        "process_groups": {"coordinator": "reloaded", "classifier": "reloaded",
+                                           "helpers": "reloaded"}}
 
             async def close(self):
                 rec["closed"] += 1
@@ -4549,6 +4564,8 @@ class UIBridgeHardeningTest(DeskCase):
                 if frame.get("type") == "init":
                     for later in frames_after_init:  # what the user types once the host is up
                         rec["reader"].feed_data((json.dumps(later) + "\n").encode("utf-8"))
+                if frame.get("type") == "suspend_tty" and ack_suspend:
+                    rec["reader"].feed_data(b'{"type": "tty_suspended"}\n')  # main.mjs stopped drawing
                 if frame_hook is not None:
                     frame_hook(rec, frame)
                 if quit_when is not None and quit_when(rec["frames"]) and "quit_sent" not in rec:
@@ -4566,7 +4583,8 @@ class UIBridgeHardeningTest(DeskCase):
             return proc
 
         async def run():
-            return await self.ub._run_pi_tui_async(self.desk, connect_timeout=connect_timeout)
+            return await self.ub._run_pi_tui_async(self.desk, connect_timeout=connect_timeout, is_tty=is_tty,
+                                                   login_runner=login_runner)
 
         with mock.patch.object(self.ub, "AntigravityCoordinatorHost", FakeHost), \
                 mock.patch.object(self.ub.shutil, "which", lambda name: "/usr/bin/node"), \
@@ -5004,6 +5022,186 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertEqual(counts, [1, 2])
         full = [f for f in rec["frames"] if f.get("type") == "system_log" and "上限" in f.get("text", "")]
         self.assertEqual(len(full), 2)
+
+    # ------------------------------------------------------------------ g4 Part 2: /login, slash overflow, notices
+
+    @staticmethod
+    def _kinds(rec, *kinds):
+        return [f["type"] for f in rec["frames"] if f.get("type") in kinds]
+
+    @staticmethod
+    def _logs(rec, level=None):
+        return [f.get("text", "") for f in rec["frames"]
+                if f.get("type") == "system_log" and (level is None or f.get("level") == level)]
+
+    def test_login_without_a_terminal_names_the_exact_command_and_reconnect(self) -> None:
+        from unittest import mock
+
+        calls: list = []
+
+        async def runner(cmd, *, env, cwd):
+            calls.append(cmd)
+            return 0
+
+        def answered(frames):
+            return any(f.get("type") == "system_log" and "/reconnect" in f.get("text", "") for f in frames)
+
+        with mock.patch.dict(os.environ, {"HOME": "/Users/someone"}):
+            result, rec = self._launch(frames_after_init=({"type": "slash", "line": "/login"},),
+                                       is_tty=lambda: False, login_runner=runner, quit_when=answered)
+        self.assertEqual(result, 0, rec)
+        text = "\n".join(self._logs(rec))
+        self.assertIn("HOME='/acct/antigravity home' /opt/agy acp --login", text)
+        self.assertIn("/reconnect", text)
+        self.assertEqual(calls, [])
+        self.assertEqual(self._kinds(rec, "suspend_tty", "resume_tty"), [])  # the terminal is never taken
+        self.assertNotIn("reconnects", rec)
+
+    def _tty_login(self, runner_result, **kw):
+        """/login on a terminal with a fake login program; then one prompt, whose turn ends the launch.
+        Returns (result, rec, what the login program saw)."""
+        seen: dict = {}
+        holder: dict = {}
+
+        async def runner(cmd, *, env, cwd):
+            rec = holder["rec"]
+            seen["call"] = (cmd, env, cwd)
+            # the frontend has given the terminal up and not yet got it back
+            seen["frames_at_login"] = self._kinds(rec, "suspend_tty", "resume_tty", "tty_suspended")
+            if isinstance(runner_result, BaseException):
+                raise runner_result
+            if runner_result == "hang":
+                rec["reader"].feed_data(b'{"type": "quit"}\n')  # the principal quits while signing in
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    seen["cancelled"] = True
+                    raise
+            return runner_result
+
+        def frame_hook(rec, frame):
+            holder["rec"] = rec
+            if frame.get("type") in ("command_result", "system_log") and "next" not in rec.get("prompted", ""):
+                text = frame.get("text", "")
+                if "Reattached" in text or "退出码" in text or "未能运行" in text or "没有交出终端" in text:
+                    rec["prompted"] = "next"
+                    rec["reader"].feed_data(b'{"type": "prompt", "text": "next"}\n')
+
+        async def host_prompt(rec, text):
+            rec["reader"].feed_data(b'{"type": "quit"}\n')  # the live session still serves a turn: done
+
+        result, rec = self._launch(frames_after_init=({"type": "slash", "line": "/login"},), is_tty=lambda: True,
+                                   login_runner=runner, frame_hook=frame_hook, host_prompt=host_prompt, **kw)
+        return result, rec, seen
+
+    def test_login_on_a_terminal_suspends_runs_the_login_resumes_and_reconnects(self) -> None:
+        result, rec, seen = self._tty_login(0)
+        self.assertEqual(result, 0, rec)
+        cmd, env, cwd = seen["call"]
+        self.assertEqual(cmd, ["/opt/agy", "acp", "--login"])
+        self.assertEqual(env, {"HOME": "/acct/antigravity home", "PATH": "/bin"})
+        self.assertEqual(cwd, str(self.desk.root))
+        self.assertEqual(seen["frames_at_login"], ["suspend_tty"])
+        self.assertEqual(self._kinds(rec, "suspend_tty", "resume_tty", "command_result"),
+                         ["suspend_tty", "resume_tty", "command_result"])
+        self.assertEqual(rec["reconnects"], [True])
+        report = next(f["text"] for f in rec["frames"] if f.get("type") == "command_result")
+        self.assertIn("All 3 agy acp process groups reloaded", report)
+        self.assertIn("Pending inbox notifications: 2", report)
+        self.assertEqual(rec["prompts"], ["next"])
+        self.assertEqual(rec["slash"], [])  # /login never reached the generic handler
+        # t0114: once the hold on turns is released, a status frame (busy false) goes out before the report
+        kinds = [f.get("type") for f in rec["frames"]]
+        between = kinds[kinds.index("resume_tty"):kinds.index("command_result")]
+        self.assertIn("status", between, kinds)
+
+    def test_a_login_that_raises_still_resumes_the_terminal_and_keeps_the_session(self) -> None:
+        result, rec, seen = self._tty_login(RuntimeError("cannot exec agy"))
+        self.assertEqual(result, 0, rec)
+        self.assertEqual(self._kinds(rec, "suspend_tty", "resume_tty"), ["suspend_tty", "resume_tty"])
+        errors = self._logs(rec, "error")
+        self.assertTrue(any("登录命令未能运行" in t and "cannot exec agy" in t for t in errors), errors)
+        self.assertNotIn("reconnects", rec)
+        self.assertEqual(rec["prompts"], ["next"])  # the live session was not torn down
+
+    def test_a_login_that_exits_non_zero_keeps_the_session(self) -> None:
+        result, rec, _ = self._tty_login(1)
+        self.assertEqual(result, 0, rec)
+        self.assertEqual(self._kinds(rec, "suspend_tty", "resume_tty"), ["suspend_tty", "resume_tty"])
+        errors = self._logs(rec, "error")
+        self.assertTrue(any("退出码 1" in t and "/reconnect" in t for t in errors), errors)
+        self.assertNotIn("reconnects", rec)
+        self.assertEqual(rec["prompts"], ["next"])
+
+    def test_a_frontend_that_never_gives_the_terminal_up_gets_no_login(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(self.ub, "TTY_SUSPEND_TIMEOUT_SEC", 0.2):
+            result, rec, seen = self._tty_login(0, ack_suspend=False)
+        self.assertEqual(result, 0, rec)
+        self.assertNotIn("call", seen)  # never ran over a terminal the frontend still drew on
+        self.assertEqual(self._kinds(rec, "suspend_tty", "resume_tty"), ["suspend_tty", "resume_tty"])
+        self.assertTrue(any("没有交出终端" in t and "/opt/agy acp --login" in t for t in self._logs(rec, "error")))
+        self.assertNotIn("reconnects", rec)
+
+    def test_quitting_during_a_login_ends_it_and_still_resumes_the_terminal(self) -> None:
+        result, rec, seen = self._tty_login("hang")
+        self.assertEqual(result, 0, rec)
+        self.assertTrue(seen.get("cancelled"))
+        self.assertIn("resume_tty", self._kinds(rec, "resume_tty"))
+        self.assertEqual(rec["closed"], 1)
+        self.assertNotIn("reconnects", rec)
+
+    def test_t0107_1_a_stalled_slash_overflow_warning_never_blocks_cancel_or_quit(self) -> None:
+        """20 slash commands past the 16 pending are refused off the reader: while writing the first refusal's warning
+        stalls, the buffered 'cancel', '/cancel' and 'quit' after them are all read and acted on, and the one
+        warning in flight answers all 20 (at most one warning task at a time)."""
+        async def stuck(line, emit, rec):
+            rec["started"] = rec.get("started", 0) + 1
+            await asyncio.Event().wait()  # the first command never finishes; the others wait their turn
+
+        async def drain_hook(rec):
+            last = rec["frames"][-1] if rec["frames"] else {}
+            if "等待执行的命令已达上限" not in str(last.get("text", "")) or rec.get("stalled"):
+                return
+            rec["stalled"] = True
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 3.0
+            while not (rec["cancels"] >= 2 and len(rec["reader"]._buffer) == 0):
+                if loop.time() > deadline:
+                    rec["stall_timed_out"] = True
+                    return
+                await asyncio.sleep(0.01)
+
+        frames = tuple({"type": "slash", "line": f"/compact {i}"} for i in range(self.ub.MAX_PENDING_SLASH + 20))
+        frames += ({"type": "cancel"}, {"type": "slash", "line": "/cancel"}, {"type": "quit"})
+        result, rec = self._launch(frames_after_init=frames, slash=stuck, drain_hook=drain_hook)
+        self.assertEqual(result, 0, rec)
+        self.assertTrue(rec.get("stalled"))
+        self.assertNotIn("stall_timed_out", rec)
+        self.assertEqual(rec["cancels"], 2)
+        self.assertLessEqual(rec.get("started", 0), 1)  # one at a time (the reader may outrun the first)
+        self.assertEqual(rec["closed"], 1)
+        warn = [t for t in self._logs(rec, "warn") if "等待执行的命令已达上限" in t]
+        self.assertEqual(len(warn), 1)
+
+    def test_a_quota_failure_of_a_principal_prompt_says_how_to_switch_accounts(self) -> None:
+        async def failing(rec, text):
+            if text == "first":
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+            if text == "second":
+                raise RuntimeError("connection reset")
+            rec["reader"].feed_data(b'{"type": "quit"}\n')
+
+        frames = tuple({"type": "prompt", "text": t} for t in ("first", "second", "third"))
+        result, rec = self._launch(frames_after_init=frames, host_prompt=failing)
+        self.assertEqual(result, 0, rec)
+        notices = [f for f in rec["frames"] if f.get("type") == "auth_notice"]
+        self.assertEqual(len(notices), 1)  # the quota failure only, not the network one
+        self.assertEqual(notices[0]["error_kind"], "rate_limit")
+        for word in ("/login", "/reconnect", "收件箱", "保留"):
+            self.assertIn(word, notices[0]["text"])
+        self.assertEqual(len([t for t in self._logs(rec, "error") if t.startswith("请求失败")]), 2)
 
 
 if __name__ == "__main__":

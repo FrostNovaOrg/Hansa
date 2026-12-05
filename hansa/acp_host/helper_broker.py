@@ -301,6 +301,32 @@ class HelperBroker:
             except RuntimeError:
                 pass
 
+    async def reset_warm_pool(self, *, base_env: dict[str, str] | None = None) -> None:
+        """Replace the idle warm standby (after an account switch) so the next helper runs on refreshed credentials.
+
+        Takes base_env (when given) for every later spawn, stops an in-flight warm-up, closes the idle standby and
+        warms a new one. Active helper runs are never touched: each keeps its own process until it ends."""
+        if base_env is not None:
+            self.base_env = dict(base_env)
+        task, self._warm_task = self._warm_task, None
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa: BLE001 - a cancelled or failed warm-up only leaves no standby
+                if (current := asyncio.current_task()) is not None and current.cancelling():
+                    raise
+        async with self._standby_lock:
+            standby, self._standby = self._standby, None
+            if standby is not None:
+                try:
+                    await standby.close(terminate_timeout=1.5)
+                except Exception:  # noqa: BLE001 - a failing close never stops the reset
+                    pass
+        if not self._closed:
+            self.schedule_warm_up()
+
     def _validate_cwd(self, requested_cwd: str | None) -> Path:
         if not requested_cwd:
             return self.desk.root

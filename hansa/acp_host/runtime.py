@@ -20,6 +20,7 @@ Connects every subsystem into a single clean asyncio lifecycle:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import os
@@ -31,7 +32,7 @@ import sys
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 from .. import notify, plugin, up
 from ..auto_approve import AutoApprovalService, DenialChallenge
@@ -1774,6 +1775,195 @@ class AntigravityCoordinatorHost:
         self._inbox_retry_delay = 0.0
         self._inbox_retry_event.set()
 
+    # ------------------------------------------------------------------ account switch (/login, /reconnect)
+
+    def login_command(self) -> list[str]:
+        """The command that signs agy in (run with self.env, so with the coordinator's own HOME)."""
+        return [self.agy_bin, "acp", "--login"]
+
+    @contextlib.asynccontextmanager
+    async def hold_turns(self) -> AsyncIterator["TurnHold"]:
+        """Hold off turns, keepalive pings and inbox delivery while an interactive /login owns the terminal
+        (an in-flight keepalive ping is cancelled first; a running turn is waited for).
+
+        Yields a TurnHold whose reconnect_auth() reloads the agy acp processes while the turn lock is still held,
+        so no queued prompt or inbox turn can run on the old account between a login and its reconnect."""
+        await self._preempt_keepalive()
+        async with self._turn_lock:
+            yield TurnHold(self)
+
+    def _refreshed_env(self) -> dict[str, str]:
+        """The coordinator environment rebuilt from the desk and provider (the account may have changed), keeping
+        this launch's own hook socket, hook timeout and coordinator pid. Never carries the helper RPC token."""
+        env = coordinator_antigravity_env(self.desk, self.provider)
+        env.pop(HELPER_TOKEN_ENV, None)
+        for key in ("HANSA_HOOK_RPC_SOCKET", "HANSA_HOOK_RPC_TIMEOUT"):
+            if self.env.get(key):
+                env[key] = self.env[key]
+        env.setdefault("HANSA_HOOK_RPC_SOCKET", str(self.hook_rpc_socket))
+        if self._enable_notify_follower:
+            env["HANSA_COORDINATOR_PID"] = str(os.getpid())
+        else:
+            env.pop("HANSA_COORDINATOR_PID", None)
+        return env
+
+    async def _after_failed_reconnect_resume(self, prev_sid: str, prev_home: str, resume_error: str) -> bool:
+        """Called once a reconnect could not reattach prev_sid (recorded under prev_home) and opened a fresh session.
+
+        Returns whether it handed the earlier session's context over. Part 2 hands nothing over (False); a later
+        handoff overrides this."""
+        return False
+
+    async def _reset_helper_process_groups(self) -> dict[str, str]:
+        """Point the classifier and the helper warm pool at self.env: their warm processes are replaced, so the
+        next review and the next helper run sign in with the refreshed credentials. {group: what happened}."""
+        groups: dict[str, str] = {}
+        backend = self.classifier_backend
+        reset = getattr(backend, "reset", None) if backend is not None else None
+        if callable(reset):
+            try:
+                await reset(env=self.env)
+                groups["classifier"] = "reloaded"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - reported; the coordinator is still reloaded
+                groups["classifier"] = f"failed: {_describe_error(exc)}"
+        else:
+            groups["classifier"] = "not used" if backend is None else "no agy process"
+        if self.auto_approve is not None and hasattr(self.auto_approve, "agy_home"):
+            self.auto_approve.agy_home = Path(self.env.get("HOME") or os.path.expanduser("~"))
+        broker = self.helper_broker
+        reset_pool = getattr(broker, "reset_warm_pool", None) if broker is not None else None
+        if callable(reset_pool):
+            try:
+                await reset_pool(base_env=self.env)
+                groups["helpers"] = "reloaded"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                groups["helpers"] = f"failed: {_describe_error(exc)}"
+        else:
+            groups["helpers"] = "not used"
+        return groups
+
+    async def reconnect_auth(self, *, try_resume: bool = True) -> dict[str, Any]:
+        """Reload all three `agy acp` process groups (coordinator, classifier, helper warm pool) with refreshed
+        credentials after the principal switched accounts, without restarting the host.
+
+        Serialized with turns. The previous coordinator session is reattached when try_resume is set and the new
+        account can resume it; otherwise a fresh session opens. A failed replacement start leaves no half-started
+        driver (self.driver is None) and returns {'ok': False, 'error': ...}."""
+        if self._closed:
+            return {"ok": False, "error": "the coordinator host is closed"}
+        await self._preempt_keepalive()
+        try:
+            async with self._turn_lock:
+                return await self._reconnect_auth_unlocked(try_resume=try_resume)
+        finally:
+            self._write_status_file()  # the lock is released: busy false again unless a turn took it
+
+    async def _reconnect_auth_unlocked(self, *, try_resume: bool = True) -> dict[str, Any]:
+        """reconnect_auth's work; the caller holds self._turn_lock (reconnect_auth, or a TurnHold of hold_turns)."""
+        if self._closed:
+            return {"ok": False, "error": "the coordinator host is closed"}
+        prev = self.driver
+        prev_sid = (prev.session_id if prev is not None else "") or ""
+        prev_home = self.env.get("HOME") or ""
+        try:
+            new_env = self._refreshed_env()
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"could not rebuild the coordinator environment ({_describe_error(exc)})",
+                    "previous_session_id": prev_sid}
+        self.env = new_env
+        groups = await self._reset_helper_process_groups()
+
+        self.driver = None
+        if prev is not None:
+            try:
+                await prev.close(terminate_timeout=1.5)
+            except Exception:  # noqa: BLE001 - the old process is going away either way
+                pass
+        replacement = self._create_coordinator_driver()
+        self.driver = replacement
+        resumed = False
+        resume_error = ""
+        try:
+            await replacement.start()
+            if try_resume and prev_sid:
+                try:
+                    await self._resume_driver_session(prev_sid, replay_history=False)
+                    resumed = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - not resumable on this account: a fresh session
+                    resume_error = _describe_error(exc)
+            if not resumed:
+                await replacement.new_session(model=self.model, thought_level=self.thought_level,
+                                              **self._session_kwargs())
+                self._sync_effective_model()
+        except BaseException as exc:
+            self.driver = None
+            try:
+                await replacement.close(terminate_timeout=1.5)
+            except Exception:  # noqa: BLE001
+                pass
+            groups["coordinator"] = f"failed: {_describe_error(exc)}"
+            # the old session is gone: no context, keepalive or approval state of it carries on
+            self._after_session_change(context_used=0)
+            self._write_status_file()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            error = (f"the coordinator could not start on the refreshed login ({_describe_error(exc)}); "
+                     "no coordinator session is open: sign in again with /login, then /reconnect")
+            await self._emit({"type": "system_log", "level": "error", "text": f"hansa: {error}"})
+            return {"ok": False, "error": error, "previous_session_id": prev_sid, "process_groups": groups}
+        groups["coordinator"] = "reloaded"
+
+        self.replayed_history = []
+        if resumed:
+            if prev is not None:
+                # the same conversation: its principal requests and context counts carry over
+                replacement.transcript = prev.transcript
+                replacement.context_used = prev.context_used
+                replacement.context_size = prev.context_size
+            self._after_session_change(context_used=replacement.context_used)
+        else:
+            self._after_session_change(context_used=0)
+        self._record_antigravity_session(replacement.session_id)
+        if try_resume and not resumed and prev_sid:
+            # only after a resume was attempted and failed; try_resume=False attempted none
+            try:
+                await self._after_failed_reconnect_resume(prev_sid, prev_home, resume_error)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the fresh session stands either way
+                await self._emit({"type": "system_log", "level": "warn",
+                                  "text": f"hansa: reconnect handoff skipped ({_describe_error(exc)})"})
+        self._last_turn_failed = False
+        self._last_turn_error_kind = ""
+        self.trigger_inbox_retry()
+        self._write_status_file()
+        session_id = replacement.session_id
+        inbox_pending = self.inbox_bridge.pending_count if self.inbox_bridge is not None else 0
+        await self._emit({
+            "type": "auth_reloaded",
+            "session_id": session_id,
+            "previous_session_id": prev_sid,
+            "resumed": resumed,
+            "resume_error": resume_error,
+            "inbox_pending": inbox_pending,
+            "process_groups": dict(groups),
+        })
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "previous_session_id": prev_sid,
+            "resumed": resumed,
+            "resume_error": resume_error,
+            "inbox_pending": inbox_pending,
+            "process_groups": groups,
+        }
+
     async def _inbox_delivery_loop(self) -> None:
         wait_seconds = 0.5
         while not self._closed:
@@ -1867,6 +2057,17 @@ class AntigravityCoordinatorHost:
                     status_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+class TurnHold:
+    """What AntigravityCoordinatorHost.hold_turns() yields: work that must run while the turn lock is held."""
+
+    def __init__(self, host: AntigravityCoordinatorHost) -> None:
+        self._host = host
+
+    async def reconnect_auth(self, *, try_resume: bool = True) -> dict[str, Any]:
+        """reconnect_auth without releasing the held turn lock in between."""
+        return await self._host._reconnect_auth_unlocked(try_resume=try_resume)
 
 
 async def run_one_off(
