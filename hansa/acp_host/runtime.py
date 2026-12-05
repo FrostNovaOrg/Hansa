@@ -275,6 +275,7 @@ class AntigravityCoordinatorHost:
         # Per-launch token only helper_mcp.py's own environment carries (never self.env, which agents and their
         # shells inherit); the RPC server rejects a helper_call without it.
         self._helper_rpc_token = secrets.token_urlsafe(32)
+        self._turn_ending = False  # A06: the running turn's terminal turn_end is being emitted
         # A real principal prompt cancels an in-flight keepalive ping (session/cancel) instead of waiting for it.
         self._keepalive_preempted = False
         self._keepalive_prompt_task: asyncio.Future[dict[str, Any]] | None = None
@@ -501,7 +502,8 @@ class AntigravityCoordinatorHost:
             "model": (drv.current_model if drv and drv.current_model else self.model),
             "thought_level": (drv.current_thought_level if drv and drv.current_thought_level else self.thought_level),
             "mode": drv.current_mode if drv else "default",
-            "busy": self._turn_lock.locked(),
+            # A06: not busy once a turn's terminal turn_end is going out, though the lock is held until it is out
+            "busy": self._turn_lock.locked() and not self._turn_ending,
             "context_used": drv.context_used if drv else 0,
             "context_size": drv.context_size if drv else 1_048_576,
             "context_limits": lc.limits_dict() if lc else {},
@@ -969,9 +971,20 @@ class AntigravityCoordinatorHost:
                 await old.close(terminate_timeout=1.5)
             except Exception:
                 pass
-        self.driver = self._create_coordinator_driver()
-        await self.driver.start()
-        await self._open_coordinator_session()
+        replacement = self._create_coordinator_driver()
+        self.driver = replacement
+        try:
+            await replacement.start()
+            await self._open_coordinator_session()
+        except BaseException:
+            # A06: a half-started replacement (its process up, session/new refused) is closed and dropped, so the
+            # host never keeps a driver without a session
+            self.driver = None
+            try:
+                await replacement.close(terminate_timeout=1.5)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         self._usage_baseline = {}
         self._usage_is_cumulative = False
         if self.lifecycle is not None:
@@ -1309,7 +1322,6 @@ class AntigravityCoordinatorHost:
 
     async def send_prompt(self, text: str, *, origin: str = "principal") -> dict[str, Any]:
         """Run one serialized turn against the coordinator ACP session with stall watchdog & active compaction."""
-        assert self.driver is not None
         wd = self.policy.get("watchdog") if isinstance(self.policy.get("watchdog"), dict) else {}
         max_retries = max(0, int(wd.get("stall_max_retries", 1) or 0))
         wd_kwargs = self._watchdog_kwargs()
@@ -1321,12 +1333,29 @@ class AntigravityCoordinatorHost:
                 self.lifecycle.on_turn_start()
             if self.keepalive is not None:
                 self.keepalive.on_real_turn_start()
+            # A06: once turn_start is out, exactly one terminal turn_end follows, sent after any post-turn
+            # compaction, so a frontend never stays busy and never sees a success that then failed:
+            # - the turn failed or was cancelled: send_prompt raises; turn_end has result=None and error set.
+            # - Row 1: best-effort proactive /compact fails but _enforce_working_context_budget_unlocked() catches
+            #   it (logged as system_log; below hard_rotate, the session stays healthy): the completed answer
+            #   stands; send_prompt returns res and turn_end has result=res and no error.
+            # - Row 2: an exception escapes _enforce_working_context_budget_unlocked() (the hard_rotate
+            #   _clear_session_unlocked() raises, a wedged respawn fails, CancelledError): send_prompt raises it
+            #   and turn_end has result=None and error set; no successful turn_end is sent before it.
+            turn_started = False
+            turn_error = ""
+            res: dict[str, Any] | None = None
+            self._turn_ending = False
             try:
                 # PM-1: _driver_prompt records the turn origin inside this try, so lifecycle/keepalive always see
                 # the turn end
+                turn_started = True
                 await self._emit({"type": "turn_start", "origin": origin, "text": text})
                 self._write_status_file()
-                res: dict[str, Any] | None = None
+                if not self._driver_has_live_session():
+                    # A06: no live session (an earlier respawn failed): a clean error and the one failed turn_end,
+                    # never a bare AssertionError that leaves a frontend busy
+                    raise RuntimeError("coordinator session is not running")
                 for attempt in range(max_retries + 1):
                     try:
                         res = await self._driver_prompt(text, origin=origin, what="turn", **wd_kwargs)
@@ -1348,18 +1377,38 @@ class AntigravityCoordinatorHost:
                         raise
                 assert res is not None
                 self._note_turn_usage(res)
-                await self._emit({"type": "turn_end", "origin": origin, "result": res})
 
                 # Host-driven active between-turn compaction (does not wait 60s for idle)
                 if self.lifecycle is not None and self.lifecycle.needs_working_compact(self.driver.context_used):
                     await self._enforce_working_context_budget_unlocked()
                 return res
+            except asyncio.CancelledError:
+                turn_error = "cancelled"
+                raise
+            except BaseException as exc:
+                turn_error = f"{type(exc).__name__}: {exc}"
+                raise
             finally:
-                if self.lifecycle is not None:
-                    self.lifecycle.on_turn_end()
-                if self.keepalive is not None:
-                    self.keepalive.on_real_turn_end(self.driver.context_used if self.driver is not None else 0)
-                self._write_status_file()
+                try:
+                    if turn_started:
+                        self._turn_ending = True
+                        if turn_error or res is None:
+                            try:
+                                await self._emit({"type": "turn_end", "origin": origin, "result": None,
+                                                  "error": turn_error or "turn ended without a result"})
+                            except BaseException:  # noqa: BLE001 - never mask the turn's own outcome
+                                pass
+                        else:
+                            await self._emit({"type": "turn_end", "origin": origin, "result": res})
+                finally:
+                    try:
+                        if self.lifecycle is not None:
+                            self.lifecycle.on_turn_end()
+                        if self.keepalive is not None:
+                            self.keepalive.on_real_turn_end(self.driver.context_used if self.driver is not None else 0)
+                        self._write_status_file()  # records the turn as over (busy false)
+                    finally:
+                        self._turn_ending = False
 
     def _can_run_keepalive(self) -> bool:
         if self._closed or self.driver is None or not self.driver.is_running:
@@ -1509,6 +1558,11 @@ class AntigravityCoordinatorHost:
         await self._flush_memory_if_warranted()
         return await self._compact_only_unlocked()
 
+    def _driver_has_live_session(self) -> bool:
+        """A06: a coordinator driver that is running and has an open session."""
+        drv = self.driver
+        return drv is not None and bool(drv.is_running) and bool(getattr(drv, "session_id", ""))
+
     async def _enforce_working_context_budget_unlocked(self) -> None:
         assert self.driver is not None and self.lifecycle is not None
         before = self.driver.context_used
@@ -1528,6 +1582,9 @@ class AntigravityCoordinatorHost:
             flushed = await self._flush_memory_if_warranted()
         except Exception as exc:  # noqa: BLE001
             await self._emit({"type": "system_log", "text": f"hansa: pre-compact memory flush skipped ({exc})"})
+        if not self._driver_has_live_session():
+            # A06: the flush wedged and its respawn failed: no live session to compact; the turn fails
+            raise RuntimeError("coordinator respawn failed")
 
         compact_failed = False
         try:
@@ -1536,6 +1593,11 @@ class AntigravityCoordinatorHost:
         except ACPStallTimeoutError as exc:
             compact_failed = True
             await self._emit({"type": "system_log", "text": f"hansa: proactive /compact stalled: {exc}"})
+            if not self._driver_has_live_session():
+                # A06: _guard_wedged's respawn failed: never report the turn as a success with a dead driver
+                if exc.wedged:
+                    raise RuntimeError("coordinator respawn failed") from exc
+                raise
             if exc.wedged:
                 return  # respawned by _guard_wedged
         except Exception as exc:  # noqa: BLE001
