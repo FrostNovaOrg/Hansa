@@ -51,21 +51,19 @@ SECRET_KEY_RE = re.compile(
     r"private[_-]?key|access[_-]?key|session[_-]?key|client[_-]?secret|bearer|csrf)",
     re.IGNORECASE,
 )
-# The value of a secret option or assignment, shared by _ENV_SECRET_RE, _FLAG_SECRET_RE and _CLI_AUTH_RE: a double-
-# or single-quoted string whose closing quote is optional, or a bare word. A quoted value NEVER spans a line break
-# (CR, LF or CRLF): it ends at its closing quote on the same line, or else at the end of that line. So a quote opened
-# on one line is never closed by a quote on the next line, and every line is matched (and redacted) on its own.
-_SECRET_VALUE = r"(\"[^\"\r\n]*\"?|'[^'\r\n]*'?|[^\s'\"&;|]+)"
+# Secret options and assignments. Each regex matches the KEY and its separator only and ends right before the value
+# (a lookahead requires one to start there); the value's extent is found by `_secret_value_end`, never by a regex, so
+# a quoted value can end on a later line only when `_quoted_value_end` accepts that line's quote as its closing one.
+_SECRET_WORDS = r"(?:token|secret|passw(?:or)?d|api_?key|apikey|credential|auth)"
+_FLAG_SECRET_WORDS = r"(?:token|secret|passw(?:or)?d|api-?key|apikey|credential|auth)"
+_ENV_SECRET_KEY = r"\b(?!authorization\b)([A-Za-z0-9_]*" + _SECRET_WORDS + r"[A-Za-z0-9_]*)(\s*[:=]\s*)"
+_FLAG_SECRET_KEY = r"(--?[A-Za-z0-9-]*" + _FLAG_SECRET_WORDS + r"[A-Za-z0-9-]*)(=|\s+)"
+_CLI_AUTH_KEY = r"(?<![\w-])(-[uU]|--user|--proxy-user|--http-user|--proxy-auth)"
+_VALUE_START = r"(?=[^\s&;|])"
 # NAME_WITH_TOKEN=value (environment-style assignments, including inside commands).
-_ENV_SECRET_RE = re.compile(
-    r"(?i)\b(?!authorization\b)([A-Za-z0-9_]*(?:token|secret|passw(?:or)?d|api_?key|apikey|credential|auth)[A-Za-z0-9_]*)"
-    r"(\s*[:=]\s*)" + _SECRET_VALUE
-)
+_ENV_SECRET_RE = re.compile(r"(?i)" + _ENV_SECRET_KEY + _VALUE_START)
 # --password value / --api-key=value / -p=value style command-line options.
-_FLAG_SECRET_RE = re.compile(
-    r"(?i)(--?[A-Za-z0-9-]*(?:token|secret|passw(?:or)?d|api-?key|apikey|credential|auth)[A-Za-z0-9-]*)"
-    r"(=|\s+)" + _SECRET_VALUE
-)
+_FLAG_SECRET_RE = re.compile(r"(?i)" + _FLAG_SECRET_KEY + _VALUE_START)
 # scheme://user:password@host
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@'\"]+):([^/\s@'\"]+)@")
 # Authorization / Proxy-Authorization header values (Basic, Bearer, Token, Digest, ...), as text or as a JSON pair.
@@ -78,9 +76,17 @@ _AUTH_HEADER_RE = re.compile(
 # after a space, after `=`, or stuck to a short option (-uuser:pass). Their value is a credential (`user:password`
 # or a standalone token) and is redacted, except `-u` given to a program whose -u means something else (sort -u,
 # git push -u, diff -u, ...) with a value holding no colon.
-_CLI_AUTH_RE = re.compile(
-    r"(?<![\w-])(-[uU]|--user|--proxy-user|--http-user|--proxy-auth)(=|\s+|(?=[^\s=-]))" + _SECRET_VALUE
+_CLI_AUTH_RE = re.compile(_CLI_AUTH_KEY + r"(=|\s+|(?=[^\s=-]))" + _VALUE_START)
+# A line that ENDS with a credential key and separator (the quote after it opens a new value, never closes one).
+_CREDENTIAL_PREFIX_END_RES = (
+    re.compile(r"(?i)" + _ENV_SECRET_KEY + r"\Z"),
+    re.compile(r"(?i)" + _FLAG_SECRET_KEY + r"\Z"),
+    re.compile(_CLI_AUTH_KEY + r"(=|[ \t]+)?\Z"),
 )
+_LINE_BREAKS = "\r\n"
+# Characters that may follow a genuine closing quote (or the end of the text).
+_CLOSE_QUOTE_FOLLOWERS = frozenset(" \t\r\n;&|)")
+_BARE_VALUE_RE = re.compile(r"[^\s'\"&;|]+")
 CLI_AUTH_OPTIONS = frozenset({"-u", "-U", "--user", "--proxy-user", "--http-user", "--proxy-auth"})
 # Programs whose `-u` is not a credential option (its value is kept unless it holds a colon).
 NON_AUTH_U_PROGRAMS = frozenset({
@@ -190,13 +196,105 @@ def _auth_value_is_secret(option: str, value: str, program: str | None) -> bool:
     return ":" in value or program is None or program not in NON_AUTH_U_PROGRAMS
 
 
-def _redact_cli_auth_in(text: str) -> str:
-    def sub(m: re.Match[str]) -> str:
-        if _auth_value_is_secret(m.group(1), m.group(3), _segment_program(text, m.start())):
-            return f"{m.group(1)}{m.group(2)}{REDACTED}"
-        return m.group(0)
+def _quote_index(text: str, q: str, start: int, *, same_line: bool) -> int:
+    """Index of the first quote `q` at or after `start` (a backslash-escaped `\\"` inside double quotes is skipped), or
+    -1. With `same_line`, the search stops at the first CR or LF (an escape never carries it past a line break)."""
+    i, n = start, len(text)
+    while i < n:
+        c = text[i]
+        if same_line and c in _LINE_BREAKS:
+            return -1
+        if c == "\\" and q == '"' and i + 1 < n and text[i + 1] not in _LINE_BREAKS:
+            i += 2
+            continue
+        if c == q:
+            return i
+        i += 1
+    return -1
 
-    return _CLI_AUTH_RE.sub(sub, text)
+
+def _quotes_balanced(text: str, q: str) -> bool:
+    """Whether `text` holds an even number of quotes `q` (escaped `\\"` ignored for double quotes)."""
+    count, i = 0, -1
+    while True:
+        i = _quote_index(text, q, i + 1, same_line=False)
+        if i < 0:
+            return count % 2 == 0
+        count += 1
+
+
+def _is_multiline_closing_quote(text: str, q: str, j: int) -> bool:
+    """Whether quote `q` at `j`, the first one on a line after the line its value opened on, genuinely closes that
+    value: it is followed by the end of the text, whitespace or a shell delimiter; the text after it has balanced `q`
+    quotes; and its own line does not end with a credential key right before it (then it opens a new value)."""
+    if j + 1 < len(text) and text[j + 1] not in _CLOSE_QUOTE_FOLLOWERS:
+        return False
+    if not _quotes_balanced(text[j + 1:], q):
+        return False
+    line_start = max(text.rfind("\n", 0, j), text.rfind("\r", 0, j)) + 1
+    line_prefix = text[line_start:j]
+    return not any(rx.search(line_prefix) for rx in _CREDENTIAL_PREFIX_END_RES)
+
+
+def _quoted_value_end(text: str, start: int) -> int:
+    """End (exclusive) of the quoted value whose opening quote is at `start`.
+
+    (a) A closing quote on the same line ends it right after that quote. (b) Otherwise the first matching quote on a
+    later line ends it only when `_is_multiline_closing_quote` accepts it (a closed multiline value is redacted as a
+    whole); else the opening quote is unclosed and the value ends at the first CR or LF, so the next line is scanned
+    on its own (a credential there is redacted by its own match, and a normal quoted line is left whole)."""
+    q = text[start]
+    close = _quote_index(text, q, start + 1, same_line=True)
+    if close >= 0:
+        return close + 1
+    eol = start + 1
+    while eol < len(text) and text[eol] not in _LINE_BREAKS:
+        eol += 1
+    if eol >= len(text):
+        return len(text)
+    j = _quote_index(text, q, eol, same_line=False)
+    if j >= 0 and _is_multiline_closing_quote(text, q, j):
+        return j + 1
+    return eol
+
+
+def _secret_value_end(text: str, start: int) -> int:
+    """End (exclusive) of the secret value starting at `start`: a quoted value (`_quoted_value_end`) or a bare word."""
+    if text[start] in ("'", '"'):
+        return _quoted_value_end(text, start)
+    m = _BARE_VALUE_RE.match(text, start)
+    return m.end() if m else start
+
+
+def _sub_secret_values(rx: re.Pattern[str], text: str, replace: Any) -> str:
+    """Like `rx.sub`, for a key-only regex: each match is extended by its value (`_secret_value_end`) and the key
+    match plus value are replaced by `replace(match, value)`. Matches never overlap a replaced value."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        m = rx.search(text, pos)
+        if m is None:
+            break
+        vstart = m.end()
+        vend = _secret_value_end(text, vstart)
+        if vend <= vstart:  # no value after all: keep the text and look further on
+            out.append(text[pos:vstart + 1])
+            pos = vstart + 1
+            continue
+        out.append(text[pos:m.start()])
+        out.append(replace(m, text[vstart:vend]))
+        pos = vend
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _redact_cli_auth_in(text: str) -> str:
+    def sub(m: re.Match[str], value: str) -> str:
+        if _auth_value_is_secret(m.group(1), value, _segment_program(text, m.start())):
+            return f"{m.group(1)}{m.group(2)}{REDACTED}"
+        return m.group(0) + value
+
+    return _sub_secret_values(_CLI_AUTH_RE, text, sub)
 
 
 def _redact_auth_header(m: re.Match[str]) -> str:
@@ -214,8 +312,8 @@ def redact_secrets_text(text: str) -> str:
     out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", out)
     out = _AUTH_HEADER_RE.sub(_redact_auth_header, out)
     out = _redact_cli_auth_in(out)
-    out = _ENV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
-    out = _FLAG_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
+    out = _sub_secret_values(_ENV_SECRET_RE, out, lambda m, _v: f"{m.group(1)}{m.group(2)}{REDACTED}")
+    out = _sub_secret_values(_FLAG_SECRET_RE, out, lambda m, _v: f"{m.group(1)}{m.group(2)}{REDACTED}")
     return out
 
 

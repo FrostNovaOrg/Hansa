@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import sys
 import unittest
 import unittest.mock
@@ -2348,15 +2347,13 @@ for line in sys.stdin:
     def test_f15_f17_unclosed_quote_never_spans_line_break(self) -> None:
         from hansa.auto_approve import ChallengeRegistry
         from hansa.auto_approve.backends import HTTPClassifierBackend
-        from hansa.auto_approve.evidence import (_CLI_AUTH_RE, _ENV_SECRET_RE, _FLAG_SECRET_RE, _SECRET_VALUE,
-                                                 redact_secrets_text)
+        from hansa.auto_approve.evidence import _quoted_value_end, redact_secrets_text
 
-        # one shared value pattern; no quoted branch may match CR or LF
-        for rx in (_CLI_AUTH_RE, _ENV_SECRET_RE, _FLAG_SECRET_RE):
-            self.assertTrue(rx.pattern.endswith(_SECRET_VALUE), rx.pattern)
+        # an unclosed quote ends at its line break when the next line's quote opens a new word (t0059 helper)
         for q in ('"', "'"):
             for nl in ("\n", "\r", "\r\n"):
-                self.assertIsNone(re.fullmatch(_SECRET_VALUE, f"{q}a{nl}b{q}"), (q, nl))
+                text = f"{q}a{nl}echo {q}b{q}"
+                self.assertEqual(_quoted_value_end(text, 0), 2, (q, nl))
 
         first, second = "CRED-LINE-ONE-0056", "CRED-LINE-TWO-0056"
         normal = "hello quoted world"
@@ -2428,6 +2425,96 @@ for line in sys.stdin:
                 self.assertIn(normal, bodies[-1], repr(text))
         self.assertEqual(len(bodies), len(cases))
 
+
+    # ------------------------------------------------------------------ t0059 follow-up (t0057 finding)
+
+    def test_f15_f17_closed_and_unclosed_multiline_quoted_credentials(self) -> None:
+        from hansa.auto_approve import ChallengeRegistry
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+        from hansa.auto_approve.evidence import redact_secrets_text
+
+        one, two = "CRED-ONE-0059", "CRED-TWO-0059"
+        red = "<redacted>"
+        # (key prefix, text after a closed value)
+        forms = [("curl -u ", " https://example.invalid"), ("export API_TOKEN=", ""),
+                 ("deploy --password ", " --verbose")]
+        cases: list[tuple[str, str]] = []  # (text, exact expected redaction)
+        for q in ('"', "'"):
+            for nl in ("\n", "\r", "\r\n"):
+                for key1, after1 in forms:
+                    # (1) a closed multiline value is masked whole: nothing of its continuation stays
+                    cases.append((f"{key1}{q}first part{nl}{one}{q}{after1}", f"{key1}{red}{after1}"))
+                    head, head_red = f"{key1}{q}{one}", f"{key1}{red}"
+                    for key2, after2 in forms:
+                        # (2) unclosed line 1, then a closed or an unclosed credential on line 2: both masked
+                        cases.append((f"{head}{nl}{key2}{q}{two}{q}{after2}", f"{head_red}{nl}{key2}{red}{after2}"))
+                        cases.append((f"{head}{nl}{key2}{q}{two}", f"{head_red}{nl}{key2}{red}"))
+                    # (3) unclosed line 1, then a normal quoted echo line: line 2 is kept whole. Each tail is decided
+                    # by one rule: the quote opens a word (not followed by a delimiter); the text after it has
+                    # unbalanced quotes; the line's own quote is unclosed (followed by a word)
+                    for tail in (f"echo {q}hello quoted world{q} done", f"echo {q} indented text{q} done",
+                                 f"echo {q}x"):
+                        cases.append((f"{head}{nl}{tail}", f"{head_red}{nl}{tail}"))
+                    for key2, _after2 in forms:
+                        # a line ending in a credential key and quote opens a new value, never closes line 1's
+                        cases.append((f"{head}{nl}{key2}{q}{nl}echo {q}x{q}",
+                                      f"{head_red}{nl}{key2}{red}{nl}echo {q}x{q}"))
+        # an escaped double quote never closes a double-quoted value
+        cases.append((f'deploy --password "pre\\"{two}" --verbose', f"deploy --password {red} --verbose"))
+        self.assertEqual(len(cases), 2 * 3 * 3 * (1 + 2 * 3 + 3 + 3) + 1)
+        for text, expected in cases:
+            self.assertEqual(redact_secrets_text(text), expected, repr(text))
+
+        # accepted as-is (fail closed): a -u value on a line after an unclosed quote is still masked
+        for nl in ("\n", "\r", "\r\n"):
+            self.assertNotIn("keepme", redact_secrets_text(f"echo 'oops{nl}sort -u keepme"), repr(nl))
+
+        # public challenge status (the coordinator status file serializes to_public_dict())
+        reg = ChallengeRegistry()
+        for n, (text, expected) in enumerate(cases):
+            ch = reg.register(tool_call_id=f"c{n}", fingerprint=f"fc{n}", session_id="s", role="coordinator",
+                              prefix_revision=0, mode_revision=0, tool_name="run_command",
+                              args={"CommandLine": text}, cwd=".", reason="denied", risk="high")
+            public = ch.to_public_dict()
+            self.assertEqual(public["args"]["CommandLine"], expected, repr(text))
+            self.assertNotIn(one, json.dumps(public), repr(text))
+            self.assertNotIn(two, json.dumps(public), repr(text))
+
+        # HTTP classifier evidence, built the way the service builds it
+        bodies: list[str] = []
+
+        class FakeResp:
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": ALLOW_LOW}}], "usage": {}}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            bodies.append(req.data.decode("utf-8"))
+            return FakeResp()
+
+        backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
+        for text, expected in cases:
+            args = {"CommandLine": text}
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Fetch the status page")
+            tb.record_tool_start("h1", "run_command", dict(args))
+            evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
+                                             tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
+            self.assertTrue(one in evidence or two in evidence)  # the fixture really carries it before redaction
+            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+                asyncio.run(backend.evaluate("fast", evidence))
+            body = bodies[-1]
+            self.assertNotIn(one, body, repr(text))
+            self.assertNotIn(two, body, repr(text))
+            user = [m["content"] for m in json.loads(body)["messages"] if m["role"] == "user"][0]
+            sent = json.loads(user[user.index("{"):user.rindex("}") + 1])
+            self.assertEqual(sent["pending_action"]["arguments"]["CommandLine"], expected, repr(text))
+        self.assertEqual(len(bodies), len(cases))
 
 if __name__ == "__main__":
     unittest.main()
