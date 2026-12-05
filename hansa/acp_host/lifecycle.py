@@ -128,7 +128,7 @@ class ContextLifecycleManager:
         self.busy: bool = False
         self.active_helpers: int = 0
         self.pending_permissions: int = 0
-        self.context_used: int = 0
+        self._context_used: int = 0
         self.context_size: int = 1_048_576
         self.idle_since: float | None = None
         self.tried_compact: bool = False
@@ -137,6 +137,27 @@ class ContextLifecycleManager:
         self._running_action: bool = False
         self._timer_task: asyncio.Task[None] | None = None
         self._action_task: asyncio.Task[None] | None = None
+        # RT-11: phase boundary inside a daily clear. Once the ACP session rotation itself has
+        # succeeded, the window counts as cleared even if a later step (status prompt) fails.
+        self._clear_in_flight: bool = False
+        self._clear_rotated: bool = False
+
+    @property
+    def context_used(self) -> int:
+        return self._context_used
+
+    @context_used.setter
+    def context_used(self, value: int) -> None:
+        self._context_used = value
+        # The host resets context_used to 0 right after a fresh session/new succeeds; during a
+        # daily clear that is the rotation phase boundary.
+        if value == 0 and self._clear_in_flight:
+            self.mark_session_rotated()
+
+    def mark_session_rotated(self) -> None:
+        """Record that the in-flight daily clear has rotated to a fresh ACP session."""
+        if self._clear_in_flight:
+            self._clear_rotated = True
 
     def is_idle(self) -> bool:
         return (
@@ -180,7 +201,7 @@ class ContextLifecycleManager:
 
     def on_usage_update(self, used: int, size: int) -> None:
         if used >= 0:
-            self.context_used = used
+            self._context_used = used  # live usage is not a rotation signal
         if size > 0:
             self.context_size = size
 
@@ -278,20 +299,33 @@ class ContextLifecycleManager:
     async def _run_clear_action(self, opened_ts: float) -> None:
         prev = self.cleared_opened_ts
         self.cleared_opened_ts = opened_ts
+        self._clear_in_flight = True
+        self._clear_rotated = False
         try:
             self._on_log("hansa: running daily clear (flushing memory and rotating ACP session)")
             await self._on_clear()
             self.idle_since = self._clock()
-            self.context_used = 0
+            self._context_used = 0
             self.tried_compact = False
         except asyncio.CancelledError:
-            self.cleared_opened_ts = prev
+            if not self._clear_rotated:
+                self.cleared_opened_ts = prev
             raise
         except Exception as exc:  # noqa: BLE001
-            self.cleared_opened_ts = prev
-            self.clear_failed = True
-            self._on_log(f"hansa: daily clear failed: {exc}")
+            if self._clear_rotated:
+                # The session already rotated: this window is done; only a post-rotation step
+                # (e.g. the status prompt) failed, so never rotate a second time today.
+                self.idle_since = self._clock()
+                self._context_used = 0
+                self.tried_compact = False
+                self._on_log(f"hansa: daily clear rotated the session but a follow-up step failed: {exc}")
+            else:
+                self.cleared_opened_ts = prev
+                self.clear_failed = True
+                self._on_log(f"hansa: daily clear failed: {exc}")
         finally:
+            self._clear_in_flight = False
+            self._clear_rotated = False
             self._running_action = False
             if self._action_task is asyncio.current_task():
                 self._action_task = None
@@ -314,36 +348,39 @@ class ContextLifecycleManager:
         self.schedule_check()
 
     async def _check_now(self) -> None:
-        if not self.is_idle():
-            return
-        now_ts = self._clock()
-        idle_sec = max(0.0, now_ts - (self.idle_since or now_ts))
-        win = None if self.clear_failed else self._window
-        clear_st = daily_status(win, now_ts, made_ts=self.made_ts, cleared_opened_ts=self.cleared_opened_ts)
-        idle_at = self.current_idle_at()
-        action, wait_sec = decide_action(
-            tokens_used=self.context_used,
-            idle_sec=idle_sec,
-            idle_at=idle_at,
-            tried_compact=self.tried_compact,
-            clear_status=clear_st,
-        )
-        if action == "clear" and clear_st is not None and clear_st.opened_ts is not None:
-            self._running_action = True
-            self._timer_task = None
-            task = asyncio.get_running_loop().create_task(self._run_clear_action(clear_st.opened_ts))
-            self._action_task = task
-            await asyncio.shield(task)
-            return
+        # RT-13: iterate instead of recursing (`await self._check_now()` after each sleep) so a
+        # multi-day idle window of hourly re-checks never grows the coroutine stack.
+        while True:
+            if not self.is_idle():
+                return
+            now_ts = self._clock()
+            idle_sec = max(0.0, now_ts - (self.idle_since or now_ts))
+            win = None if self.clear_failed else self._window
+            clear_st = daily_status(win, now_ts, made_ts=self.made_ts, cleared_opened_ts=self.cleared_opened_ts)
+            idle_at = self.current_idle_at()
+            action, wait_sec = decide_action(
+                tokens_used=self.context_used,
+                idle_sec=idle_sec,
+                idle_at=idle_at,
+                tried_compact=self.tried_compact,
+                clear_status=clear_st,
+            )
+            if action == "clear" and clear_st is not None and clear_st.opened_ts is not None:
+                self._running_action = True
+                self._timer_task = None
+                task = asyncio.get_running_loop().create_task(self._run_clear_action(clear_st.opened_ts))
+                self._action_task = task
+                await asyncio.shield(task)
+                return
 
-        if action == "compact":
-            self._running_action = True
-            self._timer_task = None
-            task = asyncio.get_running_loop().create_task(self._run_compact_action(idle_at or 0))
-            self._action_task = task
-            await asyncio.shield(task)
-            return
+            if action == "compact":
+                self._running_action = True
+                self._timer_task = None
+                task = asyncio.get_running_loop().create_task(self._run_compact_action(idle_at or 0))
+                self._action_task = task
+                await asyncio.shield(task)
+                return
 
-        if wait_sec is not None:
+            if wait_sec is None:
+                return
             await asyncio.sleep(min(wait_sec, 3600.0))
-            await self._check_now()

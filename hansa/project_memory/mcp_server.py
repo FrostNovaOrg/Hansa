@@ -10,13 +10,41 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-PLUGIN_ROOT = Path(__file__).resolve().parent
+MODULE_DIR = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hansa.project_memory.project import get_data_root, load_config, resolve_project
-from hansa.project_memory.store import apply_checkpoint, search_memory
-from hansa.project_memory.trigger import get_active_conversation
+from hansa.project_memory.project import (  # noqa: E402
+    ALLOWED_ROOTS_ENV,
+    allowed_roots_from_env,
+    get_data_root,
+    load_config,
+    path_within_roots,
+    resolve_project,
+)
+from hansa.project_memory.store import apply_checkpoint, search_memory  # noqa: E402
+from hansa.project_memory.trigger import get_active_conversation  # noqa: E402
+
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+
+
+class _ParseError(Exception):
+    """A frame that is not a valid JSON-RPC message; answered with -32700/-32600, never fatal."""
+
+    def __init__(self, message: str, mode: str, code: int = -32700) -> None:
+        super().__init__(message)
+        self.mode = mode
+        self.code = code
+
+
+def _memory_mode() -> str:
+    """'full', 'readonly' or 'off' from PROJECT_MEMORY_MODE (same vocabulary as agy_hook)."""
+    raw = (os.environ.get("PROJECT_MEMORY_MODE") or "full").strip().lower()
+    if raw in ("off", "0", "false", "disabled"):
+        return "off"
+    if raw in ("readonly", "read-only", "ro", "helper"):
+        return "readonly"
+    return "full"
 
 SERVER_NAME = "project-memory"
 SERVER_VERSION = "0.2.0"
@@ -118,6 +146,8 @@ TOOLS: List[Dict[str, Any]] = [
 
 
 def _log(msg: str) -> None:
+    if _memory_mode() != "full":
+        return  # readonly/off servers never write files
     try:
         log_dir = get_data_root() / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -138,17 +168,32 @@ def _read_message() -> Tuple[Optional[Dict[str, Any]], str]:
         stripped = line.strip()
         if not stripped:
             continue
-        if stripped.startswith(b"{"):
-            return json.loads(stripped.decode("utf-8")), "ndjson"
         if stripped.lower().startswith(b"content-length:"):
-            length = int(stripped.split(b":", 1)[1].strip())
+            try:
+                length = int(stripped.split(b":", 1)[1].strip())
+            except ValueError:
+                raise _ParseError("invalid Content-Length header", "lsp") from None
             # Consume remaining headers until blank line
             while True:
                 hdr = stdin.readline()
                 if not hdr or hdr.strip() == b"":
                     break
+            if length < 0 or length > MAX_MESSAGE_BYTES:
+                raise _ParseError("Content-Length out of range", "lsp")
             body = stdin.read(length)
-            return json.loads(body.decode("utf-8")), "lsp"
+            return _decode_message(body, "lsp"), "lsp"
+        # Any other non-blank line is one NDJSON message (malformed ones get a parse error reply).
+        return _decode_message(stripped, "ndjson"), "ndjson"
+
+
+def _decode_message(raw: bytes, mode: str) -> Dict[str, Any]:
+    try:
+        msg = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise _ParseError(f"Parse error: {exc}", mode) from None
+    if not isinstance(msg, dict):
+        raise _ParseError("Invalid Request: expected a JSON object", mode, code=-32600)
+    return msg
 
 
 def _write_message(msg: Dict[str, Any], mode: str = "ndjson") -> None:
@@ -162,45 +207,76 @@ def _write_message(msg: Dict[str, Any], mode: str = "ndjson") -> None:
     stdout.flush()
 
 
-def _handle_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-    cfg = load_config()
-    raw_cwd = arguments.get("cwd") or os.environ.get("PROJECT_MEMORY_DEFAULT_CWD")
+def _error_result(status: str, error: str) -> Dict[str, Any]:
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps({"status": status, "error": error}, ensure_ascii=False),
+            }
+        ],
+        "isError": True,
+    }
+
+
+def _resolve_tool_cwd(arguments: Dict[str, Any]) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Pick the project cwd for a tool call; (cwd, None) or (None, error_result).
+
+    F-06: when HANSA_MEMORY_ALLOWED_ROOTS is set, the cwd (given or defaulted) must resolve, with
+    symlinks followed, to a path at or under one of those roots; anything else is refused."""
+    given = arguments.get("cwd")
+    if given is not None and not isinstance(given, str):
+        return None, _error_result("error", "`cwd` must be a string path.")
+    raw_cwd = (given or "").strip() or (os.environ.get("PROJECT_MEMORY_DEFAULT_CWD") or "").strip()
+    roots = allowed_roots_from_env()
     if not raw_cwd:
         fallback = Path.cwd().resolve()
-        if fallback == PLUGIN_ROOT.resolve():
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps(
-                            {
-                                "status": "error",
-                                "error": "Missing required `cwd` argument (MCP process cwd is the plugin directory). Pass the active project workspace path.",
-                            },
-                            ensure_ascii=False,
-                        ),
-                    }
-                ],
-                "isError": True,
-            }
+        if fallback == MODULE_DIR.resolve():
+            return None, _error_result(
+                "error",
+                "Missing required `cwd` argument (MCP process cwd is the project-memory package directory). "
+                "Pass the active project workspace path.",
+            )
         raw_cwd = str(fallback)
+    if "\x00" in raw_cwd:
+        return None, _error_result("error", "`cwd` contains a NUL byte.")
+    if roots:
+        pinned = path_within_roots(raw_cwd, roots)
+        if pinned is None:
+            return None, _error_result(
+                "denied",
+                f"`cwd` is outside the allowed project-memory roots ({ALLOWED_ROOTS_ENV}).",
+            )
+        return str(pinned), None
+    return raw_cwd, None
+
+
+def _int_arg(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _handle_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    if name not in ("memory_save", "memory_search"):
+        return {
+            "content": [{"type": "text", "text": f"Unknown tool: {name}"}],
+            "isError": True,
+        }
+    if name == "memory_save" and _memory_mode() != "full":
+        mode = (os.environ.get("PROJECT_MEMORY_MODE") or "").strip().lower()
+        return _error_result("denied", f"memory_save disabled under PROJECT_MEMORY_MODE={mode}")
+
+    cfg = load_config()
+    raw_cwd, err = _resolve_tool_cwd(arguments)
+    if err is not None:
+        return err
     project = resolve_project(str(raw_cwd), config=cfg)
 
     if name == "memory_save":
-        mode = (os.environ.get("PROJECT_MEMORY_MODE") or "full").strip().lower()
-        if mode in ("readonly", "read-only", "ro", "helper", "off", "0", "false", "disabled"):
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps(
-                            {"status": "denied", "error": f"memory_save disabled under PROJECT_MEMORY_MODE={mode}"},
-                            ensure_ascii=False,
-                        ),
-                    }
-                ],
-                "isError": True,
-            }
         ops = arguments.get("ops") if isinstance(arguments.get("ops"), list) else []
         files = arguments.get("files") if isinstance(arguments.get("files"), list) else []
         summary = str(arguments.get("episode_summary") or "")
@@ -225,18 +301,13 @@ def _handle_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             "isError": False,
         }
 
-    if name == "memory_search":
-        query = str(arguments.get("query") or "")
-        limit = int(arguments.get("limit") or 5)
-        res = search_memory(project, query, limit=limit)
-        return {
-            "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
-            "isError": False,
-        }
-
+    query = arguments.get("query")
+    query = query if isinstance(query, str) else ""
+    limit = max(1, min(_int_arg(arguments.get("limit"), 5) or 5, 30))
+    res = search_memory(project, query, limit=limit)
     return {
-        "content": [{"type": "text", "text": f"Unknown tool: {name}"}],
-        "isError": True,
+        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+        "isError": False,
     }
 
 
@@ -304,6 +375,14 @@ def main() -> int:
     while True:
         try:
             req, mode = _read_message()
+        except _ParseError as exc:
+            # PM: a malformed line must not take the server down; answer per JSON-RPC and go on.
+            _log(f"parse error: {exc}")
+            _write_message(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": str(exc)[:300]}},
+                mode=exc.mode,
+            )
+            continue
         except Exception as exc:
             _log(f"read error: {exc}")
             break

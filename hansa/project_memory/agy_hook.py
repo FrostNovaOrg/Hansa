@@ -35,6 +35,8 @@ def _memory_mode() -> str:
 
 
 def _log_error(event: str, exc: BaseException) -> None:
+    if _memory_mode() != "full":
+        return  # readonly/off sessions never write files
     try:
         log_dir = get_data_root() / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -78,19 +80,24 @@ def _extract_conv_id(payload: Dict[str, Any]) -> str:
 
 
 def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
-    if _memory_mode() == "off":
+    mode = _memory_mode()
+    if mode == "off":
         return {}
-    prune_stale_runtime()
+    # Readonly (helper) sessions only read: never prune or record runtime state (PM: readonly).
+    if mode == "full":
+        prune_stale_runtime()
     cfg = load_config()
     project = resolve_project(_extract_cwd(payload), config=cfg)
     if project.excluded:
         return {}
     conv_id = _extract_conv_id(payload)
-    if _memory_mode() == "full":
+    if mode == "full":
         record_active_conversation(project.key, conv_id)
     index_text = read_index(project)
     stats = index_stats(project, cfg)
-    msg = build_session_start_context(project, index_text, stats)
+    msg = build_session_start_context(
+        project, index_text, stats, max_bytes=int(cfg.get("max_session_start_bytes", 16384))
+    )
     return {
         "injectSteps": [
             {

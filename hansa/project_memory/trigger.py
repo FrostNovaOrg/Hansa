@@ -160,6 +160,27 @@ def get_active_conversation(
     return ""
 
 
+def _sanitize_state(state: Dict[str, Any], conversation_id: str) -> Dict[str, Any]:
+    """Reset hand-edited/corrupt runtime fields to defaults so hooks never crash on them."""
+    defaults = _default_state(conversation_id)
+    for key, default in defaults.items():
+        val = state.get(key)
+        if isinstance(default, bool):
+            if not isinstance(val, bool):
+                state[key] = default
+        elif isinstance(default, (int, float)):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or val != val:
+                state[key] = default
+        elif isinstance(default, list):
+            if not isinstance(val, list):
+                state[key] = default
+            else:
+                state[key] = [str(v) for v in val if isinstance(v, str)][-20:]
+    if "turn_origin" in state and not isinstance(state.get("turn_origin"), str):
+        state.pop("turn_origin", None)
+    return state
+
+
 def load_runtime_state(conversation_id: str, data_root: Optional[Path] = None) -> Dict[str, Any]:
     p = _state_path(conversation_id, data_root)
     if p.is_file():
@@ -168,7 +189,7 @@ def load_runtime_state(conversation_id: str, data_root: Optional[Path] = None) -
             if isinstance(data, dict):
                 merged = _default_state(conversation_id)
                 merged.update(data)
-                return merged
+                return _sanitize_state(merged, conversation_id)
         except Exception:
             pass
     return _default_state(conversation_id)
@@ -424,10 +445,35 @@ def evaluate_stop(
     config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     cfg = config if config is not None else load_config(data_root)
-    state = load_runtime_state(conversation_id, data_root)
-
     if project.excluded:
-        return False, "excluded_project", state
+        return False, "excluded_project", load_runtime_state(conversation_id, data_root)
+    # Same cross-process lock as record_tool_use / set_turn_origin so a concurrent PostToolUse
+    # update can never be lost between this read and the save below.
+    with _runtime_lock(conversation_id, data_root):
+        return _evaluate_stop_locked(
+            conversation_id=conversation_id,
+            termination_reason=termination_reason,
+            fully_idle=fully_idle,
+            continuation_active=continuation_active,
+            transcript_path=transcript_path,
+            turn_origin=turn_origin,
+            data_root=data_root,
+            cfg=cfg,
+        )
+
+
+def _evaluate_stop_locked(
+    *,
+    conversation_id: str,
+    termination_reason: str,
+    fully_idle: bool,
+    continuation_active: bool,
+    transcript_path: Optional[str],
+    turn_origin: Optional[str],
+    data_root: Optional[Path],
+    cfg: Dict[str, Any],
+) -> Tuple[bool, str, Dict[str, Any]]:
+    state = load_runtime_state(conversation_id, data_root)
 
     effective_origin = (turn_origin or state.get("turn_origin") or "principal").strip().lower()
     if effective_origin == "hansa_keepalive":

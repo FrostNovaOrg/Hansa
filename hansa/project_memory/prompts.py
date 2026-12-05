@@ -1,27 +1,64 @@
 from __future__ import annotations
 
+import html
+import re
 from typing import Any, Dict, List, Optional
 
-from .project import ProjectContext
+from .project import DEFAULT_CONFIG, ProjectContext
+from .store import truncate_utf8
+
+_EMPTY_MARKER_RE = re.compile(r"^\s*<!--\s*empty\s*-->\s*$", re.MULTILINE)
+TRUNCATION_NOTICE = (
+    "[project-memory truncated: SessionStart byte budget reached; "
+    "use `memory_search` for the remaining entries]"
+)
+
+
+def escape_memory_text(text: str) -> str:
+    """Neutralize markup in stored memory so it can never open or close the wrapper tag."""
+    return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _attr(value: Any) -> str:
+    return html.escape(str(value), quote=True)
 
 
 def build_session_start_context(
     project: ProjectContext,
     index_text: str,
     stats: Dict[str, Any],
+    *,
+    max_bytes: Optional[int] = None,
 ) -> str:
-    body = index_text.strip() if index_text.strip() else "(No saved memories for this project yet.)"
-    return (
-        f'<project-memory project="{project.name}" root="{project.canonical_root}" '
-        f'storage="{project.storage_mode}" items="{stats.get("item_count", 0)}">\n'
-        f"{body}\n"
-        f"</project-memory>\n"
-        "Project memory instructions:\n"
-        "- The memories above are scoped exclusively to this project; treat them as historical pointers, not absolute truth — verify against current code/files if anything looks stale or contradicted.\n"
-        "- Use `memory_search` (passing `cwd` = this project's `root`) anytime you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
-        "- During normal turns, focus on the user's task — do not interrupt flow to save routine notes; automatic post-turn checkpoints will trigger deterministically when warranted.\n"
-        "- Exception: when the user explicitly asks to remember, update, organize, or forget something, call `memory_save` immediately in that turn (the post-turn checkpoint will then stand down)."
+    """SessionStart injection, hard-capped at `max_bytes` UTF-8 bytes (default from DEFAULT_CONFIG)."""
+    cap = int(max_bytes if max_bytes is not None else DEFAULT_CONFIG["max_session_start_bytes"])
+    raw = _EMPTY_MARKER_RE.sub("(empty)", index_text or "").strip()
+    body = escape_memory_text(raw) if raw else "(No saved memories for this project yet.)"
+    head = (
+        f'<project-memory project="{_attr(project.name)}" root="{_attr(project.canonical_root)}" '
+        f'storage="{_attr(project.storage_mode)}" items="{_attr(stats.get("item_count", 0))}">\n'
     )
+    tail = "\n</project-memory>\n" + SESSION_START_INSTRUCTIONS
+    fixed = len(head.encode("utf-8")) + len(tail.encode("utf-8"))
+    if fixed + len(body.encode("utf-8")) > cap:
+        notice = "\n" + TRUNCATION_NOTICE
+        budget = max(0, cap - fixed - len(notice.encode("utf-8")))
+        cut, _ = truncate_utf8(body, budget, at_line=True)
+        body = cut.rstrip() + notice
+    msg = head + body + tail
+    if len(msg.encode("utf-8")) > cap:
+        # Pathological wrapper size (e.g. an enormous root path): enforce the cap regardless.
+        msg, _ = truncate_utf8(msg, cap)
+    return msg
+
+
+SESSION_START_INSTRUCTIONS = (
+    "Project memory instructions:\n"
+    "- The memories above are scoped exclusively to this project; treat them as historical pointers, not absolute truth — verify against current code/files if anything looks stale or contradicted.\n"
+    "- Use `memory_search` (passing `cwd` = this project's `root`) anytime you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
+    "- During normal turns, focus on the user's task — do not interrupt flow to save routine notes; automatic post-turn checkpoints will trigger deterministically when warranted.\n"
+    "- Exception: when the user explicitly asks to remember, update, organize, or forget something, call `memory_save` immediately in that turn (the post-turn checkpoint will then stand down)."
+)
 
 
 def build_checkpoint_reason(
