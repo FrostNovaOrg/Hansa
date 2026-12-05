@@ -1373,6 +1373,53 @@ class AntigravityResumeFixesTest(DeskCase):
         self.assertTrue(ok)
         self.assertIn("No recorded coordinator start, and a new desk; starting Antigravity ACP coordinator", said)
 
+    def test_a08_preflight_order_and_one_off_talk(self) -> None:
+        """The cross-account-root check runs before the desk is prepared (coordinator_desk), and a one-off
+        (--print / -p) prepares it with talk=False while an interactive start passes talk=True."""
+        from types import SimpleNamespace
+
+        from hansa import acp_host, cli, up
+
+        self._configure_ag()
+        order: list = []
+
+        def refuse(desk):
+            order.append("root-check")
+            raise SystemExit("hansa: refuses to run as root on alice's desk")
+
+        with mock.patch.object(acp_host, "acp_available", return_value=True), \
+                mock.patch.object(cli.coord_antigravity, "assert_not_cross_account_root", side_effect=refuse), \
+                mock.patch.object(cli, "coordinator_desk",
+                                  side_effect=lambda *a, **kw: order.append("coordinator_desk")) as prepared:
+            with self.assertRaises(SystemExit) as caught:
+                cli.cmd_coordinator(SimpleNamespace(desk=str(self.desk.root), rest=["--plain"]))
+        self.assertIn("root on alice", str(caught.exception.code))
+        self.assertEqual(order, ["root-check"])
+        prepared.assert_not_called()
+        self.assertTrue(up.new_desk(self.desk))
+
+        talks: list = []
+
+        def record_talk(desk, by, talk=True):
+            talks.append(talk)
+            raise SystemExit("stop after coordinator_desk")
+
+        for words, want in ((["-p", "hello"], False), (["--print", "hello"], False), (["--plain"], True),
+                            (["--plain", "--", "-p"], True)):
+            with self.subTest(words=words):
+                with mock.patch.object(acp_host, "acp_available", return_value=True), \
+                        mock.patch.object(cli, "coordinator_desk", side_effect=record_talk), \
+                        self.assertRaises(SystemExit):
+                    cli.cmd_coordinator(SimpleNamespace(desk=str(self.desk.root), rest=list(words)))
+                self.assertEqual(talks[-1], want)
+                # the Antigravity parser's own --print decides, even where claude's word test would say otherwise
+                with mock.patch.object(acp_host, "acp_available", return_value=True), \
+                        mock.patch.object(cli, "coordinator_desk", side_effect=record_talk), \
+                        mock.patch.object(cli.up, "interactive", return_value=not want), \
+                        self.assertRaises(SystemExit):
+                    cli.cmd_coordinator(SimpleNamespace(desk=str(self.desk.root), rest=list(words)))
+                self.assertEqual(talks[-1], want)
+
     def test_up_replays_the_saved_antigravity_ui_choice(self) -> None:
         from hansa import up
 

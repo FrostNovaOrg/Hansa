@@ -845,6 +845,8 @@ for line in sys.stdin:
                 self.assertEqual(ka.paused_reason, "cache_misses")
                 self.assertEqual(ka.status_dict()["state"], "paused")
                 self.assertTrue(any("未命中缓存" in m for m in logs))
+                # per-turn wording: a cumulative miss has a positive raw cachedReadTokens, so the raw name is not shown
+                self.assertFalse(any("cachedReadTokens=0" in m for m in logs))
             finally:
                 await ka.aclose()
 
@@ -1355,6 +1357,21 @@ class ACPHostHardeningTest(DeskCase):
 
         asyncio.run(run())
 
+    def test_f02_each_host_launch_gets_its_own_random_helper_token(self) -> None:
+        from unittest import mock
+
+        from hansa.acp_host import runtime
+
+        tokens = {self._host()[0]._helper_rpc_token for _ in range(3)}
+        self.assertEqual(len(tokens), 3)  # never a fixed token
+        for tok in tokens:
+            self.assertIsInstance(tok, str)
+            self.assertGreaterEqual(len(tok), 32)
+        # drawn from the secrets module (a CSPRNG), not a constant or the plain random module
+        with mock.patch.object(runtime.secrets, "token_urlsafe", return_value="drawn-by-secrets") as drawn:
+            self.assertEqual(self._host()[0]._helper_rpc_token, "drawn-by-secrets")
+        drawn.assert_called()
+
     def test_f02_runtime_registers_only_hook_and_token_gated_helper_call(self) -> None:
         from unittest import mock
 
@@ -1601,6 +1618,219 @@ class ACPHostHardeningTest(DeskCase):
                     self.assertEqual(origin, "hansa_untrusted")
         role, got, _, _ = host._resolve_call_context("hlp-live", "", "r-op", default_cwd=None)
         self.assertEqual((role, got), ("operator", transcript))
+
+    def test_f13_lookup_table_for_warm_and_cold_helper_runs(self) -> None:
+        from hansa.acp_host.helper_broker import HelperSessionContext
+
+        broker, _ = self._broker()
+        warm = HelperSessionContext(run_id="r-warm", role="operator", session_id="hlp-warm", cwd=self.desk.root,
+                                    transcript=session_driver.TranscriptBuffer(), from_standby=True)
+        cold = HelperSessionContext(run_id="r-cold", role="operator", session_id="hlp-cold", cwd=self.desk.root,
+                                    transcript=session_driver.TranscriptBuffer())
+        self.assertFalse(cold.from_standby)  # the default: spawned for its own run
+        for ctx in (warm, cold):
+            broker.active_runs[ctx.session_id] = ctx
+            broker._by_run_id[ctx.run_id] = ctx
+        table = [
+            ("", "r-warm", None), ("", "standby", None), ("hlp-gone", "r-cold", None), ("hlp-gone", "", None),  # (a)
+            ("hlp-warm", "", warm), ("hlp-cold", "", cold),  # (b)
+            ("hlp-warm", "r-warm", warm), ("hlp-cold", "r-cold", cold),  # (c)
+            ("hlp-warm", "standby", warm),  # (d)
+            ("hlp-cold", "standby", None), ("hlp-cold", "r-warm", None), ("hlp-warm", "r-cold", None),  # (e)
+            ("hlp-warm", "Standby", None),
+        ]
+        for sid, run_id, want in table:
+            with self.subTest(sid=sid, run_id=run_id):
+                self.assertIs(broker.lookup_session(sid, run_id), want)
+
+    def _approval_host(self, turn_origin: str = "principal"):
+        """A host with the production AutoApprovalService and a classifier that always blocks, so an auto-approved
+        call can only have come from Tier 0's deterministic fast path (and calls counts what went to review)."""
+        from hansa.auto_approve import AutoApprovalService
+
+        calls: list = []
+
+        class BlockingClassifier:
+            async def evaluate(self, stage, evidence_json, extra_policy=""):
+                calls.append(json.loads(evidence_json).get("turn_origin"))
+                return (json.dumps({"decision": "block", "risk": "high", "authorization": "low", "reason": "no"}),
+                        "mock-cls", 0.0)
+
+            async def close(self):
+                return None
+
+        drv = _HostDriver()
+        drv.turn_origin = turn_origin
+        drv.transcript.record_principal_request("Keep the plan in notes/plan.md up to date")
+        host, _ = self._host(drv)
+        host.auto_approve = AutoApprovalService(
+            desk_root=self.desk.root, authorized_repos=[], policy_config={"enabled": True, "two_stage": False},
+            backend=BlockingClassifier(),
+        )
+        (self.desk.root / "notes").mkdir(exist_ok=True)
+        return host, drv, calls
+
+    def _hook_req(self, session_id: str, tool: str, args: dict, role: str, run_id: str) -> dict:
+        return {"event": "pre_tool_use",
+                "payload": {"conversationId": session_id, "cwd": str(self.desk.root),
+                            "toolCall": {"id": f"tc-{len(args)}-{tool}", "name": tool, "args": args}},
+                "meta": {"role": role, "helper_run_id": run_id}}
+
+    def test_f13_a_warm_operator_helper_keeps_its_role_through_the_hook(self) -> None:
+        """A warm standby claimed for an operator run: its hook calls carry the run's session id with the
+        standby's run id ("standby") and claimed role; the operator's routine desk-note edit is approved under a
+        principal turn. A cold operator claiming the standby's run id, a wrong run id, or a stale or missing
+        session id resolves to the restricted scout role and is denied."""
+        from hansa.acp_host.helper_broker import HelperBroker
+        from hansa.acp_host.runtime import RESTRICTED_ROLE
+
+        host, _, _ = self._approval_host("principal")
+        note = {"TargetFile": str(self.desk.root / "notes" / "plan.md"), "CodeContent": "- step\n"}
+        seen: dict = {}
+
+        class WarmDriver:
+            def __init__(self, sid):
+                self.session_id = ""
+                self._sid = sid
+                self.transcript = session_driver.TranscriptBuffer()
+                self.is_running = True
+                self.role = "helper:standby"
+                self._on_permission = None
+                self.closed = False
+
+            async def new_session(self, **kw):
+                self.session_id = self._sid
+
+            async def prompt(self, text, **kw):
+                ctx = broker.lookup_session(self.session_id, "standby")
+                seen[self._sid] = {
+                    "ctx": ctx,
+                    "resolved": host._resolve_call_context(self.session_id, "standby", "standby", default_cwd=None),
+                    "decision": await host._handle_pre_tool_use_rpc(
+                        self._hook_req(self.session_id, "write_to_file", note, "standby", "standby")),
+                }
+                return {"text": "done", "usage": {}, "tool_calls_count": 1}
+
+            async def close(self, **_kw):
+                self.closed = True
+
+        WarmDriver._hook_req = staticmethod(self._hook_req)
+        broker = HelperBroker(
+            desk=self.desk, command_factory=lambda _r: [], base_env={}, hook_rpc_socket="", authorized_repos=[],
+            policy={}, coordinator_model="gemini-4-neon", warm_pool=True, provider_name="ag",
+        )
+        host.helper_broker = broker
+        broker._standby = WarmDriver("hlp-warm")
+        broker.schedule_warm_up = lambda: None  # no new standby process in this test
+
+        res = asyncio.run(broker.run_helper(role="operator", prompt="update the plan note",
+                                            parent_requests=["Keep the plan in notes/plan.md up to date"]))
+        self.assertTrue(res["ok"], res)
+        got = seen["hlp-warm"]
+        self.assertIsNotNone(got["ctx"])
+        self.assertTrue(got["ctx"].from_standby)
+        self.assertEqual(got["resolved"][0], "operator")
+        self.assertEqual(got["decision"]["decision"], "auto_approve", got["decision"])
+
+        # a cold operator run (spawned for itself): the standby's run id or another run's id never places it
+        from hansa.acp_host.helper_broker import HelperSessionContext
+
+        tb = session_driver.TranscriptBuffer()
+        tb.record_principal_request("Keep the plan in notes/plan.md up to date")
+        broker.active_runs["hlp-cold"] = HelperSessionContext(run_id="r-cold", role="operator", session_id="hlp-cold",
+                                                              cwd=self.desk.root, transcript=tb)
+        ok = asyncio.run(host._handle_pre_tool_use_rpc(
+            self._hook_req("hlp-cold", "write_to_file", note, "operator", "r-cold")))
+        self.assertEqual(ok["decision"], "auto_approve", ok)
+        for sid, run_id in (("hlp-cold", "standby"), ("hlp-cold", "r-other"), ("hlp-stale", "r-cold"), ("", "r-cold")):
+            with self.subTest(sid=sid, run_id=run_id):
+                role, transcript, origin, _ = host._resolve_call_context(sid, "operator", run_id, default_cwd=None)
+                self.assertEqual((role, transcript.principal_requests, origin),
+                                 (RESTRICTED_ROLE, [], "hansa_untrusted"))
+                res = asyncio.run(host._handle_pre_tool_use_rpc(
+                    self._hook_req(sid, "write_to_file", note, "operator", run_id)))
+                self.assertEqual(res["decision"], "deny", res)
+
+    def test_rt15_every_non_principal_origin_is_untrusted_for_approval(self) -> None:
+        """A system turn (or any other non-principal one) is judged exactly like an untrusted [hansa] turn: a cold
+        or warm operator's desk-note edit is not auto-approved (it goes to review, where the classifier sees an
+        untrusted origin) while a principal turn approves it; the coordinator's memory_save still auto-approves
+        under system (the pre-compact memory flush), and a hansa resume under system goes to review."""
+        from hansa.acp_host.helper_broker import HelperSessionContext
+        from hansa.auto_approve import evaluate_tier0
+        from hansa.auto_approve.evidence import EvidenceBudgetError, build_review_evidence
+        from hansa.auto_approve.policy import MCP_MEMORY_SAVE
+
+        note = {"TargetFile": str(self.desk.root / "notes" / "plan.md"), "CodeContent": "- step\n"}
+
+        def tier0(tool, args, role, origin):
+            return evaluate_tier0(tool, args, role=role, turn_origin=origin, cwd=self.desk.root,
+                                  desk_root=self.desk.root, authorized_repos=[],
+                                  allow_command_prefixes=["make docs"]).decision
+
+        (self.desk.root / "notes").mkdir(exist_ok=True)
+        for origin in ("system", "hansa_untrusted", "hansa_keepalive", "coordinator_delegation", " System "):
+            with self.subTest(tier0=origin):
+                self.assertEqual(tier0("write_to_file", note, "operator", origin), "review")
+                self.assertEqual(tier0("run_command", {"CommandLine": "make docs"}, "coordinator", origin), "review")
+        self.assertEqual(tier0("write_to_file", note, "operator", "principal"), "auto_approve")
+        self.assertEqual(tier0("run_command", {"CommandLine": "make docs"}, "coordinator", "principal"),
+                         "auto_approve")
+        self.assertEqual(tier0(MCP_MEMORY_SAVE, {}, "coordinator", "system"), "auto_approve")
+        self.assertEqual(tier0(MCP_MEMORY_SAVE, {}, "coordinator", "hansa_untrusted"), "deny")
+        self.assertEqual(tier0("run_command", {"CommandLine": "hansa resume t1"}, "coordinator", "system"), "review")
+        self.assertEqual(tier0("run_command", {"CommandLine": "hansa resume t1"}, "coordinator", "system"),
+                         tier0("run_command", {"CommandLine": "hansa resume t1"}, "coordinator", "hansa_untrusted"))
+
+        # evidence: only a Principal turn needs a verified request; any other turn is judged as untrusted
+        with self.assertRaises(EvidenceBudgetError):
+            build_review_evidence(user_requests=[], tool_calls=[], tool_name="run_command", args={}, cwd=self.desk.root,
+                                  role="coordinator", turn_origin="principal")
+        for origin in ("system", "hansa_untrusted", "hansa_keepalive"):
+            self.assertIn(origin, build_review_evidence(user_requests=[], tool_calls=[], tool_name="run_command",
+                                                        args={}, cwd=self.desk.root, role="coordinator",
+                                                        turn_origin=origin))
+
+        # through the host: cold and warm operators under each coordinator turn origin
+        results: dict = {}
+        for origin in ("principal", "system", "hansa_untrusted", "hansa_keepalive"):
+            host, _, calls = self._approval_host(origin)
+            from hansa.acp_host.helper_broker import HelperBroker
+
+            broker = HelperBroker(desk=self.desk, command_factory=lambda _r: [], base_env={}, hook_rpc_socket="",
+                                  authorized_repos=[], policy={}, coordinator_model="gemini-4-neon", warm_pool=False)
+            host.helper_broker = broker
+            for sid, run_id, warm in (("hlp-cold", "r-cold", False), ("hlp-warm", "r-warm", True)):
+                tb = session_driver.TranscriptBuffer()
+                tb.record_principal_request("Keep the plan in notes/plan.md up to date")
+                broker.active_runs[sid] = HelperSessionContext(run_id=run_id, role="operator", session_id=sid,
+                                                               cwd=self.desk.root, transcript=tb, from_standby=warm)
+                hint = "standby" if warm else run_id
+                _, _, seen_origin, _ = host._resolve_call_context(sid, "operator", hint, default_cwd=None)
+                res = asyncio.run(host._handle_pre_tool_use_rpc(
+                    self._hook_req(sid, "write_to_file", note, "standby" if warm else "operator", hint)))
+                results[(origin, warm)] = (seen_origin, res["decision"])
+            helper_reviews = list(calls)
+            # the coordinator's own memory_save under system still auto-approves; hansa resume goes to review
+            if origin == "system":
+                ms = asyncio.run(host._handle_pre_tool_use_rpc(self._hook_req("coord-1", MCP_MEMORY_SAVE, {},
+                                                                              "coordinator", "")))
+                self.assertEqual(ms["decision"], "auto_approve", ms)
+                before = len(calls)
+                rs = asyncio.run(host._handle_pre_tool_use_rpc(self._hook_req(
+                    "coord-1", "run_command", {"CommandLine": "hansa resume t1"}, "coordinator", "")))
+                self.assertGreater(len(calls), before)  # reviewed by the classifier, not decided at Tier 0
+                self.assertEqual(set(calls[before:]), {"system"})
+                self.assertEqual(rs["decision"], "deny")
+            if origin == "principal":
+                self.assertEqual(helper_reviews, [])  # decided at Tier 0
+            else:
+                self.assertEqual(set(helper_reviews), {"hansa_untrusted"})  # Tier 1/2 sees the helpers' turn so
+        for warm in (False, True):
+            self.assertEqual(results[("principal", warm)], ("principal", "auto_approve"))
+            for origin in ("system", "hansa_keepalive"):
+                self.assertEqual(results[(origin, warm)], results[("hansa_untrusted", warm)])
+                self.assertEqual(results[(origin, warm)], ("hansa_untrusted", "deny"))
 
     def test_rt8_a_helper_stuck_in_initialize_ends_promptly_at_its_deadline(self) -> None:
         """A real agent process that never answers initialize and ignores SIGTERM: a 0.5s helper deadline returns
@@ -1879,6 +2109,46 @@ class ACPHostHardeningTest(DeskCase):
                     self.assertIsNotNone(b["limit"])
                 self.assertEqual(st.S_IMODE(os.lstat(loose).st_mode), 0o700)
                 self.assertEqual((taken / "s.sock").read_text(encoding="utf-8"), "not a socket")
+
+    def test_f10_servers_refuse_a_foreign_owned_folder_before_bind(self) -> None:
+        """HookRPCServer.start() and InboxBridge.start() refuse a socket folder another account owns (the owner
+        check of the bind-time verification) without binding and without touching the folder."""
+        import stat as st
+        from unittest import mock
+
+        binds: list = []
+
+        async def fake_start_unix_server(handler, path=None, **kw):
+            binds.append(path)
+            raise AssertionError("bound in a foreign-owned folder")
+
+        for name, make in (("hook_rpc", hook_rpc.HookRPCServer), ("inbox", inbox_bridge.InboxBridge)):
+            with self.subTest(server=name):
+                folder = self.tmp / f"foreign-{name}"
+                folder.mkdir(mode=0o755)
+                os.chmod(folder, 0o755)
+                real_lstat = os.lstat
+
+                def lstat(path, *a, _folder=str(folder), **kw):
+                    res = real_lstat(path, *a, **kw)
+                    if os.fspath(path) == _folder:
+                        fields = list(res)
+                        fields[4] = os.getuid() + 4242  # st_uid: another account
+                        return os.stat_result(fields)
+                    return res
+
+                chmods: list = []
+                real_chmod = os.chmod
+                with mock.patch.object(asyncio, "start_unix_server", fake_start_unix_server), \
+                        mock.patch.object(os, "lstat", lstat), \
+                        mock.patch.object(os, "chmod", lambda p, m, *a, **kw: (chmods.append(os.fspath(p)),
+                                                                               real_chmod(p, m, *a, **kw))):
+                    with self.assertRaises(OSError) as caught:
+                        asyncio.run(make(folder / "s.sock").start())
+                self.assertIn("not owned", str(caught.exception))
+                self.assertEqual(binds, [])
+                self.assertNotIn(str(folder), chmods)  # a folder that is not ours is never re-moded
+                self.assertEqual(st.S_IMODE(real_lstat(folder).st_mode), 0o755)
 
     def test_f10_short_socket_folder_skips_a_symlinked_or_foreign_one(self) -> None:
         import stat as st
@@ -2378,6 +2648,60 @@ class ACPHostHardeningTest(DeskCase):
         self.assertFalse(host._usage_is_cumulative)
         host._after_session_change(context_used=0)
         self.assertEqual((host._usage_baseline, host._usage_is_cumulative), ({}, False))
+
+    def test_a12_explicit_all_zero_readings_reset_cumulative_mode_but_empty_usage_does_not(self) -> None:
+        from hansa.acp_host.runtime import _has_usage_counters
+
+        self.assertTrue(_has_usage_counters({"cachedReadTokens": 0, "inputTokens": 0, "outputTokens": 0}))
+        self.assertTrue(_has_usage_counters({"input_tokens": "0"}))
+        self.assertTrue(_has_usage_counters({"cache_read_tokens": 5}))
+        for empty in ({}, None, "x", {"totalTokens": 9}, {"inputTokens": None}, {"inputTokens": "n/a"},
+                      {"inputTokens": True}):
+            self.assertFalse(_has_usage_counters(empty), empty)
+
+        usage = lambda c, i, o: {"text": ".", "usage": {"cachedReadTokens": c, "inputTokens": i, "outputTokens": o}}  # noqa: E731
+        zeros = {"text": ".", "usage": {"cachedReadTokens": 0, "inputTokens": 0, "outputTokens": 0}}
+        empty = {"text": ".", "usage": {}}
+        cumulative = [usage(20_000, 60_000, 500), usage(20_000, 61_000, 600)]
+
+        def cumulative_host():
+            drv = _HostDriver()
+            drv.context_used = 30_000
+            host, _ = self._host(drv)
+            for r in cumulative:
+                host._note_turn_usage(r)
+            self.assertTrue(host._usage_is_cumulative)
+            return host, drv
+
+        def ping(host, drv, reply):
+            drv.replies = [reply]
+            return asyncio.run(host.run_keepalive_ping("ping"))
+
+        # an explicit all-zero ping: a drop, so cumulative mode ends; the next 20000 hit reports 20000
+        host, drv = cumulative_host()
+        res = ping(host, drv, zeros)
+        self.assertEqual((res["cached_read_tokens"], res["usage_cumulative"]), (0, False))
+        self.assertFalse(host._usage_is_cumulative)
+        self.assertEqual(host._usage_baseline, {"cached_read": 0, "input": 0, "output": 0})
+        self.assertEqual(ping(host, drv, usage(20_000, 1_000, 100))["cached_read_tokens"], 20_000)
+
+        # an explicit all-zero real turn does the same
+        host, drv = cumulative_host()
+        host._note_turn_usage(zeros)
+        self.assertFalse(host._usage_is_cumulative)
+        self.assertEqual(host._usage_baseline, {"cached_read": 0, "input": 0, "output": 0})
+        self.assertEqual(ping(host, drv, usage(20_000, 1_000, 100))["cached_read_tokens"], 20_000)
+
+        # an empty usage ({}), on a turn or a ping, is no reading: cumulative mode and the baseline stay
+        host, drv = cumulative_host()
+        base = dict(host._usage_baseline)
+        host._note_turn_usage(empty)
+        host._note_turn_usage({"text": "."})
+        ping(host, drv, empty)
+        self.assertTrue(host._usage_is_cumulative)
+        self.assertEqual(host._usage_baseline, base)
+        self.assertEqual(ping(host, drv, usage(20_000, 61_500, 650))["cached_read_tokens"], 0)  # still a delta
+
 
     def test_ka3_ka4_keepalive_syncs_context_and_yields_to_a_principal_prompt(self) -> None:
         from unittest import mock

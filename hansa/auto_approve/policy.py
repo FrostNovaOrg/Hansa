@@ -88,6 +88,8 @@ MCP_MEMORY_SEARCH = "mcp_hansa_memory_memory_search"
 MCP_MEMORY_SAVE = "mcp_hansa_memory_memory_save"
 # Turns whose prompt comes from the Principal or from Hansa itself (e.g. the pre-compact memory flush),
 # never from worker inbox posts.
+# only for the coordinator's own memory_save (a pre-compact memory flush runs as a "system" turn); everything else
+# treats every non-principal origin as untrusted
 TRUSTED_TURN_ORIGINS = frozenset({"principal", "system"})
 
 # Home credential folders and files (relative to a home folder); every role is kept from them.
@@ -1369,7 +1371,9 @@ def _evaluate_tier0(
     norm_role = (role or "coordinator").strip().lower()
     nr = no_read_roots or []
     homes = _homes(agy_home)
-    is_untrusted = (turn_origin or "").strip().lower() == "hansa_untrusted"
+    # every turn that is not the Principal's (an automated [hansa] notification, a system prompt such as a memory
+    # flush, a keepalive, ...) is untrusted alike; only memory_save keeps "system" trusted (_mcp_verdict)
+    is_untrusted = (turn_origin or "").strip().lower() != "principal"
 
     # 1. Hard-block native Antigravity subagent / swarm / workflow tools in all Hansa roles
     if low in NATIVE_SUBAGENT_TOOLS:

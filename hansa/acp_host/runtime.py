@@ -90,6 +90,27 @@ async def _run_shielded(coro: Awaitable[Any]) -> tuple[Any, bool]:
             cancelled = True
 
 
+_USAGE_COUNTER_KEYS = ("cachedReadTokens", "cacheReadInputTokens", "cache_read_tokens", "inputTokens", "input_tokens",
+                       "outputTokens", "output_tokens")
+
+
+def _has_usage_counters(usage: Any) -> bool:
+    """Whether usage is a reading at all: a dict with at least one known counter whose value is a whole number
+    (an explicit 0 included). An absent or empty usage ({}) is no reading."""
+    if not isinstance(usage, dict):
+        return False
+    for key in _USAGE_COUNTER_KEYS:
+        value = usage.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            int(value)
+        except (TypeError, ValueError):
+            continue
+        return True
+    return False
+
+
 def _usage_counters(usage: Any) -> dict[str, int]:
     """(cached_read, input, output) token counters of one prompt result's usage, under any of agy's names."""
     u = usage if isinstance(usage, dict) else {}
@@ -574,9 +595,11 @@ class AntigravityCoordinatorHost:
             else None
         )
         if helper_ctx is not None:
-            # Inherit coordinator's active turn_origin so an untrusted [hansa] turn can never launder
-            # authority through an operator helper.
-            turn_origin = self.driver.turn_origin if self.driver is not None else "hansa_untrusted"
+            # Inherit the coordinator's active turn_origin so an untrusted [hansa] turn can never launder
+            # authority through an operator helper; any non-principal coordinator turn (system, keepalive,
+            # untrusted, ...) reaches a helper as hansa_untrusted, so Tier 0 and Tier 1/2 judge it alike.
+            coord_origin = (self.driver.turn_origin if self.driver is not None else "") or ""
+            turn_origin = "principal" if coord_origin.strip().lower() == "principal" else "hansa_untrusted"
             return helper_ctx.role, helper_ctx.transcript, turn_origin, default_cwd or helper_ctx.cwd
         if self.driver is not None and session_id and session_id == self.driver.session_id:
             return "coordinator", self.driver.transcript, self.driver.turn_origin, default_cwd or self.desk.root
@@ -1252,8 +1275,10 @@ class AntigravityCoordinatorHost:
     def _note_turn_usage(self, res: Any) -> None:
         """Keep the last usage counters this session's coordinator turns reported (A12 baseline)."""
         if isinstance(res, dict):
-            counters = _usage_counters(res.get("usage"))
-            if any(counters.values()):
+            usage = res.get("usage")
+            # an explicit all-zero reading counts (a drop: per-turn proof), an absent or empty usage does not
+            if _has_usage_counters(usage):
+                counters = _usage_counters(usage)
                 ctx = self.driver.context_used if self.driver is not None else 0
                 _, cumulative = keepalive_cache_read_delta(
                     counters, self._usage_baseline, ctx, known_cumulative=self._usage_is_cumulative)
@@ -1395,12 +1420,15 @@ class AntigravityCoordinatorHost:
                 if self._keepalive_preempted:
                     # KA-4: a principal prompt cancelled it: neither a hit nor a miss
                     return {"ok": False, "skipped": True, "error": "preempted by a principal prompt"}
-                counters = _usage_counters(res.get("usage"))
+                usage = res.get("usage")
+                counters = _usage_counters(usage)
                 ctx = self.driver.context_used if self.driver is not None else 0
                 cached_read, cumulative = keepalive_cache_read_delta(
                     counters, self._usage_baseline, ctx, known_cumulative=self._usage_is_cumulative)
-                if any(counters.values()):  # a reply without usage is no reading: it changes neither
-                    self._usage_is_cumulative = cumulative  # a drop (per-turn proof) resets it
+                # a reply without usage ({}) is no reading and changes neither; an explicit all-zero one is a drop
+                # (per-turn proof): cumulative mode ends and the zeros are the next baseline
+                if _has_usage_counters(usage):
+                    self._usage_is_cumulative = cumulative
                     self._usage_baseline = counters
                 return {
                     "ok": True,

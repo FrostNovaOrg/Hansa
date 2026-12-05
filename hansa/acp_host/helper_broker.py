@@ -59,6 +59,9 @@ class HelperSessionContext:
     cwd: Path
     transcript: TranscriptBuffer
     started_at: float = field(default_factory=time.time)
+    # a warm standby claimed for this run: its process was started with HANSA_HELPER_RUN_ID=standby, so its hook
+    # calls carry that run id (with this run's own session id)
+    from_standby: bool = False
 
 
 def load_helper_definition(role: str) -> tuple[dict[str, str], str]:
@@ -123,6 +126,9 @@ def resolve_helper_spec(
         f"Return a concise, factual report to the coordinator.\n\n"
     )
     return model, thought, max_turns, role_banner + body
+
+
+STANDBY_RUN_ID = "standby"  # the role and run id a warm standby process is started with
 
 
 class HelperDeadlineExceeded(Exception):
@@ -191,16 +197,24 @@ class HelperBroker:
 
     def lookup_session(self, session_id: str, run_id: str = "") -> HelperSessionContext | None:
         """The helper run a tool call belongs to, placed only by its exact ACP session id (registered before any
-        prompt). A run id never places a call on its own: a missing or stale session id is unknown (None, so the
-        host gives the restricted role) even while a run with that id is active; a given run id must match."""
+        prompt). A run id never places a call on its own:
+        (a) an empty session id, or one no active run has, is unknown: None (the host gives the restricted role),
+            even while a run with that run id is active;
+        (b) an active run and no run id: that run;
+        (c) an active run and its own run id: that run;
+        (d) an active run claimed from the warm standby and the run id "standby" (the id its process started
+            with): that run;
+        (e) an active run and any other run id ("standby" too, for a run that was spawned for itself): None."""
         if not session_id:
             return None
         ctx = self.active_runs.get(session_id)
         if ctx is None:
             return None
-        if run_id and ctx.run_id != run_id:
-            return None
-        return ctx
+        if not run_id or run_id == ctx.run_id:
+            return ctx
+        if ctx.from_standby and run_id == STANDBY_RUN_ID:
+            return ctx
+        return None
 
     def _max_wall_sec(self) -> float:
         helpers_cfg = self.policy.get("helpers") if isinstance(self.policy.get("helpers"), dict) else {}
@@ -270,7 +284,7 @@ class HelperBroker:
                 return
             try:
                 # a standby's own hook calls (if any) resolve to the restricted role: "standby" is no helper role
-                drv = await self._spawn_driver("standby", "standby", self.desk.root)
+                drv = await self._spawn_driver(STANDBY_RUN_ID, STANDBY_RUN_ID, self.desk.root)
                 if self._closed:
                     await drv.close()
                 else:
@@ -386,6 +400,7 @@ class HelperBroker:
         deadline = time.monotonic() + max_wall
         ctx: HelperSessionContext | None = None
         timed_out = False
+        from_standby = False
         try:
             # Use the warm standby when one runs (it was started in the desk, as every helper session is)
             # Note: hook_shim reads sessionId -> HelperBroker.lookup_session(session_id) for exact role!
@@ -395,6 +410,7 @@ class HelperBroker:
                     if self._standby is not None and self._standby.is_running:
                         drv = self._standby
                         self._standby = None
+                        from_standby = True
                         drv.role = f"helper:{norm_role}"
                         drv._on_permission = self._wrap_permission(norm_role)
                 finally:
@@ -436,6 +452,7 @@ class HelperBroker:
                 cwd=run_cwd,
                 transcript=drv.transcript,
                 started_at=started,
+                from_standby=from_standby,
             )
             self.active_runs[drv.session_id] = ctx
             self._by_run_id[run_id] = ctx

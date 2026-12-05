@@ -796,7 +796,8 @@ def build_review_evidence(
     `delegation_untrusted` holds model-authored delegation context (e.g. a coordinator's helper brief). It is kept
     apart from `genuine_user_requests`, never counts as Principal authorization, and is dropped first (before any
     other untrusted evidence) when the payload exceeds `max_chars`."""
-    if not user_requests and turn_origin != "hansa_untrusted":
+    # a Principal turn needs a verified request; any other turn is judged as untrusted without one
+    if not user_requests and (turn_origin or "").strip().lower() == "principal":
         raise EvidenceBudgetError("No verified human request is available")
 
     recent_requests = user_requests[-8:]
