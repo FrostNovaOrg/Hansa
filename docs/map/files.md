@@ -138,6 +138,7 @@
 - `hansa/acp_host/hook_rpc.py`
 - `hansa/acp_host/hook_shim.py`
 - `hansa/acp_host/inbox_bridge.py`
+- `hansa/acp_host/keepalive.py`
 - `hansa/acp_host/lifecycle.py`
 - `hansa/acp_host/pi_tui/main.mjs`
 - `hansa/acp_host/pi_tui/package-lock.json`

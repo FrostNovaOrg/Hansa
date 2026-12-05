@@ -549,6 +549,159 @@ for line in sys.stdin:
         self.assertEqual([m["value"] for m in models], ["gemini-4-neon", "gemini-3.1-pro"])
         self.assertEqual([e["value"] for e in efforts], ["low", "high"])
 
+    def test_keepalive_idle_cap_worker_extension_rate_limit_and_miss_stop(self):
+        """CacheKeepaliveManager enforces min_context, 30m idle pause, worker extension, hourly cap, and miss stop."""
+        from hansa.acp_host.keepalive import CacheKeepaliveManager, parse_duration_minutes
+
+        self.assertEqual(parse_duration_minutes("30m"), 30.0)
+        self.assertEqual(parse_duration_minutes("1.5h"), 90.0)
+        self.assertEqual(parse_duration_minutes("45"), 45.0)
+        self.assertIsNone(parse_duration_minutes("0m"))
+        self.assertIsNone(parse_duration_minutes("999h"))
+        self.assertIsNone(parse_duration_minutes("abc"))
+
+        async def _run():
+            now = [1000.0]
+            workers = [False]
+            ping_replies = [
+                {"ok": True, "cached_read_tokens": 45_000, "input_tokens": 46_000, "output_tokens": 10},
+                {"ok": True, "cached_read_tokens": 46_000, "input_tokens": 47_000, "output_tokens": 10},
+                {"ok": True, "cached_read_tokens": 0, "input_tokens": 48_000, "output_tokens": 10},
+                {"ok": True, "cached_read_tokens": 0, "input_tokens": 49_000, "output_tokens": 10},
+            ]
+            logs = []
+
+            async def fake_ping(_prompt: str):
+                return ping_replies.pop(0) if ping_replies else {"ok": True, "cached_read_tokens": 40_000}
+
+            ka = CacheKeepaliveManager(
+                policy={
+                    "enabled": True,
+                    "ttl_sec": 300,
+                    "interval_sec": 240,
+                    "max_idle_minutes": 30,
+                    "extend_while_workers_active": True,
+                    "max_pings_per_hour": 15,
+                    "min_context_tokens": 16_000,
+                    "stop_on_consecutive_misses": 2,
+                },
+                on_ping=fake_ping,
+                can_ping=lambda: True,
+                workers_active=lambda: workers[0],
+                on_log=logs.append,
+                clock=lambda: now[0],
+            )
+            try:
+                # Below min_context_tokens stays standby
+                ka.on_real_turn_end(5_000)
+                self.assertEqual(ka.status_dict()["state"], "standby")
+
+                # Above min_context_tokens arms timer
+                ka.on_real_turn_end(50_000)
+                self.assertEqual(ka.status_dict()["state"], "active")
+                self.assertAlmostEqual(ka.status_dict()["next_ping_in_sec"], 240.0, places=0)
+
+                # Advance 4 min -> ping hits cache
+                now[0] += 240.0
+                r1 = await ka.ping_now()
+                self.assertTrue(r1["ok"])
+                self.assertEqual(ka.cache_hits, 1)
+                self.assertEqual(ka.total_cached_read_tokens, 45_000)
+
+                # Past 30 min idle WITH workers active -> stays active & extends!
+                now[0] = 1000.0 + 35 * 60.0
+                workers[0] = True
+                dec, _ = ka._evaluate(now[0])
+                self.assertEqual(dec, "ping")
+                self.assertTrue(ka.status_dict()["workers_extending"])
+
+                # Workers finish -> immediately pauses for idle_expired!
+                workers[0] = False
+                dec2, _ = ka._evaluate(now[0])
+                self.assertEqual(dec2, "pause:idle_expired")
+                ka.reschedule()
+                self.assertEqual(ka.status_dict()["state"], "paused")
+                self.assertEqual(ka.paused_reason, "idle_expired")
+
+                # New real turn re-arms automatically
+                now[0] += 60.0
+                ka.on_real_turn_end(52_000)
+                self.assertEqual(ka.status_dict()["state"], "active")
+                self.assertEqual(ka.paused_reason, "")
+
+                # Hit once, then 2 consecutive cache misses -> auto-pauses with cache_misses
+                r2 = await ka.ping_now()
+                self.assertEqual(ka.cache_hits, 2)
+                await ka.ping_now()  # miss #1
+                self.assertEqual(ka.paused_reason, "")
+                await ka.ping_now()  # miss #2 -> pauses
+                self.assertEqual(ka.paused_reason, "cache_misses")
+                self.assertEqual(ka.status_dict()["state"], "paused")
+                self.assertTrue(any("未命中缓存" in m for m in logs))
+            finally:
+                await ka.aclose()
+
+        asyncio.run(_run())
+
+    def test_keepalive_hard_blocks_tools_and_handles_slash_commands(self):
+        """During silent keepalive, PreToolUse & permission prompts are hard-denied; /keepalive toggles live."""
+        from types import SimpleNamespace
+        from unittest import mock
+        from hansa.acp_host.keepalive import CacheKeepaliveManager
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+        from hansa.acp_host.session_driver import PermissionPromptEvent
+        from hansa.acp_host.tui import _handle_slash_command
+
+        async def _run():
+            host = AntigravityCoordinatorHost(self.desk)
+            host.auto_approve = mock.AsyncMock()
+            host.driver = SimpleNamespace(session_id="sess-ka", is_running=True)
+            self.assertTrue(host._can_run_keepalive())
+            host._keepalive_in_progress = True
+
+            # PreToolUse RPC hard-denies without touching classifier
+            dec = await host._handle_pre_tool_use_rpc({
+                "payload": {
+                    "conversationId": "sess-ka",
+                    "cwd": str(self.desk.root),
+                    "toolCall": {"id": "tc-1", "name": "run_command", "args": {"command": "echo hi"}},
+                }
+            })
+            self.assertEqual(dec["decision"], "deny")
+            self.assertIn("cache-keepalive", dec["reason"])
+            host.auto_approve.evaluate_pre_tool_use.assert_not_called()
+
+            # Permission prompt also hard-denies silently without invoking UI handler
+            perm_called = []
+            host._on_permission = lambda _ev: perm_called.append(True)
+            ans = await host._handle_permission(PermissionPromptEvent(
+                role="coordinator", session_id="sess-ka", tool_call_id="tc-1",
+                tool_name="run_command", title="echo hi", kind="execute", args={}, options=[],
+            ))
+            self.assertIsNone(ans)
+            self.assertEqual(perm_called, [])
+            host._keepalive_in_progress = False
+
+            # Slash command /keepalive controls
+            async def fake_ping(_p):
+                return {"ok": True, "cached_read_tokens": 32_000, "input_tokens": 33_000, "output_tokens": 8}
+
+            host.keepalive = CacheKeepaliveManager(on_ping=fake_ping)
+            try:
+                out = []
+                self.assertFalse(await _handle_slash_command(host, "/keepalive status", out.append))
+                self.assertIn("state=", out[-1])
+                self.assertFalse(await _handle_slash_command(host, "/keepalive 60m", out.append))
+                self.assertEqual(host.keepalive.max_idle_minutes, 60.0)
+                self.assertFalse(await _handle_slash_command(host, "/keepalive now", out.append))
+                self.assertIn("cached_read=32,000", out[-1])
+                self.assertFalse(await _handle_slash_command(host, "/keepalive off", out.append))
+                self.assertFalse(host.keepalive.enabled)
+            finally:
+                await host.keepalive.aclose()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

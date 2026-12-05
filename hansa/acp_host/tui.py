@@ -135,8 +135,45 @@ async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emi
                 else f"[approval] No active challenge found for {arg!r}."
             )
         return False
+    if cmd == "/keepalive":
+        from .keepalive import parse_duration_minutes
+
+        ka = host.keepalive
+        if ka is None:
+            emit_fn("[keepalive] Prompt-cache keepalive is disabled for this session.")
+            return False
+        sub = arg.strip().lower()
+        if not sub or sub == "status":
+            emit_fn(f"[keepalive] {ka.summary_text()}")
+            return False
+        if sub == "on":
+            ka.set_enabled(True)
+            emit_fn(f"[keepalive] Enabled ({ka.summary_text()})")
+            return False
+        if sub == "off":
+            ka.set_enabled(False)
+            emit_fn("[keepalive] Disabled for this session.")
+            return False
+        if sub == "now":
+            res = await ka.ping_now(force=True)
+            if res.get("ok"):
+                emit_fn(
+                    f"[keepalive] Ping OK — cached_read={int(res.get('cached_read_tokens') or 0):,}, "
+                    f"in={int(res.get('input_tokens') or 0):,}, out={int(res.get('output_tokens') or 0):,} "
+                    f"({ka.summary_text()})"
+                )
+            else:
+                emit_fn(f"[keepalive] Ping failed/skipped: {res.get('error') or 'unknown'}")
+            return False
+        mins = parse_duration_minutes(sub)
+        if mins is not None:
+            ka.set_enabled(True, max_idle_minutes=mins)
+            emit_fn(f"[keepalive] Enabled for up to {int(mins)}m idle ({ka.summary_text()})")
+            return False
+        emit_fn("[keepalive] Usage: /keepalive [on|off|status|now|30m|1h|2h]")
+        return False
     emit_fn(
-        "[help] Commands: /approval, /approve <id>, /compact, /clear, /model <id>, /effort <level>, /status, /cancel, /quit"
+        "[help] Commands: /approval, /approve <id>, /keepalive [on|off|30m|1h|now], /compact, /clear, /model <id>, /effort <level>, /status, /cancel, /quit"
     )
     return False
 

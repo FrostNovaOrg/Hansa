@@ -2532,14 +2532,31 @@ function buildAntigravityCard(ag) {
   const idleK = lim.idle_compact_tokens != null ? Math.round(Number(lim.idle_compact_tokens) / 1000) : null;
   const workK = lim.working_compact_tokens != null ? Math.round(Number(lim.working_compact_tokens) / 1000) : null;
   const limitNote = workK ? `${ZH ? "阈值" : "Limits"} ${idleK != null ? idleK + "k/" : ""}${workK}k` : "";
+  const ka = agLive.keepalive && typeof agLive.keepalive === "object" ? agLive.keepalive : null;
+  const kaNote = ka ? (() => {
+    const st = ka.state || (ka.enabled ? "standby" : "off");
+    const hits = Number(ka.cache_hits || 0);
+    const pings = Number(ka.pings_sent || 0);
+    if (st === "active") {
+      const sec = ka.next_ping_in_sec != null ? Math.max(0, Math.round(Number(ka.next_ping_in_sec))) : null;
+      const cd = sec != null ? `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, "0")}s` : "on";
+      return ZH ? `缓存保活 ${cd} · 命中 ${hits}/${pings}` : `Cache keepalive ${cd} · hits ${hits}/${pings}`;
+    }
+    if (st === "pinging") return ZH ? "缓存保活探测中…" : "Cache keepalive pinging…";
+    if (st === "paused") return ZH ? `缓存保活已暂停 (${ka.paused_reason || "idle"})` : `Cache keepalive paused (${ka.paused_reason || "idle"})`;
+    if (st === "standby") return ZH ? "缓存保活待机" : "Cache keepalive standby";
+    return ZH ? "缓存保活关闭" : "Cache keepalive off";
+  })() : "";
+  const stateSub = helpers.length
+    ? `${ZH ? "活跃助手" : "Helpers"}: ${helpers.map(x => x.role).join(", ")}`
+    : (kaNote || (ZH ? "通过终端 TUI 交互" : "Interact via terminal TUI"));
   return h("div", {id:"status-antigravity"}, dashboardPanel(title, "status", helpers.length,
     h("div", {class:"metric-grid"},
       summaryCard(ZH ? "模型" : "Model", `${agLive.model || "?"} (${thoughtLabel})`, agLive.provider || "antigravity", "status"),
       summaryCard(ZH ? "上下文" : "Context", ctxText, limitNote, highCtx ? "error" : "status"),
       summaryCard(ZH ? "自动批准" : "Auto-approval", aaText,
         aa.estimated_usd ? money(aa.estimated_usd) : "$0.00", denyN || askN ? "security" : "check"),
-      summaryCard(ZH ? "运行状态" : "State", stallText,
-        helpers.length ? `${ZH ? "活跃助手" : "Helpers"}: ${helpers.map(x => x.role).join(", ")}` : (ZH ? "通过终端 TUI 交互" : "Interact via terminal TUI"),
+      summaryCard(ZH ? "运行状态" : "State", stallText, stateSub,
         stall.stalled ? "error" : "check"))));
 }
 async function renderStatus(force) {

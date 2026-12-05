@@ -44,6 +44,7 @@ from ..project_memory import build_pre_compact_prompt, mark_pre_compact_flushed,
 from .helper_broker import HelperBroker
 from .hook_rpc import HookRPCServer
 from .inbox_bridge import InboxBridge, InboxMessage
+from .keepalive import CacheKeepaliveManager
 from .lifecycle import ContextLifecycleManager
 from .session_driver import ACPProcessDriver, ACPStallTimeoutError, EventCallback, PermissionHandler, PermissionPromptEvent
 
@@ -69,6 +70,7 @@ class AntigravityCoordinatorHost:
         agy_command_override: list[str] | None = None,
         enable_notify_follower: bool = True,
         write_status_file: bool = True,
+        enable_keepalive: bool = True,
     ) -> None:
         self.desk = desk
         self.clear_daily = clear_daily
@@ -79,6 +81,7 @@ class AntigravityCoordinatorHost:
         self._agy_command_override = agy_command_override
         self._enable_notify_follower = enable_notify_follower
         self._write_status_file_enabled = write_status_file
+        self._enable_keepalive = enable_keepalive
 
         s = desk.settings()
         co = s["coordinator"]
@@ -113,9 +116,11 @@ class AntigravityCoordinatorHost:
         self.auto_approve: AutoApprovalService | None = None
         self.helper_broker: HelperBroker | None = None
         self.lifecycle: ContextLifecycleManager | None = None
+        self.keepalive: CacheKeepaliveManager | None = None
         self.driver: ACPProcessDriver | None = None
 
         self._turn_lock = asyncio.Lock()
+        self._keepalive_in_progress = False
         self._inbox_task: asyncio.Task[None] | None = None
         self._status_task: asyncio.Task[None] | None = None
         self._pending_permissions_count = 0
@@ -259,6 +264,7 @@ class AntigravityCoordinatorHost:
             "inbox_pending": self.inbox_bridge.pending_count if self.inbox_bridge else 0,
             "auto_approve": aa.metrics.to_dict() if aa else {},
             "challenges": [c.to_public_dict() for c in (aa.challenges.list_challenges() if aa else [])],
+            "keepalive": self.keepalive.status_dict() if self.keepalive else None,
             "clear_daily": self.clear_daily,
             "updated_at": time.time(),
         }
@@ -280,6 +286,8 @@ class AntigravityCoordinatorHost:
             await res
 
     async def _handle_permission(self, ev: PermissionPromptEvent) -> str | None:
+        if self._keepalive_in_progress and ev.role == "coordinator":
+            return None
         self._pending_permissions_count += 1
         if self.lifecycle is not None:
             self.lifecycle.set_pending_permissions(self._pending_permissions_count)
@@ -312,8 +320,16 @@ class AntigravityCoordinatorHost:
 
     async def _handle_driver_event(self, event: dict[str, Any]) -> None:
         etype = event.get("type")
-        if etype == "usage_update" and event.get("role") == "coordinator" and self.lifecycle is not None:
-            self.lifecycle.on_usage_update(int(event.get("used") or 0), int(event.get("size") or 0))
+        if self._keepalive_in_progress and event.get("role") == "coordinator":
+            if etype in ("text_chunk", "thought_chunk", "tool_call", "tool_call_update", "usage_update"):
+                return
+        if etype == "usage_update" and event.get("role") == "coordinator":
+            used = int(event.get("used") or 0)
+            size = int(event.get("size") or 0)
+            if self.lifecycle is not None:
+                self.lifecycle.on_usage_update(used, size)
+            if self.keepalive is not None:
+                self.keepalive.on_usage_update(used)
         elif etype in ("stall_warning", "stall_timeout", "upstream_error"):
             self._write_status_file()
         await self._emit(event)
@@ -328,6 +344,15 @@ class AntigravityCoordinatorHost:
         args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
         session_id = str(payload.get("conversationId") or "")
         cwd = Path(str(payload.get("cwd") or self.desk.root))
+
+        # Hard-block any coordinator tool call during silent cache-keepalive pings (no classifier, no prompt)
+        if self._keepalive_in_progress and (
+            not session_id or (self.driver is not None and session_id == self.driver.session_id)
+        ):
+            return {
+                "decision": "deny",
+                "reason": "Blocked: tool calls are forbidden during silent cache-keepalive pings.",
+            }
 
         # Resolve whether this call came from a helper session or the main coordinator
         helper_ctx = (
@@ -472,7 +497,7 @@ class AntigravityCoordinatorHost:
             )
             self.helper_broker.schedule_warm_up()
 
-            # 4. Start Context Lifecycle Manager
+            # 4. Start Context Lifecycle Manager & Prompt-Cache Keepalive Manager
             self.lifecycle = ContextLifecycleManager(
                 self.desk,
                 clear_daily=self.clear_daily,
@@ -481,6 +506,16 @@ class AntigravityCoordinatorHost:
                 on_clear=self.clear_session_with_memory_flush,
                 on_log=lambda msg: asyncio.create_task(self._emit({"type": "system_log", "text": msg})),
             )
+            if self._enable_keepalive:
+                ka_cfg = self.policy.get("keepalive") if isinstance(self.policy.get("keepalive"), dict) else {}
+                self.keepalive = CacheKeepaliveManager(
+                    policy=ka_cfg,
+                    on_ping=self.run_keepalive_ping,
+                    can_ping=self._can_run_keepalive,
+                    workers_active=self._workers_or_helpers_active,
+                    on_log=lambda msg: asyncio.create_task(self._emit({"type": "system_log", "text": msg})),
+                    on_state_change=self._on_keepalive_state_change,
+                )
 
             # 5. Start Inbox Bridge (notify follower registers after session opens so active model is exact)
             self.inbox_bridge = InboxBridge(self.inbox_socket)
@@ -554,6 +589,8 @@ class AntigravityCoordinatorHost:
         if self.lifecycle is not None:
             self.lifecycle.context_used = 0
             self.lifecycle.tried_compact = False
+        if self.keepalive is not None:
+            self.keepalive.on_session_reset()
         if self.auto_approve is not None:
             self.auto_approve.bump_mode_revision()
 
@@ -628,6 +665,8 @@ class AntigravityCoordinatorHost:
         async with self._turn_lock:
             if self.lifecycle is not None:
                 self.lifecycle.on_turn_start()
+            if self.keepalive is not None:
+                self.keepalive.on_real_turn_start()
             if self.policy.get("memory", {}).get("enabled", True):
                 set_turn_origin(self.driver.session_id, origin)
             await self._emit({"type": "turn_start", "origin": origin, "text": text})
@@ -673,6 +712,83 @@ class AntigravityCoordinatorHost:
             finally:
                 if self.lifecycle is not None:
                     self.lifecycle.on_turn_end()
+                if self.keepalive is not None:
+                    self.keepalive.on_real_turn_end(self.driver.context_used if self.driver is not None else 0)
+                self._write_status_file()
+
+    def _can_run_keepalive(self) -> bool:
+        if self._closed or self.driver is None or not self.driver.is_running:
+            return False
+        if self._turn_lock.locked() or self._pending_permissions_count > 0:
+            return False
+        if self.inbox_bridge is not None and not self.inbox_bridge.empty():
+            return False
+        return True
+
+    def _workers_or_helpers_active(self) -> bool:
+        if self.helper_broker is not None and bool(self.helper_broker.active_runs):
+            return True
+        summary = read_json(self.desk.root / plugin.SUMMARY, {})
+        if isinstance(summary, dict) and summary:
+            at_ts = summary.get("at")
+            if not isinstance(at_ts, (int, float)) or (time.time() - at_ts) <= 120:
+                if int(summary.get("running") or 0) > 0:
+                    return True
+        return False
+
+    def _on_keepalive_state_change(self) -> None:
+        self._write_status_file()
+        if self.keepalive is not None and not self._closed:
+            try:
+                asyncio.get_running_loop()
+                asyncio.create_task(
+                    self._emit({"type": "keepalive_update", "keepalive": self.keepalive.status_dict()})
+                )
+            except RuntimeError:
+                pass
+
+    async def run_keepalive_ping(self, prompt_text: str) -> dict[str, Any]:
+        """Run one silent, zero-tool prompt-cache keepalive ping without perturbing lifecycle or UI."""
+        if self._closed or self.driver is None or not self.driver.is_running:
+            return {"ok": False, "error": "coordinator session not running"}
+        if self._turn_lock.locked() or self._pending_permissions_count > 0:
+            return {"ok": False, "skipped": True, "error": "coordinator busy"}
+
+        async with self._turn_lock:
+            if self._closed or self.driver is None or not self.driver.is_running:
+                return {"ok": False, "error": "coordinator session not running"}
+            if self._pending_permissions_count > 0 or (self.inbox_bridge is not None and not self.inbox_bridge.empty()):
+                return {"ok": False, "skipped": True, "error": "coordinator busy"}
+            self._keepalive_in_progress = True
+            try:
+                if self.policy.get("memory", {}).get("enabled", True):
+                    set_turn_origin(self.driver.session_id, "hansa_keepalive")
+                res = await self.driver.prompt(
+                    prompt_text,
+                    origin="hansa_keepalive",
+                    stall_warn_sec=0,
+                    stall_abort_sec=35.0,
+                    inspect_transcript_errors=False,
+                )
+                usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+                cached_read = int(
+                    usage.get("cachedReadTokens")
+                    or usage.get("cacheReadInputTokens")
+                    or usage.get("cache_read_tokens")
+                    or 0
+                )
+                input_tok = int(usage.get("inputTokens") or usage.get("input_tokens") or 0)
+                output_tok = int(usage.get("outputTokens") or usage.get("output_tokens") or 0)
+                return {
+                    "ok": True,
+                    "cached_read_tokens": cached_read,
+                    "input_tokens": input_tok,
+                    "output_tokens": output_tok,
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "error": str(exc)}
+            finally:
+                self._keepalive_in_progress = False
                 self._write_status_file()
 
     async def _flush_memory_if_warranted(self) -> bool:
@@ -804,6 +920,8 @@ class AntigravityCoordinatorHost:
         if self.lifecycle is not None:
             self.lifecycle.context_used = 0
             self.lifecycle.tried_compact = False
+        if self.keepalive is not None:
+            self.keepalive.on_session_reset()
         if self.auto_approve is not None:
             self.auto_approve.bump_mode_revision()
         try:
@@ -904,6 +1022,8 @@ class AntigravityCoordinatorHost:
                 await task
             except BaseException:
                 pass
+        if self.keepalive is not None:
+            await self.keepalive.aclose()
         if self.lifecycle is not None:
             await self.lifecycle.aclose()
         if self.driver is not None:
@@ -935,6 +1055,7 @@ async def run_one_off(desk: Desk, prompt_text: str, *, provider_name: str = "", 
         effort_override=effort,
         enable_notify_follower=False,
         write_status_file=False,
+        enable_keepalive=False,
     )
     await host.start()
     try:

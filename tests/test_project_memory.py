@@ -151,6 +151,25 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertEqual(why, "untrusted_turn")
         self.assertFalse(after["awaiting_checkpoint_reply"])
 
+    def test_evaluate_stop_skips_hansa_keepalive_without_mutating_state(self) -> None:
+        """Silent cache-keepalive pings must bypass Stop checkpoints without altering score or turn counters."""
+        from hansa.project_memory import load_runtime_state
+        from hansa.project_memory.trigger import save_runtime_state
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        st = load_runtime_state("conv-ka", self.data_root)
+        st["score"] = 9.0
+        st["turns_since_checkpoint"] = 2
+        st["awaiting_checkpoint_reply"] = False
+        st["turn_origin"] = "hansa_keepalive"
+        save_runtime_state(st, self.data_root)
+
+        should, why, after = evaluate_stop(proj, conversation_id="conv-ka", data_root=self.data_root)
+        self.assertFalse(should)
+        self.assertEqual(why, "keepalive_turn")
+        self.assertEqual(after["score"], 9.0)
+        self.assertEqual(after["turns_since_checkpoint"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

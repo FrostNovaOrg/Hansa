@@ -317,7 +317,15 @@ async def _run_pi_tui_async(
     async def on_host_event(ev: dict[str, Any]) -> None:
         etype = str(ev.get("type") or "")
         await bridge.send(ev)
-        if etype in ("turn_end", "usage_update", "config_update", "auto_approve_decision", "stall_warning", "stall_timeout"):
+        if etype in (
+            "turn_end",
+            "usage_update",
+            "config_update",
+            "auto_approve_decision",
+            "stall_warning",
+            "stall_timeout",
+            "keepalive_update",
+        ):
             await bridge.send(_status_payload())
 
     async def on_permission(ev: PermissionPromptEvent) -> str | None:

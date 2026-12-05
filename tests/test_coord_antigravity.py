@@ -304,6 +304,26 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(by_name2["Antigravity ACP SDK"]["state"], "fails")
         self.assertFalse(res_no_acp["ok"])
 
+    def test_validate_policy_keepalive_bounds(self):
+        """Policy validator enforces keepalive TTL/interval ordering, rate limits, and types."""
+        bad = coord_antigravity._deep_merge(
+            coord_antigravity.DEFAULT_POLICY,
+            {
+                "keepalive": {
+                    "enabled": "yes",
+                    "ttl_sec": 300,
+                    "interval_sec": 300,
+                    "max_pings_per_hour": 100,
+                    "min_context_tokens": -5,
+                }
+            },
+        )
+        probs = coord_antigravity.validate_policy(bad)
+        self.assertTrue(any("keepalive.enabled" in p for p in probs), probs)
+        self.assertTrue(any("keepalive.interval_sec" in p for p in probs), probs)
+        self.assertTrue(any("keepalive.max_pings_per_hour" in p for p in probs), probs)
+        self.assertTrue(any("keepalive.min_context_tokens" in p for p in probs), probs)
+
 
 if __name__ == "__main__":
     unittest.main()

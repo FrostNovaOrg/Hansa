@@ -416,6 +416,24 @@ class FooterBar {
         `auto A:${allowN} D:${denyN} Q:${askN}` + (chN > 0 ? ` ch:${chN}` : ""),
       ),
     ];
+    const ka = snap.keepalive;
+    if (ka && typeof ka === "object") {
+      if (ka.state === "pinging") {
+        parts2.push(cCyan("cache:ping…"));
+      } else if (ka.state === "active") {
+        const sec = ka.next_ping_in_sec != null ? Math.max(0, Math.round(Number(ka.next_ping_in_sec))) : null;
+        const cd = sec != null ? `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, "0")}s` : "on";
+        const hits = Number(ka.cache_hits || 0);
+        const wMark = ka.workers_extending ? "+w" : "";
+        parts2.push(cCyan(`cache:${cd}${hits > 0 ? `(${hits}✓)` : ""}${wMark}`));
+      } else if (ka.state === "paused") {
+        parts2.push(cGray(`cache:暂停(${ka.paused_reason || "idle"})`));
+      } else if (ka.state === "standby") {
+        parts2.push(cGray("cache:待机"));
+      } else if (ka.state === "off") {
+        parts2.push(cGray("cache:关"));
+      }
+    }
     if (helpers.length > 0) {
       parts2.push(cMagenta(`helpers:${helpers.map((h) => h.role).join(",")}`));
     }
@@ -628,6 +646,24 @@ function main() {
       },
       { name: "compact", description: "保存项目记忆并压缩上下文" },
       { name: "clear", description: "保存项目记忆并开启全新会话" },
+      {
+        name: "keepalive",
+        description: "管理 5 分钟上下文缓存保活（on/off/30m/1h/now）",
+        argumentHint: "[on|off|status|30m|1h|now]",
+        getArgumentCompletions: (prefix) => {
+          const items = [
+            { value: "status", label: "status", description: "查看保活状态与命中统计" },
+            { value: "on", label: "on", description: "开启保活并刷新空闲计时" },
+            { value: "off", label: "off", description: "关闭本次会话缓存保活" },
+            { value: "30m", label: "30m", description: "保活最长空闲 30 分钟" },
+            { value: "60m", label: "60m", description: "保活最长空闲 60 分钟" },
+            { value: "2h", label: "2h", description: "保活最长空闲 2 小时" },
+            { value: "now", label: "now", description: "立即执行一次静默保活探测" },
+          ];
+          if (!prefix) return items;
+          return items.filter((i) => i.value.startsWith(prefix.toLowerCase()));
+        },
+      },
       { name: "status", description: "查看工作台与自动批准详细状态" },
       { name: "tools", description: "展开或折叠全部工具调用详情 (Ctrl+O)" },
       { name: "cancel", description: "取消当前正在进行的轮次 (Esc)" },
@@ -974,7 +1010,7 @@ function main() {
             cBoldCyan("[help]"),
             [
               "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 展开/折叠工具 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
-              "命令：/model [id] · /effort [low|medium|high|xhigh] · /approval · /approve <id> · /compact · /clear · /status · /tools · /cancel · /quit",
+              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval · /approve <id> · /compact · /clear · /status · /tools · /cancel · /quit",
             ].join("\n"),
             cDim,
           ),
@@ -1028,6 +1064,14 @@ function main() {
       if (Array.isArray(msg.efforts) && msg.efforts.length) state.efforts = msg.efforts;
       if (typeof msg.queued_prompts === "number") state.queuedPrompts = msg.queued_prompts;
       tui.requestRender();
+      return;
+    }
+
+    if (t === "keepalive_update") {
+      if (msg.keepalive && state.snapshot) {
+        state.snapshot = { ...state.snapshot, keepalive: msg.keepalive };
+        tui.requestRender();
+      }
       return;
     }
 

@@ -82,6 +82,17 @@ DEFAULT_POLICY: dict[str, Any] = {
         "stall_max_retries": 1,             # Max automatic retries ONLY when 0 tool calls ran in the turn (idempotent)
         "inspect_transcript_errors": True,  # Read-only tail of agy transcript.jsonl for hidden ERROR_MESSAGE retries
     },
+    "keepalive": {
+        "enabled": True,                    # Keep agy's ~5-minute implicit prompt cache warm between turns / worker runs
+        "ttl_sec": 300,                     # Upstream prompt cache TTL reference (seconds)
+        "interval_sec": 240,                # Silent keepalive ping interval (60s before 5-min expiry)
+        "max_idle_minutes": 30,             # Auto-pause after N minutes of user/inbox inactivity (prevents overnight burn)
+        "extend_while_workers_active": True,# Keep cache warm while hansa serve workers or helpers are actively running
+        "max_pings_per_hour": 15,           # Rolling hourly hard rate limit
+        "min_context_tokens": 16_000,       # Skip pinging small/empty sessions below implicit-cache threshold
+        "stop_on_consecutive_misses": 2,    # Auto-pause if N consecutive pings report cachedReadTokens == 0 (0 disables)
+        "prompt": '[hansa cache-keepalive] Reply "." only. Do not call any tools or change any state.',
+    },
 }
 
 # Mapping from Hansa/Claude effort names to agy acp thought_level config values
@@ -242,6 +253,39 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         ins = wd.get("inspect_transcript_errors")
         if ins is not None and not isinstance(ins, bool):
             problems.append("watchdog.inspect_transcript_errors must be a boolean")
+
+    ka = policy.get("keepalive", {})
+    if not isinstance(ka, dict):
+        problems.append("keepalive must be an object")
+    else:
+        for bfield in ("enabled", "extend_while_workers_active"):
+            val = ka.get(bfield)
+            if val is not None and not isinstance(val, bool):
+                problems.append(f"keepalive.{bfield} must be a boolean")
+        for pfield in ("ttl_sec", "interval_sec", "max_idle_minutes"):
+            val = ka.get(pfield)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0):
+                problems.append(f"keepalive.{pfield} must be a positive number")
+        ttl = ka.get("ttl_sec")
+        itv = ka.get("interval_sec")
+        if (
+            isinstance(ttl, (int, float)) and not isinstance(ttl, bool)
+            and isinstance(itv, (int, float)) and not isinstance(itv, bool)
+            and itv >= ttl
+        ):
+            problems.append("keepalive.interval_sec must be smaller than keepalive.ttl_sec")
+        mph = ka.get("max_pings_per_hour")
+        if mph is not None and (isinstance(mph, bool) or not isinstance(mph, int) or mph < 1 or mph > 60):
+            problems.append("keepalive.max_pings_per_hour must be an integer between 1 and 60")
+        mct = ka.get("min_context_tokens")
+        if mct is not None and (isinstance(mct, bool) or not isinstance(mct, int) or mct < 0):
+            problems.append("keepalive.min_context_tokens must be a non-negative integer")
+        scm = ka.get("stop_on_consecutive_misses")
+        if scm is not None and (isinstance(scm, bool) or not isinstance(scm, int) or scm < 0):
+            problems.append("keepalive.stop_on_consecutive_misses must be a non-negative integer")
+        pr = ka.get("prompt")
+        if pr is not None and not isinstance(pr, str):
+            problems.append("keepalive.prompt must be a string")
     return problems
 
 

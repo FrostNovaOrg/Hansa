@@ -430,6 +430,8 @@ def evaluate_stop(
         return False, "excluded_project", state
 
     effective_origin = (turn_origin or state.get("turn_origin") or "principal").strip().lower()
+    if effective_origin == "hansa_keepalive":
+        return False, "keepalive_turn", state
     if effective_origin == "hansa_untrusted":
         if state.get("awaiting_checkpoint_reply"):
             state["awaiting_checkpoint_reply"] = False
