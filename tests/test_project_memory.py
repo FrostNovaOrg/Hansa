@@ -448,7 +448,7 @@ class VendoredMemoryTest(unittest.TestCase):
         from hansa.project_memory import store
 
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
-        apply_checkpoint(proj, ops=[], episode_summary="alpha baseline", conversation_id="c")
+        baseline_id = apply_checkpoint(proj, ops=[], episode_summary="alpha baseline", conversation_id="c")["episode_id"]
         db = proj.memory_dir / "search.sqlite"
 
         def indexed_ids() -> set:
@@ -469,6 +469,10 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertNotIn(locked["episode_id"], indexed_ids())
         # Search already finds it (the index is known to lag, so the JSONL log is merged in).
         self.assertEqual([e["id"] for e in search_memory(proj, "bravo")["episodes"]], [locked["episode_id"]])
+        # ... and the newest episode wins a '*' query with limit=1 over older indexed ones.
+        self.assertEqual([e["id"] for e in search_memory(proj, "*", limit=1)["episodes"]], [locked["episode_id"]])
+        self.assertEqual([e["id"] for e in search_memory(proj, "*", limit=5)["episodes"]][:2],
+                         [locked["episode_id"], baseline_id])
 
         later = apply_checkpoint(proj, ops=[], episode_summary="charlie later", conversation_id="c")
         self.assertTrue(any("caught up with 1" in w for w in later["warnings"]))
@@ -553,8 +557,8 @@ class VendoredMemoryTest(unittest.TestCase):
         )
         self.assertFalse(out[0]["result"]["isError"])
 
-    def test_default_cwd_allows_same_memory_store_only(self) -> None:
-        """A desk that is a git worktree may pass its canonical root (same memory store), nothing else."""
+    def _git_worktrees(self) -> tuple:
+        """main repo + two linked worktrees (desk-wt, sibling-wt) in the test's tmp."""
         main = self.tmp / "main-repo"
         main.mkdir()
         git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -562,21 +566,258 @@ class VendoredMemoryTest(unittest.TestCase):
         (main / "f.txt").write_text("x\n")
         subprocess.run([*git, "-C", str(main), "add", "."], check=True, capture_output=True)
         subprocess.run([*git, "-C", str(main), "commit", "-q", "-m", "i"], check=True, capture_output=True)
-        wt = self.tmp / "desk-wt"
-        subprocess.run([*git, "-C", str(main), "worktree", "add", "-q", "-b", "wt", str(wt)],
-                       check=True, capture_output=True)
-        stranger = self.tmp / "stranger"
-        stranger.mkdir()
-        out = self.run_mcp(
-            [
-                self.tool_call(1, "memory_search", {"query": "*", "cwd": str(main)}),
-                self.tool_call(2, "memory_search", {"query": "*", "cwd": str(stranger)}),
-            ],
-            {"PROJECT_MEMORY_DEFAULT_CWD": str(wt)},
+        wts = []
+        for name in ("desk-wt", "sibling-wt"):
+            wt = self.tmp / name
+            subprocess.run([*git, "-C", str(main), "worktree", "add", "-q", "-b", name, str(wt)],
+                           check=True, capture_output=True)
+            wts.append(wt)
+        return main, wts[0], wts[1]
+
+    def test_sibling_worktree_sharing_memory_is_refused(self) -> None:
+        """F-06: no shared-store exception: a sibling worktree (or the main checkout) outside the
+        allowed roots is refused even though it resolves to the same memory directory."""
+        main, wt, sibling = self._git_worktrees()
+        (main / ".agents" / "memory").mkdir(parents=True)
+        self.assertEqual(resolve_project(str(sibling)).memory_dir, resolve_project(str(wt)).memory_dir)
+        calls = [
+            self.tool_call(1, "memory_search", {"query": "*", "cwd": str(main)}),
+            self.tool_call(2, "memory_search", {"query": "*", "cwd": str(sibling)}),
+            self.tool_call(3, "memory_save", {"cwd": str(sibling), "ops": [
+                {"action": "add", "section": "decisions", "text": "Sibling write."}]}),
+            self.tool_call(4, "memory_search", {"query": "*", "cwd": str(wt)}),
+        ]
+        for env in ({"PROJECT_MEMORY_DEFAULT_CWD": str(wt)}, {"HANSA_MEMORY_ALLOWED_ROOTS": str(wt)}):
+            with self.subTest(env=sorted(env)):
+                by_id = {r["id"]: r["result"] for r in self.run_mcp(calls, env)}
+                for denied in (1, 2, 3):
+                    self.assertTrue(by_id[denied]["isError"], denied)
+                    self.assertIn("denied", by_id[denied]["content"][0]["text"])
+                self.assertFalse(by_id[4]["isError"])
+        self.assertNotIn("Sibling write.", read_index(resolve_project(str(wt))))
+
+    def test_checkpoint_prompt_cwd_is_accepted_by_mcp(self) -> None:
+        """F-06: following the Stop / pre-compact checkpoint prompt's cwd always passes the MCP
+        confinement, also with checkout-local memory whose canonical root is outside the desk."""
+        import re as re_mod
+
+        from hansa.project_memory import build_pre_compact_prompt
+
+        main, wt, _ = self._git_worktrees()
+        (wt / ".agents" / "memory").mkdir(parents=True)  # checkout-local memory in the desk
+        proj = resolve_project(str(wt))
+        self.assertEqual(proj.canonical_root, main.resolve())
+        self.assertEqual(proj.memory_dir, wt / ".agents" / "memory")
+
+        def prompts(conv: str) -> list:
+            for _ in range(2):
+                record_tool_use(conv, "write_file", {"Path": "a.py"})
+            stop = agy_hook.handle_stop({"cwd": str(wt), "conversationId": conv})
+            record_tool_use(conv, "write_file", {"Path": "b.py"})
+            flush = build_pre_compact_prompt(str(wt), conv, min_score=1.0)
+            return [stop["reason"], flush]
+
+        texts = prompts("conv-cwd-a")  # hook env without roots (the coordinator's)
+        with mock.patch.dict(os.environ, {"HANSA_MEMORY_ALLOWED_ROOTS": str(wt)}):
+            texts += prompts("conv-cwd-b")  # hook env with explicit roots
+        for i, text in enumerate(texts):
+            cwds = set(re_mod.findall(r'cwd="([^"]+)"', text))
+            self.assertEqual(cwds, {str(wt)}, i)
+            self.assertNotIn(f"cwd={main.resolve()}", text)
+            out = self.run_mcp(
+                [self.tool_call(1, "memory_save", {"cwd": cwds.pop(), "ops": [
+                    {"action": "add", "section": "decisions", "text": f"Prompt-followed fact {i}."}]})],
+                {"PROJECT_MEMORY_DEFAULT_CWD": str(wt)},
+            )
+            self.assertFalse(out[0]["result"]["isError"], out)
+            self.assertIn(f"Prompt-followed fact {i}.", read_index(proj))
+
+    def test_session_start_strict_cap_for_any_positive_cap(self) -> None:
+        """PM-3: no 512-byte floor: every positive cap is a hard limit; the closing tag survives
+        whenever it fits, and the notice whenever memory had to be cut and room allows."""
+        from hansa.project_memory import build_session_start_context
+
+        deep = self.tmp
+        for i in range(3):
+            deep = deep / (f"{i}" + "&\"" * 95)
+        deep.mkdir(parents=True)
+        index_text = "\n".join(f"- [D-{i:02d}] 2026-12-05 决定第{i}条 <tag> & more" for i in range(200))
+        for path in (self.desk_dir, deep):
+            proj = resolve_project(str(path), data_root=self.data_root)
+            for cap in list(range(1, 400)) + [512, 1000, 2048, 4096]:
+                msg = build_session_start_context(proj, index_text, {"item_count": 200}, max_bytes=cap)
+                raw = msg.encode("utf-8")
+                self.assertLessEqual(len(raw), cap, (str(path)[-20:], cap))
+                raw.decode("utf-8")
+                if cap >= len("</project-memory>\n"):
+                    self.assertIn("</project-memory>", msg, cap)
+                if cap >= 64:
+                    self.assertTrue(msg.startswith("<project-memory"), cap)
+                    self.assertIn("truncated", msg, cap)
+                    self.assertLess(msg.index("truncated"), msg.index("</project-memory>"))
+        proj = resolve_project(str(deep), data_root=self.data_root)
+        msg = build_session_start_context(proj, index_text, {"item_count": 200}, max_bytes=100)
+        self.assertLessEqual(len(msg.encode("utf-8")), 100)
+        self.assertEqual(build_session_start_context(proj, index_text, {}, max_bytes=0), "")
+        self.assertEqual(build_session_start_context(proj, index_text, {}, max_bytes=-5), "")
+
+    def test_session_start_instructions_never_point_at_unusable_root(self) -> None:
+        from hansa.project_memory import build_session_start_context
+
+        use_root = "passing `cwd` = this project's `root`"
+        omit = "omit `cwd`"
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        msg = build_session_start_context(proj, "", {}, prompt_cwd=str(self.desk_dir))
+        self.assertIn(use_root, msg)
+        self.assertNotIn(omit, msg)
+        # Root ellipsized in the header.
+        deep = self.tmp
+        for i in range(3):
+            deep = deep / (f"{i}" + "x" * 190)
+        deep.mkdir(parents=True)
+        long_proj = resolve_project(str(deep), data_root=self.data_root)
+        msg = build_session_start_context(long_proj, "", {}, max_bytes=2048, prompt_cwd=str(deep))
+        self.assertIn('root="…', msg)
+        self.assertIn(omit, msg)
+        self.assertNotIn(use_root, msg)
+        # Root outside the allowed roots, or not the workspace path the session uses.
+        with mock.patch.dict(os.environ, {"HANSA_MEMORY_ALLOWED_ROOTS": str(self.tmp / "elsewhere")}):
+            self.assertIn(omit, build_session_start_context(proj, "", {}))
+        self.assertIn(omit, build_session_start_context(proj, "", {}, prompt_cwd=str(self.tmp)))
+        # Through the hook (2048-byte cap, so the root is ellipsized): following "omit cwd" finds
+        # the saved episode.
+        cfg = json.loads((self.data_root / "config.json").read_text())
+        cfg["max_session_start_bytes"] = 2048
+        (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        apply_checkpoint(long_proj, ops=[], episode_summary="deep path episode", conversation_id="c")
+        out = agy_hook.handle_session_start({"cwd": str(deep), "conversationId": "c-deep"})
+        self.assertIn(omit, out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        res = self.run_mcp([self.tool_call(1, "memory_search", {"query": "deep"})],
+                           {"PROJECT_MEMORY_DEFAULT_CWD": str(deep)})
+        found = json.loads(res[0]["result"]["content"][0]["text"])
+        self.assertEqual([e["summary"] for e in found["episodes"]], ["deep path episode"])
+
+    def test_line_separator_episode_survives_every_search(self) -> None:
+        """U+2028/U+2029 inside a record must not split the JSONL line (str.splitlines does)."""
+        import sqlite3
+
+        from hansa.project_memory.store import _iter_episode_records
+
+        summary = "alpha bravo charlie sep-test"
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh):
+                d = self.tmp / f"sep-{fresh}"
+                (d / ".agents" / "memory").mkdir(parents=True)
+                proj = resolve_project(str(d), data_root=self.data_root)
+                if not fresh:
+                    apply_checkpoint(proj, ops=[], episode_summary="earlier plain episode", conversation_id="c")
+                saved = apply_checkpoint(proj, ops=[], episode_summary=summary, conversation_id="c")
+                self.assertEqual(saved["status"], "saved")
+                ids = [r["id"] for r in _iter_episode_records(proj)]
+                self.assertIn(saved["episode_id"], ids)
+                for mode in ("full", "readonly"):
+                    with mock.patch.dict(os.environ, {"PROJECT_MEMORY_MODE": mode}):
+                        found = search_memory(proj, "charlie", limit=5)["episodes"]
+                    self.assertEqual([e["id"] for e in found], [saved["episode_id"]], mode)
+                    self.assertEqual(found[0]["summary"], summary)
+                apply_checkpoint(proj, ops=[], episode_summary="later episode", conversation_id="c")
+                conn = sqlite3.connect(f"file:{proj.memory_dir / 'search.sqlite'}?mode=ro", uri=True)
+                try:
+                    indexed = {r[0] for r in conn.execute("SELECT id FROM episodes")}
+                finally:
+                    conn.close()
+                self.assertIn(saved["episode_id"], indexed)
+                self.assertEqual([e["id"] for e in search_memory(proj, "charlie")["episodes"]],
+                                 [saved["episode_id"]])
+
+    def test_jsonl_search_folds_accents_and_scans_everything(self) -> None:
+        """Readonly / fallback search: 'cafe' finds 'café' (like FTS5 unicode61) and a match behind
+        more than 5,000 newer records is still found."""
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        ep_dir = proj.memory_dir / "episodes"
+        ep_dir.mkdir(parents=True)
+
+        def rec(i: int, summary: str, month: str) -> str:
+            return json.dumps({"id": f"ep-{month}-{i:05d}", "ts": f"{month}-01T00:00:{i % 60:02d}+00:00",
+                               "episode_summary": summary, "files": [], "ops": []}, ensure_ascii=False)
+
+        (ep_dir / "2026-01.jsonl").write_text(rec(0, "Café crème at the Straße", "2026-01") + "\n", encoding="utf-8")
+        (ep_dir / "2026-02.jsonl").write_text(
+            "\n".join(rec(i, f"filler {i}", "2026-02") for i in range(5001)) + "\n", encoding="utf-8")
+        for mode in ("readonly", "full"):  # full: no SQLite index yet, so the log is searched
+            with mock.patch.dict(os.environ, {"PROJECT_MEMORY_MODE": mode}):
+                for query in ("cafe", "CAFÉ", "creme", "strasse"):
+                    found = search_memory(proj, query, limit=3)["episodes"]
+                    self.assertEqual([e["id"] for e in found], ["ep-2026-01-00000"], (mode, query))
+                newest = search_memory(proj, "*", limit=1)["episodes"]
+                self.assertEqual([e["id"] for e in newest], ["ep-2026-02-05000"], mode)
+
+    def test_lag_merge_orders_newest_first_and_dedupes(self) -> None:
+        from hansa.project_memory.store import _merge_newest
+
+        jsonl = [{"id": "c", "ts": "2026-03"}, {"id": "a", "ts": "2026-01", "from": "jsonl"}, {"id": "t", "ts": "2026-02"}]
+        db = [{"id": "a", "ts": "2026-01", "from": "db"}, {"id": "d", "ts": "2026-04"}, {"id": "u", "ts": "2026-02"}]
+        merged = _merge_newest(jsonl, db, 10)
+        self.assertEqual([e["id"] for e in merged], ["d", "c", "t", "u", "a"])
+        self.assertEqual(merged[-1]["from"], "jsonl")
+        self.assertEqual([e["id"] for e in _merge_newest(jsonl, db, 1)], ["d"])
+
+    def test_readonly_direct_calls_create_and_change_nothing(self) -> None:
+        """Every public writer under PROJECT_MEMORY_MODE=readonly leaves the disk untouched, on an
+        existing memory home and on a brand-new one."""
+        from hansa.project_memory import (
+            get_active_conversation,
+            load_runtime_state,
+            mark_pre_compact_flushed,
+            prune_stale_runtime,
+            rebuild_search_index,
+            record_active_conversation,
         )
-        by_id = {r["id"]: r["result"] for r in out}
-        self.assertFalse(by_id[1]["isError"])
-        self.assertTrue(by_id[2]["isError"])
+        from hansa.project_memory import store, trigger
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Seed."}],
+                         episode_summary="seed", conversation_id="conv-seed")
+        record_tool_use("conv-seed", "write_file", {"Path": "a.py"})
+        stale = trigger._state_dir() / "old.json"
+        stale.write_text("{}", encoding="utf-8")
+        os.utime(stale, (1_000_000_000, 1_000_000_000))
+        fresh_home = self.tmp / "fresh-home"
+        fresh_home.mkdir()
+
+        def snapshot() -> dict:
+            out = {}
+            for base in (self.data_root, self.desk_dir, fresh_home):
+                for p in sorted(base.rglob("*")):
+                    st = p.lstat()
+                    out[str(p)] = (st.st_size, st.st_mtime_ns)
+            return out
+
+        before = snapshot()
+        for home in (self.data_root, fresh_home):
+            with self.subTest(home=home.name), \
+                    mock.patch.dict(os.environ, {"PROJECT_MEMORY_MODE": "readonly", "PROJECT_MEMORY_HOME": str(home)}):
+                self.assertEqual(rebuild_search_index(proj), 0)
+                self.assertEqual(store._append_episode(proj, conversation_id="c", episode_summary="x",
+                                                       files=[], ops_applied=[]), "")
+                record_tool_use("conv-ro", "write_file", {"Path": "a.py"})
+                record_tool_use("conv-seed", "memory_save")
+                trigger.save_runtime_state({"conversation_id": "conv-ro", "score": 9.0})
+                record_active_conversation(proj.key, "conv-ro")
+                set_turn_origin("conv-ro", "hansa_untrusted")
+                mark_pre_compact_flushed("conv-seed")
+                self.assertEqual(prune_stale_runtime(max_age_days=0), 0)
+                self.assertEqual(evaluate_stop(proj, conversation_id="conv-seed")[:2], (False, "readonly_mode"))
+                self.assertIsNone(build_pre_compact_prompt(str(self.desk_dir), "conv-seed", min_score=0.0))
+                with trigger._runtime_lock("conv-ro"):
+                    pass
+                get_active_conversation(proj.key)
+                load_runtime_state("conv-ro")
+                self.assertEqual(apply_checkpoint(proj, ops=[], episode_summary="no")["status"], "readonly")
+                search_memory(proj, "seed")
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(list(fresh_home.iterdir()), [])
+        self.assertTrue(stale.exists())
 
     def test_long_root_path_session_start_keeps_wrapper_and_notice(self) -> None:
         from hansa.project_memory import build_session_start_context
@@ -592,7 +833,7 @@ class VendoredMemoryTest(unittest.TestCase):
             with self.subTest(cap=cap):
                 msg = build_session_start_context(proj, index_text, {"item_count": 200}, max_bytes=cap)
                 raw = msg.encode("utf-8")
-                self.assertLessEqual(len(raw), max(cap, 512))
+                self.assertLessEqual(len(raw), cap)
                 raw.decode("utf-8")
                 self.assertEqual(msg.count("</project-memory>"), 1)
                 self.assertIn("truncated", msg)

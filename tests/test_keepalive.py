@@ -458,6 +458,63 @@ class LifecycleTimerTest(unittest.TestCase):
         lc, _ = self._run_clear_then_cancel(rotate=False)
         self.assertIsNone(lc.cleared_opened_ts)
 
+    def test_cancel_during_session_config_after_new_session_keeps_window(self) -> None:
+        """RT-11: the host installs fresh-1 (session/new) and is then cancelled while configuring it
+        (before context_used is reset). The window must stay cleared: no second rotation today."""
+
+        class FakeDriver:
+            def __init__(self) -> None:
+                self.session_id = "old-0"
+                self.new_sessions = 0
+
+        class FakeHost:
+            def __init__(self) -> None:
+                self.driver = FakeDriver()
+                self.configuring = asyncio.Event()
+
+            async def clear_session_with_memory_flush(self) -> None:
+                self.driver.new_sessions += 1
+                self.driver.session_id = f"fresh-{self.driver.new_sessions}"
+                self.configuring.set()
+                await asyncio.Event().wait()  # set_config_option(model/thought_level) stalls
+
+        for use_fn in (False, True):
+            with self.subTest(session_id_fn=use_fn):
+                async def run() -> None:
+                    now, opened = self._daily_setup()
+                    host = FakeHost()
+                    lc = lifecycle.ContextLifecycleManager(
+                        types.SimpleNamespace(),
+                        clear_daily="03-05",
+                        context_policy={"idle_compact_tokens": 0},
+                        on_compact=host.clear_session_with_memory_flush,
+                        on_clear=host.clear_session_with_memory_flush,
+                        clock=lambda: now[0],
+                        session_id_fn=(lambda: host.driver.session_id) if use_fn else None,
+                    )
+                    lc.made_ts = opened - 86_400.0
+                    lc.context_used = 200_000
+                    lc.idle_since = now[0] - 600.0
+                    lc.schedule_check()
+                    await asyncio.wait_for(host.configuring.wait(), timeout=WAIT_LIMIT_SEC)
+                    self.assertEqual(host.driver.session_id, "fresh-1")
+                    action = lc._action_task
+                    action.cancel()
+                    await wait_for(lambda: action.done())
+                    self.assertEqual(lc.cleared_opened_ts, opened)
+                    # A later idle stretch in the same window must not rotate again.
+                    lc._running_action = False
+                    now[0] += 10 * 60.0
+                    lc.on_turn_start()
+                    lc.on_turn_end()
+                    lc.idle_since = now[0] - 600.0
+                    lc.schedule_check()
+                    await settle()
+                    self.assertEqual(host.driver.new_sessions, 1)
+                    await lc.aclose()
+
+                asyncio.run(run())
+
     def test_live_usage_during_clear_is_not_a_rotation_signal(self) -> None:
         """Only the host's reset of context_used to 0 marks rotation: a live usage_update of 0 or a
         non-zero assignment during the clear must not, so a pre-rotation failure still reverts."""

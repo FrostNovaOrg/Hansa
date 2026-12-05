@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hansa.project_memory.project import get_data_root, load_config, resolve_project
+from hansa.project_memory.project import get_data_root, load_config, prompt_cwd_for, resolve_project
 from hansa.project_memory.prompts import build_checkpoint_reason, build_session_start_context
 from hansa.project_memory.store import index_stats, read_index
 from hansa.project_memory.trigger import (
@@ -96,7 +96,11 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
     index_text = read_index(project)
     stats = index_stats(project, cfg)
     msg = build_session_start_context(
-        project, index_text, stats, max_bytes=int(cfg.get("max_session_start_bytes", 16384))
+        project,
+        index_text,
+        stats,
+        max_bytes=int(cfg.get("max_session_start_bytes", 16384)),
+        prompt_cwd=prompt_cwd_for(project, _extract_cwd(payload)),
     )
     return {
         "injectSteps": [
@@ -164,6 +168,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         stats=stats,
         conversation_id=conv_id,
         is_fork=False,
+        prompt_cwd=prompt_cwd_for(project, _extract_cwd(payload)),
     )
     return {
         "decision": "continue",

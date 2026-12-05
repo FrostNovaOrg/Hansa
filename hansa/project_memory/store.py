@@ -8,13 +8,14 @@ import os
 import re
 import shutil
 import sqlite3
+import unicodedata
 import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .project import ProjectContext, load_config
+from .project import ProjectContext, load_config, readonly_mode
 
 SECTION_ORDER: Tuple[str, ...] = ("decisions", "gotchas", "preferences", "active_work")
 
@@ -71,8 +72,7 @@ def _normalize_item_text(text: str, max_chars: int = 220) -> str:
 
 def _readonly_mode() -> bool:
     """True when PROJECT_MEMORY_MODE marks a readonly (helper) or disabled session."""
-    raw = (os.environ.get("PROJECT_MEMORY_MODE") or "full").strip().lower()
-    return raw in ("readonly", "read-only", "ro", "helper", "off", "0", "false", "disabled")
+    return readonly_mode()
 
 
 def truncate_utf8(text: str, max_bytes: int, *, at_line: bool = False) -> Tuple[str, bool]:
@@ -369,13 +369,16 @@ def _iter_episode_records(project: ProjectContext, *, newest_first: bool = False
     files = sorted(ep_dir.glob("*.jsonl"), reverse=newest_first)
     for path in files:
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw = path.read_bytes()
         except OSError:
             continue
+        # Split on LF only: str.splitlines() also splits on U+2028/U+2029 (and \x1c-\x1e, \x85),
+        # which json.dumps(ensure_ascii=False) leaves raw inside a record's strings.
+        lines = raw.split(b"\n")
         if newest_first:
             lines.reverse()
-        for line in lines:
-            line = line.strip()
+        for bline in lines:
+            line = bline.decode("utf-8", errors="replace").strip(" \t\r")
             if not line:
                 continue
             try:
@@ -455,7 +458,10 @@ def _sync_missing_episodes(conn: sqlite3.Connection, project: ProjectContext) ->
 def rebuild_search_index(project: ProjectContext) -> int:
     """Quarantine the SQLite search index and rebuild it from the JSONL episodes.
 
-    Call with the project lock held. Returns the number of episodes indexed."""
+    Call with the project lock held. Returns the number of episodes indexed. In readonly mode it
+    returns 0 without touching the disk."""
+    if _readonly_mode():
+        return 0
     _quarantine_db(project)
     conn = _open_db(project)
     try:
@@ -572,7 +578,11 @@ def _append_episode(
     ops_applied: List[Dict[str, Any]],
     warnings: Optional[List[str]] = None,
 ) -> str:
-    """Write one episode to JSONL then the search index (kept for callers outside apply_checkpoint)."""
+    """Write one episode to JSONL then the search index (kept for callers outside apply_checkpoint).
+
+    Returns "" without writing in readonly mode."""
+    if _readonly_mode():
+        return ""
     record = _new_episode_record(
         project,
         conversation_id=conversation_id,
@@ -832,14 +842,10 @@ def search_memory(
             episodes, in_step = _search_episodes_db(project, q, limit)
             if not in_step:
                 # The index lags the JSONL log (a save met a locked database, or a crash): merge
-                # in what only the log has, read-only; the next save indexes it.
-                seen = {e["id"] for e in episodes}
-                for ep in _search_episodes_jsonl(project, q, limit):
-                    if len(episodes) >= limit:
-                        break
-                    if ep["id"] not in seen:
-                        seen.add(ep["id"])
-                        episodes.append(ep)
+                # both candidate sets read-only (the next save indexes the log's extras), newest
+                # first by ts, JSONL first on ties, so recent JSONL-only episodes are never pushed
+                # out by older indexed ones.
+                episodes = _merge_newest(_search_episodes_jsonl(project, q, limit), episodes, limit)
         except sqlite3.DatabaseError as exc:
             # PM-4: a corrupt/unreadable search index must never crash memory_search. Fall back to a
             # bounded scan of the JSONL episodes (read-only; the index is rebuilt on the next save).
@@ -861,21 +867,44 @@ def search_memory(
     return result
 
 
-_JSONL_FALLBACK_MAX_RECORDS = 5000
+def fold_text(text: str) -> str:
+    """Case- and accent-insensitive form (NFKD, combining marks dropped, casefold), so "cafe"
+    finds "café" in the JSONL scan just as FTS5 unicode61 (remove_diacritics) does."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+
+
+def _merge_newest(first: List[Dict[str, Any]], second: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    """Deduplicate by id (first list wins), sort newest-first by ts (stable: first list wins
+    ties), and keep `limit`."""
+    seen: set = set()
+    merged: List[Dict[str, Any]] = []
+    for ep in list(first) + list(second):
+        if ep["id"] in seen:
+            continue
+        seen.add(ep["id"])
+        merged.append(ep)
+    merged.sort(key=lambda e: str(e.get("ts") or ""), reverse=True)
+    return merged[:limit]
 
 
 def _search_episodes_jsonl(project: ProjectContext, q: str, limit: int) -> List[Dict[str, Any]]:
-    """Newest-first scan of the JSONL log: substring match, or any whole-word query token (as FTS)."""
-    q_lower = q.lower()
-    tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9_]+", q)[:12]]
-    word_res = [re.compile(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])") for t in tokens]
+    """Newest-first scan of the whole JSONL log until `limit` matches: folded substring match, or
+    any whole-word folded query token (as FTS). No record cap: an old match is still found."""
+    q_fold = fold_text(q)
+    tokens = re.findall(r"\w+", q_fold)[:12]
+    word_res = [re.compile(rf"(?<!\w){re.escape(t)}(?!\w)") for t in tokens]
     out: List[Dict[str, Any]] = []
-    for n, rec in enumerate(_iter_episode_records(project, newest_first=True)):
-        if n >= _JSONL_FALLBACK_MAX_RECORDS or len(out) >= limit:
+    for rec in _iter_episode_records(project, newest_first=True):
+        if len(out) >= limit:
             break
         fields = _episode_index_fields(rec)
-        hay = f"{fields[3]}\n{fields[4]}\n{fields[5]}".lower()
-        if not q or q == "*" or q_lower in hay or any(r.search(hay) for r in word_res):
+        if not q or q == "*":
+            hit = True
+        else:
+            hay = fold_text(f"{fields[3]}\n{fields[4]}\n{fields[5]}")
+            hit = q_fold in hay or any(r.search(hay) for r in word_res)
+        if hit:
             out.append(_row_to_episode((fields[0], fields[1], fields[3], fields[5], fields[6])))
     return out
 

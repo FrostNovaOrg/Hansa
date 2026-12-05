@@ -114,8 +114,12 @@ class ContextLifecycleManager:
         on_clear: Callable[[], Awaitable[None]],
         on_log: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.time,
+        session_id_fn: Callable[[], str] | None = None,
     ) -> None:
         self.desk = desk
+        # RT-11: reads the live ACP session id, so a daily clear counts as committed once a new
+        # session is installed (even if a later config/status step is cancelled or fails).
+        self._session_id_fn = session_id_fn
         self.clear_daily = clear_daily.strip()
         self.context_policy: dict[str, Any] = dict(context_policy) if isinstance(context_policy, dict) else {}
         self._window = plugin.parse_window(self.clear_daily) if self.clear_daily else None
@@ -153,6 +157,24 @@ class ContextLifecycleManager:
         # daily clear that is the rotation phase boundary.
         if value == 0 and self._clear_in_flight:
             self.mark_session_rotated()
+
+    def _current_session_id(self) -> str:
+        """The live ACP session id ('' when unknown); never raises."""
+        try:
+            if self._session_id_fn is not None:
+                sid = self._session_id_fn()
+            else:
+                owner = getattr(self._on_clear, "__self__", None)
+                sid = getattr(getattr(owner, "driver", None), "session_id", "")
+        except Exception:  # noqa: BLE001
+            return ""
+        return sid if isinstance(sid, str) else ""
+
+    def _rotation_committed(self, sid_before: str) -> bool:
+        if self._clear_rotated:
+            return True
+        sid_after = self._current_session_id()
+        return bool(sid_after) and sid_after != sid_before
 
     def mark_session_rotated(self) -> None:
         """Record that the in-flight daily clear has rotated to a fresh ACP session."""
@@ -301,6 +323,7 @@ class ContextLifecycleManager:
         self.cleared_opened_ts = opened_ts
         self._clear_in_flight = True
         self._clear_rotated = False
+        sid_before = self._current_session_id()
         try:
             self._on_log("hansa: running daily clear (flushing memory and rotating ACP session)")
             await self._on_clear()
@@ -308,11 +331,11 @@ class ContextLifecycleManager:
             self._context_used = 0
             self.tried_compact = False
         except asyncio.CancelledError:
-            if not self._clear_rotated:
+            if not self._rotation_committed(sid_before):
                 self.cleared_opened_ts = prev
             raise
         except Exception as exc:  # noqa: BLE001
-            if self._clear_rotated:
+            if self._rotation_committed(sid_before):
                 # The session already rotated: this window is done; only a post-rotation step
                 # (e.g. the status prompt) failed, so never rotate a second time today.
                 self.idle_since = self._clock()

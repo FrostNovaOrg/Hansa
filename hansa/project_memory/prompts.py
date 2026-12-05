@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import html
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from .project import DEFAULT_CONFIG, ProjectContext
+from .project import DEFAULT_CONFIG, ProjectContext, allowed_roots_from_env, path_within_roots
 from .store import truncate_utf8
 
 _EMPTY_MARKER_RE = re.compile(r"^\s*<!--\s*empty\s*-->\s*$", re.MULTILINE)
@@ -23,10 +23,12 @@ def _attr(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
-MIN_SESSION_START_BYTES = 512  # floor so the wrapper, notice and a shortened header always fit
 _NAME_ATTR_MAX_BYTES = 96
 _ELLIPSIS = "…"
 _PARTIAL_ENTITY_RE = re.compile(r"&[A-Za-z#0-9]{0,6}$")
+_CLOSING = "\n</project-memory>\n"
+# Longest first: the first one that fits is used whenever memory had to be cut.
+_NOTICES = ("\n" + TRUNCATION_NOTICE, "\n[project-memory truncated]", "\n[truncated]")
 
 
 def _nbytes(text: str) -> int:
@@ -58,33 +60,13 @@ def _head(name: str, root: str, storage: str, items: str) -> str:
     return f'<project-memory project="{name}" root="{root}" storage="{storage}" items="{items}">\n'
 
 
-def build_session_start_context(
-    project: ProjectContext,
-    index_text: str,
-    stats: Dict[str, Any],
-    *,
-    max_bytes: Optional[int] = None,
-) -> str:
-    """SessionStart injection, hard-capped at `max_bytes` UTF-8 bytes (default from DEFAULT_CONFIG).
-
-    PM-3: the output is always valid UTF-8, never over the cap, always keeps the closing
-    </project-memory> tag, and carries the truncation notice whenever memory was cut. Byte
-    priority: opening tag (its name/root attributes shortened with an ellipsis when long), closing
-    tag, notice, then the L1 body, then the instructions (cut last)."""
-    try:
-        cap = int(max_bytes if max_bytes is not None else DEFAULT_CONFIG["max_session_start_bytes"])
-    except (TypeError, ValueError, OverflowError):
-        cap = int(DEFAULT_CONFIG["max_session_start_bytes"])
-    cap = max(cap, MIN_SESSION_START_BYTES)
-    raw = _EMPTY_MARKER_RE.sub("(empty)", index_text or "").strip()
-    body = escape_memory_text(raw) if raw else "(No saved memories for this project yet.)"
-
-    closing = "\n</project-memory>\n"
-    notice = "\n" + TRUNCATION_NOTICE
+def _head_candidates(project: ProjectContext, stats: Dict[str, Any], cap: int) -> List[Tuple[str, bool]]:
+    """Opening tags, richest first, each with whether its root attribute is the full path."""
     storage = _attr_fit(str(project.storage_mode), 32, keep="head")
     items = _attr_fit(str(stats.get("item_count", 0)), 16, keep="head")
     name = _attr(project.name)
-    root = _attr(project.canonical_root)
+    full_root = _attr(project.canonical_root)
+    root = full_root
     head_cap = max(256, cap // 4)
     head = _head(name, root, storage, items)
     if _nbytes(head) > head_cap:
@@ -94,24 +76,88 @@ def build_session_start_context(
         root_room = head_cap - (_nbytes(head) - _nbytes(root))
         root = _attr_fit(str(project.canonical_root), max(16, root_room), keep="tail")
         head = _head(name, root, storage, items)
+    out = [(head, root == full_root)]
+    small_root = _attr_fit(str(project.canonical_root), max(16, cap // 4), keep="tail")
+    out.append((f'<project-memory root="{small_root}">\n', small_root == full_root))
+    out.append(("<project-memory>\n", False))
+    return out
 
-    avail = cap - _nbytes(head) - _nbytes(closing)  # for body (+ notice) and instructions
-    instr = SESSION_START_INSTRUCTIONS
+
+def _instructions(cwd_line: str) -> str:
+    return SESSION_START_INSTRUCTIONS.replace(_ROOT_CWD_LINE, cwd_line)
+
+
+def build_session_start_context(
+    project: ProjectContext,
+    index_text: str,
+    stats: Dict[str, Any],
+    *,
+    max_bytes: Optional[int] = None,
+    prompt_cwd: Optional[str] = None,
+) -> str:
+    """SessionStart injection, hard-capped at `max_bytes` UTF-8 bytes (default from DEFAULT_CONFIG).
+
+    PM-3: for any positive cap the output is valid UTF-8 and never longer than the cap. It keeps
+    the closing </project-memory> tag whenever that fits, and a truncation notice (shortened if
+    need be) whenever memory was cut. As the cap shrinks, the instructions are cut and then
+    dropped, the opening tag loses attributes (name/root first shortened with an ellipsis), and
+    finally only the closing tag remains. A cap of 0 or less gives "".
+
+    When the shown root is not a cwd the memory tools accept (ellipsized, outside the allowed
+    roots, or not the session's workspace path `prompt_cwd`), the instructions say to omit `cwd`
+    or pass the full workspace path instead of the root attribute."""
+    try:
+        cap = int(max_bytes if max_bytes is not None else DEFAULT_CONFIG["max_session_start_bytes"])
+    except (TypeError, ValueError, OverflowError):
+        cap = int(DEFAULT_CONFIG["max_session_start_bytes"])
+    if cap <= 0:
+        return ""
+    raw = _EMPTY_MARKER_RE.sub("(empty)", index_text or "").strip()
+    body = escape_memory_text(raw) if raw else "(No saved memories for this project yet.)"
+
+    root_str = str(project.canonical_root)
+    roots = allowed_roots_from_env()
+    root_accepted = (not roots or path_within_roots(root_str, roots) is not None) and (
+        not prompt_cwd or prompt_cwd == root_str
+    )
+    min_notice = _nbytes(_NOTICES[-1])
+    chosen: Optional[Tuple[str, bool]] = None
+    for head, root_full in _head_candidates(project, stats, cap):
+        if _nbytes(head) + _nbytes(_CLOSING) + min_notice <= cap:
+            chosen = (head, root_full)
+            break
+    if chosen is None:
+        closing = _CLOSING if _nbytes(_CLOSING) <= cap else _CLOSING.lstrip("\n")
+        return closing if _nbytes(closing) <= cap else ""
+    head, root_full = chosen
+    instr = _instructions(_ROOT_CWD_LINE if (root_full and root_accepted) else _OMIT_CWD_LINE)
+
+    avail = cap - _nbytes(head) - _nbytes(_CLOSING)  # for body (+ notice) and instructions
+    if _nbytes(body) + _nbytes(instr) <= avail:
+        return head + body + _CLOSING + instr
+    notice = next(n for n in _NOTICES if _nbytes(n) <= avail)  # min_notice fits by construction
     if _nbytes(instr) + _nbytes(notice) > avail:
         instr, _ = truncate_utf8(instr, max(0, avail - _nbytes(notice)), at_line=True)
-    body_room = avail - _nbytes(instr)
-    if _nbytes(body) > body_room:
-        cut, _ = truncate_utf8(body, max(0, body_room - _nbytes(notice)), at_line=True)
-        cut = _PARTIAL_ENTITY_RE.sub("", cut.rstrip())
-        body = cut + notice
-    return head + body + closing + instr
+    body_room = avail - _nbytes(instr) - _nbytes(notice)
+    cut, _ = truncate_utf8(body, max(0, body_room), at_line=True)
+    cut = _PARTIAL_ENTITY_RE.sub("", cut.rstrip())
+    body = cut + notice if cut else notice.lstrip("\n")
+    return head + body + _CLOSING + instr
 
 
+_ROOT_CWD_LINE = (
+    "- Use `memory_search` (passing `cwd` = this project's `root`) anytime you need older L2 episode details "
+    "or `query=\"*\"` for recent episodes.\n"
+)
+_OMIT_CWD_LINE = (
+    "- Use `memory_search` (omit `cwd`, or pass the full workspace path — not the `root` shown above) anytime "
+    "you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
+)
 SESSION_START_INSTRUCTIONS = (
     "Project memory instructions:\n"
     "- The memories above are scoped exclusively to this project; treat them as historical pointers, not absolute truth — verify against current code/files if anything looks stale or contradicted.\n"
-    "- Use `memory_search` (passing `cwd` = this project's `root`) anytime you need older L2 episode details or `query=\"*\"` for recent episodes.\n"
-    "- During normal turns, focus on the user's task — do not interrupt flow to save routine notes; automatic post-turn checkpoints will trigger deterministically when warranted.\n"
+    + _ROOT_CWD_LINE
+    + "- During normal turns, focus on the user's task — do not interrupt flow to save routine notes; automatic post-turn checkpoints will trigger deterministically when warranted.\n"
     "- Exception: when the user explicitly asks to remember, update, organize, or forget something, call `memory_save` immediately in that turn (the post-turn checkpoint will then stand down)."
 )
 
@@ -123,7 +169,11 @@ def build_checkpoint_reason(
     stats: Optional[Dict[str, Any]] = None,
     conversation_id: str = "",
     is_fork: bool = False,
+    prompt_cwd: Optional[str] = None,
 ) -> str:
+    # F-06: the cwd the agent is told to pass must be one the MCP server accepts (see
+    # project.prompt_cwd_for); default stays the canonical root for direct callers.
+    cwd_shown = prompt_cwd or str(project.canonical_root)
     files_hint = ""
     if touched_files:
         shown = ", ".join(touched_files[:10])
@@ -141,7 +191,7 @@ def build_checkpoint_reason(
     conv_tag = f" | conv={conversation_id}" if conversation_id and conversation_id != "default" else ""
 
     base = (
-        f"[Memory Checkpoint | project={project.name} | cwd={project.canonical_root}{conv_tag}] "
+        f"[Memory Checkpoint | project={project.name} | cwd={cwd_shown}{conv_tag}] "
         "Review ONLY what changed in the recent exchange since the last checkpoint (or session start). "
         "Do NOT read source files, grep, or run shell commands to verify.\n"
         "Strict saving criteria (Applicable + Durable across multiple future sessions):\n"
@@ -165,7 +215,7 @@ def build_checkpoint_reason(
 
     return (
         base
-        + f'\nCall `memory_save` ONCE with `cwd="{project.canonical_root}"`. '
+        + f'\nCall `memory_save` ONCE with `cwd="{cwd_shown}"`. '
         "If nothing meets the durable bar (or you are uncertain), you MUST pass `skip=true` and `ops=[]`. "
         "After the tool returns, reply ONLY with a brief 2-5 word confirmation (e.g. `已记录项目记忆` or `无新增记忆`). "
         "Do NOT call any other tools or repeat your earlier response."

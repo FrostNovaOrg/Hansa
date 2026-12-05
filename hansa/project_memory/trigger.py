@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .project import ProjectContext, coerce_number, get_data_root, load_config
+from .project import ProjectContext, coerce_number, get_data_root, load_config, prompt_cwd_for, readonly_mode
 
 HIGH_SIGNAL_TOOLS = (
     "edit_file",
@@ -67,7 +67,8 @@ def _safe_conv_id(conversation_id: str) -> str:
 
 def _state_dir(data_root: Optional[Path] = None) -> Path:
     d = get_data_root(data_root) / "runtime"
-    d.mkdir(parents=True, exist_ok=True)
+    if not readonly_mode():  # readonly/off sessions never create files or directories
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
@@ -97,6 +98,9 @@ def _default_state(conversation_id: str) -> Dict[str, Any]:
 @contextlib.contextmanager
 def _runtime_lock(name: str, data_root: Optional[Path] = None) -> Iterator[None]:
     """Cross-process advisory lock around runtime state read-modify-write updates."""
+    if readonly_mode():
+        yield  # nothing is written in readonly mode, so there is nothing to serialize
+        return
     safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", name or "default")[:96]
     lock_path = _state_dir(data_root) / f".{safe}.lock"
     fh = open(lock_path, "a", encoding="utf-8")
@@ -116,7 +120,7 @@ def record_active_conversation(
     *,
     data_root: Optional[Path] = None,
 ) -> None:
-    if not project_key or not conversation_id or conversation_id == "default":
+    if not project_key or not conversation_id or conversation_id == "default" or readonly_mode():
         return
     p = _state_dir(data_root) / "_active_projects.json"
     with _runtime_lock("_active_projects", data_root):
@@ -197,6 +201,8 @@ def load_runtime_state(conversation_id: str, data_root: Optional[Path] = None) -
 
 
 def save_runtime_state(state: Dict[str, Any], data_root: Optional[Path] = None) -> None:
+    if readonly_mode():
+        return
     state["updated_at"] = time.time()
     p = _state_path(str(state.get("conversation_id", "default")), data_root)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
@@ -205,6 +211,8 @@ def save_runtime_state(state: Dict[str, Any], data_root: Optional[Path] = None) 
 
 
 def prune_stale_runtime(max_age_days: int = 7, data_root: Optional[Path] = None) -> int:
+    if readonly_mode():
+        return 0
     cutoff = time.time() - max_age_days * 86400
     removed = 0
     for p in _state_dir(data_root).glob("*.json"):
@@ -247,6 +255,8 @@ def record_tool_use(
     data_root: Optional[Path] = None,
     config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    if readonly_mode():
+        return load_runtime_state(conversation_id, data_root)  # readonly: score nothing, write nothing
     cfg = config if config is not None else load_config(data_root)
     with _runtime_lock(conversation_id, data_root):
         state = load_runtime_state(conversation_id, data_root)
@@ -354,6 +364,8 @@ def set_turn_origin(
     data_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Record whether the active turn came from 'principal' or 'hansa_untrusted'."""
+    if readonly_mode():
+        return load_runtime_state(conversation_id, data_root)
     with _runtime_lock(conversation_id, data_root):
         state = load_runtime_state(conversation_id, data_root)
         state["turn_origin"] = origin or "principal"
@@ -367,6 +379,8 @@ def mark_pre_compact_flushed(
     data_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Reset accumulated checkpoint score after a pre-compact memory flush prompt succeeds."""
+    if readonly_mode():
+        return load_runtime_state(conversation_id, data_root)
     with _runtime_lock(conversation_id, data_root):
         state = load_runtime_state(conversation_id, data_root)
         state["score"] = 0.0
@@ -396,7 +410,10 @@ def build_pre_compact_prompt(
 
     Pass reset_state=False (paired with mark_pre_compact_flushed after prompt completion) so
     a failed or timed-out flush prompt does not prematurely discard accumulated memory score.
+    Readonly sessions cannot save memory, so they get no prompt.
     """
+    if readonly_mode():
+        return None
     from .project import resolve_project
     from .prompts import build_checkpoint_reason
     from .store import index_stats
@@ -430,6 +447,7 @@ def build_pre_compact_prompt(
         stats=stats,
         conversation_id=conversation_id,
         is_fork=False,
+        prompt_cwd=prompt_cwd_for(project, cwd),
     )
 
 
@@ -448,6 +466,9 @@ def evaluate_stop(
     cfg = config if config is not None else load_config(data_root)
     if project.excluded:
         return False, "excluded_project", load_runtime_state(conversation_id, data_root)
+    if readonly_mode():
+        # Readonly sessions cannot run a checkpoint and must not touch runtime state.
+        return False, "readonly_mode", load_runtime_state(conversation_id, data_root)
     # Same cross-process lock as record_tool_use / set_turn_origin so a concurrent PostToolUse
     # update can never be lost between this read and the save below.
     with _runtime_lock(conversation_id, data_root):

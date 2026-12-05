@@ -145,6 +145,36 @@ def allowed_roots_from_env(env: Optional[Dict[str, str]] = None) -> List[Path]:
     return roots
 
 
+_READONLY_MODES = ("readonly", "read-only", "ro", "helper", "off", "0", "false", "disabled")
+
+
+def readonly_mode(env: Optional[Dict[str, str]] = None) -> bool:
+    """True when PROJECT_MEMORY_MODE marks a readonly (helper) or disabled session: such a
+    session must never create or modify any file or directory."""
+    src = env if env is not None else os.environ
+    return (src.get("PROJECT_MEMORY_MODE") or "full").strip().lower() in _READONLY_MODES
+
+
+def prompt_cwd_for(project: "ProjectContext", workspace_cwd: Optional[str] = None) -> str:
+    """The `cwd` a generated prompt should tell the agent to pass to memory tools (F-06).
+
+    It must pass the MCP server's confinement: the first of canonical root, checkout root, the
+    hook's workspace cwd and PROJECT_MEMORY_DEFAULT_CWD that lies within the allowed roots. With
+    no roots known here (the hook's env does not carry the MCP server's), the workspace cwd is used
+    when given: it resolves to the same memory store and is the path the session was started in."""
+    workspace = ""
+    if workspace_cwd and workspace_cwd.strip() and "\x00" not in workspace_cwd:
+        workspace = os.path.realpath(os.path.expanduser(workspace_cwd.strip()))
+    roots = allowed_roots_from_env()
+    if roots:
+        candidates = [str(project.canonical_root), str(project.checkout_root), workspace,
+                      (os.environ.get(DEFAULT_CWD_ENV) or "").strip()]
+        for cand in candidates:
+            if cand and path_within_roots(cand, roots) is not None:
+                return os.path.realpath(cand)
+    return workspace or str(project.canonical_root)
+
+
 def path_within_roots(path: str, roots: List[Path]) -> Optional[Path]:
     """Return realpath(path) when it lies at or under one of roots (symlinks resolved), else None."""
     try:
