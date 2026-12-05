@@ -79,6 +79,8 @@ const MARKDOWN_THEME = {
   codeBlockIndent: "  ",
 };
 
+const RESUME_LOADING_MESSAGE = "正在获取历史会话…";
+
 // ── CLI arg parsing ─────────────────────────────────────────────────────────
 function parseArgs(argv) {
   let socketPath = "";
@@ -105,6 +107,16 @@ function fmtElapsed(ms) {
   if (!Number.isFinite(ms) || ms < 0) return "";
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatSessionTimestamp(session) {
+  const updated = Date.parse(session.updated_at || "");
+  const recorded = session.at ? session.at * 1000 : NaN;
+  const date = new Date(Number.isFinite(updated) ? updated : recorded);
+  if (!Number.isFinite(date.getTime())) return "";
+  return date.toLocaleString("zh-CN", {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
 }
 
 function oneLine(str, maxLen = 140) {
@@ -510,6 +522,16 @@ class FramedOverlay {
   }
 }
 
+class ResumeSelectList extends SelectList {
+  render(width) {
+    if (width >= 76) return super.render(width);
+    // SelectList renders labels alone at 40 columns or fewer. Give the selected session's details their own row.
+    const labels = super.render(Math.min(width, 40));
+    const details = this.getSelectedItem()?.description || "";
+    return [...labels, ...wrapTextWithAnsi(details, width).map(cDim)];
+  }
+}
+
 // ── Main application ────────────────────────────────────────────────────────
 function main() {
   const { socketPath } = parseArgs(process.argv);
@@ -564,8 +586,9 @@ function main() {
   const toolBlocks = new Map();
   const allToolBlocks = [];
 
-  // Model and effort pickers
+  // Slash-command pickers
   let activeOverlayHandle = null;
+  let pendingResume = false;
 
   // Socket connection to Python Host
   let sock = null;
@@ -641,6 +664,7 @@ function main() {
       },
       { name: "compact", description: "保存项目记忆并压缩上下文" },
       { name: "clear", description: "保存项目记忆并开启全新会话" },
+      { name: "resume", description: "恢复或切换历史协调席会话（无参数打开选择器）", argumentHint: "[id|last]" },
       {
         name: "keepalive",
         description: "管理 5 分钟上下文缓存保活（on/off/30m/1h/now）",
@@ -676,10 +700,43 @@ function main() {
     activeMarkdownBuf = "";
   }
 
+  function renderReplayedHistory(messages, sessionId, title, { clearTranscript }) {
+    if (clearTranscript) {
+      finalizeMarkdown();
+      transcriptContainer.clear();
+      toolBlocks.clear();
+      allToolBlocks.length = 0;
+      activeThoughtSnippet = "";
+      activeToolLabel = "";
+    }
+
+    const replay = Array.isArray(messages) ? messages : [];
+    const recent = replay.slice(-12);
+    const omitted = replay.length - recent.length;
+    const banner = [String(sessionId || "").slice(0, 8), oneLine(title)];
+    if (omitted > 0) banner.push(`共 ${replay.length} 条消息，省略较早的 ${omitted} 条`);
+    transcriptContainer.addChild(new NoticeBlock(cBoldCyan("[已恢复会话]"), banner.filter(Boolean).join(" · ")));
+
+    for (const { role, text } of recent) {
+      if (role === "user") {
+        transcriptContainer.addChild(
+          text.startsWith("[hansa]") ? new InboxMessageBlock(text) : new UserMessageBlock(text),
+        );
+      } else if (role === "assistant") {
+        transcriptContainer.addChild(new Spacer(1));
+        transcriptContainer.addChild(new Markdown(text, 1, 0, MARKDOWN_THEME));
+      }
+    }
+  }
+
   function updateLoaderText() {
     if (!activeLoader) return;
     if (!state.connected) {
       activeLoader.setMessage("正在连接 Antigravity ACP 协调席…");
+      return;
+    }
+    if (pendingResume && !state.busy) {
+      activeLoader.setMessage(RESUME_LOADING_MESSAGE);
       return;
     }
     const elapsed = state.busySince ? Math.max(0, Math.floor((Date.now() - state.busySince) / 1000)) : 0;
@@ -803,6 +860,57 @@ function main() {
     });
   }
 
+  function openResumePicker(sessions) {
+    if (!Array.isArray(sessions) || sessions.length === 0) {
+      transcriptContainer.addChild(new NoticeBlock(cCyan("[resume]"), "当前工作台暂无可恢复的历史协调席会话"));
+      tui.requestRender();
+      return;
+    }
+
+    const currentSuffix = " ✓ 当前";
+    const items = sessions.map((session) => {
+      const shortId = session.session_id.slice(0, 8);
+      const title = oneLine(session.title) || shortId;
+      return {
+        value: session.session_id,
+        label: title + (session.current ? currentSuffix : ""),
+        description: [formatSessionTimestamp(session), session.model, shortId].filter(Boolean).join(" · "),
+        current: session.current,
+      };
+    });
+    closeOverlay();
+    const list = new ResumeSelectList(items, Math.min(10, items.length), SELECT_LIST_THEME, {
+      minPrimaryColumnWidth: 16,
+      maxPrimaryColumnWidth: 26,
+      truncatePrimary: ({ text, maxWidth, item }) => item.current
+        ? truncateToWidth(text.slice(0, -currentSuffix.length), maxWidth - visibleWidth(currentSuffix)) + currentSuffix
+        : truncateToWidth(text, maxWidth),
+    });
+    const currentIndex = items.findIndex((item) => item.current);
+    if (currentIndex >= 0) list.setSelectedIndex(currentIndex);
+    list.onSelect = (item) => {
+      closeOverlay();
+      if (item.current) {
+        transcriptContainer.addChild(new NoticeBlock(cCyan("[resume]"), "已在当前会话中"));
+        tui.requestRender();
+        return;
+      }
+      sendJson({ type: "slash", line: `/resume ${item.value}` });
+    };
+    list.onCancel = () => closeOverlay();
+    const overlay = new FramedOverlay({
+      title: "恢复协调席会话",
+      list,
+      footerHint: "↑↓ 选择 · Enter 确认 · Esc 取消",
+    });
+    activeOverlayHandle = tui.showOverlay(overlay, {
+      anchor: "center",
+      width: "85%",
+      minWidth: 52,
+      maxHeight: "80%",
+    });
+  }
+
   function toggleToolDetails() {
     state.showToolDetails = !state.showToolDetails;
     for (const tb of allToolBlocks) tb.invalidate();
@@ -909,13 +1017,24 @@ function main() {
         openEffortPicker();
         return;
       }
+      if (cmd === "/resume" && !arg) {
+        if (!state.connected) {
+          transcriptContainer.addChild(new NoticeBlock(cBoldYellow("[resume]"), "协调席仍在连接中，请稍候…", cYellow));
+          tui.requestRender();
+        } else if (!pendingResume) {
+          pendingResume = true;
+          showLoader(RESUME_LOADING_MESSAGE);
+          sendJson({ type: "list_sessions" });
+        }
+        return;
+      }
       if (cmd === "/help") {
         transcriptContainer.addChild(
           new NoticeBlock(
             cBoldCyan("[help]"),
             [
               "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 展开/折叠工具 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
-              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve <id> · /autoreview [status|unlock] · /compact · /clear · /status · /tools · /cancel · /quit",
+              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve <id> · /autoreview [status|unlock] · /compact · /clear · /resume [id|last] · /status · /tools · /cancel · /quit",
             ].join("\n"),
             cDim,
           ),
@@ -958,6 +1077,23 @@ function main() {
       if (Array.isArray(msg.efforts) && msg.efforts.length) state.efforts = msg.efforts;
       refreshAutocomplete();
       hideLoader();
+      if (Array.isArray(msg.replayed_messages) && msg.replayed_messages.length > 0) {
+        renderReplayedHistory(msg.replayed_messages, state.snapshot?.session_id, msg.title, { clearTranscript: false });
+      }
+      tui.requestRender();
+      return;
+    }
+
+    if (t === "sessions_list" && pendingResume) {
+      pendingResume = false;
+      if (state.busy) updateLoaderText();
+      else hideLoader();
+      openResumePicker(msg.sessions);
+      return;
+    }
+
+    if (t === "session_resumed") {
+      renderReplayedHistory(msg.replayed_messages, msg.session_id, msg.title, { clearTranscript: true });
       tui.requestRender();
       return;
     }
@@ -1072,7 +1208,7 @@ function main() {
       state.busy = false;
       state.busySince = 0;
       hideLoader();
-      tui.requestRender();
+      if (pendingResume) showLoader(RESUME_LOADING_MESSAGE);
       return;
     }
 

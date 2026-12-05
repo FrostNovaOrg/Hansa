@@ -137,7 +137,7 @@ def _session_line(s: dict[str, Any]) -> str:
     return f"  {s['session_id']} · {when}{model}{title}{tags}"
 
 
-async def _handle_resume_command(host: AntigravityCoordinatorHost, arg: str, emit_fn: Any) -> None:
+async def _handle_resume_command(host: AntigravityCoordinatorHost, arg: str, emit_fn: Any, *, resume_recap: bool) -> None:
     if not arg:
         sessions = await host.list_resumable_sessions()
         if not sessions:
@@ -147,20 +147,24 @@ async def _handle_resume_command(host: AntigravityCoordinatorHost, arg: str, emi
         for s in sessions:
             emit_fn(_session_line(s))
         return
-    emit_fn(f"[resume] Switching to {arg} …")
+    if resume_recap:
+        emit_fn(f"[resume] Switching to {arg} …")
     res = await host.switch_session(arg)
     if not res.get("ok"):
         emit_fn(f"[resume] Not switched: {res.get('error')}")
         for sid in res.get("candidates") or []:
             emit_fn(f"  {sid}")
         return
-    title = f" — {res['title']}" if res.get("title") else ""
-    emit_fn(f"[resume] Resumed session {res['session_id']}{title} ({res.get('replayed_count', 0)} recent messages).")
-    for line in _recap_lines(res.get("replayed_messages") or []):
-        emit_fn(line)
+    if resume_recap:
+        title = f" — {res['title']}" if res.get("title") else ""
+        emit_fn(f"[resume] Resumed session {res['session_id']}{title} ({res.get('replayed_count', 0)} recent messages).")
+        for line in _recap_lines(res.get("replayed_messages") or []):
+            emit_fn(line)
 
 
-async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emit_fn: Any) -> bool:
+async def _handle_slash_command(
+    host: AntigravityCoordinatorHost, line: str, emit_fn: Any, *, resume_recap: bool = True
+) -> bool:
     """Handle TUI/CLI slash commands. Returns True if caller should exit."""
     parts = line.strip().split(None, 1)
     cmd = parts[0].lower()
@@ -179,7 +183,7 @@ async def _handle_slash_command(host: AntigravityCoordinatorHost, line: str, emi
         await host.clear_session_with_memory_flush()
         return False
     if cmd == "/resume":
-        await _handle_resume_command(host, arg, emit_fn)
+        await _handle_resume_command(host, arg, emit_fn, resume_recap=resume_recap)
         return False
     if cmd == "/model":
         if not arg:
