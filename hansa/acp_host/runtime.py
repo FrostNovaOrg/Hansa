@@ -1323,9 +1323,15 @@ class AntigravityCoordinatorHost:
                 self.lifecycle.on_turn_start()
             if self.keepalive is not None:
                 self.keepalive.on_real_turn_start()
-            # A06: once turn_start is out, exactly one terminal turn_end follows, after any post-turn compaction:
-            # with the result, or with an error when the turn or its compaction failed (or was cancelled), so a
-            # frontend never stays busy and never sees a success that then failed
+            # A06: once turn_start is out, exactly one terminal turn_end follows, sent after any post-turn
+            # compaction, so a frontend never stays busy and never sees a success that then failed:
+            # - the turn failed or was cancelled: send_prompt raises; turn_end has result=None and error set.
+            # - Row 1: best-effort proactive /compact fails but _enforce_working_context_budget_unlocked() catches
+            #   it (logged as system_log; below hard_rotate, the session stays healthy): the completed answer
+            #   stands; send_prompt returns res and turn_end has result=res and no error.
+            # - Row 2: an exception escapes _enforce_working_context_budget_unlocked() (the hard_rotate
+            #   _clear_session_unlocked() raises, a wedged respawn fails, CancelledError): send_prompt raises it
+            #   and turn_end has result=None and error set; no successful turn_end is sent before it.
             turn_started = False
             turn_error = ""
             res: dict[str, Any] | None = None

@@ -788,6 +788,12 @@ def launch_tui(
                 continue_last=continue_last,
             )
         )
+    if pref in ("pi", "pi-tui") and not pi_tui_available():
+        # A05: forced by HANSA_ANTIGRAVITY_UI but not installed: say so and stop; no other frontend opens
+        print("hansa: the pi-tui frontend is unavailable: it needs Node 22.19.0 or newer and an installed "
+              "hansa/acp_host/pi_tui/node_modules (npm --prefix hansa/acp_host/pi_tui install); "
+              f"HANSA_ANTIGRAVITY_UI={pref} allows no other frontend", file=sys.stderr)
+        return 1
     if pref in ("", "pi", "pi-tui") and pi_tui_available():
         from .ui_bridge import PiTuiStartError, run_pi_tui
 

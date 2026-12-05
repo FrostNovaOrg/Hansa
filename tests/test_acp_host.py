@@ -2746,51 +2746,120 @@ class ACPHostHardeningTest(DeskCase):
         host.keepalive.on_real_turn_end.assert_called_once()
         self.assertFalse(host._turn_lock.locked())
 
-    def test_a06_post_turn_compaction_failure_ends_the_turn_once_with_its_error(self) -> None:
-        """Exactly one terminal turn_end per turn, sent after post-turn compaction: with the compaction's error when
-        it fails (never a success first), with the result when it succeeds; the host is idle when it goes out."""
+    def _post_turn_compaction_run(self, *, compact_error=None, clear_error=None, before=500_000, hard_rotate=0):
+        """One send_prompt whose post-turn compaction runs the real _enforce_working_context_budget_unlocked(),
+        with _compact_only_unlocked / _clear_session_unlocked stubbed. Returns (result or exception, events,
+        order of turn_start / compact / clear / turn_end, host busy when turn_end went out, host)."""
         from unittest import mock
 
-        drv = _HostDriver([{"text": "first", "usage": {}}, {"text": "second", "usage": {}}])
+        drv = _HostDriver([{"text": "answer", "usage": {}}])
+        drv.context_used = before
         host, events = self._host(drv)
-        host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=True))
-        busy_at_end: list = []
+        host.lifecycle = mock.Mock(
+            needs_working_compact=mock.Mock(return_value=True),
+            current_working_at=mock.Mock(return_value=320_000),
+            hard_rotate_tokens=mock.Mock(return_value=hard_rotate),
+        )
         order: list = []
+        busy_at_end: list = []
 
         def on_event(ev):
             events.append(ev)
-            order.append(ev["type"])
+            if ev.get("type") in ("turn_start", "turn_end"):
+                order.append(ev["type"])
             if ev.get("type") == "turn_end":
                 busy_at_end.append(host.status_snapshot()["busy"])
 
         host._on_event = on_event
-        compaction = mock.AsyncMock(side_effect=[RuntimeError("compaction exploded"), None])
 
-        async def compact():
+        async def compact_only():
             order.append("compact")
-            return await compaction()
+            if compact_error is not None:
+                raise compact_error
+            return {}
 
-        host._enforce_working_context_budget_unlocked = compact
+        async def clear_session(**kw):
+            order.append("clear")
+            if clear_error is not None:
+                raise clear_error
+            return {}
 
-        async def run() -> None:
-            with self.assertRaises(RuntimeError):
-                await host.send_prompt("first")
-            res = await host.send_prompt("second")
-            self.assertEqual(res["text"], "second")
+        host._flush_memory_if_warranted = mock.AsyncMock(return_value=False)
+        host._compact_only_unlocked = compact_only
+        host._clear_session_unlocked = clear_session
 
-        asyncio.run(run())
-        ends = [e for e in events if e.get("type") == "turn_end"]
-        self.assertEqual(len(ends), 2)  # one per turn
-        self.assertIn("compaction exploded", ends[0]["error"])
-        self.assertIsNone(ends[0]["result"])
-        self.assertNotIn("error", ends[1])
-        self.assertEqual(ends[1]["result"]["text"], "second")
-        self.assertEqual([o for o in order if o in ("turn_start", "compact", "turn_end")],
-                         ["turn_start", "compact", "turn_end"] * 2)
-        self.assertEqual(busy_at_end, [False, False])
-        self.assertTrue(host.status_snapshot()["busy"] is False)
-        self.assertEqual(host.lifecycle.on_turn_end.call_count, 2)
+        async def run():
+            try:
+                return await host.send_prompt("question")
+            except BaseException as exc:  # noqa: BLE001
+                return exc
+
+        result = asyncio.run(run())
         self.assertFalse(host._turn_lock.locked())
+        self.assertEqual(host.lifecycle.on_turn_end.call_count, 1)
+        return result, events, order, busy_at_end, host
+
+    def test_a06_row1_a_caught_proactive_compact_failure_keeps_the_completed_answer(self) -> None:
+        """Row 1: /compact fails inside _enforce_working_context_budget_unlocked(), which catches and logs it (below
+        hard_rotate): send_prompt returns the answer and sends one turn_end with result and no error."""
+        cases = [
+            (RuntimeError("compact exploded"), 0, "proactive /compact failed"),
+            (RuntimeError("compact exploded"), 900_000, "proactive /compact failed"),  # below hard_rotate
+            (_stall(wedged=False), 900_000, "proactive /compact stalled"),
+            (_stall(wedged=True), 440_000, "proactive /compact stalled"),  # respawned: the method returns
+        ]
+        for compact_error, hard_rotate, logged in cases:
+            with self.subTest(error=type(compact_error).__name__, hard_rotate=hard_rotate):
+                result, events, order, busy, host = self._post_turn_compaction_run(
+                    compact_error=compact_error, hard_rotate=hard_rotate)
+                self.assertIsInstance(result, dict)
+                self.assertEqual(result["text"], "answer")
+                ends = [e for e in events if e.get("type") == "turn_end"]
+                self.assertEqual(len(ends), 1)
+                self.assertNotIn("error", ends[0])
+                self.assertEqual(ends[0]["result"]["text"], "answer")
+                self.assertEqual(order, ["turn_start", "compact", "turn_end"])  # no rotation below hard_rotate
+                logs = [str(e.get("text")) for e in events if e.get("type") == "system_log"]
+                self.assertTrue(any(logged in t for t in logs), logs)
+                self.assertEqual(busy, [False])
+                self.assertFalse(host.status_snapshot()["busy"])
+
+    def test_a06_row2_an_escaping_compaction_error_fails_the_turn_once(self) -> None:
+        """Row 2: an exception escapes _enforce_working_context_budget_unlocked(): send_prompt raises it and sends
+        one turn_end with result=None and the error, never a successful turn_end first."""
+        cases = {
+            # /compact fails at or above hard_rotate, so the method rotates, and the rotation raises
+            "hard_rotate clear fails": dict(compact_error=RuntimeError("compact exploded"),
+                                            clear_error=RuntimeError("rotation failed"),
+                                            before=500_000, hard_rotate=440_000),
+            # /compact works but leaves the context above hard_rotate; the rotation raises
+            "rotation after compact fails": dict(clear_error=OSError("cannot start a fresh session"),
+                                                 before=500_000, hard_rotate=440_000),
+            # the hard_rotate rotation's status prompt wedges; the respawn is tried and the stall re-raised
+            "wedged rotation": dict(compact_error=RuntimeError("compact exploded"), clear_error=_stall(wedged=True),
+                                    before=500_000, hard_rotate=440_000),
+            "cancelled": dict(compact_error=asyncio.CancelledError(), before=500_000, hard_rotate=0),
+        }
+        expect = {
+            "hard_rotate clear fails": (RuntimeError, "rotation failed", ["turn_start", "compact", "clear", "turn_end"]),
+            "rotation after compact fails": (OSError, "cannot start a fresh session",
+                                             ["turn_start", "compact", "clear", "turn_end"]),
+            "wedged rotation": (session_driver.ACPStallTimeoutError, "ACPStallTimeoutError",
+                                ["turn_start", "compact", "clear", "turn_end"]),
+            "cancelled": (asyncio.CancelledError, "cancelled", ["turn_start", "compact", "turn_end"]),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                exc_type, words, want_order = expect[name]
+                result, events, order, busy, host = self._post_turn_compaction_run(**kw)
+                self.assertIsInstance(result, exc_type)
+                ends = [e for e in events if e.get("type") == "turn_end"]
+                self.assertEqual(len(ends), 1)
+                self.assertIsNone(ends[0]["result"])
+                self.assertTrue(ends[0]["error"])
+                self.assertIn(words, ends[0]["error"])
+                self.assertEqual(order, want_order)
+                self.assertEqual(busy, [False])
 
     def test_a06_a_failed_or_cancelled_turn_still_ends_with_turn_end(self) -> None:
         """A frontend that marks itself busy on turn_start is always told the turn ended, with the error."""
@@ -4053,6 +4122,64 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertTrue(any("取消当前轮次失败" in t and "host unreachable" in t for t in logs), logs)
         self.assertTrue(any("无法列出会话" in t and "host unreachable" in t for t in logs), logs)
         self.assertIn({"type": "sessions_list", "sessions": []}, rec["frames"])
+
+    def test_a05_forced_pi_tui_without_its_prerequisites_exits_non_zero(self) -> None:
+        """HANSA_ANTIGRAVITY_UI=pi-tui (or pi) with pi-tui not installed (old Node, no node_modules) opens nothing
+        else: it says what is missing, never 'falling back', and returns 1."""
+        import contextlib
+        import io
+        from unittest import mock
+
+        from hansa.acp_host import tui
+
+        opened: list = []
+
+        async def fake_plain(desk, **kw):
+            opened.append("plain")
+            return 0
+
+        def fake_textual(desk, **kw):
+            opened.append("textual")
+            return 0
+
+        def fake_pi(desk, **kw):
+            opened.append("pi-tui")
+            return 0
+
+        for pref in ("pi-tui", "pi", "PI-TUI"):
+            for textual in (True, False):
+                with self.subTest(pref=pref, textual=textual):
+                    err = io.StringIO()
+                    with mock.patch.dict(os.environ, {"HANSA_ANTIGRAVITY_UI": pref}), \
+                            mock.patch.object(tui.sys.stdin, "isatty", lambda: True), \
+                            mock.patch.object(tui.sys.stdout, "isatty", lambda: True), \
+                            mock.patch.object(tui, "pi_tui_available", lambda: False), \
+                            mock.patch.object(tui, "textual_available", lambda: textual), \
+                            mock.patch.object(tui, "run_plain_cli", fake_plain), \
+                            mock.patch.object(tui, "run_textual_tui", fake_textual), \
+                            mock.patch.object(self.ub, "run_pi_tui", fake_pi), \
+                            contextlib.redirect_stderr(err):
+                        code = tui.launch_tui(self.desk)
+                    message = err.getvalue()
+                    self.assertEqual(code, 1)
+                    self.assertEqual(opened, [])
+                    self.assertNotIn("falling back", message)
+                    self.assertIn("unavailable", message)
+                    self.assertIn("22.19.0", message)
+                    self.assertIn("pi_tui/node_modules", message)
+                    self.assertIn(f"HANSA_ANTIGRAVITY_UI={pref.lower()}", message)
+
+        # not forced: the same missing pi-tui quietly opens another frontend
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"HANSA_ANTIGRAVITY_UI": ""}), \
+                mock.patch.object(tui.sys.stdin, "isatty", lambda: True), \
+                mock.patch.object(tui.sys.stdout, "isatty", lambda: True), \
+                mock.patch.object(tui, "pi_tui_available", lambda: False), \
+                mock.patch.object(tui, "textual_available", lambda: False), \
+                mock.patch.object(tui, "run_plain_cli", fake_plain), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(tui.launch_tui(self.desk), 0)
+        self.assertEqual(opened, ["plain"])
 
     def test_a05_forced_pi_tui_failure_never_says_it_falls_back(self) -> None:
         import contextlib
