@@ -2824,6 +2824,73 @@ class ACPHostHardeningTest(DeskCase):
                 self.assertEqual(busy, [False])
                 self.assertFalse(host.status_snapshot()["busy"])
 
+    def test_a06_failed_respawn_after_a_wedged_proactive_compact_fails_the_turn(self) -> None:
+        """A wedged proactive /compact whose replacement driver cannot start (real _guard_wedged ->
+        _respawn_coordinator_driver -> _enforce_working_context_budget_unlocked -> send_prompt): send_prompt raises
+        and sends one turn_end with result=None and an error, never a success with a dead driver."""
+        from unittest import mock
+
+        class _DeadOnStart(_HostDriver):
+            async def start(self):
+                self.is_running = False
+                raise OSError("agy acp would not start")
+
+        def cannot_create():
+            raise OSError("agy binary missing")
+
+        for name, create in (("start fails", lambda: _DeadOnStart()), ("create fails", cannot_create)):
+            with self.subTest(name):
+                drv = _HostDriver([{"text": "answer", "usage": {}}, _stall(wedged=True)])
+                drv.context_used = 500_000
+                host, events = self._host(drv)
+                host.lifecycle = mock.Mock(
+                    needs_working_compact=mock.Mock(return_value=True),
+                    current_working_at=mock.Mock(return_value=320_000),
+                    hard_rotate_tokens=mock.Mock(return_value=0),
+                )
+                host._flush_memory_if_warranted = mock.AsyncMock(return_value=False)
+                host._create_coordinator_driver = create
+                host._open_coordinator_session = mock.AsyncMock()
+
+                async def run():
+                    try:
+                        return await host.send_prompt("question")
+                    except BaseException as exc:  # noqa: BLE001
+                        return exc
+
+                result = asyncio.run(run())
+                self.assertIsInstance(result, RuntimeError)
+                self.assertIn("respawn failed", str(result))
+                self.assertEqual(drv.prompts, [("question", "principal"), ("/compact", "system")])
+                logs = [str(e.get("text")) for e in events if e.get("type") == "system_log"]
+                self.assertTrue(any("coordinator respawn failed" in t for t in logs), logs)
+                ends = [e for e in events if e.get("type") == "turn_end"]
+                self.assertEqual(len(ends), 1)
+                self.assertIsNone(ends[0]["result"])
+                self.assertIn("respawn failed", ends[0]["error"])
+                self.assertTrue(host.driver is None or not host.driver.is_running)
+                self.assertFalse(host._turn_lock.locked())
+
+        # the same when the pre-compact memory flush wedged and its respawn left no driver
+        drv = _HostDriver([{"text": "answer", "usage": {}}])
+        drv.context_used = 500_000
+        host, events = self._host(drv)
+        host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=True),
+                                   current_working_at=mock.Mock(return_value=320_000),
+                                   hard_rotate_tokens=mock.Mock(return_value=0))
+
+        async def flush_wedged_and_lost_the_driver():
+            host.driver = None
+            raise _stall(wedged=True)
+
+        host._flush_memory_if_warranted = flush_wedged_and_lost_the_driver
+        with self.assertRaises(RuntimeError):
+            asyncio.run(host.send_prompt("question"))
+        ends = [e for e in events if e.get("type") == "turn_end"]
+        self.assertEqual(len(ends), 1)
+        self.assertIsNone(ends[0]["result"])
+        self.assertIn("respawn failed", ends[0]["error"])
+
     def test_a06_row2_an_escaping_compaction_error_fails_the_turn_once(self) -> None:
         """Row 2: an exception escapes _enforce_working_context_budget_unlocked(): send_prompt raises it and sends
         one turn_end with result=None and the error, never a successful turn_end first."""
@@ -3562,6 +3629,37 @@ class UIBridgeHardeningTest(DeskCase):
 
         asyncio.run(run())
 
+    def test_f01_a_lone_surrogate_token_is_refused_and_the_connection_closed(self) -> None:
+        async def run() -> None:
+            received: list = []
+            bridge = self._bridge(received)
+            writer = _BridgeWriter()
+            frame = '{"type": "auth", "token": "\\ud800' + self.TOKEN[1:] + '"}'
+            self.assertEqual(json.loads(frame)["token"][0], "\ud800")
+            await bridge._handle_client(_client_reader(frame, {"type": "quit"}), writer)
+            self.assertTrue(writer.closed)
+            self.assertEqual(writer.buf, b"")
+            self.assertIn("mismatch", bridge.rejected[-1])
+            self.assertEqual(received, [])
+            self.assertFalse(bridge.connected)
+
+        asyncio.run(run())
+
+    def test_f01_an_unexpected_auth_error_still_closes_the_connection(self) -> None:
+        from unittest import mock
+
+        async def run() -> None:
+            received: list = []
+            bridge = self._bridge(received)
+            writer = _BridgeWriter()
+            with mock.patch.object(bridge, "_authenticate", mock.AsyncMock(side_effect=ValueError("odd frame"))):
+                await bridge._handle_client(_client_reader({"type": "quit"}), writer)
+            self.assertTrue(writer.closed)
+            self.assertIn("auth failed", bridge.rejected[-1])
+            self.assertEqual(received, [])
+
+        asyncio.run(run())
+
     def test_f01_an_empty_token_is_never_accepted_by_the_server(self) -> None:
         with self.assertRaises(ValueError):
             self.ub.UIBridgeServer(self.tmp / "ui.sock", on_client_message=print, token="")
@@ -4122,6 +4220,60 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertTrue(any("取消当前轮次失败" in t and "host unreachable" in t for t in logs), logs)
         self.assertTrue(any("无法列出会话" in t and "host unreachable" in t for t in logs), logs)
         self.assertIn({"type": "sessions_list", "sessions": []}, rec["frames"])
+
+    def test_a05_forced_pi_tui_without_a_terminal_exits_non_zero(self) -> None:
+        """HANSA_ANTIGRAVITY_UI forcing pi-tui with piped stdin/stdout (plain=False) opens no plain CLI: exit 1 with a
+        message that never says 'falling back', whether or not pi-tui is installed. --plain still wins."""
+        import contextlib
+        import io
+        from unittest import mock
+
+        from hansa.acp_host import tui
+
+        opened: list = []
+
+        async def fake_plain(desk, **kw):
+            opened.append("plain")
+            return 0
+
+        def fake_textual(desk, **kw):
+            opened.append("textual")
+            return 0
+
+        def fake_pi(desk, **kw):
+            opened.append("pi-tui")
+            return 0
+
+        def launch(pref, available, *, plain=False):
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"HANSA_ANTIGRAVITY_UI": pref}), \
+                    mock.patch.object(tui.sys.stdin, "isatty", lambda: False), \
+                    mock.patch.object(tui.sys.stdout, "isatty", lambda: False), \
+                    mock.patch.object(tui, "pi_tui_available", lambda: available), \
+                    mock.patch.object(tui, "textual_available", lambda: True), \
+                    mock.patch.object(tui, "run_plain_cli", fake_plain), \
+                    mock.patch.object(tui, "run_textual_tui", fake_textual), \
+                    mock.patch.object(self.ub, "run_pi_tui", fake_pi), \
+                    contextlib.redirect_stderr(err):
+                code = tui.launch_tui(self.desk, plain=plain)
+            return code, err.getvalue()
+
+        for pref in ("pi", "pi-tui", " PI-TUI "):
+            for available in (False, True):
+                with self.subTest(pref=pref, available=available):
+                    code, message = launch(pref, available)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(opened, [])
+                    self.assertNotIn("falling back", message)
+                    self.assertIn(f"HANSA_ANTIGRAVITY_UI={pref.strip().lower()}", message)
+                    self.assertIn("allows no other frontend", message)
+                    self.assertIn("unavailable" if not available else "interactive terminal", message)
+
+        code, _ = launch("pi-tui", True, plain=True)  # an explicit --plain still opens the plain CLI
+        self.assertEqual((code, opened), (0, ["plain"]))
+        opened.clear()
+        code, _ = launch("", True)  # not forced, no terminal: the plain CLI, as before
+        self.assertEqual((code, opened), (0, ["plain"]))
 
     def test_a05_forced_pi_tui_without_its_prerequisites_exits_non_zero(self) -> None:
         """HANSA_ANTIGRAVITY_UI=pi-tui (or pi) with pi-tui not installed (old Node, no node_modules) opens nothing

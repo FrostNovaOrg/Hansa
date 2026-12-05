@@ -266,7 +266,11 @@ class UIBridgeServer:
         given = msg.get("token")
         if not isinstance(given, str) or not given:
             return "auth token missing"
-        if not hmac.compare_digest(given.encode("utf-8"), self._token):
+        try:
+            given_bytes = given.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate (from a JSON \ud800 escape) is never the token
+            return "auth token mismatch"
+        if not hmac.compare_digest(given_bytes, self._token):
             return "auth token mismatch"
         if self._closed:
             return "bridge closed"
@@ -275,7 +279,13 @@ class UIBridgeServer:
         return ""
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        why = await self._authenticate(reader, writer)
+        try:
+            why = await self._authenticate(reader, writer)
+        except asyncio.CancelledError:
+            await self._drop(writer)
+            raise
+        except Exception as exc:  # noqa: BLE001 - an unexpected error refuses the connection, never leaves it open
+            why = f"auth failed: {type(exc).__name__}"
         if why:
             self._reject(why)
             await self._drop(writer)

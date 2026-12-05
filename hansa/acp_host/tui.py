@@ -776,6 +776,19 @@ def launch_tui(
     """Launch the Antigravity coordinator TUI (`@earendil-works/pi-tui` preferred, else Textual, else plain CLI)."""
     pref = os.environ.get("HANSA_ANTIGRAVITY_UI", "").strip().lower()
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    forced_pi = pref in ("pi", "pi-tui")
+    # A05 decision order: --plain / plain first; a forced pi-tui never opens anything else (missing prerequisites
+    # or no interactive terminal end with exit 1); without a TTY the plain CLI; else pi-tui -> Textual -> plain
+    if not (plain or pref == "plain") and forced_pi:
+        if not pi_tui_available():
+            print("hansa: the pi-tui frontend is unavailable: it needs Node 22.19.0 or newer and an installed "
+                  "hansa/acp_host/pi_tui/node_modules (npm --prefix hansa/acp_host/pi_tui install); "
+                  f"HANSA_ANTIGRAVITY_UI={pref} allows no other frontend", file=sys.stderr)
+            return 1
+        if not is_tty:
+            print("hansa: the pi-tui frontend needs an interactive terminal (stdin and stdout must be a TTY); "
+                  f"HANSA_ANTIGRAVITY_UI={pref} allows no other frontend", file=sys.stderr)
+            return 1
     if plain or pref == "plain" or not is_tty:
         return asyncio.run(
             run_plain_cli(
@@ -788,12 +801,6 @@ def launch_tui(
                 continue_last=continue_last,
             )
         )
-    if pref in ("pi", "pi-tui") and not pi_tui_available():
-        # A05: forced by HANSA_ANTIGRAVITY_UI but not installed: say so and stop; no other frontend opens
-        print("hansa: the pi-tui frontend is unavailable: it needs Node 22.19.0 or newer and an installed "
-              "hansa/acp_host/pi_tui/node_modules (npm --prefix hansa/acp_host/pi_tui install); "
-              f"HANSA_ANTIGRAVITY_UI={pref} allows no other frontend", file=sys.stderr)
-        return 1
     if pref in ("", "pi", "pi-tui") and pi_tui_available():
         from .ui_bridge import PiTuiStartError, run_pi_tui
 

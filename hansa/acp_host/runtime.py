@@ -1563,6 +1563,9 @@ class AntigravityCoordinatorHost:
             flushed = await self._flush_memory_if_warranted()
         except Exception as exc:  # noqa: BLE001
             await self._emit({"type": "system_log", "text": f"hansa: pre-compact memory flush skipped ({exc})"})
+        if self.driver is None or not self.driver.is_running:
+            # A06: the flush wedged and its respawn failed: no live session to compact; the turn fails
+            raise RuntimeError("coordinator respawn failed")
 
         compact_failed = False
         try:
@@ -1571,6 +1574,11 @@ class AntigravityCoordinatorHost:
         except ACPStallTimeoutError as exc:
             compact_failed = True
             await self._emit({"type": "system_log", "text": f"hansa: proactive /compact stalled: {exc}"})
+            if self.driver is None or not self.driver.is_running:
+                # A06: _guard_wedged's respawn failed: never report the turn as a success with a dead driver
+                if exc.wedged:
+                    raise RuntimeError("coordinator respawn failed") from exc
+                raise
             if exc.wedged:
                 return  # respawned by _guard_wedged
         except Exception as exc:  # noqa: BLE001
