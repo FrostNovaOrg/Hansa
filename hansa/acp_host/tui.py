@@ -15,12 +15,14 @@ installed or `--plain` is requested.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .. import plugin
 from ..desk import Desk, read_json
@@ -299,6 +301,109 @@ async def _handle_slash_command(
 IMMEDIATE_COMMANDS = ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve", "/autoreview")
 
 
+def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | None], None],
+                       stream: Any = None) -> Callable[[], None]:
+    """A03: feed stream's lines to put() (None once at EOF) without a blocking executor thread, so the plain CLI
+    can end (/quit) while stdin stays open. Returns a function that stops reading.
+
+    Prefers the event loop's own reader on the selectable file descriptor (os.read only when it is readable);
+    where that is not possible, a daemon thread, which never holds up the interpreter's or asyncio.run's exit."""
+    stream = sys.stdin if stream is None else stream
+    stopped = False
+
+    def deliver(item: str | None) -> None:
+        if not stopped:
+            put(item)
+
+    try:
+        fd = stream.fileno()
+        # the stream's own text encoding and error handling (a Latin-1 terminal stays Latin-1), else UTF-8
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        errors = getattr(stream, "errors", None) or "replace"
+        if errors == "strict":
+            errors = "replace"  # one undecodable byte never stops the reader
+        try:
+            codecs.lookup(encoding)
+            codecs.lookup_error(errors)
+        except LookupError:
+            encoding, errors = "utf-8", "replace"
+
+        # one persistent incremental decoder: bytes are decoded first (a character split across reads, or a
+        # multi-byte encoding such as UTF-16 whose newline is not a lone 0x0A byte, is never mangled) and lines
+        # are split in the decoded text
+        decoder = codecs.getincrementaldecoder(encoding)(errors)
+        pending: list[str] = [""]
+
+        def flush_lines() -> None:
+            buf = pending[0]
+            while True:
+                nl = buf.find("\n")
+                if nl < 0:
+                    break
+                line, buf = buf[: nl + 1], buf[nl + 1:]
+                pending[0] = buf
+                deliver(line)
+            pending[0] = buf
+
+        def on_readable() -> None:
+            try:
+                chunk = os.read(fd, 65536)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                chunk = b""
+            if not chunk:
+                try:
+                    loop.remove_reader(fd)
+                except Exception:  # noqa: BLE001
+                    pass
+                pending[0] += decoder.decode(b"", final=True)
+                flush_lines()
+                if pending[0]:
+                    deliver(pending[0])
+                    pending[0] = ""
+                deliver(None)
+                return
+            pending[0] += decoder.decode(chunk)
+            flush_lines()
+
+        loop.add_reader(fd, on_readable)
+
+        def stop_selector() -> None:
+            nonlocal stopped
+            stopped = True
+            try:
+                loop.remove_reader(fd)
+            except Exception:  # noqa: BLE001
+                pass
+
+        return stop_selector
+    except (AttributeError, OSError, ValueError, NotImplementedError, RuntimeError):
+        pass
+
+    def thread_main() -> None:
+        while not stopped:
+            try:
+                raw = stream.readline()
+            except (EOFError, OSError, ValueError):
+                raw = ""
+            item = raw if raw != "" else None
+            try:
+                loop.call_soon_threadsafe(deliver, item)
+            except RuntimeError:  # the loop is closed: the CLI has ended
+                return
+            if item is None:
+                return
+
+    threading.Thread(target=thread_main, name="hansa-plain-cli-stdin", daemon=True).start()
+
+    def stop_thread() -> None:
+        nonlocal stopped
+        stopped = True
+
+    return stop_thread
+
+
 async def run_plain_cli(
     desk: Desk,
     *,
@@ -367,23 +472,8 @@ async def run_plain_cli(
     write_line("Type a prompt or /help for commands. Ctrl-D or /quit to exit.")
 
     line_queue: asyncio.Queue[str | None] = asyncio.Queue()
-    stop_reading = False
-
-    def _read_stdin_line() -> str | None:
-        try:
-            raw = sys.stdin.readline()
-            return raw if raw != "" else None
-        except EOFError:
-            return None
-
-    async def _stdin_reader() -> None:
-        while not stop_reading:
-            raw = await loop.run_in_executor(None, _read_stdin_line)
-            await line_queue.put(raw)
-            if raw is None:
-                return
-
-    reader_task = asyncio.create_task(_stdin_reader())
+    # A03: no executor thread blocked in readline(): /quit ends the CLI at once even while stdin stays open
+    stop_reading = start_stdin_reader(loop, line_queue.put_nowait)
     active_turn: asyncio.Task[None] | None = None
     queued_prompts: list[str] = []
     eof_seen = False
@@ -486,15 +576,13 @@ async def run_plain_cli(
                 else:
                     active_turn = asyncio.create_task(_run_turn(text))
     finally:
-        stop_reading = True
+        stop_reading()
         if active_turn is not None and not active_turn.done():
             active_turn.cancel()
             try:
                 await active_turn
             except BaseException:
                 pass
-        if not reader_task.done():
-            reader_task.cancel()
         await host.close()
     return 0
 

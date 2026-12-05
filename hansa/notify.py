@@ -1653,13 +1653,19 @@ def start(desk: Desk, sess: dict, sock: str, name: str = "", wait: bool = True, 
     return "unknown"
 
 
-def socket_path(pid: int) -> str:
-    """A short inbox path for a session hansa starts, in a folder only this account can open."""
+SOCKET_PATH_MAX_BYTES = 100  # a socket's whole path, in UTF-8 bytes: strictly under macOS's 104-byte sun_path
+
+
+def private_socket_dir(max_filename_bytes: int = 20) -> str:
+    """A short folder only this account can open, for sockets: hansa-<uid> in XDG_RUNTIME_DIR, else TMPDIR, else
+    /tmp. Each is taken only when it is a real directory (lstat: never a symlink) owned by this account and,
+    after any fix, mode 0700, and when a socket name of max_filename_bytes (UTF-8 bytes) in it keeps the whole
+    path within SOCKET_PATH_MAX_BYTES. RuntimeError when none is."""
     for base in (os.environ.get("XDG_RUNTIME_DIR"), os.environ.get("TMPDIR"), "/tmp"):
         if not base or not os.path.isabs(base):
             continue
         d = os.path.join(base.rstrip("/"), f"hansa-{os.getuid()}")
-        if len(d) > 80:  # a socket's path stays under 104 bytes on macOS
+        if len(d.encode("utf-8")) + 1 + max(0, int(max_filename_bytes)) > SOCKET_PATH_MAX_BYTES:
             continue
         try:
             os.mkdir(d, 0o700)
@@ -1667,20 +1673,34 @@ def socket_path(pid: int) -> str:
             pass
         except OSError:
             continue
-        st = os.lstat(d)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-            continue
-        if stat.S_IMODE(st.st_mode) & 0o077:
-            os.chmod(d, 0o700)
-        os.utime(d)  # in use again: run.sweep_tmp removes only an empty one left alone for an hour
-        path = os.path.join(d, f"c{pid}.sock")
         try:
-            if stat.S_ISSOCK(os.lstat(path).st_mode):  # left by an earlier process with this pid
-                os.unlink(path)
-        except FileNotFoundError:
-            pass
-        return path
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                continue
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                os.chmod(d, 0o700)
+                st = os.lstat(d)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                    continue
+            os.utime(d)  # in use again: run.sweep_tmp removes only an empty one left alone for an hour
+        except OSError:
+            continue
+        return d
     raise RuntimeError("there is no short folder only this account can open for the session's inbox")
+
+
+def socket_path(pid: int) -> str:
+    """A short inbox path for a session hansa starts, in a folder only this account can open."""
+    name = f"c{pid}.sock"
+    # the folder is chosen for this name's real byte length (not a fixed reserve), so a long TMPDIR still fits
+    d = private_socket_dir(max_filename_bytes=len(name.encode("utf-8")))
+    path = os.path.join(d, name)
+    try:
+        if stat.S_ISSOCK(os.lstat(path).st_mode):  # left by an earlier process with this pid
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    return path
 
 
 def remove_inbox(sock: str) -> None:

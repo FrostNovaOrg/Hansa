@@ -2656,6 +2656,12 @@ def cmd_coordinator(a):
     # a run that ends by itself (-p ...): neither refused beside a running session nor recorded as the session's start
     talk = up.interactive(rest)
     theirs = account.desk_account(desk.root)
+    ag_opts = None
+    if not theirs and up.desk_coordinator_kind(desk) == "antigravity":
+        # A08: the Antigravity words are checked (and --help / --version answered) before coordinator_desk
+        # prepares anything, so a refused word leaves a new desk exactly as it was (no coordinator.json)
+        ag_opts = _antigravity_preflight(desk, rest)
+        talk = not ag_opts["print"]
     if theirs:
         # root on the account's desk: the account may have put links where hansa expects files, so root
         # neither reads nor writes there. The account's hansa does the desk's part and says how to start
@@ -2673,25 +2679,12 @@ def cmd_coordinator(a):
             print(line, file=sys.stderr)  # each starts with hansa's name
     # Route 2A: Antigravity ACP coordinator (TUI-first Python ACP Host + Auto-Approval + Helper Broker)
     if plan.get("coordinator_kind") == "antigravity":
-        coord_antigravity.assert_not_cross_account_root(desk)
-        opts = _parse_antigravity_coordinator_args(rest)
-        if opts["help"]:
-            print(ANTIGRAVITY_COORDINATOR_HELP)
-            raise SystemExit(0)
-        if opts["version"]:
-            print(f"hansa {build()} (antigravity ACP coordinator)")
-            raise SystemExit(0)
+        opts = ag_opts if ag_opts is not None else _antigravity_preflight(desk, rest)
 
         import asyncio
-        from .acp_host import acp_available
         from .acp_host.runtime import run_one_off
         from .acp_host.tui import launch_tui
 
-        if not acp_available():
-            raise SystemExit(
-                "hansa: Antigravity coordinator requires the `agent-client-protocol` Python package "
-                "(create a Python 3.10-3.15 .venv and run: .venv/bin/pip install -r requirements-antigravity.txt)"
-            )
         plain = bool(opts["plain"])
         eff_model = opts["model"] or str(plan.get("model") or "")
         eff_effort = opts["effort"] or str(plan.get("effort") or "")
@@ -2968,8 +2961,51 @@ def _antigravity_desk(desk_arg) -> bool:
         return False
 
 
+def _ag_option_like(word: str) -> bool:
+    """Whether a word before `--` reads as an option: it starts with "-", is longer than that and is not `--`
+    itself, and what follows its leading "-" or "--" is not whitespace (-x, --plian, --_plain, --模型, ---).
+    A lone "-" and "- bullet text" are prompt words."""
+    if not isinstance(word, str) or len(word) < 2 or word == "--" or not word.startswith("-"):
+        return False
+    rest = word[2:] if word.startswith("--") else word[1:]
+    return bool(rest) and not rest[0].isspace()
+
+
+def _ag_option_value(rest: list[str], i: int, flag: str) -> str:
+    """The value after --model / --effort at rest[i]: refused when missing, empty or another option."""
+    value = rest[i + 1] if i + 1 < len(rest) else None
+    if value is None or not value.strip() or value == "--" or _ag_option_like(value):
+        shown = f" (got {value!r})" if value else ""
+        raise SystemExit(f"hansa: {flag} needs a value{shown}; e.g. {flag} "
+                         f"{'gemini-4-neon' if flag == '--model' else 'high'}")
+    return value
+
+
+def _antigravity_preflight(desk: Desk, rest: list[str]) -> dict:
+    """The Antigravity coordinator's checks that change nothing: its words (a refused one ends here), --help and
+    --version, root on another account's desk, and the ACP package. The parsed words, when it may start."""
+    opts = _parse_antigravity_coordinator_args(rest)
+    if opts["help"]:
+        print(ANTIGRAVITY_COORDINATOR_HELP)
+        raise SystemExit(0)
+    if opts["version"]:
+        print(f"hansa {build()} (antigravity ACP coordinator)")
+        raise SystemExit(0)
+    coord_antigravity.assert_not_cross_account_root(desk)
+    from .acp_host import acp_available
+    if not acp_available():
+        raise SystemExit(
+            "hansa: Antigravity coordinator requires the `agent-client-protocol` Python package "
+            "(create a Python 3.10-3.15 .venv and run: .venv/bin/pip install -r requirements-antigravity.txt)"
+        )
+    return opts
+
+
 def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
-    """Parse Antigravity coordinator CLI flags cleanly without conflating option values or prompts."""
+    """Parse Antigravity coordinator CLI flags cleanly without conflating option values or prompts.
+
+    --model / --effort need a real value (not missing, empty or another option); an unknown option before
+    `--` is refused (a typo such as --plian never becomes prompt text); after `--` every word is the prompt."""
     out = {"plain": False, "print": False, "help": False, "version": False, "model": "", "effort": "", "prompt": "",
            "resume": "", "continue_last": False}
     prompt_parts: list[str] = []
@@ -3007,23 +3043,25 @@ def _parse_antigravity_coordinator_args(rest: list[str]) -> dict:
             out["resume"] = value
         elif tok in ("-p", "--print"):
             out["print"] = True
-            if i + 1 < len(rest) and rest[i + 1] not in (
-                "--plain", "--model", "--effort", "-h", "--help", "-v", "--version", "--",
-                "-c", "--continue", "-r", "--resume",
-            ) and not rest[i + 1].startswith(("--model=", "--effort=", "--resume=")):
+            # the prompt may follow -p, even one starting with "- "; an option (or `--`) never is the prompt
+            if i + 1 < len(rest) and rest[i + 1] != "--" and not _ag_option_like(rest[i + 1]):
                 prompt_parts.append(rest[i + 1])
                 i += 1
-        elif tok == "--model" and i + 1 < len(rest):
-            out["model"] = rest[i + 1]
+        elif tok in ("--model", "--effort"):
+            out[tok[2:]] = _ag_option_value(rest, i, tok)
             i += 1
-        elif tok.startswith("--model="):
-            out["model"] = tok.partition("=")[2]
-        elif tok == "--effort" and i + 1 < len(rest):
-            out["effort"] = rest[i + 1]
-            i += 1
-        elif tok.startswith("--effort="):
-            out["effort"] = tok.partition("=")[2]
-        elif not tok.startswith("-"):
+        elif tok.startswith(("--model=", "--effort=")):
+            flag, _, value = tok.partition("=")
+            if not value.strip():
+                raise SystemExit(f"hansa: {flag} needs a value (got an empty one)")
+            if _ag_option_like(value):
+                raise SystemExit(f"hansa: {flag} needs a value (got {value!r}, an option)")
+            out[flag[2:]] = value
+        elif _ag_option_like(tok):
+            raise SystemExit(
+                f"hansa: unknown option {tok!r} for the Antigravity coordinator; see hansa coordinator --help "
+                "(to send words starting with - as the prompt, put them after --)")
+        else:
             prompt_parts.append(tok)
         i += 1
     out["prompt"] = " ".join(prompt_parts)
@@ -3037,6 +3075,9 @@ def _clear_daily(rest: list) -> tuple:
     out, clear, i = [], None, 0
     while i < len(rest):
         x = rest[i]
+        if x == "--":  # what follows `--` is the prompt's (or claude's), never hansa's option
+            out.extend(rest[i:])
+            break
         if x == "--clear-daily" or x.startswith("--clear-daily="):
             if "=" in x:
                 clear = x.partition("=")[2]

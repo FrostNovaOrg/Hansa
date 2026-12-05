@@ -870,6 +870,7 @@ class AntigravityResumeTest(DeskCase):
 
         from hansa import up
 
+        AntigravityResumeFixesTest._configure_ag(self)  # the desk runs an Antigravity coordinator
         self._write_desk_sessions((SID_OLD, 100.0))
         self.assertEqual(up.record_coordinator(self.desk, "", ["--plain", "--resume", SID_OLD],
                                                coordinator_kind="antigravity"), "")
@@ -899,6 +900,7 @@ class AntigravityResumeTest(DeskCase):
     def test_up_records_and_restarts_the_antigravity_conversation(self) -> None:
         from hansa import up
 
+        AntigravityResumeFixesTest._configure_ag(self)  # the desk runs an Antigravity coordinator
         # no session yet: no conversation, a new one on restart
         self.assertEqual(up.record_coordinator(self.desk, "04-09", ["--plain", "--continue"],
                                                coordinator_kind="antigravity"), "")
@@ -934,9 +936,13 @@ class AntigravityResumeTest(DeskCase):
         tr.unlink()
         self.assertEqual(up.restart_plan(self.desk, rec)["conversation"]["how"], "new")
         self.assertNotIn("--resume", up.restart_plan(self.desk, rec)["cmd"])
-        # an older Claude-kind record keeps its own behaviour
-        self.assertEqual(up.restart_plan(self.desk, {**rec, "coordinator_kind": "x", "conversation": None})["cmd"][-1],
-                         "--plain")
+        # A09: a Claude-kind record on a desk that now runs Antigravity: a fresh start, none of its words or
+        # conversation (they belong to the other kind of coordinator)
+        switched = up.restart_plan(self.desk, {**rec, "coordinator_kind": "x", "conversation": None})
+        self.assertNotIn("--plain", switched["cmd"])
+        self.assertEqual(switched["cmd"][-3:], ["coordinator", "--clear-daily", "04-09"])
+        self.assertEqual((switched["coordinator_kind"], switched["words"], switched["conversation"]["how"]),
+                         ("antigravity", [], "new"))
 
     # ------------------------------------------------------------------ cli.py
 
@@ -1267,6 +1273,7 @@ class AntigravityResumeFixesTest(DeskCase):
         self.assertNotEqual((up.read_coordinator(self.desk).get("conversation") or {}).get("id"), SID_OLD)
 
         # an Antigravity record from before conversations were recorded: --continue
+        self._configure_ag()  # the desk runs an Antigravity coordinator now
         self.assertEqual(up.record_coordinator(self.desk, "", ["--plain"], coordinator_kind="antigravity"), "")
         legacy = {k: v for k, v in up.read_coordinator(self.desk).items() if k != "conversation"}
         plan = up.restart_plan(self.desk, legacy)
@@ -1296,6 +1303,138 @@ class AntigravityResumeFixesTest(DeskCase):
                                 "antigravity_path": str(ag_bin), "antigravity_home": str(self.tmp / "ag-home")}
         s["coordinator"] = {"provider": "ag", "model": "gemini-4-neon", "effort": "high"}
         self.assertEqual(self.desk.save_settings(s), [])
+
+    def _coordinator_up(self):
+        """hansa up's coordinator part with tmux mocked: what it said, the tmux calls, its answer."""
+        import contextlib
+        import io
+        import subprocess
+
+        from hansa import notify, up
+
+        replies = iter([subprocess.CompletedProcess([], 1, "", ""), subprocess.CompletedProcess([], 0, "%5\n", ""),
+                        subprocess.CompletedProcess([], 0, "0\n", "")])
+        with mock.patch.object(up, "program", return_value="/tools/tmux"), \
+                mock.patch.object(up, "COORDINATOR_WAIT", 0), \
+                mock.patch.object(notify, "names", return_value=[]), \
+                mock.patch.object(up.subprocess, "run", side_effect=lambda *a, **kw: next(replies)) as ran, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            ok = up.coordinator_up(self.desk)
+        return out.getvalue(), ran.call_args_list, ok
+
+    def test_up_first_start_on_a_new_antigravity_desk_says_so(self) -> None:
+        from hansa import up
+
+        self.assertTrue(up.new_desk(self.desk))
+        said, calls, ok = self._coordinator_up()  # a Claude Code desk: the trust question
+        self.assertTrue(ok)
+        self.assertIn("starting hansa coordinator in the desk", said)
+        self.assertIn("trust", said)
+        self._configure_ag()
+        said, calls, ok = self._coordinator_up()
+        self.assertTrue(ok)
+        self.assertIn("No recorded coordinator start, and a new desk; starting Antigravity ACP coordinator", said)
+        self.assertNotIn("trust", said)
+        self.assertEqual(up.restart_plan(self.desk, {})["coordinator_kind"], "antigravity")
+
+    def test_a08_a_refused_word_or_help_leaves_a_new_antigravity_desk_untouched(self) -> None:
+        """A08: hansa coordinator on a fresh Antigravity desk checks its words (and answers --help / --version, and
+        refuses without the ACP package) before preparing the desk: nothing is written, the desk stays new, and
+        hansa up's first start still says so."""
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        from hansa import acp_host, cli, up
+
+        self._configure_ag()
+        self.assertTrue(up.new_desk(self.desk))
+        before = sorted(str(p.relative_to(self.desk.root)) for p in self.desk.root.rglob("*"))
+        cases = [(["--plian"], "unknown option"), (["--effort", "--plain"], "needs a value"),
+                 (["--model"], "needs a value"), (["--help"], None), (["--version"], None),
+                 (["--plain"], "agent-client-protocol")]
+        for words, said in cases:
+            with self.subTest(words=words):
+                out = io.StringIO()
+                with mock.patch.object(acp_host, "acp_available", return_value=False), \
+                        mock.patch.object(cli, "coordinator_desk", wraps=cli.coordinator_desk) as prepared, \
+                        contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as caught:
+                    cli.cmd_coordinator(SimpleNamespace(desk=str(self.desk.root), rest=list(words)))
+                prepared.assert_not_called()
+                if said is None:
+                    self.assertEqual(caught.exception.code, 0)
+                    self.assertTrue(out.getvalue().strip())
+                else:
+                    self.assertIn(said, str(caught.exception.code))
+                self.assertTrue(up.new_desk(self.desk))
+                self.assertEqual(up.read_coordinator(self.desk), {})
+                self.assertEqual(sorted(str(p.relative_to(self.desk.root)) for p in self.desk.root.rglob("*")), before)
+        said, _, ok = self._coordinator_up()
+        self.assertTrue(ok)
+        self.assertIn("No recorded coordinator start, and a new desk; starting Antigravity ACP coordinator", said)
+
+    def test_a08_preflight_order_and_one_off_talk(self) -> None:
+        """The cross-account-root check runs before the desk is prepared (coordinator_desk), and a one-off
+        (--print / -p) prepares it with talk=False while an interactive start passes talk=True."""
+        from types import SimpleNamespace
+
+        from hansa import acp_host, cli, up
+
+        self._configure_ag()
+        order: list = []
+
+        def refuse(desk):
+            order.append("root-check")
+            raise SystemExit("hansa: refuses to run as root on alice's desk")
+
+        with mock.patch.object(acp_host, "acp_available", return_value=True), \
+                mock.patch.object(cli.coord_antigravity, "assert_not_cross_account_root", side_effect=refuse), \
+                mock.patch.object(cli, "coordinator_desk",
+                                  side_effect=lambda *a, **kw: order.append("coordinator_desk")) as prepared:
+            with self.assertRaises(SystemExit) as caught:
+                cli.cmd_coordinator(SimpleNamespace(desk=str(self.desk.root), rest=["--plain"]))
+        self.assertIn("root on alice", str(caught.exception.code))
+        self.assertEqual(order, ["root-check"])
+        prepared.assert_not_called()
+        self.assertTrue(up.new_desk(self.desk))
+
+        talks: list = []
+
+        def record_talk(desk, by, talk=True):
+            talks.append(talk)
+            raise SystemExit("stop after coordinator_desk")
+
+        for words, want in ((["-p", "hello"], False), (["--print", "hello"], False), (["--plain"], True),
+                            (["--plain", "--", "-p"], True)):
+            with self.subTest(words=words):
+                with mock.patch.object(acp_host, "acp_available", return_value=True), \
+                        mock.patch.object(cli, "coordinator_desk", side_effect=record_talk), \
+                        self.assertRaises(SystemExit):
+                    cli.cmd_coordinator(SimpleNamespace(desk=str(self.desk.root), rest=list(words)))
+                self.assertEqual(talks[-1], want)
+                # the Antigravity parser's own --print decides, even where claude's word test would say otherwise
+                with mock.patch.object(acp_host, "acp_available", return_value=True), \
+                        mock.patch.object(cli, "coordinator_desk", side_effect=record_talk), \
+                        mock.patch.object(cli.up, "interactive", return_value=not want), \
+                        self.assertRaises(SystemExit):
+                    cli.cmd_coordinator(SimpleNamespace(desk=str(self.desk.root), rest=list(words)))
+                self.assertEqual(talks[-1], want)
+
+    def test_up_replays_the_saved_antigravity_ui_choice(self) -> None:
+        from hansa import up
+
+        self._configure_ag()
+        with mock.patch.dict(os.environ, {"HANSA_ANTIGRAVITY_UI": "pi"}):
+            self.assertEqual(up.record_coordinator(self.desk, "", ["--plain"], coordinator_kind="antigravity"), "")
+        rec = up.read_coordinator(self.desk)
+        self.assertEqual(rec["env"].get("HANSA_ANTIGRAVITY_UI"), "pi")
+        self.assertEqual(up.clean_env(self.desk, rec["env"]).get("HANSA_ANTIGRAVITY_UI"), "pi")
+        with mock.patch.object(up, "still_runs", return_value=None):
+            said, calls, ok = self._coordinator_up()
+        self.assertTrue(ok, said)
+        create = next(c for c in calls if "new-session" in c.args[0] or "new-window" in c.args[0])
+        self.assertEqual(create.kwargs["env"].get("HANSA_ANTIGRAVITY_UI"), "pi")
+        self.assertIn("HANSA_ANTIGRAVITY_UI=pi", create.args[0][-1])
 
     def test_public_coordinator_help_on_an_antigravity_desk(self) -> None:
         import subprocess

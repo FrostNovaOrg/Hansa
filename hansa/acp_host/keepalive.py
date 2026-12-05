@@ -267,7 +267,7 @@ class CacheKeepaliveManager:
             )
         elif reason == "cache_misses":
             self._on_log(
-                f"cache-keepalive: 连续 {self.consecutive_misses} 次保活未命中缓存（cachedReadTokens=0），"
+                f"cache-keepalive: 连续 {self.consecutive_misses} 次保活未命中缓存（该轮读到的缓存 token 为 0），"
                 "已自动暂停以避免无效消耗（下次对话自动重置）。"
             )
         elif reason == "errors":

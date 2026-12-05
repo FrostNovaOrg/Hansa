@@ -131,8 +131,11 @@ class HelperBrokerTest(DeskCase):
                 policy=DEFAULT_POLICY,
                 coordinator_model="gemini-4-neon",
                 warm_pool=True,
+                provider_name="ag",
             )
-            srv.register("helper_call", lambda req: broker.run_helper(**(req.get("arguments") or {})))
+            helper_token = "per-launch-helper-token"
+            srv.register("helper_call", lambda req: broker.run_helper(**(req.get("arguments") or {})),
+                         token=helper_token)
             await srv.start()
             await broker.warm_up()
             try:
@@ -142,7 +145,8 @@ class HelperBrokerTest(DeskCase):
                 self.assertIn("outside", bad["error"])
 
                 # Call via helper_mcp.py stdio subprocess -> Unix RPC -> warm standby HelperBroker
-                env = {**os.environ, "HANSA_HOOK_RPC_SOCKET": str(sock)}
+                env = {k: v for k, v in os.environ.items() if k != "HANSA_HELPER_RPC_TOKEN"}
+                env["HANSA_HOOK_RPC_SOCKET"] = str(sock)
                 rpc_req = json.dumps({
                     "jsonrpc": "2.0",
                     "id": 7,
@@ -159,18 +163,34 @@ class HelperBrokerTest(DeskCase):
                     },
                 }) + "\n"
                 loop = asyncio.get_running_loop()
-                proc = await loop.run_in_executor(
-                    None,
-                    lambda: subprocess.run(
+
+                def call_mcp(call_env):
+                    return subprocess.run(
                         [sys.executable, str(REPO_ROOT / "hansa" / "acp_host" / "helper_mcp.py")],
                         input=rpc_req,
                         text=True,
                         capture_output=True,
-                        env=env,
+                        env=call_env,
                         timeout=15,
                         check=True,
-                    ),
-                )
+                    )
+
+                # F-02: without the per-launch token the MCP proxy refuses (no helper run, no usage row)
+                proc = await loop.run_in_executor(None, lambda: call_mcp(env))
+                resp = json.loads(proc.stdout.strip())
+                self.assertTrue(resp["result"]["isError"])
+                self.assertIn("HANSA_HELPER_RPC_TOKEN", resp["result"]["content"][0]["text"])
+                # a wrong token reaches the socket and is rejected there
+                proc = await loop.run_in_executor(
+                    None, lambda: call_mcp({**env, "HANSA_HELPER_RPC_TOKEN": "wrong"}))
+                resp = json.loads(proc.stdout.strip())
+                self.assertTrue(resp["result"]["isError"])
+                self.assertIn("unauthorized", resp["result"]["content"][0]["text"])
+                usage_path = self.desk.state_dir / helper_broker.HELPER_USAGE_FILE
+                self.assertFalse(usage_path.exists())
+
+                proc = await loop.run_in_executor(
+                    None, lambda: call_mcp({**env, "HANSA_HELPER_RPC_TOKEN": helper_token}))
                 resp = json.loads(proc.stdout.strip())
                 self.assertFalse(resp["result"]["isError"])
                 text = resp["result"]["content"][0]["text"]
@@ -179,10 +199,10 @@ class HelperBrokerTest(DeskCase):
                 self.assertIn("THOUGHT=low", text)
 
                 # Verify helper usage logged for hansa cost attribution
-                usage_path = self.desk.state_dir / helper_broker.HELPER_USAGE_FILE
                 self.assertTrue(usage_path.is_file())
                 rec = json.loads(usage_path.read_text(encoding="utf-8").splitlines()[-1])
                 self.assertEqual(rec["seat"], "helper:scout")
+                self.assertEqual(rec["provider"], "ag")  # A10
                 self.assertEqual(rec["usage"]["in"], 500)
                 self.assertEqual(rec["usage"]["out"], 50)
             finally:

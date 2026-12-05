@@ -10,7 +10,13 @@ Replaces native Antigravity subagents for Hansa's three roles (`scout`, `reviewe
   `AutoApprovalService` (`scout`/`reviewer` hard read-only via `helper_bash.py`; `operator`
   governed by the 3-tier classifier; its ACP permission prompts resolve autonomously through the
   host's AutoApprovalService handler, never an interactive TUI prompt).
-- Records per-run token usage to `<desk>/.hansa/helper-usage.jsonl` for exact `hansa cost` attribution.
+- Records per-run token usage (with provider and model) to `<desk>/.hansa/helper-usage.jsonl` for exact
+  `hansa cost` attribution.
+- Seeds a helper's principal requests only from the coordinator's genuine principal requests; the
+  coordinator's own brief is model-authored delegation context (`delegation_untrusted`), never authorization.
+- Opens every helper session in the desk (cwd = desk root, lane repos as additional directories) so the
+  desk's workspace hooks always load; a requested work folder is passed in the prompt.
+- Bounds each run by a hard wall-clock deadline (`helpers.max_wall_sec`) and cancels it cleanly when hit.
 """
 from __future__ import annotations
 
@@ -38,6 +44,11 @@ from .session_driver import (
 AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents"
 FRONTMATTER_RE = re.compile(r"^---\s*\n([\s\S]*?)\n---\s*\n?", re.MULTILINE)
 HELPER_USAGE_FILE = "helper-usage.jsonl"
+# Hard wall-clock limit of one helper run (seconds), kept under helper_mcp.RPC_TIMEOUT_SEC (600s) so the
+# coordinator always gets the broker's answer, not a socket timeout.
+DEFAULT_HELPER_MAX_WALL_SEC = 540.0
+MAX_DELEGATION_CHARS = 8_000
+DELEGATION_ORIGIN = "coordinator_delegation"  # a helper turn's origin: model-authored, not the principal's
 
 
 @dataclass
@@ -48,6 +59,9 @@ class HelperSessionContext:
     cwd: Path
     transcript: TranscriptBuffer
     started_at: float = field(default_factory=time.time)
+    # a warm standby claimed for this run: its process was started with HANSA_HELPER_RUN_ID=standby, so its hook
+    # calls carry that run id (with this run's own session id)
+    from_standby: bool = False
 
 
 def load_helper_definition(role: str) -> tuple[dict[str, str], str]:
@@ -114,6 +128,33 @@ def resolve_helper_spec(
     return model, thought, max_turns, role_banner + body
 
 
+STANDBY_RUN_ID = "standby"  # the role and run id a warm standby process is started with
+
+
+class HelperDeadlineExceeded(Exception):
+    """A helper run used up its wall-clock budget (RT-8)."""
+
+
+async def _within(aw: Awaitable[Any], deadline: float) -> Any:
+    """Await aw with what is left of the run's monotonic deadline; HelperDeadlineExceeded once it is spent.
+
+    A TimeoutError raised by aw itself (a stall, an inner ACP timeout) propagates as it is."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        close = getattr(aw, "close", None)
+        if close is not None:
+            close()
+        raise HelperDeadlineExceeded
+    try:
+        return await asyncio.wait_for(aw, timeout=remaining)
+    except ACPStallTimeoutError:
+        raise
+    except asyncio.TimeoutError:
+        if time.monotonic() >= deadline - 0.005:
+            raise HelperDeadlineExceeded from None
+        raise
+
+
 class HelperBroker:
     """Manages warm standby `agy acp --process-per-session` helpers and active helper runs."""
 
@@ -131,6 +172,7 @@ class HelperBroker:
         on_permission: PermissionHandler | None = None,
         on_active_count: Callable[[int], None] | None = None,
         warm_pool: bool = True,
+        provider_name: str = "",
     ) -> None:
         self.desk = desk
         self.command_factory = command_factory
@@ -143,6 +185,7 @@ class HelperBroker:
         self._on_permission = on_permission
         self._on_active_count = on_active_count
         self.warm_pool = warm_pool
+        self.provider_name = provider_name
 
         self.active_runs: dict[str, HelperSessionContext] = {}  # keyed by session_id
         self._by_run_id: dict[str, HelperSessionContext] = {}
@@ -153,14 +196,37 @@ class HelperBroker:
         self._closed = False
 
     def lookup_session(self, session_id: str, run_id: str = "") -> HelperSessionContext | None:
-        if session_id and session_id in self.active_runs:
-            return self.active_runs[session_id]
-        if run_id and run_id in self._by_run_id:
-            return self._by_run_id[run_id]
+        """The helper run a tool call belongs to, placed only by its exact ACP session id (registered before any
+        prompt). A run id never places a call on its own:
+        (a) an empty session id, or one no active run has, is unknown: None (the host gives the restricted role),
+            even while a run with that run id is active;
+        (b) an active run and no run id: that run;
+        (c) an active run and its own run id: that run;
+        (d) an active run claimed from the warm standby and the run id "standby" (the id its process started
+            with): that run;
+        (e) an active run and any other run id ("standby" too, for a run that was spawned for itself): None."""
+        if not session_id:
+            return None
+        ctx = self.active_runs.get(session_id)
+        if ctx is None:
+            return None
+        if not run_id or run_id == ctx.run_id:
+            return ctx
+        if ctx.from_standby and run_id == STANDBY_RUN_ID:
+            return ctx
         return None
+
+    def _max_wall_sec(self) -> float:
+        helpers_cfg = self.policy.get("helpers") if isinstance(self.policy.get("helpers"), dict) else {}
+        try:
+            val = float(helpers_cfg.get("max_wall_sec") or DEFAULT_HELPER_MAX_WALL_SEC)
+        except (TypeError, ValueError):
+            val = DEFAULT_HELPER_MAX_WALL_SEC
+        return max(0.1, min(val, DEFAULT_HELPER_MAX_WALL_SEC)) if val > 0 else DEFAULT_HELPER_MAX_WALL_SEC
 
     def _helper_env(self, role: str, run_id: str) -> dict[str, str]:
         env = dict(self.base_env)
+        env.pop("HANSA_HELPER_RPC_TOKEN", None)  # helpers never get the helper RPC token
         env["PROJECT_MEMORY_MODE"] = "readonly"
         env["HANSA_HELPER_ROLE"] = role
         env["HANSA_HELPER_RUN_ID"] = run_id
@@ -217,7 +283,8 @@ class HelperBroker:
             if self._standby is not None and self._standby.is_running:
                 return
             try:
-                drv = await self._spawn_driver("standby", "standby", self.desk.root)
+                # a standby's own hook calls (if any) resolve to the restricted role: "standby" is no helper role
+                drv = await self._spawn_driver(STANDBY_RUN_ID, STANDBY_RUN_ID, self.desk.root)
                 if self._closed:
                     await drv.close()
                 else:
@@ -271,6 +338,7 @@ class HelperBroker:
                 "seat": f"helper:{role}",
                 "role": role,
                 "session_id": session_id,
+                "provider": self.provider_name,
                 "model": model,
                 "thought_level": thought_level,
                 "turns": turns,
@@ -327,38 +395,56 @@ class HelperBroker:
         run_id = uuid.uuid4().hex[:12]
         started = time.time()
         drv: ACPProcessDriver | None = None
-
-        # Use warm standby only when cwd matches desk_root (standby already initialized)
-        # Note: hook_shim reads sessionId -> HelperBroker.lookup_session(session_id) for exact role!
-        if self.warm_pool:
-            async with self._standby_lock:
-                if self._standby is not None and self._standby.is_running:
-                    drv = self._standby
-                    self._standby = None
-                    drv.role = f"helper:{norm_role}"
-                    drv._on_permission = self._wrap_permission(norm_role)
-
-        if drv is None:
-            drv = await self._spawn_driver(norm_role, run_id, run_cwd)
-
-        self._active_drivers[run_id] = drv
+        # RT-8: one monotonic deadline for the whole run: standby acquisition, spawn, session/new and the prompt
+        max_wall = self._max_wall_sec()
+        deadline = time.monotonic() + max_wall
         ctx: HelperSessionContext | None = None
+        timed_out = False
+        from_standby = False
         try:
-            extra_dirs = [str(r) for r in self.authorized_repos if str(r) != str(run_cwd)]
-            await drv.new_session(
-                cwd=run_cwd,
-                additional_directories=extra_dirs or None,
-                mcp_servers=[],  # Helpers never receive hansa_helper (no recursive spawning)
-                system_prompt_append=sys_append,
-                model=res_model,
-                thought_level=res_thought,
-                lock_mode="default",
+            # Use the warm standby when one runs (it was started in the desk, as every helper session is)
+            # Note: hook_shim reads sessionId -> HelperBroker.lookup_session(session_id) for exact role!
+            if self.warm_pool:
+                await _within(self._standby_lock.acquire(), deadline)
+                try:
+                    if self._standby is not None and self._standby.is_running:
+                        drv = self._standby
+                        self._standby = None
+                        from_standby = True
+                        drv.role = f"helper:{norm_role}"
+                        drv._on_permission = self._wrap_permission(norm_role)
+                finally:
+                    self._standby_lock.release()
+
+            if drv is None:
+                # spawned in the desk so its workspace hooks load; run_cwd travels in the prompt
+                drv = await _within(self._spawn_driver(norm_role, run_id, self.desk.root), deadline)
+
+            self._active_drivers[run_id] = drv
+            # F-19: always the desk as cwd (its .agents hooks and rules load reliably), every authorized lane
+            # repo as an additional directory; a requested work folder is named in the prompt instead.
+            extra_dirs = [str(r) for r in self.authorized_repos if str(r) != str(self.desk.root)]
+            await _within(
+                drv.new_session(
+                    cwd=self.desk.root,
+                    additional_directories=extra_dirs or None,
+                    mcp_servers=[],  # Helpers never receive hansa_helper (no recursive spawning)
+                    system_prompt_append=sys_append,
+                    model=res_model,
+                    thought_level=res_thought,
+                    lock_mode="default",
+                ),
+                deadline,
             )
-            # Seed helper transcript with coordinator's verified principal requests + this brief
+            # F-08: principal requests come only from the coordinator's genuine principal requests; the
+            # coordinator's brief is model-authored delegation context, kept apart and never authorization.
             for req_text in (parent_requests or [])[-4:]:
                 drv.transcript.record_principal_request(req_text)
-            drv.transcript.record_principal_request(f"[Coordinator -> {norm_role}] {prompt.strip()}")
+            drv.transcript.delegation_untrusted = [
+                f"[Coordinator -> {norm_role}] {prompt.strip()}"[:MAX_DELEGATION_CHARS]
+            ]
 
+            # F-13: the session is registered (exact role) before any prompt can make a tool call
             ctx = HelperSessionContext(
                 run_id=run_id,
                 role=norm_role,
@@ -366,21 +452,30 @@ class HelperBroker:
                 cwd=run_cwd,
                 transcript=drv.transcript,
                 started_at=started,
+                from_standby=from_standby,
             )
             self.active_runs[drv.session_id] = ctx
             self._by_run_id[run_id] = ctx
             if self._on_active_count is not None:
                 self._on_active_count(len(self.active_runs))
 
+            prompt_text = prompt.strip()
+            if run_cwd != self.desk.root:
+                prompt_text = f"[hansa_helper: work in {run_cwd}]\n\n{prompt_text}"
             wd = self.policy.get("watchdog") if isinstance(self.policy.get("watchdog"), dict) else {}
-            result = await drv.prompt(
-                prompt.strip(),
-                origin="principal",
-                max_tool_calls=res_max_turns,
-                stall_warn_sec=float(wd.get("stall_warn_sec", 90) or 0),
-                stall_repeat_sec=float(wd.get("stall_repeat_sec", 30) or 30),
-                stall_abort_sec=float(wd.get("helper_stall_abort_sec", 150) or 0),
-                inspect_transcript_errors=bool(wd.get("inspect_transcript_errors", True)),
+            # on expiry the prompt is cancelled (the driver sends session/cancel) and the helper closed in finally
+            result = await _within(
+                drv.prompt(
+                    prompt_text,
+                    # never "principal": the brief is the coordinator's, so it must not enter principal_requests
+                    origin=DELEGATION_ORIGIN,
+                    max_tool_calls=res_max_turns,
+                    stall_warn_sec=float(wd.get("stall_warn_sec", 90) or 0),
+                    stall_repeat_sec=float(wd.get("stall_repeat_sec", 30) or 30),
+                    stall_abort_sec=float(wd.get("helper_stall_abort_sec", 150) or 0),
+                    inspect_transcript_errors=bool(wd.get("inspect_transcript_errors", True)),
+                ),
+                deadline,
             )
             dur_ms = int((time.time() - started) * 1000)
             self._record_usage(
@@ -408,6 +503,15 @@ class HelperBroker:
                 "usage": result.get("usage") or {},
                 "output": text,
             }
+        except HelperDeadlineExceeded:
+            timed_out = True
+            return {
+                "ok": False,
+                "run_id": run_id,
+                "role": norm_role,
+                "timed_out": True,
+                "error": f"Helper {norm_role} exceeded its wall-clock limit ({max_wall:.1f}s) and was stopped.",
+            }
         except ACPStallTimeoutError as exc:
             return {
                 "ok": False,
@@ -430,10 +534,15 @@ class HelperBroker:
                 self._by_run_id.pop(ctx.run_id, None)
                 if self._on_active_count is not None:
                     self._on_active_count(len(self.active_runs))
-            try:
-                await drv.close()
-            except BaseException:
-                pass
+            if drv is not None:
+                try:
+                    if timed_out:
+                        # a runaway helper: no polite session/close, end its process (group) quickly
+                        await drv.close(terminate_timeout=0.5, skip_close_session=True)
+                    else:
+                        await drv.close()
+                except BaseException:
+                    pass
             if not self._closed:
                 self.schedule_warm_up()
 

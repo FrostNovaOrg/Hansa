@@ -178,6 +178,43 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertEqual(after["score"], 9.0)
         self.assertEqual(after["turns_since_checkpoint"], 2)
 
+    def test_evaluate_stop_skips_every_non_principal_origin_at_a_high_score(self) -> None:
+        """RT-15: system and coordinator_delegation turns (like untrusted ones) never ask for a checkpoint, and a
+        stale awaiting_checkpoint_reply is cleared; the same state under a principal turn does checkpoint."""
+        from hansa.project_memory import load_runtime_state
+        from hansa.project_memory.trigger import save_runtime_state
+
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+
+        def seed(conv: str, origin: str, awaiting: bool = False) -> None:
+            for _ in range(6):
+                record_tool_use(conv, "write_file", {"Path": f"notes/{conv}.md"}, data_root=self.data_root)
+            st = load_runtime_state(conv, self.data_root)
+            st["score"] = 50.0
+            st["turns_since_checkpoint"] = 10
+            st["awaiting_checkpoint_reply"] = awaiting
+            st["turn_origin"] = origin
+            save_runtime_state(st, self.data_root)
+
+        seed("conv-principal", "principal")
+        should, why, _ = evaluate_stop(proj, conversation_id="conv-principal", data_root=self.data_root)
+        self.assertTrue(should, why)  # the control: this state checkpoints for the Principal
+
+        for origin in ("system", "coordinator_delegation", "SYSTEM", "something_else"):
+            for awaiting in (False, True):
+                with self.subTest(origin=origin, awaiting=awaiting):
+                    conv = f"conv-{origin}-{awaiting}"
+                    seed(conv, origin, awaiting)
+                    should, why, after = evaluate_stop(proj, conversation_id=conv, data_root=self.data_root)
+                    self.assertFalse(should)
+                    self.assertEqual(why, "non_principal_turn")
+                    self.assertFalse(after["awaiting_checkpoint_reply"])
+                    self.assertFalse(load_runtime_state(conv, self.data_root)["awaiting_checkpoint_reply"])
+        # an explicit turn_origin argument is honoured the same way
+        seed("conv-arg", "principal")
+        should, why, _ = evaluate_stop(proj, conversation_id="conv-arg", turn_origin="system", data_root=self.data_root)
+        self.assertEqual((should, why), (False, "non_principal_turn"))
+
     # --- hardening (F-06, PM-2..PM-19) -------------------------------------------------------
 
     def run_mcp(self, lines: list[str], env_extra: dict[str, str] | None = None) -> list[dict]:
