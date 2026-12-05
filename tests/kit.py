@@ -81,8 +81,9 @@ def ports_refused() -> str:
 def skip_in_sandbox(test, why, need="", must=""):
     """Skip a test for what a sandboxed run cannot give it (a local port, a Unix socket, the real srt), saying
     why. Where the environment variable need is 1 (as on GitHub's machines) it fails instead, saying it must
-    (must), so the test cannot quietly stop running. A test that calls it or skip_unless_ports in its own body
-    is one a sandboxed run cannot make: HANSA_TESTS_ONLY_UNSANDBOXED=1 runs those alone (only_unsandboxed)."""
+    (must), so the test cannot quietly stop running. A test that calls it, skip_unless_ports or
+    skip_unless_unix_sockets in its own body is one a sandboxed run cannot make: HANSA_TESTS_ONLY_UNSANDBOXED=1
+    runs those alone (only_unsandboxed)."""
     if need and os.environ.get(need) == "1":
         test.fail(f"{why}, and {need}=1 says {must}")
     test.skipTest(why)
@@ -121,6 +122,15 @@ def unix_sockets_refused() -> str:
 # A test that makes a Unix socket: if unix_sockets_refused() says why, skip_in_sandbox(self, why, *NEED_UNIX_SOCKETS),
 # in its own body. With HANSA_TESTS_NEED_UNIX_SOCKETS=1 (as on GitHub's machines, where they work) a refusal fails.
 NEED_UNIX_SOCKETS = ("HANSA_TESTS_NEED_UNIX_SOCKETS", "Unix sockets must work")
+
+
+def skip_unless_unix_sockets(test):
+    """Skip a test that makes a Unix socket where the sandbox refuses to (unix_sockets_refused), as
+    skip_unless_ports does for ports. With HANSA_TESTS_NEED_UNIX_SOCKETS=1 a refusal fails the test instead.
+    Call it in the test's own body, so HANSA_TESTS_ONLY_UNSANDBOXED=1 counts the test as one a sandbox cannot run."""
+    why = unix_sockets_refused()
+    if why:
+        skip_in_sandbox(test, why, *NEED_UNIX_SOCKETS)
 
 
 from hansa import run as _run  # noqa: E402

@@ -182,8 +182,46 @@ def _to_plain_dict(obj: Any) -> dict[str, Any]:
     return {}
 
 
-PermissionHandler = Callable[[PermissionPromptEvent], Awaitable[str | None]]
+# A permission handler resolves autonomously: True allows once, False / None rejects once. A str
+# (legacy option id) is honoured only for its allow/reject intent: pick_option() still chooses the
+# exact *_once option, so a handler can never grant `allow_always` or answer `reject_always`.
+PermissionHandler = Callable[[PermissionPromptEvent], Awaitable["bool | str | None"]]
 EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+
+PERMISSION_HANDLER_TIMEOUT_SEC = 30.0
+
+
+def pick_option(options: list[dict[str, str]], allow: bool) -> str | None:
+    """Return the optionId to answer an ACP permission request with, or None for DeniedOutcome.
+
+    allow=True picks the exact `allow_once` option (kind or id) and NEVER `allow_always`; if only
+    `allow_always` is offered the caller must reject instead of whitelisting permanently.
+    allow=False picks the exact `reject_once` option (kind or id, or optionId "deny") and NEVER
+    `reject_always`; with none advertised the caller answers DeniedOutcome().
+    """
+    opts = [o for o in (options or []) if isinstance(o, dict) and str(o.get("optionId") or "")]
+    if allow:
+        wanted_kind, wanted_ids, never = "allow_once", ("allow_once",), "allow_always"
+    else:
+        wanted_kind, wanted_ids, never = "reject_once", ("reject_once", "deny"), "reject_always"
+    for o in opts:
+        if str(o.get("kind") or "") == wanted_kind:
+            return str(o["optionId"])
+    for o in opts:
+        if str(o["optionId"]) in wanted_ids and str(o.get("kind") or "") != never:
+            return str(o["optionId"])
+    return None
+
+
+def _verdict_allows(verdict: Any, options: list[dict[str, str]]) -> bool:
+    """Read a handler's verdict as allow (True) or reject (False); anything unclear rejects."""
+    if verdict is True:
+        return True
+    if isinstance(verdict, str) and verdict:
+        for o in options:
+            if o.get("optionId") == verdict:
+                return str(o.get("kind") or "").startswith("allow")
+    return False
 
 
 class ACPStallTimeoutError(TimeoutError):
@@ -313,6 +351,15 @@ class _HansaACPClient:
         tool_call: Any,
         **kwargs: Any,
     ) -> Any:
+        """Answer autonomously and at once: allow_once or reject_once / DeniedOutcome, never *_always."""
+        try:
+            return await self._request_permission(options, session_id, tool_call)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - malformed request: reject, never block
+            return RequestPermissionResponse(outcome=DeniedOutcome())
+
+    async def _request_permission(self, options: list[Any], session_id: str, tool_call: Any) -> Any:
         tc = _to_plain_dict(tool_call)
         opts_plain: list[dict[str, str]] = []
         for opt in options or []:
@@ -343,16 +390,17 @@ class _HansaACPClient:
             kind=str(tc.get("kind") or "other"),
             options=opts_plain,
         )
-        chosen_option_id = await self._driver._handle_permission_request(ev)
-        if chosen_option_id:
-            return RequestPermissionResponse(outcome=AllowedOutcome(option_id=chosen_option_id))
-        # Prefer explicit reject option if advertised, else cancelled outcome
-        reject_id = next(
-            (o["optionId"] for o in opts_plain if "reject" in o["kind"] or o["optionId"] == "deny"),
-            "",
-        )
-        if reject_id:
-            return RequestPermissionResponse(outcome=AllowedOutcome(option_id=reject_id))
+        try:
+            verdict = await self._driver._handle_permission_request(ev)
+        except Exception:  # noqa: BLE001 - a failing handler rejects, it never blocks
+            verdict = False
+        allow = _verdict_allows(verdict, opts_plain)
+        chosen = pick_option(opts_plain, allow)
+        if chosen is None and allow:
+            # Only `allow_always` was offered: reject rather than whitelist the tool permanently.
+            chosen = pick_option(opts_plain, False)
+        if chosen:
+            return RequestPermissionResponse(outcome=AllowedOutcome(option_id=chosen))
         return RequestPermissionResponse(outcome=DeniedOutcome())
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
@@ -916,16 +964,21 @@ class ACPProcessDriver:
         if asyncio.iscoroutine(res):
             await res
 
-    async def _handle_permission_request(self, ev: PermissionPromptEvent) -> str | None:
+    async def _handle_permission_request(self, ev: PermissionPromptEvent) -> bool | str | None:
+        """Resolve a permission request through the autonomous handler; reject on none, error or timeout."""
         self._waiting_permission = True
         self._model_wait_since_mono = None
         self.is_stalled = False
         self.stall_elapsed_sec = 0.0
         try:
-            if self._on_permission is not None:
-                return await self._on_permission(ev)
-            # Default fail-safe: reject if no handler is registered
-            return None
+            if self._on_permission is None:
+                return False  # fail-closed: no handler registered
+            try:
+                return await asyncio.wait_for(self._on_permission(ev), timeout=PERMISSION_HANDLER_TIMEOUT_SEC)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - timeout or handler failure rejects
+                return False
         finally:
             self._waiting_permission = False
             if not self._in_flight_tool_calls:

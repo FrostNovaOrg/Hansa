@@ -17,7 +17,7 @@ from hansa import notify  # noqa: E402
 from hansa.acp_host import hook_rpc, hook_shim, inbox_bridge, lifecycle, session_driver  # noqa: E402
 from hansa.desk import Desk, default_settings  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
-from tests.kit import setUpModule  # noqa: E402,F401
+from tests.kit import setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
 
 MOCK_ACP_AGENT = """
 import json, sys
@@ -106,9 +106,81 @@ class ACPHostCoreTest(DeskCase):
             {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}},
             env={"HANSA_HOOK_RPC_SOCKET": "/nonexistent/hansa.sock"},
         )
-        self.assertEqual(res["decision"], "force_ask")
+        self.assertEqual(res["decision"], "deny")
+        self.assertIn("fail-closed", res["reason"])
+
+    def test_hook_shim_every_failure_denies_and_never_asks(self) -> None:
+        """Missing env var, connect error, timeout, empty / error / malformed / force_ask replies -> deny."""
+        from unittest import mock
+
+        class FakeSock:
+            reply: bytes = b""
+            connect_exc: BaseException | None = None
+            recv_exc: BaseException | None = None
+            timeouts: list = []
+
+            def __init__(self, *_a):
+                self._sent = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def settimeout(self, t):
+                FakeSock.timeouts.append(t)
+
+            def connect(self, _path):
+                if FakeSock.connect_exc is not None:
+                    raise FakeSock.connect_exc
+
+            def sendall(self, _data):
+                return None
+
+            def shutdown(self, _how):
+                return None
+
+            def recv(self, _n):
+                if FakeSock.recv_exc is not None:
+                    raise FakeSock.recv_exc
+                if self._sent:
+                    return b""
+                self._sent = True
+                return FakeSock.reply
+
+        payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}
+        env = {"HANSA_HOOK_RPC_SOCKET": "/fake/hansa.sock"}
+        self.assertEqual(hook_shim.handle_pre_tool_use(payload, env={})["decision"], "deny")
+        cases = [
+            ("connect refused", b"", ConnectionRefusedError(61, "refused"), None),
+            ("timeout", b"", None, socket.timeout("timed out")),
+            ("empty reply", b"", None, None),
+            ("error reply", b'{"error": "RuntimeError: boom"}\n', None, None),
+            ("not json", b"<html>", None, None),
+            ("force_ask reply", b'{"decision": "force_ask", "reason": "ask"}\n', None, None),
+            ("no decision", b'{"reason": "x"}\n', None, None),
+            ("list reply", b"[1, 2]\n", None, None),
+        ]
+        with mock.patch.object(hook_shim.socket, "socket", FakeSock):
+            for label, reply, cexc, rexc in cases:
+                FakeSock.reply, FakeSock.connect_exc, FakeSock.recv_exc = reply, cexc, rexc
+                res = hook_shim.handle_pre_tool_use(payload, env=env)
+                self.assertEqual(res["decision"], "deny", label)
+                self.assertTrue(res["reason"], label)
+            FakeSock.reply, FakeSock.connect_exc, FakeSock.recv_exc = (
+                b'{"decision": "auto_approve", "reason": "ok"}\n', None, None)
+            self.assertEqual(hook_shim.handle_pre_tool_use(payload, env=env),
+                             {"decision": "auto_approve", "reason": "ok"})
+        # Shim socket timeout stays strictly above the service's 15s default total deadline
+        self.assertGreater(hook_shim.RPC_TIMEOUT_SEC, 15.0)
+        self.assertTrue(all(t > 15.0 for t in FakeSock.timeouts))
+        self.assertEqual(hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": "3"}), hook_shim.RPC_TIMEOUT_SEC)
+        self.assertEqual(hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": "40"}), 40.0)
 
     def test_hook_rpc_roundtrip(self) -> None:
+        skip_unless_unix_sockets(self)
+
         async def run() -> None:
             sock = self.tmp / "rpc.sock"
             srv = hook_rpc.HookRPCServer(sock)
@@ -136,6 +208,8 @@ class ACPHostCoreTest(DeskCase):
         asyncio.run(run())
 
     def test_inbox_bridge_receives_notify_wire_format(self) -> None:
+        skip_unless_unix_sockets(self)
+
         async def run() -> None:
             sock = self.tmp / "inbox.sock"
             bridge = inbox_bridge.InboxBridge(sock)
@@ -352,6 +426,8 @@ for line in sys.stdin:
 
     def test_hook_rpc_and_inbox_bridge_handle_large_af_unix_payloads(self) -> None:
         """P0-2: >8 KB payloads (exceeding macOS AF_UNIX sendspace=8192) must not truncate."""
+        skip_unless_unix_sockets(self)
+
         async def run() -> None:
             rpc_sock = self.tmp / "rpc-large.sock"
             inbox_sock = self.tmp / "inbox-large.sock"
@@ -485,6 +561,7 @@ for line in sys.stdin:
 
     def test_ui_bridge_ndjson_roundtrip_and_private_socket(self):
         """UIBridgeServer buffers pre-connect events, preserves 0600 mode, and exchanges NDJSON."""
+        skip_unless_unix_sockets(self)
         import stat
         from hansa.acp_host.ui_bridge import UIBridgeServer
 
@@ -678,8 +755,9 @@ for line in sys.stdin:
                 role="coordinator", session_id="sess-ka", tool_call_id="tc-1",
                 tool_name="run_command", title="echo hi", kind="execute", args={}, options=[],
             ))
-            self.assertIsNone(ans)
+            self.assertIs(ans, False)
             self.assertEqual(perm_called, [])
+            host.auto_approve.evaluate_permission_request.assert_not_called()
             host._keepalive_in_progress = False
 
             # Slash command /keepalive controls
@@ -701,6 +779,258 @@ for line in sys.stdin:
                 await host.keepalive.aclose()
 
         asyncio.run(_run())
+
+
+    # ------------------------------------------------------------------ Phase 1: autonomous permissions
+
+    def test_pick_option_allow_once_reject_once_never_always(self) -> None:
+        pick = session_driver.pick_option
+        full = [
+            {"optionId": "allow-always", "name": "Always", "kind": "allow_always"},
+            {"optionId": "allow-1", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "reject-always", "name": "Never", "kind": "reject_always"},
+            {"optionId": "reject-1", "name": "Reject", "kind": "reject_once"},
+        ]
+        self.assertEqual(pick(full, True), "allow-1")
+        self.assertEqual(pick(full, False), "reject-1")
+        # Only allow_always offered: never whitelist permanently
+        self.assertIsNone(pick([{"optionId": "aa", "kind": "allow_always"}], True))
+        # Only reject_always offered: never pick it -> DeniedOutcome
+        self.assertIsNone(pick([{"optionId": "ra", "kind": "reject_always"}], False))
+        # Exact ids work when kinds are missing; optionId "deny" counts as reject_once
+        self.assertEqual(pick([{"optionId": "allow_once", "kind": ""}], True), "allow_once")
+        self.assertEqual(pick([{"optionId": "deny", "kind": ""}], False), "deny")
+        self.assertIsNone(pick([{"optionId": "deny", "kind": "reject_always"}], False))
+        self.assertIsNone(pick([], True))
+        self.assertIsNone(pick([], False))
+
+    def test_request_permission_resolves_without_blocking_and_never_always(self) -> None:
+        from types import SimpleNamespace
+
+        def opts(*pairs):
+            return [SimpleNamespace(model_dump=lambda o=o, kd=kd, **_k: {"optionId": o, "name": o, "kind": kd})
+                    for o, kd in pairs]
+
+        full = opts(("aa", "allow_always"), ("a1", "allow_once"), ("ra", "reject_always"), ("r1", "reject_once"))
+
+        def outcome(resp):
+            d = resp.outcome.model_dump(by_alias=True)
+            return d.get("optionId") or d.get("outcome")
+
+        async def run() -> None:
+            for verdict, options, want in [
+                (True, full, "a1"),
+                (False, full, "r1"),
+                (None, full, "r1"),
+                ("aa", full, "a1"),              # legacy id: allow intent, still only allow_once
+                ("ra", full, "r1"),              # legacy id: reject intent, never reject_always
+                ("bogus", full, "r1"),
+                (True, opts(("aa", "allow_always"), ("r1", "reject_once")), "r1"),
+                (True, opts(("aa", "allow_always")), "cancelled"),
+                (False, opts(("ra", "reject_always")), "cancelled"),
+            ]:
+                async def handler(_ev, v=verdict):
+                    return v
+
+                drv = session_driver.ACPProcessDriver(command=["/bin/true"], cwd=self.tmp, on_permission=handler)
+                client = session_driver._HansaACPClient(drv)
+                resp = await client.request_permission(full if options is full else options, "s1",
+                                                       {"toolCallId": "t1", "title": "run_command"})
+                self.assertEqual(outcome(resp), want, (verdict, want))
+                self.assertFalse(drv._waiting_permission)
+
+            # Missing handler and raising handler resolve cleanly to reject
+            drv_none = session_driver.ACPProcessDriver(command=["/bin/true"], cwd=self.tmp)
+            resp = await session_driver._HansaACPClient(drv_none).request_permission(full, "s1", {"toolCallId": "t"})
+            self.assertEqual(outcome(resp), "r1")
+
+            async def boom(_ev):
+                raise RuntimeError("ui gone")
+
+            drv_err = session_driver.ACPProcessDriver(command=["/bin/true"], cwd=self.tmp, on_permission=boom)
+            resp = await session_driver._HansaACPClient(drv_err).request_permission(full, "s1", {"toolCallId": "t"})
+            self.assertEqual(outcome(resp), "r1")
+
+        asyncio.run(run())
+
+    def _autonomous_host(self, backend, **cfg):
+        from types import SimpleNamespace
+        from unittest import mock
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+        from hansa.auto_approve import AutoApprovalService
+
+        events: list[dict] = []
+        host = AntigravityCoordinatorHost(
+            self.desk, on_event=events.append, enable_notify_follower=False,
+            write_status_file=False, enable_keepalive=False,
+        )
+        conf = {"enabled": True, "two_stage": False}
+        conf.update(cfg)
+        host.auto_approve = AutoApprovalService(
+            desk_root=self.desk.root, authorized_repos=[], policy_config=conf, backend=backend,
+            on_lockdown=host._on_lockdown_event, on_alert=host._on_alert_event,
+        )
+        host.driver = SimpleNamespace(
+            session_id="coord-1", transcript=session_driver.TranscriptBuffer(), turn_origin="principal",
+            cancel=mock.AsyncMock(),
+        )
+        host.driver.transcript.record_principal_request("Keep the desk moving")
+        return host, events
+
+    @staticmethod
+    def _perm(command: str, call_id: str, session_id: str = "coord-1", role: str = "coordinator"):
+        return session_driver.PermissionPromptEvent(
+            session_id=session_id, role=role, tool_call_id=call_id, tool_name="run_command",
+            args={"CommandLine": command}, title=command, kind="execute",
+            options=[{"optionId": "a1", "name": "Allow", "kind": "allow_once"},
+                     {"optionId": "r1", "name": "Reject", "kind": "reject_once"}],
+        )
+
+    @staticmethod
+    async def _drain_bg(host) -> None:
+        for _ in range(50):
+            if not host._bg_tasks:
+                return
+            await asyncio.gather(*list(host._bg_tasks), return_exceptions=True)
+
+    def test_runtime_permission_routes_through_service_with_zero_pending(self) -> None:
+        deny_json = json.dumps({"decision": "deny", "risk": "high", "authorization": "low", "reason": "unsafe"})
+
+        class SlowDeny:
+            calls = 0
+
+            async def evaluate(self, stage, evidence_json, extra_policy=""):
+                SlowDeny.calls += 1
+                await asyncio.sleep(0.2)
+                return deny_json, "m", 0.0
+
+            async def close(self):
+                return None
+
+        async def run() -> None:
+            host, events = self._autonomous_host(SlowDeny())
+            ui_calls: list = []
+
+            async def interactive_ui(_ev):  # an old modal: would wait forever
+                ui_calls.append(_ev)
+                await asyncio.Event().wait()
+
+            host._on_permission = interactive_ui
+            seen_pending: list[int] = []
+
+            async def sample() -> None:
+                while True:
+                    seen_pending.append(host._pending_permissions_count)
+                    await asyncio.sleep(0.01)
+
+            sampler = asyncio.create_task(sample())
+            try:
+                denied = await host._handle_permission(self._perm("terraform apply", "tc-1"))
+                allowed = await host._handle_permission(session_driver.PermissionPromptEvent(
+                    session_id="coord-1", role="coordinator", tool_call_id="tc-2", tool_name="read_file",
+                    args={"Path": str(self.desk.root / "notes" / "plan.md")}, title="read", kind="read", options=[],
+                ))
+            finally:
+                sampler.cancel()
+            self.assertIs(denied, False)
+            self.assertIs(allowed, True)
+            self.assertEqual(ui_calls, [])
+            self.assertEqual(SlowDeny.calls, 1)
+            self.assertTrue(seen_pending)
+            self.assertEqual(set(seen_pending), {0})
+            decisions = [e for e in events if e.get("type") == "auto_approve_decision"]
+            self.assertEqual([(e["source"], e["decision"]) for e in decisions],
+                             [("permission", "deny"), ("permission", "auto_approve")])
+
+            # A PreToolUse verdict for the identical call is reused by the following ACP prompt
+            await host._handle_pre_tool_use_rpc({
+                "payload": {"conversationId": "coord-1", "cwd": str(self.desk.root),
+                            "toolCall": {"id": "tc-3", "name": "run_command", "args": {"CommandLine": "make x"}}},
+            })
+            self.assertEqual(SlowDeny.calls, 2)
+            self.assertIs(await host._handle_permission(self._perm("make x", "tc-3")), False)
+            self.assertEqual(SlowDeny.calls, 2)
+            self.assertEqual(host.auto_approve.metrics.ledger_hits, 1)
+
+            # A broken service never leaks: PreToolUse denies, permission rejects
+            host.auto_approve.evaluate_pre_tool_use = None
+            host.auto_approve.evaluate_permission_request = None
+            res = await host._handle_pre_tool_use_rpc({"payload": {"conversationId": "coord-1",
+                                                                   "toolCall": {"name": "run_command"}}})
+            self.assertEqual(res["decision"], "deny")
+            self.assertIs(await host._handle_permission(self._perm("make y", "tc-4")), False)
+
+        asyncio.run(run())
+
+    def test_inbox_delivery_is_not_blocked_after_a_denial(self) -> None:
+        from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage
+
+        async def run() -> None:
+            host, _ = self._autonomous_host(None)  # no backend: Tier-0-only fallback denies
+            delivered: list[tuple[str, str]] = []
+
+            async def fake_send_prompt(text, *, origin="principal"):
+                delivered.append((text, origin))
+                return {"text": ""}
+
+            host.send_prompt = fake_send_prompt
+            host.inbox_bridge = InboxBridge(self.tmp / "unused-inbox.sock")  # never started: no socket
+            self.assertIs(await host._handle_permission(self._perm("npm run build", "tc-1")), False)
+            self.assertEqual(host._pending_permissions_count, 0)
+            host.inbox_bridge._queue.put_nowait(InboxMessage(content="[hansa] desk test: t0001 done"))
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                deadline = asyncio.get_running_loop().time() + 10.0
+                while not delivered and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.05)
+            finally:
+                host._closed = True
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            self.assertEqual(delivered, [("[hansa] desk test: t0001 done", "hansa_untrusted")])
+
+        asyncio.run(run())
+
+    def test_runtime_lockdown_banner_single_ask_and_turn_cancel(self) -> None:
+        deny_json = json.dumps({"decision": "deny", "risk": "high", "authorization": "low", "reason": "unsafe"})
+
+        class AlwaysDeny:
+            calls = 0
+
+            async def evaluate(self, stage, evidence_json, extra_policy=""):
+                AlwaysDeny.calls += 1
+                return deny_json, "m", 0.0
+
+            async def close(self):
+                return None
+
+        async def run() -> None:
+            host, events = self._autonomous_host(AlwaysDeny(), consecutive_denials_stop=1)
+            asks_before = len(self.desk.asks())
+            self.assertIs(await host._handle_permission(self._perm("terraform apply", "t0")), False)
+            await self._drain_bg(host)
+            self.assertTrue(host.auto_approve.is_locked_down("coord-1"))
+            self.assertTrue(any(e.get("type") == "approval_lockdown" for e in events))
+            banners = [e for e in events if e.get("type") == "system_log" and "LOCKDOWN" in e.get("text", "")]
+            self.assertEqual(len(banners), 1)
+            self.assertEqual(len(self.desk.asks()) - asks_before, 1)
+            self.assertIn("locked down", self.desk.asks()[-1]["text"])
+
+            # A second lockdown event for the same session records no second to-do
+            host._on_lockdown_event({"type": "lockdown", "session_id": "coord-1", "role": "coordinator", "reason": "x"})
+            await self._drain_bg(host)
+            self.assertEqual(len(self.desk.asks()) - asks_before, 1)
+
+            # 5 more denials in lockdown -> the active coordinator turn is cancelled (once)
+            for i in range(5):
+                self.assertIs(await host._handle_permission(self._perm(f"make deploy{i}", f"t{i + 1}")), False)
+            await self._drain_bg(host)
+            self.assertEqual(AlwaysDeny.calls, 1)
+            host.driver.cancel.assert_awaited_once()
+            self.assertEqual(host._pending_permissions_count, 0)
+            self.assertEqual(host.auto_approve.lockdown_sessions(), ["coord-1"])
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

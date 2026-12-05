@@ -1,11 +1,26 @@
 """AutoApprovalService: orchestrates Tier 0 -> Tier 1 cache -> Tier 2 classifier -> Circuit Breaker.
 
-Directly called by the ACP Host's `HookRPCServer` on every `PreToolUse` event across
-the coordinator and all pseudo-subagent helpers (`scout`, `reviewer`, `operator`).
-Returns exact Antigravity `PreToolUse` JSON decisions:
+Directly called by the ACP Host's `HookRPCServer` on every `PreToolUse` event and by the ACP
+`session/request_permission` callback across the coordinator and all pseudo-subagent helpers
+(`scout`, `reviewer`, `operator`). Fully autonomous and non-blocking: it only ever returns
 - {"decision": "auto_approve", "reason": "..."}
-- {"decision": "deny", "reason": "..."}
-- {"decision": "force_ask", "reason": "..."}
+- {"decision": "deny", "reason": "..."}   (fail-closed, with actionable guidance)
+and never an interactive manual-approval request (`force_ask`).
+
+Guarantees:
+- One shared per-call total deadline (`timeout_ms`, default 15s) covers BOTH waiting for the
+  Tier-2 evaluation lock and running the classifier; a catch-all turns any internal error into
+  a fail-closed `deny`, so the hook shim (25s socket timeout) always gets an answer first.
+- Classifier disabled / no backend / daily USD budget exceeded -> Tier-0-only fallback: calls
+  that need review are denied with guidance; one alert per kind per day is tracked.
+- The daily USD budget counts only the `HTTPClassifierBackend` (the warm `agy acp` backend
+  reports $0).
+- A tripped circuit breaker puts the session in lockdown: every later call that needs review is
+  denied at once; a non-blocking `on_lockdown` event lets the host show a banner and record one
+  `hansa ask`; every 5 further denials in lockdown signal cancellation of the active turn.
+- A short-lived verdict ledger keyed by (session_id, tool_call_id, fingerprint) lets an ACP
+  permission prompt that follows a PreToolUse hook for the identical call reuse its verdict
+  without a second classifier call (only when the fingerprint matches).
 """
 from __future__ import annotations
 
@@ -20,21 +35,42 @@ from typing import Any, Callable
 
 from ..acp_host.session_driver import TranscriptBuffer
 from .audit import AuditError, write_audit_record
-from .backends import ClassifierBackend
+from .backends import ClassifierBackend, HTTPClassifierBackend
 from .challenges import ChallengeRegistry, DenialChallenge
 from .classifier import (
-    ReviewSource,
     ReviewVerdict,
     classify_approval,
     counts_toward_circuit_breaker,
     denial_guidance,
-    is_infrastructure_failure,
 )
 from .evidence import EvidenceBudgetError, build_review_evidence, evidence_fingerprint
 from .policy import evaluate_tier0
 
 
 INFRA_FAILURE_COOLDOWN_SEC = 30.0
+DEFAULT_TIMEOUT_MS = 15_000
+DEFAULT_LEDGER_TTL_SEC = 60.0
+LOCKDOWN_CANCEL_AFTER = 5
+FINAL_DECISIONS = ("auto_approve", "deny")
+
+ALERT_CLASSIFIER_DISABLED = "classifier_disabled"
+ALERT_BUDGET_EXCEEDED = "budget_exceeded"
+
+LOCKDOWN_GUIDANCE = (
+    "Auto-review is in lockdown for this session after repeated safety denials, so every action "
+    "that needs review is denied. Stop retrying risky actions; continue only with read-only or "
+    "deterministically safe steps, or report what is blocked. The Principal has been asked to look."
+)
+
+FALLBACK_GUIDANCE = (
+    "Only deterministic Tier-0 rules (reads, desk notes/ edits, read-only and safe `hansa` "
+    "commands) run in this mode. Continue with such steps, or record what you need with "
+    "`hansa ask` and report it."
+)
+
+
+class _DeadlineExceeded(Exception):
+    """The shared per-call deadline ran out while waiting for the lock or the classifier."""
 
 
 @dataclass
@@ -44,18 +80,29 @@ class SessionApprovalState:
     infra_failures: int = 0
     infra_retry_after: float = 0.0
     mode_revision: int = 0
+    lockdown: bool = False
+    lockdown_reason: str = ""
+    lockdown_denials: int = 0
+    skip_next_lockdown_count: bool = False
 
 
 @dataclass
 class ApprovalMetrics:
     tier0_allow: int = 0
     tier0_deny: int = 0
-    tier0_ask: int = 0
+    tier0_ask: int = 0  # kept for status consumers; always 0 now (no interactive asks)
     tier1_cache_hit: int = 0
     tier2_allow: int = 0
     tier2_deny: int = 0
     circuit_breaker_trips: int = 0
     estimated_usd: float = 0.0
+    fallback_denials: int = 0
+    lockdown_denials: int = 0
+    turn_cancel_signals: int = 0
+    deadline_timeouts: int = 0
+    internal_errors: int = 0
+    ledger_hits: int = 0
+    alerts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,7 +114,29 @@ class ApprovalMetrics:
             "tier2_deny": self.tier2_deny,
             "circuit_breaker_trips": self.circuit_breaker_trips,
             "estimated_usd": round(self.estimated_usd, 6),
+            "fallback_denials": self.fallback_denials,
+            "lockdown_denials": self.lockdown_denials,
+            "turn_cancel_signals": self.turn_cancel_signals,
+            "deadline_timeouts": self.deadline_timeouts,
+            "internal_errors": self.internal_errors,
+            "ledger_hits": self.ledger_hits,
+            "alerts": dict(self.alerts),
         }
+
+
+def _call_quietly(cb: Callable[[Any], Any] | None, payload: Any) -> None:
+    """Invoke a host callback without ever blocking or raising into the approval path."""
+    if cb is None:
+        return
+    try:
+        res = cb(payload)
+        if asyncio.iscoroutine(res):
+            try:
+                asyncio.get_running_loop().create_task(res)
+            except RuntimeError:
+                res.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class AutoApprovalService:
@@ -83,6 +152,8 @@ class AutoApprovalService:
         backend: ClassifierBackend | None = None,
         audit_path: Path | None = None,
         on_challenge: Callable[[DenialChallenge], None] | None = None,
+        on_lockdown: Callable[[dict[str, Any]], Any] | None = None,
+        on_alert: Callable[[dict[str, Any]], Any] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.desk_root = Path(desk_root).resolve()
@@ -92,20 +163,27 @@ class AutoApprovalService:
         self.backend = backend
         self.audit_path = audit_path or (self.desk_root / ".hansa" / "approval-audit.jsonl")
         self.on_challenge = on_challenge
+        self.on_lockdown = on_lockdown
+        self.on_alert = on_alert
         self._clock = clock
 
         self.challenges = ChallengeRegistry(max_challenges=10)
         self.metrics = ApprovalMetrics()
         self._sessions: dict[str, SessionApprovalState] = {}
         self._cache: dict[tuple[str, str, str, str, int, str], float] = {}
+        self._ledger: dict[tuple[str, str, str], tuple[float, dict[str, str]]] = {}
+        self._alert_days: dict[str, str] = {}
         self._day_key: str = ""
         self._day_usd: float = 0.0
         self._mode_revision: int = 0
         self._eval_lock = asyncio.Lock()
 
+    # ------------------------------------------------------------------ state helpers
+
     def bump_mode_revision(self) -> int:
         self._mode_revision += 1
         self._cache.clear()
+        self._ledger.clear()
         self.challenges.clear_all()
         return self._mode_revision
 
@@ -116,6 +194,26 @@ class AutoApprovalService:
             st = SessionApprovalState(recent_outcomes=deque(maxlen=max(10, window_size)))
             self._sessions[session_id] = st
         return st
+
+    def is_locked_down(self, session_id: str) -> bool:
+        st = self._sessions.get(session_id)
+        return bool(st and st.lockdown)
+
+    def clear_lockdown(self, session_id: str) -> bool:
+        """Lift a session's lockdown (e.g. after the Principal looked); True if it was locked."""
+        st = self._sessions.get(session_id)
+        if st is None or not st.lockdown:
+            return False
+        st.lockdown = False
+        st.lockdown_reason = ""
+        st.lockdown_denials = 0
+        st.skip_next_lockdown_count = False
+        st.consecutive_safety_denials = 0
+        st.recent_outcomes.clear()
+        return True
+
+    def lockdown_sessions(self) -> list[str]:
+        return [sid for sid, st in self._sessions.items() if st.lockdown]
 
     def _rules_hash(self) -> str:
         relevant = {
@@ -134,23 +232,57 @@ class AutoApprovalService:
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
+    def _today(self) -> str:
+        return time.strftime("%Y-%m-%d", time.localtime(self._clock()))
+
+    def _timeout_sec(self) -> float:
+        try:
+            raw = float(self.config.get("timeout_ms", DEFAULT_TIMEOUT_MS) or DEFAULT_TIMEOUT_MS)
+        except (TypeError, ValueError):
+            raw = float(DEFAULT_TIMEOUT_MS)
+        return max(0.05, raw / 1000.0)
+
+    def _backend_bills_usd(self) -> bool:
+        """Only the opt-in HTTP backend spends money; the warm `agy acp` backend reports $0."""
+        return isinstance(self.backend, HTTPClassifierBackend)
+
     def _budget_exceeded(self) -> bool:
-        today = time.strftime("%Y-%m-%d", time.localtime(self._clock()))
+        if not self._backend_bills_usd():
+            return False
+        today = self._today()
         if today != self._day_key:
             self._day_key = today
             self._day_usd = 0.0
-        cap = float(self.config.get("max_usd_per_day", 0.50))
+        try:
+            cap = float(self.config.get("max_usd_per_day", 0.50))
+        except (TypeError, ValueError):
+            cap = 0.50
         return cap > 0 and self._day_usd >= cap
 
     def _record_cost(self, cost_usd: float) -> None:
         if cost_usd <= 0:
             return
-        today = time.strftime("%Y-%m-%d", time.localtime(self._clock()))
+        self.metrics.estimated_usd += cost_usd
+        if not self._backend_bills_usd():
+            return
+        today = self._today()
         if today != self._day_key:
             self._day_key = today
             self._day_usd = 0.0
         self._day_usd += cost_usd
-        self.metrics.estimated_usd += cost_usd
+
+    def _note_alert(self, kind: str, message: str) -> bool:
+        """Track a once-per-day alert per kind; True (and a non-blocking on_alert) the first time today."""
+        today = self._today()
+        if self._alert_days.get(kind) == today:
+            return False
+        self._alert_days[kind] = today
+        self.metrics.alerts[kind] = self.metrics.alerts.get(kind, 0) + 1
+        _call_quietly(self.on_alert, {"type": "approval_alert", "kind": kind, "day": today, "message": message})
+        return True
+
+    def alerted_today(self, kind: str) -> bool:
+        return self._alert_days.get(kind) == self._today()
 
     def _write_audit(self, record: dict[str, Any]) -> bool:
         try:
@@ -158,6 +290,118 @@ class AutoApprovalService:
             return True
         except AuditError:
             return False
+        except Exception:  # noqa: BLE001
+            return False
+
+    # ------------------------------------------------------------------ verdict ledger
+
+    def _ledger_ttl(self) -> float:
+        try:
+            return max(0.0, float(self.config.get("ledger_ttl_sec", DEFAULT_LEDGER_TTL_SEC)))
+        except (TypeError, ValueError):
+            return DEFAULT_LEDGER_TTL_SEC
+
+    def _ledger_prune(self, now: float) -> None:
+        ttl = self._ledger_ttl()
+        for key in [k for k, (at, _) in self._ledger.items() if now - at > ttl]:
+            self._ledger.pop(key, None)
+
+    def _ledger_record(self, session_id: str, tool_call_id: str, fp: str, result: dict[str, str]) -> None:
+        if not tool_call_id:
+            return
+        now = self._clock()
+        self._ledger_prune(now)
+        self._ledger[(session_id, tool_call_id, fp)] = (now, dict(result))
+        if len(self._ledger) > 512:
+            oldest = sorted(self._ledger.items(), key=lambda kv: kv[1][0])[: len(self._ledger) - 512]
+            for key, _ in oldest:
+                self._ledger.pop(key, None)
+
+    def _ledger_take(self, session_id: str, tool_call_id: str, fp: str) -> dict[str, str] | None:
+        if not tool_call_id:
+            return None
+        self._ledger_prune(self._clock())
+        hit = self._ledger.pop((session_id, tool_call_id, fp), None)
+        return dict(hit[1]) if hit is not None else None
+
+    # ------------------------------------------------------------------ public API
+
+    @staticmethod
+    def _finalize(result: Any) -> dict[str, str]:
+        """Guarantee an exact `auto_approve` / `deny` decision dict (anything else is denied)."""
+        if isinstance(result, dict) and result.get("decision") in FINAL_DECISIONS:
+            return {"decision": str(result["decision"]), "reason": str(result.get("reason") or "")}
+        return {
+            "decision": "deny",
+            "reason": "Auto-approval produced no usable verdict; the action was denied (fail-closed).",
+        }
+
+    async def decide(
+        self,
+        *,
+        source: str = "pre_tool_use",
+        session_id: str,
+        role: str,
+        tool_call_id: str,
+        tool_name: str,
+        args: dict[str, Any],
+        cwd: Path,
+        turn_origin: str,
+        transcript: TranscriptBuffer,
+    ) -> dict[str, str]:
+        """Unified entry point: `source` is "pre_tool_use" (hook RPC) or "permission" (ACP prompt)."""
+        kwargs = dict(
+            session_id=session_id,
+            role=role,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            args=args,
+            cwd=cwd,
+            turn_origin=turn_origin,
+            transcript=transcript,
+        )
+        if source == "permission":
+            return await self.evaluate_permission_request(**kwargs)
+        return await self.evaluate_pre_tool_use(**kwargs)
+
+    async def evaluate_permission_request(
+        self,
+        *,
+        session_id: str,
+        role: str,
+        tool_call_id: str,
+        tool_name: str,
+        args: dict[str, Any],
+        cwd: Path,
+        turn_origin: str,
+        transcript: TranscriptBuffer,
+    ) -> dict[str, str]:
+        """Resolve an ACP `session/request_permission` autonomously (never an interactive prompt).
+
+        Reuses the verdict of the PreToolUse hook for the identical call when (session_id,
+        tool_call_id, fingerprint) all match; otherwise evaluates it like a PreToolUse event.
+        """
+        try:
+            safe_args = args if isinstance(args, dict) else {}
+            fp = evidence_fingerprint(tool_name, safe_args, str(cwd))
+            reused = self._ledger_take(session_id, tool_call_id, fp)
+            if reused is not None and reused.get("decision") == "auto_approve" and self.is_locked_down(session_id):
+                reused = None  # lockdown began after the hook's verdict: evaluate afresh (denied)
+            if reused is not None:
+                self.metrics.ledger_hits += 1
+                return self._finalize(reused)
+        except Exception:  # noqa: BLE001
+            self.metrics.internal_errors += 1
+        return await self.evaluate_pre_tool_use(
+            session_id=session_id,
+            role=role,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            args=args,
+            cwd=cwd,
+            turn_origin=turn_origin,
+            transcript=transcript,
+        )
 
     async def evaluate_pre_tool_use(
         self,
@@ -170,8 +414,135 @@ class AutoApprovalService:
         cwd: Path,
         turn_origin: str,
         transcript: TranscriptBuffer,
-    ) -> dict[str, Any]:
-        """Evaluate one Antigravity PreToolUse event and return exact hook decision dict."""
+    ) -> dict[str, str]:
+        """Evaluate one tool call and return an exact `auto_approve` / `deny` decision dict."""
+        try:
+            result = await self._evaluate(
+                session_id=session_id,
+                role=role,
+                tool_call_id=tool_call_id,
+                tool_name=tool_name,
+                args=args if isinstance(args, dict) else {},
+                cwd=Path(cwd),
+                turn_origin=turn_origin,
+                transcript=transcript if transcript is not None else TranscriptBuffer(),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.metrics.internal_errors += 1
+            result = {
+                "decision": "deny",
+                "reason": (
+                    f"Auto-approval hit an internal error ({type(exc).__name__}); the action was denied "
+                    "(fail-closed). Retry shortly or continue other safe work."
+                ),
+            }
+        final = self._finalize(result)
+        try:
+            if final["decision"] == "deny":
+                self._count_lockdown_denial(session_id, role)
+            fp = evidence_fingerprint(tool_name, args if isinstance(args, dict) else {}, str(cwd))
+            self._ledger_record(session_id, tool_call_id, fp, final)
+        except Exception:  # noqa: BLE001
+            self.metrics.internal_errors += 1
+        return final
+
+    # ------------------------------------------------------------------ lockdown
+
+    def _enter_lockdown(self, session_id: str, role: str, reason: str) -> None:
+        st = self._session_state(session_id)
+        st.lockdown = True
+        st.lockdown_reason = reason
+        st.lockdown_denials = 0
+        _call_quietly(
+            self.on_lockdown,
+            {"type": "lockdown", "session_id": session_id, "role": role, "reason": reason},
+        )
+
+    def _count_lockdown_denial(self, session_id: str, role: str) -> None:
+        st = self._sessions.get(session_id)
+        if st is None or not st.lockdown:
+            return
+        if st.skip_next_lockdown_count:
+            st.skip_next_lockdown_count = False
+            return
+        st.lockdown_denials += 1
+        if st.lockdown_denials >= LOCKDOWN_CANCEL_AFTER:
+            st.lockdown_denials = 0
+            self.metrics.turn_cancel_signals += 1
+            _call_quietly(
+                self.on_lockdown,
+                {
+                    "type": "cancel_turn",
+                    "session_id": session_id,
+                    "role": role,
+                    "reason": st.lockdown_reason,
+                    "denials": LOCKDOWN_CANCEL_AFTER,
+                },
+            )
+
+    # ------------------------------------------------------------------ core evaluation
+
+    async def _acquire_eval_lock(self, deadline: float) -> None:
+        """Acquire `_eval_lock` before the shared deadline, never leaking it on timeout or cancel."""
+        loop = asyncio.get_running_loop()
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise _DeadlineExceeded()
+        acq = asyncio.ensure_future(self._eval_lock.acquire())
+        try:
+            done, _ = await asyncio.wait({acq}, timeout=remaining)
+        except BaseException:
+            acq.cancel()
+            if acq.done() and not acq.cancelled() and acq.exception() is None:
+                self._eval_lock.release()
+            raise
+        if acq in done:
+            acq.result()
+            return
+        acq.cancel()
+        try:
+            got = await acq
+        except asyncio.CancelledError:
+            got = False
+        if got:
+            self._eval_lock.release()
+        raise _DeadlineExceeded()
+
+    async def _run_classifier(self, run_stage: Callable[[str], Any], two_stage: bool) -> ReviewVerdict:
+        """Run the classifier under ONE shared deadline covering lock wait + classification."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout_sec()
+        await self._acquire_eval_lock(deadline)
+        try:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise _DeadlineExceeded()
+            try:
+                return await asyncio.wait_for(classify_approval(run_stage, two_stage=two_stage), timeout=remaining)
+            except asyncio.TimeoutError as exc:
+                raise _DeadlineExceeded() from exc
+        finally:
+            self._eval_lock.release()
+
+    def _fallback_deny(self, kind: str, why: str) -> dict[str, str]:
+        self.metrics.fallback_denials += 1
+        self._note_alert(kind, why)
+        return {"decision": "deny", "reason": f"{why} This action needs review, so it was denied. {FALLBACK_GUIDANCE}"}
+
+    async def _evaluate(
+        self,
+        *,
+        session_id: str,
+        role: str,
+        tool_call_id: str,
+        tool_name: str,
+        args: dict[str, Any],
+        cwd: Path,
+        turn_origin: str,
+        transcript: TranscriptBuffer,
+    ) -> dict[str, str]:
         started = self._clock()
         fp = evidence_fingerprint(tool_name, args, str(cwd))
         st = self._session_state(session_id)
@@ -195,32 +566,38 @@ class AutoApprovalService:
             allow_command_prefixes=list(self.config.get("allow_command_prefixes") or []),
         )
         if t0.decision != "review":
-            if t0.decision == "auto_approve":
+            decision = t0.decision if t0.decision in FINAL_DECISIONS else "deny"
+            if decision == "auto_approve":
                 self.metrics.tier0_allow += 1
-            elif t0.decision == "deny":
-                self.metrics.tier0_deny += 1
             else:
-                self.metrics.tier0_ask += 1
+                self.metrics.tier0_deny += 1
             self._write_audit({
                 "tier": 0,
                 "session_id": session_id,
                 "role": role,
                 "tool": tool_name,
                 "fingerprint": fp,
-                "decision": t0.decision,
+                "decision": decision,
                 "source": t0.source,
                 "reason": t0.reason,
                 "duration_ms": int((self._clock() - started) * 1000),
             })
-            return {"decision": t0.decision, "reason": t0.reason}
+            return {"decision": decision, "reason": t0.reason}
 
-        # If auto-approval classifier is disabled or no backend configured -> escalate to human
-        if not self.config.get("enabled", True) or self.backend is None:
-            self.metrics.tier0_ask += 1
+        # ---- Session lockdown after a circuit-breaker trip: deny every non-Tier-0 call at once ----
+        if st.lockdown:
+            self.metrics.lockdown_denials += 1
             return {
-                "decision": "force_ask",
-                "reason": "Auto-approval classifier is disabled; Principal confirmation required.",
+                "decision": "deny",
+                "reason": f"{LOCKDOWN_GUIDANCE} (Lockdown cause: {st.lockdown_reason})",
             }
+
+        # ---- Classifier disabled or no backend -> Tier-0-only fallback (fail-closed) ----
+        if not self.config.get("enabled", True) or self.backend is None:
+            return self._fallback_deny(
+                ALERT_CLASSIFIER_DISABLED,
+                "Auto-approval classifier is disabled or unavailable (Tier-0-only mode).",
+            )
 
         # ---- Tier 1: State-bound canonical decision cache ($0, <1ms) ----
         auth_hash = self._auth_hash(transcript.principal_requests, turn_origin, transcript.prefix_revision)
@@ -245,13 +622,12 @@ class AutoApprovalService:
             st.infra_failures = 0
             st.infra_retry_after = 0.0
 
-        # ---- Daily USD budget cap check (fail-safe to human) ----
+        # ---- Daily USD budget cap (HTTP backend only) -> Tier-0-only fallback ----
         if self._budget_exceeded():
-            self.metrics.tier0_ask += 1
-            return {
-                "decision": "force_ask",
-                "reason": "Classifier daily USD budget reached; escalating to Principal confirmation.",
-            }
+            return self._fallback_deny(
+                ALERT_BUDGET_EXCEEDED,
+                "The classifier's daily USD budget (max_usd_per_day) is used up for today (Tier-0-only mode).",
+            )
 
         # ---- Atomic one-time Principal challenge grant redemption ----
         grant = self.challenges.consume_grant(
@@ -293,31 +669,22 @@ class AutoApprovalService:
                 source="evidence",
             )
         else:
-            timeout_sec = max(1.0, float(self.config.get("timeout_ms", 15_000)) / 1000.0)
             extra_policy = str(self.config.get("extra_policy") or "")
             two_stage = bool(self.config.get("two_stage", True))
-            assert self.backend is not None
+            backend = self.backend
 
             async def run_stage(stage: str) -> tuple[str, str, float]:
-                return await self.backend.evaluate(stage, evidence_json, extra_policy)  # type: ignore[arg-type]
+                return await backend.evaluate(stage, evidence_json, extra_policy)  # type: ignore[arg-type,union-attr]
 
             try:
-                # Acquire lock before starting this call's classifier timeout so parallel Tier-2
-                # requests queue cleanly instead of starving each other and triggering cascade evictions.
-                await asyncio.wait_for(self._eval_lock.acquire(), timeout=timeout_sec)
-                try:
-                    verdict = await asyncio.wait_for(
-                        classify_approval(run_stage, two_stage=two_stage),
-                        timeout=timeout_sec,
-                    )
-                finally:
-                    self._eval_lock.release()
+                verdict = await self._run_classifier(run_stage, two_stage)
                 st.infra_failures = 0
                 st.infra_retry_after = 0.0
                 self._record_cost(verdict.cost_usd)
-            except asyncio.TimeoutError:
+            except _DeadlineExceeded:
                 if grant is not None:
                     self.challenges.restore_grant(grant)
+                self.metrics.deadline_timeouts += 1
                 st.infra_failures += 1
                 if st.infra_failures >= 2:
                     st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
@@ -416,11 +783,15 @@ class AutoApprovalService:
         if tripped:
             self.metrics.circuit_breaker_trips += 1
             st.consecutive_safety_denials = 0
+            cause = f"repeated safety denials, last: {safety_verdict.reason}"
+            self._enter_lockdown(session_id, role, cause)
+            # The tripping denial itself is not one of the "additional" lockdown denials.
+            st.skip_next_lockdown_count = True
             return {
-                "decision": "force_ask",
+                "decision": "deny",
                 "reason": (
                     f"Auto-review circuit breaker tripped after repeated safety denials "
-                    f"({safety_verdict.reason}). Principal approval required."
+                    f"({safety_verdict.reason}). {LOCKDOWN_GUIDANCE}"
                 ),
             }
 
@@ -441,8 +812,7 @@ class AutoApprovalService:
                 risk=verdict.risk,
             )
             challenge_registered = True
-            if self.on_challenge is not None:
-                self.on_challenge(ch)
+            _call_quietly(self.on_challenge, ch)
 
         msg = f"Auto-review denied this action: {verdict.reason} {denial_guidance(verdict.source, override_available=challenge_registered)}"
         return {"decision": "deny", "reason": msg}

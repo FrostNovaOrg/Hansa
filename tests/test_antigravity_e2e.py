@@ -17,7 +17,7 @@ from hansa import cli, cost  # noqa: E402
 from hansa.acp_host import runtime, tui  # noqa: E402
 from hansa.desk import write_json  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
-from tests.kit import setUpModule  # noqa: E402,F401
+from tests.kit import setUpModule, skip_unless_ports, skip_unless_unix_sockets  # noqa: E402,F401
 
 MOCK_COORD_ACP = """
 import json, sys
@@ -128,6 +128,7 @@ class AntigravityE2ETest(DeskCase):
         self.assertEqual(plan["model"], "gemini-4-neon")
 
     def test_full_runtime_inbox_slash_commands_and_cost_attribution(self) -> None:
+        skip_unless_unix_sockets(self)
         self._configure_ag_coordinator()
         mock_acp = self.tmp / "mock_coord_acp.py"
         mock_acp.write_text(MOCK_COORD_ACP, encoding="utf-8")
@@ -232,6 +233,7 @@ class AntigravityE2ETest(DeskCase):
         self.assertAlmostEqual(seats["classifier"]["usd"], 0.0005, places=6)
 
     def test_helper_inherits_untrusted_turn_origin_from_coordinator(self) -> None:
+        skip_unless_unix_sockets(self)
         self._configure_ag_coordinator()
         mock_acp = self.tmp / "mock_coord_acp2.py"
         mock_acp.write_text(MOCK_COORD_ACP, encoding="utf-8")
@@ -257,7 +259,7 @@ class AntigravityE2ETest(DeskCase):
                     cwd=self.desk.root,
                     transcript=TranscriptBuffer(),
                 )
-                # Operator attempting `hansa release` during an untrusted [hansa] turn MUST escalate to force_ask!
+                # Operator attempting `hansa release` during an untrusted [hansa] turn is denied (fail-closed, no ask)
                 res = await host._handle_pre_tool_use_rpc({
                     "event": "pre_tool_use",
                     "payload": {
@@ -271,13 +273,94 @@ class AntigravityE2ETest(DeskCase):
                     },
                     "meta": {"role": "operator", "helper_run_id": "r-u1"},
                 })
-                self.assertEqual(res["decision"], "force_ask")
+                self.assertEqual(res["decision"], "deny")
+                self.assertIn("[hansa] turn", res["reason"])
             finally:
                 await host.close()
 
         asyncio.run(run())
 
+    def test_operator_and_coordinator_permissions_resolve_autonomously(self) -> None:
+        """ACP permission prompts from the coordinator and the operator helper go through AutoApprovalService
+        (no interactive TUI wait, pending count 0); scout/reviewer stay hard-denied; untrusted turns cannot
+        launder a release through the operator."""
+        from types import SimpleNamespace
+        from unittest import mock
+        from hansa.acp_host.helper_broker import HelperBroker, HelperSessionContext
+        from hansa.acp_host.session_driver import PermissionPromptEvent, TranscriptBuffer
+        from hansa.auto_approve import AutoApprovalService
+
+        self._configure_ag_coordinator()
+
+        class CountingClassifier(MockClassifier):
+            calls = 0
+
+            async def evaluate(self, stage, evidence_json, extra_policy=""):
+                CountingClassifier.calls += 1
+                return await super().evaluate(stage, evidence_json, extra_policy)
+
+        def ev(session_id, role, command, call_id):
+            return PermissionPromptEvent(
+                session_id=session_id, role=role, tool_call_id=call_id, tool_name="run_command",
+                args={"CommandLine": command}, title=command, kind="execute",
+                options=[{"optionId": "a1", "name": "Allow", "kind": "allow_once"},
+                         {"optionId": "aa", "name": "Always", "kind": "allow_always"},
+                         {"optionId": "r1", "name": "Reject", "kind": "reject_once"}],
+            )
+
+        async def run() -> None:
+            ui_calls: list = []
+
+            async def blocking_ui(_ev):
+                ui_calls.append(_ev)
+                await asyncio.Event().wait()
+
+            host = runtime.AntigravityCoordinatorHost(
+                self.desk, on_permission=blocking_ui, enable_notify_follower=False,
+                write_status_file=False, enable_keepalive=False,
+            )
+            host.auto_approve = AutoApprovalService(
+                desk_root=self.desk.root, authorized_repos=[], policy_config={"enabled": True, "two_stage": False},
+                backend=CountingClassifier(),
+            )
+            host.driver = SimpleNamespace(session_id="coord-1", transcript=TranscriptBuffer(),
+                                          turn_origin="principal", cancel=mock.AsyncMock())
+            host.driver.transcript.record_principal_request("Build the project")
+            host.helper_broker = HelperBroker(
+                desk=self.desk, command_factory=lambda _r: [], base_env={}, hook_rpc_socket="",
+                authorized_repos=[], policy={}, coordinator_model="gemini-4-neon",
+                on_permission=host._handle_permission, warm_pool=False,
+            )
+            for sid, role in (("hlp-op", "operator"), ("hlp-scout", "scout")):
+                tb = TranscriptBuffer()
+                tb.record_principal_request("[Coordinator -> helper] build it")
+                host.helper_broker.active_runs[sid] = HelperSessionContext(
+                    run_id=f"r-{sid}", role=role, session_id=sid, cwd=self.desk.root, transcript=tb)
+
+            # Coordinator and operator: classifier allows -> allow once
+            self.assertIs(await host._handle_permission(ev("coord-1", "coordinator", "npm run build", "c1")), True)
+            op = host.helper_broker._wrap_permission("operator")
+            self.assertIs(await op(ev("hlp-op", "helper:operator", "npm run test", "o1")), True)
+            self.assertEqual(CountingClassifier.calls, 2)
+
+            # Scout / reviewer: hard-denied without reaching the classifier
+            for role in ("scout", "reviewer"):
+                self.assertIs(await host.helper_broker._wrap_permission(role)(
+                    ev("hlp-scout", f"helper:{role}", "npm run build", f"{role}-1")), False)
+            self.assertEqual(CountingClassifier.calls, 2)
+
+            # Untrusted [hansa] coordinator turn: operator release denied at Tier 0
+            host.driver.turn_origin = "hansa_untrusted"
+            self.assertIs(await op(ev("hlp-op", "helper:operator", "hansa release demo", "o2")), False)
+
+            self.assertEqual(ui_calls, [])
+            self.assertEqual(host._pending_permissions_count, 0)
+            self.assertEqual(host.auto_approve.metrics.tier0_ask, 0)
+
+        asyncio.run(run())
+
     def test_proactive_working_compact_hard_rotate_and_stall_retry(self) -> None:
+        skip_unless_unix_sockets(self)
         self._configure_ag_coordinator()
         from hansa import coord_antigravity
 
@@ -457,6 +540,7 @@ for line in sys.stdin:
 
     def test_concurrent_one_off_does_not_clobber_hooks_or_live_status_file(self) -> None:
         """P0-4: run_one_off beside a live coordinator must leave hooks.json PID-free and status intact."""
+        skip_unless_unix_sockets(self)
         self._configure_ag_coordinator()
         mock_acp = self.tmp / "mock_coord_oneoff.py"
         mock_acp.write_text(MOCK_COORD_ACP, encoding="utf-8")
@@ -620,6 +704,7 @@ for line in sys.stdin:
 
     def test_web_antigravity_status_verifies_live_pid_and_handles_non_dict_policy(self) -> None:
         """P2-5 & P1-5: /api/antigravity-status checks live PID, survives non-dict auto_approve, and POST rejects oversized/truncated."""
+        skip_unless_ports(self)
         import http.client
         from hansa import coord_antigravity, web
 
