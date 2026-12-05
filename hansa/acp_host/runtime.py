@@ -980,6 +980,7 @@ class AntigravityCoordinatorHost:
             if sid == prev_sid:
                 return {"ok": False, "error": f"session {sid} is already the active coordinator session"}
             prev_transcript, prev_ctx = self.driver.transcript, self.driver.context_used
+            prev_ctx_size = self.driver.context_size
             try:
                 await self._flush_memory_if_warranted()
             except Exception as exc:  # noqa: BLE001
@@ -988,13 +989,13 @@ class AntigravityCoordinatorHost:
                 await self.driver.close_session()
                 res = await self._resume_driver_session(sid)
             except asyncio.CancelledError:
-                await self._recover_from_cancelled_switch(sid, prev_sid, prev_transcript, prev_ctx)
+                await self._recover_from_cancelled_switch(sid, prev_sid, prev_transcript, prev_ctx, prev_ctx_size)
                 raise
             except Exception as exc:  # noqa: BLE001
                 error = f"could not resume session {sid} ({_describe_error(exc)})"
                 # the old session is closed: restoring runs to its end even when the caller is cancelled meanwhile
                 outcome, cancelled = await _run_shielded(
-                    self._restore_after_failed_switch(prev_sid, prev_transcript, prev_ctx))
+                    self._restore_after_failed_switch(prev_sid, prev_transcript, prev_ctx, prev_ctx_size))
                 self._write_status_file()
                 if cancelled:
                     raise asyncio.CancelledError
@@ -1015,7 +1016,9 @@ class AntigravityCoordinatorHost:
             return {"ok": True, "session_id": sid, "title": title, "replayed_count": len(replayed),
                     "replayed_messages": replayed}
 
-    async def _recover_from_cancelled_switch(self, target: str, prev_sid: str, transcript: Any, context_used: int) -> None:
+    async def _recover_from_cancelled_switch(
+        self, target: str, prev_sid: str, transcript: Any, context_used: int, context_size: int
+    ) -> None:
         """A /resume cancelled after the old session closed: never leave the host without a session."""
         drv = self.driver
         if drv is None:
@@ -1028,12 +1031,14 @@ class AntigravityCoordinatorHost:
                 self._write_status_file()
             return
         try:
-            await _run_shielded(self._restore_after_failed_switch(prev_sid, transcript, context_used))
+            await _run_shielded(self._restore_after_failed_switch(prev_sid, transcript, context_used, context_size))
         except Exception:  # noqa: BLE001 - the cancellation is re-raised by the caller
             pass
         self._write_status_file()
 
-    async def _restore_after_failed_switch(self, prev_sid: str, transcript: Any, context_used: int) -> tuple[bool, str]:
+    async def _restore_after_failed_switch(
+        self, prev_sid: str, transcript: Any, context_used: int, context_size: int
+    ) -> tuple[bool, str]:
         """Reopen the previous session (no replay), else a fresh one. (a session is open, what happened)."""
         assert self.driver is not None
         if prev_sid:
@@ -1041,6 +1046,7 @@ class AntigravityCoordinatorHost:
                 await self._resume_driver_session(prev_sid, replay_history=False)
                 self.driver.transcript = transcript
                 self.driver.context_used = context_used
+                self.driver.context_size = context_size
                 self._after_session_change(context_used=context_used)
                 return True, f"kept session {prev_sid}"
             except asyncio.CancelledError:

@@ -1725,5 +1725,114 @@ class AntigravityResumeRound3Test(DeskCase):
         self.assertEqual(order, [("prompt", "slow turn"), ("resume", SID_NEW), ("clear",)])
 
 
+class AntigravityResumeRound4Test(DeskCase):
+    """Regressions for what verification t0029 found in the third round of session resume."""
+
+    _driver = AntigravityResumeTest._driver
+    _write_desk_sessions = AntigravityResumeTest._write_desk_sessions
+    _host = AntigravityResumeTest._host
+
+    # ------------------------------------------------------------------ context usage and capacity
+
+    def test_resuming_another_session_without_replay_starts_from_its_own_context(self) -> None:
+        import asyncio
+
+        from hansa.acp_host import session_driver as sd
+
+        drv = self._driver([])
+        drv._conn = _FakeConn(drv, [])
+        drv.session_id, drv.context_used, drv.context_size = SID_NEW, 701, 500_000
+        asyncio.run(drv.resume_session(SID_OLD, replay_history=False))
+        self.assertEqual((drv.session_id, drv.context_used, drv.context_size), (SID_OLD, 0, sd.DEFAULT_CONTEXT_SIZE))
+        # after close_session cleared the active id, any id is another session
+        drv.context_used, drv.context_size = 701, 500_000
+        asyncio.run(drv.close_session())
+        self.assertEqual(drv.session_id, "")
+        asyncio.run(drv.resume_session(SID_MID, replay_history=False))
+        self.assertEqual((drv.context_used, drv.context_size), (0, sd.DEFAULT_CONTEXT_SIZE))
+        # reattaching the very session already active keeps what it reported
+        drv.context_used, drv.context_size = 701, 500_000
+        asyncio.run(drv.resume_session(SID_MID, replay_history=False))
+        self.assertEqual((drv.context_used, drv.context_size), (701, 500_000))
+
+    def test_a_new_session_starts_from_the_default_capacity(self) -> None:
+        import asyncio
+
+        from hansa.acp_host import session_driver as sd
+
+        class Conn(_FakeConn):
+            async def new_session(self, **kw):
+                return {"sessionId": SID_NEW, "configOptions": []}
+
+        drv = self._driver([])
+        drv._conn = Conn(drv, [])
+        drv.session_id, drv.context_used, drv.context_size = SID_OLD, 701, 500_000
+        asyncio.run(drv.new_session())
+        self.assertEqual((drv.session_id, drv.context_used, drv.context_size), (SID_NEW, 0, sd.DEFAULT_CONTEXT_SIZE))
+
+    def test_a_failed_switch_restores_the_previous_sessions_usage_and_capacity(self) -> None:
+        import asyncio
+
+        from acp import RequestError
+
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_NEW, 300.0))
+        drv = self._driver([])
+        drv._conn = _FakeConn(drv, [], load_error=RequestError(-32002, "Session not found"))
+        drv.session_id, drv.context_used, drv.context_size = SID_NEW, 701, 500_000
+        host, _ = self._host(drv, write_status_file=False)
+        res = asyncio.run(host.switch_session(SID_OLD))
+        self.assertFalse(res["ok"])
+        self.assertEqual(drv._conn.calls[-1][0], "set")  # mode locked on the reopened session
+        self.assertIn(("resume", SID_NEW), [(c[0], c[1].get("session_id")) for c in drv._conn.calls
+                                            if c[0] == "resume"])
+        self.assertEqual((drv.session_id, drv.context_used, drv.context_size), (SID_NEW, 701, 500_000))
+
+    # ------------------------------------------------------------------ cancellation during recovery
+
+    def test_a_second_cancel_during_recovery_keeps_the_lock_until_a_session_is_restored(self) -> None:
+        import asyncio
+
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_NEW, 300.0))
+        drv = _FakeHostDriver()
+        drv.session_id = SID_NEW
+        host, _ = self._host(drv, write_status_file=False)
+        real_resume, real_close = drv.resume_session, drv.close_session
+        seen: dict = {}
+
+        async def run():
+            closing, restoring, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def close_session(*, timeout=1.5):
+                await real_close(timeout=timeout)  # the session id is gone from here on
+                closing.set()
+                await asyncio.Event().wait()  # agy never answers session/close
+
+            async def resume_session(session_id, **kw):
+                if session_id == SID_NEW and kw.get("replay_history") is False:
+                    restoring.set()
+                    await release.wait()  # recovery reopening the old session takes a while
+                return await real_resume(session_id, **kw)
+
+            drv.close_session, drv.resume_session = close_session, resume_session
+            task = asyncio.create_task(host.switch_session(SID_OLD))
+            await asyncio.wait_for(closing.wait(), timeout=10)
+            task.cancel()  # first cancel: during close, so recovery starts
+            await asyncio.wait_for(restoring.wait(), timeout=10)
+            task.cancel()  # second cancel: while recovery restores the old session
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+            seen["done_while_restoring"] = task.done()
+            seen["locked_while_restoring"] = host._turn_lock.locked()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=10)
+
+        asyncio.run(run())
+        self.assertEqual(seen, {"done_while_restoring": False, "locked_while_restoring": True})
+        self.assertFalse(host._turn_lock.locked())
+        self.assertEqual(drv.session_id, SID_NEW)
+        self.assertEqual(drv.calls[-1], ("resume", SID_NEW, "", "", False))
+
+
 if __name__ == "__main__":
     unittest.main()

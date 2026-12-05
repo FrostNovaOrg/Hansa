@@ -677,6 +677,7 @@ class ACPProcessDriver:
         dumped = _to_plain_dict(resp)
         self.transcript = TranscriptBuffer()
         self.context_used = 0
+        self.context_size = DEFAULT_CONTEXT_SIZE  # a new session: never the previous one's capacity
         self._adopt_session(str(dumped.get("sessionId") or ""))
         self._ingest_config_options(dumped.get("configOptions") or [])
         await self._apply_session_config(lock_mode=lock_mode, model=model, thought_level=thought_level)
@@ -814,6 +815,9 @@ class ACPProcessDriver:
         }
         replay_transcript = TranscriptBuffer()
         replayed: list[dict[str, str]] = []
+        # usage carries over only when reattaching the very session already active, without replay;
+        # any other id (also after close_session cleared the active one) starts from 0 and the default size
+        same_session = not replay_history and sid == self.session_id
         context_before = self.context_used
         if replay_history:
             self._replay_recap = _ReplayRecap()
@@ -845,8 +849,8 @@ class ACPProcessDriver:
             ctx_size = None
         dumped = _to_plain_dict(resp)
         self.transcript = replay_transcript
-        self.context_used = int(ctx) if ctx is not None else (0 if replay_history else context_before)
-        if replay_history:
+        self.context_used = int(ctx) if ctx is not None else (context_before if same_session else 0)
+        if not same_session:
             # this session's capacity as its own usage reported it, else the default: never another session's
             self.context_size = int(ctx_size) if ctx_size else DEFAULT_CONTEXT_SIZE
         self._text_chunks = []
