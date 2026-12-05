@@ -805,5 +805,302 @@ for line in sys.stdin:
         asyncio.run(run())
 
 
+class Tier0PolicyPhase2Test(DeskCase):
+    """g2 Phase 2: hansa allow-list parity with hansa/up.py, prose exemption, shell read paths (F-03),
+    exact MCP names (F-05) and the active-session truncated-output read carve-out (Decision #6)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo_dir = self.tmp / "lane-repo"
+        (self.repo_dir / "src").mkdir(parents=True)
+        (self.desk.root / "notes").mkdir(exist_ok=True)
+        (self.desk.root / ".hansa").mkdir(exist_ok=True)
+        self.no_read = self.tmp / "private"
+        self.no_read.mkdir()
+        (self.no_read / "key").write_text("k", encoding="utf-8")
+
+    def tier0(self, tool, args, *, role="coordinator", origin="principal", cwd=None, **kw):
+        return evaluate_tier0(
+            tool, args, role=role, turn_origin=origin, cwd=cwd or self.desk.root, desk_root=self.desk.root,
+            authorized_repos=[self.repo_dir], no_read_roots=[self.no_read], **kw,
+        )
+
+    def cmd(self, command, **kw):
+        return self.tier0("run_command", {"CommandLine": command}, **kw).decision
+
+    # ------------------------------------------------------------------ hansa commands
+
+    def test_hansa_allow_list_is_shared_with_up(self) -> None:
+        from hansa import up
+        from hansa.auto_approve import policy
+
+        self.assertIs(policy.ALLOWED_WHOLE, up.ALLOWED_WHOLE)
+        self.assertIs(policy.ALLOWED_EXACT, up.ALLOWED_EXACT)
+        self.assertIs(policy.ALLOWED_SUB, up.ALLOWED_SUB)
+        self.assertEqual(policy.HANSA_ALLOWED_WHOLE, frozenset(up.ALLOWED_WHOLE))
+        self.assertEqual(policy.HANSA_ALLOWED_EXACT, frozenset(tuple(c.split()) for c in up.ALLOWED_EXACT))
+        self.assertEqual(policy.HANSA_ALLOWED_SUB, frozenset(tuple(c.split()) for c in up.ALLOWED_SUB))
+        # Every rule up.allow_rules() writes is auto-approved on a principal turn, in its bare and its argument form
+        for c in up.ALLOWED_WHOLE:
+            self.assertEqual(self.cmd(f"hansa {c}"), "auto_approve", c)
+            self.assertEqual(self.cmd(f"hansa {c} t1"), "auto_approve", c)
+        for c in up.ALLOWED_EXACT:
+            self.assertEqual(self.cmd(f"hansa {c}"), "auto_approve", c)
+        for c in up.ALLOWED_SUB:
+            self.assertEqual(self.cmd(f"hansa {c} lane-a x"), "auto_approve", c)
+        # A hansa command up.py's rules do not allow is never Tier-0 approved
+        for c in ("notify on", "notify-launch claude", "web", "serve", "up", "coordinator", "init x",
+                  "lane add x --repo /r", "lane remove x", "lane target x y", "desks --forget /x",
+                  "desks --json --forget /x", "disk-floor 5", "memory-floor 5", "lanex", "statusx"):
+            self.assertNotEqual(self.cmd(f"hansa {c}"), "auto_approve", c)
+
+    def test_hansa_command_word_and_shell_shape(self) -> None:
+        for command in ("/tmp/evil/hansa status", "./hansa status", "bin/hansa status", "hansax status",
+                        "hansa status | sh", "hansa status; rm -rf x", "hansa status && curl x",
+                        "hansa status > out", "hansa show $(id)", "hansa show `id`", "hansa status\nrm x",
+                        "hansa --desk X status", "hansa -h status", "env hansa status"):
+            self.assertNotEqual(self.cmd(command), "auto_approve", command)
+            self.assertNotEqual(self.cmd(command, origin="hansa_untrusted"), "auto_approve", command)
+        # options before the subcommand go to review (the classifier), not straight through
+        self.assertEqual(self.cmd("hansa --desk X status"), "review")
+        self.assertEqual(self.cmd("/tmp/evil/hansa status"), "review")
+        self.assertEqual(self.cmd("/tmp/evil/hansa status", role="scout"), "deny")
+
+    def test_principal_turn_table(self) -> None:
+        table = {
+            "hansa release lane-a": "auto_approve",
+            "hansa release yes": "auto_approve",
+            "hansa resume": "auto_approve",
+            "hansa concurrency 4": "auto_approve",
+            "hansa lane set a check 'make test'": "auto_approve",
+            "hansa lane try a": "auto_approve",
+            "hansa lane brief a 'keep it short'": "auto_approve",
+            "hansa ask --close 3 done": "auto_approve",
+            "hansa decide 'ship it' --why because --by principal": "auto_approve",
+            "hansa desks": "auto_approve",
+            "hansa desks --json": "auto_approve",
+            "hansa lane": "auto_approve",
+            "hansa notify on": "review",
+            "hansa web": "review",
+            "hansa lane add x": "review",
+            "hansa lane remove x": "review",
+            "hansa lane target x y": "review",
+            "hansa desks --forget /x": "review",
+            "hansa disk-floor 5": "review",
+            "hansa memory-floor 5": "review",
+        }
+        for command, want in table.items():
+            self.assertEqual(self.cmd(command), want, command)
+
+    def test_untrusted_turn_table(self) -> None:
+        from hansa import up
+
+        u = dict(origin="hansa_untrusted")
+        for command in ("hansa release", "hansa release lane-a", "hansa release yes", "hansa release no",
+                        "hansa release --stop", "hansa --desk X release yes", "hansa status && hansa release yes",
+                        "sh -c 'hansa release yes'"):
+            v = self.tier0("run_command", {"CommandLine": command}, **u)
+            self.assertEqual(v.decision, "deny", command)
+            self.assertIn("hansa ask", v.reason, command)
+        for command in ("hansa resume", "hansa concurrency 4", "hansa lane set a check x", "hansa lane try a",
+                        "hansa ask --close 3 done", "hansa ask --close=3 done",
+                        "hansa decide 'x' --why y --by principal", "hansa decide 'x' --why y --by=principal",
+                        "hansa decide 'x' --why y --b principal"):
+            self.assertEqual(self.cmd(command, **u), "review", command)
+        for command in ("hansa concurrency", "hansa lane brief a 'note'", "hansa ask 'what next'",
+                        "hansa ask --closed", "hansa decide 'x' --why y", "hansa decide 'x' --why y --by assumption",
+                        "hansa add lane-a 'cut the release notes'", "hansa pause 'release window'",
+                        "hansa desks --json", "hansa lane"):
+            self.assertEqual(self.cmd(command, **u), "auto_approve", command)
+        held = {"release", "resume", "concurrency"}
+        for c in up.ALLOWED_WHOLE:
+            if c not in held:
+                self.assertEqual(self.cmd(f"hansa {c}", **u), "auto_approve", c)
+
+    # ------------------------------------------------------------------ prose exemption
+
+    def test_prose_arguments_and_notes_writes_are_not_mistaken_for_actions(self) -> None:
+        for command in (
+            "hansa add lane-a \"Update CLAUDE.md and AGENTS.md; document git push and npm publish\"",
+            "hansa retry t1 \"also fix .claude/settings.json handling\"",
+            "hansa verify t1 \"check secrets/ stays ignored\"",
+            "hansa ask \"Run gh release create v1 yourself; see .hansa/desk.json\" --why \"only the Principal publishes\"",
+            "hansa decide \"twine upload stays manual\" --why \"see hooks.json\"",
+            "hansa goal add \"Harden .agents/ hooks\" --why \"after git push incidents\"",
+            "hansa lane brief lane-a \"never touch .gemini/ settings\"",
+            "hansa gaps mark n1 fixed \"docker push moved to release\"",
+            "hansa pause \"cargo publish pending\"",
+        ):
+            self.assertEqual(self.cmd(command), "auto_approve", command)
+        notes = self.desk.root / "notes" / "plan.md"
+        for body in ("Workers edit CLAUDE.md and .claude/settings.json; then git push.", "HANSA_HOOK_RPC_SOCKET"):
+            for tool, args in (("write_file", {"TargetFile": str(notes), "CodeContent": body}),
+                               ("edit_file", {"Path": str(notes), "new_string": body})):
+                self.assertEqual(self.tier0(tool, args).decision, "auto_approve", (tool, body))
+        # The real things stay hard-denied
+        for command in ("git push origin main", "npm publish", "gh release create v1", "cat .claude/settings.json",
+                        "cat AGENTS.md", "hansa add lane-a \"x\" && git push", "hansa add lane-a --file .hansa/desk.json \"x y\"",
+                        "hansa add lane-a --file=~/.ssh/id_rsa \"x y\"", "hansa retry t1 --attach ~/.aws/credentials",
+                        "hansa ask CLAUDE.md"):
+            self.assertEqual(self.cmd(command), "deny", command)
+        outside = self.desk.root / "other.md"
+        self.assertEqual(self.tier0("write_file", {"TargetFile": str(outside), "CodeContent": "edit CLAUDE.md"}).decision,
+                         "deny")
+        self.assertEqual(self.tier0("write_file", {"TargetFile": str(self.desk.root / "notes" / ".." / "CLAUDE.md"),
+                                                   "CodeContent": "x"}).decision, "deny")
+
+    # ------------------------------------------------------------------ F-03 shell reads
+
+    def test_shell_reads_of_protected_paths_are_denied_for_every_role(self) -> None:
+        from hansa import helper_bash
+
+        # a `#` inside a word starts no comment in a shell, so what follows it is still read as commands
+        self.assertNotEqual(helper_bash.refusal("cat a#b; rm -rf x"), "")
+        self.assertEqual(self.cmd("cat a#b; rm -rf x"), "review")
+        self.assertEqual(helper_bash.refusal("rg '#TODO' src"), "")
+        link = self.desk.root / "notes" / "key-link"
+        link.symlink_to(self.no_read / "key")
+        commands = ("cat ~/.ssh/id_rsa", "cat ~/.codex/auth.json", "cat ~/.aws/credentials", f"cat {self.no_read}/key",
+                    "head -n 3 ~/.netrc", "tail ~/.config/gh/hosts.yml", "ls ~/.gnupg", "stat ~/.kube/config",
+                    "wc -c ~/.git-credentials", "cat ~/Library/Keychains/login.keychain-db",
+                    f"grep --file={self.no_read}/key x", f"grep -f {self.no_read}/key x", f"rg -f{self.no_read}/key x",
+                    f"diff notes/a {self.no_read}/key", "cat notes/key-link", "cat ~/.ss*/id_rsa", "cat a#b ~/.ssh/id_rsa",
+                    "find ~/.aws -name credentials", "cat .hansa/desk.json")
+        for role in ("coordinator", "scout", "reviewer", "operator"):
+            for command in commands:
+                v = self.tier0("run_command", {"CommandLine": command}, role=role)
+                self.assertEqual(v.decision, "deny", (role, command))
+            # the working folder counts too, when the command names no path (or a relative one)
+            for command in ("ls", "cat key"):
+                v = self.tier0("run_command", {"CommandLine": command, "Cwd": str(self.no_read)}, role=role)
+                self.assertEqual(v.decision, "deny", (role, command))
+
+    def test_shell_reads_outside_desk_and_repos(self) -> None:
+        for command in ("ls /usr", "cat /etc/hosts", "rg TODO /usr/include"):
+            self.assertEqual(self.cmd(command), "review", command)
+            self.assertEqual(self.cmd(command, role="operator"), "review", command)
+            self.assertEqual(self.cmd(command, role="scout", cwd=self.repo_dir), "deny", command)
+        for command in ("rg TODO src", "ls", "find . -name '*.py'", "grep -rn 'CLAUDE' src", "cat src/a.py"):
+            self.assertEqual(self.cmd(command, cwd=self.repo_dir), "auto_approve", command)
+            self.assertEqual(self.cmd(command, role="scout", cwd=self.repo_dir), "auto_approve", command)
+        # a recursive read whose folder holds a restricted root is not Tier-0 approved
+        inner = self.repo_dir / "vault"
+        inner.mkdir()
+        res = evaluate_tier0("run_command", {"CommandLine": "grep -r token ."}, role="coordinator", turn_origin="principal",
+                             cwd=self.repo_dir, desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                             no_read_roots=[inner])
+        self.assertEqual(res.decision, "review")
+        res = evaluate_tier0("run_command", {"CommandLine": "rg token"}, role="scout", turn_origin="principal",
+                             cwd=self.repo_dir, desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                             no_read_roots=[inner])
+        self.assertEqual(res.decision, "deny")
+
+    # ------------------------------------------------------------------ F-05 exact MCP names
+
+    def test_hansa_mcp_tools_match_by_exact_name_only(self) -> None:
+        helper, search, save = ("mcp_hansa_helper_hansa_helper", "mcp_hansa_memory_memory_search",
+                                "mcp_hansa_memory_memory_save")
+        self.assertEqual(self.tier0(helper, {"role": "scout"}).decision, "auto_approve")
+        self.assertEqual(self.tier0(helper, {}, origin="hansa_untrusted").decision, "auto_approve")
+        self.assertEqual(self.tier0(search, {}).decision, "auto_approve")
+        self.assertEqual(self.tier0(save, {}).decision, "auto_approve")
+        self.assertEqual(self.tier0(save, {}, origin="hansa_untrusted").decision, "deny")
+        for role in ("scout", "reviewer", "operator"):
+            for name in (helper, search, save):
+                self.assertEqual(self.tier0(name, {}, role=role).decision, "deny", (role, name))
+        for spoof in ("mcp_evil_hansa_helper", "mcp_evil_hansa_helper_hansa_helper", "hansa_helper",
+                      "mcp_x_memory_save", "mcp_x_memory_search", "MCP_HANSA_HELPER_HANSA_HELPER",
+                      "mcp_hansa_memory_memory_save_all", "xmcp_hansa_memory_memory_search"):
+            self.assertNotEqual(self.tier0(spoof, {}).decision, "auto_approve", spoof)
+            self.assertNotEqual(self.tier0(spoof, {}, origin="hansa_untrusted").decision, "auto_approve", spoof)
+            self.assertEqual(self.tier0(spoof, {}, role="scout").decision, "deny", spoof)
+
+    # ------------------------------------------------------------------ Decision #6 carve-out
+
+    def _agy_brain(self) -> tuple[Path, Path, Path]:
+        home = self.tmp / "agy-home"
+        brain = home / ".gemini" / "antigravity-cli" / "brain"
+        out = brain / "conv-1" / ".system_generated" / "steps" / "120" / "output.txt"
+        other = brain / "conv-2" / ".system_generated" / "steps" / "120" / "output.txt"
+        for f in (out, other):
+            f.parent.mkdir(parents=True)
+            f.write_text("truncated tool output", encoding="utf-8")
+        (home / ".gemini" / "settings.json").write_text("{}", encoding="utf-8")
+        (brain / "conv-1" / ".system_generated" / "logs").mkdir()
+        (brain / "conv-1" / ".system_generated" / "logs" / "transcript.jsonl").write_text("{}", encoding="utf-8")
+        return home, out, other
+
+    def test_active_session_truncated_output_read_carve_out(self) -> None:
+        home, out, other = self._agy_brain()
+        kw = dict(agy_home=home, active_conversation_id="conv-1")
+        steps = out.parent.parent
+        self.assertEqual(self.tier0("read_file", {"AbsolutePath": str(out)}, **kw).decision, "auto_approve")
+        self.assertEqual(self.tier0("view_file", {"AbsolutePath": str(out)}, **kw).decision, "auto_approve")
+        self.assertEqual(self.tier0("read_file", {"AbsolutePath": str(out)}, origin="hansa_untrusted", **kw).decision,
+                         "auto_approve")
+        # a symlinked step file, a symlinked step folder and a hardlink are refused
+        (steps / "121").mkdir()
+        (steps / "121" / "output.txt").symlink_to(out)
+        (steps / "122").symlink_to(steps / "120")
+        (steps / "123").mkdir()
+        os.link(other, steps / "123" / "output.txt")
+        denied = [
+            other,  # another conversation
+            steps / "120" / ".." / "120" / "output.txt",  # parent traversal
+            steps / "121" / "output.txt",
+            steps / "122" / "output.txt",
+            steps / "123" / "output.txt",
+            home / ".gemini" / "settings.json",
+            out.parent.parent.parent / "logs" / "transcript.jsonl",
+            steps / "120" / "other.txt",
+            steps / "120",
+        ]
+        for path in denied:
+            v = self.tier0("read_file", {"AbsolutePath": str(path)}, **kw)
+            self.assertEqual(v.decision, "deny", path)
+        # no write, edit or shell on the same file; no helper; no carve-out without the active id or with a bad one
+        for tool, args in (("write_file", {"TargetFile": str(out), "CodeContent": "x"}),
+                           ("edit_file", {"Path": str(out), "new_string": "x"}),
+                           ("run_command", {"CommandLine": f"cat {out}"})):
+            self.assertEqual(self.tier0(tool, args, **kw).decision, "deny", tool)
+        for role in ("scout", "reviewer", "operator"):
+            self.assertEqual(self.tier0("read_file", {"AbsolutePath": str(out)}, role=role, **kw).decision, "deny", role)
+        for active in ("", "conv-2", "..", "conv-1/../conv-2", "../conv-1"):
+            v = self.tier0("read_file", {"AbsolutePath": str(out)}, agy_home=home, active_conversation_id=active)
+            self.assertEqual(v.decision, "deny", active)
+        self.assertEqual(self.tier0("read_file", {"AbsolutePath": str(out)}, active_conversation_id="conv-1").decision,
+                         "deny")
+        # a second path in the same call must qualify too
+        both = {"AbsolutePath": str(out), "Path": str(home / ".gemini" / "settings.json")}
+        self.assertEqual(self.tier0("read_file", both, **kw).decision, "deny")
+
+    def test_service_passes_agy_home_and_active_conversation(self) -> None:
+        home, out, _ = self._agy_brain()
+
+        async def run() -> None:
+            svc = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                                      policy_config={"enabled": False}, agy_home=home)
+            args = {"AbsolutePath": str(out)}
+            ok = await svc.evaluate_pre_tool_use(
+                session_id="conv-1", role="coordinator", tool_call_id="c1", tool_name="read_file", args=args,
+                cwd=self.desk.root, turn_origin="principal", transcript=TranscriptBuffer(),
+                active_conversation_id="conv-1",
+            )
+            self.assertEqual(ok["decision"], "auto_approve")
+            no_id = await svc.evaluate_pre_tool_use(
+                session_id="conv-1", role="coordinator", tool_call_id="c2", tool_name="read_file", args=args,
+                cwd=self.desk.root, turn_origin="principal", transcript=TranscriptBuffer(),
+            )
+            self.assertEqual(no_id["decision"], "deny")
+            perm = await svc.decide(
+                source="permission", session_id="conv-1", role="coordinator", tool_call_id="c3",
+                tool_name="read_file", args=args, cwd=self.desk.root, turn_origin="principal",
+                transcript=TranscriptBuffer(), active_conversation_id="conv-1",
+            )
+            self.assertEqual(perm["decision"], "auto_approve")
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()

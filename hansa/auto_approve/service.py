@@ -155,8 +155,13 @@ class AutoApprovalService:
         on_lockdown: Callable[[dict[str, Any]], Any] | None = None,
         on_alert: Callable[[dict[str, Any]], Any] | None = None,
         clock: Callable[[], float] = time.time,
+        agy_home: Path | str | None = None,
     ) -> None:
         self.desk_root = Path(desk_root).resolve()
+        # The coordinator's Antigravity HOME (its `.gemini/antigravity-cli/brain/<conversation>` lives there);
+        # with the active conversation id it opens Tier 0's read-only carve-out for that conversation's own
+        # truncated tool output. None: no carve-out.
+        self.agy_home: Path | None = Path(agy_home) if agy_home else None
         self.authorized_repos = [Path(r).resolve() for r in authorized_repos]
         self.no_read_roots = [Path(r).resolve() for r in (no_read_roots or [])]
         self.config = dict(policy_config or {})
@@ -348,6 +353,7 @@ class AutoApprovalService:
         cwd: Path,
         turn_origin: str,
         transcript: TranscriptBuffer,
+        active_conversation_id: str = "",
     ) -> dict[str, str]:
         """Unified entry point: `source` is "pre_tool_use" (hook RPC) or "permission" (ACP prompt)."""
         kwargs = dict(
@@ -359,6 +365,7 @@ class AutoApprovalService:
             cwd=cwd,
             turn_origin=turn_origin,
             transcript=transcript,
+            active_conversation_id=active_conversation_id,
         )
         if source == "permission":
             return await self.evaluate_permission_request(**kwargs)
@@ -375,6 +382,7 @@ class AutoApprovalService:
         cwd: Path,
         turn_origin: str,
         transcript: TranscriptBuffer,
+        active_conversation_id: str = "",
     ) -> dict[str, str]:
         """Resolve an ACP `session/request_permission` autonomously (never an interactive prompt).
 
@@ -401,6 +409,7 @@ class AutoApprovalService:
             cwd=cwd,
             turn_origin=turn_origin,
             transcript=transcript,
+            active_conversation_id=active_conversation_id,
         )
 
     async def evaluate_pre_tool_use(
@@ -414,8 +423,12 @@ class AutoApprovalService:
         cwd: Path,
         turn_origin: str,
         transcript: TranscriptBuffer,
+        active_conversation_id: str = "",
     ) -> dict[str, str]:
-        """Evaluate one tool call and return an exact `auto_approve` / `deny` decision dict."""
+        """Evaluate one tool call and return an exact `auto_approve` / `deny` decision dict.
+
+        `active_conversation_id` is the coordinator's active conversation as the host knows it (never taken
+        from the model); '' for helpers and unknown sessions."""
         try:
             result = await self._evaluate(
                 session_id=session_id,
@@ -426,6 +439,7 @@ class AutoApprovalService:
                 cwd=Path(cwd),
                 turn_origin=turn_origin,
                 transcript=transcript if transcript is not None else TranscriptBuffer(),
+                active_conversation_id=active_conversation_id,
             )
         except asyncio.CancelledError:
             raise
@@ -542,6 +556,7 @@ class AutoApprovalService:
         cwd: Path,
         turn_origin: str,
         transcript: TranscriptBuffer,
+        active_conversation_id: str = "",
     ) -> dict[str, str]:
         started = self._clock()
         fp = evidence_fingerprint(tool_name, args, str(cwd))
@@ -564,6 +579,8 @@ class AutoApprovalService:
             no_read_roots=self.no_read_roots,
             always_ask_patterns=list(self.config.get("always_ask_patterns") or []),
             allow_command_prefixes=list(self.config.get("allow_command_prefixes") or []),
+            agy_home=self.agy_home,
+            active_conversation_id=active_conversation_id,
         )
         if t0.decision != "review":
             decision = t0.decision if t0.decision in FINAL_DECISIONS else "deny"

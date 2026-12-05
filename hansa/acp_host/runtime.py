@@ -319,6 +319,7 @@ class AntigravityCoordinatorHost:
                 cwd=cwd,
                 turn_origin=turn_origin,
                 transcript=transcript,
+                active_conversation_id=self._active_conversation_id(ev.session_id, role),
             )
             await self._emit(
                 {
@@ -334,6 +335,17 @@ class AntigravityCoordinatorHost:
             return decision.get("decision") == "auto_approve"
         except Exception:  # noqa: BLE001 - fail-closed: reject once
             return False
+
+    def _active_conversation_id(self, session_id: str, role: str) -> str:
+        """The coordinator's active conversation id when this call comes from exactly that conversation, else ''.
+
+        Opens Tier 0's read-only carve-out for the conversation's own truncated tool output: the id is the
+        host's own (the driver's session), and the call's conversationId must equal it, so a helper's or an
+        unknown session's call never gets it."""
+        drv = self.driver
+        if role != "coordinator" or drv is None or not drv.session_id or session_id != drv.session_id:
+            return ""
+        return drv.session_id
 
     def _resolve_call_context(
         self,
@@ -515,6 +527,7 @@ class AntigravityCoordinatorHost:
             cwd=cwd,
             turn_origin=turn_origin,
             transcript=transcript,
+            active_conversation_id=self._active_conversation_id(session_id, role),
         )
         await self._emit(
             {
@@ -608,6 +621,7 @@ class AntigravityCoordinatorHost:
                 on_challenge=self._on_challenge,
                 on_lockdown=self._on_lockdown_event,
                 on_alert=self._on_alert_event,
+                agy_home=self.env.get("HOME") or os.path.expanduser("~"),
             )
 
             # 3. Start Pseudo-Subagent Helper Broker + background warm pool
