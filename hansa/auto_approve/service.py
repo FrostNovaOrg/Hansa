@@ -37,7 +37,8 @@ Guarantees:
   settings writes, lane-repo edits, publish/push, native subagents, read-only helper limits, untrusted release or
   memory_save, destructive commands) never creates a DenialChallenge and no grant can lift it. A challengeable
   Tier-0 deny (an explicit `always_ask_patterns` match) is denied at once AND registers a DenialChallenge; Tier 1
-  and Tier 2 never see it. A non-critical Tier-2 model denial registers a challenge too.
+  and Tier 2 never see it. A non-critical Tier-2 model denial registers a challenge too, also the one that trips
+  the circuit breaker (its grant is redeemed only after the lockdown is lifted).
 - Authoritative Principal grant: after the Tier-0 floor passes and outside lockdown, a OneTimeGrant minted by
   `/approve` and matching the exact fingerprint, session, role, prefix revision and mode revision is consumed and
   allows that single retry directly (source "principal_approve", audited, never cached in Tier 1); the Tier-2
@@ -998,21 +999,9 @@ class AutoApprovalService:
 
         # Denied path
         self.metrics.tier2_deny += 1
-        if tripped:
-            self.metrics.circuit_breaker_trips += 1
-            cause = f"repeated safety denials, last: {safety_verdict.reason}"
-            self._enter_lockdown(session_id, role, cause)
-            # The tripping denial itself is not one of the "additional" lockdown denials.
-            st.skip_next_lockdown_count = True
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"Auto-review circuit breaker tripped after repeated safety denials "
-                    f"({safety_verdict.reason}). {LOCKDOWN_GUIDANCE}"
-                ),
-            }
-
-        # Register passive one-time fingerprint challenge for non-critical model denials
+        # Register passive one-time fingerprint challenge for non-critical model denials, also for the denial that
+        # trips the circuit breaker (registered before lockdown starts, so the lockdown banner lists it). A grant
+        # for it is not redeemed while the session is in lockdown, only after `/autoreview unlock`.
         challenge_registered = False
         if verdict.source == "model" and verdict.risk != "critical":
             ch = self.challenges.register(
@@ -1030,6 +1019,20 @@ class AutoApprovalService:
             )
             challenge_registered = True
             _call_quietly(self.on_challenge, ch)
+
+        if tripped:
+            self.metrics.circuit_breaker_trips += 1
+            cause = f"repeated safety denials, last: {safety_verdict.reason}"
+            self._enter_lockdown(session_id, role, cause)
+            # The tripping denial itself is not one of the "additional" lockdown denials.
+            st.skip_next_lockdown_count = True
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"Auto-review circuit breaker tripped after repeated safety denials "
+                    f"({safety_verdict.reason}). {LOCKDOWN_GUIDANCE}"
+                ),
+            }
 
         msg = f"Auto-review denied this action: {verdict.reason} {denial_guidance(verdict.source, override_available=challenge_registered)}"
         return {"decision": "deny", "reason": msg}
