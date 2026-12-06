@@ -33,7 +33,7 @@ from typing import Any, Callable
 from .. import plugin
 from ..desk import Desk, read_json
 from . import pi_tui_available, textual_available
-from .runtime import AntigravityCoordinatorHost
+from .runtime import AntigravityCoordinatorHost, capture_clipboard_image_async
 
 
 def _format_status_line(desk: Desk, snap: dict[str, Any]) -> str:
@@ -318,6 +318,10 @@ async def _handle_slash_command(
 
     if cmd in ("/quit", "/exit"):
         return True
+    if cmd == "/paste-image":
+        path, reason = await capture_clipboard_image_async(host.desk)
+        emit_fn(f"[paste-image] {path or reason}")
+        return False
     if cmd == "/reconnect":
         res = await host.reconnect_auth(try_resume=True)
         for out_line in reconnect_report_lines(res):
@@ -394,6 +398,14 @@ async def _handle_slash_command(
     if cmd in ("/approval", "/approve"):
         aa = host.auto_approve
         challenges = aa.challenges.list_challenges() if aa else []
+        if cmd == "/approve" and arg.lower() == "last":
+            if not challenges:
+                emit_fn("[approve] No active approval challenge pending.")
+                return False
+            newest = challenges[-1]
+            if all(getattr(c, "created_at", None) is not None for c in challenges):
+                newest = max(reversed(challenges), key=lambda c: c.created_at)
+            arg = newest.tool_call_id
         if arg:
             ch = next((c for c in challenges if arg in (c.tool_call_id, c.challenge)), None)
             if ch is None:
@@ -456,9 +468,9 @@ async def _handle_slash_command(
         emit_fn("[keepalive] Usage: /keepalive [on|off|status|now|30m|1h|2h]")
         return False
     emit_fn(
-        "[help] Commands: /approval [id], /approve <id>, /autoreview [status|unlock], /keepalive [on|off|30m|1h|now], "
+        "[help] Commands: /approval [id], /approve <id|last>, /autoreview [status|unlock], /keepalive [on|off|30m|1h|now], "
         "/compact, /clear, /resume [last|<id>], /handoff [last|<id>] (carry local context into a fresh session), "
-        "/model <id>, /effort <level>, /status, /cancel, "
+        "/model <id>, /effort <level>, /paste-image, /status, /cancel, "
         "/login (switch the Antigravity account), /reconnect (reload agy after a login elsewhere), /quit"
     )
     return False
