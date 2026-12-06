@@ -739,23 +739,61 @@ class ResumeSelectList extends SelectList {
 // The /approve picker: one row per challenge, "[risk] short-id tool" (the risk first, so a 20-column pane still
 // shows it), then the selected challenge's full ID, command preview and cwd on rows of their own, so a long
 // command can never push the cwd out of view.
+//
+// Height: the TUI cuts an overlay at its maxHeight. The list gets rowBudget() rows (the overlay's height less its
+// frame); the detail rows shrink first (preview, then ID, then the cwd's wrap), then fewer challenges are shown at
+// once (the list scrolls), so the selected challenge's cwd always stays inside the budget.
+const APPROVE_PICKER_MAX_HEIGHT_PCT = 80;
+const FRAME_CHROME_ROWS = 5;  // FramedOverlay: top border, subtitle, footer rule, footer hint, bottom border
+const CHALLENGE_DETAIL_CAPS = [
+  { role: true, id: 2, preview: 3, cwd: 6 },
+  { role: true, id: 1, preview: 2, cwd: 4 },
+  { role: true, id: 1, preview: 1, cwd: 3 },
+  { role: false, id: 1, preview: 1, cwd: 2 },
+  { role: false, id: 0, preview: 1, cwd: 2 },
+  { role: false, id: 0, preview: 0, cwd: 1 },
+];
+
 class ChallengeSelectList extends SelectList {
-  render(width) {
-    const w = Math.max(1, Math.floor(width));
-    const rows = super.render(w);
-    const d = this.getSelectedItem()?.details;
-    if (!d) return rows;
-    const innerW = Math.max(1, w - 2);
+  constructor(items, maxVisible, theme, layout = {}, rowBudget = () => Infinity) {
+    super(items, maxVisible, theme, layout);
+    this.maxListRows = Math.max(1, Math.floor(Number(maxVisible) || 1));
+    this.rowBudget = rowBudget;
+  }
+  detailRows(d, innerW, caps) {
     const detail = (label, text, maxRows) => {
+      if (maxRows <= 0) return [];
       const wrapped = wrapTextWithAnsi(`${label} ${text}`, innerW);
       const shown = wrapped.slice(0, maxRows);
       if (wrapped.length > shown.length) shown[shown.length - 1] = truncateToWidth(`${shown.at(-1)}…`, innerW, "…");
       return shown.map((line) => `  ${cDim(line)}`);
     };
-    const out = [...rows, `  ${challengeRiskBadge(d.risk)} ${cDim(oneLine(d.role, 24))}`];
-    out.push(...detail("ID", d.id, 2));
-    if (d.preview) out.push(...detail("命令", d.preview, 3));
-    out.push(...detail("cwd", d.cwd || "（未记录）", 6));
+    const out = caps.role ? [`  ${challengeRiskBadge(d.risk)} ${cDim(oneLine(d.role, 24))}`] : [];
+    out.push(...detail("ID", d.id, caps.id));
+    if (d.preview) out.push(...detail("命令", d.preview, caps.preview));
+    out.push(...detail("cwd", d.cwd || "（未记录）", caps.cwd));
+    return out;
+  }
+  render(width) {
+    const w = Math.max(1, Math.floor(width));
+    const d = this.getSelectedItem()?.details;
+    if (!d) return super.render(w);
+    const innerW = Math.max(1, w - 2);
+    const n = (this.filteredItems ?? this.items).length;
+    const rawBudget = Math.floor(Number(this.rowBudget?.()));
+    const budget = Number.isFinite(rawBudget) ? Math.max(1, rawBudget) : Infinity;
+    const listRows = (visible) => visible + (n > visible ? 1 : 0);  // the real SelectList adds "(i/n)" when it scrolls
+    let details = this.detailRows(d, innerW, CHALLENGE_DETAIL_CAPS[0]);
+    for (const caps of CHALLENGE_DETAIL_CAPS) {
+      details = this.detailRows(d, innerW, caps);
+      if (details.length + listRows(1) <= budget) break;
+    }
+    let visible = Math.max(1, Math.min(this.maxListRows, n));
+    while (visible > 1 && listRows(visible) + details.length > budget) visible -= 1;
+    this.maxVisible = visible;
+    let out = [...super.render(w), ...details];
+    // a pane too short even for that: keep the bottom rows, where the cwd is
+    if (out.length > budget) out = out.slice(out.length - budget);
     return clampLines(out, w);
   }
 }
@@ -1224,7 +1262,13 @@ function main() {
     closeOverlay();
     // newest first: the challenge just reported is usually the one to allow
     items.reverse();
-    const list = new ChallengeSelectList(items, Math.min(8, items.length), SELECT_LIST_THEME);
+    // the rows the list may use: the overlay's maxHeight share of the terminal, less the frame around the list
+    const rowBudget = () => {
+      const rows = Number(terminal.rows);
+      if (!Number.isFinite(rows) || rows <= 0) return Infinity;
+      return Math.floor((rows * APPROVE_PICKER_MAX_HEIGHT_PCT) / 100) - FRAME_CHROME_ROWS;
+    };
+    const list = new ChallengeSelectList(items, Math.min(8, items.length), SELECT_LIST_THEME, {}, rowBudget);
     list.onSelect = (item) => {
       closeOverlay();
       sendJson({ type: "slash", line: `/approve ${item.value}` });
@@ -1242,7 +1286,7 @@ function main() {
       anchor: "center",
       width: "80%",
       minWidth: 48,
-      maxHeight: "60%",
+      maxHeight: `${APPROVE_PICKER_MAX_HEIGHT_PCT}%`,
     });
   }
 
@@ -1365,6 +1409,21 @@ function main() {
     return typeof editor.getExpandedText === "function" ? editor.getExpandedText() : editor.getText();
   }
 
+  // Enter as the editor submits it: not Ctrl+J (a line feed, which also reads as "enter") and not the editor's
+  // "\ then Enter" newline for terminals without Shift+Enter
+  function isSubmitEnter(data) {
+    if (!matchesKey(data, "enter") || matchesKey(data, "ctrl+j") || data === "\n") return false;
+    if (typeof editor.getCursor === "function" && typeof editor.getLines === "function") {
+      const { line, col } = editor.getCursor();
+      if (col > 0 && String(editor.getLines()[line] || "")[col - 1] === "\\") return false;
+    }
+    return true;
+  }
+
+  function editorAutocompleteOpen() {
+    return typeof editor.isShowingAutocomplete === "function" && Boolean(editor.isShowingAutocomplete());
+  }
+
   function editorIsEmpty() {
     return String(editor.getText() || "").trim() === "";
   }
@@ -1399,23 +1458,36 @@ function main() {
 
     // Alt+Enter while a turn runs: interrupt it and send this text first (ahead of the editor's own Enter handling)
     if (matchesKey(data, "alt+enter") && !activeOverlayHandle && state.busy && !editorIsEmpty()) {
-      const text = editorFullText().trim();
+      // the draft is sent as written (leading indentation, trailing spaces and newlines kept); trim only to test it
+      const raw = editorFullText();
       // only a real command ("/compact", "/queue clear") is kept for Enter; a path such as /tmp/example is steered
-      if (isRegisteredSlashCommand(text)) {
+      if (isRegisteredSlashCommand(raw.trim())) {
         addNotice(cCyan("[steer]"), "斜杠命令请直接按 Enter 执行；Alt+Enter 只用于中断并发送普通指引");
         return { consume: true };
       }
       editor.setText("");
-      editor.addToHistory(text);
-      steer(text);
+      editor.addToHistory(raw.trim());
+      steer(raw);
       tui.requestRender();
       return { consume: true };
     }
 
+    // Enter on a "/steer ..." draft: taken here, before the editor trims what it submits, so the guidance keeps
+    // its first-line indentation and trailing whitespace. An open completion menu keeps Enter.
+    if (isSubmitEnter(data) && !activeOverlayHandle && !editorAutocompleteOpen()) {
+      const raw = editorFullText();
+      if (/^\s*\/steer(?:\s|$)/i.test(raw)) {
+        editor.setText("");
+        editor.addToHistory(raw.trim());
+        steer(steerArgument(raw));
+        tui.requestRender();
+        return { consume: true };
+      }
+    }
+
     // Alt+Up (or Up in an empty editor) while prompts wait: take the newest queued one back into the editor
     if (!activeOverlayHandle && state.queuedItems.length > 0) {
-      const autocompleteOpen = typeof editor.isShowingAutocomplete === "function" && editor.isShowingAutocomplete();
-      if (matchesKey(data, "alt+up") || (matchesKey(data, "up") && editorIsEmpty() && !autocompleteOpen)) {
+      if (matchesKey(data, "alt+up") || (matchesKey(data, "up") && editorIsEmpty() && !editorAutocompleteOpen())) {
         popQueued();
         return { consume: true };
       }
@@ -1478,7 +1550,8 @@ function main() {
 
   // ── Editor submit handler ────────────────────────────────────────────────
   editor.onSubmit = (rawText) => {
-    const text = String(rawText || "").trim();
+    const raw = String(rawText || "");
+    const text = raw.trim();
     if (!text) return;
     editor.addToHistory(text);
 
@@ -1507,7 +1580,7 @@ function main() {
         return;
       }
       if (cmd === "/steer") {
-        steer(steerArgument(text));
+        steer(steerArgument(raw));  // as written: only "/steer" and its one separator are removed
         return;
       }
       if (cmd === "/resume" && !arg) {
@@ -1955,7 +2028,9 @@ function main() {
 }
 
 export {
+  APPROVE_PICKER_MAX_HEIGHT_PCT,
   AUTH_ERROR_WHAT,
+  FRAME_CHROME_ROWS,
   ArgumentAwareAutocompleteProvider,
   ChallengeSelectList,
   FooterBar,

@@ -99,7 +99,7 @@ class StubAutocompleteProvider {
 
 // launch({ realComponents: true }) uses pi-tui's own Editor, autocomplete provider, SelectList and key matching
 // (only when the pi-tui dist path is given); keys are then sent as the terminal's byte sequences.
-async function launch({ realComponents = false } = {}) {
+async function launch({ realComponents = false, terminalRows } = {}) {
   const useReal = Boolean(realComponents && real);
   const sent = [];
   const socket = Object.assign(new EventEmitter(), {
@@ -118,7 +118,8 @@ async function launch({ realComponents = false } = {}) {
       },
     },
     "@earendil-works/pi-tui": {
-      Container, Markdown, Text, Spacer: class {}, ProcessTerminal: class {},
+      Container, Markdown, Text, Spacer: class {},
+      ProcessTerminal: class { get rows() { return screen?.terminalRows ?? terminalRows; } },
       CombinedAutocompleteProvider: useReal ? real.CombinedAutocompleteProvider : StubAutocompleteProvider,
       Editor: useReal ? real.Editor : class {
         text = "";
@@ -143,13 +144,19 @@ async function launch({ realComponents = false } = {}) {
         stop() {}
       },
       SelectList: useReal ? real.SelectList : class {
-        constructor(items) { this.items = items; }
+        constructor(items, maxVisible) { this.items = items; this.maxVisible = maxVisible ?? items.length; }
         setSelectedIndex(index) { this.selectedIndex = index; }
         getSelectedItem() { return this.items[this.selectedIndex || 0]; }
-        // like the real SelectList: one row per item, the selected one marked, never wider than the width
+        // like the real SelectList: maxVisible rows around the selected one (then "(i/n)"), never wider than the width
         render(width) {
-          return this.items.map((i, n) => truncateToWidth(
-            `${n === (this.selectedIndex || 0) ? "→ " : "  "}${i.label}  ${i.description || ""}`.trimEnd(), width, ""));
+          const sel = this.selectedIndex || 0;
+          const mv = Math.max(1, this.maxVisible);
+          const start = Math.max(0, Math.min(sel - Math.floor(mv / 2), this.items.length - mv));
+          const end = Math.min(start + mv, this.items.length);
+          const rows = this.items.slice(start, end).map((i, k) => truncateToWidth(
+            `${start + k === sel ? "→ " : "  "}${i.label}  ${i.description || ""}`.trimEnd(), width, ""));
+          if (start > 0 || end < this.items.length) rows.push(`  (${sel + 1}/${this.items.length})`);
+          return rows;
         }
         invalidate() {}
         handleInput() {}
@@ -162,12 +169,14 @@ async function launch({ realComponents = false } = {}) {
         addInputListener(fn) { this.input = fn; }
         start() { this.starts = (this.starts || 0) + 1; }
         stop() { this.stops = (this.stops || 0) + 1; }
-        showOverlay(overlay) {
+        showOverlay(overlay, options) {
           this.overlay = overlay;
+          this.overlayOptions = options;
           return { hide: () => { this.overlay = null; } };
         }
       },
-      matchesKey: useReal ? real.matchesKey : (data, key) => data === key,
+      // a line feed reads as both "enter" and "ctrl+j", as in pi-tui
+      matchesKey: useReal ? real.matchesKey : (data, key) => data === key || (data === "\n" && ["enter", "ctrl+j"].includes(key)),
       truncateToWidth, visibleWidth, wrapTextWithAnsi,
     },
   };
@@ -618,7 +627,8 @@ const widthsOk = (name, lines, width) => {
   q.editor.setText("  stop and look at the failing test  ");
   before = q.sent.length;
   assert.equal(q.screen.input("alt+enter")?.consume, true);
-  assert.deepEqual(q.sent.slice(before), [{ type: "steer", text: "stop and look at the failing test" }]);
+  // sent as written: the leading and trailing spaces are the principal's (only the history entry is trimmed)
+  assert.deepEqual(q.sent.slice(before), [{ type: "steer", text: "  stop and look at the failing test  " }]);
   assert.equal(q.editor.text, "");
   assert.equal(q.editor.history.at(-1), "stop and look at the failing test");
   // a slash command is not steered
@@ -666,7 +676,38 @@ const widthsOk = (name, lines, width) => {
   q.editor.setText("line one\n  indented two");
   q.screen.input("alt+enter");
   assert.deepEqual(q.sent.at(-1), { type: "steer", text: "line one\n  indented two" });
+  q.editor.setText("    first line indented\n  second\ntrailing  \n\n");
+  q.screen.input("alt+enter");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: "    first line indented\n  second\ntrailing  \n\n" });
   q.reply("status", { snapshot: { busy: false } });
+  // Enter on a /steer draft is taken before the editor trims its submission: every space and newline is kept
+  q.editor.setText("/steer\n    first line indented\n\tinner tab\ntrailing  \n\n");
+  before = q.sent.length;
+  assert.equal(q.screen.input("enter")?.consume, true);
+  assert.deepEqual(q.sent.slice(before), [{ type: "steer", text: "    first line indented\n\tinner tab\ntrailing  \n\n" }]);
+  assert.equal(q.editor.text, "");
+  assert.equal(q.editor.history.at(-1), "/steer\n    first line indented\n\tinner tab\ntrailing");
+  q.editor.setText("  /steer   three spaces, one is the separator ");
+  q.screen.input("enter");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: "  three spaces, one is the separator " });
+  // other drafts, an open completion menu, or "/steering" leave Enter to the editor
+  for (const [draft, menu] of [["plain prompt  ", false], ["/steer", true], ["/steering wheel", false]]) {
+    q.editor.setText(draft);
+    q.editor.autocompleteOpen = menu;
+    before = q.sent.length;
+    assert.equal(q.screen.input("enter"), undefined, draft);
+    assert.equal(q.sent.length, before, draft);
+  }
+  q.editor.autocompleteOpen = false;
+  // Ctrl+J (a line feed) is the editor's newline, never a submit
+  q.editor.setText("/steer first line");
+  before = q.sent.length;
+  assert.equal(q.screen.input("\n"), undefined);
+  assert.equal(q.sent.length, before);
+  // what reaches onSubmit (the editor's Enter) is steered as written too, trailing whitespace included
+  q.editor.onSubmit("/steer keep this  \n\n");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: "keep this  \n\n" });
+  q.editor.setText("");
   before = q.sent.length;
   q.editor.onSubmit("/steer");
   assert.equal(q.sent.length, before);
@@ -878,6 +919,61 @@ function checkApprovePicker(overlay, previewWord, cwd) {
   assert.deepEqual(Array.from(approve.getArgumentCompletions("call-n"), (i) => i.value), ["call-newer-0002"]);
 }
 
+// ── t0144: in a 120x24 terminal with many challenges the picker fits its maxHeight, the selected cwd included ──
+const manyChallenges = Array.from({ length: 9 }, (_, i) => ({
+  tool_call_id: `toolu_${String(i).padStart(2, "0")}_challenge_id_long`, challenge: `c${i}`, tool_name: "run_command",
+  risk: ["low", "medium", "high"][i % 3], role: i % 2 ? "helper:operator" : "coordinator",
+  args: { CommandLine: `python3 -m unittest ${"tests.test_module_with_a_long_name ".repeat(6)}-v # ${i}` },
+  cwd: `/Users/someone/work/desk/worktrees/a/very/deep/repository/folder/number-${i}/sub`, created_at: i,
+}));
+// What the TUI shows of the picker in a cols x rows terminal: rendered at the overlay's width, cut at its maxHeight.
+function checkPickerFits(app, cols, rows) {
+  const opts = app.screen.overlayOptions;
+  const pct = Number(/^(\d+)%$/.exec(opts.maxHeight)?.[1]);
+  assert(pct > 0, `maxHeight is a share of the terminal: ${opts.maxHeight}`);
+  const maxHeight = Math.floor((rows * pct) / 100);
+  const width = Math.max(1, Math.min(cols, Math.max(Math.floor((cols * Number(/^(\d+)%$/.exec(opts.width)[1])) / 100),
+    opts.minWidth ?? 0)));
+  const list = app.screen.overlay.list;
+  for (const index of [0, 4, manyChallenges.length - 1]) {
+    list.setSelectedIndex(index);
+    const lines = app.screen.overlay.render(width);
+    widthsOk(`picker ${cols}x${rows}`, lines, width);
+    assert(lines.length <= maxHeight, `picker ${cols}x${rows} is ${lines.length} rows, cut at ${maxHeight}`);
+    const shown = lines.slice(0, maxHeight).map(plain);
+    assert.match(shown.at(-1), /╰─*╯/, `the frame closes inside ${maxHeight} rows`);
+    const detail = shown.map((r) => r.replace(/^[│\s]+|[│\s]+$/g, ""));
+    const cwdAt = detail.findIndex((r) => /^cwd( |$)/.test(r));
+    assert(cwdAt > 0, `cwd row shown at ${cols}x${rows}, selection ${index}:\n${shown.join("\n")}`);
+    const selected = shown.find((r) => r.includes("→ "));
+    assert.match(selected, /→ \[(low|medium|high)\]/, `risk badge on the selected row at ${cols}x${rows}`);
+    if (cols >= 120) {
+      const item = list.getSelectedItem();
+      const cwd = item.details.cwd;
+      assert(detail.slice(cwdAt).join("").includes(`cwd ${cwd}`), `whole cwd at ${cols}x${rows}: ${detail[cwdAt]}`);
+      assert(detail.join("").includes(`ID ${item.value}`), `full ID at ${cols}x${rows}`);
+      assert(shown.join("\n").includes("python3 -m unittest"), `command preview at ${cols}x${rows}`);
+      // all of the challenges that fit are listed, the list scrolls for the rest
+      if (rows >= 24) assert(shown.filter((r) => /^│ [→ ] \[\w+\] toolu_/.test(r)).length >= 4, `list rows at ${cols}x${rows}`);
+    }
+  }
+}
+for (const [cols, rows] of [[120, 24], [120, 32], [80, 24], [40, 24], [20, 24], [120, 16], [40, 16], [20, 16]]) {
+  const p = await launch({ terminalRows: rows });
+  p.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: manyChallenges } });
+  p.editor.onSubmit("/approve");
+  assert(p.screen.overlay, `picker opened at ${cols}x${rows}`);
+  checkPickerFits(p, cols, rows);
+}
+{
+  // without a known terminal height nothing is cut: all eight shown, the full details below
+  const p = await launch();
+  p.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: manyChallenges } });
+  p.editor.onSubmit("/approve");
+  const rowsShown = p.screen.overlay.render(96).map(plain).filter((r) => /^│ [→ ] \[\w+\] toolu_/.test(r));
+  assert.equal(rowsShown.length, 8);
+}
+
 // ── g6 with pi-tui's own Editor, autocomplete and SelectList, driven by terminal byte sequences ──
 let realChecks = "skipped (no pi-tui dist path given)";
 if (real) {
@@ -933,6 +1029,12 @@ if (real) {
   r.press(KEY.enter);
   await settle();
   assert.deepEqual(r.sent.at(-1), { type: "steer", text: "repair this\n  preserve indentation" });
+  // a pasted /steer with first-line indentation and trailing spaces and newline: sent exactly as pasted
+  paste("/steer\n  第一行\n    第二行  \n");
+  r.press(KEY.enter);
+  await settle();
+  assert.deepEqual(r.sent.at(-1), { type: "steer", text: "  第一行\n    第二行  \n" });
+  assert.equal(r.editor.getText(), "");
 
   // busy Alt+Enter steers a draft that starts with a path; a real command stays in the editor
   r.reply("status", { snapshot: { session_id: "s1", busy: true, challenges } });
@@ -964,6 +1066,13 @@ if (real) {
   assert.deepEqual(r.sent.at(-1), { type: "paste_image" });
   r.reply("insert_text", { text: "/desk/.hansa/attachments/pasted-1.png" });
   assert.equal(r.editor.getText(), "compare /desk/.hansa/attachments/pasted-1.png with the old one");
+  // the real SelectList in a 120x24 terminal with nine challenges
+  const tall = await launch({ realComponents: true, terminalRows: 24 });
+  tall.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: manyChallenges } });
+  tall.editor.onSubmit("/approve");
+  checkPickerFits(tall, 120, 24);
+  tall.screen.terminalRows = 18;  // the terminal shrank while the picker was open: the next render fits again
+  checkPickerFits(tall, 120, 18);
   realChecks = "passed";
 }
 
