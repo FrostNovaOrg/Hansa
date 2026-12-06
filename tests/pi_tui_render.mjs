@@ -83,7 +83,24 @@ class Text {
 }
 class Markdown extends Text {}
 
-async function launch() {
+// Stand-in for pi-tui's CombinedAutocompleteProvider, matching its slash-command behaviour: typed text offers a
+// command's argument completions; a forced request (Tab) goes to path completion, which finds nothing here.
+class StubAutocompleteProvider {
+  constructor(commands) { this.commands = commands; }
+  async getSuggestions(lines, cursorLine, cursorCol, options = {}) {
+    const before = String(lines[cursorLine] || "").slice(0, cursorCol).trimStart();
+    if (options.force || !before.startsWith("/") || !before.includes(" ")) return null;
+    const space = before.indexOf(" ");
+    const command = this.commands.find((c) => c.name === before.slice(1, space));
+    const items = command?.getArgumentCompletions ? await command.getArgumentCompletions(before.slice(space + 1)) : [];
+    return items?.length ? { items, prefix: before.slice(space + 1) } : null;
+  }
+}
+
+// launch({ realComponents: true }) uses pi-tui's own Editor, autocomplete provider, SelectList and key matching
+// (only when the pi-tui dist path is given); keys are then sent as the terminal's byte sequences.
+async function launch({ realComponents = false } = {}) {
+  const useReal = Boolean(realComponents && real);
   const sent = [];
   const socket = Object.assign(new EventEmitter(), {
     setEncoding() {},
@@ -102,15 +119,20 @@ async function launch() {
     },
     "@earendil-works/pi-tui": {
       Container, Markdown, Text, Spacer: class {}, ProcessTerminal: class {},
-      CombinedAutocompleteProvider: class { constructor(commands) { this.commands = commands; } },
-      Editor: class {
+      CombinedAutocompleteProvider: useReal ? real.CombinedAutocompleteProvider : StubAutocompleteProvider,
+      Editor: useReal ? real.Editor : class {
         text = "";
+        cursor = 0;
         history = [];
         autocompleteOpen = false;
         getText() { return this.text; }
         getExpandedText() { return this.text; }
-        setText(text) { this.text = text; }
-        insertTextAtCursor(text) { this.text += text; }  // the cursor sits at the end in these checks
+        setText(text) { this.text = text; this.cursor = text.length; }
+        setCursor(index) { this.cursor = index; }
+        insertTextAtCursor(text) {
+          this.text = this.text.slice(0, this.cursor) + text + this.text.slice(this.cursor);
+          this.cursor += text.length;
+        }
         addToHistory(text) { this.history.push(text); }
         isShowingAutocomplete() { return this.autocompleteOpen; }
         setAutocompleteProvider(provider) { this.autocomplete = provider; }
@@ -120,12 +142,15 @@ async function launch() {
         setMessage(text) { this.text = text; }
         stop() {}
       },
-      SelectList: class {
+      SelectList: useReal ? real.SelectList : class {
         constructor(items) { this.items = items; }
         setSelectedIndex(index) { this.selectedIndex = index; }
         getSelectedItem() { return this.items[this.selectedIndex || 0]; }
-        // like the real SelectList: one row per item, never wider than the width
-        render(width) { return this.items.map((i) => truncateToWidth(`→ ${i.label}  ${i.description || ""}`, width, "")); }
+        // like the real SelectList: one row per item, the selected one marked, never wider than the width
+        render(width) {
+          return this.items.map((i, n) => truncateToWidth(
+            `${n === (this.selectedIndex || 0) ? "→ " : "  "}${i.label}  ${i.description || ""}`.trimEnd(), width, ""));
+        }
         invalidate() {}
         handleInput() {}
       },
@@ -142,7 +167,7 @@ async function launch() {
           return { hide: () => { this.overlay = null; } };
         }
       },
-      matchesKey: (data, key) => data === key,
+      matchesKey: useReal ? real.matchesKey : (data, key) => data === key,
       truncateToWidth, visibleWidth, wrapTextWithAnsi,
     },
   };
@@ -162,6 +187,13 @@ async function launch() {
     mod: entry.namespace, screen, sent, editor, transcript, activity, queuePanel, signals,
     reply: (type, fields) => socket.emit("data", JSON.stringify({ type, ...fields }) + "\n"),
     raw: (chunk) => socket.emit("data", chunk),
+    // what the TUI does with a key: the input listeners first, then the overlay or the focused editor
+    press(data) {
+      const result = screen.input(data);
+      if (result?.consume) return result;
+      (screen.overlay || editor).handleInput(result?.data ?? data);
+      return result;
+    },
   };
 }
 
@@ -458,10 +490,29 @@ const widthsOk = (name, lines, width) => {
   const bullets = new m.ToolCallBlock({ tool_call_id: "d3", name: "read_file", args: {} }, () => true);
   bullets.update({ status: "completed", output_preview: "- item one\n- item two" });
   assert(!bullets.render(80).some((l) => l.includes(`${ESC}[31m- item`)));
-  // a failed call keeps its red output, diff or not
-  const failed = new m.ToolCallBlock({ tool_call_id: "d4", name: "apply_patch", args: {} }, () => true);
-  failed.update({ status: "failed", output_preview: "@@ -1 +1 @@\n+b" });
-  assert(failed.render(80).filter((l) => plain(l).includes("┆")).every((l) => l.includes(`${ESC}[31m`)));
+  // a failed call that printed a patch (git diff --no-index exits 1) keeps the diff colours on its diff lines;
+  // its other lines stay red
+  const failed = new m.ToolCallBlock({ tool_call_id: "d4", name: "run_command", args: {} }, () => true);
+  failed.update({ status: "failed", output_preview: [
+    "diff --git a/old.txt b/new.txt", "index 1111111..2222222 100644", "--- a/old.txt", "+++ b/new.txt",
+    "@@ -1,2 +1,2 @@", " same line", "-old value", "+new value", "warning: exit status 1"].join("\n") });
+  const failedRows = failed.render(80).filter((l) => plain(l).includes("┆"));
+  const failedRow = (prefix) => failedRows.find((l) => plain(l).replace(/^\s*┆ /, "").startsWith(prefix));
+  assert(failedRow("diff --git").includes(`${ESC}[1mdiff --git`), "failed: diff --git is bold");
+  assert(failedRow("@@ ").includes(`${ESC}[36m@@`), "failed: @@ is cyan");
+  assert(failedRow("+new").includes(`${ESC}[32m+new`), "failed: + line is green");
+  assert(failedRow("-old").includes(`${ESC}[31m-old`), "failed: - line is red");
+  assert(failedRow("+++ b/").includes(`${ESC}[1m+++`) && !failedRow("+++ b/").includes(`${ESC}[32m`), "failed: +++ header");
+  assert(failedRow("--- a/").includes(`${ESC}[1m---`) && !failedRow("--- a/").includes(`${ESC}[31m`), "failed: --- header");
+  for (const other of ["index 1111111", " same line", "warning: exit"]) {
+    assert(failedRow(other).includes(`${ESC}[31m`), `failed: non-diff line "${other}" stays red`);
+  }
+  for (const width of [20, 40, 80]) widthsOk("failed diff", failed.render(width), width);
+  // failed output that is not a diff is still red throughout
+  const failedPlain = new m.ToolCallBlock({ tool_call_id: "d6", name: "run_command", args: {} }, () => true);
+  failedPlain.update({ status: "failed", output_preview: "-bash: nope: command not found\n+ trace line" });
+  assert(failedPlain.render(80).filter((l) => plain(l).includes("┆")).every((l) => l.includes(`${ESC}[31m`)));
+  assert.equal(m.diffLineColor("index abc"), null);
   // control sequences in tool output are dropped, tabs become spaces
   assert.equal(m.sanitizeTerminalText(`a${ESC}[2Jb\tc\u0007\r\nd`), "a[2Jb    c\nd");
   const noisy = new m.ToolCallBlock({ tool_call_id: "d5", name: "run_command", args: {} }, () => true);
@@ -514,6 +565,18 @@ const widthsOk = (name, lines, width) => {
   assert.deepEqual(Array.from(q.queuePanel.render(80)), []);
   q.reply("turn_start", { origin: "principal", text: "second question" });
   assert.deepEqual(users(), ["first question", "second question"]);
+  // an older host's count-only frames: a zero count clears a panel that was showing items
+  q.reply("queue_update", { count: 1, items: [{ id: 9, preview: "nine" }] });
+  assert.equal(q.queuePanel.render(80).length, 3);
+  q.reply("status", { snapshot: { busy: true }, queued_prompts: 0 });
+  assert.deepEqual(Array.from(q.queuePanel.render(80)), []);
+  q.reply("queue_update", { count: 1, items: [{ id: 9, preview: "nine" }] });
+  q.reply("queue_update", { count: 0 });
+  assert.deepEqual(Array.from(q.queuePanel.render(80)), []);
+  // a count-only status that is not zero leaves the known items alone
+  q.reply("queue_update", { count: 1, items: [{ id: 9, preview: "nine" }] });
+  q.reply("status", { snapshot: { busy: true }, queued_prompts: 1 });
+  assert.equal(q.queuePanel.render(80).length, 3);
   // the 5-second status frame carries the queue too
   q.reply("status", { snapshot: { busy: true }, queued_prompts: 2,
     queued_items: [{ id: 3, preview: "third" }, { id: 4, preview: "fourth" }] });
@@ -565,6 +628,18 @@ const widthsOk = (name, lines, width) => {
   assert.equal(q.sent.length, before);
   assert.equal(q.editor.text, "/compact");
   assert.match(q.transcript.children.at(-1).text, /Enter/);
+  q.editor.setText("/Queue clear");  // command names match whatever the case
+  before = q.sent.length;
+  q.screen.input("alt+enter");
+  assert.equal(q.sent.length, before);
+  // a draft that starts with a path is not a command: it is steered as written
+  for (const draft of ["/tmp/example is where the log went", "/Users/someone/notes.md has the plan", "/compacting"]) {
+    q.editor.setText(draft);
+    before = q.sent.length;
+    assert.equal(q.screen.input("alt+enter")?.consume, true);
+    assert.deepEqual(q.sent.slice(before), [{ type: "steer", text: draft }], draft);
+    assert.equal(q.editor.text, "");
+  }
   // empty editor, or idle: Alt+Enter is left to the editor
   q.editor.setText("");
   assert.equal(q.screen.input("alt+enter"), undefined);
@@ -578,6 +653,20 @@ const widthsOk = (name, lines, width) => {
   // /steer <text> steers; bare /steer explains itself; /queue and /queue clear go to the host
   q.editor.onSubmit("/steer use the smaller fix");
   assert.deepEqual(q.sent.at(-1), { type: "steer", text: "use the smaller fix" });
+  // a multi-line /steer keeps its newlines and indentation; only "/steer" and its one separator are removed
+  q.editor.onSubmit("/steer repair this\n  preserve indentation\n\n\tand this tab");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: "repair this\n  preserve indentation\n\n    and this tab".replace("    ", "\t") });
+  q.editor.onSubmit("/steer\n  first line indented\nsecond");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: "  first line indented\nsecond" });
+  q.editor.onSubmit("/STEER  two spaces");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: " two spaces" });
+  assert.equal(m.steerArgument("/steer a\n  b"), "a\n  b");
+  // Alt+Enter keeps a multi-line draft's lines too
+  q.reply("status", { snapshot: { busy: true } });
+  q.editor.setText("line one\n  indented two");
+  q.screen.input("alt+enter");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: "line one\n  indented two" });
+  q.reply("status", { snapshot: { busy: false } });
   before = q.sent.length;
   q.editor.onSubmit("/steer");
   assert.equal(q.sent.length, before);
@@ -608,6 +697,24 @@ const widthsOk = (name, lines, width) => {
   assert(q.screen.renders > renders);
   q.reply("insert_text", { text: "" });
   assert.equal(q.editor.text, "see /desk/.hansa/attachments/pasted-1.png");
+  // mid-draft: the path goes where the cursor is, not at the end
+  q.editor.setText("compare  with the old one");
+  q.editor.setCursor("compare ".length);
+  q.reply("insert_text", { text: "/desk/a.png" });
+  assert.equal(q.editor.text, "compare /desk/a.png with the old one");
+
+  // Tab after a pasted "/approve " or "/queue cl" (a forced completion) offers the command's arguments
+  q.reply("status", { snapshot: { busy: false, challenges: [{ tool_call_id: "call-1", tool_name: "run_command", risk: "high" }] } });
+  const forced = async (line) => {
+    const r = await q.editor.autocomplete.getSuggestions([line], 0, line.length, { force: true });
+    return r ? { prefix: r.prefix, values: Array.from(r.items, (i) => i.value) } : null;
+  };
+  assert.deepEqual(await forced("/approve "), { prefix: "", values: ["last", "call-1"] });
+  assert.deepEqual(await forced("/approve ca"), { prefix: "ca", values: ["call-1"] });
+  assert.deepEqual(await forced("/queue cl"), { prefix: "cl", values: ["clear"] });
+  assert.deepEqual(await forced("/queue clear"), { prefix: "clear", values: ["clear"] });
+  assert.equal(await forced("look at /tmp/fi"), null);  // anything else still goes to path completion
+  assert.equal(await forced("/login "), null);  // a command without argument completions too
 
   // ── g6 (6): /help and the command list name the new commands and keys ──
   const names = Array.from(q.editor.autocomplete.commands, (c) => c.name);
@@ -648,8 +755,28 @@ const widthsOk = (name, lines, width) => {
   h.reply("tool_call_update", { session_id: "s1", role: "coordinator", tool_call_id: "c1", status: "completed" });
   assert.doesNotMatch(loader(), /helper:scout/);
   assert.match(loader(), /helper:reviewer/);
-  // turn_end clears everything
+  // overlapping calls: ending one leaves the other shown; an in-progress title replaces the name
+  h.reply("tool_call", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y2", name: "batch_search" });
+  assert.match(loader(), /\[helper:reviewer\] step 2 · batch_search/);
+  h.reply("tool_call_update", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y1", status: "completed" });
+  assert.match(loader(), /\[helper:reviewer\] step 2 · batch_search/);
+  h.reply("tool_call_update", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y2", status: "in_progress",
+    title: "Search workspace" });
+  assert.match(loader(), /\[helper:reviewer\] step 2 · Search workspace · \d+s/);
+  h.reply("tool_call", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y3", name: "view_file" });
+  assert.match(loader(), /step 3 · view_file/);  // the newest running call is the one shown
+  h.reply("tool_call_update", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y3", status: "failed" });
+  assert.match(loader(), /step 3 · Search workspace/);  // back to the one still running
+  h.reply("tool_call_update", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y2", status: "completed" });
+  assert.match(loader(), /\[helper:reviewer\] step 3 · \d+s/);
+  h.reply("tool_call", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y4", name: "grep_search" });
+  // turn_end alone clears every helper: a later busy snapshot (a /compact, say) shows none of them
   h.reply("turn_end", {});
+  assert.equal(h.activity.children.length, 0);
+  h.reply("status", { snapshot: { session_id: "s1", busy: true } });
+  assert.equal(h.activity.children.length, 1);
+  assert.doesNotMatch(loader(), /helper:/);
+  h.reply("status", { snapshot: { session_id: "s1", busy: false } });
   h.reply("turn_start", { origin: "principal", text: "again" });
   assert.doesNotMatch(loader(), /helper:/);
   // helper thoughts never replace the coordinator's thought snippet
@@ -672,6 +799,28 @@ const widthsOk = (name, lines, width) => {
   assert.equal(m.helperToolRole({ role: "helper:scout", name: "hansa_helper", title: "", args: {} }), null);
 }
 
+// the picker shows, for the selected challenge, its risk, ID, tool, command preview and cwd at every width
+function checkApprovePicker(overlay, previewWord, cwd) {
+  for (const width of [20, 40, 80, 120]) {
+    const rows = overlay.render(width);
+    widthsOk("approve picker", rows, width);
+    const text = plain(rows.join("\n"));
+    const selected = rows.map(plain).find((r) => r.includes("→ "));
+    assert(selected, `selected row at ${width}`);
+    assert.match(selected, /→ \[(high|medium|low|critical)\]/, `risk badge on the selected row at ${width}: ${selected}`);
+    // the cwd has a row of its own, after the preview, and is complete once the wrapped rows are joined
+    const detail = rows.map(plain).map((r) => r.replace(/^[│\s]+|[│\s]+$/g, ""));
+    const cwdAt = detail.findIndex((r) => /^cwd( |$)/.test(r));
+    assert(cwdAt > 0, `a cwd row at ${width}:\n${text}`);
+    if (width >= 80) {
+      assert(detail.slice(cwdAt).join("").replace(/\s+/g, "").includes(`cwd${cwd}`.replace(/\s+/g, "")), `whole cwd at ${width}`);
+      assert(text.includes(previewWord), `preview at ${width}`);
+      const id = overlay.list.getSelectedItem().value;
+      assert(text.replace(/[│\s]+/g, "").includes(`ID${id}`), `full ID at ${width}`);
+    }
+  }
+}
+
 // ── g6 (4): bare /approve opens a picker of the pending challenges ──
 {
   const a = await launch();
@@ -683,6 +832,9 @@ const widthsOk = (name, lines, width) => {
   const challenges = [
     { tool_call_id: "call-older-0001", challenge: "c1", tool_name: "run_command", risk: "medium", role: "coordinator",
       args: { CommandLine: "npm publish --dry-run" }, cwd: "/desk/repo", created_at: 1 },
+    { tool_call_id: "call-python-03", challenge: "c3", tool_name: "run_command", risk: "low", role: "coordinator",
+      args: { CommandLine: `python3 -m unittest ${"tests.test_module_with_a_long_name ".repeat(4)}-v` },
+      cwd: "/Users/someone/work/a/really/deep/desk/root/path/repo", created_at: 1.5 },
     { tool_call_id: "call-newer-0002", challenge: "c2", tool_name: "write_file", risk: "high", role: "helper:operator",
       args: { _preview: "{\"Path\": \"/desk/notes.md\", \"Content\": \"[REDACTED]\"}", _truncated: true },
       cwd: `/desk/${longCjk}`, created_at: 2 },
@@ -692,15 +844,19 @@ const widthsOk = (name, lines, width) => {
   const overlay = a.screen.overlay;
   assert(overlay, "the picker opened");
   const items = overlay.list.items;
-  assert.equal(items.length, 2);
+  assert.equal(items.length, 3);
   assert.equal(items[0].value, "call-newer-0002");  // newest first
-  assert.match(items[0].label, /^call-newer write_file \[high\]$/);
-  assert.match(items[0].description, /REDACTED.*cwd \/desk\//);
-  assert.match(items[1].description, /npm publish --dry-run · cwd \/desk\/repo · coordinator/);
-  for (const width of [20, 40, 80]) widthsOk("approve picker", overlay.render(width), width);
-  // a narrow pane keeps the selected challenge's preview and cwd on rows of their own
-  assert.match(plain(overlay.render(48).slice(4).join("\n")), /notes\.md.*\n.*cwd \/desk/);
-  overlay.list.onSelect(items[1]);
+  assert.equal(items[0].label, "[high] call-newer write_file");  // the risk first: it survives a 20-column pane
+  checkApprovePicker(overlay, "notes.md", `/desk/${longCjk}`);
+  overlay.list.setSelectedIndex(2);
+  const older = plain(overlay.render(120).join("\n"));
+  assert.match(older, /命令 npm publish --dry-run/);
+  assert.match(older, /cwd \/desk\/repo/);
+  assert.match(older, /\[medium\] coordinator/);
+  // an ordinary long test command at 120 columns never pushes the cwd out of view
+  overlay.list.setSelectedIndex(1);
+  checkApprovePicker(overlay, "python3 -m unittest", "/Users/someone/work/a/really/deep/desk/root/path/repo");
+  overlay.list.onSelect(items[2]);
   assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve call-older-0001" });
   assert.equal(a.screen.overlay, null);
   // Esc closes it without sending
@@ -717,9 +873,99 @@ const widthsOk = (name, lines, width) => {
   // tab completion offers "last" ahead of the pending ids
   const approve = a.editor.autocomplete.commands.find((c) => c.name === "approve");
   assert.deepEqual(Array.from(approve.getArgumentCompletions(""), (i) => i.value),
-    ["last", "call-older-0001", "call-newer-0002"]);
+    ["last", "call-older-0001", "call-python-03", "call-newer-0002"]);
   assert.deepEqual(Array.from(approve.getArgumentCompletions("l"), (i) => i.value), ["last"]);
   assert.deepEqual(Array.from(approve.getArgumentCompletions("call-n"), (i) => i.value), ["call-newer-0002"]);
 }
 
+// ── g6 with pi-tui's own Editor, autocomplete and SelectList, driven by terminal byte sequences ──
+let realChecks = "skipped (no pi-tui dist path given)";
+if (real) {
+  const r = await launch({ realComponents: true });
+  const settle = () => new Promise((done) => setTimeout(done, 20));  // autocomplete requests are asynchronous
+  const type = (text) => { for (const ch of text) r.press(ch); };
+  const paste = (text) => r.press(`\x1b[200~${text}\x1b[201~`);
+  const KEY = { enter: "\r", altEnter: "\x1b\r", tab: "\t", newline: "\n", left: "\x1b[D", up: "\x1b[A", down: "\x1b[B",
+    altUp: "\x1b[1;3A", altV: "\x1bv", esc: "\x1b", ctrlC: "\x03" };
+  const challenges = [
+    { tool_call_id: "toolu_01older", challenge: "c1", tool_name: "run_command", risk: "medium", role: "coordinator",
+      args: { CommandLine: `python3 -m unittest ${"tests.test_module_with_a_long_name ".repeat(3)}-v` },
+      cwd: "/Users/someone/work/a/really/deep/desk/root/path/repo", created_at: 1 },
+    { tool_call_id: "toolu_02newer", challenge: "c2", tool_name: "write_file", risk: "high", role: "helper:operator",
+      args: { Path: "/desk/notes.md", Content: "[REDACTED]" }, cwd: "/desk", created_at: 2 },
+  ];
+  r.reply("init", { snapshot: { session_id: "s1", busy: false, challenges } });
+
+  // Tab after a pasted "/approve " offers "last" and the pending IDs; Tab again inserts the selection
+  paste("/approve ");
+  assert.equal(r.editor.getText(), "/approve ");
+  r.press(KEY.tab);
+  await settle();
+  assert(r.editor.isShowingAutocomplete(), "Tab after a pasted /approve opens its completions");
+  r.press(KEY.down);
+  r.press(KEY.tab);
+  await settle();
+  assert.equal(r.editor.getText(), "/approve toolu_01older");
+  r.press(KEY.ctrlC);
+  paste("/queue cl");
+  r.press(KEY.tab);
+  await settle();
+  assert.equal(r.editor.getText().trimEnd(), "/queue clear");  // the only match is inserted at once
+  r.press(KEY.ctrlC);
+
+  // bare /approve: the real SelectList, Down then Enter picks the older challenge
+  paste("/approve");
+  r.press(KEY.enter);
+  await settle();
+  if (!r.screen.overlay) { r.press(KEY.enter); await settle(); }  // Enter may first close the command-name menu
+  assert(r.screen.overlay, "the /approve picker opened");
+  checkApprovePicker(r.screen.overlay, "write_file", "/desk");
+  r.press(KEY.down);
+  checkApprovePicker(r.screen.overlay, "python3 -m unittest", "/Users/someone/work/a/really/deep/desk/root/path/repo");
+  r.press(KEY.enter);
+  assert.equal(r.screen.overlay, null);
+  assert.deepEqual(r.sent.at(-1), { type: "slash", line: "/approve toolu_01older" });
+
+  // a multi-line /steer typed with Ctrl+J newlines reaches the host as written
+  type("/steer repair this");
+  r.press(KEY.newline);
+  type("  preserve indentation");
+  r.press(KEY.enter);
+  await settle();
+  assert.deepEqual(r.sent.at(-1), { type: "steer", text: "repair this\n  preserve indentation" });
+
+  // busy Alt+Enter steers a draft that starts with a path; a real command stays in the editor
+  r.reply("status", { snapshot: { session_id: "s1", busy: true, challenges } });
+  paste("/tmp/example has the failing log");
+  let before = r.sent.length;
+  r.press(KEY.altEnter);
+  assert.deepEqual(r.sent.slice(before), [{ type: "steer", text: "/tmp/example has the failing log" }]);
+  assert.equal(r.editor.getText(), "");
+  paste("/compact");
+  before = r.sent.length;
+  r.press(KEY.altEnter);
+  assert.equal(r.sent.length, before);
+  assert.equal(r.editor.getText(), "/compact");
+  r.press(KEY.ctrlC);
+
+  // queued prompts: Alt+Up pops, the popped text lands in the real editor
+  r.reply("queue_update", { count: 1, items: [{ id: 7, preview: "check the CI log" }] });
+  r.press(KEY.altUp);
+  assert.deepEqual(r.sent.at(-1), { type: "pop_queued" });
+  r.reply("queue_update", { count: 0, items: [] });
+  r.reply("queue_popped", { id: 7, text: "check the CI log" });
+  assert.equal(r.editor.getText(), "check the CI log");
+  r.press(KEY.ctrlC);
+
+  // Alt+V, then insert_text in the middle of a draft goes where the real cursor is
+  type("compare  with the old one");
+  for (let i = 0; i < " with the old one".length; i++) r.press(KEY.left);
+  r.press(KEY.altV);
+  assert.deepEqual(r.sent.at(-1), { type: "paste_image" });
+  r.reply("insert_text", { text: "/desk/.hansa/attachments/pasted-1.png" });
+  assert.equal(r.editor.getText(), "compare /desk/.hansa/attachments/pasted-1.png with the old one");
+  realChecks = "passed";
+}
+
+process.stdout.write(`real pi-tui Editor/SelectList checks: ${realChecks}\n`);
 process.stdout.write(`ok ${checked} rendered lines within width (${real ? "real pi-tui" : "stand-in"} width helpers)\n`);
