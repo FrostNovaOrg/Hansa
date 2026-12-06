@@ -875,6 +875,8 @@ def _prose_option_kind(name: str, form: tuple[str, ...] | None) -> str:
     it is checked (fail closed)."""
     flags, texts, values = _PROSE_FORM_OPTIONS.get(form or (), ((), (), ()))
     known = (*flags, *texts, *values)
+    if name == "-h" and "--help" in flags:
+        return "flag"  # argparse's short help flag, defined on every one of these commands
     if not name.startswith("--"):
         return "value"
     matches = [o for o in known if o == name] or [o for o in known if len(name) >= 3 and o.startswith(name)]
@@ -888,8 +890,10 @@ def _prose_split(rest: list[str]) -> list[str]:
     are not free text (ids, choices, numbers, and the files of --file / --attach), and the leading ids each form
     takes (`retry ID`, `verify ID`, `lane brief NAME`, `gaps mark ID MARK`, `goal done|drop|reopen G`, the
     subcommand of `goal`). Every other positional word is prose, a single word as much as one with spaces: hansa
-    only records it as text. A `--` ends the options as in argparse: every word after it is positional and goes
-    through the same rule (leading ids checked, the rest prose), so task text may start with a dash there."""
+    only records it as text. A `--` ends the options as in argparse once the command (and its subcommand) is
+    matched: every word after it is positional and goes through the same rule (leading ids checked, the rest prose),
+    so task text may start with a dash there. A `--` before a subcommand (`hansa gaps -- mark ...`,
+    `hansa goal -- add ...`) is not a prose form here: every word is kept and checked (fail closed)."""
     form = next((f for f in PROSE_HANSA_FORMS if tuple(rest[: len(f)]) == f), None)
     if form is None:
         return list(rest)
@@ -931,6 +935,9 @@ def _prose_split(rest: list[str]) -> list[str]:
             continue
         # a positional word
         if goal:
+            if positional == 0 and end_opts:
+                out.extend(words[i - 1:])  # `hansa goal -- SUB ...`: kept and checked (fail closed)
+                break
             if positional == 0:
                 out.append(w)  # the goal subcommand
                 sub_ids = _GOAL_PROSE_LEADING_IDS.get(w)
@@ -1323,30 +1330,55 @@ _GIT_TAG_WRITE_LONG = frozenset({
 _GIT_TAG_WRITE_SHORT = "dfasumFe"
 
 
+# Listing options of `git branch` / `git tag` whose value may be a separate word (`--sort -committerdate`): that
+# word is the option's value, never a write flag or a ref name. --color, --column and --abbrev take a value only
+# as `--color=WHEN` (git's optional arguments), so a separate word after them is read on its own, as git reads it.
+_GIT_LIST_VALUE_OPTIONS = (
+    "--sort", "--format", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged",
+)
+_GIT_LIST_OPTARG_OPTIONS = ("--color", "--column", "--abbrev")
+_GIT_LIST_FLAGS = (
+    "--list", "--all", "--remotes", "--verbose", "--no-color", "--no-column", "--no-abbrev", "--show-current",
+    "--ignore-case", "--omit-empty",
+)
+
+
 def _git_ref_writes(sub: str, rest: list[str]) -> bool:
     """Whether `git branch|tag REST` creates, changes or removes a ref (a plain listing does not)."""
     long_w, short_w = ((_GIT_BRANCH_WRITE_LONG, _GIT_BRANCH_WRITE_SHORT) if sub == "branch"
                        else (_GIT_TAG_WRITE_LONG, _GIT_TAG_WRITE_SHORT))
-    listing_opts = ("-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at")
-    positional = [w for w in rest if not w.startswith("-")]
-    for w in rest:
-        name = w.partition("=")[0]
+    listing_names = ("--list", *_GIT_LIST_VALUE_OPTIONS)
+    listing_known = (*_GIT_LIST_VALUE_OPTIONS, *_GIT_LIST_OPTARG_OPTIONS, *_GIT_LIST_FLAGS)
+    positional: list[str] = []
+    listing = False
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if w == "--":
+            positional.extend(rest[i:])
+            break
+        name, eq, _ = w.partition("=")
         if w.startswith("--"):
             if name in long_w or (len(name) > 3 and any(o.startswith(name) for o in long_w)
-                                   and not any(o.startswith(name) for o in ("--list", "--all", "--remotes",
-                                                                          "--verbose", "--contains", "--merged",
-                                                                          "--no-merged", "--no-contains",
-                                                                          "--points-at", "--sort", "--format",
-                                                                          "--column", "--no-column", "--color",
-                                                                          "--no-color", "--abbrev", "--no-abbrev",
-                                                                          "--show-current", "--ignore-case",
-                                                                          "--omit-empty"))):
+                                   and not any(o.startswith(name) for o in listing_known)):
                 return True
-        elif w.startswith("-") and len(w) > 1 and set(w[1:]) & set(short_w):
-            return True
-    listing = not positional or any(w.partition("=")[0] in listing_opts for w in rest) \
-        or any(w == "--show-current" for w in rest)
-    return not listing
+            full = next((o for o in _GIT_LIST_VALUE_OPTIONS
+                         if o == name or (len(name) > 3 and o.startswith(name))), "")
+            if full:
+                listing = True
+                if not eq and i < len(rest):
+                    i += 1  # the option's value, given as the next word (`--sort -committerdate`)
+            elif any(o == name or (len(name) > 3 and o.startswith(name)) for o in listing_names):
+                listing = True
+        elif w.startswith("-") and len(w) > 1:
+            if set(w[1:]) & set(short_w):
+                return True
+            if "l" in w[1:]:
+                listing = True
+        else:
+            positional.append(w)
+    return not (listing or not positional)
 
 
 def _git_writes(args: list[str]) -> tuple[bool, list[str]]:
@@ -1429,10 +1461,15 @@ def _program_and_args(seg: list[str]) -> tuple[str, list[str], list[str]]:
                         val = seg[i] if i < len(seg) else ""
                         i += 1
                 else:
-                    full = word[:2]
-                    if full not in takes and full not in chdir_opts:
+                    # a cluster of short options (getopt): flags such as env's -i / -0 / -v, until the first letter
+                    # that takes a value, which takes the rest of the word or the next word (`env -iC DIR`, `-iCDIR`)
+                    full, val = "", ""
+                    for k, ch in enumerate(word[1:], start=1):
+                        if f"-{ch}" in takes or f"-{ch}" in chdir_opts:
+                            full, val = f"-{ch}", word[k + 1:]
+                            break
+                    if not full:
                         continue
-                    val = word[2:]
                     if not val:
                         val = seg[i] if i < len(seg) else ""
                         i += 1

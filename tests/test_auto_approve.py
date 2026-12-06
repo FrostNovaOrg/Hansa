@@ -4040,6 +4040,77 @@ class ApprovalPolicyThirdRoundTest(ApprovalPolicyUpgradeTest):
                     self.assertIsNone(reg.consume_grant(**base))  # single use
 
 
+class ApprovalPolicyFourthRoundTest(ApprovalPolicyUpgradeTest):
+    """g7 fourth round: git listing option values, bundled env flags, `-h` and `--` before a subcommand, the retry
+    --verify-note text, and an always_ask challenge recorded during lockdown."""
+
+    def run_cmd(self, command, cwd, **kw):
+        return self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, **kw)
+
+    def test_git_listing_option_values_are_not_write_flags(self) -> None:
+        for command in ("git branch --list --sort -committerdate", "git tag --list --sort -version:refname",
+                        "git branch --sort -committerdate", "git tag -l --format -%(refname)",
+                        "git branch --list --contains HEAD", "git tag --list --points-at HEAD"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+        # the value is skipped, never the flags around it; tag annotation and signing stay writes without a name
+        for command in ("git branch --list --sort x -D old", "git tag -a", "git tag --annotate", "git tag -s",
+                        "git tag --sign", "git branch --color -d old", "git branch --color new"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    def test_bundled_env_short_flags_move_the_working_folder(self) -> None:
+        for command in ("env -iC worktrees/a touch generated.txt", "env -0C worktrees/a touch generated.txt",
+                        "env -iCworktrees/a touch generated.txt", f"env -iC {self.repo_dir} touch generated.txt"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.desk.root, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        for command in ("env -iC /tmp touch generated.txt", f"env -iC {self.repo_dir} ls"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.desk.root).decision, "review")
+
+    def test_help_flag_double_dash_before_a_subcommand_and_verify_note(self) -> None:
+        from hansa.auto_approve.policy import _prose_split
+
+        for command in ("hansa add -h CLAUDE.md", "hansa add -h 'multi\nline about CLAUDE.md and shutdown'",
+                        "hansa retry t1 --verify-note 'see CLAUDE.md and shutdown' 'and .hansa/'",
+                        "hansa retry t1 --verify-note='hooks.json' note"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        self.assertEqual(_prose_split(["add", "-h", "CLAUDE.md"]), ["add", "-h"])
+        self.assertEqual(_prose_split(["retry", "t1", "--verify-note", "CLAUDE.md"]), ["retry", "t1", "--verify-note"])
+        # `--` before a multi-word subcommand is not a prose form: everything is checked (fail closed)
+        for command in ("hansa gaps -- mark v1 fixed CLAUDE.md", "hansa goal -- add CLAUDE.md"):
+            with self.subTest(command=command):
+                v = self.cmd(command, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        self.assertEqual(_prose_split(["goal", "--", "add", "CLAUDE.md"]), ["goal", "--", "add", "CLAUDE.md"])
+        # a `--` after the matched subcommand still ends the options
+        self.assertEqual(self.cmd("hansa gaps mark -- v1 fixed CLAUDE.md").decision, "auto_approve")
+
+    def test_always_ask_match_during_lockdown_records_a_challenge_and_stays_denied(self) -> None:
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(None, challenges=seen, always_ask_patterns=[r"kubectl\s+apply"])
+            args = {"CommandLine": "kubectl apply -f prod.yaml"}
+            svc._enter_lockdown("s-g7", "coordinator", "test")
+            r = await self.ask(svc, "run_command", args, call_id="lk1")
+            self.assertEqual(r["decision"], "deny")
+            self.assertEqual([c.tool_call_id for c in seen], ["lk1"])
+            self.assertEqual([c.tool_call_id for c in svc.challenges.list_challenges("s-g7")], ["lk1"])
+            self.assertIsNotNone(svc.challenges.approve_once("lk1"))
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="lk2"))["decision"], "deny")
+            self.assertEqual(svc.metrics.principal_grants, 0)
+            self.assertTrue(svc.clear_lockdown("s-g7"))
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="lk3"))["decision"], "auto_approve")
+            self.assertEqual(svc.metrics.principal_grants, 1)
+
+        asyncio.run(run())
+
+
 class _FakeClassifierDriver:
     """Stands in for ACPProcessDriver inside AgyACPClassifierBackend (no agy acp process)."""
 
