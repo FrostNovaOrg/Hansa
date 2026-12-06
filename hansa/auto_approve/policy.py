@@ -1512,12 +1512,62 @@ def _segment_mutates(prog: str, args: list[str]) -> tuple[bool, list[str]]:
     return False, []
 
 
-def _shell_tokens(command: str) -> list[tuple[str, bool]] | None:
+def _command_substitution_end(command: str, i: int) -> int:
+    """Index just past the `)` closing a `$(` whose body starts at `i`, or -1 when it is never closed. Nested
+    parentheses and `$(...)`, single quotes, double quotes (with their own `$(...)`) and backslash escapes are
+    skipped over, so a `)` inside them does not close it."""
+    n = len(command)
+    depth = 0
+    while i < n:
+        c = command[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return -1
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and command[i] != '"':
+                if command[i] == "\\":
+                    i += 2
+                    continue
+                if command.startswith("$(", i):
+                    i = _command_substitution_end(command, i + 2)
+                    if i < 0:
+                        return -1
+                    continue
+                i += 1
+            if i >= n:
+                return -1
+            i += 1
+            continue
+        if command.startswith("$(", i):
+            i = _command_substitution_end(command, i + 2)
+            if i < 0:
+                return -1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            if depth == 0:
+                return i + 1
+            depth -= 1
+        i += 1
+    return -1
+
+
+def _shell_tokens(command: str, subs: list[tuple[int, str]] | None = None) -> list[tuple[str, bool]] | None:
     """(word, is_operator) tokens of a shell command, quote-aware: a run of UNQUOTED, unescaped `();<>|&` is one
     operator token and an unquoted line break is a `;`; the same characters quoted or escaped are part of a word
     (so `grep '>' app.txt` has no redirection). A descriptor number right before a redirection (`2>`) is dropped.
-    Single quotes keep everything; in double quotes a backslash escapes `\\ " $` and a backtick. None when a quote is
-    left open (the caller then reads the command loosely, fail closed). `#` starts no comment (stricter)."""
+    Single quotes keep everything; in double quotes a backslash escapes `\\ " $` and a backtick. A command
+    substitution `$(...)`, unquoted or in double quotes, stays part of its word as written, and its body is added
+    to `subs` with the index of that word. None when a quote or a `$(` is left open (the caller then reads the
+    command loosely, fail closed). `#` starts no comment (stricter)."""
     out: list[tuple[str, bool]] = []
     word: list[str] = []
     has_word = False
@@ -1547,6 +1597,15 @@ def _shell_tokens(command: str) -> list[tuple[str, bool]] | None:
                         word.append(command[i + 1])
                     i += 2
                     continue
+                if command.startswith("$(", i):
+                    j = _command_substitution_end(command, i + 2)
+                    if j < 0:
+                        return None
+                    if subs is not None:
+                        subs.append((len(out), command[i + 2:j - 1]))
+                    word.append(command[i:j])
+                    i = j
+                    continue
                 word.append(command[i])
                 i += 1
             if i >= n:
@@ -1568,6 +1627,16 @@ def _shell_tokens(command: str) -> list[tuple[str, bool]] | None:
         if c in " \t":
             end_word()
             i += 1
+            continue
+        if command.startswith("$(", i):
+            j = _command_substitution_end(command, i + 2)
+            if j < 0:
+                return None
+            if subs is not None:
+                subs.append((len(out), command[i + 2:j - 1]))
+            word.append(command[i:j])
+            has_word = True
+            i = j
             continue
         if c in "();<>|&":
             j = i
@@ -1592,6 +1661,7 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
     perl, patch, chmod, a git write subcommand, an interpreter's inline code, ...) run in one or naming a path in
     one. `cd DIR` inside the command moves the working folder for what follows, and a wrapper's `env -C DIR` /
     `--chdir` moves the program's own. Only unquoted operator characters redirect or separate (`_shell_tokens`).
+    A command substitution `$(...)` is one word of its command, and its own body is checked the same way.
     Reading commands never count. A command with an unclosed quote is read loosely (fail closed)."""
     roots: list[str] = []
     for r in lane_trees:
@@ -1615,8 +1685,11 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
     def mentions_lane(text: str) -> bool:
         return any(r.rstrip(os.sep) in text for r in roots)
 
-    def strict(words: list[str]) -> bool:
+    def strict(words: list[tuple[str, bool]], subs: list[tuple[int, str]]) -> bool:
         at = cwd
+        bodies: dict[int, list[str]] = {}
+        for index, body in subs:
+            bodies.setdefault(index, []).append(body)
         seg: list[str] = []
         redirect_next = False
         dup = False
@@ -1647,7 +1720,10 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
                 return True, at
             return False, at
 
-        for w, is_op in words:
+        for index, (w, is_op) in enumerate(words):
+            # a command substitution in this word runs first, in the shell's working folder at this point
+            if any(_lane_shell_write(body, at, lane_trees=lane_trees, homes=homes) for body in bodies.get(index, ())):
+                return True
             if redirect_next:
                 redirect_next = False
                 if dup and (w.isdigit() or w == "-"):
@@ -1679,10 +1755,11 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
             return False
         return in_lane(str(cwd)) or mentions_lane(line) or any(names_lane(w, cwd) for w in words)
 
-    tokens = _shell_tokens(command)
+    subs: list[tuple[int, str]] = []
+    tokens = _shell_tokens(command, subs)
     if tokens is None:
         return loose(command)
-    return strict(tokens)
+    return strict(tokens, subs)
 
 
 # ---------------------------------------------------------------------------------------------- hansa commands

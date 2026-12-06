@@ -4181,6 +4181,76 @@ class ApprovalPolicyFifthRoundTest(ApprovalPolicyUpgradeTest):
         asyncio.run(run())
 
 
+class ApprovalPolicySixthRoundTest(ApprovalPolicyUpgradeTest):
+    """g7 sixth round: a command substitution `$(...)` is one word of its command, so a ref name after a computed
+    `--format`/`--sort` value still creates that ref; and the substitution's own body is checked by the lane guard."""
+
+    def run_cmd(self, command, cwd, **kw):
+        return self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, **kw)
+
+    def test_computed_value_with_a_ref_name_creates_the_ref(self) -> None:
+        for command in ("git branch --format $(printf '%s' '%(refname:short)') newbranch",
+                        "git tag --sort $(printf '%s' -version:refname) newtag",
+                        "git branch --format \"$(printf '%s' '%(refname:short)')\" newbranch",
+                        "git tag --sort \"$(printf '%s' -version:refname)\" newtag",
+                        "git branch --format $(printf '(%s)' \"$(echo ')')\") newbranch"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.repo_dir)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", False))
+
+    def test_computed_value_without_a_ref_name_stays_a_listing(self) -> None:
+        for command in ("git branch --format $(printf '%s' '%(refname:short)')",
+                        "git tag --sort $(printf '%s' -version:refname)",
+                        "git branch --format \"$(printf '%s' '%(refname:short)')\"",
+                        "git tag --sort \"$(printf '%s' -version:refname)\""):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+
+    def test_mutating_command_inside_a_substitution_is_checked(self) -> None:
+        lane = self.desk.root / "worktrees" / "a"
+        for command, cwd in (("echo $(touch worktrees/a/generated.txt)", self.desk.root),
+                             ('echo "made $(touch worktrees/a/generated.txt)"', self.desk.root),
+                             ("echo $(echo $(rm -f worktrees/a/README.md))", self.desk.root),
+                             ("cd worktrees/a && echo $(touch generated.txt)", self.desk.root),
+                             (f"ls $(git -C {self.repo_dir} branch newbranch)", self.desk.root),
+                             ("echo $(touch generated.txt)", self.repo_dir),
+                             (f"echo $(mkdir {lane}/new)", self.desk.root)):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, cwd, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        # a reading substitution, or one changing files outside the lanes, is not on the floor
+        for command in ("echo $(ls worktrees/a)", "echo $(touch /tmp/outside.txt)", "echo '$(touch worktrees/a/x)'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.desk.root).decision, "review")
+
+    def test_unclosed_substitution_is_read_loosely(self) -> None:
+        from hansa.auto_approve.policy import _shell_tokens
+
+        self.assertIsNone(_shell_tokens("echo $(touch worktrees/a/x"))
+        self.assertIsNone(_shell_tokens('echo "$(echo ")"'))
+        v = self.run_cmd("echo $(touch worktrees/a/x", self.desk.root, always_ask_patterns=[".*"])
+        self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        subs: list = []
+        self.assertEqual(_shell_tokens("echo a$(b (c) ')') d", subs),
+                         [("echo", False), ("a$(b (c) ')')", False), ("d", False)])
+        self.assertEqual(subs, [(1, "b (c) ')'")])
+
+    def test_service_registers_no_challenge_for_computed_ref_creation(self) -> None:
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(None, challenges=seen, always_ask_patterns=[".*"])
+            args = {"CommandLine": "git tag --sort $(printf '%s' -version:refname) newtag", "Cwd": str(self.repo_dir)}
+            r = await self.ask(svc, "run_command", args, call_id="cs1")
+            self.assertEqual(r["decision"], "deny")
+            self.assertEqual(seen, [])
+            self.assertEqual(svc.challenges.list_challenges("s-g7"), [])
+
+        asyncio.run(run())
+
 class _FakeClassifierDriver:
     """Stands in for ACPProcessDriver inside AgyACPClassifierBackend (no agy acp process)."""
 

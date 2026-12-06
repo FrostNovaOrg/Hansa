@@ -318,6 +318,12 @@ class DocsTest(unittest.TestCase):
         self.assertNotIn("symlinked or hardlinked targets", section)
         self.assertNotIn("Every word after `--` is checked", section)
         self.assertNotIn("a write through any symbolic link is denied", section)
+        # deployment: only the built-in publish/deploy commands are on the hard floor, not every deploy
+        self.assertNotIn("publishing, and deploying are denied", section)
+        for term in ("`git push` and the built-in publish/deploy commands", "`mvn deploy`", "`gradle publish`",
+                     "`twine upload`", "`gem`/`docker`/`podman push`", "Other deploy tools go to review"):
+            with self.subTest(term=term):
+                self.assertIn(term, section)
         self.assertIn("Reading an unprotected link or hardlink", section)
         approve = next(line for line in guide.splitlines() if line.startswith("- `/approve <id>`"))
         for term in ("`principal_approve`", "never cached", "without another classifier review"):
