@@ -10,7 +10,7 @@ Adapted from MIT-licensed prompt-cache keepalive patterns (including `luongnv89/
   same-session pings hit `cachedReadTokens` cleanly).
 - Fires a silent, zero-tool, same-session keepalive ping at `interval_sec` (default 240s, 60s
   before the 5-minute TTL boundary) whenever `context_used >= min_context_tokens`.
-- Automatically stops after `max_idle_minutes` (default 30 min) of user/inbox inactivity so an
+- Automatically stops after `max_idle_minutes` (default 50 min) of user/inbox inactivity so an
   abandoned session never burns tokens overnight, while optionally extending while Hansa workers
   (`statusline.json` `running > 0`) or helpers are actively working so the coordinator wakes up
   on a warm cache when `[hansa inbox]` delivers worker completions.
@@ -57,6 +57,7 @@ class CacheKeepaliveManager:
         *,
         policy: dict[str, Any] | None = None,
         on_ping: Callable[[str], Awaitable[dict[str, Any]]],
+        on_pre_sleep_compact: Callable[[], Awaitable[Any]] | None = None,
         can_ping: Callable[[], bool] | None = None,
         workers_active: Callable[[], bool] | None = None,
         on_log: Callable[[str], None] | None = None,
@@ -71,8 +72,9 @@ class CacheKeepaliveManager:
             self.interval_sec = max(30.0, self.ttl_sec - 30.0)
         self.max_idle_minutes: float = max(
             MIN_IDLE_MINUTES,
-            min(MAX_IDLE_MINUTES, float(cfg.get("max_idle_minutes", 30) or 30)),
+            min(MAX_IDLE_MINUTES, float(cfg.get("max_idle_minutes", 50) or 50)),
         )
+        self.pre_sleep_compact_tokens = max(0, int(cfg.get("pre_sleep_compact_tokens", 200_000)))
         self.extend_while_workers_active: bool = bool(cfg.get("extend_while_workers_active", True))
         self.max_pings_per_hour: int = max(1, int(cfg.get("max_pings_per_hour", 15) or 15))
         self.min_context_tokens: int = max(0, int(cfg.get("min_context_tokens", 16_000) or 0))
@@ -80,6 +82,8 @@ class CacheKeepaliveManager:
         self.prompt_text: str = str(cfg.get("prompt") or DEFAULT_KEEPALIVE_PROMPT)
 
         self._on_ping = on_ping
+        self._on_pre_sleep_compact = on_pre_sleep_compact
+        self._pre_sleep_compacted = False
         self._can_ping = can_ping or (lambda: True)
         self._workers_active = workers_active or (lambda: False)
         self._on_log = on_log or (lambda _msg: None)
@@ -104,6 +108,7 @@ class CacheKeepaliveManager:
         self.last_error: str = ""
 
         self._ping_timestamps: list[float] = []
+        self._ping_retry_at: float = 0.0
         self._timer_task: asyncio.Task[None] | None = None
         self._ping_task: asyncio.Task[None] | None = None
         self._closed: bool = False
@@ -135,14 +140,17 @@ class CacheKeepaliveManager:
     def on_real_turn_start(self) -> None:
         """Called when a real principal or inbox turn starts."""
         self.busy = True
+        self._pre_sleep_compacted = False
         self._cancel_timer()
 
     def on_real_turn_end(self, context_used: int | None = None) -> None:
         """Called when a real principal or inbox turn finishes."""
         now_ts = self._clock()
         self.busy = False
+        self._pre_sleep_compacted = False
         self.last_real_activity_ts = now_ts
         self.last_cache_touch_ts = now_ts
+        self._ping_retry_at = 0.0
         if context_used is not None:
             self.context_used = max(0, int(context_used))
         # A real user/inbox turn re-arms idle/miss/error/rate-limit pauses automatically
@@ -158,9 +166,21 @@ class CacheKeepaliveManager:
         if not self.busy and not self.pinging and self.last_cache_touch_ts > 0:
             self.reschedule()
 
+    def on_compaction_complete(self, context_used: int, *, touch_cache: bool = True) -> None:
+        self.context_used = max(0, int(context_used))
+        self.consecutive_misses = self.consecutive_errors = 0
+        if self.paused_reason == "cache_misses":
+            self.paused_reason = ""
+        if touch_cache:
+            self.last_cache_touch_ts = self._clock()
+        if not self.busy and not self.pinging and not self.paused_reason:
+            self.reschedule()
+        self._notify_change()
+
     def on_session_reset(self) -> None:
         """Called after /clear or session respawn."""
         self._cancel_timer()
+        self._pre_sleep_compacted = False
         self.context_used = 0
         self.last_cache_touch_ts = 0.0
         self.consecutive_misses = 0
@@ -176,6 +196,7 @@ class CacheKeepaliveManager:
             self.max_idle_minutes = max(MIN_IDLE_MINUTES, min(MAX_IDLE_MINUTES, float(max_idle_minutes)))
         self.enabled = bool(enabled)
         if self.enabled:
+            self._pre_sleep_compacted = False
             self.paused_reason = ""
             self.consecutive_misses = 0
             self.consecutive_errors = 0
@@ -198,11 +219,18 @@ class CacheKeepaliveManager:
         except Exception:  # noqa: BLE001
             return False
 
+    def _wait_for_ping(self, now_ts: float) -> float:
+        if self.consecutive_errors and self._ping_retry_at:
+            return max(0.0, self._ping_retry_at - now_ts)
+        since_touch = max(0.0, now_ts - self.last_cache_touch_ts)
+        return max(0.0, self.interval_sec - since_touch)
+
     def _evaluate(self, now_ts: float) -> tuple[str, float | None]:
         """Determine current eligibility.
 
         Returns (decision, wait_sec):
         - ("ping", None): eligible to fire a keepalive ping right now
+        - ("pre_sleep_compact", None): idle window expired with a large, warm context
         - ("wait", sec): sleep `sec` seconds before re-checking
         - ("standby", None): enabled, waiting for real turn / min_context_tokens
         - ("pause:<reason>", None): auto-pause with reason
@@ -214,26 +242,39 @@ class CacheKeepaliveManager:
             return f"pause:{self.paused_reason}", None
         if self.busy or self.pinging:
             return "standby", None
-        if self.last_cache_touch_ts <= 0 or self.context_used < self.min_context_tokens:
+        if self.context_used < self.min_context_tokens:
             return "standby", None
 
         idle_sec = max(0.0, now_ts - self.last_real_activity_ts) if self.last_real_activity_ts > 0 else 0.0
         max_idle_sec = self.max_idle_minutes * 60.0
-        if idle_sec >= max_idle_sec and not self._workers_extending():
+        extending = self._workers_extending()
+        if idle_sec >= max_idle_sec and not extending:
+            if (
+                self._on_pre_sleep_compact is not None
+                and 0 < self.pre_sleep_compact_tokens <= self.context_used
+                and not self._pre_sleep_compacted
+                and self.last_cache_touch_ts > 0
+                and now_ts - self.last_cache_touch_ts < self.ttl_sec
+            ):
+                return "pre_sleep_compact", None
             return "pause:idle_expired", None
+        if self.last_cache_touch_ts <= 0:
+            return "standby", None
 
         self._prune_hourly(now_ts)
         if len(self._ping_timestamps) >= self.max_pings_per_hour:
             oldest = self._ping_timestamps[0]
             wait = max(5.0, (oldest + 3600.0) - now_ts)
-            if idle_sec + wait >= max_idle_sec and not self._workers_extending():
+            if idle_sec + wait >= max_idle_sec and not extending:
                 return "pause:rate_limited", None
             return "wait", min(wait, 60.0)
 
-        since_touch = max(0.0, now_ts - self.last_cache_touch_ts)
-        if since_touch >= self.interval_sec:
+        wait_for_ping = self._wait_for_ping(now_ts)
+        if wait_for_ping == 0:
             return "ping", None
-        return "wait", max(0.5, self.interval_sec - since_touch)
+        if not extending:
+            wait_for_ping = min(wait_for_ping, max_idle_sec - idle_sec)
+        return "wait", max(0.5, wait_for_ping)
 
     def reschedule(self) -> None:
         self._cancel_timer()
@@ -250,7 +291,7 @@ class CacheKeepaliveManager:
             reason = decision.split(":", 1)[1]
             self._enter_pause(reason)
             return
-        if decision == "ping":
+        if decision in ("ping", "pre_sleep_compact"):
             self._timer_task = asyncio.create_task(self._wait_and_fire(0.0))
         elif decision == "wait" and wait_sec is not None:
             self._timer_task = asyncio.create_task(self._wait_and_fire(wait_sec))
@@ -309,11 +350,14 @@ class CacheKeepaliveManager:
             if decision == "wait" and wait_sec is not None:
                 self.reschedule()
                 return
-            if decision != "ping":
+            if decision not in ("ping", "pre_sleep_compact"):
                 return
             if not self._can_ping():
                 # Defer briefly while permissions/inbox/turn are in flight
                 self._arm_retry(10.0)
+                return
+            if decision == "pre_sleep_compact":
+                await self._compact_before_pause()
                 return
             ping = asyncio.create_task(self.ping_now(force=False))
             self._ping_task = ping
@@ -324,6 +368,31 @@ class CacheKeepaliveManager:
                     self._ping_task = None
         except asyncio.CancelledError:
             return
+
+    async def _compact_before_pause(self) -> None:
+        assert self._on_pre_sleep_compact is not None
+        self._pre_sleep_compacted = True
+        self.pinging = True
+        task = asyncio.current_task()
+        self._ping_task = task
+        try:
+            self._on_log(f"cache-keepalive: 空闲期已满，暂停前趁缓存仍热尝试 /compact（{self.context_used:,} tokens）。")
+            self._notify_change()
+            await self._on_pre_sleep_compact()
+        except Exception as exc:
+            self._on_log(f"cache-keepalive: 暂停前 /compact 失败：{exc}")
+        finally:
+            self.pinging = False
+            if self._ping_task is task:
+                self._ping_task = None
+        if self._closed or not self.enabled or self.busy:
+            return
+        if self._pre_sleep_compacted:
+            self._enter_pause("idle_expired")
+        else:
+            # A new idle cycle may have started while the callback held the old timer.
+            self.reschedule()
+            self._notify_change()
 
     async def ping_now(self, *, force: bool = False) -> dict[str, Any]:
         """Execute one silent cache-keepalive ping now. Returns outcome dict."""
@@ -375,8 +444,8 @@ class CacheKeepaliveManager:
             if self.consecutive_errors >= 2:
                 self._enter_pause("errors")
             else:
-                # Single transient error: back off 60s before next attempt
-                self.last_cache_touch_ts = done_ts - max(0.0, self.interval_sec - 60.0)
+                # A failed ping sets the retry time but provides no evidence of a warm cache.
+                self._ping_retry_at = done_ts + min(60.0, self.interval_sec)
                 self.reschedule()
             self._notify_change()
             return res
@@ -427,7 +496,7 @@ class CacheKeepaliveManager:
 
         next_ping_in: float | None = None
         if state == "active" and not self.busy:
-            next_ping_in = max(0.0, round(self.interval_sec - max(0.0, now_ts - self.last_cache_touch_ts), 1))
+            next_ping_in = round(self._wait_for_ping(now_ts), 1)
 
         idle_remaining: float | None = None
         if self.enabled and self.last_real_activity_ts > 0:
@@ -441,6 +510,7 @@ class CacheKeepaliveManager:
             "ttl_sec": int(self.ttl_sec),
             "interval_sec": int(self.interval_sec),
             "max_idle_minutes": self.max_idle_minutes,
+            "pre_sleep_compact_tokens": self.pre_sleep_compact_tokens,
             "extend_while_workers_active": self.extend_while_workers_active,
             "workers_extending": workers_ext,
             "min_context_tokens": self.min_context_tokens,

@@ -290,6 +290,10 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(reloaded["context"]["idle_compact_tokens"], 320_000)
         self.assertEqual(reloaded["context"]["working_compact_tokens"], 380_000)
         self.assertEqual(reloaded["context"]["hard_rotate_tokens"], 440_000)
+        self.assertEqual(reloaded["context"]["warn_tokens"], 340_000)
+        self.assertEqual(reloaded["keepalive"]["max_idle_minutes"], 50)
+        self.assertEqual(reloaded["keepalive"]["pre_sleep_compact_tokens"], 200_000)
+        self.assertEqual(reloaded["keepalive"]["max_pings_per_hour"], 15)
         self.assertEqual(reloaded["watchdog"]["stall_warn_sec"], 90)
         self.assertEqual(reloaded["watchdog"]["stall_abort_sec"], 210)
         self.assertEqual(reloaded["watchdog"]["helper_stall_abort_sec"], 150)
@@ -397,6 +401,18 @@ class CoordAntigravityTest(DeskCase):
         self.assertTrue(any("keepalive.interval_sec" in p for p in probs), probs)
         self.assertTrue(any("keepalive.max_pings_per_hour" in p for p in probs), probs)
         self.assertTrue(any("keepalive.min_context_tokens" in p for p in probs), probs)
+
+    def test_pre_sleep_compact_tokens_requires_a_nonnegative_integer(self) -> None:
+        for value in (True, False, -1, 0.0, "200000", None):
+            with self.subTest(value=value):
+                problems = coord_antigravity.validate_policy({"keepalive": {"pre_sleep_compact_tokens": value}})
+                self.assertEqual(len(problems), 1)
+                self.assertIn("keepalive.pre_sleep_compact_tokens", problems[0])
+        for value in (0, 1, 200_000):
+            with self.subTest(value=value):
+                errors = coord_antigravity.save_policy(self.desk, {"keepalive": {"pre_sleep_compact_tokens": value}})
+                self.assertEqual(errors, [])
+                self.assertEqual(coord_antigravity.load_policy(self.desk)["keepalive"]["pre_sleep_compact_tokens"], value)
 
     def test_host_gives_the_active_conversation_only_to_its_own_calls(self):
         """Decision #6 through the host: the read carve-out for the active conversation's truncated tool output

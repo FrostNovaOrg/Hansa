@@ -190,6 +190,14 @@ class ContextLifecycleManager:
             and self.idle_since is not None
         )
 
+    def idle_compact_pending(self) -> bool:
+        return (
+            self.is_idle()
+            and not self.tried_compact
+            and (idle_at := self.current_idle_at()) is not None
+            and self.context_used >= idle_at
+        )
+
     def on_turn_start(self) -> None:
         self.busy = True
         self.idle_since = None
@@ -222,10 +230,14 @@ class ContextLifecycleManager:
             self.schedule_check()
 
     def on_usage_update(self, used: int, size: int) -> None:
+        previous = self._context_used
         if used >= 0:
             self._context_used = used  # live usage is not a rotation signal
         if size > 0:
             self.context_size = size
+        # A keepalive ping can cross the threshold after the idle timer has finished.
+        if used > previous and self.idle_compact_pending():
+            self.schedule_check()
 
     def _policy_int(self, key: str, default: int) -> int:
         raw = self.context_policy.get(key)

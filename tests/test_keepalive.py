@@ -299,6 +299,193 @@ class KeepaliveTimerTest(unittest.TestCase):
         asyncio.run(run())
 
 
+class KeepaliveCompactionTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.now = 10_000.0
+        self.ping = mock.AsyncMock()
+        self.compact = mock.AsyncMock()
+        self.logs = []
+        self.mgr = CacheKeepaliveManager(
+            on_ping=self.ping, on_pre_sleep_compact=self.compact,
+            clock=lambda: self.now, on_log=self.logs.append,
+        )
+        self.addAsyncCleanup(self.mgr.aclose)
+        self.mgr.on_real_turn_end(200_000)
+        self.now += 50 * 60
+        self.mgr.last_cache_touch_ts = self.now - 120  # the 48-minute ping
+
+    async def fire_timer(self) -> None:
+        self.mgr.reschedule()
+        self.assertIsNotNone(self.mgr._timer_task)
+        await asyncio.wait_for(self.mgr._timer_task, WAIT_LIMIT_SEC)
+
+    async def test_wait_ends_at_idle_deadline_then_compacts_once(self) -> None:
+        mgr = self.mgr
+        self.assertEqual(mgr.status_dict()["max_idle_minutes"], 50)
+        self.assertEqual(mgr.status_dict()["pre_sleep_compact_tokens"], 200_000)
+        self.now -= 17
+        waits = []
+
+        async def advance(delay):
+            waits.append(delay)
+            self.now += delay
+
+        def complete():
+            self.assertTrue(mgr.pinging)
+            mgr.on_compaction_complete(12_000)
+            self.assertIsNone(mgr._timer_task)
+
+        self.compact.side_effect = complete
+        with mock.patch("hansa.acp_host.keepalive.asyncio.sleep", advance):
+            await self.fire_timer()
+        self.assertEqual(waits, [17])  # next ping was still 137 seconds away
+        self.compact.assert_awaited_once_with()
+        self.assertTrue(any("/compact" in line and "200,000" in line for line in self.logs))
+        self.assertEqual((mgr.status_dict()["state"], mgr.paused_reason), ("paused", "idle_expired"))
+        self.assertFalse(mgr.pinging)
+        self.assertIsNone(mgr._ping_task)
+        self.now += 400
+        mgr.on_compaction_complete(250_000)
+        mgr.reschedule()
+        self.assertEqual(mgr.paused_reason, "idle_expired")
+        self.assertIsNone(mgr._timer_task)
+        self.ping.assert_not_awaited()
+
+    async def test_pre_sleep_eligibility_boundaries(self) -> None:
+        for tokens, age, workers, paused, expected in (
+            (199_999, 120, False, "", "pause:idle_expired"),
+            (200_001, 299, False, "", "pre_sleep_compact"),
+            (200_001, 300, False, "", "pause:idle_expired"),
+            (200_001, 3600, False, "", "pause:idle_expired"),
+            (200_001, self.now, False, "", "pause:idle_expired"),  # never touched
+            (200_001, 240, True, "", "ping"),
+            (200_001, 120, False, "rate_limited", "pause:rate_limited"),
+            (200_001, 120, False, "cache_misses", "pause:cache_misses"),
+        ):
+            with self.subTest(tokens=tokens, age=age, workers=workers, paused=paused):
+                self.mgr.context_used = tokens
+                self.mgr.last_cache_touch_ts = self.now - age
+                self.mgr.paused_reason = paused
+                with mock.patch.object(self.mgr, "_workers_active", return_value=workers):
+                    self.assertEqual(self.mgr._evaluate(self.now), (expected, None))
+
+    async def test_zero_threshold_disables_pre_sleep_compaction(self) -> None:
+        mgr = CacheKeepaliveManager(policy={"pre_sleep_compact_tokens": 0}, on_ping=self.ping,
+                                    on_pre_sleep_compact=self.compact, clock=lambda: self.now)
+        self.addAsyncCleanup(mgr.aclose)
+        mgr.on_real_turn_end(400_000)
+        self.now += 50 * 60
+        mgr.last_cache_touch_ts = self.now - 1
+        mgr.reschedule()
+        self.assertEqual(mgr.status_dict()["pre_sleep_compact_tokens"], 0)
+        self.assertEqual(mgr.paused_reason, "idle_expired")
+        self.assertIsNone(mgr._timer_task)
+        self.compact.assert_not_awaited()
+
+    async def test_deferred_compaction_skips_cache_that_went_cold(self) -> None:
+        self.mgr.last_cache_touch_ts = self.now - 290
+        with mock.patch.object(self.mgr, "_can_ping", return_value=False), \
+                mock.patch.object(self.mgr, "_arm_retry") as retry:
+            await self.fire_timer()
+            retry.assert_called_once_with(10.0)
+        self.now += 10
+        await self.mgr._wait_and_fire(0)
+        self.assertEqual(self.mgr.paused_reason, "idle_expired")
+        self.compact.assert_not_awaited()
+        self.ping.assert_not_awaited()
+
+    async def test_failed_compaction_still_pauses(self) -> None:
+        self.compact.side_effect = RuntimeError("flush failed")
+        await self.fire_timer()
+        self.assertTrue(any("flush failed" in line for line in self.logs))
+        self.assertEqual(self.mgr.paused_reason, "idle_expired")
+        self.assertIsNone(self.mgr._timer_task)
+        self.assertIsNone(self.mgr._ping_task)
+        self.assertFalse(self.mgr.pinging)
+        self.ping.assert_not_awaited()
+
+    async def test_failed_ping_cannot_make_a_cold_cache_eligible(self) -> None:
+        self.now -= 5
+        last_touch = self.now - 400
+        self.mgr.last_cache_touch_ts = last_touch
+        self.ping.return_value = {"ok": False, "error": "unavailable"}
+        await self.fire_timer()
+        self.assertEqual(self.mgr.last_cache_touch_ts, last_touch)
+        self.assertEqual(self.mgr._evaluate(self.now), ("wait", 5))
+        self.assertEqual(self.mgr.status_dict()["next_ping_in_sec"], 60)
+        self.now += 5
+        self.mgr.reschedule()
+        self.assertEqual(self.mgr.paused_reason, "idle_expired")
+        self.assertIsNone(self.mgr._timer_task)
+        self.compact.assert_not_awaited()
+
+    async def test_pause_guard_resets_for_each_new_idle_cycle(self) -> None:
+        for reset in (self.mgr.on_real_turn_start, self.mgr.on_real_turn_end,
+                      self.mgr.on_session_reset, lambda: self.mgr.set_enabled(True)):
+            with self.subTest(reset=reset):
+                self.mgr._pre_sleep_compacted = True
+                reset()
+                self.assertFalse(self.mgr._pre_sleep_compacted)
+
+    async def test_new_turn_during_compaction_owns_next_idle_window(self) -> None:
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def compact():
+            started.set()
+            await finish.wait()
+
+        self.compact.side_effect = compact
+        self.mgr.reschedule()
+        timer = self.mgr._timer_task
+        await asyncio.wait_for(started.wait(), WAIT_LIMIT_SEC)
+        self.mgr.on_real_turn_start()
+        self.assertFalse(self.mgr._pre_sleep_compacted)
+        self.mgr.on_real_turn_end(210_000)
+        finish.set()
+        await asyncio.wait_for(timer, WAIT_LIMIT_SEC)
+        self.assertEqual(self.mgr.paused_reason, "")
+        self.assertIsNotNone(self.mgr._timer_task)
+        self.assertEqual(self.mgr._evaluate(self.now), ("wait", 240))
+
+    async def test_aclose_waits_for_compaction_cleanup(self) -> None:
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def compact():
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        self.compact.side_effect = compact
+        self.mgr.reschedule()
+        await asyncio.wait_for(started.wait(), WAIT_LIMIT_SEC)
+        await asyncio.wait_for(self.mgr.aclose(), WAIT_LIMIT_SEC)
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(self.mgr.pinging)
+        self.assertIsNone(self.mgr._ping_task)
+        self.assertEqual(self.mgr.paused_reason, "")
+
+    async def test_compaction_refreshes_cache_and_recovers_from_misses(self) -> None:
+        mgr = self.mgr
+        activity = mgr.last_real_activity_ts
+        self.now = activity + 90
+        mgr.paused_reason = "cache_misses"
+        mgr.consecutive_misses = mgr.consecutive_errors = 2
+        mgr.on_compaction_complete(30_000)
+        self.assertEqual((mgr.consecutive_misses, mgr.consecutive_errors), (0, 0))
+        self.assertEqual((mgr.context_used, mgr.paused_reason), (30_000, ""))
+        self.assertEqual(mgr.last_cache_touch_ts, self.now)
+        self.assertIsNotNone(mgr._timer_task)
+        self.now += 10
+        mgr.on_compaction_complete(-1, touch_cache=False)
+        self.assertEqual(mgr.context_used, 0)
+        self.assertEqual(mgr.last_cache_touch_ts, self.now - 10)
+        self.assertEqual(mgr.last_real_activity_ts, activity)
+        self.assertEqual(mgr.status_dict()["state"], "standby")
+        self.assertIsNone(mgr._timer_task)
+
+
 class LifecycleTimerTest(unittest.TestCase):
     """ContextLifecycleManager idle loop (RT-13) and daily-clear phase boundary (RT-11)."""
 
