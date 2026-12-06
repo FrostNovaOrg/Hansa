@@ -403,11 +403,10 @@ async def _handle_slash_command(
                         f"  cwd={ch.cwd}\n  args={json.dumps(ch.args, ensure_ascii=False)}\n  why: {ch.reason}")
             elif host.approve_challenge_once(arg):
                 emit_fn(f"[approval] Granted one exact-fingerprint retry for {ch.tool_call_id}. "
-                        "The retry goes through auto-review.")
+                        "That identical retry is allowed once without another auto-review; "
+                        "the hard safety floor still applies.")
                 if aa.is_locked_down(ch.session_id):
                     emit_fn(f"[approval] Unlock {ch.session_id} with /autoreview unlock {ch.session_id} before retrying.")
-                elif aa.status_dict({ch.session_id})["mode"] == "tier0_only":
-                    emit_fn("[approval] Retry when auto-review is available. See /autoreview.")
                 else:
                     emit_fn("[approval] Ask the coordinator to retry.")
             return False

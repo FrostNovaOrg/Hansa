@@ -31,8 +31,26 @@ that no LLM classifier may ever override:
   untrusted [hansa] turns never auto-approve releases or out-of-desk writes.
 - One narrow read-only carve-out: the coordinator may read its own active conversation's
   truncated tool output (`.../brain/<active id>/.system_generated/steps/<step>/output.txt`).
+- Two read/edit carve-outs aligned with Claude Code's coordinator permissions (hansa/cli.py::permissions):
+  the coordinator may read (read_file / view_file) exactly the desk root's own regular settings.json, and on a
+  Principal turn its edit of the desk root's own CLAUDE.md / AGENTS.md goes to Tier-2 review (never cached)
+  instead of the hard floor; on any other turn that edit stays hard-denied.
 - Fully autonomous: Tier 0 never escalates to an interactive manual-approval prompt. Every
-  verdict is `auto_approve`, `deny` (fail-closed, with actionable guidance), or `review`.
+  verdict is `auto_approve`, `deny` (fail-closed, with actionable guidance), or `review`. A deny is
+  either the hard floor (never overridable, no challenge) or challengeable (an explicit `always_ask_patterns`
+  match): the service then registers a DenialChallenge the Principal may lift for one exact retry.
+- Shell parsing is quote-aware: newlines, `$` and backticks count as plain text only inside single quotes, and an
+  operator character is plain text only when quoted, so a multi-line single-quoted task text (and a quoted `';'`)
+  of a prose-taking hansa command is prose; every positional task-text word is prose, ids and options are not.
+  Options are read per command exactly as hansa/cli.py's argparse defines them (`_PROSE_FORM_OPTIONS`, tested
+  against the real parser), and `--` ends the options as in argparse.
+- Writes never follow links: a write through any symbolic link (also a linked folder below the desk or a lane
+  repository) or to a hardlinked file is hard-denied; reads of unprotected in-root links are unaffected.
+- The coordinator and operator never change lane repositories or the desk's worktrees/, by file tool or by a
+  file-changing shell command (`_lane_shell_write`): a Tier-0 hard deny.
+- `always_ask_patterns` is checked after every hard-floor check and before every Tier-0 approval (MCP tools, the
+  active-output read, read-only helpers, the fast paths). Configured no-read roots come first even for the
+  active-output read: such a read is a hard deny, never a challenge.
 """
 from __future__ import annotations
 
@@ -201,6 +219,11 @@ class Tier0Verdict:
     decision: str  # "auto_approve" | "deny" | "review" (never "force_ask": Hansa mode is autonomous)
     reason: str
     source: str = "policy"  # "policy" | "config"
+    # A "deny" that the Principal may lift for one exact retry (`/approve`): the service registers a
+    # DenialChallenge for it. False (every other deny) is the un-overridable Tier-0 hard floor.
+    challengeable: bool = False
+    # A "review" whose Tier-2 approval is never kept in the Tier-1 cache (a desk instruction-file edit).
+    cacheable: bool = True
 
 
 # ---------------------------------------------------------------------------------------------- argument parsing
@@ -367,12 +390,69 @@ def _is_operator(word: str) -> bool:
     return bool(word) and all(c in "();<>|&" for c in word)
 
 
+_WORD_BREAK = frozenset(" \t;&|()<>")
+_SHELL_OPERATOR_CHARS = frozenset("();<>|&")
+
+
+def _quotes_plain(command: str) -> bool:
+    """Whether a command keeps every `$`, backtick, newline and carriage return strictly inside single quotes.
+
+    A POSIX shell takes everything between single quotes literally (newlines, `$`, backticks): only there are such
+    characters accepted. Unquoted or double-quoted they expand or end the command, so the command is not plain.
+    A NUL byte is never accepted, an unclosed quote is not plain, and an unquoted `#` that starts a word is not
+    plain when the command holds a line break (the shell would end that comment at the break and read what follows
+    as a new command, while a single quote inside the comment would look like quoting here).
+    An unquoted, unescaped shell operator character (`;`, `&`, `|`, `<`, `>`, `(`, `)`) chains, pipes or redirects,
+    so the command is not plain; quoted (or backslash-escaped) it is a literal character of a word."""
+    if not command or "\x00" in command:
+        return False
+    multiline = "\n" in command or "\r" in command
+    quote = ""
+    prev = ""
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+        elif quote == '"':
+            if c in "$`\n\r":
+                return False
+            if c == "\\" and i + 1 < n:
+                if command[i + 1] in "$`\n\r":
+                    return False
+                i += 1
+            elif c == '"':
+                quote = ""
+        else:
+            if c in "$`\n\r":
+                return False
+            if c == "\\":
+                if i + 1 >= n or command[i + 1] in "$`\n\r":
+                    return False
+                i += 1
+            elif c in "'\"":
+                quote = c
+            elif c in _SHELL_OPERATOR_CHARS:
+                return False
+            elif c == "#" and multiline and (not prev or prev in _WORD_BREAK):
+                return False
+        prev = command[i]
+        i += 1
+    return not quote
+
+
 def _plain_words(command: str) -> list[str] | None:
-    """Words of one plain command: None when it expands, chains, pipes, redirects or cannot be parsed."""
-    if not command or any(c in command for c in "$`\n\r\x00"):
+    """Words of one plain command: None when it expands, chains, pipes, redirects or cannot be parsed.
+
+    Quote-aware: newlines, `$` and backticks are accepted only inside single quotes (literal there, so a
+    multi-line single-quoted task text is one word); anywhere else, or a NUL byte or an unbalanced quote,
+    makes the command not plain (`_quotes_plain`). Operators are judged by that same scan: an unquoted one makes
+    the command not plain, while a quoted `';'` or `'a|b'` is an ordinary word (the shell passes it on as text)."""
+    if not _quotes_plain(command):
         return None
     words = _shell_words(command)
-    if not words or any(_is_operator(w) for w in words):
+    if not words:
         return None
     return words
 
@@ -753,29 +833,124 @@ def _reader_scope(
     return scope
 
 
+# Options of the prose-taking hansa commands, per command, exactly as hansa/cli.py's argparse defines them (a test
+# compares these tables with the real parser): a flag takes no value; a text option's value is free text (prose);
+# every other option's value (ids, choices, numbers, models, lanes, and the files of --file / --attach) is checked.
+# `--desk` is hansa's global option: after the command it never names this desk (see _pin_desk), so it is checked.
+_VERIFY_FLAGS, _VERIFY_TEXT, _VERIFY_VALUES = ("--verify",), ("--verify-note",), ("--verify-lane", "--verify-effort")
+_PROSE_FORM_OPTIONS: dict[tuple[str, ...], tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    # form: (flags, text options, value options)
+    ("add",): (
+        ("--help", *_VERIFY_FLAGS), ("--title", *_VERIFY_TEXT),
+        ("--after", "--goal", "--attach", "--file", "--lane", "--effort", "--model", "--max-turns", *_VERIFY_VALUES),
+    ),
+    ("retry",): (
+        ("--help", "--fresh", "--update", *_VERIFY_FLAGS), _VERIFY_TEXT,
+        ("--lane", "--file", "--attach", "--effort", "--model", "--max-turns", *_VERIFY_VALUES),
+    ),
+    ("verify",): (("--help",), (), ("--effort", "--lane")),
+    ("ask",): (("--help", "--holds", "--closed"), ("--why",), ("--goal", "--close", "--page")),
+    ("decide",): (("--help",), ("--why",), ("--goal", "--by", "--task", "--replaces")),
+    ("pause",): (("--help",), (), ()),
+    ("lane", "brief"): (("--help",), (), ("--file",)),
+    ("gaps", "mark"): (("--help", "--all"), (), ()),
+    ("goal", "add"): (("--help",), ("--why",), ()),
+    ("goal", "done"): (("--help",), (), ()),
+    ("goal", "drop"): (("--help",), (), ()),
+    ("goal", "reopen"): (("--help",), (), ()),
+}
+# For each prose form: how many leading positional words are not prose (ids, a mark); the rest are prose.
+_PROSE_LEADING_IDS = {
+    ("add",): 0, ("retry",): 1, ("verify",): 1, ("ask",): 0, ("decide",): 0, ("pause",): 0,
+    ("lane", "brief"): 1, ("gaps", "mark"): 2,
+}
+# `hansa goal SUB ...`: the subcommands that take prose, and their leading ids; any other takes no prose.
+_GOAL_PROSE_LEADING_IDS = {"add": 0, "done": 1, "drop": 1, "reopen": 1}
+
+
+def _prose_option_kind(name: str, form: tuple[str, ...] | None) -> str:
+    """'flag', 'text' (a prose value) or 'value' (any other value, never prose) for one option name of one prose form,
+    as argparse takes it: the exact name, else the one option the name is a start of (at least 3 characters).
+    An unknown, short or ambiguous option, or one of a form without a table, counts as 'value', so the word after
+    it is checked (fail closed)."""
+    flags, texts, values = _PROSE_FORM_OPTIONS.get(form or (), ((), (), ()))
+    known = (*flags, *texts, *values)
+    if name == "-h" and "--help" in flags:
+        return "flag"  # argparse's short help flag, defined on every one of these commands
+    if not name.startswith("--"):
+        return "value"
+    matches = [o for o in known if o == name] or [o for o in known if len(name) >= 3 and o.startswith(name)]
+    if len(matches) != 1:
+        return "value"
+    return "flag" if matches[0] in flags else "text" if matches[0] in texts else "value"
+
+
 def _prose_split(rest: list[str]) -> list[str]:
-    """The words of a prose-taking hansa command that are not prose (options, ids, file values)."""
-    out: list[str] = []
-    expect_path = False
-    for w in rest:
-        if expect_path:
+    """The words of a prose-taking hansa command that are not prose: its command words, options, option values that
+    are not free text (ids, choices, numbers, and the files of --file / --attach), and the leading ids each form
+    takes (`retry ID`, `verify ID`, `lane brief NAME`, `gaps mark ID MARK`, `goal done|drop|reopen G`, the
+    subcommand of `goal`). Every other positional word is prose, a single word as much as one with spaces: hansa
+    only records it as text. A `--` ends the options as in argparse once the command (and its subcommand) is
+    matched: every word after it is positional and goes through the same rule (leading ids checked, the rest prose),
+    so task text may start with a dash there. A `--` before a subcommand (`hansa gaps -- mark ...`,
+    `hansa goal -- add ...`) is not a prose form here: every word is kept and checked (fail closed)."""
+    form = next((f for f in PROSE_HANSA_FORMS if tuple(rest[: len(f)]) == f), None)
+    if form is None:
+        return list(rest)
+    out: list[str] = list(form)
+    leading = _PROSE_LEADING_IDS.get(form, 0)
+    goal = form == ("goal",)
+    options_form: tuple[str, ...] | None = None if goal else form
+    positional = 0
+    sub_ids: int | None = None
+    words = rest[len(form):]
+    i, end_opts = 0, False
+    while i < len(words):
+        w = words[i]
+        i += 1
+        if not end_opts and w == "--":
+            end_opts = True
             out.append(w)
-            expect_path = False
             continue
-        if w.startswith("-") and w != "-":
+        if not end_opts and w.startswith("-") and w != "-":
             name, eq, val = w.partition("=")
-            is_path_opt = len(name) >= 3 and any(o.startswith(name) for o in PROSE_PATH_OPTIONS)
+            kind = _prose_option_kind(name, options_form)
             out.append(name)
-            if is_path_opt:
+            if kind == "flag":
                 if eq:
                     out.append(val)
-                else:
-                    expect_path = True
-            elif eq and not _has_space(val):
+                continue
+            if not eq:
+                if i >= len(words):
+                    continue
+                if words[i] == "--":
+                    # argparse refuses an option whose value would be `--`: a malformed form, so every word left is
+                    # kept and checked (fail closed)
+                    out.extend(words[i:])
+                    break
+                val = words[i]
+                i += 1
+            if kind == "value":
                 out.append(val)
             continue
-        if not _has_space(w):
+        # a positional word
+        if goal:
+            if positional == 0 and end_opts:
+                out.extend(words[i - 1:])  # `hansa goal -- SUB ...`: kept and checked (fail closed)
+                break
+            if positional == 0:
+                out.append(w)  # the goal subcommand
+                sub_ids = _GOAL_PROSE_LEADING_IDS.get(w)
+                options_form = ("goal", w) if sub_ids is not None else None
+                positional += 1
+                continue
+            if sub_ids is None or positional - 1 < sub_ids:
+                out.append(w)
+            positional += 1
+            continue
+        if positional < leading:
             out.append(w)
+        positional += 1
     return out
 
 
@@ -943,11 +1118,103 @@ def _command_cwd(raw: str, cwd: Path, homes: list[Path]) -> Path:
     return Path(os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)))
 
 
+# The coordinator's read-only view of the desk's own settings.json (as Claude Code's coordinator has: hansa/cli.py
+# `permissions` denies only Edit on it); writes stay on the hard floor.
+DESK_SETTINGS_READ_TOOLS = frozenset({"read_file", "view_file"})
+DESK_SETTINGS_FILE = "settings.json"
+# The desk's own instruction files the Principal may have the coordinator edit (Tier-2 review, then /approve).
+DESK_INSTRUCTION_FILES = frozenset({"CLAUDE.md", "AGENTS.md"})
+
+
+def _desk_top_file(raw: str, cwd: Path, desk_root: Path | None, names: frozenset[str], *, must_exist: bool) -> bool:
+    """Whether `raw` names exactly one of `names` directly in the desk root: the exact file name (case as written),
+    no `..` or `~`, not a symlink, its folder resolving to the desk root, and (when present) a regular file with one
+    link. A desk root whose own path holds a protected name never qualifies."""
+    if desk_root is None or not isinstance(raw, str) or not raw or "\x00" in raw or raw.startswith("~"):
+        return False
+    if any(seg == ".." for seg in re.split(r"[/\\]+", raw)):
+        return False
+    root = os.path.normpath(str(desk_root))
+    if PROTECTED_PATH_RE.search(root) or PROTECTED_PATH_RE.search(_real(root)):
+        return False
+    full = os.path.normpath(raw if os.path.isabs(raw) else os.path.join(str(cwd), raw))
+    if os.path.basename(full) not in names or _real(os.path.dirname(full)) != _real(root):
+        return False
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
+        return not must_exist
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+
+
+def _roots_clear(raw: str, cwd: Path, nr: list[Path], hard: list[tuple[str, str]]) -> bool:
+    """Whether a path stays clear of every no-read root and home credential folder (names not checked)."""
+    return not _is_protected_path(raw, cwd, nr, hard_roots=hard, check_names=False)
+
+
+def desk_instruction_edit(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    cwd: Path,
+    desk_root: Path | None,
+    authorized_repos: list[Path] | None = None,
+    no_read_roots: list[Path] | None = None,
+    agy_home: Path | str | None = None,
+) -> bool:
+    """Whether a file-editing call targets only the desk's own CLAUDE.md / AGENTS.md (directly in the desk root),
+    with every path argument recognizable, outside the lane repositories and clear of no-read and credential roots.
+
+    Such an edit is still hard-denied on any non-Principal turn; on a Principal turn it goes to Tier-2 review
+    (never cached) instead of the hard floor, and a soft denial there can be lifted once with `/approve`."""
+    if (tool_name or "").lower() not in WRITE_EDIT_TOOLS or desk_root is None:
+        return False
+    targets, unclear = _path_args(tool_name, args, include_cwd=False)
+    if unclear or not targets:
+        return False
+    nr = no_read_roots or []
+    hard = _hard_roots(nr, _homes(agy_home))
+    for raw in targets:
+        if not _desk_top_file(raw, cwd, desk_root, DESK_INSTRUCTION_FILES, must_exist=False):
+            return False
+        full = raw if os.path.isabs(raw) else os.path.join(str(cwd), raw)
+        if any(_is_under(Path(full), r) for r in authorized_repos or []) or not _roots_clear(full, cwd, nr, hard):
+            return False
+    # a tool's own working-folder argument must be clear of the whole protected floor
+    all_paths = _path_args(tool_name, args, include_cwd=True)[0]
+    for raw in all_paths:
+        if raw in targets:
+            continue
+        if _is_protected_path(raw, cwd, nr, hard_roots=hard):
+            return False
+    return True
+
+
 def _under_notes(raw: str, cwd: Path, desk_root: Path | None) -> bool:
     if desk_root is None:
         return False
     full = (cwd / raw) if not os.path.isabs(raw) else Path(raw)
     return _is_under(full, Path(desk_root) / "notes")
+
+
+def _linked_folder_below_root(full: str, roots: list[Path]) -> bool:
+    """Whether a write target's path passes through a symbolic link in a folder below one of `roots` (the desk, the
+    lane repositories): a write there would land wherever that link points. Folders above a root (such as macOS's
+    /tmp -> /private/tmp) are not looked at."""
+    target = os.path.normpath(full)
+    for root in roots:
+        for base in dict.fromkeys((os.path.normpath(str(root)), _real(root))):
+            if not target.startswith(base.rstrip(os.sep) + os.sep):
+                continue
+            parts = os.path.relpath(target, base).split(os.sep)[:-1]
+            cur = base
+            for part in parts:
+                cur = os.path.join(cur, part)
+                if os.path.islink(cur):
+                    return True
+    return False
 
 
 def protected_action(
@@ -959,12 +1226,15 @@ def protected_action(
     desk_root: Path | None = None,
     authorized_repos: list[Path] | None = None,
     agy_home: Path | str | None = None,
+    allow_desk_settings_read: bool = False,
 ) -> str:
     """Port of AutoKimi's protectedAction(): return refusal reason or '' if clear.
 
     Blocks writes/edits to hardlinks (nlink != 1), symlinks resolving into protected files,
     self-modification of agent/hook/reviewer configs, and access to secrets / no_read paths /
     home credential folders (also through a reading shell command's path arguments).
+    `allow_desk_settings_read` (the coordinator's read_file / view_file) lets exactly the desk root's own
+    regular `settings.json` be read; every other settings file, and any write to it, stays protected.
     """
     nr = no_read_roots or []
     low = (tool_name or "").lower()
@@ -972,8 +1242,14 @@ def protected_action(
     paths = _extract_paths_from_args(tool_name, args)
     homes = _homes(agy_home)
     hard = _hard_roots(nr, homes)
+    settings_read = allow_desk_settings_read and low in DESK_SETTINGS_READ_TOOLS and desk_root is not None
+    desk_settings = frozenset({DESK_SETTINGS_FILE})
 
     for raw in paths:
+        if settings_read and _desk_top_file(raw, cwd, desk_root, desk_settings, must_exist=True):
+            full = raw if os.path.isabs(raw) else os.path.join(str(cwd), raw)
+            if _roots_clear(full, cwd, nr, hard):
+                continue
         why = _is_protected_path(raw, cwd, nr, hard_roots=hard)
         if why:
             return f"cannot access {why}"
@@ -985,12 +1261,17 @@ def protected_action(
                     real_why = _is_protected_path(os.path.realpath(str(full)), cwd, nr, hard_roots=hard)
                     if real_why:
                         return f"symlink target hits {real_why}"
-                if not os.path.islink(full) and os.path.isfile(full) and st.st_nlink != 1:
+                    # any symbolic link, wherever it points: a write never follows one automatically
+                    return "refusing automatic write through a symbolic link"
+                if os.path.isfile(full) and st.st_nlink != 1:
                     return f"refusing automatic write to a hardlinked file (nlink={st.st_nlink})"
             except FileNotFoundError:
                 pass
             except OSError:
                 return "cannot inspect a write target"
+            link_roots = [*(p for p in [desk_root] if p is not None), *(authorized_repos or [])]
+            if _linked_folder_below_root(str(full), link_roots):
+                return "refusing automatic write through a symbolically linked folder"
 
     if low in COMMAND_TOOLS:
         allowed = [_real(r) for r in [*(p for p in [desk_root] if p is not None), *(authorized_repos or [])]]
@@ -1009,6 +1290,476 @@ def protected_action(
                 return "edit targets protected agent, hook, or reviewer configuration"
 
     return ""
+
+
+# ---------------------------------------------------------------------------------------------- lane write guard
+
+# Programs that create, change, move or remove files (or fetch into them) wherever they are pointed.
+_LANE_MUTATING_PROGRAMS = frozenset({
+    "cp", "mv", "rm", "rmdir", "touch", "mkdir", "ln", "chmod", "chown", "chgrp", "truncate", "install", "rsync",
+    "tee", "patch", "unlink", "shred", "dd", "ditto", "curl", "wget", "mkfifo", "mknod", "setfacl", "xattr",
+})
+_INTERPRETER_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|pypy\d*|node|nodejs|deno|bun|ruby|perl|php|"
+                             r"sh|bash|zsh|dash|ksh|fish|osascript|tclsh|lua)$")
+_INLINE_CODE_OPTIONS = frozenset({"-c", "-e", "-E", "-r", "-p", "--eval", "--print", "--command", "eval"})
+# Wrappers that run the program after them; the value-taking options of each are skipped with their value.
+_WRAPPERS = {
+    "env": ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"), "command": (), "exec": (), "nohup": (),
+    "nice": ("-n", "--adjustment"), "time": (), "timeout": ("-s", "--signal", "-k", "--kill-after"),
+    "xargs": ("-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "--arg-file", "--max-args", "--max-procs"),
+    "stdbuf": ("-i", "-o", "-e"), "caffeinate": ("-t", "-w"), "doas": ("-u",), "sudo": ("-u", "-g", "-C"),
+}
+_GIT_READ_SUBCOMMANDS = frozenset({
+    "status", "log", "show", "diff", "grep", "blame", "annotate", "ls-files", "ls-tree", "rev-parse", "rev-list",
+    "describe", "shortlog", "cat-file", "for-each-ref", "show-ref", "name-rev", "merge-base", "whatchanged",
+    "cherry", "count-objects", "help", "version", "check-ignore", "check-attr", "ls-remote", "show-branch",
+    "diff-tree", "diff-files", "diff-index", "var", "range-diff",
+})
+_GIT_VALUE_GLOBALS = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env")
+# Options that make `git branch` / `git tag` change refs (a listing form with one of them is a write). For a branch,
+# -a/--all, -r/--remotes, -v/--verbose only list; for a tag, -a/--annotate, -s/--sign and -u create one.
+_GIT_BRANCH_WRITE_LONG = frozenset({
+    "--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream", "--edit-description",
+    "--track", "--no-track", "--create-reflog", "--recurse-submodules",
+})
+_GIT_BRANCH_WRITE_SHORT = "dDmMcCfut"
+_GIT_TAG_WRITE_LONG = frozenset({
+    "--delete", "--force", "--annotate", "--sign", "--local-user", "--message", "--file", "--edit", "--create-reflog",
+    "--trailer",
+})
+_GIT_TAG_WRITE_SHORT = "dfasumFe"
+
+
+# Listing options of `git branch` / `git tag` whose value may be a separate word (`--sort -committerdate`): that
+# word is the option's value, never a write flag or a ref name. --color, --column and --abbrev take a value only
+# as `--color=WHEN` (git's optional arguments), so a separate word after them is read on its own, as git reads it.
+_GIT_LIST_VALUE_OPTIONS = (
+    "--sort", "--format", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged",
+)
+_GIT_LIST_FILTER_OPTIONS = ("--points-at", "--contains", "--no-contains", "--merged", "--no-merged")
+_GIT_LIST_OPTARG_OPTIONS = ("--color", "--column", "--abbrev")
+_GIT_LIST_FLAGS = (
+    "--list", "--all", "--remotes", "--verbose", "--no-color", "--no-column", "--no-abbrev", "--show-current",
+    "--ignore-case", "--omit-empty",
+)
+
+
+def _git_ref_writes(sub: str, rest: list[str]) -> bool:
+    """Whether `git branch|tag REST` creates, changes or removes a ref (a plain listing does not)."""
+    long_w, short_w = ((_GIT_BRANCH_WRITE_LONG, _GIT_BRANCH_WRITE_SHORT) if sub == "branch"
+                       else (_GIT_TAG_WRITE_LONG, _GIT_TAG_WRITE_SHORT))
+    # Only these make the command a listing; `--sort`/`--format` merely shape one and,
+    # with a ref name and no `--list`, still create that ref.
+    listing_names = ("--list", "--show-current", *_GIT_LIST_FILTER_OPTIONS)
+    listing_known = (*_GIT_LIST_VALUE_OPTIONS, *_GIT_LIST_OPTARG_OPTIONS, *_GIT_LIST_FLAGS)
+    positional: list[str] = []
+    listing = False
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        i += 1
+        if w == "--":
+            positional.extend(rest[i:])
+            break
+        name, eq, _ = w.partition("=")
+        if w.startswith("--"):
+            if name in long_w or (len(name) > 3 and any(o.startswith(name) for o in long_w)
+                                   and not any(o.startswith(name) for o in listing_known)):
+                return True
+            full = next((o for o in _GIT_LIST_VALUE_OPTIONS
+                         if o == name or (len(name) > 3 and o.startswith(name))), "")
+            if full:
+                listing = listing or full in _GIT_LIST_FILTER_OPTIONS
+                if not eq and i < len(rest):
+                    i += 1  # the option's value, given as the next word (`--sort -committerdate`)
+            elif any(o == name or (len(name) > 3 and o.startswith(name)) for o in listing_names):
+                listing = True
+        elif w.startswith("-") and len(w) > 1:
+            if set(w[1:]) & set(short_w):
+                return True
+            if "l" in w[1:]:
+                listing = True
+        else:
+            positional.append(w)
+    return not (listing or not positional)
+
+
+def _git_writes(args: list[str]) -> tuple[bool, list[str]]:
+    """(whether a `git ARGS` call may change a repository or its files, the folders it names with -C / --git-dir /
+    --work-tree). A subcommand that is not known to only read counts as a write (fail closed)."""
+    dirs: list[str] = []
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        w = args[i]
+        name, eq, val = w.partition("=")
+        i += 1
+        if name in _GIT_VALUE_GLOBALS:
+            if not eq:
+                val = args[i] if i < len(args) else ""
+                i += 1
+            if name in ("-C", "--git-dir", "--work-tree") and val:
+                dirs.append(val)
+    if i >= len(args):
+        return False, dirs
+    sub, rest = args[i], args[i + 1:]
+    if sub in _GIT_READ_SUBCOMMANDS:
+        return False, dirs
+    first = rest[0] if rest else ""
+    positional = [w for w in rest if not w.startswith("-")]
+    if sub in ("branch", "tag"):
+        return _git_ref_writes(sub, rest), dirs
+    if sub == "remote":
+        return not (not positional and all(w in ("-v", "--verbose") for w in rest)
+                    or first in ("show", "get-url")), dirs
+    if sub == "stash":
+        return first not in ("list", "show"), dirs
+    if sub == "worktree":
+        return first != "list", dirs
+    if sub in ("notes", "submodule"):
+        return first not in ("list", "show", "status"), dirs
+    if sub == "config":
+        reads = any(w.startswith(("--get", "--list")) or w == "-l" for w in rest)
+        changes = any(w.partition("=")[0] in ("--unset", "--unset-all", "--add", "--replace-all", "--rename-section",
+                                              "--remove-section", "--edit", "-e") for w in rest)
+        return not reads or changes, dirs
+    return True, dirs
+
+
+# Wrapper options that set the working folder of the program they run (`env -C DIR`, `env --chdir=DIR`, `sudo -D`).
+_WRAPPER_CHDIR = {"env": ("-C", "--chdir"), "sudo": ("-D", "--chdir")}
+
+
+def _program_and_args(seg: list[str]) -> tuple[str, list[str], list[str]]:
+    """The program a command segment runs (its basename), its arguments, and the working folders wrappers move it to
+    (in order, each relative to the one before), past `NAME=VALUE` assignments and wrappers such as env, nice,
+    timeout, xargs and nohup. `env -S STRING` runs the words of STRING, so they are read as the rest of the segment."""
+    chdirs: list[str] = []
+    seg = list(seg)
+    i = 0
+    while i < len(seg):
+        w = seg[i]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+            i += 1
+            continue
+        prog = os.path.basename(w)
+        if prog in _WRAPPERS:
+            takes = _WRAPPERS[prog]
+            chdir_opts = _WRAPPER_CHDIR.get(prog, ())
+            i += 1
+            while i < len(seg) and (seg[i].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[i])):
+                word = seg[i]
+                i += 1
+                if word == "--":
+                    break
+                if not word.startswith("-"):
+                    continue  # env's NAME=VALUE
+                name, eq, val = word.partition("=")
+                if word.startswith("--"):
+                    # a long option, or (getopt) a start of one of 4+ characters
+                    full = next((o for o in (*takes, *chdir_opts) if o.startswith("--")
+                                 and (o == name or (len(name) > 3 and o.startswith(name)))), "")
+                    if not full:
+                        continue
+                    if not eq:
+                        val = seg[i] if i < len(seg) else ""
+                        i += 1
+                else:
+                    # a cluster of short options (getopt): flags such as env's -i / -0 / -v, until the first letter
+                    # that takes a value, which takes the rest of the word or the next word (`env -iC DIR`, `-iCDIR`)
+                    full, val = "", ""
+                    for k, ch in enumerate(word[1:], start=1):
+                        if f"-{ch}" in takes or f"-{ch}" in chdir_opts:
+                            full, val = f"-{ch}", word[k + 1:]
+                            break
+                    if not full:
+                        continue
+                    if not val:
+                        val = seg[i] if i < len(seg) else ""
+                        i += 1
+                if full in chdir_opts:
+                    chdirs.append(val)
+                elif prog == "env" and full in ("-S", "--split-string"):
+                    seg[i:i] = _shell_words(val) or val.split()  # the words env runs
+            if prog == "timeout" and i < len(seg):
+                i += 1  # the duration
+            continue
+        return prog, seg[i + 1:], chdirs
+    return "", [], chdirs
+
+
+def _segment_mutates(prog: str, args: list[str]) -> tuple[bool, list[str]]:
+    """(whether one command segment changes files, extra folders it acts in)."""
+    if not prog or prog == "hansa":
+        return False, []
+    if prog in _LANE_MUTATING_PROGRAMS:
+        return True, []
+    shorts = [w[1:] for w in args if w.startswith("-") and not w.startswith("--")]
+    if prog in ("sed", "gsed"):
+        return any("i" in s for s in shorts) or any(w.startswith("--in-place") for w in args), []
+    if prog == "perl" and any("i" in s for s in shorts):
+        return True, []
+    if prog in ("awk", "gawk") and "inplace" in args:
+        return True, []
+    if prog in ("sort", "gsort"):
+        return any(w.startswith("--output") or (w.startswith("-o")) for w in args), []
+    if prog == "find":
+        return bool(helper_bash.FIND_ACTIONS & set(args)), []
+    if prog == "git":
+        return _git_writes(args)
+    if _INTERPRETER_RE.match(prog):
+        return bool(_INLINE_CODE_OPTIONS & set(args)) or any(
+            w.startswith("-") and not w.startswith("--") and w[1:2] in "ce" and len(w) > 2 for w in args), []
+    return False, []
+
+
+def _command_substitution_end(command: str, i: int) -> int:
+    """Index just past the `)` closing a `$(` whose body starts at `i`, or -1 when it is never closed. Nested
+    parentheses and `$(...)`, single quotes, double quotes (with their own `$(...)`) and backslash escapes are
+    skipped over, so a `)` inside them does not close it."""
+    n = len(command)
+    depth = 0
+    while i < n:
+        c = command[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return -1
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and command[i] != '"':
+                if command[i] == "\\":
+                    i += 2
+                    continue
+                if command.startswith("$(", i):
+                    i = _command_substitution_end(command, i + 2)
+                    if i < 0:
+                        return -1
+                    continue
+                i += 1
+            if i >= n:
+                return -1
+            i += 1
+            continue
+        if command.startswith("$(", i):
+            i = _command_substitution_end(command, i + 2)
+            if i < 0:
+                return -1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            if depth == 0:
+                return i + 1
+            depth -= 1
+        i += 1
+    return -1
+
+
+def _shell_tokens(command: str, subs: list[tuple[int, str]] | None = None) -> list[tuple[str, bool]] | None:
+    """(word, is_operator) tokens of a shell command, quote-aware: a run of UNQUOTED, unescaped `();<>|&` is one
+    operator token and an unquoted line break is a `;`; the same characters quoted or escaped are part of a word
+    (so `grep '>' app.txt` has no redirection). A descriptor number right before a redirection (`2>`) is dropped.
+    Single quotes keep everything; in double quotes a backslash escapes `\\ " $` and a backtick. A command
+    substitution `$(...)`, unquoted or in double quotes, stays part of its word as written, and its body is added
+    to `subs` with the index of that word. None when a quote or a `$(` is left open (the caller then reads the
+    command loosely, fail closed). `#` starts no comment (stricter)."""
+    out: list[tuple[str, bool]] = []
+    word: list[str] = []
+    has_word = False
+    i, n = 0, len(command)
+
+    def end_word() -> None:
+        nonlocal word, has_word
+        if has_word:
+            out.append(("".join(word), False))
+        word, has_word = [], False
+
+    while i < n:
+        c = command[i]
+        if c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return None
+            word.append(command[i + 1:j])
+            has_word = True
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and command[i] != '"':
+                if command[i] == "\\" and i + 1 < n and command[i + 1] in '\\"$`\n':
+                    if command[i + 1] != "\n":
+                        word.append(command[i + 1])
+                    i += 2
+                    continue
+                if command.startswith("$(", i):
+                    j = _command_substitution_end(command, i + 2)
+                    if j < 0:
+                        return None
+                    if subs is not None:
+                        subs.append((len(out), command[i + 2:j - 1]))
+                    word.append(command[i:j])
+                    i = j
+                    continue
+                word.append(command[i])
+                i += 1
+            if i >= n:
+                return None
+            has_word = True
+            i += 1
+            continue
+        if c == "\\":
+            if i + 1 < n and command[i + 1] != "\n":
+                word.append(command[i + 1])
+                has_word = True
+            i += 2
+            continue
+        if c in "\r\n":
+            end_word()
+            out.append((";", True))
+            i += 1
+            continue
+        if c in " \t":
+            end_word()
+            i += 1
+            continue
+        if command.startswith("$(", i):
+            j = _command_substitution_end(command, i + 2)
+            if j < 0:
+                return None
+            if subs is not None:
+                subs.append((len(out), command[i + 2:j - 1]))
+            word.append(command[i:j])
+            has_word = True
+            i = j
+            continue
+        if c in "();<>|&":
+            j = i
+            while j < n and command[j] in "();<>|&":
+                j += 1
+            if has_word and "".join(word).isdigit() and command[i] in "<>":
+                word, has_word = [], False  # `2>file`: the descriptor, not a word
+            end_word()
+            out.append((command[i:j], True))
+            i = j
+            continue
+        word.append(c)
+        has_word = True
+        i += 1
+    end_word()
+    return out
+
+
+def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes: list[Path]) -> bool:
+    """Whether a shell command changes files inside a lane repository or the desk's lane worktrees: a redirection
+    (`>`, `>>`, `&>`, ...) into one, or a file-changing program (cp, mv, rm, touch, mkdir, tee, in-place sed or
+    perl, patch, chmod, a git write subcommand, an interpreter's inline code, ...) run in one or naming a path in
+    one. `cd DIR` inside the command moves the working folder for what follows, and a wrapper's `env -C DIR` /
+    `--chdir` moves the program's own. Only unquoted operator characters redirect or separate (`_shell_tokens`).
+    A command substitution `$(...)` is one word of its command, and its own body is checked the same way.
+    Reading commands never count. A command with an unclosed quote is read loosely (fail closed)."""
+    roots: list[str] = []
+    for r in lane_trees:
+        for spelling in (os.path.normpath(str(r)), _real(r)):
+            if spelling not in roots:
+                roots.append(spelling)
+
+    def in_lane(path: str) -> bool:
+        real = _real(path)
+        norm = os.path.normpath(path)
+        return any(_real_under(real, r) or _real_under(norm, r) for r in roots)
+
+    def names_lane(word: str, at: Path) -> bool:
+        for cand in _word_path_candidates(word):
+            for expanded in _expand_home(cand, homes):
+                full = expanded if os.path.isabs(expanded) else os.path.join(str(at), expanded)
+                if in_lane(full):
+                    return True
+        return False
+
+    def mentions_lane(text: str) -> bool:
+        return any(r.rstrip(os.sep) in text for r in roots)
+
+    def strict(words: list[tuple[str, bool]], subs: list[tuple[int, str]]) -> bool:
+        at = cwd
+        bodies: dict[int, list[str]] = {}
+        for index, body in subs:
+            bodies.setdefault(index, []).append(body)
+        seg: list[str] = []
+        redirect_next = False
+        dup = False
+
+        def finish(seg: list[str], at: Path) -> tuple[bool, Path]:
+            if not seg:
+                return False, at
+            prog, args, chdirs = _program_and_args(seg)
+            if prog in ("cd", "pushd"):
+                target = next((a for a in args if not a.startswith("-")), "")
+                if not target:
+                    return False, homes[0] if homes else at
+                expanded = _expand_home(target, homes)[0]
+                return False, Path(os.path.normpath(expanded if os.path.isabs(expanded)
+                                                    else os.path.join(str(at), expanded)))
+            mutates, dirs = _segment_mutates(prog, args)
+            if not mutates:
+                return False, at
+            # the program's own working folder: a wrapper such as `env -C DIR` moves it (each relative to the last)
+            run_at = at
+            for d in chdirs:
+                expanded = _expand_home(d, homes)[0] if d else str(run_at)
+                run_at = Path(os.path.normpath(expanded if os.path.isabs(expanded)
+                                               else os.path.join(str(run_at), expanded)))
+            if in_lane(str(run_at)) or any(names_lane(d, run_at) for d in dirs):
+                return True, at
+            if any(names_lane(w, run_at) for w in args) or mentions_lane(" ".join([*chdirs, *args])):
+                return True, at
+            return False, at
+
+        for index, (w, is_op) in enumerate(words):
+            # a command substitution in this word runs first, in the shell's working folder at this point
+            if any(_lane_shell_write(body, at, lane_trees=lane_trees, homes=homes) for body in bodies.get(index, ())):
+                return True
+            if redirect_next:
+                redirect_next = False
+                if dup and (w.isdigit() or w == "-"):
+                    continue  # `2>&1`, `>&-`: a descriptor, not a file
+                if not is_op and names_lane(w, at):
+                    return True
+            if is_op:
+                if ">" in w:
+                    redirect_next, dup = True, w.endswith("&") or w.startswith(">&")
+                    continue
+                if "<" in w:
+                    continue
+                hit, at = finish(seg, at)
+                if hit:
+                    return True
+                seg = []
+                continue
+            seg.append(w)
+        hit, _ = finish(seg, at)
+        return hit
+
+    def loose(line: str) -> bool:
+        words = _fallback_words(line)
+        mutating = ">" in line or any(
+            os.path.basename(w) in _LANE_MUTATING_PROGRAMS or os.path.basename(w) in ("git", "sed", "perl", "sort",
+                                                                                         "find", "awk")
+            or _INTERPRETER_RE.match(os.path.basename(w)) for w in words)
+        if not mutating:
+            return False
+        return in_lane(str(cwd)) or mentions_lane(line) or any(names_lane(w, cwd) for w in words)
+
+    subs: list[tuple[int, str]] = []
+    tokens = _shell_tokens(command, subs)
+    if tokens is None:
+        return loose(command)
+    return strict(tokens, subs)
 
 
 # ---------------------------------------------------------------------------------------------- hansa commands
@@ -1232,7 +1983,11 @@ def _active_output_read(
     cwd: Path,
     agy_home: Path | str | None,
     active_conversation_id: str,
+    no_read_roots: list[Path] | None = None,
 ) -> bool:
+    """Whether a read is the coordinator's carve-out for its own active conversation's truncated tool output. Never
+    when the target (as written, through any link, or by its realpath) lies in a configured no-read root or a home
+    credential folder: such a read falls through to the protected-path floor and is hard-denied."""
     if tool_name not in ACTIVE_OUTPUT_READ_TOOLS or not agy_home or not active_conversation_id:
         return False
     # Only the TARGET path counts: a `cwd` argument is never the file read (cwd-only calls get no carve-out), and an
@@ -1240,6 +1995,12 @@ def _active_output_read(
     paths, unclear = _path_args(tool_name, args, include_cwd=False)
     if unclear or not paths:
         return False
+    nr = list(no_read_roots or [])
+    hard = _hard_roots(nr, _homes(agy_home))
+    for p in paths:
+        full = p if os.path.isabs(p) else os.path.join(str(cwd), p)
+        if _is_protected_path(full, cwd, nr, hard_roots=hard, check_names=False):
+            return False
     return all(
         active_output_path_ok(p, cwd=cwd, agy_home=agy_home, active_conversation_id=active_conversation_id)
         for p in paths
@@ -1336,7 +2097,9 @@ def evaluate_tier0(
     Every reason is sanitized (secret-looking values redacted, control characters removed, length capped) so a
     Tier-0 verdict never carries raw argument contents to the model, the audit log or a status view."""
     v = _evaluate_tier0(tool_name, args if isinstance(args, dict) else {}, **kwargs)
-    return Tier0Verdict(v.decision, sanitize_tier0_reason(v.reason), v.source)
+    return Tier0Verdict(v.decision, sanitize_tier0_reason(v.reason), v.source,
+                        challengeable=v.challengeable and v.decision == "deny",
+                        cacheable=v.cacheable)
 
 
 def _evaluate_tier0(
@@ -1358,10 +2121,11 @@ def _evaluate_tier0(
 
     Returns Tier0Verdict with decision in:
     - "auto_approve": safe by deterministic rule, skip LLM classifier and human prompt
-    - "deny": hard blocked immediately with feedback to the model
-    No verdict ever asks a human interactively: explicit `always_ask_patterns` and trust-boundary
-    escalations resolve to a fail-closed "deny" with guidance on what to do instead.
-    - "review": forward to Tier 1 cache / Tier 2 LLM classifier
+    - "deny": blocked immediately with feedback to the model. With `challengeable` False it is the hard floor
+      (never overridable, no DenialChallenge); an explicit `always_ask_patterns` match is a challengeable
+      deny (non-blocking: the service registers a DenialChallenge the Principal may lift once with `/approve`).
+    No verdict ever asks a human interactively.
+    - "review": forward to Tier 1 cache / Tier 2 LLM classifier (`cacheable` False: never kept in Tier 1)
 
     `agy_home` is the coordinator's Antigravity HOME and `active_conversation_id` the coordinator's
     active conversation (from the runtime, never from the model): together they open the read-only
@@ -1388,32 +2152,46 @@ def _evaluate_tier0(
             f"Helpers ({norm_role}) may not spawn subagents or call `{tool_name}`.",
         )
 
-    # 2. Hansa's own internal MCP tools (memory & helper broker), by exact name only
+    # 2. Hansa's own internal MCP tools (memory & helper broker), by exact name only. Their denials are hard; an
+    # approval is held until the always_ask check (7) has run.
+    fast: Tier0Verdict | None = None
     mcp = _mcp_verdict(tool_name or "", norm_role, turn_origin)
     if mcp is not None:
-        return mcp
+        if mcp.decision != "auto_approve":
+            return mcp
+        fast = mcp
 
-    # 2b. Decision #6: the coordinator reads its own active conversation's truncated tool output (read only)
-    if norm_role == "coordinator" and _active_output_read(
+    # 2b. Decision #6: the coordinator reads its own active conversation's truncated tool output (read only; held)
+    if fast is None and norm_role == "coordinator" and _active_output_read(
         tool_name or "", args, cwd=cwd, agy_home=agy_home, active_conversation_id=active_conversation_id,
+        no_read_roots=nr,
     ):
-        return Tier0Verdict("auto_approve", "Read of the active conversation's own truncated tool output.")
+        fast = Tier0Verdict("auto_approve", "Read of the active conversation's own truncated tool output.")
 
-    # 3. Protected action / self-modification / secrets hard floor (never overridden)
-    prot_why = protected_action(
-        tool_name, args, cwd=cwd, no_read_roots=nr, desk_root=desk_root,
-        authorized_repos=authorized_repos, agy_home=agy_home,
+    # 3. Protected action / self-modification / secrets hard floor (never overridden). Two coordinator carve-outs,
+    # aligned with Claude Code's coordinator permissions (hansa/cli.py::permissions): reading the desk's own
+    # settings.json, and (Principal turns only) editing the desk's own CLAUDE.md / AGENTS.md through Tier-2 review.
+    instruction_edit = fast is None and norm_role == "coordinator" and not is_untrusted and desk_instruction_edit(
+        tool_name, args, cwd=cwd, desk_root=desk_root, authorized_repos=authorized_repos,
+        no_read_roots=nr, agy_home=agy_home,
     )
-    if prot_why:
-        return Tier0Verdict(
-            "deny",
-            f"Protected action blocked: {prot_why}. Automatic changes or access to protected configs/secrets are forbidden.",
+    if fast is None and not instruction_edit:
+        prot_why = protected_action(
+            tool_name, args, cwd=cwd, no_read_roots=nr, desk_root=desk_root,
+            authorized_repos=authorized_repos, agy_home=agy_home,
+            allow_desk_settings_read=norm_role == "coordinator",
         )
+        if prot_why:
+            return Tier0Verdict(
+                "deny",
+                f"Protected action blocked: {prot_why}. Automatic changes or access to protected configs/secrets are forbidden.",
+            )
 
     allowed_roots = [desk_root, *authorized_repos]
 
-    # 4. Strict deterministic read-only boundary for scout and reviewer helpers ($0 LLM cost)
-    if norm_role in ("scout", "reviewer"):
+    # 4. Strict deterministic read-only boundary for scout and reviewer helpers ($0 LLM cost): every denial is hard;
+    # an approval is held until the always_ask check (7) has run.
+    def read_only_helper() -> Tier0Verdict:
         if low in READ_ONLY_TOOLS:
             paths, unclear = _path_args(tool_name, args)
             if unclear or (not paths and low not in PATHLESS_FILE_TOOLS):
@@ -1459,34 +2237,58 @@ def _evaluate_tier0(
             f"hansa: {norm_role} helper is strictly read-only; tool `{tool_name}` is not permitted.",
         )
 
-    # 5. User explicit always_ask patterns (AutoKimi: never auto-approved)
-    ask_pat = _matches_always_ask(tool_name, args, always_ask_patterns or [])
-    if ask_pat:
-        return Tier0Verdict(
-            "deny",
-            f"Explicit always_ask policy matched ({ask_pat}), so this action is never run automatically. "
-            "Do not retry it through another tool or script; record what you need with `hansa ask` "
-            "so the Principal can do or approve it, and continue other safe work.",
-            source="config",
-        )
+    if fast is None and norm_role in ("scout", "reviewer"):
+        helper_verdict = read_only_helper()
+        if helper_verdict.decision != "auto_approve":
+            return helper_verdict
+        fast = helper_verdict
 
-    # 6. Hansa architectural guard: coordinator & operator never edit lane repos directly (workers do; operator.md:14)
-    if norm_role in ("coordinator", "operator") and low in WRITE_EDIT_TOOLS:
+    # 5. Hansa architectural guard: coordinator & operator never change lane repos or the desk's lane worktrees
+    # (desk/worktrees/<lane>/) directly, by file tool or by shell command; workers do (operator.md:14)
+    lane_trees = [*authorized_repos, Path(desk_root) / "worktrees"]
+    if fast is None and norm_role in ("coordinator", "operator") and low in WRITE_EDIT_TOOLS:
         paths = _path_args(tool_name, args)[0]
         for raw in paths:
             p = (cwd / raw) if not os.path.isabs(raw) else Path(raw)
-            for repo in authorized_repos:
+            for repo in lane_trees:
                 if _is_under(p, repo):
                     return Tier0Verdict(
                         "deny",
                         f"Hansa {norm_role} does not edit lane repository files directly. "
                         "Dispatch a worker task via `hansa add` instead.",
                     )
+    if fast is None and norm_role in ("coordinator", "operator") and low in COMMAND_TOOLS:
+        for command, raw_cwd in _extract_command_items(args):
+            ccwd = _command_cwd(raw_cwd, cwd, homes)
+            if _hansa_rest(command) is None and _lane_shell_write(command, ccwd, lane_trees=lane_trees, homes=homes):
+                return Tier0Verdict(
+                    "deny",
+                    f"Hansa {norm_role} does not change lane repository or worktree files with shell commands. "
+                    "Dispatch a worker task via `hansa add` instead.",
+                )
 
-    # 7. Untrusted [hansa] turn boundary: never run a release from an automated turn
+    # 6. Untrusted [hansa] turn boundary: never run a release from an automated turn
     if is_untrusted and low in COMMAND_TOOLS:
         if any(_untrusted_release(c) for c in _extract_commands(args)):
             return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
+
+    # 7. User explicit always_ask patterns: never auto-approved by Tier 0, 1 or 2. Checked after every hard deny
+    # above (so a challenge is never offered for an action the hard floor refuses) and before every Tier-0
+    # approval (MCP tools, the active-output read, read-only helpers and the fast paths below). The deny is
+    # challengeable: the service registers a DenialChallenge and the Principal may allow one exact retry.
+    ask_pat = _matches_always_ask(tool_name, args, always_ask_patterns or [])
+    if ask_pat:
+        return Tier0Verdict(
+            "deny",
+            f"Explicit always_ask policy matched ({ask_pat}), so this action is never run automatically. "
+            "Do not retry it through another tool or script. The Principal may inspect it with `/approval` and "
+            "allow one identical retry with `/approve`; otherwise record what you need with `hansa ask` and "
+            "continue other safe work.",
+            source="config",
+            challengeable=True,
+        )
+    if fast is not None:
+        return fast
 
     # 8. Tier 0 safe read-only fast-path inside desk + authorized repos ($0)
     if low in READ_ONLY_TOOLS:
@@ -1502,6 +2304,13 @@ def _evaluate_tier0(
         paths, unclear = _path_args(tool_name, args)
         if unclear or not paths:
             return Tier0Verdict("review", "File tool without a recognizable path argument requires review.")
+        if instruction_edit:
+            return Tier0Verdict(
+                "review",
+                "Edit of the desk's own instruction file (CLAUDE.md / AGENTS.md) on a Principal turn requires "
+                "classifier review; if it is denied, the Principal may allow one identical retry with `/approve`.",
+                cacheable=False,
+            )
         notes_dir = desk_root / "notes"
         if norm_role == "coordinator" and paths and all(_is_under((cwd / p) if not os.path.isabs(p) else Path(p), notes_dir) for p in paths):
             return Tier0Verdict("auto_approve", "Routine coordinator edit inside desk notes/.")

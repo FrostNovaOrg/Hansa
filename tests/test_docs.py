@@ -296,6 +296,44 @@ class DocsTest(unittest.TestCase):
             with self.subTest(term=term):
                 self.assertIn(term, guide)
 
+    def test_coordinator_guide_and_map_describe_the_approval_floor_and_principal_grant(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        section = guide.split("#### Hard floor and challengeable denials", 1)[1].split("\n## ", 1)[0]
+        for term in ("never create a challenge", "`always_ask_patterns`", "`/approve <id>`", "`CLAUDE.md`",
+                     "`AGENTS.md`", "untrusted", "`settings.json`", "`antigravity-coordinator.json`", "`git push`",
+                     "single quotes", "double quotes", "hansa/cli.py::permissions", "symbolic link", "hardlinked file",
+                     "`worktrees/`", "shell commands", "in-place `sed`", "Ordinary read-only commands are not affected", "before every Tier-0 approval",
+                     "Hansa's own MCP tools", "scout and reviewer reads", "trips lockdown", "`/autoreview unlock`",
+                     "`';'`", "stands alone", "`--why`", "`--verify-note`", "`--` ends the options",
+                     "`env -C DIR`", "`git branch -a`", "`grep '>' FILE`", "Inline interpreter code",
+                     "hard-denied as a precaution", "checked before `always_ask_patterns`",
+                     "the active conversation's tool output", "file-tool write to a symbolic link or to a hardlinked file",
+                     "through a symlinked folder inside the desk or a lane repository",
+                     "is not on the hard floor", "`allow_command_prefixes`", "`env -iC DIR`", "`pushd`", "`xargs`",
+                     "`git branch --list --sort -committerdate`", "`hansa gaps -- mark ...`", "fail closed",
+                     "after the matched command and subcommand"):
+            with self.subTest(term=term):
+                self.assertIn(term, section)
+        # reads of an unprotected in-root link stay allowed: the guide must not say every linked target is refused
+        self.assertNotIn("symlinked or hardlinked targets", section)
+        self.assertNotIn("Every word after `--` is checked", section)
+        self.assertNotIn("a write through any symbolic link is denied", section)
+        # deployment: only the built-in publish/deploy commands are on the hard floor, not every deploy
+        self.assertNotIn("publishing, and deploying are denied", section)
+        for term in ("`git push` and the built-in publish/deploy commands", "`mvn deploy`", "`gradle publish`",
+                     "`twine upload`", "`gem`/`docker`/`podman push`", "Other deploy tools go to review"):
+            with self.subTest(term=term):
+                self.assertIn(term, section)
+        self.assertIn("Reading an unprotected link or hardlink", section)
+        approve = next(line for line in guide.splitlines() if line.startswith("- `/approve <id>`"))
+        for term in ("`principal_approve`", "never cached", "without another classifier review"):
+            with self.subTest(term=term):
+                self.assertIn(term, approve)
+        mapped = (ROOT / "docs/map/antigravity.md").read_text(encoding="utf-8")
+        for term in ("Tier0Verdict.challengeable", "hard floor", "_principal_grant_approval"):
+            with self.subTest(term=term):
+                self.assertIn(term, mapped)
+
     def test_workers_sandbox_help_explains_the_session_checklist_on_2_1_329(self):
         from hansa.cli import topic_text
         topic = topic_text("workers-sandbox")

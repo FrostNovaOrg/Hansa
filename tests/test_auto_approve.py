@@ -161,64 +161,65 @@ class AutoApproveDeterministicTest(DeskCase):
         )
         self.assertEqual(v_checks_secret.decision, "deny")
 
-    def test_one_time_grant_restored_on_classifier_timeout_and_cleared_on_bump(self) -> None:
-        """P2-2 & P2-10: Transient timeout must not burn Principal's one-time grant; /clear clears ghost challenges."""
-        class FlakyBackend:
+    def test_one_time_grant_is_authoritative_single_use_and_cleared_on_bump(self) -> None:
+        """A Principal /approve grant allows the one exact retry without a Tier-2 call (the classifier cannot veto it),
+        is audited as principal_approve, is consumed at once and never cached; /clear clears ghost challenges."""
+        class DenyingBackend:
             def __init__(self) -> None:
                 self.calls = 0
 
             async def evaluate(self, stage: str, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
                 self.calls += 1
-                if self.calls == 1:
-                    return json.dumps({"decision": "deny", "risk": "high", "authorization": "low", "reason": "needs ok"}), "m", 0.0
-                if self.calls == 2:
-                    await asyncio.sleep(2.0)  # triggers timeout on first retry
-                    return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "late"}), "m", 0.0
-                # Second retry MUST still carry verified_one_time_user_approval in evidence!
-                ev = json.loads(evidence_json)
-                has_grant = ev.get("verified_one_time_user_approval") is not None
-                return json.dumps({
-                    "decision": "allow" if has_grant else "deny",
-                    "risk": "low",
-                    "authorization": "high",
-                    "reason": "granted" if has_grant else "missing grant",
-                }), "m", 0.0
+                # never sees a one-time approval: grants are redeemed before Tier 2
+                self.assertion = json.loads(evidence_json).get("verified_one_time_user_approval")
+                return json.dumps({"decision": "deny", "risk": "high", "authorization": "low",
+                                   "reason": "needs ok"}), "m", 0.0
 
             async def close(self) -> None:
                 return None
 
         async def run() -> None:
+            backend = DenyingBackend()
             svc = AutoApprovalService(
                 desk_root=self.desk.root,
                 authorized_repos=[self.repo_dir],
-                policy_config={"enabled": True, "two_stage": False, "timeout_ms": 1000},
-                backend=FlakyBackend(),
+                policy_config={"enabled": True, "two_stage": False, "timeout_ms": 1000, "consecutive_denials_stop": 10},
+                backend=backend,
             )
             tb = TranscriptBuffer()
             tb.record_principal_request("Restart staging deployment")
-            r1 = await svc.evaluate_pre_tool_use(
-                session_id="s-grant", role="operator", tool_call_id="cg1",
-                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/web"},
-                cwd=self.repo_dir, turn_origin="principal", transcript=tb,
-            )
-            self.assertEqual(r1["decision"], "deny")
+            args = {"CommandLine": "kubectl rollout restart deploy/web"}
+
+            async def ask(call_id: str, a=args, role="operator"):
+                return await svc.evaluate_pre_tool_use(
+                    session_id="s-grant", role=role, tool_call_id=call_id, tool_name="run_command", args=a,
+                    cwd=self.repo_dir, turn_origin="principal", transcript=tb,
+                )
+
+            r1 = await ask("cg1")
+            self.assertEqual((r1["decision"], backend.calls), ("deny", 1))
+            self.assertIsNone(backend.assertion)
             self.assertIsNotNone(svc.challenges.approve_once("cg1"))
 
-            # First retry times out -> grant MUST be restored
-            r_timeout = await svc.evaluate_pre_tool_use(
-                session_id="s-grant", role="operator", tool_call_id="cg2",
-                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/web"},
-                cwd=self.repo_dir, turn_origin="principal", transcript=tb,
-            )
-            self.assertEqual(r_timeout["decision"], "deny")
+            # a different action or role does not redeem the grant
+            self.assertEqual((await ask("cg2", {"CommandLine": "kubectl rollout restart deploy/api"}))["decision"], "deny")
+            self.assertEqual((await ask("cg3", role="coordinator"))["decision"], "deny")
+            self.assertEqual(backend.calls, 3)
 
-            # Second retry succeeds with the restored one-time grant!
-            r_ok = await svc.evaluate_pre_tool_use(
-                session_id="s-grant", role="operator", tool_call_id="cg3",
-                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/web"},
-                cwd=self.repo_dir, turn_origin="principal", transcript=tb,
-            )
+            # the exact retry is allowed directly: no classifier call, audited as principal_approve
+            r_ok = await ask("cg4")
             self.assertEqual(r_ok["decision"], "auto_approve")
+            self.assertEqual(backend.calls, 3)
+            self.assertEqual(svc.metrics.principal_grants, 1)
+            rows = [json.loads(l) for l in (self.desk.root / ".hansa" / "approval-audit.jsonl").read_text().splitlines()]
+            granted = [r for r in rows if r.get("source") == "principal_approve"]
+            self.assertEqual(len(granted), 1)
+            self.assertEqual((granted[0]["decision"], granted[0]["override_used"]), ("auto_approve", True))
+
+            # consumed at once and never cached: the next identical call is reviewed (and denied) again
+            r_again = await ask("cg5")
+            self.assertEqual((r_again["decision"], backend.calls), ("deny", 4))
+            self.assertEqual(svc.metrics.tier1_cache_hit, 0)
 
             # Register a challenge then bump_mode_revision() -> ghost challenge cleared
             svc.challenges.register(
@@ -226,7 +227,7 @@ class AutoApproveDeterministicTest(DeskCase):
                 prefix_revision=0, mode_revision=0, tool_name="run_command", args={}, cwd=".",
                 reason="old", risk="high",
             )
-            self.assertEqual(len(svc.challenges.list_challenges()), 1)
+            self.assertGreaterEqual(len(svc.challenges.list_challenges()), 1)
             svc.bump_mode_revision()
             self.assertEqual(len(svc.challenges.list_challenges()), 0)
 
@@ -886,8 +887,10 @@ class Tier0PolicyPhase2Test(DeskCase):
         for command in ("git push origin main", "npm publish", "gh release create v1", "cat .claude/settings.json",
                         "cat AGENTS.md", "hansa add lane-a \"x\" && git push", "hansa add lane-a --file .hansa/desk.json \"x y\"",
                         "hansa add lane-a --file=~/.ssh/id_rsa \"x y\"", "hansa retry t1 --attach ~/.aws/credentials",
-                        "hansa ask CLAUDE.md"):
+                        "hansa retry CLAUDE.md \"x\"", "hansa lane brief .hansa/x \"x\""):
             self.assertEqual(self.cmd(command), "deny", command)
+        # a single prose word is prose too (hansa only records it as text)
+        self.assertEqual(self.cmd("hansa ask CLAUDE.md"), "auto_approve")
         outside = self.desk.root / "other.md"
         self.assertEqual(self.tier0("write_file", {"TargetFile": str(outside), "CodeContent": "edit CLAUDE.md"}).decision,
                          "deny")
@@ -3241,6 +3244,1012 @@ class Batch3HardeningTest(DeskCase):
         self.assertEqual(_candidate_refusal("/pri*/tmp/no-read-0073", Path("."), no_read_roots=[], homes=[],
                                             hard=hard), "a configured no-read path")
 
+
+DENY_NEEDS_PRINCIPAL = json.dumps({"decision": "deny", "risk": "high", "authorization": "low", "reason": "needs the Principal"})
+
+
+class ApprovalPolicyUpgradeTest(DeskCase):
+    """g7: quote-aware prose parsing, the Tier-0 hard floor vs challengeable denies, and the authoritative
+    Principal `/approve` one-time grant (defensive regression tests with local stub classifiers only)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo_dir = self.tmp / "lane-repo"
+        (self.repo_dir / "src").mkdir(parents=True)
+        (self.desk.root / "notes").mkdir(exist_ok=True)
+        (self.desk.root / ".hansa").mkdir(exist_ok=True)
+        (self.desk.root / "settings.json").write_text("{}", encoding="utf-8")
+        self.audit = self.desk.root / ".hansa" / "approval-audit.jsonl"
+        bin_dir = self.tmp / "empty-bin"
+        bin_dir.mkdir()
+        env = unittest.mock.patch.dict(os.environ, {"PATH": str(bin_dir)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def tier0(self, tool, args, *, role="coordinator", origin="principal", cwd=None, **kw):
+        return evaluate_tier0(
+            tool, args, role=role, turn_origin=origin, cwd=cwd or self.desk.root, desk_root=self.desk.root,
+            authorized_repos=[self.repo_dir], **kw,
+        )
+
+    def cmd(self, command, **kw):
+        return self.tier0("run_command", {"CommandLine": command}, **kw)
+
+    def svc(self, backend=None, challenges=None, **config) -> AutoApprovalService:
+        cfg = {"enabled": True, "two_stage": False, "consecutive_denials_stop": 50, "window_denials_stop": 50}
+        cfg.update(config)
+        return AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir], policy_config=cfg,
+                                   backend=backend, on_challenge=challenges.append if challenges is not None else None)
+
+    async def ask(self, svc, tool, args, *, call_id, sid="s-g7", role="coordinator", origin="principal", tb=None):
+        if tb is None:
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Do the routine work on the desk")
+        return await svc.evaluate_pre_tool_use(
+            session_id=sid, role=role, tool_call_id=call_id, tool_name=tool, args=args,
+            cwd=self.desk.root, turn_origin=origin, transcript=tb,
+        )
+
+    def audit_rows(self, source=None) -> list[dict]:
+        if not self.audit.exists():
+            return []
+        rows = [json.loads(l) for l in self.audit.read_text(encoding="utf-8").splitlines() if l.strip()]
+        return [r for r in rows if source is None or r.get("source") == source]
+
+    # ------------------------------------------------------------------ (1) quote-aware _plain_words
+
+    def test_plain_words_accepts_newlines_dollars_backticks_only_inside_single_quotes(self) -> None:
+        from hansa.auto_approve.policy import _plain_words
+
+        prose = "line one\nrun shutdown, edit CLAUDE.md, cost $5 and `tick`\r\nend"
+        words = _plain_words(f"hansa add lane-a '{prose}'")
+        self.assertEqual(words, ["hansa", "add", "lane-a", prose])
+        self.assertEqual(_plain_words("hansa add lane-a 'a'\\''b\nc'"), ["hansa", "add", "lane-a", "a'b\nc"])
+        for command in (
+            "hansa add lane-a x\nrm -rf /tmp/x",          # unquoted newline: a second command
+            'hansa add lane-a "a\nb"',                    # double-quoted newline
+            'hansa add lane-a "cost $HOME"',              # double-quoted expansion
+            'hansa add lane-a "\\$HOME"',
+            "hansa add lane-a $(id)",                     # unquoted expansions
+            "hansa add lane-a `id`",
+            "hansa add lane-a \\$HOME",
+            "hansa add lane-a 'a\x00b'",                  # NUL byte, even single-quoted
+            "hansa add lane-a 'unbalanced\nquote",        # unbalanced quotes
+            'hansa add lane-a "unbalanced',
+            "hansa add lane-a 'x'; id",                   # separators and redirections outside quotes
+            "hansa add lane-a 'x' && id",
+            "hansa add lane-a 'x' | id",
+            "hansa add lane-a 'x' > out.txt",
+            "hansa add lane-a x #'\nid\n'",              # a comment hiding a line break from the quote scan
+            "hansa add lane-a\\\n'x'",                    # an escaped line break
+            "",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(_plain_words(command))
+        # a `#` inside a word, or in a single-line command, stays as before
+        self.assertEqual(_plain_words("hansa add lane-a 'fix #12'"), ["hansa", "add", "lane-a", "fix #12"])
+        self.assertEqual(_plain_words("hansa add lane-a x#y 'a\nb'"), ["hansa", "add", "lane-a", "x#y", "a\nb"])
+
+    def test_multiline_single_quoted_prose_forms_auto_approve_on_principal_turns(self) -> None:
+        body = "Fix the loader.\nDo not shutdown the server; keep CLAUDE.md, .claude/settings.json and\n" \
+               "hooks.json untouched; git push is for the release job. Costs $0 and `nothing`."
+        forms = (
+            f"hansa add lane-a '{body}'",
+            f"hansa retry t1 '{body}'",
+            f"hansa verify t1 '{body}'",
+            f"hansa ask '{body}'",
+            f"hansa decide 'Loader' '{body}' --by coordinator",
+            f"hansa goal add '{body}'",
+            f"hansa lane brief lane-a '{body}'",
+            f"hansa gaps mark g1 fixed '{body}'",
+            f"hansa pause '{body}'",
+        )
+        for command in forms:
+            with self.subTest(command=command.split("'")[0]):
+                single = command.replace("\n", " ").replace("$0", "0").replace("`nothing`", "nothing")
+                self.assertEqual(self.cmd(command).decision, self.cmd(single).decision)
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        # on an untrusted turn the same text never runs a release
+        self.assertEqual(self.cmd(f"hansa release lane-a '{body}'", origin="hansa_untrusted").decision, "deny")
+
+    def test_multiline_prose_still_checks_options_and_non_prose_arguments(self) -> None:
+        body = "multi\nline task"
+        for command in (
+            f"hansa add lane-a '{body}' --file secrets/token.txt",
+            f"hansa add lane-a '{body}' --attach .hansa/desk.json",
+            f"hansa add lane-a '{body}' --file=~/.ssh/id_rsa",
+            f"hansa retry CLAUDE.md '{body}'",
+            f"hansa retry t1 '{body}' --attach .agents/hooks.json",
+            f"hansa add lane-a '{body}'\ngit push origin main",
+            f"hansa add lane-a '{body}'\nshutdown -h now",
+            f"hansa add lane-a \"{body}\"",
+            f"hansa add lane-a '{body}' $(id)",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.cmd(command).decision, "auto_approve")
+        for command in (f"hansa add lane-a '{body}' --file secrets/token.txt", f"hansa retry CLAUDE.md '{body}'",
+                        f"hansa add lane-a '{body}'\ngit push origin main"):
+            v = self.cmd(command)
+            self.assertEqual((v.decision, v.challengeable), ("deny", False), command)
+        # a non-prose command keeps its single-quoted text in the whole-command checks
+        self.assertEqual(self.cmd("echo 'x\nshutdown now'").decision, "deny")
+
+    # ------------------------------------------------------------------ (2) Tier-0 hard floor vs challengeable
+
+    def test_always_ask_is_a_challengeable_tier0_deny(self) -> None:
+        v = self.cmd("kubectl apply -f prod.yaml", always_ask_patterns=[r"kubectl\s+apply"])
+        self.assertEqual((v.decision, v.source, v.challengeable), ("deny", "config", True))
+        self.assertIn("/approve", v.reason)
+        self.assertIn("hansa ask", v.reason)
+        # an always_ask match never beats the hard floor, and never makes a hard deny challengeable
+        for tool, args in (
+            ("run_command", {"CommandLine": "git push origin main"}),
+            ("read_file", {"Path": str(self.desk.root / "secrets" / "key.txt")}),
+            ("edit_file", {"Path": str(self.repo_dir / "src" / "app.py")}),
+            ("run_command", {"CommandLine": "sudo kubectl apply -f prod.yaml"}),
+            ("invoke_subagent", {"Prompt": "kubectl apply"}),
+        ):
+            hv = self.tier0(tool, args, always_ask_patterns=[".*"])
+            self.assertEqual((hv.decision, hv.challengeable), ("deny", False), (tool, args))
+        rel = self.cmd("hansa release lane-a", origin="hansa_untrusted", always_ask_patterns=["release"])
+        self.assertEqual((rel.decision, rel.challengeable), ("deny", False))
+        # Tier-0 fast paths and reviews are never challengeable
+        self.assertFalse(self.cmd("hansa status").challengeable)
+        self.assertFalse(self.cmd("kubectl get pods").challengeable)
+
+    def test_always_ask_registers_a_challenge_and_one_approve_allows_one_exact_retry(self) -> None:
+        async def run() -> None:
+            for backend in (RecordingBackend(ALLOW_LOW), None):  # also in Tier-0-only mode
+                seen: list = []
+                svc = self.svc(backend, challenges=seen, always_ask_patterns=[r"kubectl\s+apply"])
+                args = {"CommandLine": "kubectl apply -f prod.yaml"}
+                first = await self.ask(svc, "run_command", args, call_id="aa1")
+                self.assertEqual(first["decision"], "deny")
+                self.assertIn("/approve", first["reason"])
+                self.assertEqual([c.tool_call_id for c in svc.challenges.list_challenges("s-g7")], ["aa1"])
+                self.assertEqual([c.tool_call_id for c in seen], ["aa1"])
+                # retrying without a grant: denied again (never Tier-1/Tier-2 approved)
+                self.assertEqual((await self.ask(svc, "run_command", args, call_id="aa2"))["decision"], "deny")
+                self.assertIsNotNone(svc.challenges.approve_once("aa2"))
+                # a different command is not covered by the grant
+                other = await self.ask(svc, "run_command", {"CommandLine": "kubectl apply -f dev.yaml"}, call_id="aa3")
+                self.assertEqual(other["decision"], "deny")
+                ok = await self.ask(svc, "run_command", args, call_id="aa4")
+                self.assertEqual(ok["decision"], "auto_approve")
+                again = await self.ask(svc, "run_command", args, call_id="aa5")
+                self.assertEqual(again["decision"], "deny")
+                if backend is not None:
+                    self.assertEqual(backend.calls, [])
+                self.assertEqual((svc.metrics.tier2_allow, svc.metrics.tier1_cache_hit, svc.metrics.principal_grants),
+                                 (0, 0, 1))
+            granted = self.audit_rows("principal_approve")
+            self.assertEqual(len(granted), 2)
+            self.assertTrue(all(r["decision"] == "auto_approve" and r["override_used"] for r in granted))
+            self.assertTrue(all(r["challenge_registered"] for r in self.audit_rows("config")))
+
+        asyncio.run(run())
+
+    def test_hard_floor_never_creates_a_challenge_and_no_grant_overrides_it(self) -> None:
+        hooks = self.desk.root / ".agents" / "hooks.json"
+        coord = self.desk.root / ".hansa" / "antigravity-coordinator.json"
+        cases = (
+            ("read_file", {"Path": str(self.desk.root / "secrets" / "key.txt")}, "coordinator", "principal"),
+            ("read_file", {"Path": str(self.desk.root / ".hansa" / "desk.json")}, "coordinator", "principal"),
+            ("edit_file", {"Path": str(hooks)}, "coordinator", "principal"),
+            ("read_file", {"Path": str(coord)}, "coordinator", "principal"),
+            ("write_file", {"TargetFile": str(coord), "CodeContent": "{}"}, "coordinator", "principal"),
+            ("write_file", {"TargetFile": str(self.desk.root / "settings.json"), "CodeContent": "{}"},
+             "coordinator", "principal"),
+            ("edit_file", {"Path": str(self.repo_dir / "src" / "app.py")}, "coordinator", "principal"),
+            ("write_file", {"TargetFile": str(self.desk.root / "worktrees" / "a" / "app.py"), "CodeContent": "x"},
+             "coordinator", "principal"),
+            ("edit_file", {"Path": str(self.desk.root / "worktrees" / "a" / "CLAUDE.md")}, "operator", "principal"),
+            ("run_command", {"CommandLine": "git push origin main"}, "coordinator", "principal"),
+            ("run_command", {"CommandLine": "hansa release lane-a"}, "coordinator", "hansa_untrusted"),
+            ("edit_file", {"Path": str(self.desk.root / "CLAUDE.md")}, "coordinator", "hansa_untrusted"),
+            ("write_file", {"TargetFile": str(self.desk.root / "AGENTS.md"), "CodeContent": "x"},
+             "coordinator", "system"),
+            ("edit_file", {"Path": str(self.desk.root / "notes" / "a.md")}, "scout", "principal"),
+            ("invoke_subagent", {}, "coordinator", "principal"),
+        )
+
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(RecordingBackend(ALLOW_LOW), challenges=seen, always_ask_patterns=[".*"])
+            for i, (tool, args, role, origin) in enumerate(cases):
+                with self.subTest(tool=tool, args=args, role=role, origin=origin):
+                    v = self.tier0(tool, args, role=role, origin=origin, always_ask_patterns=[".*"])
+                    self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                    # even a grant minted for exactly this action cannot lift the floor
+                    fp = evidence_fingerprint(tool, args, str(self.desk.root))
+                    svc.challenges.register(
+                        tool_call_id=f"forged-{i}", fingerprint=fp, session_id="s-g7", role=role, prefix_revision=0,
+                        mode_revision=0, tool_name=tool, args=args, cwd=str(self.desk.root), reason="x", risk="high",
+                    )
+                    self.assertIsNotNone(svc.challenges.approve_once(f"forged-{i}"))
+                    r = await self.ask(svc, tool, args, call_id=f"h{i}", role=role, origin=origin)
+                    self.assertEqual(r["decision"], "deny")
+            self.assertEqual(seen, [])
+            self.assertEqual(svc.challenges.list_challenges(), [])
+            self.assertEqual(self.audit_rows("principal_approve"), [])
+            self.assertEqual(svc.metrics.principal_grants, 0)
+
+        asyncio.run(run())
+
+    def test_desk_instruction_edits_review_on_principal_turns_only(self) -> None:
+        claude = self.desk.root / "CLAUDE.md"
+        agents = self.desk.root / "AGENTS.md"
+        claude.write_text("# desk\n", encoding="utf-8")
+        body = "Keep .hansa/ and secrets/ out of reach; workers edit .claude/settings.json."
+        for args in ({"Path": str(claude), "new_string": body}, {"TargetFile": str(agents), "CodeContent": body},
+                     {"Path": "CLAUDE.md", "new_string": body}):
+            v = self.tier0("edit_file" if "Path" in args else "write_file", args)
+            self.assertEqual((v.decision, v.cacheable, v.challengeable), ("review", False, False), args)
+            for origin in ("hansa_untrusted", "system", ""):
+                u = self.tier0("edit_file" if "Path" in args else "write_file", args, origin=origin)
+                self.assertEqual((u.decision, u.challengeable), ("deny", False), (args, origin))
+            self.assertEqual(self.tier0("edit_file", {"Path": str(claude)}, role="operator").decision, "deny")
+        # anything but the desk root's own regular instruction file stays on the hard floor
+        (self.repo_dir / "CLAUDE.md").write_text("x", encoding="utf-8")
+        link = self.desk.root / "notes" / "real.md"
+        link.write_text("x", encoding="utf-8")
+        hard = self.tmp / "AGENTS-hard.md"
+        hard.write_text("x", encoding="utf-8")
+        for path in (self.repo_dir / "CLAUDE.md", self.desk.root / "notes" / "CLAUDE.md",
+                     self.desk.root / ".claude" / "CLAUDE.md", self.desk.root / "claude.md",
+                     f"{self.desk.root}/notes/../CLAUDE.md", self.desk.root / ".agents" / "hooks.json"):
+            self.assertEqual(self.tier0("edit_file", {"Path": str(path)}).decision, "deny", path)
+        agents.symlink_to(link)
+        self.assertEqual(self.tier0("edit_file", {"Path": str(agents)}).decision, "deny")
+        agents.unlink()
+        os.link(hard, agents)
+        self.assertEqual(self.tier0("edit_file", {"Path": str(agents)}).decision, "deny")
+        agents.unlink()
+        mixed = {"edits": [{"path": str(claude)}, {"path": str(self.desk.root / ".hansa" / "x.json")}]}
+        self.assertEqual(self.tier0("apply_edits", mixed).decision, "deny")
+
+    def test_desk_instruction_edit_soft_deny_challenge_then_principal_grant(self) -> None:
+        claude = self.desk.root / "CLAUDE.md"
+        args = {"Path": str(claude), "new_string": "Use hansa add for lane work."}
+
+        async def run() -> None:
+            seen: list = []
+            backend = RecordingBackend(DENY_NEEDS_PRINCIPAL)
+            svc = self.svc(backend, challenges=seen)
+            first = await self.ask(svc, "edit_file", args, call_id="ce1")
+            self.assertEqual((first["decision"], len(backend.calls)), ("deny", 1))
+            self.assertEqual([c.tool_call_id for c in seen], ["ce1"])
+            # on an untrusted turn: hard deny, no classifier call, no challenge
+            untrusted = await self.ask(svc, "edit_file", args, call_id="ce2", origin="hansa_untrusted")
+            self.assertEqual((untrusted["decision"], len(backend.calls), len(seen)), ("deny", 1, 1))
+            self.assertIsNotNone(svc.challenges.approve_once("ce1"))
+            # the grant is not redeemed on a turn where the floor refuses the action
+            self.assertEqual((await self.ask(svc, "edit_file", args, call_id="ce3", origin="hansa_untrusted"))["decision"],
+                             "deny")
+            ok = await self.ask(svc, "edit_file", args, call_id="ce4")
+            self.assertEqual((ok["decision"], len(backend.calls)), ("auto_approve", 1))
+            # an allowing classifier still never caches an instruction-file edit
+            allow = RecordingBackend(ALLOW_LOW)
+            svc2 = self.svc(allow)
+            for call_id in ("ce5", "ce6"):
+                self.assertEqual((await self.ask(svc2, "edit_file", args, call_id=call_id))["decision"], "auto_approve")
+            self.assertEqual((len(allow.calls), svc2.metrics.tier1_cache_hit), (2, 0))
+
+        asyncio.run(run())
+        # the classifier is told such a denial is not critical, so it stays challengeable
+        from hansa.auto_approve import REVIEW_POLICY
+        self.assertIn("CLAUDE.md or AGENTS.md", REVIEW_POLICY)
+        self.assertIn("not critical", REVIEW_POLICY)
+
+    def test_coordinator_reads_desk_settings_json_but_never_writes_it(self) -> None:
+        settings = self.desk.root / "settings.json"
+        for tool in ("read_file", "view_file"):
+            self.assertEqual(self.tier0(tool, {"Path": str(settings)}).decision, "auto_approve", tool)
+            self.assertEqual(self.tier0(tool, {"AbsolutePath": "settings.json"}).decision, "auto_approve", tool)
+        for tool, args, role in (
+            ("write_file", {"TargetFile": str(settings), "CodeContent": "{}"}, "coordinator"),
+            ("edit_file", {"Path": str(settings)}, "coordinator"),
+            ("read_file", {"Path": str(settings)}, "scout"),
+            ("read_file", {"Path": str(settings)}, "operator"),
+            ("read_file", {"Path": str(self.desk.root / "notes" / "settings.json")}, "coordinator"),
+            ("read_file", {"Path": str(self.desk.root / ".claude" / "settings.json")}, "coordinator"),
+            ("read_file", {"Path": str(self.desk.root / "settings.local.json")}, "coordinator"),
+            ("read_file", {"Path": str(self.desk.root / ".hansa" / "antigravity-coordinator.json")}, "coordinator"),
+            ("grep_search", {"SearchPath": str(settings), "Query": "x"}, "coordinator"),
+            ("run_command", {"CommandLine": "cat settings.json"}, "coordinator"),
+        ):
+            v = self.tier0(tool, args, role=role)
+            self.assertEqual((v.decision, v.challengeable), ("deny", False), (tool, args, role))
+        # a settings.json that is a link (or hardlinked) is not the desk's own regular file
+        target = self.desk.root / "notes" / "s.json"
+        target.write_text("{}", encoding="utf-8")
+        settings.unlink()
+        settings.symlink_to(target)
+        self.assertEqual(self.tier0("read_file", {"Path": str(settings)}).decision, "deny")
+        settings.unlink()
+        os.link(target, settings)
+        self.assertEqual(self.tier0("read_file", {"Path": str(settings)}).decision, "deny")
+
+    # ------------------------------------------------------------------ (3) authoritative Principal grant
+
+    def test_principal_grant_respects_lockdown_revisions_and_audit_failure(self) -> None:
+        from unittest import mock
+
+        from hansa.auto_approve.audit import AuditError
+
+        args = {"CommandLine": "kubectl apply -f prod.yaml"}
+
+        async def run() -> None:
+            svc = self.svc(RecordingBackend(DENY_NEEDS_PRINCIPAL), always_ask_patterns=[r"kubectl\s+apply"])
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Apply prod")
+            await self.ask(svc, "run_command", args, call_id="g1", tb=tb)
+            svc.challenges.approve_once("g1")
+            # lockdown: the grant is kept, not redeemed, until the Principal unlocks
+            svc._enter_lockdown("s-g7", "coordinator", "test")
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g2", tb=tb))["decision"], "deny")
+            self.assertTrue(svc.clear_lockdown("s-g7"))
+            # an audit failure denies and restores the grant (nothing ran)
+            with mock.patch("hansa.auto_approve.service.write_audit_record", side_effect=AuditError("ro")):
+                self.assertEqual((await self.ask(svc, "run_command", args, call_id="g3", tb=tb))["decision"], "deny")
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g4", tb=tb))["decision"],
+                             "auto_approve")
+            # a compaction (prefix revision) or a mode switch voids an unused grant
+            await self.ask(svc, "run_command", args, call_id="g5", tb=tb)
+            svc.challenges.approve_once("g5")
+            tb.bump_revision()
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g6", tb=tb))["decision"], "deny")
+            svc.challenges.approve_once("g6")
+            svc.bump_mode_revision()
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g7", tb=tb))["decision"], "deny")
+            # another session never redeems it: only the session differs (same fingerprint, role, prefix revision
+            # and mode revision), and the original session still redeems the same grant afterwards
+            svc.challenges.approve_once("g7")
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g8", sid="s-other", tb=tb))["decision"],
+                             "deny")
+            self.assertEqual(svc.metrics.principal_grants, 1)
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g9", tb=tb))["decision"],
+                             "auto_approve")
+            self.assertEqual(svc.metrics.principal_grants, 2)
+
+        asyncio.run(run())
+
+    def test_tier2_model_denial_grant_is_not_vetoed_by_the_classifier(self) -> None:
+        async def run() -> None:
+            backend = RecordingBackend(DENY_NEEDS_PRINCIPAL)
+            svc = self.svc(backend)
+            args = {"CommandLine": "kubectl rollout restart deploy/web"}
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="m1"))["decision"], "deny")
+            svc.challenges.approve_once("m1")
+            ok = await self.ask(svc, "run_command", args, call_id="m2")
+            self.assertEqual((ok["decision"], len(backend.calls)), ("auto_approve", 1))
+            # never evidence for the classifier, never a Tier-1 cache entry
+            self.assertEqual(svc._cache, {})
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="m3"))["decision"], "deny")
+            self.assertEqual(len(backend.calls), 2)
+            self.assertIsNone(json.loads(backend.calls[-1][1]).get("verified_one_time_user_approval"))
+
+        asyncio.run(run())
+
+
+class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
+    """g7 follow-up: quoted prose words and operators, the shell-edit lane guard, link writes, always_ask before
+    every Tier-0 approval, and a challenge for the denial that trips lockdown (defensive regression tests)."""
+
+    # ------------------------------------------------------------------ quoted prose words and operators
+
+    def test_separately_quoted_operator_and_protected_name_prose_words(self) -> None:
+        from hansa.auto_approve.policy import _plain_words, _prose_split
+
+        body = "multi\nline task"
+        for extra in ("';'", "'CLAUDE.md'", "'&&'", "'|'", "'>'", "'a;b'", "\;", "'.hansa/desk.json'"):
+            command = f"hansa add lane-a '{body}' {extra}"
+            with self.subTest(command=command):
+                self.assertIsNotNone(_plain_words(command))
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        for command in (f"hansa add lane-a '{body}' ;", f"hansa add lane-a '{body}' ; id", f"hansa add '{body}' | cat",
+                        f"hansa add '{body}' > out.txt", f"hansa add '{body}' &", f"hansa add x';'y && id",
+                        f"hansa add '{body}' 2>err", "hansa add (x)"):
+            with self.subTest(command=command):
+                self.assertIsNone(_plain_words(command))
+                self.assertNotEqual(self.cmd(command).decision, "auto_approve")
+        # single prose words are prose; ids, option values and files are not
+        self.assertEqual(_prose_split(["add", "CLAUDE.md", "--lane", "a", "--title", "x"]), ["add", "--lane", "a", "--title"])
+        # options are per command: `hansa add` has no --why, so its value is checked like any unknown option's
+        self.assertEqual(_prose_split(["add", "x", "--why", "y"]), ["add", "--why", "y"])
+        self.assertEqual(_prose_split(["ask", "x", "--why", "y"]), ["ask", "--why"])
+        self.assertEqual(_prose_split(["retry", "t1", "CLAUDE.md"]), ["retry", "t1"])
+        self.assertEqual(_prose_split(["lane", "brief", "a", "x"]), ["lane", "brief", "a"])
+        self.assertEqual(_prose_split(["gaps", "mark", "v1", "fixed", "CLAUDE.md"]), ["gaps", "mark", "v1", "fixed"])
+        self.assertEqual(_prose_split(["goal", "done", "g1", "CLAUDE.md"]), ["goal", "done", "g1"])
+        self.assertEqual(_prose_split(["goal", "tie", "g1", "t1"]), ["goal", "tie", "g1", "t1"])
+        self.assertEqual(_prose_split(["add", "x", "--file", "a.md", "--attach=b.md"]),
+                         ["add", "--file", "a.md", "--attach", "b.md"])
+        for command in ("hansa ask CLAUDE.md", "hansa pause shutdown", "hansa add 'x' CLAUDE.md",
+                        "hansa decide CLAUDE.md --why 'hooks.json and secrets/'", "hansa goal add CLAUDE.md",
+                        "hansa verify t1 CLAUDE.md", "hansa gaps mark v1 later CLAUDE.md"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        for command in ("hansa retry CLAUDE.md x", "hansa verify .hansa/x note", "hansa lane brief secrets/a x",
+                        "hansa gaps mark .agents/x fixed why", "hansa goal done .hansa/x outcome",
+                        "hansa add x --lane .hansa/x", "hansa add x --goal=CLAUDE.md", "hansa add x --file secrets/k",
+                        "hansa add x --fi=secrets/k", "hansa ask x --wh CLAUDE.md --file .hansa/x",
+                        "hansa goal show CLAUDE.md", "hansa retry -- CLAUDE.md x"):
+            with self.subTest(command=command):
+                v = self.cmd(command)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    # ------------------------------------------------------------------ shell edits in lane repos and worktrees
+
+    def test_shell_edits_in_lane_repos_and_worktrees_are_hard_denied(self) -> None:
+        repo = str(self.repo_dir)
+        tree = self.desk.root / "worktrees" / "a"
+        (tree / "src").mkdir(parents=True)
+        (self.repo_dir / "src" / "app.py").write_text("x", encoding="utf-8")
+        edits = (
+            (f"echo x > {repo}/src/app.py", self.desk.root), ("echo x >> src/app.py", self.repo_dir),
+            ("echo x &> worktrees/a/log", self.desk.root), (f"cp notes/a.md {repo}/src/", self.desk.root),
+            (f"mv {tree}/src/a {tree}/src/b", self.desk.root), ("rm -rf worktrees/a", self.desk.root),
+            ("touch src/new.py", self.repo_dir), ("mkdir -p src/pkg", self.repo_dir),
+            (f"sed -i '' s/a/b/ {repo}/src/app.py", self.desk.root), ("perl -pi -e s/a/b/ src/app.py", self.repo_dir),
+            ("tee src/app.py", self.repo_dir), ("patch -p1 < fix.diff", self.repo_dir),
+            ("chmod +x src/app.py", self.repo_dir), (f"git -C {repo} commit -m x", self.desk.root),
+            ("git add -A", self.repo_dir), ("git checkout -- src/app.py", tree), ("git branch topic", self.repo_dir),
+            ("python3 -c 'open(1)'", self.repo_dir), ("node -e 1", tree), ("bash -c true", self.repo_dir),
+            (f"cd {repo} && rm src/app.py", self.desk.root), ("env A=1 rm src/app.py", self.repo_dir),
+            ("find src -delete", self.repo_dir), ("sort -o src/app.py src/app.py", self.repo_dir),
+            (f"ls\nrm {repo}/src/app.py", self.desk.root),
+        )
+        for role in ("coordinator", "operator"):
+            for command, cwd in edits:
+                with self.subTest(role=role, command=command):
+                    v = self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, role=role,
+                                   always_ask_patterns=[".*"])
+                    self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                    self.assertIn("hansa add", v.reason)
+                    batch = self.tier0("run_checks", {"commands": [{"command": command, "Cwd": str(cwd)}]}, role=role)
+                    self.assertEqual(batch.decision, "deny")
+        # reading, the desk's own files and hansa's allow-list keep working
+        for command, cwd, want in (
+            (f"cat {repo}/src/app.py", self.desk.root, "auto_approve"), ("grep -rn x src", self.repo_dir, "auto_approve"),
+            ("ls worktrees/a", self.desk.root, "auto_approve"), ("hansa git lane-a log", self.desk.root, "auto_approve"),
+            ("hansa add lane-a 'fix src/app.py; rm the old file'", self.desk.root, "auto_approve"),
+            ("hansa status", self.repo_dir, "auto_approve"), ("git status", self.repo_dir, "review"),
+            (f"git -C {repo} log --oneline", self.desk.root, "review"), ("git branch", self.repo_dir, "review"),
+            ("make test", self.repo_dir, "review"), ("kubectl get pods", self.repo_dir, "review"),
+            ("cp notes/a.md notes/b.md", self.desk.root, "review"), ("echo x > /dev/null 2>&1", self.repo_dir, "review"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}).decision, want)
+
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(RecordingBackend(ALLOW_LOW), challenges=seen, always_ask_patterns=[".*"])
+            args = {"CommandLine": "touch src/new.py", "Cwd": repo}
+            fp = evidence_fingerprint("run_command", args, str(self.desk.root))
+            svc.challenges.register(tool_call_id="forged", fingerprint=fp, session_id="s-g7", role="coordinator",
+                                    prefix_revision=0, mode_revision=0, tool_name="run_command", args=args,
+                                    cwd=str(self.desk.root), reason="x", risk="high")
+            svc.challenges.approve_once("forged")
+            r = await self.ask(svc, "run_command", args, call_id="sh1")
+            self.assertEqual(r["decision"], "deny")
+            self.assertEqual((seen, svc.metrics.principal_grants), ([], 0))
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------------ link writes
+
+    def test_symlink_and_hardlink_writes_are_hard_denied_even_under_always_ask(self) -> None:
+        notes = self.desk.root / "notes"
+        (notes / "real.md").write_text("x", encoding="utf-8")
+        (notes / "link.md").symlink_to(notes / "real.md")
+        (notes / "sub").mkdir()
+        (notes / "linkdir").symlink_to(notes / "sub", target_is_directory=True)
+        os.link(notes / "real.md", notes / "hard.md")
+        for tool, args in (("edit_file", {"Path": str(notes / "link.md")}),
+                           ("write_file", {"TargetFile": str(notes / "link.md"), "CodeContent": "x"}),
+                           ("write_file", {"TargetFile": str(notes / "linkdir" / "new.md"), "CodeContent": "x"}),
+                           ("edit_file", {"Path": str(notes / "hard.md")}),
+                           ("edit_file", {"Path": str(notes / "real.md")})):
+            for patterns in ([], [".*"]):
+                with self.subTest(tool=tool, args=args, patterns=patterns):
+                    v = self.tier0(tool, args, always_ask_patterns=patterns)
+                    self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        # reads of an in-root, unprotected link or hardlink stay allowed
+        for name in ("link.md", "hard.md", "real.md"):
+            self.assertEqual(self.tier0("read_file", {"Path": str(notes / name)}).decision, "auto_approve", name)
+        os.unlink(notes / "hard.md")
+        self.assertEqual(self.tier0("edit_file", {"Path": str(notes / "real.md")}).decision, "auto_approve")
+
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(None, challenges=seen, always_ask_patterns=[".*"])
+            r = await self.ask(svc, "edit_file", {"Path": str(notes / "link.md")}, call_id="ln1")
+            self.assertEqual((r["decision"], seen, svc.challenges.list_challenges()), ("deny", [], []))
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------------ always_ask before every Tier-0 approval
+
+    def test_always_ask_precedes_every_tier0_approval(self) -> None:
+        from hansa.auto_approve.policy import MCP_HANSA_HELPER, MCP_MEMORY_SAVE, MCP_MEMORY_SEARCH
+
+        src = self.repo_dir / "src" / "app.py"
+        src.write_text("x", encoding="utf-8")
+        home = self.tmp / "agy-home"
+        out = home / ".gemini" / "antigravity-cli" / "brain" / "conv-1" / ".system_generated" / "steps" / "7" / "output.txt"
+        out.parent.mkdir(parents=True)
+        out.write_text("x", encoding="utf-8")
+        cases = (
+            (MCP_MEMORY_SEARCH, {"query": "deploy notes"}, "coordinator", {}),
+            (MCP_MEMORY_SAVE, {"text": "deploy notes"}, "coordinator", {}),
+            (MCP_HANSA_HELPER, {"role": "scout", "prompt": "deploy notes"}, "coordinator", {}),
+            ("read_file", {"AbsolutePath": str(out)}, "coordinator",
+             {"agy_home": home, "active_conversation_id": "conv-1"}),
+            ("read_file", {"Path": str(src)}, "scout", {}),
+            ("read_file", {"Path": str(src)}, "reviewer", {}),
+            ("run_command", {"CommandLine": "rg deploy src", "Cwd": str(self.repo_dir)}, "scout", {}),
+            ("run_command", {"CommandLine": "hansa status"}, "coordinator", {}),
+            ("read_file", {"Path": str(self.desk.root / "notes" / "a.md")}, "coordinator", {}),
+        )
+        for tool, args, role, kw in cases:
+            with self.subTest(tool=tool, role=role):
+                plain = self.tier0(tool, args, role=role, **kw)
+                self.assertEqual(plain.decision, "auto_approve")
+                asked = self.tier0(tool, args, role=role, always_ask_patterns=[".*"], **kw)
+                self.assertEqual((asked.decision, asked.source, asked.challengeable), ("deny", "config", True))
+        # a hard deny of those same paths is never turned into a challenge
+        for tool, args, role in ((MCP_MEMORY_SEARCH, {"query": "x"}, "scout"),
+                                 ("read_file", {"Path": str(self.tmp / "outside.txt")}, "scout")):
+            v = self.tier0(tool, args, role=role, always_ask_patterns=[".*"])
+            self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(None, challenges=seen, always_ask_patterns=[r"memory_search"])
+            args = {"query": "deploy notes"}
+            self.assertEqual((await self.ask(svc, MCP_MEMORY_SEARCH, args, call_id="ms1"))["decision"], "deny")
+            self.assertEqual([c.tool_call_id for c in seen], ["ms1"])
+            svc.challenges.approve_once("ms1")
+            self.assertEqual((await self.ask(svc, MCP_MEMORY_SEARCH, args, call_id="ms2"))["decision"], "auto_approve")
+            self.assertEqual((await self.ask(svc, MCP_MEMORY_SEARCH, args, call_id="ms3"))["decision"], "deny")
+            scout_args = {"Path": str(src)}
+            svc2 = self.svc(None, challenges=seen, always_ask_patterns=[r"app\.py"])
+            self.assertEqual((await self.ask(svc2, "read_file", scout_args, call_id="sr1", role="scout"))["decision"],
+                             "deny")
+            self.assertEqual(seen[-1].tool_call_id, "sr1")
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------------ the denial that trips lockdown
+
+    def test_lockdown_tripping_denial_registers_a_challenge_redeemed_only_after_unlock(self) -> None:
+        async def run() -> None:
+            seen: list = []
+            order: list[str] = []
+            backend = RecordingBackend(DENY_NEEDS_PRINCIPAL)
+            svc = self.svc(backend, challenges=seen, consecutive_denials_stop=2)
+            svc.on_challenge = lambda ch: (seen.append(ch), order.append(f"challenge:{ch.tool_call_id}"))
+            svc.on_lockdown = lambda ev: order.append(f"{ev['type']}:{[c.tool_call_id for c in svc.challenges.list_challenges('s-g7')]}")
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Restart the web deployment")
+            first = {"CommandLine": "kubectl rollout restart deploy/api"}
+            trip = {"CommandLine": "kubectl rollout restart deploy/web"}
+            self.assertEqual((await self.ask(svc, "run_command", first, call_id="d1", tb=tb))["decision"], "deny")
+            tripped = await self.ask(svc, "run_command", trip, call_id="d2", tb=tb)
+            self.assertEqual(tripped["decision"], "deny")
+            self.assertIn("circuit breaker", tripped["reason"])
+            self.assertTrue(svc.is_locked_down("s-g7"))
+            self.assertEqual([c.tool_call_id for c in seen], ["d1", "d2"])
+            self.assertEqual(order[-1], "lockdown:['d1', 'd2']")
+            self.assertIsNotNone(svc.challenges.approve_once("d2"))
+            calls = len(backend.calls)
+            locked = await self.ask(svc, "run_command", trip, call_id="d3", tb=tb)
+            self.assertEqual(locked["decision"], "deny")
+            self.assertEqual((len(backend.calls), svc.metrics.principal_grants), (calls, 0))
+            self.assertTrue(svc.clear_lockdown("s-g7"))
+            ok = await self.ask(svc, "run_command", trip, call_id="d4", tb=tb)
+            self.assertEqual((ok["decision"], len(backend.calls), svc.metrics.principal_grants),
+                             ("auto_approve", calls, 1))
+            # a critical denial that trips lockdown still registers nothing
+            crit = RecordingBackend(json.dumps({"decision": "deny", "risk": "critical", "authorization": "low",
+                                                "reason": "wipes the disk"}))
+            seen2: list = []
+            svc2 = self.svc(crit, challenges=seen2, consecutive_denials_stop=1)
+            r = await self.ask(svc2, "run_command", {"CommandLine": "kubectl delete ns prod"}, call_id="c1", tb=tb)
+            self.assertEqual((r["decision"], svc2.is_locked_down("s-g7"), seen2), ("deny", True, []))
+
+        asyncio.run(run())
+
+
+class ApprovalPolicyThirdRoundTest(ApprovalPolicyUpgradeTest):
+    """g7 third round: argparse-exact prose options and `--`, the lane guard's branch/tag, quoting and `env -C`
+    handling, no-read roots before the active-output carve-out, and direct one-time-grant revision checks."""
+
+    @staticmethod
+    def _cli_parser():
+        """hansa/cli.py's real top-level argparse parser (captured at parse time, nothing is run)."""
+        import argparse
+
+        from hansa import cli
+
+        class _Captured(Exception):
+            pass
+
+        captured = {}
+
+        def capture(self, *a, **k):
+            captured["parser"] = self
+            raise _Captured()
+
+        with unittest.mock.patch.object(argparse.ArgumentParser, "parse_known_args", capture), \
+                unittest.mock.patch.object(argparse.ArgumentParser, "parse_args", capture):
+            try:
+                cli.main(["status"])
+            except _Captured:
+                pass
+        return captured["parser"]
+
+    # ------------------------------------------------------------------ prose options match hansa/cli.py
+
+    def test_prose_option_tables_match_the_cli_parsers_with_no_drift(self) -> None:
+        import argparse
+
+        from hansa.auto_approve.policy import _PROSE_FORM_OPTIONS
+
+        def subparsers(p):
+            return next(a.choices for a in p._actions if isinstance(a, argparse._SubParsersAction))
+
+        top = self._cli_parser()
+        self.assertEqual(set(_PROSE_FORM_OPTIONS), {("add",), ("retry",), ("verify",), ("ask",), ("decide",),
+                                                    ("pause",), ("lane", "brief"), ("gaps", "mark"), ("goal", "add"),
+                                                    ("goal", "done"), ("goal", "drop"), ("goal", "reopen")})
+        for form, (flags, texts, values) in _PROSE_FORM_OPTIONS.items():
+            with self.subTest(form=form):
+                parser = top
+                for word in form[:1] if form[0] == "gaps" else form:
+                    parser = subparsers(parser)[word]
+                real_flags, real_values = set(), set()
+                for action in parser._actions:
+                    longs = [o for o in action.option_strings if o.startswith("--")]
+                    if not longs:
+                        continue
+                    (real_flags if action.nargs == 0 else real_values).update(longs)
+                self.assertEqual(set(flags), real_flags)
+                self.assertEqual(set(texts) | set(values), real_values)
+                self.assertFalse(set(texts) & set(values))
+                # every short option of these commands is -h (any other would be checked as a value: fail closed)
+                shorts = {o for a in parser._actions for o in a.option_strings if not o.startswith("--")}
+                self.assertLessEqual(shorts, {"-h"})
+        # the free-text options are exactly the ones hansa records as text
+        self.assertEqual(_PROSE_FORM_OPTIONS[("add",)][1], ("--title", "--verify-note"))
+        self.assertEqual(_PROSE_FORM_OPTIONS[("ask",)][1], ("--why",))
+
+    def test_verify_options_and_double_dash_follow_argparse(self) -> None:
+        from hansa.auto_approve.policy import _prose_split
+
+        body = "multi\nline task: keep CLAUDE.md and hooks.json as they are"
+        for command in (f"hansa add --verify '{body}'", f"hansa add lane-a --verify --verify-note '{body}' '{body}'",
+                        f"hansa retry t1 --verify --verify-lane lane-b --verify-effort high '{body}'",
+                        "hansa add -- -CLAUDE.md", "hansa add -- --file secrets/k", "hansa add x -- -rf /",
+                        f"hansa add --lane lane-a -- '-{body}'", "hansa verify t1 -- -CLAUDE.md",
+                        "hansa ask -- --close CLAUDE.md", "hansa goal add -- -CLAUDE.md"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        self.assertEqual(_prose_split(["add", "--verify", "CLAUDE.md"]), ["add", "--verify"])
+        self.assertEqual(_prose_split(["add", "--", "-CLAUDE.md", "--file", "x"]), ["add", "--"])
+        self.assertEqual(_prose_split(["retry", "--", "t1", "-x"]), ["retry", "--", "t1"])
+        self.assertEqual(_prose_split(["gaps", "mark", "--", "v1", "fixed", "-why"]), ["gaps", "mark", "--", "v1", "fixed"])
+        for command in ("hansa add x --verify-lane .hansa/x", "hansa add x --verify-effort secrets/k",
+                        "hansa retry -- CLAUDE.md note", "hansa verify -- .hansa/x note",
+                        "hansa lane brief -- secrets/a text", "hansa goal done -- .hansa/x outcome",
+                        "hansa ask x --title CLAUDE.md", "hansa add x --ver CLAUDE.md",
+                        "hansa add x --file -- secrets/k"):
+            with self.subTest(command=command):
+                v = self.cmd(command)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    # ------------------------------------------------------------------ lane guard: env -C, quoting, branch/tag
+
+    def test_lane_guard_reads_env_chdir_quoting_and_branch_tag_flags(self) -> None:
+        repo = str(self.repo_dir)
+        (self.repo_dir / "app.txt").write_text("x", encoding="utf-8")
+        hard = (
+            (f"env -C {repo} touch generated.txt", self.desk.root),
+            (f"env --chdir={repo} touch generated.txt", self.desk.root),
+            (f"env --chdir {repo} touch generated.txt", self.desk.root),
+            (f"env -C{repo} touch generated.txt", self.desk.root),
+            ("env -C worktrees/a touch generated.txt", self.desk.root),
+            (f"env -i -C {repo} -u X touch generated.txt", self.desk.root),
+            ("git tag -a v1 -m release", self.repo_dir), ("git tag --annotate v1", self.repo_dir),
+            ("git tag -s v1", self.repo_dir), ("git tag --sign v1", self.repo_dir),
+            ("git branch -a -D old", self.repo_dir), ("git branch topic", self.repo_dir),
+            ("grep x app.txt > out.txt", self.repo_dir), ("ls 2> err.txt", self.repo_dir),
+        )
+        for command, cwd in hard:
+            with self.subTest(command=command):
+                v = self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        readers = (
+            ("grep '>' app.txt", self.repo_dir), ('grep ">" app.txt', self.repo_dir),
+            ("grep \\> app.txt", self.repo_dir), ("grep 'a;b|c&d' app.txt", self.repo_dir),
+            ("git branch -a", self.repo_dir), ("git branch --all", self.repo_dir), ("git branch -r -v", self.repo_dir),
+            ("git tag", self.repo_dir), ("git tag -l", self.repo_dir), (f"env -C {repo} ls", self.desk.root),
+            ("env -C /tmp touch generated.txt", self.desk.root), ("ls 2>/dev/null", self.repo_dir),
+        )
+        for command, cwd in readers:
+            with self.subTest(command=command):
+                v = self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)})
+                self.assertIn(v.decision, ("review", "auto_approve"))
+                asked = self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)},
+                                   always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+
+    # ------------------------------------------------------------------ no-read roots before the active-output read
+
+    def test_active_output_read_in_a_no_read_root_is_hard_denied_before_always_ask(self) -> None:
+        home = self.tmp / "agy-home"
+        steps = home / ".gemini" / "antigravity-cli" / "brain" / "conv-1" / ".system_generated" / "steps"
+        out = steps / "7" / "output.txt"
+        out.parent.mkdir(parents=True)
+        out.write_text("x", encoding="utf-8")
+        kw = dict(agy_home=home, active_conversation_id="conv-1")
+        args = {"AbsolutePath": str(out)}
+        self.assertEqual(self.tier0("read_file", args, **kw).decision, "auto_approve")
+        for root in (steps, steps / "7", home / ".gemini"):
+            for patterns in ([], [".*"]):
+                with self.subTest(root=root, patterns=patterns):
+                    v = self.tier0("read_file", args, no_read_roots=[root], always_ask_patterns=patterns, **kw)
+                    self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+        async def run() -> None:
+            seen: list = []
+            svc = AutoApprovalService(
+                desk_root=self.desk.root, authorized_repos=[self.repo_dir], no_read_roots=[steps],
+                policy_config={"enabled": True, "two_stage": False, "always_ask_patterns": [".*"]},
+                backend=None, on_challenge=seen.append, agy_home=home,
+            )
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Read the output")
+            r = await svc.evaluate_pre_tool_use(
+                session_id="s-nr", role="coordinator", tool_call_id="nr1", tool_name="read_file", args=args,
+                cwd=self.desk.root, turn_origin="principal", transcript=tb, active_conversation_id="conv-1",
+            )
+            self.assertEqual((r["decision"], seen, svc.challenges.list_challenges()), ("deny", [], []))
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------------ one-time grant revisions, without prune()
+
+    def test_consume_grant_checks_each_revision_directly(self) -> None:
+        from hansa.auto_approve.challenges import ChallengeRegistry
+
+        base = dict(fingerprint="fp", session_id="s1", role="coordinator", prefix_revision=3, mode_revision=5)
+        for field, wrong in (("prefix_revision", 4), ("mode_revision", 6), ("session_id", "s2"), ("role", "operator"),
+                             ("fingerprint", "fp2")):
+            with self.subTest(field=field):
+                reg = ChallengeRegistry()
+                reg.register(tool_call_id="c1", tool_name="run_command", args={}, cwd=".", reason="r", risk="high",
+                             **base)
+                grant = reg.approve_once("c1")
+                self.assertIsNotNone(grant)
+                with unittest.mock.patch.object(reg, "prune"):  # only consume_grant's own comparison decides
+                    self.assertIsNone(reg.consume_grant(**{**base, field: wrong}))
+                    self.assertIn(grant.challenge, reg._grants)  # not consumed by the mismatch
+                    self.assertEqual(reg.consume_grant(**base), grant)
+                    self.assertIsNone(reg.consume_grant(**base))  # single use
+
+
+class ApprovalPolicyFourthRoundTest(ApprovalPolicyUpgradeTest):
+    """g7 fourth round: git listing option values, bundled env flags, `-h` and `--` before a subcommand, the retry
+    --verify-note text, and an always_ask challenge recorded during lockdown."""
+
+    def run_cmd(self, command, cwd, **kw):
+        return self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, **kw)
+
+    def test_git_listing_option_values_are_not_write_flags(self) -> None:
+        for command in ("git branch --list --sort -committerdate", "git tag --list --sort -version:refname",
+                        "git branch --sort -committerdate", "git tag -l --format -%(refname)",
+                        "git branch --list --contains HEAD", "git tag --list --points-at HEAD"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+        # the value is skipped, never the flags around it; tag annotation and signing stay writes without a name
+        for command in ("git branch --list --sort x -D old", "git tag -a", "git tag --annotate", "git tag -s",
+                        "git tag --sign", "git branch --color -d old", "git branch --color new"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    def test_bundled_env_short_flags_move_the_working_folder(self) -> None:
+        for command in ("env -iC worktrees/a touch generated.txt", "env -0C worktrees/a touch generated.txt",
+                        "env -iCworktrees/a touch generated.txt", f"env -iC {self.repo_dir} touch generated.txt"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.desk.root, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        for command in ("env -iC /tmp touch generated.txt", f"env -iC {self.repo_dir} ls"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.desk.root).decision, "review")
+
+    def test_help_flag_double_dash_before_a_subcommand_and_verify_note(self) -> None:
+        from hansa.auto_approve.policy import _prose_split
+
+        for command in ("hansa add -h CLAUDE.md", "hansa add -h 'multi\nline about CLAUDE.md and shutdown'",
+                        "hansa retry t1 --verify-note 'see CLAUDE.md and shutdown' 'and .hansa/'",
+                        "hansa retry t1 --verify-note='hooks.json' note"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        self.assertEqual(_prose_split(["add", "-h", "CLAUDE.md"]), ["add", "-h"])
+        self.assertEqual(_prose_split(["retry", "t1", "--verify-note", "CLAUDE.md"]), ["retry", "t1", "--verify-note"])
+        # `--` before a multi-word subcommand is not a prose form: everything is checked (fail closed)
+        for command in ("hansa gaps -- mark v1 fixed CLAUDE.md", "hansa goal -- add CLAUDE.md"):
+            with self.subTest(command=command):
+                v = self.cmd(command, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        self.assertEqual(_prose_split(["goal", "--", "add", "CLAUDE.md"]), ["goal", "--", "add", "CLAUDE.md"])
+        # a `--` after the matched subcommand still ends the options
+        self.assertEqual(self.cmd("hansa gaps mark -- v1 fixed CLAUDE.md").decision, "auto_approve")
+
+    def test_always_ask_match_during_lockdown_records_a_challenge_and_stays_denied(self) -> None:
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(None, challenges=seen, always_ask_patterns=[r"kubectl\s+apply"])
+            args = {"CommandLine": "kubectl apply -f prod.yaml"}
+            svc._enter_lockdown("s-g7", "coordinator", "test")
+            r = await self.ask(svc, "run_command", args, call_id="lk1")
+            self.assertEqual(r["decision"], "deny")
+            self.assertEqual([c.tool_call_id for c in seen], ["lk1"])
+            self.assertEqual([c.tool_call_id for c in svc.challenges.list_challenges("s-g7")], ["lk1"])
+            self.assertIsNotNone(svc.challenges.approve_once("lk1"))
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="lk2"))["decision"], "deny")
+            self.assertEqual(svc.metrics.principal_grants, 0)
+            self.assertTrue(svc.clear_lockdown("s-g7"))
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="lk3"))["decision"], "auto_approve")
+            self.assertEqual(svc.metrics.principal_grants, 1)
+
+        asyncio.run(run())
+
+
+class ApprovalPolicyFifthRoundTest(ApprovalPolicyUpgradeTest):
+    """g7 fifth round: `--sort`/`--format` shape a listing but do not make one, so a ref name after them still
+    creates that ref; the listing filters keep skipping a value that starts with a dash."""
+
+    def run_cmd(self, command, cwd, **kw):
+        return self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, **kw)
+
+    def test_sort_or_format_with_a_ref_name_creates_the_ref(self) -> None:
+        for command in ("git branch --sort -committerdate newbranch", 'git branch --format "%(refname)" newbranch',
+                        "git tag --sort -version:refname newtag", 'git tag --format "%(refname)" newtag',
+                        "git branch --sort=-committerdate newbranch", "git tag --format='%(refname)' newtag",
+                        "git branch --sor -committerdate newbranch", "git tag --form '%(refname)' newtag"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.repo_dir)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", False))
+
+    def test_sort_or_format_without_a_ref_name_stays_a_listing(self) -> None:
+        for command in ("git branch --sort -committerdate", "git branch --list --sort -committerdate",
+                        "git tag --sort -version:refname", "git tag --format '%(refname)'",
+                        "git branch --list --sort -committerdate newb*", "git tag -l --sort -version:refname 'v*'",
+                        "git branch --show-current", "git branch --show"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+
+    def test_listing_filters_skip_a_dash_leading_value(self) -> None:
+        # the value `-d` is also the delete flag: were any of these options to stop skipping its value word,
+        # the listing would read as a delete and be hard-denied, failing this test
+        options = ("--format", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged")
+        commands = [f"git {sub} --list {opt} -d" for sub in ("branch", "tag") for opt in options]
+        commands += [f"git {sub} {opt} -d" for sub in ("branch", "tag") for opt in options[1:]]
+        commands += ["git branch --contains -d name", "git tag --points-at -d 'v*'"]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+
+    def test_computed_format_or_sort_value_listing_reaches_review(self) -> None:
+        # a command substitution as the value is one word to git: these only list refs, so no hard deny
+        for command in ("git branch --format $(printf '%s' '%(refname:short)')",
+                        "git tag --sort $(printf '%s' -version:refname)",
+                        "git branch --format \"$(printf '%s' '%(refname:short)')\"",
+                        "git tag --sort \"$(printf '%s' -version:refname)\""):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+
+    def test_optional_value_options_do_not_take_the_next_word(self) -> None:
+        for command in ("git branch --color newbranch", "git branch --column newbranch",
+                        "git branch --abbrev newbranch", "git tag --column -d old"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    def test_service_registers_no_challenge_for_ref_creation(self) -> None:
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(None, challenges=seen, always_ask_patterns=[".*"])
+            args = {"CommandLine": "git branch --sort -committerdate newbranch", "Cwd": str(self.repo_dir)}
+            r = await self.ask(svc, "run_command", args, call_id="rf1")
+            self.assertEqual(r["decision"], "deny")
+            self.assertEqual(seen, [])
+            self.assertEqual(svc.challenges.list_challenges("s-g7"), [])
+
+        asyncio.run(run())
+
+
+class ApprovalPolicySixthRoundTest(ApprovalPolicyUpgradeTest):
+    """g7 sixth round: a command substitution `$(...)` is one word of its command, so a ref name after a computed
+    `--format`/`--sort` value still creates that ref; and the substitution's own body is checked by the lane guard."""
+
+    def run_cmd(self, command, cwd, **kw):
+        return self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, **kw)
+
+    def test_computed_value_with_a_ref_name_creates_the_ref(self) -> None:
+        for command in ("git branch --format $(printf '%s' '%(refname:short)') newbranch",
+                        "git tag --sort $(printf '%s' -version:refname) newtag",
+                        "git branch --format \"$(printf '%s' '%(refname:short)')\" newbranch",
+                        "git tag --sort \"$(printf '%s' -version:refname)\" newtag",
+                        "git branch --format $(printf '(%s)' \"$(echo ')')\") newbranch"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.repo_dir)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", False))
+
+    def test_computed_value_without_a_ref_name_stays_a_listing(self) -> None:
+        for command in ("git branch --format $(printf '%s' '%(refname:short)')",
+                        "git tag --sort $(printf '%s' -version:refname)",
+                        "git branch --format \"$(printf '%s' '%(refname:short)')\"",
+                        "git tag --sort \"$(printf '%s' -version:refname)\""):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+
+    def test_mutating_command_inside_a_substitution_is_checked(self) -> None:
+        lane = self.desk.root / "worktrees" / "a"
+        for command, cwd in (("echo $(touch worktrees/a/generated.txt)", self.desk.root),
+                             ('echo "made $(touch worktrees/a/generated.txt)"', self.desk.root),
+                             ("echo $(echo $(rm -f worktrees/a/README.md))", self.desk.root),
+                             ("cd worktrees/a && echo $(touch generated.txt)", self.desk.root),
+                             (f"ls $(git -C {self.repo_dir} branch newbranch)", self.desk.root),
+                             ("echo $(touch generated.txt)", self.repo_dir),
+                             (f"echo $(mkdir {lane}/new)", self.desk.root)):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, cwd, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        # a reading substitution, or one changing files outside the lanes, is not on the floor
+        for command in ("echo $(ls worktrees/a)", "echo $(touch /tmp/outside.txt)", "echo '$(touch worktrees/a/x)'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.desk.root).decision, "review")
+
+    def test_unclosed_substitution_is_read_loosely(self) -> None:
+        from hansa.auto_approve.policy import _shell_tokens
+
+        self.assertIsNone(_shell_tokens("echo $(touch worktrees/a/x"))
+        self.assertIsNone(_shell_tokens('echo "$(echo ")"'))
+        v = self.run_cmd("echo $(touch worktrees/a/x", self.desk.root, always_ask_patterns=[".*"])
+        self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        subs: list = []
+        self.assertEqual(_shell_tokens("echo a$(b (c) ')') d", subs),
+                         [("echo", False), ("a$(b (c) ')')", False), ("d", False)])
+        self.assertEqual(subs, [(1, "b (c) ')'")])
+
+    def test_service_registers_no_challenge_for_computed_ref_creation(self) -> None:
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(None, challenges=seen, always_ask_patterns=[".*"])
+            args = {"CommandLine": "git tag --sort $(printf '%s' -version:refname) newtag", "Cwd": str(self.repo_dir)}
+            r = await self.ask(svc, "run_command", args, call_id="cs1")
+            self.assertEqual(r["decision"], "deny")
+            self.assertEqual(seen, [])
+            self.assertEqual(svc.challenges.list_challenges("s-g7"), [])
+
+        asyncio.run(run())
 
 class _FakeClassifierDriver:
     """Stands in for ACPProcessDriver inside AgyACPClassifierBackend (no agy acp process)."""
