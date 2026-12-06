@@ -1512,13 +1512,12 @@ def _segment_mutates(prog: str, args: list[str]) -> tuple[bool, list[str]]:
     return False, []
 
 
-def _shell_tokens(command: str, *, parens_are_words: bool = False) -> list[tuple[str, bool]] | None:
+def _shell_tokens(command: str) -> list[tuple[str, bool]] | None:
     """(word, is_operator) tokens of a shell command, quote-aware: a run of UNQUOTED, unescaped `();<>|&` is one
     operator token and an unquoted line break is a `;`; the same characters quoted or escaped are part of a word
     (so `grep '>' app.txt` has no redirection). A descriptor number right before a redirection (`2>`) is dropped.
     Single quotes keep everything; in double quotes a backslash escapes `\\ " $` and a backtick. None when a quote is
-    left open (the caller then reads the command loosely, fail closed). `#` starts no comment (stricter).
-    `parens_are_words` keeps unquoted `(` and `)` inside words (a second, fail-closed reading)."""
+    left open (the caller then reads the command loosely, fail closed). `#` starts no comment (stricter)."""
     out: list[tuple[str, bool]] = []
     word: list[str] = []
     has_word = False
@@ -1570,10 +1569,9 @@ def _shell_tokens(command: str, *, parens_are_words: bool = False) -> list[tuple
             end_word()
             i += 1
             continue
-        ops = ";<>|&" if parens_are_words else "();<>|&"
-        if c in ops:
+        if c in "();<>|&":
             j = i
-            while j < n and command[j] in ops:
+            while j < n and command[j] in "();<>|&":
                 j += 1
             if has_word and "".join(word).isdigit() and command[i] in "<>":
                 word, has_word = [], False  # `2>file`: the descriptor, not a word
@@ -1684,14 +1682,7 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
     tokens = _shell_tokens(command)
     if tokens is None:
         return loose(command)
-    if strict(tokens):
-        return True
-    # a shell may pass an unquoted `%(refname)` on as one literal word (zsh with `nonomatch`): read parentheses
-    # that way too, so `git branch --format %(refname) NAME` is still seen creating NAME (fail closed)
-    if any(is_op and ("(" in w or ")" in w) for w, is_op in tokens):
-        glued = _shell_tokens(command, parens_are_words=True)
-        return glued is not None and strict(glued)
-    return False
+    return strict(tokens)
 
 
 # ---------------------------------------------------------------------------------------------- hansa commands

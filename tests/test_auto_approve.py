@@ -4119,10 +4119,10 @@ class ApprovalPolicyFifthRoundTest(ApprovalPolicyUpgradeTest):
         return self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, **kw)
 
     def test_sort_or_format_with_a_ref_name_creates_the_ref(self) -> None:
-        for command in ("git branch --sort -committerdate newbranch", "git branch --format %(refname) newbranch",
-                        "git tag --sort -version:refname newtag", "git tag --format %(refname) newtag",
-                        "git branch --sort=-committerdate newbranch", "git tag --format=%(refname) newtag",
-                        "git branch --sor -committerdate newbranch", "git tag --form %(refname) newtag"):
+        for command in ("git branch --sort -committerdate newbranch", 'git branch --format "%(refname)" newbranch',
+                        "git tag --sort -version:refname newtag", 'git tag --format "%(refname)" newtag',
+                        "git branch --sort=-committerdate newbranch", "git tag --format='%(refname)' newtag",
+                        "git branch --sor -committerdate newbranch", "git tag --form '%(refname)' newtag"):
             with self.subTest(command=command):
                 v = self.run_cmd(command, self.repo_dir)
                 self.assertEqual((v.decision, v.challengeable), ("deny", False))
@@ -4131,17 +4131,31 @@ class ApprovalPolicyFifthRoundTest(ApprovalPolicyUpgradeTest):
 
     def test_sort_or_format_without_a_ref_name_stays_a_listing(self) -> None:
         for command in ("git branch --sort -committerdate", "git branch --list --sort -committerdate",
-                        "git tag --sort -version:refname", "git tag --format %(refname)",
+                        "git tag --sort -version:refname", "git tag --format '%(refname)'",
                         "git branch --list --sort -committerdate newb*", "git tag -l --sort -version:refname 'v*'",
                         "git branch --show-current", "git branch --show"):
             with self.subTest(command=command):
                 self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
 
     def test_listing_filters_skip_a_dash_leading_value(self) -> None:
-        for command in ("git branch --list --format -x", "git tag --list --format -x",
-                        "git branch --contains -x", "git branch --no-contains -x", "git branch --merged -x",
-                        "git branch --no-merged -x", "git tag --points-at -x", "git tag --contains -x",
-                        "git branch --contains -x name", "git tag --points-at -x 'v*'"):
+        # the value `-d` is also the delete flag: were any of these options to stop skipping its value word,
+        # the listing would read as a delete and be hard-denied, failing this test
+        options = ("--format", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged")
+        commands = [f"git {sub} --list {opt} -d" for sub in ("branch", "tag") for opt in options]
+        commands += [f"git {sub} {opt} -d" for sub in ("branch", "tag") for opt in options[1:]]
+        commands += ["git branch --contains -d name", "git tag --points-at -d 'v*'"]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+
+    def test_computed_format_or_sort_value_listing_reaches_review(self) -> None:
+        # a command substitution as the value is one word to git: these only list refs, so no hard deny
+        for command in ("git branch --format $(printf '%s' '%(refname:short)')",
+                        "git tag --sort $(printf '%s' -version:refname)",
+                        "git branch --format \"$(printf '%s' '%(refname:short)')\"",
+                        "git tag --sort \"$(printf '%s' -version:refname)\""):
             with self.subTest(command=command):
                 self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
                 asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
