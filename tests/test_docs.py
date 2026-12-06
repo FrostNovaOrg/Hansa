@@ -296,6 +296,23 @@ class DocsTest(unittest.TestCase):
             with self.subTest(term=term):
                 self.assertIn(term, guide)
 
+    def test_coordinator_guide_and_map_describe_the_approval_floor_and_principal_grant(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        section = guide.split("#### Hard floor and challengeable denials", 1)[1].split("\n## ", 1)[0]
+        for term in ("never create a challenge", "`always_ask_patterns`", "`/approve <id>`", "`CLAUDE.md`",
+                     "`AGENTS.md`", "untrusted", "`settings.json`", "`antigravity-coordinator.json`", "`git push`",
+                     "single quotes", "double quotes", "hansa/cli.py::permissions"):
+            with self.subTest(term=term):
+                self.assertIn(term, section)
+        approve = next(line for line in guide.splitlines() if line.startswith("- `/approve <id>`"))
+        for term in ("`principal_approve`", "never cached", "without another classifier review"):
+            with self.subTest(term=term):
+                self.assertIn(term, approve)
+        mapped = (ROOT / "docs/map/antigravity.md").read_text(encoding="utf-8")
+        for term in ("Tier0Verdict.challengeable", "hard floor", "_principal_grant_approval"):
+            with self.subTest(term=term):
+                self.assertIn(term, mapped)
+
     def test_workers_sandbox_help_explains_the_session_checklist_on_2_1_329(self):
         from hansa.cli import topic_text
         topic = topic_text("workers-sandbox")

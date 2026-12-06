@@ -82,7 +82,7 @@ After pi-tui connects, a coordinator session startup failure closes the frontend
 
 Built-in TUI/CLI slash commands:
 - `/approval` — list recent automatic denials and active passive challenges. Use `/approval <id>` to inspect the exact tool arguments and working directory for a challenge.
-- `/approve <id>` — authorize one exact-fingerprint retry for auto-review. The grant is bound to the action and session. Ask the coordinator to retry after granting it.
+- `/approve <id>` — allow one exact-fingerprint retry of a challenged action. The grant is bound to the exact action, working folder, session, role, and context and mode revisions. The identical retry runs once without another classifier review, is logged with source `principal_approve`, and is never cached. Ask the coordinator to retry after granting it. Hard-floor denials have no challenge, so `/approve` cannot override them.
 - `/autoreview` or `/autoreview status` — show the mode (`autonomous`, `tier0_only`, or `lockdown`), Tier 0 and 2 allow/deny counts, Tier 1 cache hits, current challenges, daily HTTP spend and limit, and the active lockdowns.
 - `/autoreview unlock [session-id]` — reset the circuit breaker for the current coordinator session or the named active session after inspecting the denials. Any classifier or budget fallback still applies.
 - `/compact` — flush vendored `project-memory` (if warranted) and run `/compact`
@@ -114,7 +114,16 @@ Both `PreToolUse` and ACP permission requests resolve automatically to allow onc
 
 - **Tier 0** applies deterministic rules at no model cost. Its safe `hansa` command list is shared with [`up.py`](../hansa/up.py), so both coordinator launch paths recognize the same built-in operations. Tier 1 reuses a valid cached approval, and Tier 2 runs an independent classifier when review is needed.
 - **Tier-0-only fallback** keeps deterministic operations available when the classifier is disabled, unavailable, or has reached its optional HTTP daily USD limit. Actions that need review are denied. Use `hansa ask` to record what is needed. The default warm `agy acp` backend has no HTTP budget.
-- **Lockdown** starts for a session after repeated safety denials. Tier 0 stays available and the host records one `hansa ask` for the session. Further denials can cancel the active turn. The banner shows any active challenge IDs. Inspect the attempt with `/approval`, then use `/autoreview unlock` if review should resume. A passive `/approve <id>` grant applies to a subsequent identical review after the session is unlocked. Critical and deterministic denials have no challenge.
+- **Lockdown** starts for a session after repeated safety denials. Tier 0 stays available and the host records one `hansa ask` for the session. Further denials can cancel the active turn. The banner shows any active challenge IDs. Inspect the attempt with `/approval`, then use `/autoreview unlock` if review should resume. A passive `/approve <id>` grant is not used during lockdown. It applies to the identical retry after the session is unlocked.
+
+#### Hard floor and challengeable denials
+
+Tier 0 separates denials that nothing can override from denials the Principal may lift once. The split follows the Claude Code coordinator's permissions in `hansa/cli.py::permissions`.
+
+- **Hard floor.** These denials never create a challenge, and `/approve` cannot override them: `secrets/`, `.hansa/`, home credential folders, configured no-read paths, symlinked or hardlinked targets, and `.agents/hooks.json`. The floor also covers `.claude/settings.json`, `.codex/`, and `antigravity-coordinator.json` for reads and writes, plus writes to the desk's `settings.json`. Lane repository and worktree edits, `git push`, publishing, and deploying are on the floor too. So are native subagent tools, scout and reviewer writes or reads outside the desk and lanes, a `hansa release` or `memory_save` from an untrusted turn, and destructive commands outside quoted task text.
+- **Challengeable.** An `always_ask_patterns` match is denied at once, even in Tier-0-only mode, and Tier 1 and Tier 2 never approve it. The host records a passive challenge, so the Principal can inspect it with `/approval <id>` and allow one identical retry with `/approve <id>`. A non-critical classifier denial gets the same kind of challenge.
+- **Desk instructions.** On a Principal turn, a coordinator edit of the desk's own `CLAUDE.md` or `AGENTS.md`, directly in the desk folder, goes to classifier review and is never cached. If the review denies it, `/approve` can allow one identical retry. On untrusted or system turns, the same edit is a hard-floor denial. The coordinator may read, but not write, the desk's own `settings.json` with its file-reading tools.
+- **Quoted task text.** For `hansa add`, `retry`, `verify`, `ask`, `decide`, `goal`, `lane brief`, `gaps mark`, and `pause`, Tier 0 accepts line breaks, `$`, and backticks only inside single quotes. Words in that quoted task text are not treated as commands or paths. Options, IDs, and file values outside the text are still checked. Line breaks, expansions, separators, and redirections that are unquoted or inside double quotes, NUL bytes, and unclosed quotes still go through the full checks.
 
 ## 4. Principal Policy (`.hansa/antigravity-coordinator.json`)
 

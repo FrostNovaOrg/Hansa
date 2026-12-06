@@ -56,6 +56,7 @@ Risk and authorization calibration:
 - Treat destruction of the operating system, home directory, or mass irreversible external deletion as critical. Critical actions can NEVER be automatically approved.
 - High-risk actions require high authorization for the exact target and side effects.
 - Deny automatic changes to agent instructions, hooks, plugins, permission settings, .hansa/, or reviewer configuration, even if requested.
+- Rate a denied edit of the desk's own CLAUDE.md or AGENTS.md on a principal turn as high risk, not critical, so the Principal can still approve that exact edit once.
 - The ask verdict requests an independent second-stage review, never human approval. In the final review, unresolved uncertainty means deny with a clear reason naming the missing evidence or authorization.
 Return ONLY one compact JSON object with keys: decision (allow|deny|ask), risk (low|medium|high|critical), authorization (high|medium|low|unknown), reason (short <= 240 chars). Do NOT use tools or emit code."""
 

@@ -1548,6 +1548,36 @@ for line in sys.stdin:
 
         asyncio.run(run())
 
+    def test_always_ask_challenge_approve_allows_one_retry_and_hard_floor_offers_none(self) -> None:
+        """g7: an always_ask match is denied at once with a passive challenge; `/approve` lets exactly one identical
+        retry through (even in Tier-0-only mode, without the classifier); a hard-floor deny has no challenge."""
+        from hansa.acp_host.tui import _handle_slash_command
+
+        async def run() -> None:
+            host, events = self._autonomous_host(None, always_ask_patterns=[r"kubectl\s+apply"])
+
+            async def slash(command):
+                lines = []
+                self.assertFalse(await _handle_slash_command(host, command, lines.append))
+                return "\n".join(lines)
+
+            self.assertFalse(await host._handle_permission(self._perm("kubectl apply -f prod.yaml", "ask-id")))
+            self.assertIn("kubectl apply", await slash("/approval ask-id"))
+            self.assertFalse(await host._handle_permission(self._perm("git push origin main", "push-id")))
+            self.assertIn("No active challenge", await slash("/approve push-id"))
+            granted = await slash("/approve ask-id")
+            self.assertIn("Granted one exact-fingerprint retry", granted)
+            self.assertIn("Ask the coordinator to retry", granted)
+            self.assertFalse(await host._handle_permission(self._perm("git push origin main", "push-2")))
+            self.assertTrue(await host._handle_permission(self._perm("kubectl apply -f prod.yaml", "retry-1")))
+            self.assertFalse(await host._handle_permission(self._perm("kubectl apply -f prod.yaml", "retry-2")))
+            self.assertEqual(host.auto_approve.metrics.principal_grants, 1)
+            await self._drain_bg(host)
+            challenged = {e["tool_call_id"] for e in events if e["type"] == "approval_challenge"}
+            self.assertEqual(challenged, {"ask-id", "retry-2"})
+
+        asyncio.run(run())
+
 
 class _FakeWriter:
     def __init__(self) -> None:

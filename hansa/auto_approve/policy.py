@@ -31,8 +31,16 @@ that no LLM classifier may ever override:
   untrusted [hansa] turns never auto-approve releases or out-of-desk writes.
 - One narrow read-only carve-out: the coordinator may read its own active conversation's
   truncated tool output (`.../brain/<active id>/.system_generated/steps/<step>/output.txt`).
+- Two read/edit carve-outs aligned with Claude Code's coordinator permissions (hansa/cli.py::permissions):
+  the coordinator may read (read_file / view_file) exactly the desk root's own regular settings.json, and on a
+  Principal turn its edit of the desk root's own CLAUDE.md / AGENTS.md goes to Tier-2 review (never cached)
+  instead of the hard floor; on any other turn that edit stays hard-denied.
 - Fully autonomous: Tier 0 never escalates to an interactive manual-approval prompt. Every
-  verdict is `auto_approve`, `deny` (fail-closed, with actionable guidance), or `review`.
+  verdict is `auto_approve`, `deny` (fail-closed, with actionable guidance), or `review`. A deny is
+  either the hard floor (never overridable, no challenge) or challengeable (an explicit `always_ask_patterns`
+  match): the service then registers a DenialChallenge the Principal may lift for one exact retry.
+- Shell parsing is quote-aware: newlines, `$` and backticks count as plain text only inside single quotes, so a
+  multi-line single-quoted task text of a prose-taking hansa command is one prose word.
 """
 from __future__ import annotations
 
@@ -201,6 +209,11 @@ class Tier0Verdict:
     decision: str  # "auto_approve" | "deny" | "review" (never "force_ask": Hansa mode is autonomous)
     reason: str
     source: str = "policy"  # "policy" | "config"
+    # A "deny" that the Principal may lift for one exact retry (`/approve`): the service registers a
+    # DenialChallenge for it. False (every other deny) is the un-overridable Tier-0 hard floor.
+    challengeable: bool = False
+    # A "review" whose Tier-2 approval is never kept in the Tier-1 cache (a desk instruction-file edit).
+    cacheable: bool = True
 
 
 # ---------------------------------------------------------------------------------------------- argument parsing
@@ -367,9 +380,60 @@ def _is_operator(word: str) -> bool:
     return bool(word) and all(c in "();<>|&" for c in word)
 
 
+_WORD_BREAK = frozenset(" \t;&|()<>")
+
+
+def _quotes_plain(command: str) -> bool:
+    """Whether a command keeps every `$`, backtick, newline and carriage return strictly inside single quotes.
+
+    A POSIX shell takes everything between single quotes literally (newlines, `$`, backticks): only there are such
+    characters accepted. Unquoted or double-quoted they expand or end the command, so the command is not plain.
+    A NUL byte is never accepted, an unclosed quote is not plain, and an unquoted `#` that starts a word is not
+    plain when the command holds a line break (the shell would end that comment at the break and read what follows
+    as a new command, while a single quote inside the comment would look like quoting here)."""
+    if not command or "\x00" in command:
+        return False
+    multiline = "\n" in command or "\r" in command
+    quote = ""
+    prev = ""
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+        elif quote == '"':
+            if c in "$`\n\r":
+                return False
+            if c == "\\" and i + 1 < n:
+                if command[i + 1] in "$`\n\r":
+                    return False
+                i += 1
+            elif c == '"':
+                quote = ""
+        else:
+            if c in "$`\n\r":
+                return False
+            if c == "\\":
+                if i + 1 >= n or command[i + 1] in "$`\n\r":
+                    return False
+                i += 1
+            elif c in "'\"":
+                quote = c
+            elif c == "#" and multiline and (not prev or prev in _WORD_BREAK):
+                return False
+        prev = command[i]
+        i += 1
+    return not quote
+
+
 def _plain_words(command: str) -> list[str] | None:
-    """Words of one plain command: None when it expands, chains, pipes, redirects or cannot be parsed."""
-    if not command or any(c in command for c in "$`\n\r\x00"):
+    """Words of one plain command: None when it expands, chains, pipes, redirects or cannot be parsed.
+
+    Quote-aware: newlines, `$` and backticks are accepted only inside single quotes (literal there, so a
+    multi-line single-quoted task text is one word); anywhere else, or a NUL byte or an unbalanced quote,
+    makes the command not plain (`_quotes_plain`)."""
+    if not _quotes_plain(command):
         return None
     words = _shell_words(command)
     if not words or any(_is_operator(w) for w in words):
@@ -943,6 +1007,80 @@ def _command_cwd(raw: str, cwd: Path, homes: list[Path]) -> Path:
     return Path(os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)))
 
 
+# The coordinator's read-only view of the desk's own settings.json (as Claude Code's coordinator has: hansa/cli.py
+# `permissions` denies only Edit on it); writes stay on the hard floor.
+DESK_SETTINGS_READ_TOOLS = frozenset({"read_file", "view_file"})
+DESK_SETTINGS_FILE = "settings.json"
+# The desk's own instruction files the Principal may have the coordinator edit (Tier-2 review, then /approve).
+DESK_INSTRUCTION_FILES = frozenset({"CLAUDE.md", "AGENTS.md"})
+
+
+def _desk_top_file(raw: str, cwd: Path, desk_root: Path | None, names: frozenset[str], *, must_exist: bool) -> bool:
+    """Whether `raw` names exactly one of `names` directly in the desk root: the exact file name (case as written),
+    no `..` or `~`, not a symlink, its folder resolving to the desk root, and (when present) a regular file with one
+    link. A desk root whose own path holds a protected name never qualifies."""
+    if desk_root is None or not isinstance(raw, str) or not raw or "\x00" in raw or raw.startswith("~"):
+        return False
+    if any(seg == ".." for seg in re.split(r"[/\\]+", raw)):
+        return False
+    root = os.path.normpath(str(desk_root))
+    if PROTECTED_PATH_RE.search(root) or PROTECTED_PATH_RE.search(_real(root)):
+        return False
+    full = os.path.normpath(raw if os.path.isabs(raw) else os.path.join(str(cwd), raw))
+    if os.path.basename(full) not in names or _real(os.path.dirname(full)) != _real(root):
+        return False
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
+        return not must_exist
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+
+
+def _roots_clear(raw: str, cwd: Path, nr: list[Path], hard: list[tuple[str, str]]) -> bool:
+    """Whether a path stays clear of every no-read root and home credential folder (names not checked)."""
+    return not _is_protected_path(raw, cwd, nr, hard_roots=hard, check_names=False)
+
+
+def desk_instruction_edit(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    cwd: Path,
+    desk_root: Path | None,
+    authorized_repos: list[Path] | None = None,
+    no_read_roots: list[Path] | None = None,
+    agy_home: Path | str | None = None,
+) -> bool:
+    """Whether a file-editing call targets only the desk's own CLAUDE.md / AGENTS.md (directly in the desk root),
+    with every path argument recognizable, outside the lane repositories and clear of no-read and credential roots.
+
+    Such an edit is still hard-denied on any non-Principal turn; on a Principal turn it goes to Tier-2 review
+    (never cached) instead of the hard floor, and a soft denial there can be lifted once with `/approve`."""
+    if (tool_name or "").lower() not in WRITE_EDIT_TOOLS or desk_root is None:
+        return False
+    targets, unclear = _path_args(tool_name, args, include_cwd=False)
+    if unclear or not targets:
+        return False
+    nr = no_read_roots or []
+    hard = _hard_roots(nr, _homes(agy_home))
+    for raw in targets:
+        if not _desk_top_file(raw, cwd, desk_root, DESK_INSTRUCTION_FILES, must_exist=False):
+            return False
+        full = raw if os.path.isabs(raw) else os.path.join(str(cwd), raw)
+        if any(_is_under(Path(full), r) for r in authorized_repos or []) or not _roots_clear(full, cwd, nr, hard):
+            return False
+    # a tool's own working-folder argument must be clear of the whole protected floor
+    all_paths = _path_args(tool_name, args, include_cwd=True)[0]
+    for raw in all_paths:
+        if raw in targets:
+            continue
+        if _is_protected_path(raw, cwd, nr, hard_roots=hard):
+            return False
+    return True
+
+
 def _under_notes(raw: str, cwd: Path, desk_root: Path | None) -> bool:
     if desk_root is None:
         return False
@@ -959,12 +1097,15 @@ def protected_action(
     desk_root: Path | None = None,
     authorized_repos: list[Path] | None = None,
     agy_home: Path | str | None = None,
+    allow_desk_settings_read: bool = False,
 ) -> str:
     """Port of AutoKimi's protectedAction(): return refusal reason or '' if clear.
 
     Blocks writes/edits to hardlinks (nlink != 1), symlinks resolving into protected files,
     self-modification of agent/hook/reviewer configs, and access to secrets / no_read paths /
     home credential folders (also through a reading shell command's path arguments).
+    `allow_desk_settings_read` (the coordinator's read_file / view_file) lets exactly the desk root's own
+    regular `settings.json` be read; every other settings file, and any write to it, stays protected.
     """
     nr = no_read_roots or []
     low = (tool_name or "").lower()
@@ -972,8 +1113,14 @@ def protected_action(
     paths = _extract_paths_from_args(tool_name, args)
     homes = _homes(agy_home)
     hard = _hard_roots(nr, homes)
+    settings_read = allow_desk_settings_read and low in DESK_SETTINGS_READ_TOOLS and desk_root is not None
+    desk_settings = frozenset({DESK_SETTINGS_FILE})
 
     for raw in paths:
+        if settings_read and _desk_top_file(raw, cwd, desk_root, desk_settings, must_exist=True):
+            full = raw if os.path.isabs(raw) else os.path.join(str(cwd), raw)
+            if _roots_clear(full, cwd, nr, hard):
+                continue
         why = _is_protected_path(raw, cwd, nr, hard_roots=hard)
         if why:
             return f"cannot access {why}"
@@ -1336,7 +1483,9 @@ def evaluate_tier0(
     Every reason is sanitized (secret-looking values redacted, control characters removed, length capped) so a
     Tier-0 verdict never carries raw argument contents to the model, the audit log or a status view."""
     v = _evaluate_tier0(tool_name, args if isinstance(args, dict) else {}, **kwargs)
-    return Tier0Verdict(v.decision, sanitize_tier0_reason(v.reason), v.source)
+    return Tier0Verdict(v.decision, sanitize_tier0_reason(v.reason), v.source,
+                        challengeable=v.challengeable and v.decision == "deny",
+                        cacheable=v.cacheable)
 
 
 def _evaluate_tier0(
@@ -1358,10 +1507,11 @@ def _evaluate_tier0(
 
     Returns Tier0Verdict with decision in:
     - "auto_approve": safe by deterministic rule, skip LLM classifier and human prompt
-    - "deny": hard blocked immediately with feedback to the model
-    No verdict ever asks a human interactively: explicit `always_ask_patterns` and trust-boundary
-    escalations resolve to a fail-closed "deny" with guidance on what to do instead.
-    - "review": forward to Tier 1 cache / Tier 2 LLM classifier
+    - "deny": blocked immediately with feedback to the model. With `challengeable` False it is the hard floor
+      (never overridable, no DenialChallenge); an explicit `always_ask_patterns` match is a challengeable
+      deny (non-blocking: the service registers a DenialChallenge the Principal may lift once with `/approve`).
+    No verdict ever asks a human interactively.
+    - "review": forward to Tier 1 cache / Tier 2 LLM classifier (`cacheable` False: never kept in Tier 1)
 
     `agy_home` is the coordinator's Antigravity HOME and `active_conversation_id` the coordinator's
     active conversation (from the runtime, never from the model): together they open the read-only
@@ -1399,16 +1549,24 @@ def _evaluate_tier0(
     ):
         return Tier0Verdict("auto_approve", "Read of the active conversation's own truncated tool output.")
 
-    # 3. Protected action / self-modification / secrets hard floor (never overridden)
-    prot_why = protected_action(
-        tool_name, args, cwd=cwd, no_read_roots=nr, desk_root=desk_root,
-        authorized_repos=authorized_repos, agy_home=agy_home,
+    # 3. Protected action / self-modification / secrets hard floor (never overridden). Two coordinator carve-outs,
+    # aligned with Claude Code's coordinator permissions (hansa/cli.py::permissions): reading the desk's own
+    # settings.json, and (Principal turns only) editing the desk's own CLAUDE.md / AGENTS.md through Tier-2 review.
+    instruction_edit = norm_role == "coordinator" and not is_untrusted and desk_instruction_edit(
+        tool_name, args, cwd=cwd, desk_root=desk_root, authorized_repos=authorized_repos,
+        no_read_roots=nr, agy_home=agy_home,
     )
-    if prot_why:
-        return Tier0Verdict(
-            "deny",
-            f"Protected action blocked: {prot_why}. Automatic changes or access to protected configs/secrets are forbidden.",
+    if not instruction_edit:
+        prot_why = protected_action(
+            tool_name, args, cwd=cwd, no_read_roots=nr, desk_root=desk_root,
+            authorized_repos=authorized_repos, agy_home=agy_home,
+            allow_desk_settings_read=norm_role == "coordinator",
         )
+        if prot_why:
+            return Tier0Verdict(
+                "deny",
+                f"Protected action blocked: {prot_why}. Automatic changes or access to protected configs/secrets are forbidden.",
+            )
 
     allowed_roots = [desk_root, *authorized_repos]
 
@@ -1459,23 +1617,14 @@ def _evaluate_tier0(
             f"hansa: {norm_role} helper is strictly read-only; tool `{tool_name}` is not permitted.",
         )
 
-    # 5. User explicit always_ask patterns (AutoKimi: never auto-approved)
-    ask_pat = _matches_always_ask(tool_name, args, always_ask_patterns or [])
-    if ask_pat:
-        return Tier0Verdict(
-            "deny",
-            f"Explicit always_ask policy matched ({ask_pat}), so this action is never run automatically. "
-            "Do not retry it through another tool or script; record what you need with `hansa ask` "
-            "so the Principal can do or approve it, and continue other safe work.",
-            source="config",
-        )
-
-    # 6. Hansa architectural guard: coordinator & operator never edit lane repos directly (workers do; operator.md:14)
+    # 5. Hansa architectural guard: coordinator & operator never edit lane repos or the desk's lane worktrees
+    # (desk/worktrees/<lane>/) directly; workers do (operator.md:14)
     if norm_role in ("coordinator", "operator") and low in WRITE_EDIT_TOOLS:
         paths = _path_args(tool_name, args)[0]
+        lane_trees = [*authorized_repos, Path(desk_root) / "worktrees"]
         for raw in paths:
             p = (cwd / raw) if not os.path.isabs(raw) else Path(raw)
-            for repo in authorized_repos:
+            for repo in lane_trees:
                 if _is_under(p, repo):
                     return Tier0Verdict(
                         "deny",
@@ -1483,10 +1632,25 @@ def _evaluate_tier0(
                         "Dispatch a worker task via `hansa add` instead.",
                     )
 
-    # 7. Untrusted [hansa] turn boundary: never run a release from an automated turn
+    # 6. Untrusted [hansa] turn boundary: never run a release from an automated turn
     if is_untrusted and low in COMMAND_TOOLS:
         if any(_untrusted_release(c) for c in _extract_commands(args)):
             return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
+
+    # 7. User explicit always_ask patterns: never auto-approved by Tier 0, 1 or 2. Checked only after every hard
+    # deny above, so a challenge is never offered for an action the hard floor refuses; the deny is challengeable:
+    # the service registers a DenialChallenge and the Principal may allow one exact retry with `/approve`.
+    ask_pat = _matches_always_ask(tool_name, args, always_ask_patterns or [])
+    if ask_pat:
+        return Tier0Verdict(
+            "deny",
+            f"Explicit always_ask policy matched ({ask_pat}), so this action is never run automatically. "
+            "Do not retry it through another tool or script. The Principal may inspect it with `/approval` and "
+            "allow one identical retry with `/approve`; otherwise record what you need with `hansa ask` and "
+            "continue other safe work.",
+            source="config",
+            challengeable=True,
+        )
 
     # 8. Tier 0 safe read-only fast-path inside desk + authorized repos ($0)
     if low in READ_ONLY_TOOLS:
@@ -1502,6 +1666,13 @@ def _evaluate_tier0(
         paths, unclear = _path_args(tool_name, args)
         if unclear or not paths:
             return Tier0Verdict("review", "File tool without a recognizable path argument requires review.")
+        if instruction_edit:
+            return Tier0Verdict(
+                "review",
+                "Edit of the desk's own instruction file (CLAUDE.md / AGENTS.md) on a Principal turn requires "
+                "classifier review; if it is denied, the Principal may allow one identical retry with `/approve`.",
+                cacheable=False,
+            )
         notes_dir = desk_root / "notes"
         if norm_role == "coordinator" and paths and all(_is_under((cwd / p) if not os.path.isabs(p) else Path(p), notes_dir) for p in paths):
             return Tier0Verdict("auto_approve", "Routine coordinator edit inside desk notes/.")

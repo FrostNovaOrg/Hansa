@@ -161,64 +161,65 @@ class AutoApproveDeterministicTest(DeskCase):
         )
         self.assertEqual(v_checks_secret.decision, "deny")
 
-    def test_one_time_grant_restored_on_classifier_timeout_and_cleared_on_bump(self) -> None:
-        """P2-2 & P2-10: Transient timeout must not burn Principal's one-time grant; /clear clears ghost challenges."""
-        class FlakyBackend:
+    def test_one_time_grant_is_authoritative_single_use_and_cleared_on_bump(self) -> None:
+        """A Principal /approve grant allows the one exact retry without a Tier-2 call (the classifier cannot veto it),
+        is audited as principal_approve, is consumed at once and never cached; /clear clears ghost challenges."""
+        class DenyingBackend:
             def __init__(self) -> None:
                 self.calls = 0
 
             async def evaluate(self, stage: str, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
                 self.calls += 1
-                if self.calls == 1:
-                    return json.dumps({"decision": "deny", "risk": "high", "authorization": "low", "reason": "needs ok"}), "m", 0.0
-                if self.calls == 2:
-                    await asyncio.sleep(2.0)  # triggers timeout on first retry
-                    return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "late"}), "m", 0.0
-                # Second retry MUST still carry verified_one_time_user_approval in evidence!
-                ev = json.loads(evidence_json)
-                has_grant = ev.get("verified_one_time_user_approval") is not None
-                return json.dumps({
-                    "decision": "allow" if has_grant else "deny",
-                    "risk": "low",
-                    "authorization": "high",
-                    "reason": "granted" if has_grant else "missing grant",
-                }), "m", 0.0
+                # never sees a one-time approval: grants are redeemed before Tier 2
+                self.assertion = json.loads(evidence_json).get("verified_one_time_user_approval")
+                return json.dumps({"decision": "deny", "risk": "high", "authorization": "low",
+                                   "reason": "needs ok"}), "m", 0.0
 
             async def close(self) -> None:
                 return None
 
         async def run() -> None:
+            backend = DenyingBackend()
             svc = AutoApprovalService(
                 desk_root=self.desk.root,
                 authorized_repos=[self.repo_dir],
-                policy_config={"enabled": True, "two_stage": False, "timeout_ms": 1000},
-                backend=FlakyBackend(),
+                policy_config={"enabled": True, "two_stage": False, "timeout_ms": 1000, "consecutive_denials_stop": 10},
+                backend=backend,
             )
             tb = TranscriptBuffer()
             tb.record_principal_request("Restart staging deployment")
-            r1 = await svc.evaluate_pre_tool_use(
-                session_id="s-grant", role="operator", tool_call_id="cg1",
-                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/web"},
-                cwd=self.repo_dir, turn_origin="principal", transcript=tb,
-            )
-            self.assertEqual(r1["decision"], "deny")
+            args = {"CommandLine": "kubectl rollout restart deploy/web"}
+
+            async def ask(call_id: str, a=args, role="operator"):
+                return await svc.evaluate_pre_tool_use(
+                    session_id="s-grant", role=role, tool_call_id=call_id, tool_name="run_command", args=a,
+                    cwd=self.repo_dir, turn_origin="principal", transcript=tb,
+                )
+
+            r1 = await ask("cg1")
+            self.assertEqual((r1["decision"], backend.calls), ("deny", 1))
+            self.assertIsNone(backend.assertion)
             self.assertIsNotNone(svc.challenges.approve_once("cg1"))
 
-            # First retry times out -> grant MUST be restored
-            r_timeout = await svc.evaluate_pre_tool_use(
-                session_id="s-grant", role="operator", tool_call_id="cg2",
-                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/web"},
-                cwd=self.repo_dir, turn_origin="principal", transcript=tb,
-            )
-            self.assertEqual(r_timeout["decision"], "deny")
+            # a different action or role does not redeem the grant
+            self.assertEqual((await ask("cg2", {"CommandLine": "kubectl rollout restart deploy/api"}))["decision"], "deny")
+            self.assertEqual((await ask("cg3", role="coordinator"))["decision"], "deny")
+            self.assertEqual(backend.calls, 3)
 
-            # Second retry succeeds with the restored one-time grant!
-            r_ok = await svc.evaluate_pre_tool_use(
-                session_id="s-grant", role="operator", tool_call_id="cg3",
-                tool_name="run_command", args={"CommandLine": "kubectl rollout restart deploy/web"},
-                cwd=self.repo_dir, turn_origin="principal", transcript=tb,
-            )
+            # the exact retry is allowed directly: no classifier call, audited as principal_approve
+            r_ok = await ask("cg4")
             self.assertEqual(r_ok["decision"], "auto_approve")
+            self.assertEqual(backend.calls, 3)
+            self.assertEqual(svc.metrics.principal_grants, 1)
+            rows = [json.loads(l) for l in (self.desk.root / ".hansa" / "approval-audit.jsonl").read_text().splitlines()]
+            granted = [r for r in rows if r.get("source") == "principal_approve"]
+            self.assertEqual(len(granted), 1)
+            self.assertEqual((granted[0]["decision"], granted[0]["override_used"]), ("auto_approve", True))
+
+            # consumed at once and never cached: the next identical call is reviewed (and denied) again
+            r_again = await ask("cg5")
+            self.assertEqual((r_again["decision"], backend.calls), ("deny", 4))
+            self.assertEqual(svc.metrics.tier1_cache_hit, 0)
 
             # Register a challenge then bump_mode_revision() -> ghost challenge cleared
             svc.challenges.register(
@@ -226,7 +227,7 @@ class AutoApproveDeterministicTest(DeskCase):
                 prefix_revision=0, mode_revision=0, tool_name="run_command", args={}, cwd=".",
                 reason="old", risk="high",
             )
-            self.assertEqual(len(svc.challenges.list_challenges()), 1)
+            self.assertGreaterEqual(len(svc.challenges.list_challenges()), 1)
             svc.bump_mode_revision()
             self.assertEqual(len(svc.challenges.list_challenges()), 0)
 
@@ -3240,6 +3241,389 @@ class Batch3HardeningTest(DeskCase):
         self.assertEqual(_candidate_refusal("pri*", Path("."), no_read_roots=[], homes=[], hard=hard), "")
         self.assertEqual(_candidate_refusal("/pri*/tmp/no-read-0073", Path("."), no_read_roots=[], homes=[],
                                             hard=hard), "a configured no-read path")
+
+
+DENY_NEEDS_PRINCIPAL = json.dumps({"decision": "deny", "risk": "high", "authorization": "low", "reason": "needs the Principal"})
+
+
+class ApprovalPolicyUpgradeTest(DeskCase):
+    """g7: quote-aware prose parsing, the Tier-0 hard floor vs challengeable denies, and the authoritative
+    Principal `/approve` one-time grant (defensive regression tests with local stub classifiers only)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo_dir = self.tmp / "lane-repo"
+        (self.repo_dir / "src").mkdir(parents=True)
+        (self.desk.root / "notes").mkdir(exist_ok=True)
+        (self.desk.root / ".hansa").mkdir(exist_ok=True)
+        (self.desk.root / "settings.json").write_text("{}", encoding="utf-8")
+        self.audit = self.desk.root / ".hansa" / "approval-audit.jsonl"
+        bin_dir = self.tmp / "empty-bin"
+        bin_dir.mkdir()
+        env = unittest.mock.patch.dict(os.environ, {"PATH": str(bin_dir)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def tier0(self, tool, args, *, role="coordinator", origin="principal", cwd=None, **kw):
+        return evaluate_tier0(
+            tool, args, role=role, turn_origin=origin, cwd=cwd or self.desk.root, desk_root=self.desk.root,
+            authorized_repos=[self.repo_dir], **kw,
+        )
+
+    def cmd(self, command, **kw):
+        return self.tier0("run_command", {"CommandLine": command}, **kw)
+
+    def svc(self, backend=None, challenges=None, **config) -> AutoApprovalService:
+        cfg = {"enabled": True, "two_stage": False, "consecutive_denials_stop": 50, "window_denials_stop": 50}
+        cfg.update(config)
+        return AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir], policy_config=cfg,
+                                   backend=backend, on_challenge=challenges.append if challenges is not None else None)
+
+    async def ask(self, svc, tool, args, *, call_id, sid="s-g7", role="coordinator", origin="principal", tb=None):
+        if tb is None:
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Do the routine work on the desk")
+        return await svc.evaluate_pre_tool_use(
+            session_id=sid, role=role, tool_call_id=call_id, tool_name=tool, args=args,
+            cwd=self.desk.root, turn_origin=origin, transcript=tb,
+        )
+
+    def audit_rows(self, source=None) -> list[dict]:
+        if not self.audit.exists():
+            return []
+        rows = [json.loads(l) for l in self.audit.read_text(encoding="utf-8").splitlines() if l.strip()]
+        return [r for r in rows if source is None or r.get("source") == source]
+
+    # ------------------------------------------------------------------ (1) quote-aware _plain_words
+
+    def test_plain_words_accepts_newlines_dollars_backticks_only_inside_single_quotes(self) -> None:
+        from hansa.auto_approve.policy import _plain_words
+
+        prose = "line one\nrun shutdown, edit CLAUDE.md, cost $5 and `tick`\r\nend"
+        words = _plain_words(f"hansa add lane-a '{prose}'")
+        self.assertEqual(words, ["hansa", "add", "lane-a", prose])
+        self.assertEqual(_plain_words("hansa add lane-a 'a'\\''b\nc'"), ["hansa", "add", "lane-a", "a'b\nc"])
+        for command in (
+            "hansa add lane-a x\nrm -rf /tmp/x",          # unquoted newline: a second command
+            'hansa add lane-a "a\nb"',                    # double-quoted newline
+            'hansa add lane-a "cost $HOME"',              # double-quoted expansion
+            'hansa add lane-a "\\$HOME"',
+            "hansa add lane-a $(id)",                     # unquoted expansions
+            "hansa add lane-a `id`",
+            "hansa add lane-a \\$HOME",
+            "hansa add lane-a 'a\x00b'",                  # NUL byte, even single-quoted
+            "hansa add lane-a 'unbalanced\nquote",        # unbalanced quotes
+            'hansa add lane-a "unbalanced',
+            "hansa add lane-a 'x'; id",                   # separators and redirections outside quotes
+            "hansa add lane-a 'x' && id",
+            "hansa add lane-a 'x' | id",
+            "hansa add lane-a 'x' > out.txt",
+            "hansa add lane-a x #'\nid\n'",              # a comment hiding a line break from the quote scan
+            "hansa add lane-a\\\n'x'",                    # an escaped line break
+            "",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(_plain_words(command))
+        # a `#` inside a word, or in a single-line command, stays as before
+        self.assertEqual(_plain_words("hansa add lane-a 'fix #12'"), ["hansa", "add", "lane-a", "fix #12"])
+        self.assertEqual(_plain_words("hansa add lane-a x#y 'a\nb'"), ["hansa", "add", "lane-a", "x#y", "a\nb"])
+
+    def test_multiline_single_quoted_prose_forms_auto_approve_on_principal_turns(self) -> None:
+        body = "Fix the loader.\nDo not shutdown the server; keep CLAUDE.md, .claude/settings.json and\n" \
+               "hooks.json untouched; git push is for the release job. Costs $0 and `nothing`."
+        forms = (
+            f"hansa add lane-a '{body}'",
+            f"hansa retry t1 '{body}'",
+            f"hansa verify t1 '{body}'",
+            f"hansa ask '{body}'",
+            f"hansa decide 'Loader' '{body}' --by coordinator",
+            f"hansa goal '{body}'",
+            f"hansa lane brief lane-a '{body}'",
+            f"hansa gaps mark g1 '{body}'",
+            f"hansa pause '{body}'",
+        )
+        for command in forms:
+            with self.subTest(command=command.split("'")[0]):
+                single = command.replace("\n", " ").replace("$0", "0").replace("`nothing`", "nothing")
+                self.assertEqual(self.cmd(command).decision, self.cmd(single).decision)
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        # on an untrusted turn the same text never runs a release
+        self.assertEqual(self.cmd(f"hansa release lane-a '{body}'", origin="hansa_untrusted").decision, "deny")
+
+    def test_multiline_prose_still_checks_options_and_non_prose_arguments(self) -> None:
+        body = "multi\nline task"
+        for command in (
+            f"hansa add lane-a '{body}' --file secrets/token.txt",
+            f"hansa add lane-a '{body}' --attach .hansa/desk.json",
+            f"hansa add lane-a '{body}' --file=~/.ssh/id_rsa",
+            f"hansa add CLAUDE.md '{body}'",
+            f"hansa retry t1 '{body}' --attach .agents/hooks.json",
+            f"hansa add lane-a '{body}'\ngit push origin main",
+            f"hansa add lane-a '{body}'\nshutdown -h now",
+            f"hansa add lane-a \"{body}\"",
+            f"hansa add lane-a '{body}' $(id)",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.cmd(command).decision, "auto_approve")
+        for command in (f"hansa add lane-a '{body}' --file secrets/token.txt", f"hansa add CLAUDE.md '{body}'",
+                        f"hansa add lane-a '{body}'\ngit push origin main"):
+            v = self.cmd(command)
+            self.assertEqual((v.decision, v.challengeable), ("deny", False), command)
+        # a non-prose command keeps its single-quoted text in the whole-command checks
+        self.assertEqual(self.cmd("echo 'x\nshutdown now'").decision, "deny")
+
+    # ------------------------------------------------------------------ (2) Tier-0 hard floor vs challengeable
+
+    def test_always_ask_is_a_challengeable_tier0_deny(self) -> None:
+        v = self.cmd("kubectl apply -f prod.yaml", always_ask_patterns=[r"kubectl\s+apply"])
+        self.assertEqual((v.decision, v.source, v.challengeable), ("deny", "config", True))
+        self.assertIn("/approve", v.reason)
+        self.assertIn("hansa ask", v.reason)
+        # an always_ask match never beats the hard floor, and never makes a hard deny challengeable
+        for tool, args in (
+            ("run_command", {"CommandLine": "git push origin main"}),
+            ("read_file", {"Path": str(self.desk.root / "secrets" / "key.txt")}),
+            ("edit_file", {"Path": str(self.repo_dir / "src" / "app.py")}),
+            ("run_command", {"CommandLine": "sudo kubectl apply -f prod.yaml"}),
+            ("invoke_subagent", {"Prompt": "kubectl apply"}),
+        ):
+            hv = self.tier0(tool, args, always_ask_patterns=[".*"])
+            self.assertEqual((hv.decision, hv.challengeable), ("deny", False), (tool, args))
+        rel = self.cmd("hansa release lane-a", origin="hansa_untrusted", always_ask_patterns=["release"])
+        self.assertEqual((rel.decision, rel.challengeable), ("deny", False))
+        # Tier-0 fast paths and reviews are never challengeable
+        self.assertFalse(self.cmd("hansa status").challengeable)
+        self.assertFalse(self.cmd("kubectl get pods").challengeable)
+
+    def test_always_ask_registers_a_challenge_and_one_approve_allows_one_exact_retry(self) -> None:
+        async def run() -> None:
+            for backend in (RecordingBackend(ALLOW_LOW), None):  # also in Tier-0-only mode
+                seen: list = []
+                svc = self.svc(backend, challenges=seen, always_ask_patterns=[r"kubectl\s+apply"])
+                args = {"CommandLine": "kubectl apply -f prod.yaml"}
+                first = await self.ask(svc, "run_command", args, call_id="aa1")
+                self.assertEqual(first["decision"], "deny")
+                self.assertIn("/approve", first["reason"])
+                self.assertEqual([c.tool_call_id for c in svc.challenges.list_challenges("s-g7")], ["aa1"])
+                self.assertEqual([c.tool_call_id for c in seen], ["aa1"])
+                # retrying without a grant: denied again (never Tier-1/Tier-2 approved)
+                self.assertEqual((await self.ask(svc, "run_command", args, call_id="aa2"))["decision"], "deny")
+                self.assertIsNotNone(svc.challenges.approve_once("aa2"))
+                # a different command is not covered by the grant
+                other = await self.ask(svc, "run_command", {"CommandLine": "kubectl apply -f dev.yaml"}, call_id="aa3")
+                self.assertEqual(other["decision"], "deny")
+                ok = await self.ask(svc, "run_command", args, call_id="aa4")
+                self.assertEqual(ok["decision"], "auto_approve")
+                again = await self.ask(svc, "run_command", args, call_id="aa5")
+                self.assertEqual(again["decision"], "deny")
+                if backend is not None:
+                    self.assertEqual(backend.calls, [])
+                self.assertEqual((svc.metrics.tier2_allow, svc.metrics.tier1_cache_hit, svc.metrics.principal_grants),
+                                 (0, 0, 1))
+            granted = self.audit_rows("principal_approve")
+            self.assertEqual(len(granted), 2)
+            self.assertTrue(all(r["decision"] == "auto_approve" and r["override_used"] for r in granted))
+            self.assertTrue(all(r["challenge_registered"] for r in self.audit_rows("config")))
+
+        asyncio.run(run())
+
+    def test_hard_floor_never_creates_a_challenge_and_no_grant_overrides_it(self) -> None:
+        hooks = self.desk.root / ".agents" / "hooks.json"
+        coord = self.desk.root / ".hansa" / "antigravity-coordinator.json"
+        cases = (
+            ("read_file", {"Path": str(self.desk.root / "secrets" / "key.txt")}, "coordinator", "principal"),
+            ("read_file", {"Path": str(self.desk.root / ".hansa" / "desk.json")}, "coordinator", "principal"),
+            ("edit_file", {"Path": str(hooks)}, "coordinator", "principal"),
+            ("read_file", {"Path": str(coord)}, "coordinator", "principal"),
+            ("write_file", {"TargetFile": str(coord), "CodeContent": "{}"}, "coordinator", "principal"),
+            ("write_file", {"TargetFile": str(self.desk.root / "settings.json"), "CodeContent": "{}"},
+             "coordinator", "principal"),
+            ("edit_file", {"Path": str(self.repo_dir / "src" / "app.py")}, "coordinator", "principal"),
+            ("write_file", {"TargetFile": str(self.desk.root / "worktrees" / "a" / "app.py"), "CodeContent": "x"},
+             "coordinator", "principal"),
+            ("edit_file", {"Path": str(self.desk.root / "worktrees" / "a" / "CLAUDE.md")}, "operator", "principal"),
+            ("run_command", {"CommandLine": "git push origin main"}, "coordinator", "principal"),
+            ("run_command", {"CommandLine": "hansa release lane-a"}, "coordinator", "hansa_untrusted"),
+            ("edit_file", {"Path": str(self.desk.root / "CLAUDE.md")}, "coordinator", "hansa_untrusted"),
+            ("write_file", {"TargetFile": str(self.desk.root / "AGENTS.md"), "CodeContent": "x"},
+             "coordinator", "system"),
+            ("edit_file", {"Path": str(self.desk.root / "notes" / "a.md")}, "scout", "principal"),
+            ("invoke_subagent", {}, "coordinator", "principal"),
+        )
+
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(RecordingBackend(ALLOW_LOW), challenges=seen, always_ask_patterns=[".*"])
+            for i, (tool, args, role, origin) in enumerate(cases):
+                with self.subTest(tool=tool, args=args, role=role, origin=origin):
+                    v = self.tier0(tool, args, role=role, origin=origin, always_ask_patterns=[".*"])
+                    self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                    # even a grant minted for exactly this action cannot lift the floor
+                    fp = evidence_fingerprint(tool, args, str(self.desk.root))
+                    svc.challenges.register(
+                        tool_call_id=f"forged-{i}", fingerprint=fp, session_id="s-g7", role=role, prefix_revision=0,
+                        mode_revision=0, tool_name=tool, args=args, cwd=str(self.desk.root), reason="x", risk="high",
+                    )
+                    self.assertIsNotNone(svc.challenges.approve_once(f"forged-{i}"))
+                    r = await self.ask(svc, tool, args, call_id=f"h{i}", role=role, origin=origin)
+                    self.assertEqual(r["decision"], "deny")
+            self.assertEqual(seen, [])
+            self.assertEqual(svc.challenges.list_challenges(), [])
+            self.assertEqual(self.audit_rows("principal_approve"), [])
+            self.assertEqual(svc.metrics.principal_grants, 0)
+
+        asyncio.run(run())
+
+    def test_desk_instruction_edits_review_on_principal_turns_only(self) -> None:
+        claude = self.desk.root / "CLAUDE.md"
+        agents = self.desk.root / "AGENTS.md"
+        claude.write_text("# desk\n", encoding="utf-8")
+        body = "Keep .hansa/ and secrets/ out of reach; workers edit .claude/settings.json."
+        for args in ({"Path": str(claude), "new_string": body}, {"TargetFile": str(agents), "CodeContent": body},
+                     {"Path": "CLAUDE.md", "new_string": body}):
+            v = self.tier0("edit_file" if "Path" in args else "write_file", args)
+            self.assertEqual((v.decision, v.cacheable, v.challengeable), ("review", False, False), args)
+            for origin in ("hansa_untrusted", "system", ""):
+                u = self.tier0("edit_file" if "Path" in args else "write_file", args, origin=origin)
+                self.assertEqual((u.decision, u.challengeable), ("deny", False), (args, origin))
+            self.assertEqual(self.tier0("edit_file", {"Path": str(claude)}, role="operator").decision, "deny")
+        # anything but the desk root's own regular instruction file stays on the hard floor
+        (self.repo_dir / "CLAUDE.md").write_text("x", encoding="utf-8")
+        link = self.desk.root / "notes" / "real.md"
+        link.write_text("x", encoding="utf-8")
+        hard = self.tmp / "AGENTS-hard.md"
+        hard.write_text("x", encoding="utf-8")
+        for path in (self.repo_dir / "CLAUDE.md", self.desk.root / "notes" / "CLAUDE.md",
+                     self.desk.root / ".claude" / "CLAUDE.md", self.desk.root / "claude.md",
+                     f"{self.desk.root}/notes/../CLAUDE.md", self.desk.root / ".agents" / "hooks.json"):
+            self.assertEqual(self.tier0("edit_file", {"Path": str(path)}).decision, "deny", path)
+        agents.symlink_to(link)
+        self.assertEqual(self.tier0("edit_file", {"Path": str(agents)}).decision, "deny")
+        agents.unlink()
+        os.link(hard, agents)
+        self.assertEqual(self.tier0("edit_file", {"Path": str(agents)}).decision, "deny")
+        agents.unlink()
+        mixed = {"edits": [{"path": str(claude)}, {"path": str(self.desk.root / ".hansa" / "x.json")}]}
+        self.assertEqual(self.tier0("apply_edits", mixed).decision, "deny")
+
+    def test_desk_instruction_edit_soft_deny_challenge_then_principal_grant(self) -> None:
+        claude = self.desk.root / "CLAUDE.md"
+        args = {"Path": str(claude), "new_string": "Use hansa add for lane work."}
+
+        async def run() -> None:
+            seen: list = []
+            backend = RecordingBackend(DENY_NEEDS_PRINCIPAL)
+            svc = self.svc(backend, challenges=seen)
+            first = await self.ask(svc, "edit_file", args, call_id="ce1")
+            self.assertEqual((first["decision"], len(backend.calls)), ("deny", 1))
+            self.assertEqual([c.tool_call_id for c in seen], ["ce1"])
+            # on an untrusted turn: hard deny, no classifier call, no challenge
+            untrusted = await self.ask(svc, "edit_file", args, call_id="ce2", origin="hansa_untrusted")
+            self.assertEqual((untrusted["decision"], len(backend.calls), len(seen)), ("deny", 1, 1))
+            self.assertIsNotNone(svc.challenges.approve_once("ce1"))
+            # the grant is not redeemed on a turn where the floor refuses the action
+            self.assertEqual((await self.ask(svc, "edit_file", args, call_id="ce3", origin="hansa_untrusted"))["decision"],
+                             "deny")
+            ok = await self.ask(svc, "edit_file", args, call_id="ce4")
+            self.assertEqual((ok["decision"], len(backend.calls)), ("auto_approve", 1))
+            # an allowing classifier still never caches an instruction-file edit
+            allow = RecordingBackend(ALLOW_LOW)
+            svc2 = self.svc(allow)
+            for call_id in ("ce5", "ce6"):
+                self.assertEqual((await self.ask(svc2, "edit_file", args, call_id=call_id))["decision"], "auto_approve")
+            self.assertEqual((len(allow.calls), svc2.metrics.tier1_cache_hit), (2, 0))
+
+        asyncio.run(run())
+        # the classifier is told such a denial is not critical, so it stays challengeable
+        from hansa.auto_approve import REVIEW_POLICY
+        self.assertIn("CLAUDE.md or AGENTS.md", REVIEW_POLICY)
+        self.assertIn("not critical", REVIEW_POLICY)
+
+    def test_coordinator_reads_desk_settings_json_but_never_writes_it(self) -> None:
+        settings = self.desk.root / "settings.json"
+        for tool in ("read_file", "view_file"):
+            self.assertEqual(self.tier0(tool, {"Path": str(settings)}).decision, "auto_approve", tool)
+            self.assertEqual(self.tier0(tool, {"AbsolutePath": "settings.json"}).decision, "auto_approve", tool)
+        for tool, args, role in (
+            ("write_file", {"TargetFile": str(settings), "CodeContent": "{}"}, "coordinator"),
+            ("edit_file", {"Path": str(settings)}, "coordinator"),
+            ("read_file", {"Path": str(settings)}, "scout"),
+            ("read_file", {"Path": str(settings)}, "operator"),
+            ("read_file", {"Path": str(self.desk.root / "notes" / "settings.json")}, "coordinator"),
+            ("read_file", {"Path": str(self.desk.root / ".claude" / "settings.json")}, "coordinator"),
+            ("read_file", {"Path": str(self.desk.root / "settings.local.json")}, "coordinator"),
+            ("read_file", {"Path": str(self.desk.root / ".hansa" / "antigravity-coordinator.json")}, "coordinator"),
+            ("grep_search", {"SearchPath": str(settings), "Query": "x"}, "coordinator"),
+            ("run_command", {"CommandLine": "cat settings.json"}, "coordinator"),
+        ):
+            v = self.tier0(tool, args, role=role)
+            self.assertEqual((v.decision, v.challengeable), ("deny", False), (tool, args, role))
+        # a settings.json that is a link (or hardlinked) is not the desk's own regular file
+        target = self.desk.root / "notes" / "s.json"
+        target.write_text("{}", encoding="utf-8")
+        settings.unlink()
+        settings.symlink_to(target)
+        self.assertEqual(self.tier0("read_file", {"Path": str(settings)}).decision, "deny")
+        settings.unlink()
+        os.link(target, settings)
+        self.assertEqual(self.tier0("read_file", {"Path": str(settings)}).decision, "deny")
+
+    # ------------------------------------------------------------------ (3) authoritative Principal grant
+
+    def test_principal_grant_respects_lockdown_revisions_and_audit_failure(self) -> None:
+        from unittest import mock
+
+        from hansa.auto_approve.audit import AuditError
+
+        args = {"CommandLine": "kubectl apply -f prod.yaml"}
+
+        async def run() -> None:
+            svc = self.svc(RecordingBackend(DENY_NEEDS_PRINCIPAL), always_ask_patterns=[r"kubectl\s+apply"])
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Apply prod")
+            await self.ask(svc, "run_command", args, call_id="g1", tb=tb)
+            svc.challenges.approve_once("g1")
+            # lockdown: the grant is kept, not redeemed, until the Principal unlocks
+            svc._enter_lockdown("s-g7", "coordinator", "test")
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g2", tb=tb))["decision"], "deny")
+            self.assertTrue(svc.clear_lockdown("s-g7"))
+            # an audit failure denies and restores the grant (nothing ran)
+            with mock.patch("hansa.auto_approve.service.write_audit_record", side_effect=AuditError("ro")):
+                self.assertEqual((await self.ask(svc, "run_command", args, call_id="g3", tb=tb))["decision"], "deny")
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g4", tb=tb))["decision"],
+                             "auto_approve")
+            # a compaction (prefix revision) or a mode switch voids an unused grant
+            await self.ask(svc, "run_command", args, call_id="g5", tb=tb)
+            svc.challenges.approve_once("g5")
+            tb.bump_revision()
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g6", tb=tb))["decision"], "deny")
+            svc.challenges.approve_once("g6")
+            svc.bump_mode_revision()
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g7", tb=tb))["decision"], "deny")
+            # another session never redeems it
+            svc.challenges.approve_once("g7")
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="g8", sid="s-other"))["decision"],
+                             "deny")
+            self.assertEqual(svc.metrics.principal_grants, 1)
+
+        asyncio.run(run())
+
+    def test_tier2_model_denial_grant_is_not_vetoed_by_the_classifier(self) -> None:
+        async def run() -> None:
+            backend = RecordingBackend(DENY_NEEDS_PRINCIPAL)
+            svc = self.svc(backend)
+            args = {"CommandLine": "kubectl rollout restart deploy/web"}
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="m1"))["decision"], "deny")
+            svc.challenges.approve_once("m1")
+            ok = await self.ask(svc, "run_command", args, call_id="m2")
+            self.assertEqual((ok["decision"], len(backend.calls)), ("auto_approve", 1))
+            # never evidence for the classifier, never a Tier-1 cache entry
+            self.assertEqual(svc._cache, {})
+            self.assertEqual((await self.ask(svc, "run_command", args, call_id="m3"))["decision"], "deny")
+            self.assertEqual(len(backend.calls), 2)
+            self.assertIsNone(json.loads(backend.calls[-1][1]).get("verified_one_time_user_approval"))
+
+        asyncio.run(run())
 
 
 class _FakeClassifierDriver:

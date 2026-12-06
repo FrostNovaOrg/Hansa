@@ -33,6 +33,15 @@ Guarantees:
   the resolved program files' (realpath, inode, mtime_ns, size) (`tier1_cache_state`).
 - A circuit-breaker trip is recorded in the one audit record of the decision that tripped it
   (`circuit_breaker_tripped`), never as a second record.
+- Tier-0 hard floor vs challengeable denies: a Tier-0 hard deny (protected paths, secrets, .hansa/, hooks,
+  settings writes, lane-repo edits, publish/push, native subagents, read-only helper limits, untrusted release or
+  memory_save, destructive commands) never creates a DenialChallenge and no grant can lift it. A challengeable
+  Tier-0 deny (an explicit `always_ask_patterns` match) is denied at once AND registers a DenialChallenge; Tier 1
+  and Tier 2 never see it. A non-critical Tier-2 model denial registers a challenge too.
+- Authoritative Principal grant: after the Tier-0 floor passes and outside lockdown, a OneTimeGrant minted by
+  `/approve` and matching the exact fingerprint, session, role, prefix revision and mode revision is consumed and
+  allows that single retry directly (source "principal_approve", audited, never cached in Tier 1); the Tier-2
+  classifier is not asked and cannot veto it.
 """
 from __future__ import annotations
 
@@ -48,7 +57,7 @@ from typing import Any, Callable
 from ..acp_host.session_driver import TranscriptBuffer
 from .audit import AuditError, write_audit_record
 from .backends import ClassifierBackend, HTTPClassifierBackend
-from .challenges import ChallengeRegistry, DenialChallenge
+from .challenges import ChallengeRegistry, DenialChallenge, OneTimeGrant
 from .classifier import (
     ReviewVerdict,
     classify_approval,
@@ -128,6 +137,7 @@ class ApprovalMetrics:
     internal_errors: int = 0
     ledger_hits: int = 0
     audit_failures: int = 0
+    principal_grants: int = 0
     alerts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -147,6 +157,7 @@ class ApprovalMetrics:
             "internal_errors": self.internal_errors,
             "ledger_hits": self.ledger_hits,
             "audit_failures": self.audit_failures,
+            "principal_grants": self.principal_grants,
             "alerts": dict(self.alerts),
         }
 
@@ -385,22 +396,66 @@ class AutoApprovalService:
 
     def _audited_approval(
         self, ctx: dict[str, Any], result: dict[str, str], *, tier: int, source: str, audit_reason: str | None = None,
+        **extra: Any,
     ) -> dict[str, str]:
         """Return an approval only once its audit record is written; otherwise a fail-closed deny.
 
         `audit_reason` replaces the reason in the audit record when the returned one may hold model free text."""
         reason = result.get("reason", "") if audit_reason is None else audit_reason
-        if self._audit_decision(ctx, tier=tier, decision="auto_approve", source=source, reason=reason):
+        if self._audit_decision(ctx, tier=tier, decision="auto_approve", source=source, reason=reason, **extra):
             return result
         return {"decision": "deny", "reason": AUDIT_FAILURE_REASON}
 
     def _audited_denial(
         self, ctx: dict[str, Any], reason: str, *, tier: int, source: str, audit_reason: str | None = None,
+        **extra: Any,
     ) -> dict[str, str]:
         """Return a deny after writing its audit record (a deny stays a deny even if the write fails)."""
         self._audit_decision(ctx, tier=tier, decision="deny", source=source,
-                             reason=reason if audit_reason is None else audit_reason)
+                             reason=reason if audit_reason is None else audit_reason, **extra)
         return {"decision": "deny", "reason": reason}
+
+    # ------------------------------------------------------------------ Principal challenges and grants
+
+    def _register_tier0_challenge(
+        self, ctx: dict[str, Any], reason: str, *, tool_call_id: str, args: dict[str, Any], cwd: Path,
+        prefix_revision: int, mode_revision: int,
+    ) -> DenialChallenge:
+        """Register the DenialChallenge of a challengeable Tier-0 deny (non-blocking; shown passively)."""
+        ch = self.challenges.register(
+            tool_call_id=tool_call_id,
+            fingerprint=str(ctx.get("fingerprint", "")),
+            session_id=str(ctx.get("session_id", "")),
+            role=str(ctx.get("role", "")),
+            prefix_revision=prefix_revision,
+            mode_revision=mode_revision,
+            tool_name=str(ctx.get("tool", "")),
+            args=args,
+            cwd=str(cwd),
+            reason=reason,
+            risk="high",
+        )
+        _call_quietly(self.on_challenge, ch)
+        return ch
+
+    def _principal_grant_approval(self, ctx: dict[str, Any], grant: OneTimeGrant) -> dict[str, str]:
+        """Allow the one exact retry a Principal `/approve` grant names, authoritatively (no Tier-2 veto).
+
+        Reached only after the Tier-0 hard floor passed, outside lockdown, and with the grant matched on exact
+        fingerprint, session, role, prefix revision and mode revision. The grant is already consumed; the approval
+        is written to the audit log with source "principal_approve" and is never kept in the Tier-1 cache. If the
+        audit record cannot be written the action is denied and the grant restored (nothing ran)."""
+        reason = "The Principal approved this exact action once (/approve); allowed for this single retry."
+        result = self._audited_approval(
+            ctx, {"decision": "auto_approve", "reason": reason}, tier=2, source="principal_approve",
+            override_used=True, challenge=grant.challenge,
+        )
+        if result["decision"] != "auto_approve":
+            self.challenges.restore_grant(grant)
+            return result
+        self.metrics.principal_grants += 1
+        self.challenges.clear_fingerprint(grant.fingerprint, grant.session_id)
+        return result
 
     # ------------------------------------------------------------------ verdict ledger
 
@@ -721,7 +776,8 @@ class AutoApprovalService:
             agy_home=self.agy_home,
             active_conversation_id=active_conversation_id,
         )
-        if t0.decision != "review":
+        challengeable_deny = t0.decision == "deny" and bool(getattr(t0, "challengeable", False))
+        if t0.decision != "review" and not challengeable_deny:
             decision = t0.decision if t0.decision in FINAL_DECISIONS else "deny"
             if decision == "auto_approve":
                 result = self._audited_approval(ctx, {"decision": decision, "reason": t0.reason},
@@ -731,16 +787,42 @@ class AutoApprovalService:
                 else:
                     self.metrics.tier0_deny += 1
                 return result
+            # The Tier-0 hard floor: never overridable, never a DenialChallenge (a grant is not even looked at).
             self.metrics.tier0_deny += 1
             return self._audited_denial(ctx, t0.reason, tier=0, source=t0.source)
 
+        # From here the Tier-0 hard floor has passed: the action is a challengeable deny or needs review.
+        mode_rev = self._mode_revision
+
         # ---- Session lockdown after a circuit-breaker trip: deny every non-Tier-0 call at once ----
+        # (a Principal grant is not redeemed in lockdown; it stays for the identical retry after `/autoreview unlock`)
         if st.lockdown:
+            if challengeable_deny:
+                self._register_tier0_challenge(ctx, t0.reason, tool_call_id=tool_call_id, args=args, cwd=cwd,
+                                               prefix_revision=transcript.prefix_revision, mode_revision=mode_rev)
             self.metrics.lockdown_denials += 1
             return self._audited_denial(
                 ctx, f"{LOCKDOWN_GUIDANCE} (Lockdown cause: {st.lockdown_reason})", tier=2, source="lockdown",
                 audit_reason="Session is in lockdown after a circuit-breaker trip; action denied.",
             )
+
+        # ---- Authoritative one-time Principal grant (`/approve`): exact fingerprint, session, role, revisions ----
+        grant = self.challenges.consume_grant(
+            fingerprint=fp,
+            session_id=session_id,
+            role=role,
+            prefix_revision=transcript.prefix_revision,
+            mode_revision=mode_rev,
+        )
+        if grant is not None:
+            return self._principal_grant_approval(ctx, grant)
+
+        # ---- Challengeable Tier-0 deny (always_ask): deny now, register a challenge for one exact retry ----
+        if challengeable_deny:
+            self.metrics.tier0_deny += 1
+            self._register_tier0_challenge(ctx, t0.reason, tool_call_id=tool_call_id, args=args, cwd=cwd,
+                                           prefix_revision=transcript.prefix_revision, mode_revision=mode_rev)
+            return self._audited_denial(ctx, t0.reason, tier=0, source=t0.source, challenge_registered=True)
 
         # ---- Classifier disabled, unavailable or over budget -> Tier-0-only fallback ----
         if kind := self._fallback_kind():
@@ -749,7 +831,6 @@ class AutoApprovalService:
         # ---- Tier 1: State-bound canonical decision cache ($0, <1ms) ----
         auth_hash = self._auth_hash(transcript.principal_requests, turn_origin, transcript.prefix_revision)
         rules_hash = self._rules_hash()
-        mode_rev = self._mode_revision
         # A call that runs local code (interpreters, scripts, runners, or a program on PATH that is a `#!` script or
         # lives in a user-writable folder) is never cached; for the rest the cache key binds every resolved
         # program's (realpath, inode, mtime_ns, size), so a replaced program file misses the cache.
@@ -759,6 +840,8 @@ class AutoApprovalService:
         cache_key = (session_id, role, auth_hash, rules_hash, mode_rev, fp, exe_identity)
         now = self._clock()
         ttl = float(self.config.get("cache_ttl_sec", 900))
+        # A Tier-0 review marked not cacheable (a desk instruction-file edit) is never served from or kept in Tier 1.
+        cacheable = cacheable and bool(getattr(t0, "cacheable", True))
         cached_at = self._cache.get(cache_key) if cacheable else None
         if cached_at is not None and (now - cached_at) <= ttl:
             # Every cache hit is audited; an unauditable hit is not served (fail-closed).
@@ -782,20 +865,6 @@ class AutoApprovalService:
             st.infra_failures = 0
             st.infra_retry_after = 0.0
 
-        # ---- Atomic one-time Principal challenge grant redemption ----
-        grant = self.challenges.consume_grant(
-            fingerprint=fp,
-            session_id=session_id,
-            role=role,
-            prefix_revision=transcript.prefix_revision,
-            mode_revision=mode_rev,
-        )
-        one_time_dict = (
-            {"toolCallId": grant.tool_call_id, "fingerprint": grant.fingerprint, "challenge": grant.challenge}
-            if grant is not None
-            else None
-        )
-
         # ---- Tier 2: Build reasoning-blind evidence & run two-stage classifier ----
         verdict: ReviewVerdict
         try:
@@ -808,15 +877,14 @@ class AutoApprovalService:
                 role=role,
                 turn_origin=turn_origin,
                 max_chars=int(self.config.get("max_context_chars", 60_000)),
-                one_time_approval=one_time_dict,
+                # A Principal grant never reaches the classifier: it was redeemed authoritatively above.
+                one_time_approval=None,
                 authorized_roots=[str(self.desk_root), *(str(r) for r in self.authorized_repos)],
                 delegation_untrusted=[
                     str(x) for x in (getattr(transcript, "delegation_untrusted", None) or []) if x
                 ],
             )
         except EvidenceBudgetError as exc:
-            if grant is not None:
-                self.challenges.restore_grant(grant)
             verdict = ReviewVerdict(
                 decision="deny",
                 risk="high",
@@ -838,12 +906,8 @@ class AutoApprovalService:
                 st.infra_retry_after = 0.0
                 self._record_cost(verdict.cost_usd)
             except _ClassifierFallback as exc:
-                if grant is not None:
-                    self.challenges.restore_grant(grant)
                 return self._fallback_deny(str(exc), ctx)
             except _DeadlineExceeded:
-                if grant is not None:
-                    self.challenges.restore_grant(grant)
                 self.metrics.deadline_timeouts += 1
                 st.infra_failures += 1
                 if st.infra_failures >= 2:
@@ -856,8 +920,6 @@ class AutoApprovalService:
                     source="timeout",
                 )
             except Exception as exc:  # noqa: BLE001
-                if grant is not None:
-                    self.challenges.restore_grant(grant)
                 st.infra_failures += 1
                 if st.infra_failures >= 2:
                     st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
@@ -904,7 +966,7 @@ class AutoApprovalService:
             "stage": verdict.stage_reached,
             "model": verdict.model,
             "cost_usd": round(verdict.cost_usd, 6),
-            "override_used": grant is not None,
+            "override_used": False,
             "circuit_breaker_tripped": tripped,
             "duration_ms": int((self._clock() - started) * 1000),
             "reason": verdict.reason,
@@ -930,7 +992,7 @@ class AutoApprovalService:
             st.recent_outcomes.append("allow")
             self.metrics.tier2_allow += 1
             self.challenges.clear_fingerprint(fp, session_id)
-            if verdict.risk == "low" and grant is None and cacheable:
+            if verdict.risk == "low" and cacheable:
                 self._cache[cache_key] = self._clock()
             return {"decision": "auto_approve", "reason": f"Auto-review approved: {verdict.reason}"}
 

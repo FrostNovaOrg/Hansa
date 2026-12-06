@@ -275,6 +275,40 @@ class CoordAntigravityTest(DeskCase):
                 coord_antigravity.assert_not_cross_account_root(self.desk)
             self.assertIn("refuses to run as root on alice's desk", str(ctx.exception))
 
+    def test_tier0_desk_file_rules_align_with_claude_code_coordinator_permissions(self) -> None:
+        """g7: Claude Code's coordinator may read the desk's settings.json but never edit it, and reads neither
+        secrets/ nor .hansa/; the Antigravity Tier-0 floor matches, and always_ask from the principal policy file
+        becomes a challengeable (not hard) deny."""
+        from hansa.auto_approve import evaluate_tier0
+        from hansa.cli import permissions
+
+        root = str(self.desk.root).lstrip("/")
+        rules = permissions(self.desk)
+        self.assertIn(f"Edit(//{root}/settings.json)", rules["deny"])
+        self.assertNotIn(f"Read(//{root}/settings.json)", rules["deny"])
+        for folder in ("secrets", ".hansa"):
+            self.assertIn(f"Read(//{root}/{folder}/**)", rules["deny"])
+        (self.desk.root / "settings.json").write_text("{}", encoding="utf-8")
+        errs = coord_antigravity.save_policy(self.desk, {"auto_approve": {"always_ask_patterns": [r"kubectl\s+apply"]}})
+        self.assertEqual(errs, [])
+        patterns = coord_antigravity.load_policy(self.desk)["auto_approve"]["always_ask_patterns"]
+
+        def tier0(tool, args, origin="principal"):
+            return evaluate_tier0(tool, args, role="coordinator", turn_origin=origin, cwd=self.desk.root,
+                                  desk_root=self.desk.root, authorized_repos=[], always_ask_patterns=patterns)
+
+        self.assertEqual(tier0("read_file", {"Path": str(self.desk.root / "settings.json")}).decision, "auto_approve")
+        for tool, args in (("write_file", {"TargetFile": str(self.desk.root / "settings.json"), "CodeContent": "{}"}),
+                           ("read_file", {"Path": str(self.desk.root / "secrets" / "k")}),
+                           ("read_file", {"Path": str(self.desk.root / ".hansa" / "antigravity-coordinator.json")})):
+            v = tier0(tool, args)
+            self.assertEqual((v.decision, v.challengeable), ("deny", False), (tool, args))
+        ask = tier0("run_command", {"CommandLine": "kubectl apply -f prod.yaml"})
+        self.assertEqual((ask.decision, ask.challengeable), ("deny", True))
+        self.assertEqual(tier0("edit_file", {"Path": str(self.desk.root / "CLAUDE.md")}).decision, "review")
+        self.assertEqual(tier0("edit_file", {"Path": str(self.desk.root / "CLAUDE.md")}, "hansa_untrusted").decision,
+                         "deny")
+
     def test_policy_defaults_save_and_validation(self) -> None:
         pol = coord_antigravity.load_policy(self.desk)
         self.assertIs(pol["use_provider_home"], False)
