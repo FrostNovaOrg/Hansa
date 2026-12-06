@@ -64,6 +64,98 @@ COORDINATOR_STATUS_FILE = "coordinator-status.json"
 # claimed role such as the warm pool's "standby"): read-only, never the coordinator's.
 RESTRICTED_ROLE = "scout"
 
+_MAC_CLIPBOARD_PNG = """use framework "AppKit"
+on run argv
+    set board to current application's NSPasteboard's generalPasteboard()
+    set pngData to board's dataForType:(current application's NSPasteboardTypePNG)
+    if pngData is missing value then
+        set tiffData to board's dataForType:(current application's NSPasteboardTypeTIFF)
+        if tiffData is missing value then error "No clipboard image"
+        set bitmap to current application's NSBitmapImageRep's imageRepWithData:tiffData
+        set pngType to current application's NSBitmapImageFileTypePNG
+        set pngData to bitmap's representationUsingType:pngType |properties|:(current application's NSDictionary's dictionary())
+    end if
+    if pngData is missing value then error "No PNG data"
+    if not (pngData's writeToFile:(item 1 of argv) atomically:false) then error "Cannot write PNG"
+end run"""
+
+
+async def _run_clipboard_reader(cmd, *, stdout, timeout):
+    proc = await asyncio.create_subprocess_exec(*cmd, stdin=subprocess.DEVNULL, stdout=stdout,
+                                                stderr=subprocess.DEVNULL)
+    try:
+        return await asyncio.wait_for(proc.wait(), timeout)
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+
+
+async def capture_clipboard_image_async(desk: Desk, *, runner=_run_clipboard_reader) -> tuple[Path | None, str]:
+    """Save the clipboard's PNG. On timeout or cancellation reap the reader and discard its partial file."""
+    try:
+        folder = ensure_private_socket_dir(desk.state_dir / "attachments")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = folder / f"pasted-{stamp}-{secrets.token_hex(2)}.png"
+        if sys.platform == "darwin":
+            commands = [["pngpaste", "-"], ["osascript", "-e", _MAC_CLIPBOARD_PNG, str(path)]]
+        elif sys.platform.startswith("linux"):
+            commands = [["wl-paste", "--no-newline", "--type", "image/png"],
+                        ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]]
+        else:
+            return None, "此系统不支持读取剪贴板图片。"
+
+        # Exclusive creation also keeps a filename collision from overwriting another attachment.
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        saved = False
+        try:
+            with os.fdopen(fd, "w+b") as image:
+                os.fchmod(image.fileno(), 0o600)
+                deadline = time.monotonic() + 5
+                reader_found = False
+                for cmd in commands:
+                    image.seek(0)
+                    image.truncate()
+                    try:
+                        stdout = subprocess.DEVNULL if cmd[0] == "osascript" else image
+                        code = await runner(cmd, stdout=stdout, timeout=max(0, deadline - time.monotonic()))
+                    except FileNotFoundError:
+                        continue
+                    reader_found = True
+                    if code or image.seek(0, os.SEEK_END) < 20:
+                        continue
+                    image.seek(0)
+                    if image.read(8) != b"\x89PNG\r\n\x1a\n":
+                        continue
+                    image.seek(-12, os.SEEK_END)
+                    if image.read() == bytes.fromhex("00000000 49454e44 ae426082"):  # PNG IEND chunk
+                        break
+                else:
+                    if not reader_found:
+                        return None, f"找不到剪贴板读取工具（{commands[0][0]} / {commands[1][0]}）。"
+                    return None, "剪贴板中没有可读取的 PNG 图片。"
+            saved = True
+            return path, ""
+        finally:
+            if not saved:
+                path.unlink(missing_ok=True)
+    except (asyncio.TimeoutError, subprocess.TimeoutExpired):
+        return None, "读取剪贴板图片超时。"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"无法保存剪贴板图片：{exc}"
+
+
+def capture_clipboard_image(desk: Desk, *, runner=None) -> tuple[Path | None, str]:
+    """Synchronous clipboard capture, optionally using a subprocess.run-compatible reader."""
+    if runner is None:
+        return asyncio.run(capture_clipboard_image_async(desk))
+
+    async def read(cmd, **kwargs):
+        return runner(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs).returncode
+
+    return asyncio.run(capture_clipboard_image_async(desk, runner=read))
+
 
 def _iso_ts(value: str) -> float:
     """Epoch seconds of an ISO-8601 time agy acp gives (updatedAt); 0.0 when it is not one."""

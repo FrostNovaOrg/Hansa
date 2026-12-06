@@ -647,6 +647,17 @@ class AntigravityResumeTest(DeskCase):
 
     # ------------------------------------------------------------------ session driver
 
+    def test_live_tool_output_preview_keeps_first_4000_characters(self) -> None:
+        import asyncio
+
+        events = []
+        driver = self._driver(events)
+        driver.session_id = SID_NEW
+        output = "行" * 3999 + "ab"
+        asyncio.run(driver._handle_session_update(SID_NEW, {"sessionUpdate": "tool_call_update",
+                        "toolCallId": "read-1", "status": "completed", "rawOutput": output}))
+        self.assertEqual(events[-1]["output_preview"], output[:4000])
+
     def test_filter_replayed_messages_drops_keepalive_and_keeps_last_24(self) -> None:
         from hansa.acp_host import session_driver as sd
 

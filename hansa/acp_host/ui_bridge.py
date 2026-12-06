@@ -23,6 +23,7 @@ import signal
 import socket
 import struct
 import sys
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ from .. import notify, plugin
 from ..desk import Desk, read_json
 from . import MIN_NODE_VERSION, node_version, pi_tui_available  # noqa: F401  (re-exported)
 from .hook_rpc import ensure_private_socket_dir, remove_stale_socket, unlink_own_socket
-from .runtime import AntigravityCoordinatorHost
+from .runtime import AntigravityCoordinatorHost, capture_clipboard_image, capture_clipboard_image_async
 
 PI_TUI_DIR = Path(__file__).resolve().parent / "pi_tui"
 PI_TUI_ENTRY = PI_TUI_DIR / "main.mjs"
@@ -38,6 +39,7 @@ PI_TUI_PKG = PI_TUI_DIR / "node_modules" / "@earendil-works" / "pi-tui" / "dist"
 MAX_UI_LINE_BYTES = 2 * 1024 * 1024
 AUTH_TIMEOUT_SEC = 10.0  # a connection must authenticate within this long or it is closed
 WRITE_TIMEOUT_SEC = 5.0  # A06: a client that does not drain a frame within this long is closed, never waited on
+STATUS_INTERVAL_SEC = 5.0
 MAX_BACKLOG = 512  # frames kept for the frontend before it connects
 MAX_QUEUED_PROMPTS = 64  # A06: principal prompts waiting behind the running turn
 MAX_PENDING_SLASH = 16  # A02: slash commands waiting behind the running one
@@ -180,6 +182,20 @@ def _desk_lanes_summary(desk: Desk) -> list[dict[str, Any]]:
 def _serve_summary(desk: Desk) -> dict[str, Any]:
     raw = read_json(desk.root / plugin.SUMMARY, {})
     return raw if isinstance(raw, dict) else {}
+
+
+def one_line_preview(text: str, limit: int) -> str:
+    return " ".join(text.split())[:limit]
+
+
+def read_coordinator_settings_tuple(desk: Desk) -> tuple[str, str, str] | None:
+    try:
+        co = desk.settings().get("coordinator")
+        if isinstance(co, dict):
+            return str(co.get("provider") or ""), str(co.get("model") or ""), str(co.get("effort") or "")
+    except Exception:  # a temporarily unreadable settings file must not stop status updates
+        pass
+    return None
 
 
 class UIBridgeServer:
@@ -483,17 +499,31 @@ async def _run_pi_tui_async(
     token_path: Path | None = None
     quit_event = asyncio.Event()
     host_ready = asyncio.Event()
-    prompt_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=MAX_QUEUED_PROMPTS)
-    queued_count = 0
+    prompt_queue: deque[dict[str, Any]] = deque()
+    queue_ready = asyncio.Event()
+    next_prompt_id = 1
+    active_turn: asyncio.Event | None = None  # one per turn, set when it can receive cancellation
+    initial_web: tuple[str, str, str] | None = None
     host: AntigravityCoordinatorHost | None = None
     start_error = ""
     slash_lock = asyncio.Lock()
     slash_tasks: set[asyncio.Task[Any]] = set()
     control_tasks: set[asyncio.Task[Any]] = set()  # cancel and /cancel
     list_tasks: set[asyncio.Task[Any]] = set()  # list_sessions
+    paste_tasks: set[asyncio.Task[Any]] = set()
     overflow_tasks: set[asyncio.Task[Any]] = set()  # at most one "too many session lists" answer in flight
     slash_overflow_tasks: set[asyncio.Task[Any]] = set()  # at most one "too many commands" answer in flight
     tty_suspended = asyncio.Event()  # /login: the frontend has stopped drawing and given the terminal up
+
+    def request_quit() -> None:
+        quit_event.set()
+        queue_ready.set()
+
+    def queued_items() -> list[dict[str, Any]]:
+        return [{"id": item["id"], "preview": one_line_preview(item["text"], 120)} for item in prompt_queue]
+
+    async def send_queue_update() -> None:
+        await bridge.send({"type": "queue_update", "count": len(prompt_queue), "items": queued_items()})
 
     def _status_payload() -> dict[str, Any]:
         snap = host.status_snapshot() if host is not None else {}
@@ -503,7 +533,8 @@ async def _run_pi_tui_async(
             "serve_summary": _serve_summary(desk),
             "models": host.available_models() if host is not None else [],
             "efforts": host.available_efforts() if host is not None else [],
-            "queued_prompts": queued_count,
+            "queued_prompts": len(prompt_queue),
+            "queued_items": queued_items(),
         }
 
     async def run_login() -> None:
@@ -581,7 +612,7 @@ async def _run_pi_tui_async(
                 await bridge.send({"type": "command_result", "text": "\n".join(lines_out)})
             await bridge.send(_status_payload())
             if should_exit:
-                quit_event.set()
+                request_quit()
 
     def dispatch_slash(line: str) -> asyncio.Task[Any] | None:
         if len(slash_tasks) >= MAX_PENDING_SLASH:
@@ -591,9 +622,16 @@ async def _run_pi_tui_async(
         task.add_done_callback(slash_tasks.discard)
         return task
 
-    async def cancel_turn() -> None:
+    async def cancel_turn(steered_turn: asyncio.Event | None) -> None:
         if host is None:
             return
+        if steered_turn is not None:
+            # The frontend can steer while its dequeue/turn_start frame is still draining.
+            # Let this prompt reach the host before sending its cancel, and never cancel a successor.
+            while not steered_turn.is_set():
+                await steered_turn.wait()
+            if active_turn is not steered_turn:
+                return
         try:
             await host.cancel_turn()
         except asyncio.CancelledError:
@@ -601,7 +639,16 @@ async def _run_pi_tui_async(
         except Exception as exc:  # noqa: BLE001
             await bridge.send({"type": "system_log", "level": "error", "text": f"取消当前轮次失败：{exc}"})
             return
-        await bridge.send({"type": "system_log", "level": "warn", "text": "已请求取消当前轮次。"})
+        text = "已请求中断当前轮次，优先处理新指引。" if steered_turn is not None else "已请求取消当前轮次。"
+        await bridge.send({"type": "system_log", "level": "warn", "text": text})
+
+    async def paste_image() -> None:
+        path, reason = await capture_clipboard_image_async(desk)
+        if path is None:
+            await bridge.send({"type": "system_log", "level": "warn", "text": reason})
+            return
+        await bridge.send({"type": "insert_text", "text": str(path)})
+        await bridge.send({"type": "system_log", "text": f"已插入剪贴板图片路径：{path.name}"})
 
     async def send_sessions_list() -> None:
         sessions: list[dict[str, Any]] = []
@@ -625,10 +672,10 @@ async def _run_pi_tui_async(
         task.add_done_callback(bucket.discard)
         return task
 
-    def spawn_cancel() -> asyncio.Task[Any] | None:
+    def spawn_cancel(steered_turn: asyncio.Event | None = None) -> asyncio.Task[Any] | None:
         # A02: cancels have their own set, so pending session lists can never crowd one out; with MAX_PENDING_CONTROL
         # cancels already in flight the newest of them stands for this one (cancel_turn is idempotent)
-        task = spawn_tracked(cancel_turn(), control_tasks, MAX_PENDING_CONTROL)
+        task = spawn_tracked(cancel_turn(steered_turn), control_tasks, MAX_PENDING_CONTROL)
         if task is None and control_tasks:
             task = next(iter(control_tasks))
         return task
@@ -645,33 +692,52 @@ async def _run_pi_tui_async(
             "text": f"等待执行的命令已达上限（{MAX_PENDING_SLASH} 条），本条未执行。",
         })
 
+    async def enqueue(text: str, *, steer: bool) -> None:
+        nonlocal next_prompt_id
+        if not text:
+            return
+        if len(prompt_queue) >= MAX_QUEUED_PROMPTS:
+            await bridge.send({"type": "system_log", "level": "warn",
+                               "text": f"排队的请求已达上限（{MAX_QUEUED_PROMPTS} 条），本条未发送，请稍后重试。"})
+            return
+        item = {"id": next_prompt_id, "text": text}
+        next_prompt_id += 1
+        if steer:
+            prompt_queue.appendleft(item)
+            if active_turn is not None:
+                spawn_cancel(active_turn)
+        else:
+            prompt_queue.append(item)
+        queue_ready.set()
+        await send_queue_update()
+
+    async def clear_queue() -> None:
+        prompt_queue.clear()
+        await send_queue_update()
+
     async def on_client_message(msg: dict[str, Any]) -> asyncio.Task[Any] | None:
-        nonlocal queued_count
         mtype = str(msg.get("type") or "")
         if mtype == "quit":
-            quit_event.set()
+            request_quit()
             return None
         if mtype == "tty_suspended":
             tty_suspended.set()  # /login waits for this; set at once, never behind another frame's work
             return None
         if mtype == "cancel":
             return spawn_cancel()
-        if mtype == "prompt":
-            text = str(msg.get("text") or "").strip()
-            if not text:
-                return None
-            try:
-                prompt_queue.put_nowait(text)
-            except asyncio.QueueFull:
-                await bridge.send({
-                    "type": "system_log",
-                    "level": "warn",
-                    "text": f"排队的请求已达上限（{MAX_QUEUED_PROMPTS} 条），本条未发送，请稍后重试。",
-                })
-                return None
-            queued_count += 1
-            await bridge.send({"type": "queue_update", "count": queued_count})
+        if mtype in ("prompt", "steer"):
+            await enqueue(str(msg.get("text") or "").strip(), steer=mtype == "steer")
             return None
+        if mtype == "pop_queued":
+            item = prompt_queue.pop() if prompt_queue else {"id": 0, "text": ""}
+            await send_queue_update()
+            await bridge.send({"type": "queue_popped", **item})
+            return None
+        if mtype == "clear_queue":
+            await clear_queue()
+            return None
+        if mtype == "paste_image":
+            return spawn_tracked(paste_image(), paste_tasks, 1)
         if mtype == "list_sessions":
             task = spawn_tracked(send_sessions_list(), list_tasks, MAX_PENDING_LISTS)
             if task is None:
@@ -685,9 +751,26 @@ async def _run_pi_tui_async(
             line = str(msg.get("line") or "").strip()
             if not line:
                 return None
-            cmd = line.split(None, 1)[0].lower()
+            parts = line.split(None, 1)
+            cmd = parts[0].lower()
+            arg = parts[1] if len(parts) > 1 else ""
             if cmd in ("/quit", "/exit"):
-                quit_event.set()
+                request_quit()
+                return None
+            if cmd == "/paste-image":
+                return spawn_tracked(paste_image(), paste_tasks, 1)
+            if cmd == "/steer":
+                await enqueue(arg, steer=True)
+                return None
+            if cmd == "/queue":
+                if arg.lower() == "clear":
+                    await clear_queue()
+                elif not arg:
+                    lines = [f"排队的请求（{len(prompt_queue)} 条）"]
+                    lines.extend(f"#{item['id']} {item['preview']}" for item in queued_items())
+                    await bridge.send({"type": "command_result", "text": "\n".join(lines)})
+                else:
+                    await bridge.send({"type": "command_result", "text": "用法：/queue 或 /queue clear"})
                 return None
             if not host_ready.is_set() or host is None:
                 await bridge.send({"type": "system_log", "level": "warn", "text": "协调席仍在连接中，请稍候…"})
@@ -711,7 +794,20 @@ async def _run_pi_tui_async(
     desk_name = str(desk_settings.get("desk_name") or "").strip() or desk.root.name
 
     async def on_host_event(ev: dict[str, Any]) -> None:
+        nonlocal active_turn
         etype = str(ev.get("type") or "")
+        if etype == "turn_start":
+            turn = active_turn or asyncio.Event()
+            active_turn = turn
+            turn.clear()
+            try:
+                await bridge.send(ev)
+            finally:
+                turn.set()
+            return
+        if etype == "turn_end":
+            active_turn = None
+            queue_ready.set()  # a queued prompt may have been waiting behind an inbox turn
         await bridge.send(ev)
         if etype in (
             "turn_end",
@@ -731,18 +827,24 @@ async def _run_pi_tui_async(
             await bridge.send(_status_payload())
 
     async def prompt_worker() -> None:
-        nonlocal queued_count
+        nonlocal active_turn
         await host_ready.wait()
         while not quit_event.is_set():
-            text = await prompt_queue.get()
-            queued_count = max(0, queued_count - 1)
-            await bridge.send({"type": "queue_update", "count": queued_count})
-            if host is None or quit_event.is_set():
-                break
+            if not prompt_queue or active_turn is not None:
+                queue_ready.clear()
+                await queue_ready.wait()
+                continue
+            item = prompt_queue.popleft()
+            turn = active_turn = asyncio.Event()
             try:
-                await host.send_prompt(text, origin="principal")
+                await send_queue_update()
+                if host is None or quit_event.is_set():
+                    break
+                turn.set()
+                await host.send_prompt(item["text"], origin="principal")
             except asyncio.CancelledError:
-                raise
+                if quit_event.is_set():
+                    raise
             except Exception as exc:  # noqa: BLE001
                 await bridge.send({"type": "system_log", "level": "error", "text": f"请求失败: {exc}"})
                 kind = str(getattr(host, "_last_turn_error_kind", "") or "") or _classify_turn_error(exc)
@@ -750,17 +852,37 @@ async def _run_pi_tui_async(
                     # quota / sign-in / billing: say how to switch accounts (the frontend shows it once per turn)
                     await bridge.send({"type": "auth_notice", "error_kind": kind, "text": notice})
                 await bridge.send(_status_payload())
+            finally:
+                turn.set()
+                if active_turn is turn:
+                    active_turn = None
 
     async def status_pusher() -> None:
         await host_ready.wait()
+        assert host is not None
+        last_notified_web = initial_web
         while not quit_event.is_set():
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(STATUS_INTERVAL_SEC)
             if quit_event.is_set():
                 break
             await bridge.send(_status_payload())
+            web = read_coordinator_settings_tuple(desk)
+            if web is None or web == last_notified_web:
+                continue
+            last_notified_web = web
+            if web == (host.provider_name, host.model, host.thought_level):
+                continue
+            provider, model_name, effort_name = web
+            if provider != host.provider_name:
+                notice = f"网页所选的协调席提供方为 {provider}，下次重启协调席后生效。"
+            else:
+                notice = (f"网页已更改协调席设置（模型 {model_name}，思考强度 {effort_name}）。"
+                          "可用 /model 或 /effort 立即切换，也可重启协调席。")
+            await bridge.send({"type": "system_log", "text": notice})
 
     async def start_host() -> None:
-        nonlocal host, start_error
+        nonlocal host, start_error, initial_web
+        initial_web = read_coordinator_settings_tuple(desk)
         h = AntigravityCoordinatorHost(
             desk,
             provider_name=provider_name,
@@ -780,7 +902,7 @@ async def _run_pi_tui_async(
             # A05: a host that cannot start ends the launch (non-zero) and closes the frontend: no live empty pane
             start_error = f"无法启动 Antigravity ACP 协调席：{exc}"
             await bridge.send({"type": "system_log", "level": "error", "text": start_error})
-            quit_event.set()
+            request_quit()
             return
         host_ready.set()
         await bridge.send({
@@ -797,15 +919,12 @@ async def _run_pi_tui_async(
         })
 
     # Forward SIGTERM / SIGHUP (tmux pane closed) cleanly so the terminal is restored and the host closed
-    def _on_term() -> None:
-        quit_event.set()
-
     handled_signals: list[int] = []
     for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
         if signum is None:
             continue
         try:
-            loop.add_signal_handler(signum, _on_term)
+            loop.add_signal_handler(signum, request_quit)
             handled_signals.append(signum)
         except (NotImplementedError, RuntimeError, ValueError):
             pass
@@ -882,18 +1001,13 @@ async def _run_pi_tui_async(
         if start_error:
             exit_code = exit_code or 1
     finally:
-        quit_event.set()
+        request_quit()
         remove_token_file(token_path)
-        for task in [*slash_tasks, *control_tasks, *list_tasks, *overflow_tasks, *slash_overflow_tasks]:
+        pending = [*tasks, *slash_tasks, *control_tasks, *list_tasks, *paste_tasks,
+                   *overflow_tasks, *slash_overflow_tasks]
+        for task in pending:
             task.cancel()
-        for task in [*tasks, *list(slash_tasks), *list(control_tasks), *list(list_tasks), *list(overflow_tasks),
-                     *list(slash_overflow_tasks)]:
-            if not task.done():
-                task.cancel()
-            try:
-                await task
-            except BaseException:  # noqa: BLE001
-                pass
+        await asyncio.gather(*pending, return_exceptions=True)
         if node_proc is not None and node_proc.returncode is None:
             try:
                 node_proc.terminate()

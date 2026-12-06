@@ -1582,7 +1582,7 @@ class ACPProcessDriver:
                     "name": str(dumped.get("name") or ""),
                     "title": str(dumped.get("title") or ""),
                     "status": status,
-                    "output_preview": out_text[:400],
+                    "output_preview": out_text[:4000],
                 }
             )
             return

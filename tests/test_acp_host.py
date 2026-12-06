@@ -1548,6 +1548,31 @@ for line in sys.stdin:
 
         asyncio.run(run())
 
+    def test_approve_last_uses_newest_challenge_then_list_order_without_dates(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from hansa.acp_host.tui import _handle_slash_command
+
+        host = mock.Mock()
+        one = SimpleNamespace(tool_call_id="one", challenge="c1", session_id="s", created_at=9)
+        two = SimpleNamespace(tool_call_id="two", challenge="c2", session_id="s", created_at=3)
+        active = [one, two]
+        host.auto_approve.challenges.list_challenges.return_value = active
+        lines = []
+
+        def approve_last():
+            asyncio.run(_handle_slash_command(host, "/approve LAST", lines.append))
+
+        approve_last()
+        host.approve_challenge_once.assert_called_once_with("one")
+        del one.created_at, two.created_at
+        approve_last()
+        host.approve_challenge_once.assert_called_with("two")
+        active.clear()
+        approve_last()
+        self.assertEqual(host.approve_challenge_once.call_count, 2)
+        self.assertIn("No active approval challenge", lines[-1])
+
     def test_always_ask_challenge_approve_allows_one_retry_and_hard_floor_offers_none(self) -> None:
         """g7: an always_ask match is denied at once with a passive challenge; `/approve` lets exactly one identical
         retry through (even in Tier-0-only mode, without the classifier); a hard-floor deny has no challenge."""
@@ -5560,6 +5585,216 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertEqual(code, 0)
         self.assertIn("falling back to the plain CLI", message)
         self.assertEqual(len(plain), 1)
+
+    def test_steer_and_queue_edits_during_a_turn(self) -> None:
+        from unittest import mock
+
+        popped_text = "line one\n" + "x" * 125
+
+        def send(rec, *frames):
+            for frame in frames:
+                rec["reader"].feed_data((json.dumps(frame) + "\n").encode())
+
+        async def prompt(rec, text):
+            if text == "start":
+                rec["cancelled"] = asyncio.Event()
+                send(rec, {"type": "pop_queued"}, {"type": "prompt", "text": "drop via frame"},
+                     {"type": "clear_queue"}, {"type": "prompt", "text": "drop via slash"},
+                     {"type": "slash", "line": "/queue clear"},
+                     {"type": "prompt", "text": "first"}, {"type": "prompt", "text": "second"},
+                     {"type": "prompt", "text": popped_text},
+                     {"type": "steer", "text": "too full"}, {"type": "pop_queued"},
+                     {"type": "slash", "line": "/queue"}, {"type": "slash", "line": "/status"})
+                await rec["cancelled"].wait()
+                raise asyncio.CancelledError
+            if text == "second":
+                send(rec, {"type": "quit"})
+
+        async def cancel(rec):
+            rec["cancelled"].set()
+
+        def after_status(rec, frame):
+            if frame.get("type") == "status" and frame.get("queued_prompts") == 2:
+                send(rec, {"type": "steer", "text": "  guidance  "})
+
+        with mock.patch.object(self.ub, "MAX_QUEUED_PROMPTS", 3):
+            result, rec = self._launch(frames_after_init=[{"type": "slash", "line": "/steer start"}],
+                                       host_prompt=prompt, host_cancel=cancel, frame_hook=after_status)
+        self.assertEqual(result, 0)
+        self.assertEqual(rec["prompts"], ["start", "guidance", "first", "second"])
+        self.assertEqual(rec["cancels"], 1)
+        popped = [f for f in rec["frames"] if f["type"] == "queue_popped"]
+        self.assertEqual([(f["id"], f["text"]) for f in popped], [(0, ""), (6, popped_text)])
+        updates = [f for f in rec["frames"] if f["type"] == "queue_update"]
+        self.assertTrue(all(f["count"] == len(f["items"]) for f in updates))
+        self.assertIn({"id": 6, "preview": "line one " + "x" * 111}, [it for f in updates for it in f["items"]])
+        self.assertEqual(updates[-1]["items"], [])
+        status = next(f for f in rec["frames"] if f["type"] == "status")
+        self.assertEqual(status["queued_items"], [{"id": 4, "preview": "first"}, {"id": 5, "preview": "second"}])
+        self.assertEqual(status["queued_prompts"], 2)
+        self.assertTrue(any("#4 first" in f["text"] for f in rec["frames"] if f["type"] == "command_result"))
+        self.assertTrue(any("上限" in line for line in self._logs(rec, "warn")))
+        self.assertTrue(any("优先" in line for line in self._logs(rec)))
+
+    def test_steer_during_turn_start_interrupts_only_that_turn(self):
+        def on_frame(rec, frame):
+            if frame["type"] == "turn_start":
+                rec["reader"].feed_data(b'{"type":"steer","text":"guidance"}\n')
+
+        async def prompt(rec, text):
+            if text == "first":
+                await rec["host"].on_event({"type": "turn_start", "origin": "principal"})
+                rec["running"] = asyncio.Event()
+                await rec["running"].wait()
+                await rec["host"].on_event({"type": "turn_end", "origin": "principal"})
+            else:
+                rec["reader"].feed_data(b'{"type":"quit"}\n')
+
+        async def cancel(rec):
+            rec["running"].set()
+
+        result, rec = self._launch(frames_after_init=[{"type": "prompt", "text": "first"}],
+                                   host_prompt=prompt, frame_hook=on_frame, host_cancel=cancel)
+        self.assertEqual(result, 0)
+        self.assertEqual(rec["prompts"], ["first", "guidance"])
+        self.assertEqual(rec["cancels"], 1)
+
+    def test_clipboard_readers_save_private_png_and_clean_up_failures(self):
+        import base64
+        import shutil
+        import stat
+        import subprocess
+        from unittest import mock
+
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8A"
+                               "AwMCAO+a1XkAAAAASUVORK5CYII=")
+        folder = self.desk.state_dir / "attachments"
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o755)
+        for platform, reader in (("linux", "wl-paste"), ("linux", "xclip"), ("darwin", "pngpaste"),
+                                 ("darwin", "osascript")):
+            with self.subTest(reader=reader), mock.patch.object(sys, "platform", platform):
+                def run(cmd, *, stdout, timeout, **kwargs):
+                    self.assertTrue(0 < timeout <= 5)
+                    if cmd[0] != reader:
+                        raise FileNotFoundError
+                    if reader == "osascript":
+                        if compiler := shutil.which("osacompile"):
+                            subprocess.run([compiler, "-o", str(self.tmp / "reader.scpt"), "-"],
+                                           input=cmd[2], text=True, check=True, timeout=5)
+                        Path(cmd[-1]).write_bytes(png)
+                    else:
+                        stdout.write(png)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                path, reason = self.ub.capture_clipboard_image(self.desk, runner=run)
+                self.assertEqual(reason, "")
+                self.assertEqual(path.parent, folder)
+                self.assertRegex(path.name, r"^pasted-\d{8}-\d{6}-[0-9a-f]{4}\.png$")
+                self.assertEqual(path.read_bytes(), png)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+                path.unlink()
+
+        for content, code in [(b"", 0), (b"just text", 0), (png[:-5], 0), (png, 1), (png[:8], None)]:
+            def fail(cmd, *, stdout, **kwargs):
+                stdout.write(content)
+                if code is None:
+                    raise subprocess.TimeoutExpired(cmd, 5)
+                return subprocess.CompletedProcess(cmd, code)
+
+            with self.subTest(data=content, code=code), mock.patch.object(sys, "platform", "linux"):
+                path, reason = self.ub.capture_clipboard_image(self.desk, runner=fail)
+                self.assertIsNone(path)
+                self.assertTrue(reason)
+                self.assertEqual(list(folder.iterdir()), [])
+
+    def test_paste_image_frame_and_slash_publish_path_or_warning(self):
+        from unittest import mock
+        from hansa.acp_host import tui
+
+        path = self.desk.state_dir / "attachments" / "example.png"
+        cases = [({"type": "slash", "line": "/paste-image"}, (path, "")),
+                 ({"type": "paste_image"}, (None, "剪贴板中没有图片"))]
+        for frame, outcome in cases:
+            with self.subTest(frame=frame), mock.patch.object(self.ub, "capture_clipboard_image_async",
+                                                               return_value=outcome) as read:
+                result, rec = self._launch(frames_after_init=[frame],
+                                           quit_when=lambda frames: frames[-1]["type"] == "system_log")
+                self.assertEqual(result, 0)
+                read.assert_awaited_once_with(self.desk)
+                inserts = [f["text"] for f in rec["frames"] if f["type"] == "insert_text"]
+                if outcome[0]:
+                    self.assertEqual(inserts, [str(path)])
+                    self.assertTrue(self._logs(rec))
+                else:
+                    self.assertEqual(inserts, [])
+                    self.assertEqual(self._logs(rec, "warn"), [outcome[1]])
+            lines = []
+            with mock.patch.object(tui, "capture_clipboard_image_async", return_value=outcome):
+                asyncio.run(tui._handle_slash_command(mock.Mock(desk=self.desk), "/paste-image", lines.append))
+            self.assertIn(str(outcome[0] or outcome[1]), lines[0])
+
+    def test_slow_clipboard_capture_is_single_flight_and_quit_cleans_up(self):
+        from unittest import mock
+        from hansa.acp_host import runtime
+
+        state = {}
+        folder = self.desk.state_dir / "attachments"
+
+        async def blocked_reader(cmd, *, stdout, timeout):
+            stdout.write(b"partial")
+            state["calls"] = state.get("calls", 0) + 1
+            state["reader"].feed_data(b'{"type":"slash","line":"/paste-image"}\n{"type":"cancel"}\n{"type":"quit"}\n')
+            await asyncio.Event().wait()
+
+        def receive(rec, frame):
+            state["reader"] = rec["reader"]
+
+        async def capture(desk):
+            return await runtime.capture_clipboard_image_async(desk, runner=blocked_reader)
+
+        with mock.patch.object(self.ub, "capture_clipboard_image_async", capture):
+            result, rec = self._launch(frames_after_init=[{"type": "paste_image"}], frame_hook=receive)
+        self.assertEqual(result, 0)
+        self.assertEqual(rec["cancels"], 1)
+        self.assertEqual(state["calls"], 1)
+        self.assertEqual(list(folder.iterdir()), [])
+
+    def test_web_settings_drift_is_deduplicated_and_unreadable_ticks_recover(self):
+        from unittest import mock
+
+        running = {"provider": "test-provider", "model": "m1", "effort": "low"}
+        model = dict(running, model="m2", effort="high")
+        provider = dict(model, provider="other")
+        sequence = iter([None, running, model, model, provider, provider, running, model])
+        original = self.desk.settings()
+
+        async def host_start(host):
+            host.provider_name, host.model, host.thought_level = running.values()
+            return host.status_snapshot()
+
+        def tick(rec, frame):
+            if frame["type"] != "status":
+                return
+            value = next(sequence, "done")
+            if value == "done":
+                rec["reader"].feed_data(b'{"type":"quit"}\n')
+            else:
+                contents = json.dumps(dict(original, coordinator=value)) if value else "{"
+                self.desk.settings_path.write_text(contents)
+
+        with mock.patch.object(self.ub, "STATUS_INTERVAL_SEC", 0):
+            result, rec = self._launch(host_start=host_start, frame_hook=tick)
+        self.assertEqual(result, 0)
+        logs = self._logs(rec)
+        self.assertEqual(len(logs), 3)
+        self.assertEqual(logs[0], logs[2])
+        for word in ("m2", "high", "/model", "/effort"):
+            self.assertIn(word, logs[0])
+        self.assertIn("other", logs[1])
+        self.assertIn("重启", logs[1])
+        self.assertNotIn("/model", logs[1])
 
     def test_a06_the_prompt_queue_is_bounded(self) -> None:
         from unittest import mock
