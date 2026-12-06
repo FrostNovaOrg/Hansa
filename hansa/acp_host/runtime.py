@@ -308,7 +308,7 @@ class AntigravityCoordinatorHost:
         self._helper_rpc_token = secrets.token_urlsafe(32)
         self._turn_ending = False  # A06: the running turn's terminal turn_end is being emitted
         # A real principal prompt cancels an in-flight keepalive ping (session/cancel) instead of waiting for it.
-        self._keepalive_preempted = False
+        self._keepalive_preempted_by = ""
         self._keepalive_prompt_task: asyncio.Future[dict[str, Any]] | None = None
         # Last usage counters a coordinator turn reported in this session (cumulative-counter detection).
         self._usage_baseline: dict[str, int] = {}
@@ -947,6 +947,7 @@ class AntigravityCoordinatorHost:
                 self.keepalive = CacheKeepaliveManager(
                     policy=ka_cfg,
                     on_ping=self.run_keepalive_ping,
+                    on_pre_sleep_compact=self._run_pre_sleep_compact,
                     can_ping=self._can_run_keepalive,
                     workers_active=self._workers_or_helpers_active,
                     on_log=self._log_in_background,
@@ -1407,12 +1408,11 @@ class AntigravityCoordinatorHost:
                 self._usage_is_cumulative = cumulative  # a drop (per-turn proof) resets it
                 self._usage_baseline = counters
 
-    async def _preempt_keepalive(self) -> None:
-        """KA-4: a real prompt arriving during a keepalive ping cancels the ping (session/cancel) instead of
-        waiting up to its 35-45s limit."""
+    async def _preempt_keepalive(self, by: str = "a principal prompt") -> None:
+        """Cancel a silent ping so an incoming turn or lifecycle action can take the turn lock."""
         if not self._keepalive_in_progress or self.driver is None:
             return
-        self._keepalive_preempted = True
+        self._keepalive_preempted_by = by
         try:
             # tell the agent to stop the ping, but never wait long for it to answer
             await asyncio.wait_for(self.driver.cancel(), timeout=1.0)
@@ -1526,13 +1526,30 @@ class AntigravityCoordinatorHost:
                 self.keepalive.on_real_turn_end(self.driver.context_used if self.driver is not None else 0)
 
     def _can_run_keepalive(self) -> bool:
+        return not self._turn_lock.locked() and self._keepalive_session_ready()
+
+    def _keepalive_session_ready(self) -> bool:
         if self._closed or self.driver is None or not self.driver.is_running:
             return False
-        if self._turn_lock.locked():
+        if self.lifecycle is not None and (self.lifecycle._running_action or self.lifecycle.idle_compact_pending()):
             return False
         if self.inbox_bridge is not None and not self.inbox_bridge.empty():
             return False
         return True
+
+    async def _run_pre_sleep_compact(self) -> bool:
+        def ready() -> bool:
+            return self._keepalive_session_ready() and not (self.lifecycle and self.lifecycle.tried_compact)
+
+        if self._turn_lock.locked() or not ready():
+            return False
+        async with self._turn_lock:
+            if not ready():
+                return False
+            if self.lifecycle is not None:
+                self.lifecycle.tried_compact = True
+            await self._compact_unlocked()
+            return True
 
     def _workers_or_helpers_active(self) -> bool:
         if self.helper_broker is not None and bool(self.helper_broker.active_runs):
@@ -1569,8 +1586,11 @@ class AntigravityCoordinatorHost:
             if self.inbox_bridge is not None and not self.inbox_bridge.empty():
                 return {"ok": False, "skipped": True, "error": "coordinator busy"}
             self._keepalive_in_progress = True
-            self._keepalive_preempted = False
-            preempted = {"ok": False, "skipped": True, "error": "preempted by a principal prompt"}
+            self._keepalive_preempted_by = ""
+
+            def preempted() -> dict[str, Any]:
+                return {"ok": False, "skipped": True, "error": f"preempted by {self._keepalive_preempted_by}"}
+
             try:
                 # KA-4: the ping runs as its own task, so a principal prompt can cancel it outright
                 self._keepalive_prompt_task = asyncio.ensure_future(self._driver_prompt(
@@ -1585,12 +1605,11 @@ class AntigravityCoordinatorHost:
                     res = await self._keepalive_prompt_task
                 except asyncio.CancelledError:
                     current = asyncio.current_task()
-                    if self._keepalive_preempted and not (current is not None and current.cancelling()):
-                        return preempted
+                    if self._keepalive_preempted_by and not (current is not None and current.cancelling()):
+                        return preempted()
                     raise
-                if self._keepalive_preempted:
-                    # KA-4: a principal prompt cancelled it: neither a hit nor a miss
-                    return {"ok": False, "skipped": True, "error": "preempted by a principal prompt"}
+                if self._keepalive_preempted_by:
+                    return preempted()
                 usage = res.get("usage")
                 counters = _usage_counters(usage)
                 ctx = self.driver.context_used if self.driver is not None else 0
@@ -1610,8 +1629,8 @@ class AntigravityCoordinatorHost:
                     "output_tokens": counters["output"],
                 }
             except Exception as exc:  # noqa: BLE001
-                if self._keepalive_preempted:
-                    return {"ok": False, "skipped": True, "error": "preempted by a principal prompt"}
+                if self._keepalive_preempted_by:
+                    return preempted()
                 return {"ok": False, "error": str(exc)}
             finally:
                 task = self._keepalive_prompt_task
@@ -1619,7 +1638,7 @@ class AntigravityCoordinatorHost:
                 if task is not None and not task.done():
                     task.cancel()
                 self._keepalive_in_progress = False
-                self._keepalive_preempted = False
+                self._keepalive_preempted_by = ""
                 # KA-3: usage_update events were muted during the ping: sync context counts from the driver
                 if self.driver is not None:
                     used = int(self.driver.context_used or 0)
@@ -1654,6 +1673,10 @@ class AntigravityCoordinatorHost:
         assert self.driver is not None
         self._set_memory_turn_origin("system")
         res = await self._guard_wedged(self.driver.compact(**self._watchdog_kwargs()), "/compact")
+        if self.lifecycle is not None:
+            self.lifecycle.on_usage_update(self.driver.context_used, self.driver.context_size)
+        if self.keepalive is not None:
+            self.keepalive.on_compaction_complete(self.driver.context_used)
         if self.auto_approve is not None:
             self.auto_approve.challenges.prune(
                 session_id=self.driver.session_id,
@@ -1735,6 +1758,7 @@ class AntigravityCoordinatorHost:
     async def compact_with_memory_flush(self) -> dict[str, Any]:
         """Flush vendored project-memory (if warranted), then run ACP /compact."""
         assert self.driver is not None
+        await self._preempt_keepalive("/compact")
         async with self._turn_lock:
             return await self._compact_unlocked()
 
@@ -1795,6 +1819,7 @@ class AntigravityCoordinatorHost:
     async def clear_session_with_memory_flush(self) -> None:
         """Flush vendored project-memory, rotate to fresh session/new, and inject hansa status."""
         assert self.driver is not None
+        await self._preempt_keepalive("/clear")
         async with self._turn_lock:
             await self._clear_session_unlocked()
 

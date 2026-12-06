@@ -87,7 +87,8 @@ DEFAULT_POLICY: dict[str, Any] = {
         "enabled": True,                    # Keep agy's ~5-minute implicit prompt cache warm between turns / worker runs
         "ttl_sec": 300,                     # Upstream prompt cache TTL reference (seconds)
         "interval_sec": 240,                # Silent keepalive ping interval (60s before 5-min expiry)
-        "max_idle_minutes": 30,             # Auto-pause after N minutes of user/inbox inactivity (prevents overnight burn)
+        "max_idle_minutes": 50,             # Auto-pause after N minutes of user/inbox inactivity (prevents overnight burn)
+        "pre_sleep_compact_tokens": 200_000,  # Compact a warm context before the idle pause (0 disables)
         "extend_while_workers_active": True,# Keep cache warm while hansa serve workers or helpers are actively running
         "max_pings_per_hour": 15,           # Rolling hourly hard rate limit
         "min_context_tokens": 16_000,       # Skip pinging small/empty sessions below implicit-cache threshold
@@ -285,6 +286,10 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         mct = ka.get("min_context_tokens")
         if mct is not None and (isinstance(mct, bool) or not isinstance(mct, int) or mct < 0):
             problems.append("keepalive.min_context_tokens must be a non-negative integer")
+        if "pre_sleep_compact_tokens" in ka:
+            threshold = ka["pre_sleep_compact_tokens"]
+            if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0:
+                problems.append("keepalive.pre_sleep_compact_tokens must be a non-negative integer")
         scm = ka.get("stop_on_consecutive_misses")
         if scm is not None and (isinstance(scm, bool) or not isinstance(scm, int) or scm < 0):
             problems.append("keepalive.stop_on_consecutive_misses must be a non-negative integer")

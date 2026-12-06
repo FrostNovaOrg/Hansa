@@ -3857,6 +3857,201 @@ class ACPHostHardeningTest(DeskCase):
         self.assertEqual(ping(host, drv, usage(20_000, 61_500, 650))["cached_read_tokens"], 0)  # still a delta
 
 
+    def test_keepalive_yields_to_pending_and_running_idle_compaction(self) -> None:
+        from unittest import mock
+
+        async def run(fail):
+            host, _ = self._host(_HostDriver())
+            started, finish = asyncio.Event(), asyncio.Event()
+
+            async def compact():
+                started.set()
+                await finish.wait()
+                if fail:
+                    raise RuntimeError("compact failed")
+
+            lc = host.lifecycle = lifecycle.ContextLifecycleManager(
+                self.desk, on_compact=compact, on_clear=mock.AsyncMock(), clock=lambda: 1000.0,
+            )
+            lc.idle_since = 999.0
+            lc.on_usage_update(319_999, 1_048_576)
+            self.assertTrue(host._can_run_keepalive())
+            lc.on_usage_update(320_000, 1_048_576)
+            self.assertTrue(lc.idle_compact_pending())  # even before the 60-second timer expires
+            self.assertFalse(host._can_run_keepalive())
+            lc.idle_since = 900.0
+            await asyncio.wait_for(started.wait(), 5)
+            self.assertTrue(lc._running_action)
+            self.assertFalse(lc.idle_compact_pending())
+            self.assertFalse(host._can_run_keepalive())
+            finish.set()
+            await asyncio.wait_for(lc._action_task, 5)
+            self.assertTrue(lc.tried_compact)
+            self.assertTrue(host._can_run_keepalive())
+            await lc.aclose()
+
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                asyncio.run(run(fail))
+
+    def test_compact_and_clear_preempt_an_inflight_cache_ping(self) -> None:
+        from unittest import mock
+        from hansa.acp_host.keepalive import CacheKeepaliveManager
+
+        async def run(command):
+            started = asyncio.Event()
+
+            async def wait_for_cancel():
+                started.set()
+                await asyncio.Event().wait()
+
+            drv = _HostDriver([wait_for_cancel])
+            drv.context_used = 230_000
+            host, _ = self._host(drv)
+            host.policy["memory"]["enabled"] = False
+            lc = host.lifecycle = lifecycle.ContextLifecycleManager(
+                self.desk, on_compact=host.compact_with_memory_flush, on_clear=host.clear_session_with_memory_flush,
+            )
+            now = [10_000.0]
+            ka = host.keepalive = CacheKeepaliveManager(on_ping=host.run_keepalive_ping, clock=lambda: now[0])
+            ka.on_real_turn_end(drv.context_used)
+            now[0] += 240
+            ping = asyncio.create_task(ka.ping_now())
+            await asyncio.wait_for(started.wait(), 5)
+            if command == "/compact":
+                async def shrink():
+                    drv.context_used = 12_000
+                    return {"text": "compacted"}
+                drv.replies.append(shrink)
+                result = await asyncio.wait_for(host.compact_with_memory_flush(), 5)
+                self.assertEqual(result["text"], "compacted")
+                self.assertEqual((lc.context_used, lc.context_size), (12_000, drv.context_size))
+                self.assertEqual((ka.context_used, ka.last_cache_touch_ts), (12_000, now[0]))
+                self.assertEqual(ka.last_real_activity_ts, 10_000)
+                self.assertEqual(ka.status_dict()["state"], "standby")
+            else:
+                drv.close_session = mock.AsyncMock()
+                host._open_coordinator_session = mock.AsyncMock()
+                host._hansa_status_snippet = mock.AsyncMock(return_value="")
+                await asyncio.wait_for(host.clear_session_with_memory_flush(), 5)
+                drv.close_session.assert_awaited_once()
+                self.assertEqual(ka.context_used, 0)
+            preempted = await ping
+            self.assertTrue(preempted["skipped"])
+            self.assertIn(command, preempted["error"])
+            self.assertEqual(drv.cancels, 1)
+            self.assertEqual(ka.pings_sent, 0)
+            self.assertIsNone(ka._timer_task)
+            await ka.aclose()
+            await lc.aclose()
+
+        for command in ("/compact", "/clear"):
+            with self.subTest(command=command):
+                asyncio.run(run(command))
+
+    def test_pre_sleep_compaction_allows_flush_tools_and_skips_a_second_attempt(self) -> None:
+        from unittest import mock
+        from hansa.acp_host import runtime
+        from hansa.acp_host.keepalive import CacheKeepaliveManager
+
+        async def run():
+            drv = _HostDriver()
+            host, _ = self._host(drv)
+            lc = host.lifecycle = lifecycle.ContextLifecycleManager(
+                self.desk, on_compact=host.compact_with_memory_flush, on_clear=host.clear_session_with_memory_flush,
+            )
+            now = [10_000.0]
+            ka = host.keepalive = CacheKeepaliveManager(
+                on_ping=host.run_keepalive_ping, on_pre_sleep_compact=host._run_pre_sleep_compact,
+                can_ping=host._can_run_keepalive, clock=lambda: now[0],
+            )
+            host.auto_approve = mock.Mock()
+            host.auto_approve.evaluate_pre_tool_use = mock.AsyncMock(return_value={"decision": "auto_approve"})
+
+            async def flush():
+                self.assertTrue(host._turn_lock.locked())
+                self.assertTrue(ka.pinging)
+                self.assertFalse(host._keepalive_in_progress)
+                decision = await host._handle_pre_tool_use_rpc({"payload": {
+                    "conversationId": drv.session_id, "toolCall": {"id": "flush", "name": "note", "args": {}},
+                }})
+                self.assertEqual(decision["decision"], "auto_approve")
+                return {"text": "saved"}
+
+            drv.replies = [flush]
+            ka.on_real_turn_end(200_000)
+            now[0] += 3000
+            ka.last_cache_touch_ts = now[0] - 120
+            with mock.patch.object(runtime, "build_pre_compact_prompt", return_value="flush memory"), \
+                    mock.patch.object(runtime, "mark_pre_compact_flushed") as flushed:
+                ka.reschedule()
+                await asyncio.wait_for(ka._timer_task, 5)
+                flushed.assert_called_once_with(drv.session_id)
+            self.assertTrue(lc.tried_compact)
+            self.assertFalse(await host._run_pre_sleep_compact())
+            self.assertEqual(drv.prompts, [("flush memory", "system"), ("/compact", "system")])
+            self.assertEqual(ka.paused_reason, "idle_expired")
+            await ka.aclose()
+            await lc.aclose()
+
+        asyncio.run(run())
+
+    def test_pre_sleep_compaction_checks_availability_under_the_turn_lock(self) -> None:
+        from unittest import mock
+
+        async def run():
+            drv = _HostDriver()
+            host, _ = self._host(drv)
+            host._compact_unlocked = mock.AsyncMock()
+            async with host._turn_lock:
+                self.assertFalse(await asyncio.wait_for(host._run_pre_sleep_compact(), 5))
+            drv.is_running = False
+            self.assertFalse(await host._run_pre_sleep_compact())
+            drv.is_running = True
+            host._closed = True
+            self.assertFalse(await host._run_pre_sleep_compact())
+            host._closed = False
+            host.inbox_bridge = mock.Mock()
+            host.inbox_bridge.empty.side_effect = [True, False]  # inbox delivery during lock acquisition
+            self.assertFalse(await host._run_pre_sleep_compact())
+            host._compact_unlocked.assert_not_awaited()
+            host.inbox_bridge = None
+            self.assertTrue(await host._run_pre_sleep_compact())  # lifecycle manager is optional
+            host._compact_unlocked.assert_awaited_once_with()
+
+        asyncio.run(run())
+
+    def test_working_compaction_waits_for_turn_end_to_rearm_keepalive(self) -> None:
+        from hansa.acp_host.keepalive import CacheKeepaliveManager
+
+        async def run():
+            drv = _HostDriver()
+            drv.context_used = 390_000
+            host, _ = self._host(drv)
+            host.policy["memory"]["enabled"] = False
+            lc = host.lifecycle = lifecycle.ContextLifecycleManager(
+                self.desk, on_compact=host.compact_with_memory_flush, on_clear=host.clear_session_with_memory_flush,
+            )
+            observed = []
+
+            def record_state():
+                observed.append((ka.busy, ka.context_used, ka._timer_task is not None))
+
+            ka = host.keepalive = CacheKeepaliveManager(on_ping=host.run_keepalive_ping, on_state_change=record_state)
+
+            async def shrink():
+                drv.context_used = 40_000
+                return {"text": "compacted"}
+
+            drv.replies = [{"text": "answer"}, shrink]
+            self.assertEqual((await host.send_prompt("question"))["text"], "answer")
+            self.assertEqual(observed, [(True, 40_000, False), (False, 40_000, True)])
+            self.assertEqual(lc.context_used, 40_000)
+            await ka.aclose()
+            await lc.aclose()
+
+        asyncio.run(run())
+
     def test_ka3_ka4_keepalive_syncs_context_and_yields_to_a_principal_prompt(self) -> None:
         from unittest import mock
 
