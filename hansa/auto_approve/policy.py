@@ -42,12 +42,15 @@ that no LLM classifier may ever override:
 - Shell parsing is quote-aware: newlines, `$` and backticks count as plain text only inside single quotes, and an
   operator character is plain text only when quoted, so a multi-line single-quoted task text (and a quoted `';'`)
   of a prose-taking hansa command is prose; every positional task-text word is prose, ids and options are not.
+  Options are read per command exactly as hansa/cli.py's argparse defines them (`_PROSE_FORM_OPTIONS`, tested
+  against the real parser), and `--` ends the options as in argparse.
 - Writes never follow links: a write through any symbolic link (also a linked folder below the desk or a lane
   repository) or to a hardlinked file is hard-denied; reads of unprotected in-root links are unaffected.
 - The coordinator and operator never change lane repositories or the desk's worktrees/, by file tool or by a
   file-changing shell command (`_lane_shell_write`): a Tier-0 hard deny.
 - `always_ask_patterns` is checked after every hard-floor check and before every Tier-0 approval (MCP tools, the
-  active-output read, read-only helpers, the fast paths).
+  active-output read, read-only helpers, the fast paths). Configured no-read roots come first even for the
+  active-output read: such a read is a hard deny, never a challenge.
 """
 from __future__ import annotations
 
@@ -830,17 +833,32 @@ def _reader_scope(
     return scope
 
 
-# Options of the prose-taking hansa commands (hansa/cli.py), by what their value is. A flag takes none; a prose
-# option's value is free text; every other option's value (ids, choices, numbers, models, paths) is not prose.
-_PROSE_FLAG_OPTIONS = (
-    "--holds", "--fresh", "--update", "--closed", "--json", "--all", "--help",
-)
-_PROSE_TEXT_OPTIONS = ("--why", "--title")
-_PROSE_VALUE_OPTIONS = (
-    "--after", "--goal", "--lane", "--effort", "--model", "--max-turns", "--close", "--page", "--by", "--task",
-    "--replaces", "--desk", *PROSE_PATH_OPTIONS,
-)
-_PROSE_KNOWN_OPTIONS = (*_PROSE_FLAG_OPTIONS, *_PROSE_TEXT_OPTIONS, *_PROSE_VALUE_OPTIONS)
+# Options of the prose-taking hansa commands, per command, exactly as hansa/cli.py's argparse defines them (a test
+# compares these tables with the real parser): a flag takes no value; a text option's value is free text (prose);
+# every other option's value (ids, choices, numbers, models, lanes, and the files of --file / --attach) is checked.
+# `--desk` is hansa's global option: after the command it never names this desk (see _pin_desk), so it is checked.
+_VERIFY_FLAGS, _VERIFY_TEXT, _VERIFY_VALUES = ("--verify",), ("--verify-note",), ("--verify-lane", "--verify-effort")
+_PROSE_FORM_OPTIONS: dict[tuple[str, ...], tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    # form: (flags, text options, value options)
+    ("add",): (
+        ("--help", *_VERIFY_FLAGS), ("--title", *_VERIFY_TEXT),
+        ("--after", "--goal", "--attach", "--file", "--lane", "--effort", "--model", "--max-turns", *_VERIFY_VALUES),
+    ),
+    ("retry",): (
+        ("--help", "--fresh", "--update", *_VERIFY_FLAGS), _VERIFY_TEXT,
+        ("--lane", "--file", "--attach", "--effort", "--model", "--max-turns", *_VERIFY_VALUES),
+    ),
+    ("verify",): (("--help",), (), ("--effort", "--lane")),
+    ("ask",): (("--help", "--holds", "--closed"), ("--why",), ("--goal", "--close", "--page")),
+    ("decide",): (("--help",), ("--why",), ("--goal", "--by", "--task", "--replaces")),
+    ("pause",): (("--help",), (), ()),
+    ("lane", "brief"): (("--help",), (), ("--file",)),
+    ("gaps", "mark"): (("--help", "--all"), (), ()),
+    ("goal", "add"): (("--help",), ("--why",), ()),
+    ("goal", "done"): (("--help",), (), ()),
+    ("goal", "drop"): (("--help",), (), ()),
+    ("goal", "reopen"): (("--help",), (), ()),
+}
 # For each prose form: how many leading positional words are not prose (ids, a mark); the rest are prose.
 _PROSE_LEADING_IDS = {
     ("add",): 0, ("retry",): 1, ("verify",): 1, ("ask",): 0, ("decide",): 0, ("pause",): 0,
@@ -850,19 +868,19 @@ _PROSE_LEADING_IDS = {
 _GOAL_PROSE_LEADING_IDS = {"add": 0, "done": 1, "drop": 1, "reopen": 1}
 
 
-def _prose_option_kind(name: str) -> str:
-    """'flag', 'text' (a prose value) or 'value' (any other value, never prose) for one long option name, as
-    argparse would take it (a start of an option name of at least 3 characters). An unknown, short or ambiguous
-    option counts as 'value', so the word after it is checked (fail closed)."""
+def _prose_option_kind(name: str, form: tuple[str, ...] | None) -> str:
+    """'flag', 'text' (a prose value) or 'value' (any other value, never prose) for one option name of one prose form,
+    as argparse takes it: the exact name, else the one option the name is a start of (at least 3 characters).
+    An unknown, short or ambiguous option, or one of a form without a table, counts as 'value', so the word after
+    it is checked (fail closed)."""
+    flags, texts, values = _PROSE_FORM_OPTIONS.get(form or (), ((), (), ()))
+    known = (*flags, *texts, *values)
     if not name.startswith("--"):
         return "value"
-    matches = [o for o in _PROSE_KNOWN_OPTIONS if o == name] or (
-        [o for o in _PROSE_KNOWN_OPTIONS if len(name) >= 3 and o.startswith(name)])
-    if matches and all(o in _PROSE_FLAG_OPTIONS for o in matches):
-        return "flag"
-    if matches and all(o in _PROSE_TEXT_OPTIONS for o in matches):
-        return "text"
-    return "value"
+    matches = [o for o in known if o == name] or [o for o in known if len(name) >= 3 and o.startswith(name)]
+    if len(matches) != 1:
+        return "value"
+    return "flag" if matches[0] in flags else "text" if matches[0] in texts else "value"
 
 
 def _prose_split(rest: list[str]) -> list[str]:
@@ -870,27 +888,29 @@ def _prose_split(rest: list[str]) -> list[str]:
     are not free text (ids, choices, numbers, and the files of --file / --attach), and the leading ids each form
     takes (`retry ID`, `verify ID`, `lane brief NAME`, `gaps mark ID MARK`, `goal done|drop|reopen G`, the
     subcommand of `goal`). Every other positional word is prose, a single word as much as one with spaces: hansa
-    only records it as text. Everything after a `--` is kept (checked)."""
+    only records it as text. A `--` ends the options as in argparse: every word after it is positional and goes
+    through the same rule (leading ids checked, the rest prose), so task text may start with a dash there."""
     form = next((f for f in PROSE_HANSA_FORMS if tuple(rest[: len(f)]) == f), None)
     if form is None:
         return list(rest)
     out: list[str] = list(form)
     leading = _PROSE_LEADING_IDS.get(form, 0)
     goal = form == ("goal",)
+    options_form: tuple[str, ...] | None = None if goal else form
     positional = 0
     sub_ids: int | None = None
     words = rest[len(form):]
-    i = 0
+    i, end_opts = 0, False
     while i < len(words):
         w = words[i]
         i += 1
-        if w == "--":
-            # every word after `--` is kept and checked (fail closed: a rare form, never treated as prose)
-            out.extend(words[i - 1:])
-            break
-        if w.startswith("-") and w != "-":
+        if not end_opts and w == "--":
+            end_opts = True
+            out.append(w)
+            continue
+        if not end_opts and w.startswith("-") and w != "-":
             name, eq, val = w.partition("=")
-            kind = _prose_option_kind(name)
+            kind = _prose_option_kind(name, options_form)
             out.append(name)
             if kind == "flag":
                 if eq:
@@ -899,6 +919,11 @@ def _prose_split(rest: list[str]) -> list[str]:
             if not eq:
                 if i >= len(words):
                     continue
+                if words[i] == "--":
+                    # argparse refuses an option whose value would be `--`: a malformed form, so every word left is
+                    # kept and checked (fail closed)
+                    out.extend(words[i:])
+                    break
                 val = words[i]
                 i += 1
             if kind == "value":
@@ -909,6 +934,7 @@ def _prose_split(rest: list[str]) -> list[str]:
             if positional == 0:
                 out.append(w)  # the goal subcommand
                 sub_ids = _GOAL_PROSE_LEADING_IDS.get(w)
+                options_form = ("goal", w) if sub_ids is not None else None
                 positional += 1
                 continue
             if sub_ids is None or positional - 1 < sub_ids:
@@ -1283,10 +1309,44 @@ _GIT_READ_SUBCOMMANDS = frozenset({
     "diff-tree", "diff-files", "diff-index", "var", "range-diff",
 })
 _GIT_VALUE_GLOBALS = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env")
-_GIT_LIST_WRITE_FLAGS = frozenset({
-    "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u", "--delete", "--move", "--copy", "--force", "--set-upstream-to",
-    "--unset-upstream", "--edit-description", "--track", "--no-track", "-a", "-s", "--annotate", "--sign",
+# Options that make `git branch` / `git tag` change refs (a listing form with one of them is a write). For a branch,
+# -a/--all, -r/--remotes, -v/--verbose only list; for a tag, -a/--annotate, -s/--sign and -u create one.
+_GIT_BRANCH_WRITE_LONG = frozenset({
+    "--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream", "--edit-description",
+    "--track", "--no-track", "--create-reflog", "--recurse-submodules",
 })
+_GIT_BRANCH_WRITE_SHORT = "dDmMcCfut"
+_GIT_TAG_WRITE_LONG = frozenset({
+    "--delete", "--force", "--annotate", "--sign", "--local-user", "--message", "--file", "--edit", "--create-reflog",
+    "--trailer",
+})
+_GIT_TAG_WRITE_SHORT = "dfasumFe"
+
+
+def _git_ref_writes(sub: str, rest: list[str]) -> bool:
+    """Whether `git branch|tag REST` creates, changes or removes a ref (a plain listing does not)."""
+    long_w, short_w = ((_GIT_BRANCH_WRITE_LONG, _GIT_BRANCH_WRITE_SHORT) if sub == "branch"
+                       else (_GIT_TAG_WRITE_LONG, _GIT_TAG_WRITE_SHORT))
+    listing_opts = ("-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at")
+    positional = [w for w in rest if not w.startswith("-")]
+    for w in rest:
+        name = w.partition("=")[0]
+        if w.startswith("--"):
+            if name in long_w or (len(name) > 3 and any(o.startswith(name) for o in long_w)
+                                   and not any(o.startswith(name) for o in ("--list", "--all", "--remotes",
+                                                                          "--verbose", "--contains", "--merged",
+                                                                          "--no-merged", "--no-contains",
+                                                                          "--points-at", "--sort", "--format",
+                                                                          "--column", "--no-column", "--color",
+                                                                          "--no-color", "--abbrev", "--no-abbrev",
+                                                                          "--show-current", "--ignore-case",
+                                                                          "--omit-empty"))):
+                return True
+        elif w.startswith("-") and len(w) > 1 and set(w[1:]) & set(short_w):
+            return True
+    listing = not positional or any(w.partition("=")[0] in listing_opts for w in rest) \
+        or any(w == "--show-current" for w in rest)
+    return not listing
 
 
 def _git_writes(args: list[str]) -> tuple[bool, list[str]]:
@@ -1312,9 +1372,7 @@ def _git_writes(args: list[str]) -> tuple[bool, list[str]]:
     first = rest[0] if rest else ""
     positional = [w for w in rest if not w.startswith("-")]
     if sub in ("branch", "tag"):
-        listing = not positional or any(w in ("-l", "--list", "--contains", "--merged", "--no-merged", "--points-at")
-                                         for w in rest)
-        return not (listing and not any(w.partition("=")[0] in _GIT_LIST_WRITE_FLAGS for w in rest)), dirs
+        return _git_ref_writes(sub, rest), dirs
     if sub == "remote":
         return not (not positional and all(w in ("-v", "--verbose") for w in rest)
                     or first in ("show", "get-url")), dirs
@@ -1332,9 +1390,16 @@ def _git_writes(args: list[str]) -> tuple[bool, list[str]]:
     return True, dirs
 
 
-def _program_and_args(seg: list[str]) -> tuple[str, list[str]]:
-    """The program a command segment runs (its basename) and its arguments, past `NAME=VALUE` assignments and
-    wrappers such as env, nice, timeout, xargs and nohup."""
+# Wrapper options that set the working folder of the program they run (`env -C DIR`, `env --chdir=DIR`, `sudo -D`).
+_WRAPPER_CHDIR = {"env": ("-C", "--chdir"), "sudo": ("-D", "--chdir")}
+
+
+def _program_and_args(seg: list[str]) -> tuple[str, list[str], list[str]]:
+    """The program a command segment runs (its basename), its arguments, and the working folders wrappers move it to
+    (in order, each relative to the one before), past `NAME=VALUE` assignments and wrappers such as env, nice,
+    timeout, xargs and nohup. `env -S STRING` runs the words of STRING, so they are read as the rest of the segment."""
+    chdirs: list[str] = []
+    seg = list(seg)
     i = 0
     while i < len(seg):
         w = seg[i]
@@ -1344,17 +1409,42 @@ def _program_and_args(seg: list[str]) -> tuple[str, list[str]]:
         prog = os.path.basename(w)
         if prog in _WRAPPERS:
             takes = _WRAPPERS[prog]
+            chdir_opts = _WRAPPER_CHDIR.get(prog, ())
             i += 1
             while i < len(seg) and (seg[i].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[i])):
-                name = seg[i].partition("=")[0]
+                word = seg[i]
                 i += 1
-                if name in takes and "=" not in seg[i - 1]:
-                    i += 1
+                if word == "--":
+                    break
+                if not word.startswith("-"):
+                    continue  # env's NAME=VALUE
+                name, eq, val = word.partition("=")
+                if word.startswith("--"):
+                    # a long option, or (getopt) a start of one of 4+ characters
+                    full = next((o for o in (*takes, *chdir_opts) if o.startswith("--")
+                                 and (o == name or (len(name) > 3 and o.startswith(name)))), "")
+                    if not full:
+                        continue
+                    if not eq:
+                        val = seg[i] if i < len(seg) else ""
+                        i += 1
+                else:
+                    full = word[:2]
+                    if full not in takes and full not in chdir_opts:
+                        continue
+                    val = word[2:]
+                    if not val:
+                        val = seg[i] if i < len(seg) else ""
+                        i += 1
+                if full in chdir_opts:
+                    chdirs.append(val)
+                elif prog == "env" and full in ("-S", "--split-string"):
+                    seg[i:i] = _shell_words(val) or val.split()  # the words env runs
             if prog == "timeout" and i < len(seg):
                 i += 1  # the duration
             continue
-        return prog, seg[i + 1:]
-    return "", []
+        return prog, seg[i + 1:], chdirs
+    return "", [], chdirs
 
 
 def _segment_mutates(prog: str, args: list[str]) -> tuple[bool, list[str]]:
@@ -1382,12 +1472,87 @@ def _segment_mutates(prog: str, args: list[str]) -> tuple[bool, list[str]]:
     return False, []
 
 
+def _shell_tokens(command: str) -> list[tuple[str, bool]] | None:
+    """(word, is_operator) tokens of a shell command, quote-aware: a run of UNQUOTED, unescaped `();<>|&` is one
+    operator token and an unquoted line break is a `;`; the same characters quoted or escaped are part of a word
+    (so `grep '>' app.txt` has no redirection). A descriptor number right before a redirection (`2>`) is dropped.
+    Single quotes keep everything; in double quotes a backslash escapes `\\ " $` and a backtick. None when a quote is
+    left open (the caller then reads the command loosely, fail closed). `#` starts no comment (stricter)."""
+    out: list[tuple[str, bool]] = []
+    word: list[str] = []
+    has_word = False
+    i, n = 0, len(command)
+
+    def end_word() -> None:
+        nonlocal word, has_word
+        if has_word:
+            out.append(("".join(word), False))
+        word, has_word = [], False
+
+    while i < n:
+        c = command[i]
+        if c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return None
+            word.append(command[i + 1:j])
+            has_word = True
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and command[i] != '"':
+                if command[i] == "\\" and i + 1 < n and command[i + 1] in '\\"$`\n':
+                    if command[i + 1] != "\n":
+                        word.append(command[i + 1])
+                    i += 2
+                    continue
+                word.append(command[i])
+                i += 1
+            if i >= n:
+                return None
+            has_word = True
+            i += 1
+            continue
+        if c == "\\":
+            if i + 1 < n and command[i + 1] != "\n":
+                word.append(command[i + 1])
+                has_word = True
+            i += 2
+            continue
+        if c in "\r\n":
+            end_word()
+            out.append((";", True))
+            i += 1
+            continue
+        if c in " \t":
+            end_word()
+            i += 1
+            continue
+        if c in "();<>|&":
+            j = i
+            while j < n and command[j] in "();<>|&":
+                j += 1
+            if has_word and "".join(word).isdigit() and command[i] in "<>":
+                word, has_word = [], False  # `2>file`: the descriptor, not a word
+            end_word()
+            out.append((command[i:j], True))
+            i = j
+            continue
+        word.append(c)
+        has_word = True
+        i += 1
+    end_word()
+    return out
+
+
 def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes: list[Path]) -> bool:
     """Whether a shell command changes files inside a lane repository or the desk's lane worktrees: a redirection
     (`>`, `>>`, `&>`, ...) into one, or a file-changing program (cp, mv, rm, touch, mkdir, tee, in-place sed or
     perl, patch, chmod, a git write subcommand, an interpreter's inline code, ...) run in one or naming a path in
-    one. `cd DIR` inside the command moves the working folder for what follows. Reading commands never count.
-    A command the shell cannot split, or one with a line break, is also read line by line and loosely (fail closed)."""
+    one. `cd DIR` inside the command moves the working folder for what follows, and a wrapper's `env -C DIR` /
+    `--chdir` moves the program's own. Only unquoted operator characters redirect or separate (`_shell_tokens`).
+    Reading commands never count. A command with an unclosed quote is read loosely (fail closed)."""
     roots: list[str] = []
     for r in lane_trees:
         for spelling in (os.path.normpath(str(r)), _real(r)):
@@ -1419,7 +1584,7 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
         def finish(seg: list[str], at: Path) -> tuple[bool, Path]:
             if not seg:
                 return False, at
-            prog, args = _program_and_args(seg)
+            prog, args, chdirs = _program_and_args(seg)
             if prog in ("cd", "pushd"):
                 target = next((a for a in args if not a.startswith("-")), "")
                 if not target:
@@ -1430,20 +1595,26 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
             mutates, dirs = _segment_mutates(prog, args)
             if not mutates:
                 return False, at
-            if in_lane(str(at)) or any(names_lane(d, at) for d in dirs):
+            # the program's own working folder: a wrapper such as `env -C DIR` moves it (each relative to the last)
+            run_at = at
+            for d in chdirs:
+                expanded = _expand_home(d, homes)[0] if d else str(run_at)
+                run_at = Path(os.path.normpath(expanded if os.path.isabs(expanded)
+                                               else os.path.join(str(run_at), expanded)))
+            if in_lane(str(run_at)) or any(names_lane(d, run_at) for d in dirs):
                 return True, at
-            if any(names_lane(w, at) for w in args) or mentions_lane(" ".join(args)):
+            if any(names_lane(w, run_at) for w in args) or mentions_lane(" ".join([*chdirs, *args])):
                 return True, at
             return False, at
 
-        for w in words:
+        for w, is_op in words:
             if redirect_next:
                 redirect_next = False
                 if dup and (w.isdigit() or w == "-"):
                     continue  # `2>&1`, `>&-`: a descriptor, not a file
-                if not _is_operator(w) and names_lane(w, at):
+                if not is_op and names_lane(w, at):
                     return True
-            if _is_operator(w):
+            if is_op:
                 if ">" in w:
                     redirect_next, dup = True, w.endswith("&") or w.startswith(">&")
                     continue
@@ -1468,19 +1639,10 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
             return False
         return in_lane(str(cwd)) or mentions_lane(line) or any(names_lane(w, cwd) for w in words)
 
-    parsed = _shell_words(command)
-    if parsed is not None and strict(parsed):
-        return True
-    if parsed is None:
+    tokens = _shell_tokens(command)
+    if tokens is None:
         return loose(command)
-    if "\n" in command or "\r" in command:
-        for line in re.split(r"[\r\n]+", command):
-            if not line.strip():
-                continue
-            words = _shell_words(line)
-            if (strict(words) if words is not None else loose(line)):
-                return True
-    return False
+    return strict(tokens)
 
 
 # ---------------------------------------------------------------------------------------------- hansa commands
@@ -1704,7 +1866,11 @@ def _active_output_read(
     cwd: Path,
     agy_home: Path | str | None,
     active_conversation_id: str,
+    no_read_roots: list[Path] | None = None,
 ) -> bool:
+    """Whether a read is the coordinator's carve-out for its own active conversation's truncated tool output. Never
+    when the target (as written, through any link, or by its realpath) lies in a configured no-read root or a home
+    credential folder: such a read falls through to the protected-path floor and is hard-denied."""
     if tool_name not in ACTIVE_OUTPUT_READ_TOOLS or not agy_home or not active_conversation_id:
         return False
     # Only the TARGET path counts: a `cwd` argument is never the file read (cwd-only calls get no carve-out), and an
@@ -1712,6 +1878,12 @@ def _active_output_read(
     paths, unclear = _path_args(tool_name, args, include_cwd=False)
     if unclear or not paths:
         return False
+    nr = list(no_read_roots or [])
+    hard = _hard_roots(nr, _homes(agy_home))
+    for p in paths:
+        full = p if os.path.isabs(p) else os.path.join(str(cwd), p)
+        if _is_protected_path(full, cwd, nr, hard_roots=hard, check_names=False):
+            return False
     return all(
         active_output_path_ok(p, cwd=cwd, agy_home=agy_home, active_conversation_id=active_conversation_id)
         for p in paths
@@ -1875,6 +2047,7 @@ def _evaluate_tier0(
     # 2b. Decision #6: the coordinator reads its own active conversation's truncated tool output (read only; held)
     if fast is None and norm_role == "coordinator" and _active_output_read(
         tool_name or "", args, cwd=cwd, agy_home=agy_home, active_conversation_id=active_conversation_id,
+        no_read_roots=nr,
     ):
         fast = Tier0Verdict("auto_approve", "Read of the active conversation's own truncated tool output.")
 

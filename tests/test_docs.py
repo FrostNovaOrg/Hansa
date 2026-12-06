@@ -302,13 +302,17 @@ class DocsTest(unittest.TestCase):
         for term in ("never create a challenge", "`always_ask_patterns`", "`/approve <id>`", "`CLAUDE.md`",
                      "`AGENTS.md`", "untrusted", "`settings.json`", "`antigravity-coordinator.json`", "`git push`",
                      "single quotes", "double quotes", "hansa/cli.py::permissions", "symbolic link", "hardlinked file",
-                     "`worktrees/`", "shell commands", "in-place `sed`", "Reading commands", "before every Tier-0 approval",
+                     "`worktrees/`", "shell commands", "in-place `sed`", "Standard read-only commands are not affected", "before every Tier-0 approval",
                      "Hansa's own MCP tools", "scout and reviewer reads", "trips lockdown", "`/autoreview unlock`",
-                     "`';'`", "stands alone", "`--why`", "after `--`"):
+                     "`';'`", "stands alone", "`--why`", "`--verify-note`", "`--` ends the options",
+                     "`env -C DIR`", "`git branch -a`", "`grep '>' FILE`", "Inline interpreter code",
+                     "hard-denied as a precaution", "checked before `always_ask_patterns`",
+                     "the active conversation's tool output"):
             with self.subTest(term=term):
                 self.assertIn(term, section)
         # reads of an unprotected in-root link stay allowed: the guide must not say every linked target is refused
         self.assertNotIn("symlinked or hardlinked targets", section)
+        self.assertNotIn("Every word after `--` is checked", section)
         self.assertIn("Reading an unprotected link or hardlink", section)
         approve = next(line for line in guide.splitlines() if line.startswith("- `/approve <id>`"))
         for term in ("`principal_approve`", "never cached", "without another classifier review"):

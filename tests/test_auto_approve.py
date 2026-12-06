@@ -3654,7 +3654,10 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
                 self.assertIsNone(_plain_words(command))
                 self.assertNotEqual(self.cmd(command).decision, "auto_approve")
         # single prose words are prose; ids, option values and files are not
-        self.assertEqual(_prose_split(["add", "CLAUDE.md", "--lane", "a", "--why", "x"]), ["add", "--lane", "a", "--why"])
+        self.assertEqual(_prose_split(["add", "CLAUDE.md", "--lane", "a", "--title", "x"]), ["add", "--lane", "a", "--title"])
+        # options are per command: `hansa add` has no --why, so its value is checked like any unknown option's
+        self.assertEqual(_prose_split(["add", "x", "--why", "y"]), ["add", "--why", "y"])
+        self.assertEqual(_prose_split(["ask", "x", "--why", "y"]), ["ask", "--why"])
         self.assertEqual(_prose_split(["retry", "t1", "CLAUDE.md"]), ["retry", "t1"])
         self.assertEqual(_prose_split(["lane", "brief", "a", "x"]), ["lane", "brief", "a"])
         self.assertEqual(_prose_split(["gaps", "mark", "v1", "fixed", "CLAUDE.md"]), ["gaps", "mark", "v1", "fixed"])
@@ -3671,7 +3674,7 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
                         "hansa gaps mark .agents/x fixed why", "hansa goal done .hansa/x outcome",
                         "hansa add x --lane .hansa/x", "hansa add x --goal=CLAUDE.md", "hansa add x --file secrets/k",
                         "hansa add x --fi=secrets/k", "hansa ask x --wh CLAUDE.md --file .hansa/x",
-                        "hansa goal show CLAUDE.md", "hansa add x -- --file secrets/k"):
+                        "hansa goal show CLAUDE.md", "hansa retry -- CLAUDE.md x"):
             with self.subTest(command=command):
                 v = self.cmd(command)
                 self.assertEqual((v.decision, v.challengeable), ("deny", False))
@@ -3857,6 +3860,184 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
             self.assertEqual((r["decision"], svc2.is_locked_down("s-g7"), seen2), ("deny", True, []))
 
         asyncio.run(run())
+
+
+class ApprovalPolicyThirdRoundTest(ApprovalPolicyUpgradeTest):
+    """g7 third round: argparse-exact prose options and `--`, the lane guard's branch/tag, quoting and `env -C`
+    handling, no-read roots before the active-output carve-out, and direct one-time-grant revision checks."""
+
+    @staticmethod
+    def _cli_parser():
+        """hansa/cli.py's real top-level argparse parser (captured at parse time, nothing is run)."""
+        import argparse
+
+        from hansa import cli
+
+        class _Captured(Exception):
+            pass
+
+        captured = {}
+
+        def capture(self, *a, **k):
+            captured["parser"] = self
+            raise _Captured()
+
+        with unittest.mock.patch.object(argparse.ArgumentParser, "parse_known_args", capture), \
+                unittest.mock.patch.object(argparse.ArgumentParser, "parse_args", capture):
+            try:
+                cli.main(["status"])
+            except _Captured:
+                pass
+        return captured["parser"]
+
+    # ------------------------------------------------------------------ prose options match hansa/cli.py
+
+    def test_prose_option_tables_match_the_cli_parsers_with_no_drift(self) -> None:
+        import argparse
+
+        from hansa.auto_approve.policy import _PROSE_FORM_OPTIONS
+
+        def subparsers(p):
+            return next(a.choices for a in p._actions if isinstance(a, argparse._SubParsersAction))
+
+        top = self._cli_parser()
+        self.assertEqual(set(_PROSE_FORM_OPTIONS), {("add",), ("retry",), ("verify",), ("ask",), ("decide",),
+                                                    ("pause",), ("lane", "brief"), ("gaps", "mark"), ("goal", "add"),
+                                                    ("goal", "done"), ("goal", "drop"), ("goal", "reopen")})
+        for form, (flags, texts, values) in _PROSE_FORM_OPTIONS.items():
+            with self.subTest(form=form):
+                parser = top
+                for word in form[:1] if form[0] == "gaps" else form:
+                    parser = subparsers(parser)[word]
+                real_flags, real_values = set(), set()
+                for action in parser._actions:
+                    longs = [o for o in action.option_strings if o.startswith("--")]
+                    if not longs:
+                        continue
+                    (real_flags if action.nargs == 0 else real_values).update(longs)
+                self.assertEqual(set(flags), real_flags)
+                self.assertEqual(set(texts) | set(values), real_values)
+                self.assertFalse(set(texts) & set(values))
+                # every short option of these commands is -h (any other would be checked as a value: fail closed)
+                shorts = {o for a in parser._actions for o in a.option_strings if not o.startswith("--")}
+                self.assertLessEqual(shorts, {"-h"})
+        # the free-text options are exactly the ones hansa records as text
+        self.assertEqual(_PROSE_FORM_OPTIONS[("add",)][1], ("--title", "--verify-note"))
+        self.assertEqual(_PROSE_FORM_OPTIONS[("ask",)][1], ("--why",))
+
+    def test_verify_options_and_double_dash_follow_argparse(self) -> None:
+        from hansa.auto_approve.policy import _prose_split
+
+        body = "multi\nline task: keep CLAUDE.md and hooks.json as they are"
+        for command in (f"hansa add --verify '{body}'", f"hansa add lane-a --verify --verify-note '{body}' '{body}'",
+                        f"hansa retry t1 --verify --verify-lane lane-b --verify-effort high '{body}'",
+                        "hansa add -- -CLAUDE.md", "hansa add -- --file secrets/k", "hansa add x -- -rf /",
+                        f"hansa add --lane lane-a -- '-{body}'", "hansa verify t1 -- -CLAUDE.md",
+                        "hansa ask -- --close CLAUDE.md", "hansa goal add -- -CLAUDE.md"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        self.assertEqual(_prose_split(["add", "--verify", "CLAUDE.md"]), ["add", "--verify"])
+        self.assertEqual(_prose_split(["add", "--", "-CLAUDE.md", "--file", "x"]), ["add", "--"])
+        self.assertEqual(_prose_split(["retry", "--", "t1", "-x"]), ["retry", "--", "t1"])
+        self.assertEqual(_prose_split(["gaps", "mark", "--", "v1", "fixed", "-why"]), ["gaps", "mark", "--", "v1", "fixed"])
+        for command in ("hansa add x --verify-lane .hansa/x", "hansa add x --verify-effort secrets/k",
+                        "hansa retry -- CLAUDE.md note", "hansa verify -- .hansa/x note",
+                        "hansa lane brief -- secrets/a text", "hansa goal done -- .hansa/x outcome",
+                        "hansa ask x --title CLAUDE.md", "hansa add x --ver CLAUDE.md",
+                        "hansa add x --file -- secrets/k"):
+            with self.subTest(command=command):
+                v = self.cmd(command)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    # ------------------------------------------------------------------ lane guard: env -C, quoting, branch/tag
+
+    def test_lane_guard_reads_env_chdir_quoting_and_branch_tag_flags(self) -> None:
+        repo = str(self.repo_dir)
+        (self.repo_dir / "app.txt").write_text("x", encoding="utf-8")
+        hard = (
+            (f"env -C {repo} touch generated.txt", self.desk.root),
+            (f"env --chdir={repo} touch generated.txt", self.desk.root),
+            (f"env --chdir {repo} touch generated.txt", self.desk.root),
+            (f"env -C{repo} touch generated.txt", self.desk.root),
+            ("env -C worktrees/a touch generated.txt", self.desk.root),
+            (f"env -i -C {repo} -u X touch generated.txt", self.desk.root),
+            ("git tag -a v1 -m release", self.repo_dir), ("git tag --annotate v1", self.repo_dir),
+            ("git tag -s v1", self.repo_dir), ("git tag --sign v1", self.repo_dir),
+            ("git branch -a -D old", self.repo_dir), ("git branch topic", self.repo_dir),
+            ("grep x app.txt > out.txt", self.repo_dir), ("ls 2> err.txt", self.repo_dir),
+        )
+        for command, cwd in hard:
+            with self.subTest(command=command):
+                v = self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        readers = (
+            ("grep '>' app.txt", self.repo_dir), ('grep ">" app.txt', self.repo_dir),
+            ("grep \\> app.txt", self.repo_dir), ("grep 'a;b|c&d' app.txt", self.repo_dir),
+            ("git branch -a", self.repo_dir), ("git branch --all", self.repo_dir), ("git branch -r -v", self.repo_dir),
+            ("git tag", self.repo_dir), ("git tag -l", self.repo_dir), (f"env -C {repo} ls", self.desk.root),
+            ("env -C /tmp touch generated.txt", self.desk.root), ("ls 2>/dev/null", self.repo_dir),
+        )
+        for command, cwd in readers:
+            with self.subTest(command=command):
+                v = self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)})
+                self.assertIn(v.decision, ("review", "auto_approve"))
+                asked = self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)},
+                                   always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+
+    # ------------------------------------------------------------------ no-read roots before the active-output read
+
+    def test_active_output_read_in_a_no_read_root_is_hard_denied_before_always_ask(self) -> None:
+        home = self.tmp / "agy-home"
+        steps = home / ".gemini" / "antigravity-cli" / "brain" / "conv-1" / ".system_generated" / "steps"
+        out = steps / "7" / "output.txt"
+        out.parent.mkdir(parents=True)
+        out.write_text("x", encoding="utf-8")
+        kw = dict(agy_home=home, active_conversation_id="conv-1")
+        args = {"AbsolutePath": str(out)}
+        self.assertEqual(self.tier0("read_file", args, **kw).decision, "auto_approve")
+        for root in (steps, steps / "7", home / ".gemini"):
+            for patterns in ([], [".*"]):
+                with self.subTest(root=root, patterns=patterns):
+                    v = self.tier0("read_file", args, no_read_roots=[root], always_ask_patterns=patterns, **kw)
+                    self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+        async def run() -> None:
+            seen: list = []
+            svc = AutoApprovalService(
+                desk_root=self.desk.root, authorized_repos=[self.repo_dir], no_read_roots=[steps],
+                policy_config={"enabled": True, "two_stage": False, "always_ask_patterns": [".*"]},
+                backend=None, on_challenge=seen.append, agy_home=home,
+            )
+            tb = TranscriptBuffer()
+            tb.record_principal_request("Read the output")
+            r = await svc.evaluate_pre_tool_use(
+                session_id="s-nr", role="coordinator", tool_call_id="nr1", tool_name="read_file", args=args,
+                cwd=self.desk.root, turn_origin="principal", transcript=tb, active_conversation_id="conv-1",
+            )
+            self.assertEqual((r["decision"], seen, svc.challenges.list_challenges()), ("deny", [], []))
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------------ one-time grant revisions, without prune()
+
+    def test_consume_grant_checks_each_revision_directly(self) -> None:
+        from hansa.auto_approve.challenges import ChallengeRegistry
+
+        base = dict(fingerprint="fp", session_id="s1", role="coordinator", prefix_revision=3, mode_revision=5)
+        for field, wrong in (("prefix_revision", 4), ("mode_revision", 6), ("session_id", "s2"), ("role", "operator"),
+                             ("fingerprint", "fp2")):
+            with self.subTest(field=field):
+                reg = ChallengeRegistry()
+                reg.register(tool_call_id="c1", tool_name="run_command", args={}, cwd=".", reason="r", risk="high",
+                             **base)
+                grant = reg.approve_once("c1")
+                self.assertIsNotNone(grant)
+                with unittest.mock.patch.object(reg, "prune"):  # only consume_grant's own comparison decides
+                    self.assertIsNone(reg.consume_grant(**{**base, field: wrong}))
+                    self.assertIn(grant.challenge, reg._grants)  # not consumed by the mismatch
+                    self.assertEqual(reg.consume_grant(**base), grant)
+                    self.assertIsNone(reg.consume_grant(**base))  # single use
 
 
 class _FakeClassifierDriver:
