@@ -296,6 +296,24 @@ class DocsTest(unittest.TestCase):
             with self.subTest(term=term):
                 self.assertIn(term, guide)
 
+    def test_coordinator_guide_scopes_steer_and_queue_to_pi_tui_and_states_tab_expansion(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        lines = {line.split(" — ", 1)[0]: line for line in guide.splitlines() if line.startswith("- `/")}
+        self.assertIn("(pi-tui only)", lines["- `/steer <text>` (pi-tui only)"])
+        queue = next(line for key, line in lines.items() if key.startswith("- `/queue`"))
+        self.assertIn("(pi-tui only)", queue)
+        self.assertIn("does not support `/steer` or `/queue`", queue)
+        steer = lines["- `/steer <text>` (pi-tui only)"]
+        for term in ("leading spaces", "interior spaces", "blank lines", "trailing spaces or newlines",
+                     "literal tab", "four spaces", "keeps literal tabs"):
+            with self.subTest(term=term):
+                self.assertIn(term, steer)
+        self.assertNotIn("first-line indentation, inner indentation", guide)  # the old, tab-blind promise
+        # /paste-image and /approve last stay documented for both frontends
+        self.assertIn("The plain CLI prints the path", lines["- `/paste-image`"])
+        approve = next(line for key, line in lines.items() if key.startswith("- `/approve <id>`"))
+        self.assertIn("Both forms work in pi-tui and in the plain CLI", approve)
+
     def test_coordinator_guide_and_map_describe_the_approval_floor_and_principal_grant(self):
         guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
         section = guide.split("#### Hard floor and challengeable denials", 1)[1].split("\n## ", 1)[0]
