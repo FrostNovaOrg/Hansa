@@ -1336,6 +1336,7 @@ _GIT_TAG_WRITE_SHORT = "dfasumFe"
 _GIT_LIST_VALUE_OPTIONS = (
     "--sort", "--format", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged",
 )
+_GIT_LIST_FILTER_OPTIONS = ("--points-at", "--contains", "--no-contains", "--merged", "--no-merged")
 _GIT_LIST_OPTARG_OPTIONS = ("--color", "--column", "--abbrev")
 _GIT_LIST_FLAGS = (
     "--list", "--all", "--remotes", "--verbose", "--no-color", "--no-column", "--no-abbrev", "--show-current",
@@ -1347,7 +1348,9 @@ def _git_ref_writes(sub: str, rest: list[str]) -> bool:
     """Whether `git branch|tag REST` creates, changes or removes a ref (a plain listing does not)."""
     long_w, short_w = ((_GIT_BRANCH_WRITE_LONG, _GIT_BRANCH_WRITE_SHORT) if sub == "branch"
                        else (_GIT_TAG_WRITE_LONG, _GIT_TAG_WRITE_SHORT))
-    listing_names = ("--list", *_GIT_LIST_VALUE_OPTIONS)
+    # Only these make the command a listing; `--sort`/`--format` merely shape one and,
+    # with a ref name and no `--list`, still create that ref.
+    listing_names = ("--list", "--show-current", *_GIT_LIST_FILTER_OPTIONS)
     listing_known = (*_GIT_LIST_VALUE_OPTIONS, *_GIT_LIST_OPTARG_OPTIONS, *_GIT_LIST_FLAGS)
     positional: list[str] = []
     listing = False
@@ -1366,7 +1369,7 @@ def _git_ref_writes(sub: str, rest: list[str]) -> bool:
             full = next((o for o in _GIT_LIST_VALUE_OPTIONS
                          if o == name or (len(name) > 3 and o.startswith(name))), "")
             if full:
-                listing = True
+                listing = listing or full in _GIT_LIST_FILTER_OPTIONS
                 if not eq and i < len(rest):
                     i += 1  # the option's value, given as the next word (`--sort -committerdate`)
             elif any(o == name or (len(name) > 3 and o.startswith(name)) for o in listing_names):
@@ -1509,12 +1512,13 @@ def _segment_mutates(prog: str, args: list[str]) -> tuple[bool, list[str]]:
     return False, []
 
 
-def _shell_tokens(command: str) -> list[tuple[str, bool]] | None:
+def _shell_tokens(command: str, *, parens_are_words: bool = False) -> list[tuple[str, bool]] | None:
     """(word, is_operator) tokens of a shell command, quote-aware: a run of UNQUOTED, unescaped `();<>|&` is one
     operator token and an unquoted line break is a `;`; the same characters quoted or escaped are part of a word
     (so `grep '>' app.txt` has no redirection). A descriptor number right before a redirection (`2>`) is dropped.
     Single quotes keep everything; in double quotes a backslash escapes `\\ " $` and a backtick. None when a quote is
-    left open (the caller then reads the command loosely, fail closed). `#` starts no comment (stricter)."""
+    left open (the caller then reads the command loosely, fail closed). `#` starts no comment (stricter).
+    `parens_are_words` keeps unquoted `(` and `)` inside words (a second, fail-closed reading)."""
     out: list[tuple[str, bool]] = []
     word: list[str] = []
     has_word = False
@@ -1566,9 +1570,10 @@ def _shell_tokens(command: str) -> list[tuple[str, bool]] | None:
             end_word()
             i += 1
             continue
-        if c in "();<>|&":
+        ops = ";<>|&" if parens_are_words else "();<>|&"
+        if c in ops:
             j = i
-            while j < n and command[j] in "();<>|&":
+            while j < n and command[j] in ops:
                 j += 1
             if has_word and "".join(word).isdigit() and command[i] in "<>":
                 word, has_word = [], False  # `2>file`: the descriptor, not a word
@@ -1679,7 +1684,14 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
     tokens = _shell_tokens(command)
     if tokens is None:
         return loose(command)
-    return strict(tokens)
+    if strict(tokens):
+        return True
+    # a shell may pass an unquoted `%(refname)` on as one literal word (zsh with `nonomatch`): read parentheses
+    # that way too, so `git branch --format %(refname) NAME` is still seen creating NAME (fail closed)
+    if any(is_op and ("(" in w or ")" in w) for w, is_op in tokens):
+        glued = _shell_tokens(command, parens_are_words=True)
+        return glued is not None and strict(glued)
+    return False
 
 
 # ---------------------------------------------------------------------------------------------- hansa commands

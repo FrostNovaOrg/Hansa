@@ -307,7 +307,8 @@ class DocsTest(unittest.TestCase):
                      "`';'`", "stands alone", "`--why`", "`--verify-note`", "`--` ends the options",
                      "`env -C DIR`", "`git branch -a`", "`grep '>' FILE`", "Inline interpreter code",
                      "hard-denied as a precaution", "checked before `always_ask_patterns`",
-                     "the active conversation's tool output", "file-tool write through any symbolic link",
+                     "the active conversation's tool output", "file-tool write to a symbolic link or to a hardlinked file",
+                     "through a symlinked folder inside the desk or a lane repository",
                      "is not on the hard floor", "`allow_command_prefixes`", "`env -iC DIR`", "`pushd`", "`xargs`",
                      "`git branch --list --sort -committerdate`", "`hansa gaps -- mark ...`", "fail closed",
                      "after the matched command and subcommand"):

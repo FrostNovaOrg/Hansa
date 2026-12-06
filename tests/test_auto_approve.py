@@ -4111,6 +4111,62 @@ class ApprovalPolicyFourthRoundTest(ApprovalPolicyUpgradeTest):
         asyncio.run(run())
 
 
+class ApprovalPolicyFifthRoundTest(ApprovalPolicyUpgradeTest):
+    """g7 fifth round: `--sort`/`--format` shape a listing but do not make one, so a ref name after them still
+    creates that ref; the listing filters keep skipping a value that starts with a dash."""
+
+    def run_cmd(self, command, cwd, **kw):
+        return self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)}, **kw)
+
+    def test_sort_or_format_with_a_ref_name_creates_the_ref(self) -> None:
+        for command in ("git branch --sort -committerdate newbranch", "git branch --format %(refname) newbranch",
+                        "git tag --sort -version:refname newtag", "git tag --format %(refname) newtag",
+                        "git branch --sort=-committerdate newbranch", "git tag --format=%(refname) newtag",
+                        "git branch --sor -committerdate newbranch", "git tag --form %(refname) newtag"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.repo_dir)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", False))
+
+    def test_sort_or_format_without_a_ref_name_stays_a_listing(self) -> None:
+        for command in ("git branch --sort -committerdate", "git branch --list --sort -committerdate",
+                        "git tag --sort -version:refname", "git tag --format %(refname)",
+                        "git branch --list --sort -committerdate newb*", "git tag -l --sort -version:refname 'v*'",
+                        "git branch --show-current", "git branch --show"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+
+    def test_listing_filters_skip_a_dash_leading_value(self) -> None:
+        for command in ("git branch --list --format -x", "git tag --list --format -x",
+                        "git branch --contains -x", "git branch --no-contains -x", "git branch --merged -x",
+                        "git branch --no-merged -x", "git tag --points-at -x", "git tag --contains -x",
+                        "git branch --contains -x name", "git tag --points-at -x 'v*'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_cmd(command, self.repo_dir).decision, "review")
+                asked = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+
+    def test_optional_value_options_do_not_take_the_next_word(self) -> None:
+        for command in ("git branch --color newbranch", "git branch --column newbranch",
+                        "git branch --abbrev newbranch", "git tag --column -d old"):
+            with self.subTest(command=command):
+                v = self.run_cmd(command, self.repo_dir, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    def test_service_registers_no_challenge_for_ref_creation(self) -> None:
+        async def run() -> None:
+            seen: list = []
+            svc = self.svc(None, challenges=seen, always_ask_patterns=[".*"])
+            args = {"CommandLine": "git branch --sort -committerdate newbranch", "Cwd": str(self.repo_dir)}
+            r = await self.ask(svc, "run_command", args, call_id="rf1")
+            self.assertEqual(r["decision"], "deny")
+            self.assertEqual(seen, [])
+            self.assertEqual(svc.challenges.list_challenges("s-g7"), [])
+
+        asyncio.run(run())
+
+
 class _FakeClassifierDriver:
     """Stands in for ACPProcessDriver inside AgyACPClassifierBackend (no agy acp process)."""
 
