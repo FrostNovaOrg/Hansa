@@ -296,6 +296,35 @@ class DocsTest(unittest.TestCase):
             with self.subTest(term=term):
                 self.assertIn(term, guide)
 
+    def test_coordinator_guide_scopes_steer_and_queue_to_pi_tui_and_states_tab_expansion(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        lines = {line.split(" — ", 1)[0]: line for line in guide.splitlines() if line.startswith("- `/")}
+        self.assertIn("(pi-tui only)", lines["- `/steer <text>` (pi-tui only)"])
+        queue = next(line for key, line in lines.items() if key.startswith("- `/queue`"))
+        self.assertIn("(pi-tui only)", queue)
+        self.assertIn("does not offer the `/steer` or `/queue` commands", queue)
+        # the plain CLI does queue prompts internally (tui.py); the guide must not say otherwise
+        self.assertNotIn("no background queue", guide)
+        steer = lines["- `/steer <text>` (pi-tui only)"]
+        for term in ("leading spaces", "interior spaces", "blank lines", "trailing spaces or newlines",
+                     "pasted literal tab", "four spaces", "keeps literal tabs", "Tab key runs completion"):
+            with self.subTest(term=term):
+                self.assertIn(term, steer)
+        # only pasted tabs are expanded: the Tab key completes, it never types a tab
+        self.assertNotIn("typed or pasted", guide)
+        self.assertNotIn("first-line indentation, inner indentation", guide)  # the old, tab-blind promise
+        alt_enter = next(line for line in guide.splitlines() if line.startswith("- **Interrupt and steer.**"))
+        for term in ("`Alt+Enter`", "untrimmed", "pasted literal tabs into spaces", "`/tmp/example`"):
+            with self.subTest(term=term):
+                self.assertIn(term, alt_enter)
+        # /paste-image and /approve last stay documented for both frontends
+        paste = lines["- `/paste-image`"]
+        self.assertIn("The plain CLI prints the path", paste)
+        self.assertIn("pi-tui inserts its path at the editor cursor", paste)
+        approve = next(line for key, line in lines.items() if key.startswith("- `/approve <id>`"))
+        self.assertIn("`/approve last`", approve)
+        self.assertIn("Both forms work in pi-tui and in the plain CLI", approve)
+
     def test_coordinator_guide_and_map_describe_the_approval_floor_and_principal_grant(self):
         guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
         section = guide.split("#### Hard floor and challengeable denials", 1)[1].split("\n## ", 1)[0]

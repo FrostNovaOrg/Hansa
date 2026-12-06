@@ -168,9 +168,123 @@ function formatSessionTimestamp(session) {
 }
 
 function oneLine(str, maxLen = 140) {
-  const clean = String(str || "").replace(/\s+/g, " ").trim();
+  const clean = sanitizeTerminalText(str || "").replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
   return clean.slice(0, maxLen - 1) + "…";
+}
+
+// Tool output and queued text are shown as plain text: terminal control sequences (ESC, other C0/C1 controls, DEL)
+// are dropped so a tool's output can never move the cursor or restyle the screen; tabs become spaces.
+function sanitizeTerminalText(str) {
+  return String(str ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t/g, "    ")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+}
+
+// Unified-diff output (git diff, apply_patch results) gets light colouring in the expanded tool view.
+function looksLikeDiff(text) {
+  const s = String(text || "");
+  return /^(diff --git |@@ )/m.test(s) || (/^--- /m.test(s) && /^\+\+\+ /m.test(s));
+}
+
+// the colour of a unified-diff line, or null for a line that is not one ("index ...", context, other output)
+function diffLineColor(rawLine) {
+  const line = String(rawLine || "");
+  if (line.startsWith("diff --git")) return cBold;
+  if (line.startsWith("@@")) return cCyan;
+  if (line.startsWith("+++") || line.startsWith("---")) return cBold;
+  if (line.startsWith("+")) return cGreen;
+  if (line.startsWith("-")) return cRed;
+  return null;
+}
+
+function diffColorFn(rawLine) {
+  return diffLineColor(rawLine) || cDim;
+}
+
+const TOOL_OUTPUT_LINES_EXPANDED = 40;
+const QUEUE_PANEL_MAX_ROWS = 5;
+const QUEUE_PANEL_HINT = "Alt+Up 撤回编辑 · /queue clear 清空 · Alt+Enter 中断并优先发送";
+const TERMINAL_TOOL_STATUSES = ["completed", "failed", "cancelled"];
+
+// commands handled in this frontend alone (aliases not offered in the completion list)
+const FRONTEND_ONLY_COMMANDS = ["exit"];
+
+// "/steer <text>": everything after the command and its one separator (space, tab or newline), as written
+function steerArgument(line) {
+  return String(line || "").replace(/^\s*\/steer(?:\r?\n|[ \t])?/i, "");
+}
+
+// A Tab in the editor forces path completion, which skips a command's argument completions. A pasted "/approve "
+// never went through the typed-character trigger, so Tab is the only way to its completions: offer them first.
+class ArgumentAwareAutocompleteProvider extends CombinedAutocompleteProvider {
+  constructor(commands, basePath) {
+    super(commands, basePath);
+    this.slashCommandList = commands;
+  }
+  // "/approve " with the cursor in the arguments of a command that has argument completions: [command, args]
+  argumentContext(lines, cursorLine, cursorCol) {
+    if (cursorLine !== 0) return null;
+    const before = String(lines?.[0] || "").slice(0, cursorCol).trimStart();
+    const m = /^\/(\S+) ([\s\S]*)$/.exec(before);
+    const command = m && this.slashCommandList.find((c) => c.name === m[1]);
+    return command && typeof command.getArgumentCompletions === "function" ? [command, m[2]] : null;
+  }
+  // the parent says no to Tab on "/approve " (trimmed, it looks like a command name still being typed)
+  shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
+    if (this.argumentContext(lines, cursorLine, cursorCol)) return true;
+    return typeof super.shouldTriggerFileCompletion === "function"
+      ? super.shouldTriggerFileCompletion(lines, cursorLine, cursorCol) : true;
+  }
+  async getSuggestions(lines, cursorLine, cursorCol, options = {}) {
+    const ctx = options.force ? this.argumentContext(lines, cursorLine, cursorCol) : null;
+    if (ctx) {
+      const [command, args] = ctx;
+      const items = await command.getArgumentCompletions(args);
+      if (Array.isArray(items) && items.length > 0) return { items, prefix: args };
+    }
+    return super.getSuggestions(lines, cursorLine, cursorCol, options);
+  }
+}
+
+function isHelperRole(role) {
+  return String(role || "").startsWith("helper:");
+}
+
+// the coordinator's own call that runs a helper (hansa_helper, possibly MCP-prefixed); args.role names the helper
+function helperToolRole(block) {
+  if (!block || block.role !== "coordinator") return null;
+  if (!/hansa_helper/i.test(`${block.name} ${block.title}`)) return null;
+  const role = String(block.args?.role || "").trim().toLowerCase();
+  return role ? `helper:${role}` : "";
+}
+
+// "[helper:scout] step 4 · batch_search · 18s"
+// the newest of a helper's tool calls still running ("" when none is)
+function activeHelperTool(run) {
+  if (run?.tools instanceof Map && run.tools.size > 0) return String([...run.tools.values()].at(-1) || "");
+  return String(run?.tool || "");
+}
+
+function formatHelperProgress(run, now = Date.now()) {
+  if (!run) return "";
+  const parts = [`[${run.role}] step ${run.steps}`];
+  const tool = activeHelperTool(run);
+  if (tool) parts.push(oneLine(tool, 40));
+  else if (run.thinking) parts.push("思考中");
+  if (run.stallSec > 0) parts.push(`静默 ${Math.round(run.stallSec)}s`);
+  const sec = Math.max(0, Math.floor((now - run.startedAt) / 1000));
+  parts.push(`${sec}s`);
+  return parts.join(" · ");
+}
+
+function challengeRiskBadge(risk) {
+  const r = String(risk || "unknown");
+  if (/high|critical|danger/i.test(r)) return cBoldRed(`[${r}]`);
+  if (/medium|moderate/i.test(r)) return cBoldYellow(`[${r}]`);
+  return cGray(`[${r}]`);
 }
 
 function formatArgsPreview(args) {
@@ -180,6 +294,7 @@ function formatArgsPreview(args) {
   if (typeof args.path === "string") return oneLine(args.path, 120);
   if (typeof args.Path === "string") return oneLine(args.Path, 120);
   if (typeof args.query === "string") return oneLine(args.query, 120);
+  if (typeof args._preview === "string") return oneLine(args._preview, 140);
   try {
     return oneLine(JSON.stringify(args), 140);
   } catch {
@@ -229,7 +344,7 @@ class HeaderBanner {
     }
     lines.push(
       truncateToWidth(
-        `   ${cGray("Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · / 命令 · @ 文件 · Ctrl+O 展开工具 · Esc 取消")}`,
+        `   ${cGray("Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · / 命令 · @ 文件 · Ctrl+O 展开工具 · Alt+Enter 插队 · Esc 取消")}`,
         width,
       ),
     );
@@ -361,11 +476,23 @@ class ToolCallBlock {
         }
       }
       if (this.outputPreview) {
-        const outLines = this.outputPreview.trim().split("\n").slice(0, 10);
+        // Ctrl+O: up to 40 output lines (the host sends up to 4000 characters); unified diffs are coloured
+        const clean = sanitizeTerminalText(this.outputPreview).replace(/^\n+|\s+$/g, "");
+        const allOut = clean.split("\n");
+        const outLines = allOut.slice(0, TOOL_OUTPUT_LINES_EXPANDED);
+        // a failed call can still print a patch (git diff --no-index exits 1): its diff lines keep their colours,
+        // the rest of a failed call's output stays red
+        const isDiff = looksLikeDiff(clean);
+        const plainColor = this.status === "failed" ? cRed : cDim;
         for (const ol of outLines) {
+          const colorFn = (isDiff && diffLineColor(ol)) || plainColor;
+          // wrap the plain text first, colour each piece after: no escape sequence is ever split by the wrap
           for (const w of wrapTextWithAnsi(ol, innerW)) {
-            lines.push(`    ${cGray("┆")} ${this.status === "failed" ? cRed(w) : cDim(w)}`);
+            lines.push(`    ${cGray("┆")} ${colorFn(w)}`);
           }
+        }
+        if (allOut.length > outLines.length) {
+          lines.push(`    ${cGray(`┆ … 另有 ${allOut.length - outLines.length} 行未显示`)}`);
         }
       }
     }
@@ -407,6 +534,31 @@ class NoticeBlock {
     this._cache = clampLines(out, width);
     this._cacheW = width;
     return this._cache;
+  }
+}
+
+// The principal's prompts waiting behind the running turn, shown just above the editor (nothing when empty).
+class PendingQueueBlock {
+  constructor(state) {
+    this.state = state;
+  }
+  invalidate() {}
+  render(width) {
+    const items = Array.isArray(this.state.queuedItems) ? this.state.queuedItems : [];
+    if (items.length === 0) return [];
+    const w = Math.max(0, Math.floor(width));
+    const out = [truncateToWidth(` ${cBoldYellow("≡ 排队")} ${cGray(`${items.length} 条 · 当前轮次结束后依次执行`)}`, w)];
+    const shown = items.slice(0, QUEUE_PANEL_MAX_ROWS);
+    shown.forEach((item, idx) => {
+      const num = cYellow(`${idx + 1}.`);
+      const preview = oneLine(item?.preview ?? item?.text ?? "", 200) || cGray("(空)");
+      out.push(truncateToWidth(`   ${num} ${preview}`, w));
+    });
+    if (items.length > shown.length) {
+      out.push(truncateToWidth(`   ${cGray(`… 还有 ${items.length - shown.length} 条`)}`, w));
+    }
+    out.push(truncateToWidth(`   ${cGray(QUEUE_PANEL_HINT)}`, w));
+    return clampLines(out, w);
   }
 }
 
@@ -584,6 +736,68 @@ class ResumeSelectList extends SelectList {
   }
 }
 
+// The /approve picker: one row per challenge, "[risk] short-id tool" (the risk first, so a 20-column pane still
+// shows it), then the selected challenge's full ID, command preview and cwd on rows of their own, so a long
+// command can never push the cwd out of view.
+//
+// Height: the TUI cuts an overlay at its maxHeight. The list gets rowBudget() rows (the overlay's height less its
+// frame); the detail rows shrink first (preview, then ID, then the cwd's wrap), then fewer challenges are shown at
+// once (the list scrolls), so the selected challenge's cwd always stays inside the budget.
+const APPROVE_PICKER_MAX_HEIGHT_PCT = 80;
+const FRAME_CHROME_ROWS = 5;  // FramedOverlay: top border, subtitle, footer rule, footer hint, bottom border
+const CHALLENGE_DETAIL_CAPS = [
+  { role: true, id: 2, preview: 3, cwd: 6 },
+  { role: true, id: 1, preview: 2, cwd: 4 },
+  { role: true, id: 1, preview: 1, cwd: 3 },
+  { role: false, id: 1, preview: 1, cwd: 2 },
+  { role: false, id: 0, preview: 1, cwd: 2 },
+  { role: false, id: 0, preview: 0, cwd: 1 },
+];
+
+class ChallengeSelectList extends SelectList {
+  constructor(items, maxVisible, theme, layout = {}, rowBudget = () => Infinity) {
+    super(items, maxVisible, theme, layout);
+    this.maxListRows = Math.max(1, Math.floor(Number(maxVisible) || 1));
+    this.rowBudget = rowBudget;
+  }
+  detailRows(d, innerW, caps) {
+    const detail = (label, text, maxRows) => {
+      if (maxRows <= 0) return [];
+      const wrapped = wrapTextWithAnsi(`${label} ${text}`, innerW);
+      const shown = wrapped.slice(0, maxRows);
+      if (wrapped.length > shown.length) shown[shown.length - 1] = truncateToWidth(`${shown.at(-1)}…`, innerW, "…");
+      return shown.map((line) => `  ${cDim(line)}`);
+    };
+    const out = caps.role ? [`  ${challengeRiskBadge(d.risk)} ${cDim(oneLine(d.role, 24))}`] : [];
+    out.push(...detail("ID", d.id, caps.id));
+    if (d.preview) out.push(...detail("命令", d.preview, caps.preview));
+    out.push(...detail("cwd", d.cwd || "（未记录）", caps.cwd));
+    return out;
+  }
+  render(width) {
+    const w = Math.max(1, Math.floor(width));
+    const d = this.getSelectedItem()?.details;
+    if (!d) return super.render(w);
+    const innerW = Math.max(1, w - 2);
+    const n = (this.filteredItems ?? this.items).length;
+    const rawBudget = Math.floor(Number(this.rowBudget?.()));
+    const budget = Number.isFinite(rawBudget) ? Math.max(1, rawBudget) : Infinity;
+    const listRows = (visible) => visible + (n > visible ? 1 : 0);  // the real SelectList adds "(i/n)" when it scrolls
+    let details = this.detailRows(d, innerW, CHALLENGE_DETAIL_CAPS[0]);
+    for (const caps of CHALLENGE_DETAIL_CAPS) {
+      details = this.detailRows(d, innerW, caps);
+      if (details.length + listRows(1) <= budget) break;
+    }
+    let visible = Math.max(1, Math.min(this.maxListRows, n));
+    while (visible > 1 && listRows(visible) + details.length > budget) visible -= 1;
+    this.maxVisible = visible;
+    let out = [...super.render(w), ...details];
+    // a pane too short even for that: keep the bottom rows, where the cwd is
+    if (out.length > budget) out = out.slice(out.length - budget);
+    return clampLines(out, w);
+  }
+}
+
 // ── Main application ────────────────────────────────────────────────────────
 function main() {
   const { socketPath, tokenFile } = parseArgs(process.argv);
@@ -613,6 +827,8 @@ function main() {
     busy: false,
     busySince: 0,
     queuedPrompts: 0,
+    queuedItems: [],
+    helperRuns: new Map(), // "helper:<role>" -> live progress of a running helper
     showToolDetails: false,
     ctrlCHint: false,
     ctrlCTimer: null,
@@ -634,11 +850,13 @@ function main() {
   const activityContainer = new Container();
   const editor = new Editor(tui, EDITOR_THEME, { paddingX: 1, autocompleteMaxVisible: 8 });
   const footerBar = new FooterBar(state);
+  const queuePanel = new PendingQueueBlock(state);
 
   tui.addChild(headerBanner);
   tui.addChild(transcriptContainer);
   tui.addChild(new Spacer(1));
   tui.addChild(activityContainer);
+  tui.addChild(queuePanel);
   tui.addChild(editor);
   tui.addChild(footerBar);
   tui.setFocus(editor);
@@ -674,6 +892,8 @@ function main() {
       // Ignore broken pipe during teardown
     }
   }
+
+  let registeredSlashNames = new Set();
 
   function refreshAutocomplete() {
     const slashCommands = [
@@ -721,19 +941,30 @@ function main() {
       },
       {
         name: "approve",
-        description: "一次性放行指定被拒绝的调用",
-        argumentHint: "<tool_call_id>",
+        description: "一次性放行被拒绝的调用（无参数打开挑战列表）",
+        argumentHint: "[<tool_call_id>|last]",
         getArgumentCompletions: (prefix) => {
-          const chs = state.snapshot?.challenges || [];
-          const items = chs.map((c) => ({
-            value: c.tool_call_id,
-            label: c.tool_call_id,
-            description: `${c.tool_name} (${c.risk})`,
-          }));
+          const chs = Array.isArray(state.snapshot?.challenges) ? state.snapshot.challenges : [];
+          const items = [{ value: "last", label: "last", description: "最近一次被拒绝的调用" }];
+          for (const c of chs) {
+            const id = String(c?.tool_call_id || "");
+            if (!id) continue;
+            items.push({ value: id, label: id, description: `${oneLine(c.tool_name, 40)} (${oneLine(c.risk, 20)})` });
+          }
           if (!prefix) return items;
           return items.filter((i) => i.value.startsWith(prefix));
         },
       },
+      { name: "steer", description: "中断当前轮次并优先发送这条指引（Alt+Enter）", argumentHint: "<text>" },
+      {
+        name: "queue",
+        description: "查看或清空排队的请求",
+        argumentHint: "[clear]",
+        getArgumentCompletions: (prefix) => [
+          { value: "clear", label: "clear", description: "清空全部排队的请求" },
+        ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
+      },
+      { name: "paste-image", description: "粘贴剪贴板图片并插入其路径（Alt+V）" },
       { name: "compact", description: "保存项目记忆并压缩上下文" },
       { name: "clear", description: "保存项目记忆并开启全新会话" },
       { name: "resume", description: "恢复或切换历史协调席会话（无参数打开选择器）", argumentHint: "[id|last]" },
@@ -764,9 +995,16 @@ function main() {
       { name: "help", description: "显示快捷键与斜杠命令说明" },
       { name: "quit", description: "安全退出协调席 TUI" },
     ];
+    registeredSlashNames = new Set([...slashCommands.map((c) => c.name.toLowerCase()), ...FRONTEND_ONLY_COMMANDS]);
     editor.setAutocompleteProvider(
-      new CombinedAutocompleteProvider(slashCommands, state.deskRoot || process.cwd()),
+      new ArgumentAwareAutocompleteProvider(slashCommands, state.deskRoot || process.cwd()),
     );
+  }
+
+  // "/compact", "/Queue clear": a command this frontend or the host knows; "/tmp/example" and "/Users/x" are not
+  function isRegisteredSlashCommand(text) {
+    const m = /^\/([^\s/]+)(?=\s|$)/.exec(String(text || "").trimStart());
+    return Boolean(m) && registeredSlashNames.has(m[1].toLowerCase());
   }
   refreshAutocomplete();
 
@@ -823,8 +1061,69 @@ function main() {
     else if (activeThoughtSnippet) parts.push(`思考中 · ${activeThoughtSnippet}`);
     else parts.push("协调席运行中");
     if (elapsed > 0) parts.push(`${elapsed}s`);
+    const now = Date.now();
+    for (const run of state.helperRuns.values()) parts.push(formatHelperProgress(run, now));
     parts.push("Esc 取消");
     activeLoader.setMessage(parts.join(" · "));
+  }
+
+  // ── Live helper progress (helper:<role> tool calls, thoughts and stalls) ──
+  function helperRun(role) {
+    let run = state.helperRuns.get(role);
+    if (!run) {
+      // tools: running tool calls, call key -> label, oldest first (calls can overlap)
+      run = { role, steps: 0, tools: new Map(), anonSeq: 0, thinking: false, stallSec: 0, startedAt: Date.now() };
+      state.helperRuns.set(role, run);
+    }
+    return run;
+  }
+
+  function trackHelperEvent(t, msg) {
+    const role = String(msg.role || "");
+    if (!isHelperRole(role)) return false;
+    const run = helperRun(role);
+    const key = toolBlockKey(msg);
+    if (t === "tool_call") {
+      run.steps += 1;
+      const label = String(msg.name || msg.title || "tool");
+      if (TERMINAL_TOOL_STATUSES.includes(String(msg.status || ""))) {
+        // started and finished in one event: counted, never shown as running
+      } else if (key) {
+        run.tools.set(key, label);
+      } else {
+        run.anonSeq += 1;
+        run.tools.set(`anon\u0000${run.anonSeq}`, label);
+      }
+      run.thinking = false;
+      run.stallSec = 0;
+    } else if (t === "tool_call_update") {
+      if (TERMINAL_TOOL_STATUSES.includes(String(msg.status || ""))) {
+        // only this call ends; others of the same helper keep running
+        if (key) run.tools.delete(key);
+        else {
+          const anon = [...run.tools.keys()].find((k) => k.startsWith("anon\u0000"));
+          if (anon) run.tools.delete(anon);
+        }
+      } else if (key) {
+        const label = String(msg.title || msg.tool_name || msg.name || "");
+        if (label) run.tools.set(key, label);  // an in-progress title ("Search workspace") replaces the name
+      }
+    } else if (t === "thought_chunk") {
+      run.thinking = true;
+      run.stallSec = 0;
+    } else if (t === "stall_warning") {
+      run.stallSec = Number(msg.elapsed_sec || 0) || 0;
+    }
+    if (state.busy) updateLoaderText();
+    return true;
+  }
+
+  // the coordinator's helper call finished: that helper is no longer running ("" = role unknown, so all of them)
+  function clearHelperProgress(role) {
+    if (role === null || role === undefined) return;
+    if (role) state.helperRuns.delete(role);
+    else state.helperRuns.clear();
+    if (state.busy) updateLoaderText();
   }
 
   function showLoader(initialMsg) {
@@ -935,6 +1234,59 @@ function main() {
       width: "55%",
       minWidth: 38,
       maxHeight: "50%",
+    });
+  }
+
+  // bare /approve: pick one of the pending challenges (the host's redacted previews), Enter sends /approve <id>
+  function openApprovePicker() {
+    const challenges = Array.isArray(state.snapshot?.challenges) ? state.snapshot.challenges : [];
+    const items = [];
+    for (const c of challenges) {
+      const id = String(c?.tool_call_id || "");
+      if (!id) continue;
+      const risk = oneLine(c.risk, 16) || "unknown";
+      items.push({
+        value: id,
+        label: `[${risk}] ${id.slice(0, 10)} ${oneLine(c.tool_name, 32) || "tool"}`,
+        // the host already redacted args (public_args_preview); shown on the selected challenge's detail rows
+        details: { id: oneLine(id, 200), risk, role: c.role, preview: formatArgsPreview(c.args), cwd: oneLine(c.cwd, 400) },
+      });
+    }
+    if (items.length === 0) {
+      transcriptContainer.addChild(
+        new NoticeBlock(cCyan("[approve]"), "当前没有待处理的拒绝挑战（用法：/approve <id> 或 /approve last）"),
+      );
+      tui.requestRender();
+      return;
+    }
+    closeOverlay();
+    // newest first: the challenge just reported is usually the one to allow
+    items.reverse();
+    // the rows the list may use: the overlay's maxHeight share of the terminal, less the frame around the list
+    const rowBudget = () => {
+      const rows = Number(terminal.rows);
+      if (!Number.isFinite(rows) || rows <= 0) return Infinity;
+      return Math.floor((rows * APPROVE_PICKER_MAX_HEIGHT_PCT) / 100) - FRAME_CHROME_ROWS;
+    };
+    const list = new ChallengeSelectList(items, Math.min(8, items.length), SELECT_LIST_THEME, {}, rowBudget);
+    list.onSelect = (item) => {
+      closeOverlay();
+      sendJson({ type: "slash", line: `/approve ${item.value}` });
+    };
+    list.onCancel = () => closeOverlay();
+    const newest = challenges.at(-1) || {};
+    const overlay = new FramedOverlay({
+      title: "一次性放行被拒绝的调用",
+      subtitle: `${items.length} 个待处理挑战 · 最新 ${oneLine(newest.tool_name, 32)} ${challengeRiskBadge(oneLine(newest.risk, 16))}`,
+      list,
+      borderColorFn: cYellow,
+      footerHint: "↑↓ 选择 · Enter 允许重试一次 · Esc 取消",
+    });
+    activeOverlayHandle = tui.showOverlay(overlay, {
+      anchor: "center",
+      width: "80%",
+      minWidth: 48,
+      maxHeight: `${APPROVE_PICKER_MAX_HEIGHT_PCT}%`,
     });
   }
 
@@ -1052,10 +1404,98 @@ function main() {
     process.exit(0);
   }
 
+  // the editor's text with collapsed pastes ("[paste #1 +12 lines]") expanded back to what was pasted
+  function editorFullText() {
+    return typeof editor.getExpandedText === "function" ? editor.getExpandedText() : editor.getText();
+  }
+
+  // Enter as the editor submits it: not Ctrl+J (a line feed, which also reads as "enter") and not the editor's
+  // "\ then Enter" newline for terminals without Shift+Enter
+  function isSubmitEnter(data) {
+    if (!matchesKey(data, "enter") || matchesKey(data, "ctrl+j") || data === "\n") return false;
+    if (typeof editor.getCursor === "function" && typeof editor.getLines === "function") {
+      const { line, col } = editor.getCursor();
+      if (col > 0 && String(editor.getLines()[line] || "")[col - 1] === "\\") return false;
+    }
+    return true;
+  }
+
+  function editorAutocompleteOpen() {
+    return typeof editor.isShowingAutocomplete === "function" && Boolean(editor.isShowingAutocomplete());
+  }
+
+  function editorIsEmpty() {
+    return String(editor.getText() || "").trim() === "";
+  }
+
+  function addNotice(badge, text, colorFn = cDim) {
+    finalizeMarkdown();
+    transcriptContainer.addChild(new NoticeBlock(badge, text, colorFn));
+    tui.requestRender();
+  }
+
+  // Alt+Enter / /steer: the text goes to the front of the queue and the running turn is interrupted for it.
+  // The text is sent as written: its newlines and indentation are kept.
+  function steer(rawText) {
+    const text = String(rawText || "");
+    if (!text.trim()) {
+      addNotice(cCyan("[steer]"), "用法：/steer <text>，或在轮次运行中输入后按 Alt+Enter");
+      return;
+    }
+    sendJson({ type: "steer", text });
+  }
+
+  function popQueued() {
+    sendJson({ type: "pop_queued" });
+  }
+
   // ── Global keyboard shortcuts ────────────────────────────────────────────
   tui.addInputListener((data) => {
     if (matchesKey(data, "ctrl+o")) {
       toggleToolDetails();
+      return { consume: true };
+    }
+
+    // Alt+Enter while a turn runs: interrupt it and send this text first (ahead of the editor's own Enter handling)
+    if (matchesKey(data, "alt+enter") && !activeOverlayHandle && state.busy && !editorIsEmpty()) {
+      // the draft is sent as written (leading indentation, trailing spaces and newlines kept); trim only to test it
+      const raw = editorFullText();
+      // only a real command ("/compact", "/queue clear") is kept for Enter; a path such as /tmp/example is steered
+      if (isRegisteredSlashCommand(raw.trim())) {
+        addNotice(cCyan("[steer]"), "斜杠命令请直接按 Enter 执行；Alt+Enter 只用于中断并发送普通指引");
+        return { consume: true };
+      }
+      editor.setText("");
+      editor.addToHistory(raw.trim());
+      steer(raw);
+      tui.requestRender();
+      return { consume: true };
+    }
+
+    // Enter on a "/steer ..." draft: taken here, before the editor trims what it submits, so the guidance keeps
+    // its first-line indentation and trailing whitespace. An open completion menu keeps Enter.
+    if (isSubmitEnter(data) && !activeOverlayHandle && !editorAutocompleteOpen()) {
+      const raw = editorFullText();
+      if (/^\s*\/steer(?:\s|$)/i.test(raw)) {
+        editor.setText("");
+        editor.addToHistory(raw.trim());
+        steer(steerArgument(raw));
+        tui.requestRender();
+        return { consume: true };
+      }
+    }
+
+    // Alt+Up (or Up in an empty editor) while prompts wait: take the newest queued one back into the editor
+    if (!activeOverlayHandle && state.queuedItems.length > 0) {
+      if (matchesKey(data, "alt+up") || (matchesKey(data, "up") && editorIsEmpty() && !editorAutocompleteOpen())) {
+        popQueued();
+        return { consume: true };
+      }
+    }
+
+    // Alt+V: paste the clipboard image; the host saves it and answers with insert_text (its path)
+    if (matchesKey(data, "alt+v") && !activeOverlayHandle) {
+      sendJson({ type: "paste_image" });
       return { consume: true };
     }
 
@@ -1110,7 +1550,8 @@ function main() {
 
   // ── Editor submit handler ────────────────────────────────────────────────
   editor.onSubmit = (rawText) => {
-    const text = String(rawText || "").trim();
+    const raw = String(rawText || "");
+    const text = raw.trim();
     if (!text) return;
     editor.addToHistory(text);
 
@@ -1134,6 +1575,14 @@ function main() {
         openEffortPicker();
         return;
       }
+      if (cmd === "/approve" && !arg) {
+        openApprovePicker();
+        return;
+      }
+      if (cmd === "/steer") {
+        steer(steerArgument(raw));  // as written: only "/steer" and its one separator are removed
+        return;
+      }
       if (cmd === "/resume" && !arg) {
         if (!state.connected) {
           transcriptContainer.addChild(new NoticeBlock(cBoldYellow("[resume]"), "协调席仍在连接中，请稍候…", cYellow));
@@ -1151,7 +1600,9 @@ function main() {
             cBoldCyan("[help]"),
             [
               "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 展开/折叠工具 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
-              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve <id> · /autoreview [status|unlock] · /compact · /clear · /resume [id|last] · /status · /tools · /cancel · /quit",
+              "排队：轮次运行中按 Enter 进入排队 · Alt+Up（或空输入框按 ↑）撤回最新一条编辑 · Alt+Enter 中断并优先发送 · /steer <text> · /queue [clear]",
+              "图片：Alt+V 或 /paste-image 把剪贴板图片存为附件并插入路径",
+              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve [<id>|last]（无参数打开挑战列表）· /autoreview [status|unlock] · /compact · /clear · /resume [id|last] · /status · /tools · /cancel · /quit",
               "账号：/login 在本终端登录以切换账号（成功后自动重连）· /reconnect 在别处登录后重连协调席、分类器与助手进程（收件箱通知会保留）",
               "交接：/handoff [last|<id>] 将本地历史摘要带入新会话",
             ].join("\n"),
@@ -1165,13 +1616,23 @@ function main() {
       return;
     }
 
-    transcriptContainer.addChild(new UserMessageBlock(text));
-    tui.requestRender();
+    // the message enters the transcript on its own turn_start (origin "principal"), so the transcript keeps the
+    // order the turns actually ran in; until then it waits in the queue panel
     sendJson({ type: "prompt", text });
+    tui.requestRender();
   };
+
+  function setQueuedItems(items) {
+    state.queuedItems = Array.isArray(items)
+      ? items.filter((item) => item && typeof item === "object").map((item) => ({
+        id: item.id, preview: oneLine(item.preview ?? item.text ?? "", 200),
+      }))
+      : [];
+  }
 
   function endBusy() {
     finalizeMarkdown();
+    state.helperRuns.clear();
     state.busy = false;
     state.busySince = 0;
     hideLoader();
@@ -1251,6 +1712,9 @@ function main() {
       if (Array.isArray(msg.models)) state.models = msg.models;
       if (Array.isArray(msg.efforts)) state.efforts = msg.efforts;
       if (typeof msg.queued_prompts === "number") state.queuedPrompts = msg.queued_prompts;
+      if (Array.isArray(msg.queued_items)) setQueuedItems(msg.queued_items);
+      // an older host reports only the count: zero still means the queue is empty
+      else if (msg.queued_prompts === 0) setQueuedItems([]);
       syncBusyFromSnapshot(msg.snapshot);
       tui.requestRender();
       return;
@@ -1266,6 +1730,26 @@ function main() {
 
     if (t === "queue_update") {
       state.queuedPrompts = Number(msg.count || 0);
+      if (Array.isArray(msg.items)) setQueuedItems(msg.items);
+      else if (state.queuedPrompts <= 0) setQueuedItems([]);
+      tui.requestRender();
+      return;
+    }
+
+    if (t === "queue_popped") {
+      // the newest queued prompt, taken back for editing; an empty text means the queue was already empty
+      const text = String(msg.text || "");
+      if (text) {
+        if (editorIsEmpty()) editor.setText(text);
+        else editor.insertTextAtCursor(text);
+      }
+      tui.requestRender();
+      return;
+    }
+
+    if (t === "insert_text") {
+      const text = String(msg.text || "");
+      if (text) editor.insertTextAtCursor(text);
       tui.requestRender();
       return;
     }
@@ -1284,11 +1768,18 @@ function main() {
       state.busySince = Date.now();
       activeThoughtSnippet = "";
       activeToolLabel = "";
+      state.helperRuns.clear();
+      // only the principal's own prompts enter the transcript here, in the order their turns run
+      // (inbox, system and keepalive turns never show as the principal's words)
+      if (msg.origin === "principal" && typeof msg.text === "string" && msg.text.trim()) {
+        transcriptContainer.addChild(new UserMessageBlock(msg.text));
+      }
       showLoader(msg.origin === "hansa_untrusted" ? "处理收件箱事件…" : "思考中…");
       return;
     }
 
     if (t === "thought_chunk") {
+      trackHelperEvent(t, msg);
       if (msg.role === "coordinator") {
         const chunk = String(msg.text || "");
         const lastNonEmpty = chunk
@@ -1333,7 +1824,8 @@ function main() {
       if (key) toolBlocks.set(key, tb);
       allToolBlocks.push(tb);
       transcriptContainer.addChild(tb);
-      activeToolLabel = tb.role === "coordinator" ? tb.name : `${tb.role}:${tb.name}`;
+      // a helper's tool shows in its own progress segment; the coordinator's own tool stays the main activity
+      if (!trackHelperEvent(t, msg)) activeToolLabel = tb.name;
       if (state.busy) updateLoaderText();
       tui.requestRender();
       return;
@@ -1345,8 +1837,10 @@ function main() {
       if (tb) {
         tb.update(msg);
       }
-      if (["completed", "failed", "cancelled"].includes(String(msg.status || ""))) {
-        activeToolLabel = "";
+      const helper = trackHelperEvent(t, msg);
+      if (TERMINAL_TOOL_STATUSES.includes(String(msg.status || ""))) {
+        if (!helper) activeToolLabel = "";
+        if (tb) clearHelperProgress(helperToolRole(tb));
         if (state.busy) updateLoaderText();
       }
       tui.requestRender();
@@ -1431,6 +1925,7 @@ function main() {
     }
 
     if (t === "stall_warning") {
+      trackHelperEvent(t, msg);
       finalizeMarkdown();
       const extra = msg.last_upstream_error ? ` | 上游错误: ${msg.last_upstream_error}` : "";
       transcriptContainer.addChild(
@@ -1533,17 +2028,31 @@ function main() {
 }
 
 export {
+  APPROVE_PICKER_MAX_HEIGHT_PCT,
   AUTH_ERROR_WHAT,
+  FRAME_CHROME_ROWS,
+  ArgumentAwareAutocompleteProvider,
+  ChallengeSelectList,
   FooterBar,
   FramedOverlay,
   HeaderBanner,
   InboxMessageBlock,
   NoticeBlock,
+  PendingQueueBlock,
+  QUEUE_PANEL_HINT,
   RuleLine,
+  TOOL_OUTPUT_LINES_EXPANDED,
   ToolCallBlock,
   UserMessageBlock,
   authErrorNotice,
   clampLines,
+  diffColorFn,
+  diffLineColor,
+  steerArgument,
+  formatHelperProgress,
+  helperToolRole,
+  looksLikeDiff,
+  sanitizeTerminalText,
   toolBlockKey,
 };
 

@@ -5865,7 +5865,7 @@ class UIBridgeHardeningTest(DeskCase):
             result, rec = self._launch(frames_after_init=[{"type": "slash", "line": "/steer start"}],
                                        host_prompt=prompt, host_cancel=cancel, frame_hook=after_status)
         self.assertEqual(result, 0)
-        self.assertEqual(rec["prompts"], ["start", "guidance", "first", "second"])
+        self.assertEqual(rec["prompts"], ["start", "  guidance  ", "first", "second"])
         self.assertEqual(rec["cancels"], 1)
         popped = [f for f in rec["frames"] if f["type"] == "queue_popped"]
         self.assertEqual([(f["id"], f["text"]) for f in popped], [(0, ""), (6, popped_text)])
@@ -5879,6 +5879,28 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertTrue(any("#4 first" in f["text"] for f in rec["frames"] if f["type"] == "command_result"))
         self.assertTrue(any("上限" in line for line in self._logs(rec, "warn")))
         self.assertTrue(any("优先" in line for line in self._logs(rec)))
+
+    def test_steer_text_reaches_the_coordinator_as_written(self) -> None:
+        """A steer frame and a /steer slash frame keep first-line indentation, inner indentation, blank lines and
+        trailing spaces and newlines all the way to the coordinator; only "/steer" and its one separator go."""
+        framed = "  first line indented\n    inner indented\n\nlast line with spaces  \n\n"
+        slashed = "    slash first line\n\tinner tab\ntrailing  \n"
+
+        async def prompt(rec, text):
+            if len(rec["prompts"]) == 4:
+                rec["reader"].feed_data(b'{"type":"quit"}\n')
+
+        result, rec = self._launch(frames_after_init=[
+            {"type": "steer", "text": framed},
+            {"type": "slash", "line": "/steer\n" + slashed},
+            {"type": "slash", "line": "/STEER  two spaces kept "},
+            {"type": "steer", "text": " \n\t "},  # blank: not sent
+            {"type": "prompt", "text": "  plain prompt  "},
+        ], host_prompt=prompt)
+        self.assertEqual(result, 0)
+        self.assertEqual(sorted(rec["prompts"]), sorted([framed, slashed, " two spaces kept ", "plain prompt"]))
+        self.assertEqual(self.ub.steer_argument("/steer a\n  b"), "a\n  b")
+        self.assertEqual(self.ub.steer_argument("/steer"), "")
 
     def test_steer_during_turn_start_interrupts_only_that_turn(self):
         def on_frame(rec, frame):

@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -182,6 +183,14 @@ def _desk_lanes_summary(desk: Desk) -> list[dict[str, Any]]:
 def _serve_summary(desk: Desk) -> dict[str, Any]:
     raw = read_json(desk.root / plugin.SUMMARY, {})
     return raw if isinstance(raw, dict) else {}
+
+
+_STEER_COMMAND = re.compile(r"\A\s*/steer(?:\r?\n|[ \t])?", re.IGNORECASE)
+
+
+def steer_argument(line: str) -> str:
+    """The text of "/steer <text>" as written: only the command and its one separator are removed."""
+    return _STEER_COMMAND.sub("", line, count=1)
 
 
 def one_line_preview(text: str, limit: int) -> str:
@@ -694,7 +703,7 @@ async def _run_pi_tui_async(
 
     async def enqueue(text: str, *, steer: bool) -> None:
         nonlocal next_prompt_id
-        if not text:
+        if not text.strip():  # blank: nothing to send; otherwise the text is kept as written
             return
         if len(prompt_queue) >= MAX_QUEUED_PROMPTS:
             await bridge.send({"type": "system_log", "level": "warn",
@@ -725,8 +734,12 @@ async def _run_pi_tui_async(
             return None
         if mtype == "cancel":
             return spawn_cancel()
-        if mtype in ("prompt", "steer"):
-            await enqueue(str(msg.get("text") or "").strip(), steer=mtype == "steer")
+        if mtype == "prompt":
+            await enqueue(str(msg.get("text") or "").strip(), steer=False)
+            return None
+        if mtype == "steer":
+            # guidance reaches the coordinator as written: leading indentation, inner lines and trailing whitespace
+            await enqueue(str(msg.get("text") or ""), steer=True)
             return None
         if mtype == "pop_queued":
             item = prompt_queue.pop() if prompt_queue else {"id": 0, "text": ""}
@@ -748,7 +761,8 @@ async def _run_pi_tui_async(
                     task = next(iter(overflow_tasks))
             return task
         if mtype == "slash":
-            line = str(msg.get("line") or "").strip()
+            raw_line = str(msg.get("line") or "")
+            line = raw_line.strip()
             if not line:
                 return None
             parts = line.split(None, 1)
@@ -760,7 +774,7 @@ async def _run_pi_tui_async(
             if cmd == "/paste-image":
                 return spawn_tracked(paste_image(), paste_tasks, 1)
             if cmd == "/steer":
-                await enqueue(arg, steer=True)
+                await enqueue(steer_argument(raw_line), steer=True)
                 return None
             if cmd == "/queue":
                 if arg.lower() == "clear":
