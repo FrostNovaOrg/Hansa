@@ -104,9 +104,15 @@ async function launch() {
       Container, Markdown, Text, Spacer: class {}, ProcessTerminal: class {},
       CombinedAutocompleteProvider: class { constructor(commands) { this.commands = commands; } },
       Editor: class {
-        getText() { return ""; }
-        setText() {}
-        addToHistory() {}
+        text = "";
+        history = [];
+        autocompleteOpen = false;
+        getText() { return this.text; }
+        getExpandedText() { return this.text; }
+        setText(text) { this.text = text; }
+        insertTextAtCursor(text) { this.text += text; }  // the cursor sits at the end in these checks
+        addToHistory(text) { this.history.push(text); }
+        isShowingAutocomplete() { return this.autocompleteOpen; }
         setAutocompleteProvider(provider) { this.autocomplete = provider; }
       },
       Loader: class {
@@ -117,6 +123,11 @@ async function launch() {
       SelectList: class {
         constructor(items) { this.items = items; }
         setSelectedIndex(index) { this.selectedIndex = index; }
+        getSelectedItem() { return this.items[this.selectedIndex || 0]; }
+        // like the real SelectList: one row per item, never wider than the width
+        render(width) { return this.items.map((i) => truncateToWidth(`→ ${i.label}  ${i.description || ""}`, width, "")); }
+        invalidate() {}
+        handleInput() {}
       },
       TuiMainScreen: class extends Container {
         constructor() { super(); screen = this; }
@@ -144,9 +155,11 @@ async function launch() {
     }, { context });
   });
   await entry.evaluate();
-  const [, transcript, , activity, editor] = screen.children;
+  // the editor is the focused component; the pending-queue panel sits between the activity line and it
+  const [, transcript, , activity, queuePanel] = screen.children;
+  const editor = screen.focus;
   return {
-    mod: entry.namespace, screen, sent, editor, transcript, activity, signals,
+    mod: entry.namespace, screen, sent, editor, transcript, activity, queuePanel, signals,
     reply: (type, fields) => socket.emit("data", JSON.stringify({ type, ...fields }) + "\n"),
     raw: (chunk) => socket.emit("data", chunk),
   };
@@ -188,6 +201,26 @@ const components = {
   ),
 };
 components.ToolCallBlock.update({ status: "failed", output_preview: `${longCjk}\n${"e".repeat(200)}` });
+// g6: a long unified diff in the expanded (Ctrl+O) view, and the pending-queue panel
+const diffLines = [
+  "diff --git a/hansa/acp_host/pi_tui/main.mjs b/hansa/acp_host/pi_tui/main.mjs",
+  "--- a/hansa/acp_host/pi_tui/main.mjs",
+  "+++ b/hansa/acp_host/pi_tui/main.mjs",
+  "@@ -1,60 +1,60 @@ function main() {",
+];
+for (let i = 0; i < 30; i++) diffLines.push(`-old line ${i} ${longCjk}`, `+new line ${i} ${"n".repeat(90)}`);
+const diffText = diffLines.join("\n");
+components.ToolCallBlockDiff = new m.ToolCallBlock(
+  { tool_call_id: "d1", role: "coordinator", name: "run_command", args: { CommandLine: "git diff" } }, () => true,
+);
+components.ToolCallBlockDiff.update({ status: "completed", output_preview: diffText });
+const queueState = {
+  queuedItems: [
+    { id: 1, preview: longCjk }, { id: 2, preview: "z".repeat(150) }, { id: 3, preview: "short" },
+    { id: 4, preview: "four" }, { id: 5, preview: "five" }, { id: 6, preview: "six" }, { id: 7, preview: "seven" },
+  ],
+};
+components.PendingQueueBlock = new m.PendingQueueBlock(queueState);
 let checked = 0;
 for (const width of [20, 24, 33, 40, 80, 120]) {
   for (const [name, component] of Object.entries(components)) {
@@ -385,5 +418,308 @@ for (const kind of ["rate_limit", "authentication_failed", "billing_error"]) {
   assert(m.AUTH_ERROR_WHAT[kind], kind);
 }
 assert.deepEqual(Object.keys(m.AUTH_ERROR_WHAT).sort(), ["authentication_failed", "billing_error", "rate_limit"]);
+
+const ESC = "\x1b";
+const plain = (s) => String(s).replace(/\x1b\[[0-9;]*m/g, "");
+const widthsOk = (name, lines, width) => {
+  for (const line of lines) {
+    assert(visibleWidth(line) <= width, `${name} at ${width}: ${JSON.stringify(line)}`);
+    checked += 1;
+  }
+};
+
+// ── g6 (3): the expanded tool view shows up to 40 output lines and colours unified diffs ──
+{
+  assert.equal(m.TOOL_OUTPUT_LINES_EXPANDED, 40);
+  const lines = components.ToolCallBlockDiff.render(200);
+  const outRows = lines.filter((l) => plain(l).includes("┆"));
+  // 40 output lines (none wraps at 200 columns) plus the "more lines" row
+  assert.equal(outRows.length, 41);
+  assert.match(plain(outRows.at(-1)), /另有 24 行未显示/);
+  const row = (prefix) => outRows.find((l) => plain(l).replace(/^\s*┆ /, "").startsWith(prefix));
+  assert(row("diff --git").includes(`${ESC}[1mdiff --git`), "diff --git is bold");
+  assert(row("@@ ").includes(`${ESC}[36m@@`), "@@ hunk header is cyan");
+  assert(row("+new line 0").includes(`${ESC}[32m+new`), "+ line is green");
+  assert(row("-old line 0").includes(`${ESC}[31m-old`), "- line is red");
+  assert(!row("+++ b/").includes(`${ESC}[32m`), "+++ file header is not green");
+  assert(!row("--- a/").includes(`${ESC}[31m`), "--- file header is not red");
+  for (const width of [20, 40, 80]) widthsOk("diff view", components.ToolCallBlockDiff.render(width), width);
+  // every wrapped piece of a long + line stays green on its own row
+  const wrapped = components.ToolCallBlockDiff.render(40).filter((l) => plain(l).includes("nnnn"));
+  assert(wrapped.length > 1 && wrapped.every((l) => l.includes(`${ESC}[32m`)));
+  // collapsed (Ctrl+O off): one summary line, no output
+  const collapsed = new m.ToolCallBlock({ tool_call_id: "d2", name: "run_command", args: {} }, () => false);
+  collapsed.update({ status: "completed", output_preview: diffText });
+  assert.equal(collapsed.render(80).length, 1);
+  // plain output with "- item" bullets is not mistaken for a diff
+  assert.equal(m.looksLikeDiff("- item one\n- item two\n+ note"), false);
+  assert.equal(m.looksLikeDiff("@@ -1 +1 @@\n-a\n+b"), true);
+  assert.equal(m.looksLikeDiff("--- a/x\n+++ b/x\n-a\n+b"), true);
+  const bullets = new m.ToolCallBlock({ tool_call_id: "d3", name: "read_file", args: {} }, () => true);
+  bullets.update({ status: "completed", output_preview: "- item one\n- item two" });
+  assert(!bullets.render(80).some((l) => l.includes(`${ESC}[31m- item`)));
+  // a failed call keeps its red output, diff or not
+  const failed = new m.ToolCallBlock({ tool_call_id: "d4", name: "apply_patch", args: {} }, () => true);
+  failed.update({ status: "failed", output_preview: "@@ -1 +1 @@\n+b" });
+  assert(failed.render(80).filter((l) => plain(l).includes("┆")).every((l) => l.includes(`${ESC}[31m`)));
+  // control sequences in tool output are dropped, tabs become spaces
+  assert.equal(m.sanitizeTerminalText(`a${ESC}[2Jb\tc\u0007\r\nd`), "a[2Jb    c\nd");
+  const noisy = new m.ToolCallBlock({ tool_call_id: "d5", name: "run_command", args: {} }, () => true);
+  noisy.update({ status: "completed", output_preview: `ok${ESC}]0;title\u0007 done` });
+  assert(!noisy.render(80).some((l) => l.includes(`${ESC}]`) || l.includes("\u0007")));
+}
+
+// ── g6 (1): pending-queue panel ──
+{
+  const panel = components.PendingQueueBlock;
+  assert.deepEqual(Array.from(new m.PendingQueueBlock({ queuedItems: [] }).render(80)), []);
+  const lines = panel.render(120).map(plain);
+  assert.match(lines[0], /排队.*7 条/);
+  assert.match(lines[1], /^\s+1\. 协调席/);
+  assert.match(lines[3], /^\s+3\. short$/);
+  assert.equal(lines.filter((l) => /^\s+\d+\. /.test(l)).length, 5);  // at most five rows, then a count
+  assert.match(lines.at(-2), /还有 2 条/);
+  assert(lines.at(-1).includes(m.QUEUE_PANEL_HINT));
+  for (const word of ["Alt+Up 撤回编辑", "/queue clear 清空", "Alt+Enter 中断并优先发送"]) {
+    assert(m.QUEUE_PANEL_HINT.includes(word), word);
+  }
+  // single-line previews: newlines and control characters never reach the panel
+  const one = new m.PendingQueueBlock({ queuedItems: [{ id: 1, preview: `line one\nline two${ESC}[31m` }] });
+  const oneLines = one.render(80);
+  assert.equal(oneLines.length, 3);
+  assert.match(plain(oneLines[1]), /1\. line one line two\[31m$/);
+}
+
+// ── g6 (1): messages enter the transcript on their own principal turn_start, in execution order ──
+{
+  const q = await launch();
+  q.reply("init", { snapshot: { session_id: "s1", busy: false } });
+  const users = () => q.transcript.children.filter((b) => b instanceof q.mod.UserMessageBlock).map((b) => b.text);
+  q.editor.onSubmit("first question");
+  assert.deepEqual(q.sent.at(-1), { type: "prompt", text: "first question" });
+  assert.deepEqual(users(), []);  // not yet: it has not started
+  q.reply("turn_start", { origin: "principal", text: "first question" });
+  assert.deepEqual(users(), ["first question"]);
+  q.editor.onSubmit("second question");
+  q.reply("queue_update", { count: 1, items: [{ id: 2, preview: "second question" }] });
+  assert.deepEqual(users(), ["first question"]);
+  assert.match(plain(q.queuePanel.render(80)[1]), /1\. second question/);
+  // inbox, system and keepalive turns never show as the principal's words
+  for (const origin of ["hansa_untrusted", "system", "hansa_keepalive", "keepalive", undefined]) {
+    q.reply("turn_start", { origin, text: `secret ${origin} prompt` });
+  }
+  assert.deepEqual(users(), ["first question"]);
+  q.reply("turn_end", {});
+  q.reply("queue_update", { count: 0, items: [] });
+  assert.deepEqual(Array.from(q.queuePanel.render(80)), []);
+  q.reply("turn_start", { origin: "principal", text: "second question" });
+  assert.deepEqual(users(), ["first question", "second question"]);
+  // the 5-second status frame carries the queue too
+  q.reply("status", { snapshot: { busy: true }, queued_prompts: 2,
+    queued_items: [{ id: 3, preview: "third" }, { id: 4, preview: "fourth" }] });
+  assert.match(plain(q.queuePanel.render(80)[0]), /2 条/);
+  for (const width of [20, 40, 80]) widthsOk("queue panel", q.queuePanel.render(width), width);
+
+  // Up in an empty editor (or Alt+Up) takes the newest queued prompt back for editing
+  let before = q.sent.length;
+  assert.equal(q.screen.input("up")?.consume, true);
+  assert.deepEqual(q.sent.slice(before), [{ type: "pop_queued" }]);
+  q.reply("queue_update", { count: 1, items: [{ id: 3, preview: "third" }] });
+  q.reply("queue_popped", { id: 4, text: "fourth" });
+  assert.equal(q.editor.text, "fourth");
+  // with text in the editor plain Up is the editor's (history / cursor); Alt+Up still pops, inserting at the cursor
+  before = q.sent.length;
+  assert.equal(q.screen.input("up"), undefined);
+  assert.equal(q.sent.length, before);
+  assert.equal(q.screen.input("alt+up")?.consume, true);
+  assert.deepEqual(q.sent.at(-1), { type: "pop_queued" });
+  q.reply("queue_update", { count: 0, items: [] });
+  q.reply("queue_popped", { id: 3, text: " third" });
+  assert.equal(q.editor.text, "fourth third");
+  // an empty pop (the queue drained meanwhile) leaves the editor alone
+  q.reply("queue_popped", { id: 0, text: "" });
+  assert.equal(q.editor.text, "fourth third");
+  // nothing queued: Up and Alt+Up belong to the editor again
+  q.editor.setText("");
+  before = q.sent.length;
+  assert.equal(q.screen.input("up"), undefined);
+  assert.equal(q.screen.input("alt+up"), undefined);
+  assert.equal(q.sent.length, before);
+  // an open autocomplete list keeps Up even with prompts queued
+  q.reply("queue_update", { count: 1, items: [{ id: 5, preview: "five" }] });
+  q.editor.autocompleteOpen = true;
+  assert.equal(q.screen.input("up"), undefined);
+  q.editor.autocompleteOpen = false;
+
+  // Alt+Enter while busy: clear the editor, keep it in history, send steer
+  q.editor.setText("  stop and look at the failing test  ");
+  before = q.sent.length;
+  assert.equal(q.screen.input("alt+enter")?.consume, true);
+  assert.deepEqual(q.sent.slice(before), [{ type: "steer", text: "stop and look at the failing test" }]);
+  assert.equal(q.editor.text, "");
+  assert.equal(q.editor.history.at(-1), "stop and look at the failing test");
+  // a slash command is not steered
+  q.editor.setText("/compact");
+  before = q.sent.length;
+  assert.equal(q.screen.input("alt+enter")?.consume, true);
+  assert.equal(q.sent.length, before);
+  assert.equal(q.editor.text, "/compact");
+  assert.match(q.transcript.children.at(-1).text, /Enter/);
+  // empty editor, or idle: Alt+Enter is left to the editor
+  q.editor.setText("");
+  assert.equal(q.screen.input("alt+enter"), undefined);
+  q.reply("status", { snapshot: { busy: false } });
+  q.editor.setText("idle text");
+  before = q.sent.length;
+  assert.equal(q.screen.input("alt+enter"), undefined);
+  assert.equal(q.sent.length, before);
+  assert.equal(q.editor.text, "idle text");
+  q.editor.setText("");
+  // /steer <text> steers; bare /steer explains itself; /queue and /queue clear go to the host
+  q.editor.onSubmit("/steer use the smaller fix");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: "use the smaller fix" });
+  before = q.sent.length;
+  q.editor.onSubmit("/steer");
+  assert.equal(q.sent.length, before);
+  assert.match(q.transcript.children.at(-1).text, /\/steer <text>/);
+  for (const line of ["/queue", "/queue clear", "/paste-image"]) {
+    q.editor.onSubmit(line);
+    assert.deepEqual(q.sent.at(-1), { type: "slash", line });
+  }
+  // with an overlay open, Up / Alt+Up / Alt+Enter / Alt+V are the overlay's
+  q.reply("status", { snapshot: { busy: true }, queued_items: [{ id: 6, preview: "six" }] });
+  q.editor.onSubmit("/effort");
+  assert(q.screen.overlay);
+  q.editor.setText("text");
+  before = q.sent.length;
+  for (const key of ["up", "alt+up", "alt+enter", "alt+v"]) assert.equal(q.screen.input(key), undefined, key);
+  assert.equal(q.sent.length, before);
+  q.screen.input("ctrl+c");  // closes the overlay
+  assert.equal(q.screen.overlay, null);
+
+  // ── g6 (5): Alt+V asks the host for the clipboard image; insert_text puts its path at the cursor ──
+  q.editor.setText("see ");
+  before = q.sent.length;
+  assert.equal(q.screen.input("alt+v")?.consume, true);
+  assert.deepEqual(q.sent.slice(before), [{ type: "paste_image" }]);
+  const renders = q.screen.renders;
+  q.reply("insert_text", { text: "/desk/.hansa/attachments/pasted-1.png" });
+  assert.equal(q.editor.text, "see /desk/.hansa/attachments/pasted-1.png");
+  assert(q.screen.renders > renders);
+  q.reply("insert_text", { text: "" });
+  assert.equal(q.editor.text, "see /desk/.hansa/attachments/pasted-1.png");
+
+  // ── g6 (6): /help and the command list name the new commands and keys ──
+  const names = Array.from(q.editor.autocomplete.commands, (c) => c.name);
+  for (const name of ["steer", "queue", "paste-image", "approve"]) assert(names.includes(name), name);
+  q.editor.onSubmit("/help");
+  const help = q.transcript.children.at(-1).text;
+  for (const word of ["/steer", "/queue", "/paste-image", "Alt+V", "Alt+Enter", "Alt+Up", "/approve [<id>|last]"]) {
+    assert(help.includes(word), word);
+  }
+  for (const width of [20, 40, 80]) widthsOk("help", q.transcript.children.at(-1).render(width), width);
+}
+
+// ── g6 (2): live helper progress in the loader line ──
+{
+  const h = await launch();
+  h.reply("init", { snapshot: { session_id: "s1", busy: false } });
+  h.reply("turn_start", { origin: "principal", text: "scan the repo" });
+  const loader = () => h.activity.children[0].text;
+  h.reply("tool_call", { session_id: "s1", role: "coordinator", tool_call_id: "c1", name: "hansa_helper",
+    args: { role: "scout", prompt: "find it" } });
+  h.reply("tool_call", { session_id: "h1", role: "helper:scout", tool_call_id: "x1", name: "list_dir" });
+  h.reply("tool_call_update", { session_id: "h1", role: "helper:scout", tool_call_id: "x1", status: "completed" });
+  h.reply("tool_call", { session_id: "h1", role: "helper:scout", tool_call_id: "x2", name: "batch_search" });
+  assert.match(loader(), /执行工具 · hansa_helper/);  // the coordinator's own activity stays
+  assert.match(loader(), /\[helper:scout\] step 2 · batch_search · \d+s/);
+  assert.match(loader(), /Esc 取消$/);
+  h.reply("tool_call_update", { session_id: "h1", role: "helper:scout", tool_call_id: "x2", status: "completed" });
+  assert.match(loader(), /\[helper:scout\] step 2 · \d+s/);
+  assert.match(loader(), /执行工具 · hansa_helper/);  // a helper's tool ending does not end the coordinator's
+  h.reply("thought_chunk", { session_id: "h1", role: "helper:scout", text: "hmm" });
+  assert.match(loader(), /\[helper:scout\] step 2 · 思考中/);
+  h.reply("stall_warning", { session_id: "h1", role: "helper:scout", elapsed_sec: 31.6, context_used: 10 });
+  assert.match(loader(), /静默 32s/);
+  // a second helper shows alongside
+  h.reply("tool_call", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y1", name: "read_file" });
+  assert.match(loader(), /\[helper:scout\].*\[helper:reviewer\] step 1 · read_file/);
+  // the coordinator's hansa_helper call for scout completes: scout's progress goes, reviewer's stays
+  h.reply("tool_call_update", { session_id: "s1", role: "coordinator", tool_call_id: "c1", status: "completed" });
+  assert.doesNotMatch(loader(), /helper:scout/);
+  assert.match(loader(), /helper:reviewer/);
+  // turn_end clears everything
+  h.reply("turn_end", {});
+  h.reply("turn_start", { origin: "principal", text: "again" });
+  assert.doesNotMatch(loader(), /helper:/);
+  // helper thoughts never replace the coordinator's thought snippet
+  h.reply("thought_chunk", { role: "coordinator", text: "planning the fix" });
+  h.reply("thought_chunk", { role: "helper:operator", text: "helper musing" });
+  assert.match(loader(), /思考中 · planning the fix/);
+  assert.doesNotMatch(loader(), /helper musing/);
+  assert.match(loader(), /\[helper:operator\] step 0 · 思考中/);
+  // an MCP-prefixed helper call without a role clears every helper when it ends
+  h.reply("tool_call", { session_id: "s1", role: "coordinator", tool_call_id: "c2", name: "mcp_hansa_hansa_helper", args: {} });
+  h.reply("tool_call_update", { session_id: "s1", role: "coordinator", tool_call_id: "c2", status: "failed" });
+  assert.doesNotMatch(loader(), /helper:/);
+  // the pure formatter
+  const now = 1_000_000;
+  assert.equal(m.formatHelperProgress({ role: "helper:scout", steps: 4, tool: "batch_search", startedAt: now - 18_400 }, now),
+    "[helper:scout] step 4 · batch_search · 18s");
+  assert.equal(m.helperToolRole({ role: "coordinator", name: "hansa_helper", title: "", args: { role: "Reviewer" } }),
+    "helper:reviewer");
+  assert.equal(m.helperToolRole({ role: "coordinator", name: "run_command", title: "", args: {} }), null);
+  assert.equal(m.helperToolRole({ role: "helper:scout", name: "hansa_helper", title: "", args: {} }), null);
+}
+
+// ── g6 (4): bare /approve opens a picker of the pending challenges ──
+{
+  const a = await launch();
+  a.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: [] } });
+  a.editor.onSubmit("/approve");
+  assert.equal(a.screen.overlay ?? null, null);
+  assert.match(a.transcript.children.at(-1).text, /没有待处理的拒绝挑战/);
+  assert.equal(a.sent.filter((f) => f.type === "slash").length, 0);
+  const challenges = [
+    { tool_call_id: "call-older-0001", challenge: "c1", tool_name: "run_command", risk: "medium", role: "coordinator",
+      args: { CommandLine: "npm publish --dry-run" }, cwd: "/desk/repo", created_at: 1 },
+    { tool_call_id: "call-newer-0002", challenge: "c2", tool_name: "write_file", risk: "high", role: "helper:operator",
+      args: { _preview: "{\"Path\": \"/desk/notes.md\", \"Content\": \"[REDACTED]\"}", _truncated: true },
+      cwd: `/desk/${longCjk}`, created_at: 2 },
+  ];
+  a.reply("status", { snapshot: { session_id: "s1", busy: false, challenges } });
+  a.editor.onSubmit("/approve");
+  const overlay = a.screen.overlay;
+  assert(overlay, "the picker opened");
+  const items = overlay.list.items;
+  assert.equal(items.length, 2);
+  assert.equal(items[0].value, "call-newer-0002");  // newest first
+  assert.match(items[0].label, /^call-newer write_file \[high\]$/);
+  assert.match(items[0].description, /REDACTED.*cwd \/desk\//);
+  assert.match(items[1].description, /npm publish --dry-run · cwd \/desk\/repo · coordinator/);
+  for (const width of [20, 40, 80]) widthsOk("approve picker", overlay.render(width), width);
+  // a narrow pane keeps the selected challenge's preview and cwd on rows of their own
+  assert.match(plain(overlay.render(48).slice(4).join("\n")), /notes\.md.*\n.*cwd \/desk/);
+  overlay.list.onSelect(items[1]);
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve call-older-0001" });
+  assert.equal(a.screen.overlay, null);
+  // Esc closes it without sending
+  a.editor.onSubmit("/approve");
+  const before = a.sent.length;
+  a.screen.overlay.list.onCancel();
+  assert.equal(a.screen.overlay, null);
+  assert.equal(a.sent.length, before);
+  // with an id or "last" it goes straight to the host
+  for (const line of ["/approve last", "/approve call-older-0001"]) {
+    a.editor.onSubmit(line);
+    assert.deepEqual(a.sent.at(-1), { type: "slash", line });
+  }
+  // tab completion offers "last" ahead of the pending ids
+  const approve = a.editor.autocomplete.commands.find((c) => c.name === "approve");
+  assert.deepEqual(Array.from(approve.getArgumentCompletions(""), (i) => i.value),
+    ["last", "call-older-0001", "call-newer-0002"]);
+  assert.deepEqual(Array.from(approve.getArgumentCompletions("l"), (i) => i.value), ["last"]);
+  assert.deepEqual(Array.from(approve.getArgumentCompletions("call-n"), (i) => i.value), ["call-newer-0002"]);
+}
 
 process.stdout.write(`ok ${checked} rendered lines within width (${real ? "real pi-tui" : "stand-in"} width helpers)\n`);

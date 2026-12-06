@@ -80,7 +80,9 @@ async function launch() {
     }, { context });
   });
   await entry.evaluate();
-  const [, transcript, , activity, editor] = screen.children;
+  // the editor is the focused component; the pending-queue panel sits between the activity line and it
+  const [, transcript, , activity, queuePanel] = screen.children;
+  const editor = screen.focus;
   return {
     screen, sent, auth, unlinked, editor, transcript, activity,
     submit: (line) => editor.onSubmit(line),

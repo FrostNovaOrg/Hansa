@@ -168,9 +168,71 @@ function formatSessionTimestamp(session) {
 }
 
 function oneLine(str, maxLen = 140) {
-  const clean = String(str || "").replace(/\s+/g, " ").trim();
+  const clean = sanitizeTerminalText(str || "").replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
   return clean.slice(0, maxLen - 1) + "…";
+}
+
+// Tool output and queued text are shown as plain text: terminal control sequences (ESC, other C0/C1 controls, DEL)
+// are dropped so a tool's output can never move the cursor or restyle the screen; tabs become spaces.
+function sanitizeTerminalText(str) {
+  return String(str ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t/g, "    ")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+}
+
+// Unified-diff output (git diff, apply_patch results) gets light colouring in the expanded tool view.
+function looksLikeDiff(text) {
+  const s = String(text || "");
+  return /^(diff --git |@@ )/m.test(s) || (/^--- /m.test(s) && /^\+\+\+ /m.test(s));
+}
+
+function diffColorFn(rawLine) {
+  const line = String(rawLine || "");
+  if (line.startsWith("diff --git")) return cBold;
+  if (line.startsWith("@@")) return cCyan;
+  if (line.startsWith("+++") || line.startsWith("---")) return cBold;
+  if (line.startsWith("+")) return cGreen;
+  if (line.startsWith("-")) return cRed;
+  return cDim;
+}
+
+const TOOL_OUTPUT_LINES_EXPANDED = 40;
+const QUEUE_PANEL_MAX_ROWS = 5;
+const QUEUE_PANEL_HINT = "Alt+Up 撤回编辑 · /queue clear 清空 · Alt+Enter 中断并优先发送";
+const TERMINAL_TOOL_STATUSES = ["completed", "failed", "cancelled"];
+
+function isHelperRole(role) {
+  return String(role || "").startsWith("helper:");
+}
+
+// the coordinator's own call that runs a helper (hansa_helper, possibly MCP-prefixed); args.role names the helper
+function helperToolRole(block) {
+  if (!block || block.role !== "coordinator") return null;
+  if (!/hansa_helper/i.test(`${block.name} ${block.title}`)) return null;
+  const role = String(block.args?.role || "").trim().toLowerCase();
+  return role ? `helper:${role}` : "";
+}
+
+// "[helper:scout] step 4 · batch_search · 18s"
+function formatHelperProgress(run, now = Date.now()) {
+  if (!run) return "";
+  const parts = [`[${run.role}] step ${run.steps}`];
+  if (run.tool) parts.push(oneLine(run.tool, 40));
+  else if (run.thinking) parts.push("思考中");
+  if (run.stallSec > 0) parts.push(`静默 ${Math.round(run.stallSec)}s`);
+  const sec = Math.max(0, Math.floor((now - run.startedAt) / 1000));
+  parts.push(`${sec}s`);
+  return parts.join(" · ");
+}
+
+function challengeRiskBadge(risk) {
+  const r = String(risk || "unknown");
+  if (/high|critical|danger/i.test(r)) return cBoldRed(`[${r}]`);
+  if (/medium|moderate/i.test(r)) return cBoldYellow(`[${r}]`);
+  return cGray(`[${r}]`);
 }
 
 function formatArgsPreview(args) {
@@ -180,6 +242,7 @@ function formatArgsPreview(args) {
   if (typeof args.path === "string") return oneLine(args.path, 120);
   if (typeof args.Path === "string") return oneLine(args.Path, 120);
   if (typeof args.query === "string") return oneLine(args.query, 120);
+  if (typeof args._preview === "string") return oneLine(args._preview, 140);
   try {
     return oneLine(JSON.stringify(args), 140);
   } catch {
@@ -229,7 +292,7 @@ class HeaderBanner {
     }
     lines.push(
       truncateToWidth(
-        `   ${cGray("Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · / 命令 · @ 文件 · Ctrl+O 展开工具 · Esc 取消")}`,
+        `   ${cGray("Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · / 命令 · @ 文件 · Ctrl+O 展开工具 · Alt+Enter 插队 · Esc 取消")}`,
         width,
       ),
     );
@@ -361,11 +424,20 @@ class ToolCallBlock {
         }
       }
       if (this.outputPreview) {
-        const outLines = this.outputPreview.trim().split("\n").slice(0, 10);
+        // Ctrl+O: up to 40 output lines (the host sends up to 4000 characters); unified diffs are coloured
+        const clean = sanitizeTerminalText(this.outputPreview).replace(/^\n+|\s+$/g, "");
+        const allOut = clean.split("\n");
+        const outLines = allOut.slice(0, TOOL_OUTPUT_LINES_EXPANDED);
+        const isDiff = this.status !== "failed" && looksLikeDiff(clean);
         for (const ol of outLines) {
+          const colorFn = this.status === "failed" ? cRed : isDiff ? diffColorFn(ol) : cDim;
+          // wrap the plain text first, colour each piece after: no escape sequence is ever split by the wrap
           for (const w of wrapTextWithAnsi(ol, innerW)) {
-            lines.push(`    ${cGray("┆")} ${this.status === "failed" ? cRed(w) : cDim(w)}`);
+            lines.push(`    ${cGray("┆")} ${colorFn(w)}`);
           }
+        }
+        if (allOut.length > outLines.length) {
+          lines.push(`    ${cGray(`┆ … 另有 ${allOut.length - outLines.length} 行未显示`)}`);
         }
       }
     }
@@ -407,6 +479,31 @@ class NoticeBlock {
     this._cache = clampLines(out, width);
     this._cacheW = width;
     return this._cache;
+  }
+}
+
+// The principal's prompts waiting behind the running turn, shown just above the editor (nothing when empty).
+class PendingQueueBlock {
+  constructor(state) {
+    this.state = state;
+  }
+  invalidate() {}
+  render(width) {
+    const items = Array.isArray(this.state.queuedItems) ? this.state.queuedItems : [];
+    if (items.length === 0) return [];
+    const w = Math.max(0, Math.floor(width));
+    const out = [truncateToWidth(` ${cBoldYellow("≡ 排队")} ${cGray(`${items.length} 条 · 当前轮次结束后依次执行`)}`, w)];
+    const shown = items.slice(0, QUEUE_PANEL_MAX_ROWS);
+    shown.forEach((item, idx) => {
+      const num = cYellow(`${idx + 1}.`);
+      const preview = oneLine(item?.preview ?? item?.text ?? "", 200) || cGray("(空)");
+      out.push(truncateToWidth(`   ${num} ${preview}`, w));
+    });
+    if (items.length > shown.length) {
+      out.push(truncateToWidth(`   ${cGray(`… 还有 ${items.length - shown.length} 条`)}`, w));
+    }
+    out.push(truncateToWidth(`   ${cGray(QUEUE_PANEL_HINT)}`, w));
+    return clampLines(out, w);
   }
 }
 
@@ -574,6 +671,7 @@ class FramedOverlay {
   }
 }
 
+// used by the /resume and /approve pickers: on narrow panes the selected item keeps its details
 class ResumeSelectList extends SelectList {
   render(width) {
     if (width >= 76) return super.render(width);
@@ -613,6 +711,8 @@ function main() {
     busy: false,
     busySince: 0,
     queuedPrompts: 0,
+    queuedItems: [],
+    helperRuns: new Map(), // "helper:<role>" -> live progress of a running helper
     showToolDetails: false,
     ctrlCHint: false,
     ctrlCTimer: null,
@@ -634,11 +734,13 @@ function main() {
   const activityContainer = new Container();
   const editor = new Editor(tui, EDITOR_THEME, { paddingX: 1, autocompleteMaxVisible: 8 });
   const footerBar = new FooterBar(state);
+  const queuePanel = new PendingQueueBlock(state);
 
   tui.addChild(headerBanner);
   tui.addChild(transcriptContainer);
   tui.addChild(new Spacer(1));
   tui.addChild(activityContainer);
+  tui.addChild(queuePanel);
   tui.addChild(editor);
   tui.addChild(footerBar);
   tui.setFocus(editor);
@@ -721,19 +823,30 @@ function main() {
       },
       {
         name: "approve",
-        description: "一次性放行指定被拒绝的调用",
-        argumentHint: "<tool_call_id>",
+        description: "一次性放行被拒绝的调用（无参数打开挑战列表）",
+        argumentHint: "[<tool_call_id>|last]",
         getArgumentCompletions: (prefix) => {
-          const chs = state.snapshot?.challenges || [];
-          const items = chs.map((c) => ({
-            value: c.tool_call_id,
-            label: c.tool_call_id,
-            description: `${c.tool_name} (${c.risk})`,
-          }));
+          const chs = Array.isArray(state.snapshot?.challenges) ? state.snapshot.challenges : [];
+          const items = [{ value: "last", label: "last", description: "最近一次被拒绝的调用" }];
+          for (const c of chs) {
+            const id = String(c?.tool_call_id || "");
+            if (!id) continue;
+            items.push({ value: id, label: id, description: `${oneLine(c.tool_name, 40)} (${oneLine(c.risk, 20)})` });
+          }
           if (!prefix) return items;
           return items.filter((i) => i.value.startsWith(prefix));
         },
       },
+      { name: "steer", description: "中断当前轮次并优先发送这条指引（Alt+Enter）", argumentHint: "<text>" },
+      {
+        name: "queue",
+        description: "查看或清空排队的请求",
+        argumentHint: "[clear]",
+        getArgumentCompletions: (prefix) => [
+          { value: "clear", label: "clear", description: "清空全部排队的请求" },
+        ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
+      },
+      { name: "paste-image", description: "粘贴剪贴板图片并插入其路径（Alt+V）" },
       { name: "compact", description: "保存项目记忆并压缩上下文" },
       { name: "clear", description: "保存项目记忆并开启全新会话" },
       { name: "resume", description: "恢复或切换历史协调席会话（无参数打开选择器）", argumentHint: "[id|last]" },
@@ -823,8 +936,49 @@ function main() {
     else if (activeThoughtSnippet) parts.push(`思考中 · ${activeThoughtSnippet}`);
     else parts.push("协调席运行中");
     if (elapsed > 0) parts.push(`${elapsed}s`);
+    const now = Date.now();
+    for (const run of state.helperRuns.values()) parts.push(formatHelperProgress(run, now));
     parts.push("Esc 取消");
     activeLoader.setMessage(parts.join(" · "));
+  }
+
+  // ── Live helper progress (helper:<role> tool calls, thoughts and stalls) ──
+  function helperRun(role) {
+    let run = state.helperRuns.get(role);
+    if (!run) {
+      run = { role, steps: 0, tool: "", thinking: false, stallSec: 0, startedAt: Date.now() };
+      state.helperRuns.set(role, run);
+    }
+    return run;
+  }
+
+  function trackHelperEvent(t, msg) {
+    const role = String(msg.role || "");
+    if (!isHelperRole(role)) return false;
+    const run = helperRun(role);
+    if (t === "tool_call") {
+      run.steps += 1;
+      run.tool = String(msg.name || msg.title || "tool");
+      run.thinking = false;
+      run.stallSec = 0;
+    } else if (t === "tool_call_update") {
+      if (TERMINAL_TOOL_STATUSES.includes(String(msg.status || ""))) run.tool = "";
+    } else if (t === "thought_chunk") {
+      run.thinking = true;
+      run.stallSec = 0;
+    } else if (t === "stall_warning") {
+      run.stallSec = Number(msg.elapsed_sec || 0) || 0;
+    }
+    if (state.busy) updateLoaderText();
+    return true;
+  }
+
+  // the coordinator's helper call finished: that helper is no longer running ("" = role unknown, so all of them)
+  function clearHelperProgress(role) {
+    if (role === null || role === undefined) return;
+    if (role) state.helperRuns.delete(role);
+    else state.helperRuns.clear();
+    if (state.busy) updateLoaderText();
   }
 
   function showLoader(initialMsg) {
@@ -935,6 +1089,57 @@ function main() {
       width: "55%",
       minWidth: 38,
       maxHeight: "50%",
+    });
+  }
+
+  // bare /approve: pick one of the pending challenges (the host's redacted previews), Enter sends /approve <id>
+  function openApprovePicker() {
+    const challenges = Array.isArray(state.snapshot?.challenges) ? state.snapshot.challenges : [];
+    const items = [];
+    for (const c of challenges) {
+      const id = String(c?.tool_call_id || "");
+      if (!id) continue;
+      const preview = formatArgsPreview(c.args);
+      items.push({
+        value: id,
+        label: `${id.slice(0, 10)} ${oneLine(c.tool_name, 32) || "tool"} [${oneLine(c.risk, 16) || "unknown"}]`,
+        description: [preview, c.cwd ? `cwd ${oneLine(c.cwd, 80)}` : "", oneLine(c.role, 24)]
+          .filter(Boolean).join(" · "),
+      });
+    }
+    if (items.length === 0) {
+      transcriptContainer.addChild(
+        new NoticeBlock(cCyan("[approve]"), "当前没有待处理的拒绝挑战（用法：/approve <id> 或 /approve last）"),
+      );
+      tui.requestRender();
+      return;
+    }
+    closeOverlay();
+    // newest first: the challenge just reported is usually the one to allow
+    items.reverse();
+    // narrow panes still show the selected challenge's command preview and cwd on a row of their own
+    const list = new ResumeSelectList(items, Math.min(8, items.length), SELECT_LIST_THEME, {
+      minPrimaryColumnWidth: 24,
+      maxPrimaryColumnWidth: 40,
+    });
+    list.onSelect = (item) => {
+      closeOverlay();
+      sendJson({ type: "slash", line: `/approve ${item.value}` });
+    };
+    list.onCancel = () => closeOverlay();
+    const newest = challenges.at(-1) || {};
+    const overlay = new FramedOverlay({
+      title: "一次性放行被拒绝的调用",
+      subtitle: `${items.length} 个待处理挑战 · 最新 ${oneLine(newest.tool_name, 32)} ${challengeRiskBadge(oneLine(newest.risk, 16))}`,
+      list,
+      borderColorFn: cYellow,
+      footerHint: "↑↓ 选择 · Enter 允许重试一次 · Esc 取消",
+    });
+    activeOverlayHandle = tui.showOverlay(overlay, {
+      anchor: "center",
+      width: "80%",
+      minWidth: 48,
+      maxHeight: "60%",
     });
   }
 
@@ -1052,10 +1257,68 @@ function main() {
     process.exit(0);
   }
 
+  // the editor's text with collapsed pastes ("[paste #1 +12 lines]") expanded back to what was pasted
+  function editorFullText() {
+    return typeof editor.getExpandedText === "function" ? editor.getExpandedText() : editor.getText();
+  }
+
+  function editorIsEmpty() {
+    return String(editor.getText() || "").trim() === "";
+  }
+
+  function addNotice(badge, text, colorFn = cDim) {
+    finalizeMarkdown();
+    transcriptContainer.addChild(new NoticeBlock(badge, text, colorFn));
+    tui.requestRender();
+  }
+
+  // Alt+Enter / /steer: the text goes to the front of the queue and the running turn is interrupted for it
+  function steer(rawText) {
+    const text = String(rawText || "").trim();
+    if (!text) {
+      addNotice(cCyan("[steer]"), "用法：/steer <text>，或在轮次运行中输入后按 Alt+Enter");
+      return;
+    }
+    sendJson({ type: "steer", text });
+  }
+
+  function popQueued() {
+    sendJson({ type: "pop_queued" });
+  }
+
   // ── Global keyboard shortcuts ────────────────────────────────────────────
   tui.addInputListener((data) => {
     if (matchesKey(data, "ctrl+o")) {
       toggleToolDetails();
+      return { consume: true };
+    }
+
+    // Alt+Enter while a turn runs: interrupt it and send this text first (ahead of the editor's own Enter handling)
+    if (matchesKey(data, "alt+enter") && !activeOverlayHandle && state.busy && !editorIsEmpty()) {
+      const text = editorFullText().trim();
+      if (text.startsWith("/")) {
+        addNotice(cCyan("[steer]"), "斜杠命令请直接按 Enter 执行；Alt+Enter 只用于中断并发送普通指引");
+        return { consume: true };
+      }
+      editor.setText("");
+      editor.addToHistory(text);
+      steer(text);
+      tui.requestRender();
+      return { consume: true };
+    }
+
+    // Alt+Up (or Up in an empty editor) while prompts wait: take the newest queued one back into the editor
+    if (!activeOverlayHandle && state.queuedItems.length > 0) {
+      const autocompleteOpen = typeof editor.isShowingAutocomplete === "function" && editor.isShowingAutocomplete();
+      if (matchesKey(data, "alt+up") || (matchesKey(data, "up") && editorIsEmpty() && !autocompleteOpen)) {
+        popQueued();
+        return { consume: true };
+      }
+    }
+
+    // Alt+V: paste the clipboard image; the host saves it and answers with insert_text (its path)
+    if (matchesKey(data, "alt+v") && !activeOverlayHandle) {
+      sendJson({ type: "paste_image" });
       return { consume: true };
     }
 
@@ -1134,6 +1397,14 @@ function main() {
         openEffortPicker();
         return;
       }
+      if (cmd === "/approve" && !arg) {
+        openApprovePicker();
+        return;
+      }
+      if (cmd === "/steer") {
+        steer(arg);
+        return;
+      }
       if (cmd === "/resume" && !arg) {
         if (!state.connected) {
           transcriptContainer.addChild(new NoticeBlock(cBoldYellow("[resume]"), "协调席仍在连接中，请稍候…", cYellow));
@@ -1151,7 +1422,9 @@ function main() {
             cBoldCyan("[help]"),
             [
               "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 展开/折叠工具 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
-              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve <id> · /autoreview [status|unlock] · /compact · /clear · /resume [id|last] · /status · /tools · /cancel · /quit",
+              "排队：轮次运行中按 Enter 进入排队 · Alt+Up（或空输入框按 ↑）撤回最新一条编辑 · Alt+Enter 中断并优先发送 · /steer <text> · /queue [clear]",
+              "图片：Alt+V 或 /paste-image 把剪贴板图片存为附件并插入路径",
+              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve [<id>|last]（无参数打开挑战列表）· /autoreview [status|unlock] · /compact · /clear · /resume [id|last] · /status · /tools · /cancel · /quit",
               "账号：/login 在本终端登录以切换账号（成功后自动重连）· /reconnect 在别处登录后重连协调席、分类器与助手进程（收件箱通知会保留）",
               "交接：/handoff [last|<id>] 将本地历史摘要带入新会话",
             ].join("\n"),
@@ -1165,13 +1438,23 @@ function main() {
       return;
     }
 
-    transcriptContainer.addChild(new UserMessageBlock(text));
-    tui.requestRender();
+    // the message enters the transcript on its own turn_start (origin "principal"), so the transcript keeps the
+    // order the turns actually ran in; until then it waits in the queue panel
     sendJson({ type: "prompt", text });
+    tui.requestRender();
   };
+
+  function setQueuedItems(items) {
+    state.queuedItems = Array.isArray(items)
+      ? items.filter((item) => item && typeof item === "object").map((item) => ({
+        id: item.id, preview: oneLine(item.preview ?? item.text ?? "", 200),
+      }))
+      : [];
+  }
 
   function endBusy() {
     finalizeMarkdown();
+    state.helperRuns.clear();
     state.busy = false;
     state.busySince = 0;
     hideLoader();
@@ -1251,6 +1534,7 @@ function main() {
       if (Array.isArray(msg.models)) state.models = msg.models;
       if (Array.isArray(msg.efforts)) state.efforts = msg.efforts;
       if (typeof msg.queued_prompts === "number") state.queuedPrompts = msg.queued_prompts;
+      if (Array.isArray(msg.queued_items)) setQueuedItems(msg.queued_items);
       syncBusyFromSnapshot(msg.snapshot);
       tui.requestRender();
       return;
@@ -1266,6 +1550,26 @@ function main() {
 
     if (t === "queue_update") {
       state.queuedPrompts = Number(msg.count || 0);
+      if (Array.isArray(msg.items)) setQueuedItems(msg.items);
+      else if (state.queuedPrompts === 0) setQueuedItems([]);
+      tui.requestRender();
+      return;
+    }
+
+    if (t === "queue_popped") {
+      // the newest queued prompt, taken back for editing; an empty text means the queue was already empty
+      const text = String(msg.text || "");
+      if (text) {
+        if (editorIsEmpty()) editor.setText(text);
+        else editor.insertTextAtCursor(text);
+      }
+      tui.requestRender();
+      return;
+    }
+
+    if (t === "insert_text") {
+      const text = String(msg.text || "");
+      if (text) editor.insertTextAtCursor(text);
       tui.requestRender();
       return;
     }
@@ -1284,11 +1588,18 @@ function main() {
       state.busySince = Date.now();
       activeThoughtSnippet = "";
       activeToolLabel = "";
+      state.helperRuns.clear();
+      // only the principal's own prompts enter the transcript here, in the order their turns run
+      // (inbox, system and keepalive turns never show as the principal's words)
+      if (msg.origin === "principal" && typeof msg.text === "string" && msg.text.trim()) {
+        transcriptContainer.addChild(new UserMessageBlock(msg.text));
+      }
       showLoader(msg.origin === "hansa_untrusted" ? "处理收件箱事件…" : "思考中…");
       return;
     }
 
     if (t === "thought_chunk") {
+      trackHelperEvent(t, msg);
       if (msg.role === "coordinator") {
         const chunk = String(msg.text || "");
         const lastNonEmpty = chunk
@@ -1333,7 +1644,8 @@ function main() {
       if (key) toolBlocks.set(key, tb);
       allToolBlocks.push(tb);
       transcriptContainer.addChild(tb);
-      activeToolLabel = tb.role === "coordinator" ? tb.name : `${tb.role}:${tb.name}`;
+      // a helper's tool shows in its own progress segment; the coordinator's own tool stays the main activity
+      if (!trackHelperEvent(t, msg)) activeToolLabel = tb.name;
       if (state.busy) updateLoaderText();
       tui.requestRender();
       return;
@@ -1345,8 +1657,10 @@ function main() {
       if (tb) {
         tb.update(msg);
       }
-      if (["completed", "failed", "cancelled"].includes(String(msg.status || ""))) {
-        activeToolLabel = "";
+      const helper = trackHelperEvent(t, msg);
+      if (TERMINAL_TOOL_STATUSES.includes(String(msg.status || ""))) {
+        if (!helper) activeToolLabel = "";
+        if (tb) clearHelperProgress(helperToolRole(tb));
         if (state.busy) updateLoaderText();
       }
       tui.requestRender();
@@ -1431,6 +1745,7 @@ function main() {
     }
 
     if (t === "stall_warning") {
+      trackHelperEvent(t, msg);
       finalizeMarkdown();
       const extra = msg.last_upstream_error ? ` | 上游错误: ${msg.last_upstream_error}` : "";
       transcriptContainer.addChild(
@@ -1539,11 +1854,19 @@ export {
   HeaderBanner,
   InboxMessageBlock,
   NoticeBlock,
+  PendingQueueBlock,
+  QUEUE_PANEL_HINT,
   RuleLine,
+  TOOL_OUTPUT_LINES_EXPANDED,
   ToolCallBlock,
   UserMessageBlock,
   authErrorNotice,
   clampLines,
+  diffColorFn,
+  formatHelperProgress,
+  helperToolRole,
+  looksLikeDiff,
+  sanitizeTerminalText,
   toolBlockKey,
 };
 
