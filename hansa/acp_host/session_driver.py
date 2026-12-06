@@ -580,6 +580,9 @@ class ACPProcessDriver:
         self.current_mode: str = "default"
         self.context_used: int = 0
         self.context_size: int = DEFAULT_CONTEXT_SIZE
+        self.context_used_stale: bool = False
+        self._in_compact = False
+        self._compact_context_before = 0
         self.turn_origin: str = "principal"
         self.transcript = TranscriptBuffer()
 
@@ -736,6 +739,7 @@ class ACPProcessDriver:
     def _adopt_session(self, session_id: str) -> None:
         """Make session_id the active session: reset stall state and the hidden-error tailer."""
         self.session_id = session_id
+        self.context_used_stale = False
         self.is_stalled = False
         self.stall_elapsed_sec = 0.0
         self.last_upstream_error = ""
@@ -1306,14 +1310,21 @@ class ACPProcessDriver:
         inspect_transcript_errors: bool = False,
     ) -> dict[str, Any]:
         """Trigger Antigravity's native /compact over ACP and bump transcript prefix revision."""
-        res = await self.prompt(
-            "/compact",
-            origin="system",
-            stall_warn_sec=stall_warn_sec,
-            stall_repeat_sec=stall_repeat_sec,
-            stall_abort_sec=stall_abort_sec,
-            inspect_transcript_errors=inspect_transcript_errors,
-        )
+        before = self.context_used
+        self._compact_context_before = before
+        self._in_compact = True
+        try:
+            res = await self.prompt(
+                "/compact",
+                origin="system",
+                stall_warn_sec=stall_warn_sec,
+                stall_repeat_sec=stall_repeat_sec,
+                stall_abort_sec=stall_abort_sec,
+                inspect_transcript_errors=inspect_transcript_errors,
+            )
+        finally:
+            self._in_compact = False
+        self.context_used_stale = self.context_used >= before
         self.transcript.bump_revision()
         return res
 
@@ -1325,6 +1336,7 @@ class ACPProcessDriver:
                 pass
 
     async def close_session(self, *, timeout: float = 1.5) -> None:
+        self.context_used_stale = False
         if self._conn and self.session_id:
             sid = self.session_id
             self.session_id = ""
@@ -1338,6 +1350,7 @@ class ACPProcessDriver:
             await self.close_session(timeout=min(1.5, max(0.2, terminate_timeout)))
         else:
             self.session_id = ""
+            self.context_used_stale = False
         if self._conn is not None:
             try:
                 await asyncio.wait_for(self._conn.close(), timeout=min(1.5, max(0.2, terminate_timeout)))
@@ -1488,9 +1501,13 @@ class ACPProcessDriver:
             self._touch_model_activity()
             used = int(dumped.get("used") or 0)
             size = int(dumped.get("size") or self.context_size)
-            self.context_used = used
             if size > 0:
                 self.context_size = size
+            # agy can report the summarization call's billing count during /compact.
+            if self._in_compact and not 0 < used < self._compact_context_before:
+                return
+            self.context_used = used
+            self.context_used_stale = False
             await self._emit(
                 {"type": "usage_update", "session_id": session_id, "role": self.role, "used": used, "size": size}
             )

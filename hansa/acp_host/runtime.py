@@ -378,6 +378,7 @@ class AntigravityCoordinatorHost:
         self.driver: ACPProcessDriver | None = None
 
         self._turn_lock = asyncio.Lock()
+        self._pending_post_compact_hard_rotate = False
         self._keepalive_in_progress = False
         self._inbox_task: asyncio.Task[None] | None = None
         self._inbox_retry_base_sec = max(0.0, inbox_retry_base_sec)
@@ -1096,6 +1097,7 @@ class AntigravityCoordinatorHost:
         )
 
     async def _respawn_coordinator_driver(self) -> None:
+        self._pending_post_compact_hard_rotate = False
         old = self.driver
         self.driver = None
         if old is not None:
@@ -1401,6 +1403,7 @@ class AntigravityCoordinatorHost:
         return True, f"the previous session could not be restored; opened a new session {self.driver.session_id}"
 
     def _after_session_change(self, *, context_used: int) -> None:
+        self._pending_post_compact_hard_rotate = False
         self._usage_baseline = {}
         self._usage_is_cumulative = False
         if self.lifecycle is not None:
@@ -1606,9 +1609,21 @@ class AntigravityCoordinatorHost:
             assert res is not None
             self._note_turn_usage(res)
 
-            # Host-driven active between-turn compaction (does not wait 60s for idle)
-            if self.lifecycle is not None and self.lifecycle.needs_working_compact(self.driver.context_used):
-                await self._enforce_working_context_budget_unlocked()
+            if self.lifecycle is not None and not getattr(self.driver, "context_used_stale", False):
+                used = self.driver.context_used
+                if self._pending_post_compact_hard_rotate and origin != "hansa_keepalive":
+                    self._pending_post_compact_hard_rotate = False
+                    hard_rotate = self.lifecycle.hard_rotate_tokens()
+                    if hard_rotate > 0 and used >= hard_rotate:
+                        await self._emit({"type": "system_log", "text": (
+                            f"hansa: refreshed post-compact context is >= hard_rotate ({used:,} >= {hard_rotate:,}); "
+                            "rotating to a fresh ACP session..."
+                        )})
+                        await self._clear_session_unlocked()
+                        return res
+                # Host-driven active between-turn compaction (does not wait 60s for idle)
+                if self.lifecycle.needs_working_compact(used):
+                    await self._enforce_working_context_budget_unlocked()
             return res
         finally:
             self._turn_ending = True
@@ -1666,7 +1681,7 @@ class AntigravityCoordinatorHost:
             self._spawn_bg(self._emit({"type": "keepalive_update", "keepalive": self.keepalive.status_dict()}))
 
     async def run_keepalive_ping(self, prompt_text: str) -> dict[str, Any]:
-        """Run one silent, zero-tool prompt-cache keepalive ping without perturbing lifecycle or UI."""
+        """Run one silent, zero-tool prompt-cache keepalive ping and sync its context counts."""
         if self._closed or self.driver is None or not self.driver.is_running:
             return {"ok": False, "error": "coordinator session not running"}
         if self._turn_lock.locked():
@@ -1677,6 +1692,8 @@ class AntigravityCoordinatorHost:
                 return {"ok": False, "error": "coordinator session not running"}
             if self.inbox_bridge is not None and not self.inbox_bridge.empty():
                 return {"ok": False, "skipped": True, "error": "coordinator busy"}
+            driver = self.driver
+            context_was_stale = getattr(driver, "context_used_stale", False)
             self._keepalive_in_progress = True
             self._keepalive_preempted_by = ""
 
@@ -1731,13 +1748,17 @@ class AntigravityCoordinatorHost:
                     task.cancel()
                 self._keepalive_in_progress = False
                 self._keepalive_preempted_by = ""
-                # KA-3: usage_update events were muted during the ping: sync context counts from the driver
-                if self.driver is not None:
+                # KA-3: sync the driver counts after the muted ping, and publish a post-compact refresh to the UI.
+                if self.driver is not None and not getattr(self.driver, "context_used_stale", False):
                     used = int(self.driver.context_used or 0)
+                    size = int(self.driver.context_size or 0)
                     if self.lifecycle is not None:
-                        self.lifecycle.on_usage_update(used, int(self.driver.context_size or 0))
+                        self.lifecycle.on_usage_update(used, size)
                     if self.keepalive is not None:
                         self.keepalive.on_usage_update(used)
+                    if context_was_stale and self.driver is driver:
+                        await self._emit({"type": "usage_update", "session_id": driver.session_id,
+                                          "role": "coordinator", "used": used, "size": size})
                 self._write_status_file()
 
     async def _flush_memory_if_warranted(self) -> bool:
@@ -1763,24 +1784,24 @@ class AntigravityCoordinatorHost:
 
     async def _compact_only_unlocked(self) -> dict[str, Any]:
         assert self.driver is not None
+        if self.lifecycle is not None:
+            self.lifecycle.tried_compact = True
         self._set_memory_turn_origin("system")
         res = await self._guard_wedged(self.driver.compact(**self._watchdog_kwargs()), "/compact")
-        if self.lifecycle is not None:
-            self.lifecycle.on_usage_update(self.driver.context_used, self.driver.context_size)
+        stale = getattr(self.driver, "context_used_stale", False)
+        used = self.driver.context_used
+        if self.lifecycle is not None and not stale:
+            self.lifecycle.on_usage_update(used, self.driver.context_size)
         if self.keepalive is not None:
-            self.keepalive.on_compaction_complete(self.driver.context_used)
+            self.keepalive.on_compaction_complete(used, touch_cache=True)
         if self.auto_approve is not None:
             self.auto_approve.challenges.prune(
                 session_id=self.driver.session_id,
                 prefix_revision=self.driver.transcript.prefix_revision,
                 mode_revision=self.auto_approve._mode_revision,
             )
-        await self._emit(
-            {
-                "type": "system_log",
-                "text": f"hansa: context compacted via /compact (now {self.driver.context_used:,} tokens)",
-            }
-        )
+        detail = "token count refreshes on next turn" if stale else f"now {used:,} tokens"
+        await self._emit({"type": "system_log", "text": f"hansa: context compacted via /compact ({detail})"})
         self._write_status_file()
         return res
 
@@ -1819,7 +1840,6 @@ class AntigravityCoordinatorHost:
         compact_failed = False
         try:
             await self._compact_only_unlocked()
-            self.lifecycle.tried_compact = True
         except ACPStallTimeoutError as exc:
             compact_failed = True
             await self._emit({"type": "system_log", "text": f"hansa: proactive /compact stalled: {exc}"})
@@ -1834,13 +1854,24 @@ class AntigravityCoordinatorHost:
             compact_failed = True
             await self._emit({"type": "system_log", "text": f"hansa: proactive /compact failed: {exc}"})
 
-        after = self.driver.context_used
-        if hard_rotate > 0 and ((compact_failed and before >= hard_rotate) or (not compact_failed and after >= hard_rotate)):
+        if hard_rotate <= 0:
+            return
+        if not compact_failed and getattr(self.driver, "context_used_stale", False):
+            if before >= hard_rotate:
+                self._pending_post_compact_hard_rotate = True
+                await self._emit({"type": "system_log", "text": (
+                    f"hansa: post-compact context size will be checked against hard_rotate ({hard_rotate:,}) "
+                    "on the next turn"
+                )})
+            return
+
+        used = before if compact_failed else self.driver.context_used
+        if used >= hard_rotate:
             await self._emit(
                 {
                     "type": "system_log",
                     "text": (
-                        f"hansa: context remains >= hard_rotate ({max(before, after):,} >= {hard_rotate:,}) "
+                        f"hansa: context remains >= hard_rotate ({used:,} >= {hard_rotate:,}) "
                         "after /compact; rotating to a fresh ACP session..."
                     ),
                 }
@@ -1882,6 +1913,7 @@ class AntigravityCoordinatorHost:
                 await self._flush_memory_if_warranted()
             except Exception as exc:  # noqa: BLE001
                 await self._emit({"type": "system_log", "text": f"hansa: pre-clear memory flush skipped ({exc})"})
+        self._pending_post_compact_hard_rotate = False
         await self.driver.close_session()
         await self._open_coordinator_session()
         self._usage_baseline = {}

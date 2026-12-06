@@ -26,6 +26,8 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 
+usage_by_prompt = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
+session_number = 0
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -45,10 +47,11 @@ for line in sys.stdin:
             },
         })
     elif method == "session/new":
+        session_number += 1
         send({
             "jsonrpc": "2.0", "id": req_id,
             "result": {
-                "sessionId": "mock-sess-1",
+                "sessionId": f"mock-sess-{session_number}",
                 "configOptions": [
                     {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
                      "options": [{"value": "gemini-4-neon", "name": "Neon"}, {"value": "gemini-4-hydrogen", "name": "Hydrogen"}]},
@@ -74,10 +77,11 @@ for line in sys.stdin:
     elif method == "session/prompt":
         txt = msg["params"]["prompt"][0]["text"]
         sid = msg["params"]["sessionId"]
-        send({"jsonrpc": "2.0", "method": "session/update", "params": {
-            "sessionId": sid,
-            "update": {"sessionUpdate": "usage_update", "used": 4200, "size": 1048576},
-        }})
+        for used, size in usage_by_prompt.get(txt, [(4200, 1048576)]):
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "usage_update", "used": used, "size": size},
+            }})
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": sid,
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"ECHO:{txt}"}},
@@ -656,7 +660,9 @@ class ACPHostCoreTest(DeskCase):
             await drv.start()
             try:
                 self.assertEqual(drv.agent_info.get("name"), "Mock ACP")
+                drv.context_used_stale = True
                 await drv.new_session(model="gemini-4-hydrogen", thought_level="low", lock_mode="default")
+                self.assertFalse(drv.context_used_stale)
                 self.assertEqual(drv.session_id, "mock-sess-1")
                 self.assertEqual(drv.current_model, "gemini-4-hydrogen")
                 self.assertEqual(drv.current_thought_level, "low")
@@ -668,8 +674,86 @@ class ACPHostCoreTest(DeskCase):
                 res2 = await drv.prompt("[hansa] t1 done", origin="hansa_untrusted")
                 self.assertEqual(res2["text"], "ECHO:[hansa] t1 done")
                 self.assertEqual(drv.transcript.principal_requests, ["hello world"])
+                drv.context_used_stale = True
+                await drv.close_session()
+                self.assertFalse(drv.context_used_stale)
             finally:
                 await drv.close()
+
+        asyncio.run(run())
+
+    def test_compact_filters_summary_usage_and_accepts_a_real_drop(self) -> None:
+        script = self.tmp / "mock_compact_acp.py"
+        script.write_text(MOCK_ACP_AGENT, encoding="utf-8")
+
+        async def run(before, updates, expected, stale):
+            events = []
+            readings = {"first": [(before, 1_048_576)], "/compact": updates}
+            drv = session_driver.ACPProcessDriver(
+                command=[sys.executable, str(script), json.dumps(readings)], cwd=self.tmp, on_event=events.append,
+            )
+            await drv.start()
+            try:
+                await drv.new_session()
+                await drv.prompt("first")
+                events.clear()
+                revision = drv.transcript.prefix_revision
+
+                await drv.compact()
+
+                self.assertEqual(drv.transcript.prefix_revision, revision + 1)
+                self.assertEqual(drv.context_used, expected)
+                self.assertEqual(drv.context_size, updates[-1][1] if updates else 1_048_576)
+                self.assertIs(drv.context_used_stale, stale)
+                self.assertFalse(drv._in_compact)
+                self.assertEqual([e["used"] for e in events if e["type"] == "usage_update"],
+                                 [] if stale else [expected])
+
+                events.clear()
+                await drv.prompt("next")
+                self.assertFalse(drv.context_used_stale)
+                self.assertEqual(drv.context_used, 4_200)
+                self.assertEqual([e["used"] for e in events if e["type"] == "usage_update"], [4_200])
+            finally:
+                await drv.close()
+
+        cases = (
+            (325_215, [(330_660, 2_000_000)], 325_215, True),
+            (325_215, [(325_215, 1_048_576), (0, 1_048_576)], 325_215, True),
+            (0, [(5_000, 1_048_576)], 0, True),
+            (325_215, [], 325_215, True),
+            (325_215, [(35_000, 1_048_576), (330_660, 2_000_000)], 35_000, False),
+        )
+        for before, updates, expected, stale in cases:
+            with self.subTest(before=before, updates=updates):
+                asyncio.run(run(before, updates, expected, stale))
+
+    def test_failed_compact_releases_usage_guard_without_inflating_context(self) -> None:
+        from unittest import mock
+
+        async def run() -> None:
+            events = []
+            drv = session_driver.ACPProcessDriver(command=[], cwd=self.tmp, on_event=events.append)
+            drv.session_id = "active"
+            drv.context_used = 325_215
+            summary_usage = {"sessionUpdate": "usage_update", "used": 330_660}
+
+            async def fail(*args, **kwargs):
+                await drv._handle_session_update(drv.session_id, summary_usage)
+                raise RuntimeError("compact failed")
+
+            with mock.patch.object(drv, "prompt", side_effect=fail):
+                with self.assertRaises(RuntimeError):
+                    await drv.compact()
+            self.assertFalse(drv._in_compact)
+            self.assertFalse(drv.context_used_stale)
+            self.assertEqual(drv.context_used, 325_215)
+            self.assertEqual(events, [])
+            self.assertEqual(drv.transcript.prefix_revision, 0)
+
+            await drv._handle_session_update(drv.session_id, summary_usage)
+            self.assertEqual(drv.context_used, 330_660)
+            self.assertEqual([e["used"] for e in events], [330_660])
 
         asyncio.run(run())
 
@@ -694,7 +778,9 @@ class ACPHostCoreTest(DeskCase):
                 self.assertEqual([s["session_id"] for s in listed], [sid, "classifier-x"])
                 self.assertEqual(listed[0]["title"], "Release plan")
 
+                drv.context_used_stale = True
                 res = await drv.resume_session(sid, system_prompt_append="bridge")
+                self.assertFalse(drv.context_used_stale)
                 self.assertEqual(events, [])
                 self.assertEqual(len(res["replayed_messages"]), session_driver.REPLAY_MAX_MESSAGES)
                 self.assertEqual(res["replayed_messages"][-1], {"role": "assistant", "text": "answer 29"})
@@ -717,7 +803,9 @@ class ACPHostCoreTest(DeskCase):
                 with self.assertRaises(RequestError) as missing_resume:
                     await drv.resume_session("missing-1", replay_history=False)
                 self.assertEqual(missing_resume.exception.code, -32603)
+                drv.context_used_stale = True
                 res2 = await drv.resume_session(sid, replay_history=False, model="gemini-4-neon")
+                self.assertFalse(drv.context_used_stale)
                 self.assertEqual(res2["replayed_messages"], [])
                 self.assertEqual(drv.current_model, "gemini-4-neon")
             finally:
@@ -3346,6 +3434,162 @@ class ACPHostHardeningTest(DeskCase):
         self.assertTrue(any("keepalive" in e for e in host.close_errors))
 
     # ------------------------------------------------------------------ RT-3 / PM-1 / KA-3 / KA-4 / A12
+
+    async def _start_compaction_host(self, readings):
+        from unittest import mock
+
+        script = self.tmp / "mock_compact_acp.py"
+        script.write_text(MOCK_ACP_AGENT, encoding="utf-8")
+        host, events = self._host()
+        host.policy["memory"]["enabled"] = False
+        host._hansa_status_snippet = mock.AsyncMock(return_value="")
+        host._create_coordinator_driver = lambda: session_driver.ACPProcessDriver(
+            command=[sys.executable, str(script), json.dumps(readings)], cwd=self.tmp, role="coordinator",
+            on_event=host._handle_driver_event,
+        )
+        host.lifecycle = lifecycle.ContextLifecycleManager(
+            self.desk, on_compact=host.compact_with_memory_flush, on_clear=host.clear_session_with_memory_flush,
+            clock=lambda: 1_000.0,
+        )
+        host.driver = host._create_coordinator_driver()
+        try:
+            await host.driver.start()
+            await host.driver.new_session()
+        except BaseException:
+            await host.close()
+            raise
+        return host, events
+
+    def test_manual_compact_suppresses_idle_recompaction_and_keepalive_refreshes_usage(self) -> None:
+        from unittest import mock
+
+        from hansa.acp_host.keepalive import CacheKeepaliveManager
+        from hansa.acp_host.tui import _handle_slash_command
+
+        async def run(compact_used):
+            host, events = await self._start_compaction_host({
+                "setup": [(325_215, 1_048_576)], "/compact": [(compact_used, 1_048_576)],
+                "quiet ping": [], "refresh ping": [(42_000, 2_000_000)],
+            })
+            drv, lc = host.driver, host.lifecycle
+            ka = host.keepalive = CacheKeepaliveManager(
+                policy={"enabled": False}, on_ping=host.run_keepalive_ping, clock=lambda: 1_000.0,
+            )
+            try:
+                await drv.prompt("setup")
+                lc.idle_since = 930.0  # past the idle-compaction delay
+                self.assertTrue(lc.idle_compact_pending())
+                events.clear()
+                with mock.patch.object(lc, "on_usage_update", wraps=lc.on_usage_update) as lifecycle_usage:
+                    await _handle_slash_command(host, "/compact", self.fail)
+                    stale = compact_used >= 325_215
+                    expected = 325_215 if stale else compact_used
+                    self.assertEqual((lc.context_used, ka.context_used), (expected, expected))
+                    self.assertEqual(ka.last_cache_touch_ts, 1_000.0)
+                    self.assertIs(drv.context_used_stale, stale)
+                    logs = [e["text"] for e in events if e["type"] == "system_log"]
+                    self.assertTrue(any("/compact" in log for log in logs), logs)
+                    if stale:
+                        lifecycle_usage.assert_not_called()
+                        self.assertFalse(any(e["type"] == "usage_update" for e in events))
+                        self.assertTrue(any("refreshes on next turn" in log for log in logs), logs)
+                    else:
+                        lifecycle_usage.assert_any_call(compact_used, 1_048_576)
+                        self.assertTrue(any(f"now {compact_used:,} tokens" in log for log in logs), logs)
+
+                    self.assertTrue(lc.tried_compact)
+                    self.assertFalse(lc.idle_compact_pending())
+                    await lc._check_now()
+                    self.assertFalse(await host._run_pre_sleep_compact())
+                    self.assertEqual(sum("context compacted" in e.get("text", "") for e in events), 1)
+
+                    if stale:
+                        events.clear()
+                        self.assertTrue((await host.run_keepalive_ping("quiet ping"))["ok"])
+                        self.assertTrue(drv.context_used_stale)
+                        lifecycle_usage.assert_not_called()
+                        self.assertEqual(events, [])
+                        self.assertTrue((await host.run_keepalive_ping("refresh ping"))["ok"])
+                        self.assertFalse(drv.context_used_stale)
+                        lifecycle_usage.assert_called_once_with(42_000, 2_000_000)
+                        self.assertEqual((lc.context_used, ka.context_used), (42_000, 42_000))
+                        self.assertEqual([e["type"] for e in events], ["usage_update"])
+                        self.assertEqual((events[0]["used"], events[0]["size"]), (42_000, 2_000_000))
+                        self.assertEqual(host.status_snapshot()["context_used"], 42_000)
+            finally:
+                await host.close()
+
+        for compact_used in (330_660, 35_000):
+            with self.subTest(compact_used=compact_used):
+                asyncio.run(run(compact_used))
+
+    def test_hard_rotate_waits_for_the_next_real_turns_fresh_context(self) -> None:
+        async def run(before, hard_rotate, next_used):
+            host, events = await self._start_compaction_host({
+                "first": [(before, 1_048_576)], "/compact": [(505_445, 1_048_576)],
+                "no reading": [], "next": [(next_used, 1_048_576)],
+            })
+            host.lifecycle.context_policy["hard_rotate_tokens"] = hard_rotate
+            pending = hard_rotate > 0 and before >= hard_rotate
+            try:
+                sid = host.driver.session_id
+                self.assertEqual((await host.send_prompt("first"))["text"], "ECHO:first")
+                self.assertEqual(host.driver.session_id, sid)
+                self.assertEqual(host.driver.context_used, before)
+                self.assertTrue(host.driver.context_used_stale)
+                self.assertIs(host._pending_post_compact_hard_rotate, pending)
+                self.assertIs(any("hard_rotate" in e.get("text", "") and "next turn" in e["text"] for e in events), pending)
+
+                self.assertEqual((await host.send_prompt("no reading"))["text"], "ECHO:no reading")
+                self.assertEqual(host.driver.session_id, sid)
+                self.assertIs(host._pending_post_compact_hard_rotate, pending)
+
+                result = await host.send_prompt("next")
+                self.assertEqual(result["text"], "ECHO:next")
+                self.assertEqual(result["session_id"], sid)
+                self.assertFalse(host._pending_post_compact_hard_rotate)
+                self.assertFalse(host.driver.context_used_stale)
+                self.assertEqual([e["used"] for e in events if e["type"] == "usage_update"], [before, next_used])
+                self.assertEqual(sum("context compacted" in e.get("text", "") for e in events), 1)
+                if pending and next_used >= hard_rotate:
+                    self.assertNotEqual(host.driver.session_id, sid)
+                    self.assertEqual(host.driver.context_used, 0)
+                    self.assertTrue(any("refreshed post-compact" in e.get("text", "") for e in events))
+                else:
+                    self.assertEqual(host.driver.session_id, sid)
+                    self.assertEqual(host.driver.context_used, next_used)
+                self.assertEqual(events[-1]["type"], "turn_end")
+                self.assertEqual(events[-1]["result"], result)
+            finally:
+                await host.close()
+
+        cases = ((500_000, 440_000, 42_000), (500_000, 440_000, 440_000), (500_000, 440_000, 450_000),
+                 (439_000, 440_000, 42_000), (500_000, 0, 42_000))
+        for before, hard_rotate, next_used in cases:
+            with self.subTest(before=before, hard_rotate=hard_rotate, next_used=next_used):
+                asyncio.run(run(before, hard_rotate, next_used))
+
+    def test_clear_and_respawn_discard_a_pending_post_compact_rotation(self) -> None:
+        async def run(action):
+            host, _ = await self._start_compaction_host({"first": [(500_000, 1_048_576)], "/compact": []})
+            try:
+                await host.send_prompt("first")
+                previous = host.driver
+                self.assertTrue(previous.context_used_stale)
+                self.assertTrue(host._pending_post_compact_hard_rotate)
+
+                await getattr(host, action)()
+
+                self.assertFalse(host._pending_post_compact_hard_rotate)
+                self.assertFalse(previous.context_used_stale)
+                self.assertFalse(host.driver.context_used_stale)
+                self.assertEqual(host.driver.context_used, 0)
+            finally:
+                await host.close()
+
+        for action in ("clear_session_with_memory_flush", "_respawn_coordinator_driver"):
+            with self.subTest(action=action):
+                asyncio.run(run(action))
 
     def test_rt3_a_wedged_process_respawns_on_every_coordinator_prompt_path(self) -> None:
         """All five coordinator prompt paths: turn, keepalive ping, /compact, memory flush, post-clear status."""
