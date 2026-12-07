@@ -163,8 +163,17 @@ def lookup_prices(catalog: dict, targets) -> dict:
             model, _ = split_antigravity_model_spec(model)
         if not model_name_ok(model) or model in seen:
             continue
+        preferred = _preferred_provider(target)
+        price = _match(providers, fallback_order, preferred, model)
+        if price is None and not target.get("kind"):
+            base, effort = split_antigravity_model_spec(model)
+            if effort and model_name_ok(base):
+                price = _match(providers, fallback_order, preferred, base)
+                if price is not None:
+                    if base in seen:
+                        continue
+                    model = base
         seen.add(model)
-        price = _match(providers, fallback_order, _preferred_provider(target), model)
         if price is None:
             missing.append(model)
         else:

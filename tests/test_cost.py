@@ -30,6 +30,10 @@ from tests.kit import setUpModule, NEED_UNIX_SOCKETS, skip_in_sandbox, skip_unle
 from tests.desk_case import DeskCase, probe_minutes  # noqa: E402
 
 
+def write_rows(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
 class CostTest(DeskCase):
     def test_antigravity_cost_keeps_recorded_attribution_and_ignores_nonfinite_usage(self):
         now = time.time()
@@ -39,9 +43,6 @@ class CostTest(DeskCase):
             with self.subTest(value=value):
                 self.assertEqual(cost._safe_float(value, -1), -1)
                 self.assertEqual(cost._safe_int(value, -1), -1)
-
-        def write_rows(path, rows):
-            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
         transcript = self.tmp / ".gemini/antigravity-cli/brain/example-session/.system_generated/logs/transcript.jsonl"
         transcript.parent.mkdir(parents=True)
@@ -80,6 +81,37 @@ class CostTest(DeskCase):
         self.assertAlmostEqual(report["total"]["usd"], 0.06)
         shown = json.loads(self.hansa("cost", "--json", "--rows"))
         self.assertAlmostEqual(shown["total"]["usd"], 0.06)
+
+    def test_antigravity_effort_variants_share_cost_rows(self):
+        base = "gemini-4-neon"
+        now = time.time()
+        iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        settings = self.desk.settings()
+        settings["prices"][base] = {"in": 2, "out": 10}
+        self.assertEqual(self.desk.save_settings(settings), [])
+
+        planner = {"type": "PLANNER_RESPONSE", "created_at": iso, "input_tokens": 1_000_000}
+        sessions = []
+        for sid, model, responses in (
+                ("neon", base + "-medium", [planner]),
+                ("unknown", " ", [{**planner, "model": model} for model in (base + "-high", base + "-xhigh", "")])):
+            sessions.append({"id": sid, "home": str(self.tmp), "model": model})
+            path = self.tmp / ".gemini/antigravity-cli/brain" / sid / ".system_generated/logs/transcript.jsonl"
+            path.parent.mkdir(parents=True)
+            write_rows(path, responses)
+        write_json(self.desk.state_dir / "antigravity-sessions.json", sessions)
+        write_rows(self.desk.state_dir / "helper-usage.jsonl", [
+            {"ts": now, "role": "scout", "model": model, "usage": {"in": 1_000_000}}
+            for model in (base, base + "-high", " ")])
+        write_rows(self.desk.state_dir / "approval-audit.jsonl", [
+            {"timestamp": iso, "model": model, "stage": "fast", "cost_usd": 0.25}
+            for model in (base + "-high", base + "-xhigh", "")])
+
+        rows = cost.antigravity_rows(self.desk, 0)
+        self.assertCountEqual([(r["seat"], r["model"], r["in"], r["turns"], r["runs"], r["usd"]) for r in rows], [
+            ("coordinator", base, 3_000_000, 3, 0, 6), ("coordinator", "?", 1_000_000, 1, 0, None),
+            ("helper:scout", base, 2_000_000, 0, 2, 4), ("helper:scout", "?", 1_000_000, 0, 1, None),
+            ("classifier", base, 0, 0, 2, 0.5), ("classifier", "classifier", 0, 0, 1, 0.25)])
 
     # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_page_token_and_release_key_are_replaced_in_output_and_events(self):
@@ -535,6 +567,29 @@ class CostTest(DeskCase):
         self.assertEqual(cost.parts("claude-opus-5-5", usage, prices),
                          {"in": 4, "out": 20, "cache_read": 0.2, "cache_write": 21})
         self.assertAlmostEqual(cost.value("claude-opus-5-5", usage, prices), 45.2)
+
+    def test_price_for_exact_date_and_effort_fallback_order(self):
+        prices = {name: {"in": rate, "out": 2} for rate, name in enumerate(
+            ("neon-high", "neon", "neon-20261201", "neon-high-20261201"))}
+        for model, rate in (("neon-high", 0), ("neon-high-20261201", 3), ("neon-high-20261202", 0),
+                            ("neon-xhigh", 1), ("neon-20261201-high", 2), ("neon-20261202-high", 1)):
+            with self.subTest(model=model):
+                self.assertEqual(cost.price_for(model, prices)["in"], rate)
+        for model in ("-high", "high", "?", "classifier"):
+            with self.subTest(model=model):
+                self.assertIsNone(cost.price_for(model, {"": {"in": 1, "out": 2}}))
+
+    def test_worker_effort_normalization_uses_each_runs_provider(self):
+        base = "gemini-4-neon"
+        settings = {"providers": {"ag": {"kind": "antigravity"}, "worker-ag": {"connection": "ag"},
+                                  "other": {"kind": "codex"}}, "prices": {base: {"in": 2, "out": 10}}}
+        task = {"id": "t1", "provider": "other", "usage": {base + "-high": {"in": 7}},
+                "attempts": [{"provider": "worker-ag", "turns": 3,
+                              "usage": {base + "-high": {"in": 1_000_000}, base + "-xhigh": {"in": 2_000_000}}}]}
+        rows = cost.worker_rows(self.desk, 0, settings, [task])
+        self.assertEqual([(r["model"], r["usd"], r["runs"], r["turns"]) for r in rows[:2]],
+                         [(base, 2, 1, 3), (base, 4, 0, 0)])
+        self.assertEqual(rows[2]["model"], base + "-high")
 
     def test_cost_unsplit_cache_writes_keep_using_one_hour_price(self):
         for model, entry, expected in (
