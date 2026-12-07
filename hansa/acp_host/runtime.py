@@ -11,7 +11,8 @@ Connects every subsystem into a single clean asyncio lifecycle:
 - Three-tier `AutoApprovalService` defaulting to Zero-Key warm `agy acp` classifier
   (`gemini-4-hydrogen` low -> `gemini-4-neon` medium) with opt-in HTTP API backend.
 - `HelperBroker` with warm `agy acp --process-per-session` standby pool & `helper_mcp.py`
-  injected into Coordinator's `session/new` `mcpServers`. A `background=true` helper call returns a run id at once;
+  injected into Coordinator's `session/new` `mcpServers`. A helper call runs in the background by default
+  (`background` omitted or true; `background=false` waits inline) and returns a run id at once;
   its final summary is queued for the session that launched it and delivered when the coordinator is idle, inside
   the untrusted `[hansa]` envelope as `hansa_untrusted` (dropped if that session was left by /clear or /resume).
 - `ContextLifecycleManager` driving 60s `idle_at` `/compact` & `--clear-daily HH-HH` session
@@ -85,8 +86,26 @@ class BackgroundHelperResult:
     text: str
 
 
-def _wants_background(value: Any) -> bool:
-    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
+def parse_background(value: Any) -> tuple[bool, str]:
+    """(background, error) for a helper call's background argument; helpers run in the background by default.
+
+    Omitted / None (JSON null), True or the text "true" (any case) -> background; False or the text "false" (any
+    case) -> a foreground call whose output comes back inline. Anything else (a number, "yes", "", a list, ...) is
+    refused with an error, never guessed, so a malformed call starts no helper at all."""
+    if value is None or value is True:
+        return True, ""
+    if value is False:
+        return False, ""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text == "true":
+            return True, ""
+        if text == "false":
+            return False, ""
+    shown = repr(value)
+    if len(shown) > 40:
+        shown = shown[:37] + "..."
+    return False, f"Invalid background {shown}; it must be true or false."
 
 
 def _format_background_helper_result(res: dict[str, Any], role: str, run_id: str, duration_ms: int) -> str:
@@ -1064,18 +1083,23 @@ class AntigravityCoordinatorHost:
         assert self.helper_broker is not None
         args = req.get("arguments") if isinstance(req.get("arguments"), dict) else {}
         parent_reqs = list(self.driver.transcript.principal_requests) if self.driver else []
-        if _wants_background(args.get("background")):
+        # background by default; a malformed background value is refused before any helper starts
+        background, error = parse_background(args.get("background"))
+        if error:
+            return {"ok": False, "error": error}
+        if background:
             return await self._launch_background_helper(args, parent_reqs)
         # the same strict checks as a background call (prepare_call checks again): never rounded or clamped
         max_turns, error = parse_max_turns(args.get("max_turns"))
         if error:
             return {"ok": False, "error": error}
+        # role, prompt, model and thought_level go through unconverted: prepare_call refuses non-strings
         return await self.helper_broker.run_helper(
-            role=str(args.get("role") or ""),
-            prompt=str(args.get("prompt") or ""),
+            role=args.get("role"),
+            prompt=args.get("prompt"),
             cwd=args.get("cwd"),
-            model=str(args.get("model") or ""),
-            thought_level=str(args.get("thought_level") or ""),
+            model=args.get("model"),
+            thought_level=args.get("thought_level"),
             max_turns=max_turns,
             parent_requests=parent_reqs,
         )
@@ -1099,15 +1123,15 @@ class AntigravityCoordinatorHost:
                 "ok": False,
                 "error": (
                     f"Too many background helpers are running ({len(self._bg_helper_meta)}/{MAX_BACKGROUND_HELPERS}); "
-                    "wait for one to finish or run this helper without background."
+                    "wait for one to finish or run this helper with background=false."
                 ),
             }
-        call = {
-            "role": str(args.get("role") or ""),
-            "prompt": str(args.get("prompt") or ""),
+        call = {  # unconverted: prepare_call refuses a non-string role, prompt, model or thought_level
+            "role": args.get("role"),
+            "prompt": args.get("prompt"),
             "cwd": args.get("cwd"),
-            "model": str(args.get("model") or ""),
-            "thought_level": str(args.get("thought_level") or ""),
+            "model": args.get("model"),
+            "thought_level": args.get("thought_level"),
             "max_turns": max_turns,
         }
         try:
