@@ -28,9 +28,11 @@ from .desk import EFFORTS, Desk, model_name_ok, program, read_json, write_json
 MAX_RULE_BYTES = 22_000  # Safety margin under Antigravity's 24,000-byte per-file rule cap
 POLICY_FILE = "antigravity-coordinator.json"
 HELPER_ROLES = ("scout", "reviewer", "operator")
+BUSY_SUBMIT_MODES = ("steer", "queue")
 
 DEFAULT_POLICY: dict[str, Any] = {
     "use_provider_home": False,
+    "ui": {"busy_submit_mode": "steer"},
     "auto_approve": {
         "enabled": True,
         "two_stage": True,
@@ -170,6 +172,11 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
     use_provider_home = policy.get("use_provider_home")
     if use_provider_home is not None and not isinstance(use_provider_home, bool):
         problems.append("use_provider_home must be a boolean")
+    ui = policy.get("ui", {})
+    if not isinstance(ui, dict):
+        problems.append("ui must be an object")
+    elif ui.get("busy_submit_mode", "steer") not in BUSY_SUBMIT_MODES:
+        problems.append("ui.busy_submit_mode must be 'steer' or 'queue'")
 
     aa = policy.get("auto_approve", {})
     if not isinstance(aa, dict):
@@ -312,6 +319,35 @@ def save_policy(desk: Desk, policy: dict[str, Any]) -> list[str]:
         os.chmod(target, 0o600)
     except OSError:
         pass
+    return []
+
+
+def save_ui_busy_submit_mode(desk: Desk, mode: str) -> list[str]:
+    """Save just the busy-submit preference, preserving the desk's other policy overrides."""
+    if mode not in BUSY_SUBMIT_MODES:
+        return ["ui.busy_submit_mode must be 'steer' or 'queue'"]
+    if problem := policy_load_problem(desk):
+        return [problem]
+    target = policy_path(desk)
+    try:
+        try:
+            updated = json.loads(target.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            updated = {}
+        if not isinstance(updated, dict):
+            return [f"{target.name} must contain a JSON object"]
+        ui = updated.setdefault("ui", {})
+        if not isinstance(ui, dict):
+            return ["ui must be an object"]
+        ui["busy_submit_mode"] = mode
+        problems = validate_policy(_deep_merge(DEFAULT_POLICY, updated))
+        if problems:
+            return problems
+        desk.state_dir.mkdir(mode=0o700, exist_ok=True)
+        write_json(target, updated)
+        os.chmod(target, 0o600)
+    except (OSError, ValueError) as exc:
+        return [f"cannot update {target.name}: {exc}"]
     return []
 
 

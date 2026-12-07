@@ -363,6 +363,7 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(reloaded["watchdog"]["stall_warn_sec"], 90)
         self.assertEqual(reloaded["watchdog"]["stall_abort_sec"], 210)
         self.assertEqual(reloaded["watchdog"]["helper_stall_abort_sec"], 150)
+        self.assertEqual(reloaded["ui"]["busy_submit_mode"], "steer")
 
         # Validation rejects inverted context thresholds and invalid watchdog settings
         bad_ctx = coord_antigravity.load_policy(self.desk)
@@ -377,6 +378,42 @@ class CoordAntigravityTest(DeskCase):
         ok_disabled["context"]["hard_rotate_tokens"] = 0
         ok_disabled["watchdog"]["stall_abort_sec"] = 0
         self.assertEqual(coord_antigravity.validate_policy(ok_disabled), [])
+
+    def test_busy_submit_mode_saves_only_the_raw_ui_override(self) -> None:
+        from stat import S_IMODE
+
+        target = coord_antigravity.policy_path(self.desk)
+        save = coord_antigravity.save_ui_busy_submit_mode
+        self.assertEqual(coord_antigravity.load_policy(self.desk)["ui"]["busy_submit_mode"], "steer")
+        self.assertEqual(save(self.desk, "queue"), [])
+        self.assertEqual(json.loads(target.read_text()), {"ui": {"busy_submit_mode": "queue"}})
+        self.assertEqual(S_IMODE(target.stat().st_mode), 0o600)
+
+        raw = {"keepalive": {"enabled": False}, "ui": {"busy_submit_mode": "queue", "extra": "retain"}}
+        target.write_text(json.dumps(raw))
+        target.chmod(0o644)
+        self.assertEqual(save(self.desk, "steer"), [])
+        raw["ui"]["busy_submit_mode"] = "steer"
+        self.assertEqual(json.loads(target.read_text()), raw)
+        self.assertEqual(S_IMODE(target.stat().st_mode), 0o600)
+        before = target.read_bytes()
+        self.assertIn("busy_submit_mode", save(self.desk, "inject")[0])
+        self.assertEqual(target.read_bytes(), before)
+
+        for malformed in ('{"ui":', '[]', '{"ui":null}', '{"keepalive":{"enabled":"yes"}}'):
+            with self.subTest(malformed=malformed):
+                target.write_text(malformed)
+                self.assertTrue(save(self.desk, "queue"))
+                self.assertEqual(target.read_text(), malformed)
+
+    def test_validate_policy_busy_submit_mode(self) -> None:
+        validate = coord_antigravity.validate_policy
+        for ui in ({}, {"busy_submit_mode": "steer"}, {"busy_submit_mode": "queue"}):
+            self.assertEqual(validate({"ui": ui}), [])
+        for ui in (None, [], False):
+            self.assertRegex(validate({"ui": ui})[0], r"ui.*object")
+        for mode in (None, "inject", "QUEUE", []):
+            self.assertIn("ui.busy_submit_mode", validate({"ui": {"busy_submit_mode": mode}})[0])
 
     def test_validate_policy_provider_home(self) -> None:
         for value in (True, False, None):
@@ -1850,7 +1887,7 @@ class AntigravityResumeFixesTest(DeskCase):
 
         async def run():
             task = asyncio.create_task(ui_bridge._run_pi_tui_async(self.desk, resume_session_id=SID_OLD,
-                                                                   continue_last=False))
+                                                                   continue_last=False, clipboard_poll_interval=0))
             await wait_for(lambda: any(p.get("type") == "init" for p in sent))
             init = next(p for p in sent if p.get("type") == "init")
             self.assertEqual(init["replayed_messages"], [{"role": "user", "text": "Plan the release"}])
@@ -2564,7 +2601,7 @@ class AntigravityReconnectTest(DeskCase):
 
         async def run():
             task = asyncio.create_task(ui_bridge._run_pi_tui_async(
-                self.desk, is_tty=lambda: True, login_runner=login_runner))
+                self.desk, is_tty=lambda: True, login_runner=login_runner, clipboard_poll_interval=0))
             await wait_for(lambda: any(f.get("type") == "init" for f in frames), "init")
             on_client = state["on_client"]
             await on_client({"type": "prompt", "text": "turn 1"})
@@ -3118,7 +3155,7 @@ class AntigravityReconnectTest(DeskCase):
 
         async def run():
             task = asyncio.create_task(ui_bridge._run_pi_tui_async(
-                self.desk, is_tty=lambda: True, login_runner=login_runner))
+                self.desk, is_tty=lambda: True, login_runner=login_runner, clipboard_poll_interval=0))
             await wait_for(lambda: "host" in state and state["host"]._inbox_retry_paused_reason == "rate_limit",
                            "the quota pause")
             host = state["host"]
@@ -3326,6 +3363,54 @@ class AntigravityWebSettingsSyncTest(DeskCase):
         task = host._pending_web_task
         if task is not None:
             await asyncio.wait([task], timeout=5)
+
+    def test_busy_submit_mode_runtime_persistence_and_policy_sync(self) -> None:
+        import asyncio
+
+        target = coord_antigravity.policy_path(self.desk)
+        target.write_text('{"ui":{"busy_submit_mode":"invalid"}}')
+        host, _, events = self._host()
+        self.assertEqual(host.busy_submit_mode, "steer")
+        self.assertEqual(host.status_snapshot()["busy_submit_mode"], "steer")
+        self.assertFalse(host.set_busy_submit_mode("unknown")["ok"])
+        self.assertEqual(host.set_busy_submit_mode(" QUEUE "),
+                         {"ok": True, "mode": "queue", "persisted": True, "warning": ""})
+        restored, _, _ = self._host()
+        self.assertEqual(restored.busy_submit_mode, "queue")
+        self.assertEqual(host.set_busy_submit_mode("INJECT", persist=False)["mode"], "steer")
+        self.assertEqual(json.loads(target.read_text())["ui"]["busy_submit_mode"], "queue")
+
+        async def run():
+            self.assertEqual((await host.sync_desk_settings())["changed"], [])
+            target.write_text('{"ui":{"busy_submit_mode":"queue"},"keepalive":{"enabled":false}}')
+            self.assertEqual((await host.sync_desk_settings())["changed"], [])
+            self.assertEqual(host.busy_submit_mode, "steer")
+            target.write_text('{"ui":{"busy_submit_mode":')
+            self.assertEqual((await host.sync_desk_settings())["changed"], [])
+            self.assertEqual(host.busy_submit_mode, "steer")
+            target.write_text('{"ui":{"busy_submit_mode":"inject"}}')
+            self.assertEqual((await host.sync_desk_settings())["changed"], [])
+            self.assertEqual(host.busy_submit_mode, "steer")
+            target.write_text('{"ui":{"busy_submit_mode":"queue"},"keepalive":{"enabled":false}}')
+            self.desk.settings_path.write_text('{')
+            self.assertEqual((await host.sync_desk_settings())["changed"], ["busy_submit_mode"])
+            self.assertEqual((await host.sync_desk_settings())["changed"], [])
+            self.assertEqual(host.policy["ui"]["busy_submit_mode"], "queue")
+            self.assertTrue(host.policy["keepalive"]["enabled"])
+            self.assertEqual(len(self._logs(events)), 1)
+            self.assertIn("排队", self._logs(events)[0])
+            status, = [ev for ev in events if ev["type"] == "status"]
+            self.assertEqual(status["snapshot"]["busy_submit_mode"], "queue")
+            target.write_text('{')
+            changed = host.set_busy_submit_mode("inject")
+            self.assertEqual(changed["mode"], "steer")
+            self.assertFalse(changed["persisted"])
+            self.assertIn(target.name, changed["warning"])
+            self.assertEqual(target.read_text(), '{')
+            self.assertEqual(host.status_snapshot()["busy_submit_mode"], "steer")
+
+        asyncio.run(run())
+        host._write_status_file.assert_called()
 
     def test_idle_changes_apply_at_once_and_only_when_the_web_value_changed(self) -> None:
         import asyncio

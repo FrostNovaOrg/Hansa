@@ -212,11 +212,11 @@ async function launch({ realComponents = false, terminalRows } = {}) {
     }, { context });
   });
   await entry.evaluate();
-  // the editor is the focused component; the pending-queue panel sits between the activity line and it
-  const [, transcript, , activity, queuePanel] = screen.children;
+  const [, transcript, activitySpacer, activity, queuePanel, inputHint] = screen.children;
   const editor = screen.focus;
   return {
-    mod: entry.namespace, screen, sent, editor, transcript, activity, queuePanel, signals, socket, exitCodes,
+    mod: entry.namespace, screen, sent, editor, transcript, activitySpacer, activity, queuePanel, inputHint,
+    signals, socket, exitCodes,
     reply: (type, fields) => socket.emit("data", JSON.stringify({ type, ...fields }) + "\n"),
     raw: (chunk) => socket.emit("data", chunk),
     // what the TUI does with a key: the input listeners first, then the overlay or the focused editor
@@ -252,6 +252,7 @@ const components = {
   HeaderBanner: new m.HeaderBanner(state),
   RuleLine: new m.RuleLine(),
   FooterBar: new m.FooterBar(state),
+  InputHintLine: new m.InputHintLine(state),
   NoticeBlock: new m.NoticeBlock("\x1b[1;31m[自动批准已锁定]\x1b[0m", `${longCjk}\nsecond line ${"y".repeat(60)}`),
   NoticeBlockPlain: new m.NoticeBlock("", longCjk),
   FramedOverlay: new m.FramedOverlay({
@@ -519,7 +520,8 @@ async function checkStatusFooter() {
   const page = "https://example.invalid/desk";
   const snapshot = {
     model: "gemini", thought_level: "high", context_used: 400_000,
-    auto_approve: { mode: "auto", tier0_allow: 2, tier1_cache_hit: 1, tier2_allow: 2, lockdown_denials: 2 },
+    auto_approve: { mode: "lockdown", tier0_allow: 2, tier1_cache_hit: 1, tier2_allow: 2, lockdown_denials: 2 },
+    busy_submit_mode: "queue",
     challenges: [{}, {}], approval_lockdown: ["session"],
     keepalive: { state: "active", next_ping_in_sec: 200, cache_hits: 3, workers_extending: true },
     active_helpers: [{ role: "scout", background: true }], pending_steers: 2,
@@ -567,22 +569,33 @@ async function checkStatusFooter() {
   const [desk, session, interaction] = render();
   assert.match(plain(desk), /发布:2 待办:3 进行:1 待跑:2 待审:3 24h失败:4 发布#9进行中 发布#11监测 \+1项 无提醒渠道 +24h \$133/);
   assert.doesNotMatch(desk, /ask|99|空闲|排队|codex/);
-  assert.match(plain(session), /gemini \(high\) auto auto A:5 D:2 ch:2 \[锁死\] cache:3m20s\(3✓\)\+w helpers:scout\(bg\) +ctx .*\[HIGH\]/);
+  assert.match(plain(session), /gemini \(high\) \[锁死\] 拒:2 待批:2 输入:排队 审批:lockdown cache:3m20s\(3✓\)\+w helpers:scout\(bg\)/);
+  assert.match(render(140)[1], /ctx .*\[HIGH\]/);
   assert(session.includes(red("[锁死]")));
+  assert.match(session, /\x1b\[33m审批:lockdown\x1b\[0m/);
+  assert.match(session, /\x1b\[31m拒:2\x1b\[0m/);
+  assert.match(session, /\x1b\[1;33m待批:2\x1b\[0m/);
+  assert.match(session, /\x1b\[33m输入:排队\x1b\[0m/);
   assert.match(interaction, /\x1b\[1;33m收件箱暂停\(rate_limit\)\x1b\[0m/);
   assert.match(interaction, /\x1b\[36m收件箱:4\x1b\[0m/);
   assert.match(interaction, /\[STALL 13s\]/);
-  assert.match(interaction, /Ctrl\+O 工具 · \/help · \/quit/);
+  assert.doesNotMatch(interaction, /Ctrl\+O|\/help|\/quit/);
 
   app.reply("status", { queued_prompts: 5 });
   app.press(real ? "\x0f" : "ctrl+o");
   assert.match(plain(render()[2]), /工具详情:最近\/失败 排队:5 引导:2/);
   assert.match(render(20)[2], /工具详情:最近\/失败/);
   assert.match(render(30)[2], /引导:2/);
-  assert.doesNotMatch(render(30)[2], /Ctrl\+O|\/help|\/quit/);
-  for (let width = 20; width <= 120; width++) render(width);
+  assert.doesNotMatch(render(30)[2], /排队:|Ctrl\+O|\/help|\/quit/);
+  for (let width = 20; width <= 120; width++) {
+    const [, sessionLine] = render(width);
+    assert.match(sessionLine, /\[锁死\]/);
+    assert.doesNotMatch(sessionLine, /auto auto|\bA:|\bD:/);
+  }
+  app.reply("status", { snapshot: { ...snapshot, model: "gemini-4-neon" } });
+  assert.match(plain(render(60)[1]), /\[锁死\] 拒:2 待批:2 输入:排队/);
   app.press(real ? "\x03" : "ctrl+c");
-  assert.match(render()[2], /\x1b\[33m再按一次 Ctrl\+C 退出\x1b\[0m/);
+  assert.match(app.inputHint.render(120)[0], /\x1b\[33m再按一次 Ctrl\+C 退出\x1b\[0m/);
 
   update({ at_work: [{ kind: "try", lane: "a\u001b\nb" + "z".repeat(30), target: page }], usd_24h: 0 });
   assert.match(plain(render()[0]), /工作线a bz{17}试跑 +24h \$0/);
@@ -605,10 +618,51 @@ async function checkStatusFooter() {
   assert.doesNotMatch(render()[0], /24h \$/);
   app.reply("status", { snapshot: { model: "gemini", context_used: 440_000, approval_lockdown: "session" } });
   assert.match(render()[1], /\[ROTATE\]/);
-  assert.doesNotMatch(render()[1], /锁死|ch:/);
+  assert.doesNotMatch(render()[1], /锁死|待批:/);
   assert.doesNotMatch(render()[2], /收件箱|引导:|STALL/);
+  app.press(real ? "\x0f" : "ctrl+o");
+  app.press(real ? "\x0f" : "ctrl+o");
+  for (const mode of ["auto", "autonomous"]) {
+    app.reply("status", { queued_prompts: 0, snapshot: { model: "gemini-4-neon", busy: false,
+      auto_approve: { mode, tier0_allow: 2 } } });
+    for (let width = 20; width <= 120; width++) {
+      const lines = footer.render(width);
+      assert.equal(lines.length, 2);
+      widthsOk("idle status footer", lines, width);
+      assert.doesNotMatch(lines[1], /auto|\bA:|\bD:|审批:|拒:|待批:|输入:|锁死/);
+      if (width >= 60) assert.match(plain(lines[1]), / {2,}ctx .*\) $/);
+    }
+  }
 }
 await checkStatusFooter();
+
+{
+  const actions = "Ctrl+O 工具 · /help · /quit";
+  const paste = "Ctrl+V 贴图";
+  const lines = [
+    [new m.InputHintLine({ connected: true }), [actions, "/help · /quit"], /\x1b\[90m/],
+    [new m.InputHintLine({ connected: true, snapshot: { clipboard_has_image: true } }),
+      [`${paste} · ${actions}`, `${paste} · /help`, paste], /\x1b\[36mCtrl\+V 贴图/],
+    [new m.InputHintLine({ connected: true, ctrlCHint: true, snapshot: { clipboard_has_image: true } }),
+      ["再按一次 Ctrl+C 退出"], /\x1b\[33m/],
+    [new m.InputHintLine({ disconnected: true, ctrlCHint: true, snapshot: { clipboard_has_image: true } }),
+      ["Enter/q/Ctrl+C 退出"], /\x1b\[2m/],
+  ];
+  for (const [hint, choices, color] of lines) {
+    for (let width = 20; width <= 120; width++) {
+      const rendered = hint.render(width);
+      assert.equal(rendered.length, 1);
+      const choice = choices.find((text) => visibleWidth(text) <= width);
+      assert.equal(plain(rendered[0]), " ".repeat(width - visibleWidth(choice)) + choice);
+      assert.match(rendered[0], color);
+      widthsOk("right-aligned input hint", rendered, width);
+    }
+  }
+  assert.equal(plain(lines[0][0].render(6)[0]), "");
+  assert.equal(plain(lines[1][0].render(6)[0]), "");
+  assert.equal(plain(lines[1][0].render(12)[0]).trimStart(), paste);
+  assert.doesNotMatch(components.HeaderBanner.render(120).join("\n"), /Alt\+|Ctrl\+V/);
+}
 
 // ── g6 (3): the expanded tool view shows up to 40 output lines and colours unified diffs ──
 {
@@ -681,7 +735,8 @@ await checkStatusFooter();
   assert.equal(lines.filter((l) => /^\s+\d+\. /.test(l)).length, 5);  // at most five rows, then a count
   assert.match(lines.at(-2), /还有 2 条/);
   assert(lines.at(-1).includes(m.QUEUE_PANEL_HINT));
-  for (const word of ["/queue 选择", "Alt+Up 撤回编辑", "/queue clear 清空", "Alt+Enter 发送引导"]) {
+  assert.doesNotMatch(m.QUEUE_PANEL_HINT, /Alt\+/);
+  for (const word of ["/queue 选择", "空输入框 ↑ 撤回编辑", "/queue clear 清空"]) {
     assert(m.QUEUE_PANEL_HINT.includes(word), word);
   }
   // single-line previews: newlines and control characters never reach the panel
@@ -695,12 +750,21 @@ await checkStatusFooter();
 {
   const q = await launch();
   q.reply("init", { snapshot: { session_id: "s1", busy: false } });
+  assert.equal(q.screen.children.at(-3), q.inputHint);
+  assert.equal(q.screen.children.at(-2), q.editor);
+  assert.equal(q.activitySpacer.render().length, 0);
+  assert.doesNotMatch(q.inputHint.render(60)[0], /Ctrl\+V/);
+  q.reply("status", { snapshot: { busy: false, clipboard_has_image: true } });
+  assert.match(q.inputHint.render(60)[0], /Ctrl\+V 贴图/);
+  q.reply("status", { snapshot: { busy: false, clipboard_has_image: false } });
+  assert.doesNotMatch(q.inputHint.render(60)[0], /Ctrl\+V/);
   const users = () => q.transcript.children.filter((b) => b instanceof q.mod.UserMessageBlock).map((b) => b.text);
   q.editor.onSubmit("first question");
   assert.deepEqual(q.sent.at(-1), { type: "prompt", text: "first question" });
   assert.deepEqual(users(), []);  // not yet: it has not started
   q.reply("turn_start", { origin: "principal", text: "first question" });
   assert.deepEqual(users(), ["first question"]);
+  assert.equal(q.activitySpacer.render().length, 1);
   q.editor.onSubmit("second question");
   q.reply("queue_update", { count: 1, items: [{ id: 2, preview: "second question" }] });
   assert.deepEqual(users(), ["first question"]);
@@ -713,6 +777,9 @@ await checkStatusFooter();
   q.reply("turn_end", {});
   q.reply("queue_update", { count: 0, items: [] });
   assert.deepEqual(Array.from(q.queuePanel.render(80)), []);
+  assert.equal(q.activitySpacer.render().length, 0);
+  q.reply("queue_update", { count: 1, items: [{ id: 2, preview: "second question" }] });
+  assert.equal(q.activitySpacer.render().length, 1);
   q.reply("turn_start", { origin: "principal", text: "second question" });
   assert.deepEqual(users(), ["first question", "second question"]);
   // an older host's count-only frames: a zero count clears a panel that was showing items
@@ -764,10 +831,10 @@ await checkStatusFooter();
   assert.equal(q.screen.input("up"), undefined);
   q.editor.autocompleteOpen = false;
 
-  // Alt+Enter while busy: clear the editor, keep it in history, send steer
+  // Enter while busy: clear the editor, keep it in history, send steer by default.
   q.editor.setText("  stop and look at the failing test  ");
   before = q.sent.length;
-  assert.equal(q.screen.input("alt+enter")?.consume, true);
+  assert.equal(q.screen.input("enter")?.consume, true);
   // sent as written: the leading and trailing spaces are the principal's (only the history entry is trimmed)
   assert.deepEqual(q.sent.slice(before), [{ type: "steer", text: "  stop and look at the failing test  " }]);
   assert.equal(q.editor.text, "");
@@ -775,6 +842,7 @@ await checkStatusFooter();
   // a slash command is not steered
   q.editor.setText("/compact");
   before = q.sent.length;
+  assert.equal(q.screen.input("enter"), undefined);
   assert.equal(q.screen.input("alt+enter")?.consume, true);
   assert.equal(q.sent.length, before);
   assert.equal(q.editor.text, "/compact");
@@ -812,13 +880,13 @@ await checkStatusFooter();
   q.editor.onSubmit("/STEER  two spaces");
   assert.deepEqual(q.sent.at(-1), { type: "steer", text: " two spaces" });
   assert.equal(m.steerArgument("/steer a\n  b"), "a\n  b");
-  // Alt+Enter keeps a multi-line draft's lines too
+  // Busy Enter also keeps a multi-line draft intact.
   q.reply("status", { snapshot: { busy: true } });
   q.editor.setText("line one\n  indented two");
-  q.screen.input("alt+enter");
+  q.screen.input("enter");
   assert.deepEqual(q.sent.at(-1), { type: "steer", text: "line one\n  indented two" });
   q.editor.setText("    first line indented\n  second\ntrailing  \n\n");
-  q.screen.input("alt+enter");
+  q.screen.input("enter");
   assert.deepEqual(q.sent.at(-1), { type: "steer", text: "    first line indented\n  second\ntrailing  \n\n" });
   q.reply("status", { snapshot: { busy: false } });
   // Enter on a /steer draft is taken before the editor trims its submission: every space and newline is kept
@@ -831,6 +899,39 @@ await checkStatusFooter();
   q.editor.setText("  /steer   three spaces, one is the separator ");
   q.screen.input("enter");
   assert.deepEqual(q.sent.at(-1), { type: "steer", text: "  three spaces, one is the separator " });
+  q.reply("status", { snapshot: { busy: true, busy_submit_mode: "steer" } });
+  const queuedDraft = "  /queue add\n  keep indentation\ntrailing  \n";
+  q.editor.setText(queuedDraft);
+  assert.equal(q.screen.input("enter")?.consume, true);
+  assert.deepEqual(q.sent.at(-1), { type: "prompt", text: queuedDraft });
+  for (const line of ["/steer mode", "/STEER mode queue", "/mode inject"]) {
+    q.editor.onSubmit(line);
+    assert.deepEqual(q.sent.at(-1), { type: "slash", line });
+  }
+  q.editor.setText("/steer mode queue");
+  assert.equal(q.screen.input("enter")?.consume, true);
+  assert.deepEqual(q.sent.at(-1), { type: "slash", line: "/steer mode queue" });
+
+  const footer = q.screen.children.at(-1);
+  q.editor.autocompleteOpen = true;
+  assert.equal(q.screen.input("shift+tab"), undefined);
+  q.editor.autocompleteOpen = false;
+  assert.equal(q.screen.input("shift+tab")?.consume, true);
+  assert.deepEqual(q.sent.at(-1), { type: "set_busy_submit_mode", mode: "queue" });
+  assert.match(footer.render(80)[1], /输入:排队/);
+  q.editor.setText("a queued prompt");
+  before = q.sent.length;
+  assert.equal(q.screen.input("enter"), undefined);
+  assert.equal(q.sent.length, before);
+  q.editor.onSubmit(q.editor.getText());
+  assert.deepEqual(q.sent.at(-1), { type: "prompt", text: "a queued prompt" });
+  assert.equal(q.screen.input("alt+enter")?.consume, true);
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: "a queued prompt" });
+  assert.equal(q.screen.input("shift+tab")?.consume, true);
+  assert.deepEqual(q.sent.at(-1), { type: "set_busy_submit_mode", mode: "steer" });
+  q.reply("status", { snapshot: { busy: true, busy_submit_mode: "queue" } });
+  assert.match(footer.render(80)[1], /输入:排队/);
+  q.reply("status", { snapshot: { busy: false } });
   // other drafts, an open completion menu, or "/steering" leave Enter to the editor
   for (const [draft, menu] of [["plain prompt  ", false], ["/steer", true], ["/steering wheel", false]]) {
     q.editor.setText(draft);
@@ -868,15 +969,17 @@ await checkStatusFooter();
   assert(q.screen.overlay);
   q.editor.setText("text");
   before = q.sent.length;
-  for (const key of ["up", "alt+up", "alt+enter", "alt+v"]) assert.equal(q.screen.input(key), undefined, key);
+  for (const key of ["up", "alt+up", "alt+enter", "ctrl+v", "shift+tab", "ctrl+g"]) {
+    assert.equal(q.screen.input(key), undefined, key);
+  }
   assert.equal(q.sent.length, before);
   q.screen.input("ctrl+c");  // closes the overlay
   assert.equal(q.screen.overlay, null);
 
-  // ── g6 (5): Alt+V asks the host for the clipboard image; insert_text puts its path at the cursor ──
+  // Ctrl+V requests the clipboard image and insert_text puts its path at the cursor.
   q.editor.setText("see ");
   before = q.sent.length;
-  assert.equal(q.screen.input("alt+v")?.consume, true);
+  assert.equal(q.screen.input("ctrl+v")?.consume, true);
   assert.deepEqual(q.sent.slice(before), [{ type: "paste_image" }]);
   const renders = q.screen.renders;
   q.reply("insert_text", { text: "/desk/.hansa/attachments/pasted-1.png" });
@@ -900,18 +1003,21 @@ await checkStatusFooter();
   assert.deepEqual(await forced("/approve ca"), { prefix: "ca", values: ["call-1"] });
   assert.deepEqual(await forced("/queue cl"), { prefix: "cl", values: ["clear"] });
   assert.deepEqual(await forced("/queue clear"), { prefix: "clear", values: ["clear"] });
-  assert.deepEqual(await forced("/queue "), { prefix: "", values: ["clear", "drop", "edit", "top"] });
+  assert.deepEqual(await forced("/queue "), { prefix: "", values: ["add", "clear", "drop", "edit", "top"] });
+  assert.deepEqual(await forced("/mode "), { prefix: "", values: ["steer", "queue"] });
+  assert.deepEqual(await forced("/steer mo"), { prefix: "mo", values: ["mode"] });
   assert.deepEqual(await forced("/tools l"), { prefix: "l", values: ["last", "latest"] });
   assert.equal(await forced("look at /tmp/fi"), null);  // anything else still goes to path completion
   assert.equal(await forced("/login "), null);  // a command without argument completions too
 
   // ── g6 (6): /help and the command list name the new commands and keys ──
   const names = Array.from(q.editor.autocomplete.commands, (c) => c.name);
-  for (const name of ["steer", "queue", "paste-image", "approve"]) assert(names.includes(name), name);
+  for (const name of ["steer", "mode", "queue", "paste-image", "approve"]) assert(names.includes(name), name);
   q.editor.onSubmit("/help");
   const help = q.transcript.children.at(-1).text;
-  for (const word of ["/steer <text>", "/steer --cancel <text>", "工具调用完成", "/queue", "/paste-image",
-    "Alt+V", "Alt+Enter", "Alt+Up", "/approve [<id>|last]"]) {
+  assert.doesNotMatch(help, /Alt\+/);
+  for (const word of ["/steer <text>", "/steer --cancel <text>", "/steer mode", "工具调用完成", "/queue add <text>",
+    "/paste-image", "Shift+Tab", "Ctrl+G", "Ctrl+V", "/approve [<id>|last]"]) {
     assert(help.includes(word), word);
   }
   for (const width of [20, 40, 80]) widthsOk("help", q.transcript.children.at(-1).render(width), width);
@@ -1284,8 +1390,8 @@ async function checkDisconnect({ realComponents = false } = {}) {
     const app = await launch({ realComponents });
     app.reply("init", { snapshot: { busy: true, challenges: [{}] } });
     const footer = app.screen.children.at(-1);
-    assert.match(footer.render(120)[1], /ch:1/);
-    assert.match(footer.render(120)[2], /Ctrl\+O 工具 · \/help · \/quit/);
+    assert.match(footer.render(120)[1], /待批:1/);
+    assert.match(app.inputHint.render(120)[0], /Ctrl\+O 工具 · \/help · \/quit/);
     app.editor.onSubmit("/effort");
     app.editor.setText("unsent draft");
     assert(app.screen.overlay);
@@ -1298,12 +1404,11 @@ async function checkDisconnect({ realComponents = false } = {}) {
     assert.equal(app.activity.children.length, 0);
     assert.equal(app.exitCodes.length, 0);
     assert.equal(app.screen.stops, undefined);
-    assert.doesNotMatch(footer.render(120)[1], /ch:/);
-    assert.match(footer.render(120)[2], /\x1b\[2mEnter\/q\/Ctrl\+C 退出\x1b\[0m/);
+    assert.doesNotMatch(footer.render(120)[1], /待批:/);
+    assert.match(app.inputHint.render(120)[0], /\x1b\[2mEnter\/q\/Ctrl\+C 退出\x1b\[0m/);
     for (let width = 20; width <= 120; width++) {
       const lines = footer.render(width);
-      assert.equal(lines.length, 3);
-      assert.doesNotMatch(lines[2], /Ctrl\+O|\/help|\/quit/);
+      assert.equal(lines.length, 2);
       widthsOk("disconnected footer", lines, width);
     }
     const notices = app.transcript.children.filter((child) => plain(child.badge || "") === "[disconnected]");
@@ -1359,10 +1464,10 @@ async function checkHelpAndFooter(app, autocomplete) {
   assert.equal(app.sent.length, before);
   for (let width = 20; width <= 120; width++) widthsOk("help notice", help.render(width), width);
   const footer = app.screen.children.at(-1);
-  assert.match(footer.render(120)[1], /\x1b\[1;33mch:2\x1b\[0m/);
-  assert.match(footer.render(120)[2], /\/help/);
+  assert.match(footer.render(120)[1], /\x1b\[1;33m待批:2\x1b\[0m/);
+  assert.match(app.inputHint.render(120)[0], /\/help/);
   app.reply("status", { snapshot: { challenges: [], busy: false } });
-  assert.doesNotMatch(footer.render(120)[1], /ch:/);
+  assert.doesNotMatch(footer.render(120)[1], /待批:/);
 }
 await checkHelpAndFooter(ui, ui.editor.autocomplete);
 
@@ -1566,7 +1671,7 @@ if (real) {
   const type = (text) => { for (const ch of text) r.press(ch); };
   const paste = (text) => r.press(`\x1b[200~${text}\x1b[201~`);
   const KEY = { enter: "\r", altEnter: "\x1b\r", tab: "\t", newline: "\n", left: "\x1b[D", up: "\x1b[A", down: "\x1b[B",
-    altUp: "\x1b[1;3A", altV: "\x1bv", altA: "\x1ba", esc: "\x1b", ctrlC: "\x03" };
+    shiftTab: "\x1b[Z", esc: "\x1b", ctrlC: "\x03", ctrlG: "\x07", ctrlV: "\x16" };
   const challenges = [
     { tool_call_id: "toolu_01older", challenge: "c1", tool_name: "run_command", risk: "medium", role: "coordinator",
       args: { CommandLine: `python3 -m unittest ${"tests.test_module_with_a_long_name ".repeat(3)}-v` },
@@ -1608,8 +1713,8 @@ if (real) {
   assert.equal(r.screen.overlay, null);
   assert.deepEqual(r.sent.at(-1), { type: "slash", line: "/approve toolu_01older" });
   const beforeDismiss = r.sent.length;
-  assert.equal(r.press(KEY.altA)?.consume, true);
-  assert(r.screen.overlay, "Alt+A opens the approval picker");
+  assert.equal(r.press(KEY.ctrlG)?.consume, true);
+  assert(r.screen.overlay, "Ctrl+G opens the approval picker");
   r.press(KEY.down);
   r.press("D");
   assert.equal(r.sent.length, beforeDismiss);
@@ -1634,11 +1739,11 @@ if (real) {
   r.press(KEY.enter);
   assert.deepEqual(r.sent.at(-1), { type: "steer", text: "  立即调整\n", cancel: true });
 
-  // busy Alt+Enter steers a draft that starts with a path; a real command stays in the editor
+  // Busy Enter steers a draft that starts with a path.
   r.reply("status", { snapshot: { session_id: "s1", busy: true, challenges } });
   paste("/tmp/example has the failing log");
   let before = r.sent.length;
-  r.press(KEY.altEnter);
+  r.press(KEY.enter);
   assert.deepEqual(r.sent.slice(before), [{ type: "steer", text: "/tmp/example has the failing log" }]);
   assert.equal(r.editor.getText(), "");
   paste("/compact");
@@ -1647,20 +1752,33 @@ if (real) {
   assert.equal(r.sent.length, before);
   assert.equal(r.editor.getText(), "/compact");
   r.press(KEY.ctrlC);
+  const busyDraft = "   guide this turn\n  keep the indentation  \n";
+  paste(busyDraft);
+  r.press(KEY.enter);
+  assert.deepEqual(r.sent.at(-1), { type: "steer", text: busyDraft });
+  const explicit = "/queue add\n  another prompt  \n";
+  paste(explicit);
+  r.press(KEY.enter);
+  assert.deepEqual(r.sent.at(-1), { type: "prompt", text: explicit });
+  r.press(KEY.shiftTab);
+  assert.deepEqual(r.sent.at(-1), { type: "set_busy_submit_mode", mode: "queue" });
+  paste("next turn");
+  r.press(KEY.enter);
+  assert.deepEqual(r.sent.at(-1), { type: "prompt", text: "next turn" });
 
-  // queued prompts: Alt+Up pops, the popped text lands in the real editor
+  // Up from an empty editor pops the queued prompt into the editor.
   r.reply("queue_update", { count: 1, items: [{ id: 7, preview: "check the CI log" }] });
-  r.press(KEY.altUp);
+  r.press(KEY.up);
   assert.deepEqual(r.sent.at(-1), { type: "pop_queued" });
   r.reply("queue_update", { count: 0, items: [] });
   r.reply("queue_popped", { id: 7, text: "check the CI log" });
   assert.equal(r.editor.getText(), "check the CI log");
   r.press(KEY.ctrlC);
 
-  // Alt+V, then insert_text in the middle of a draft goes where the real cursor is
+  // Ctrl+V, then insert_text in the middle of a draft goes where the real cursor is.
   type("compare  with the old one");
   for (let i = 0; i < " with the old one".length; i++) r.press(KEY.left);
-  r.press(KEY.altV);
+  r.press(KEY.ctrlV);
   assert.deepEqual(r.sent.at(-1), { type: "paste_image" });
   r.reply("insert_text", { text: "/desk/.hansa/attachments/pasted-1.png" });
   assert.equal(r.editor.getText(), "compare /desk/.hansa/attachments/pasted-1.png with the old one");
