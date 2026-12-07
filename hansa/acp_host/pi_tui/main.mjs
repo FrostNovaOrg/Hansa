@@ -206,9 +206,11 @@ function diffColorFn(rawLine) {
 
 const TOOL_OUTPUT_LINES_EXPANDED = 40;
 const QUEUE_PANEL_MAX_ROWS = 5;
-const QUEUE_PANEL_HINT = "/queue 选择 · Alt+Up 撤回编辑 · /queue clear 清空 · Alt+Enter 发送引导";
+const QUEUE_PANEL_HINT = "/queue 选择 · 空输入框 ↑ 撤回编辑 · /queue clear 清空";
 const TERMINAL_TOOL_STATUSES = ["completed", "failed", "error", "cancelled", "canceled"];
 const TOOL_DETAIL_MODES = ["off", "latest", "all"];
+const STEER_COMMAND = /^\s*\/steer(?:\s|$)/i;
+const QUEUE_ADD_COMMAND = /^\s*\/queue\s+add(?:\r?\n|[ \t]|$)/i;
 
 // commands handled in this frontend alone (aliases not offered in the completion list)
 const FRONTEND_ONLY_COMMANDS = ["exit"];
@@ -216,6 +218,10 @@ const FRONTEND_ONLY_COMMANDS = ["exit"];
 // "/steer <text>": everything after the command and its one separator (space, tab or newline), as written
 function steerArgument(line) {
   return String(line || "").replace(/^\s*\/steer(?:\r?\n|[ \t])?/i, "");
+}
+
+function currentBusySubmitMode(state) {
+  return (state.busySubmitMode ?? state.snapshot?.busy_submit_mode) === "queue" ? "queue" : "steer";
 }
 
 // A Tab in the editor forces path completion, which skips a command's argument completions. A pasted "/approve "
@@ -353,7 +359,7 @@ class HeaderBanner {
     }
     lines.push(
       truncateToWidth(
-        `   ${cGray("Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · / 命令 · @ 文件 · Ctrl+O 切换工具详情 · Alt+Enter 引导 · Esc 取消")}`,
+        `   ${cGray("Enter 发送 · Shift+Tab 切换引导/排队 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Ctrl+G 批准 · Esc 取消")}`,
         width,
       ),
     );
@@ -632,7 +638,7 @@ class FooterBar {
     const line1 = this.renderDesk(width);
     const line2 = this.renderSession(snap, width);
     const line3 = this.renderInteraction(snap, width);
-    return clampLines([line1, line2, line3], width);
+    return clampLines(line3 ? [line1, line2, line3] : [line1, line2], width);
   }
 
   renderDesk(width) {
@@ -699,20 +705,24 @@ class FooterBar {
   renderSession(snap, width) {
     const model = footerText(snap.model);
     const effort = footerText(snap.thought_level, 20) || "default";
-    const modelPart = model ? `${cBold(model)} ${cDim(`(${effort})`)}` : cDim("connecting…");
+    let modelPart = model ? `${cBold(model)} ${cDim(`(${effort})`)}` : cDim("connecting…");
     const aa = snap.auto_approve || {};
-    const allowN =
-      Number(aa.tier0_allow || 0) + Number(aa.tier1_cache_hit || 0) + Number(aa.tier2_allow || 0);
     const denyN = Number(aa.tier0_deny || 0) + Number(aa.tier2_deny || 0)
       + Number(aa.fallback_denials || 0) + Number(aa.lockdown_denials || 0);
-    const chN = !this.state.disconnected && Array.isArray(snap.challenges) ? snap.challenges.length : 0;
+    const chN = this.state.connected && Array.isArray(snap.challenges) ? snap.challenges.length : 0;
     const lockdown = Array.isArray(snap.approval_lockdown) && snap.approval_lockdown.length > 0;
     const lock = lockdown ? cBoldRed("[锁死]") : "";
-    const parts = [` ${modelPart}`, cGray(`auto ${footerText(aa.mode, 20) || "…"} A:${allowN} D:${denyN}`)];
-    if (chN > 0) parts.push(cBoldYellow(`ch:${chN}`));
-    if (lock) {
-      if (visibleWidth(parts.join(" ")) + 1 + visibleWidth(lock) > width) parts.splice(1);
-      parts.push(lock);
+    if (lock && visibleWidth(modelPart) + 2 + visibleWidth(lock) > width) {
+      modelPart = truncateToWidth(modelPart, Math.max(1, width - visibleWidth(lock) - 2), "…");
+    }
+    const parts = [` ${modelPart}`];
+    if (lock) parts.push(lock);
+    if (denyN > 0) parts.push(cRed(`拒:${denyN}`));
+    if (chN > 0) parts.push(cBoldYellow(`待批:${chN}`));
+    if (currentBusySubmitMode(this.state) === "queue") parts.push(cYellow("输入:排队"));
+    const approvalMode = footerText(aa.mode, 20);
+    if (approvalMode && approvalMode !== "auto" && approvalMode !== "autonomous") {
+      parts.push(cYellow(`审批:${approvalMode}`));
     }
     const ka = snap.keepalive;
     if (ka && typeof ka === "object") {
@@ -767,11 +777,32 @@ class FooterBar {
     if (Number.isFinite(inbox) && inbox > 0) parts.push(cCyan(`收件箱:${inbox}`));
     const stall = snap.stall || {};
     if (stall.stalled) parts.push(cBoldYellow(`[STALL ${Math.round(Number(stall.elapsed_sec || 0))}s]`));
-    if (parts.length > 0) parts[0] = ` ${parts[0]}`;
-    const hint = this.state.disconnected ? cDim("Enter/q/Ctrl+C 退出")
-      : this.state.ctrlCHint ? cYellow("再按一次 Ctrl+C 退出")
-        : cGray("Ctrl+O 工具 · /help · /quit");
-    return footerRow(parts, hint, width);
+    if (!parts.length) return "";
+    parts[0] = ` ${parts[0]}`;
+    return footerParts(parts, width);
+  }
+}
+
+class InputHintLine {
+  constructor(state) {
+    this.state = state;
+  }
+  invalidate() {}
+  render(width) {
+    const w = Math.max(0, Math.floor(Number(width) || 0));
+    let hint = "";
+    if (this.state.disconnected) hint = cDim("Enter/q/Ctrl+C 退出");
+    else if (this.state.ctrlCHint) hint = cYellow("再按一次 Ctrl+C 退出");
+    else if (this.state.connected) {
+      const paste = cCyan("Ctrl+V 贴图");
+      const actions = cGray("Ctrl+O 工具 · /help · /quit");
+      const options = this.state.snapshot?.clipboard_has_image
+        ? [paste + cGray(" · ") + actions, paste + cGray(" · /help"), paste]
+        : [actions, cGray("/help · /quit")];
+      hint = options.find((option) => visibleWidth(option) <= w) || "";
+    }
+    const [line] = clampLines([hint], w);
+    return [line ? " ".repeat(w - visibleWidth(line)) + line : ""];
   }
 }
 
@@ -974,6 +1005,7 @@ function main() {
     connected: false,
     disconnected: false,
     busy: false,
+    busySubmitMode: "steer",
     busySince: 0,
     queuedPrompts: 0,
     queuedItems: [],
@@ -997,15 +1029,21 @@ function main() {
   const headerBanner = new HeaderBanner(state);
   const transcriptContainer = new Container();
   const activityContainer = new Container();
+  const activitySpacer = {
+    invalidate() {},
+    render: () => activityContainer.children.length || state.queuedItems.length ? [""] : [],
+  };
   const editor = new Editor(tui, EDITOR_THEME, { paddingX: 1, autocompleteMaxVisible: 8 });
   const footerBar = new FooterBar(state);
   const queuePanel = new PendingQueueBlock(state);
+  const inputHintLine = new InputHintLine(state);
 
   tui.addChild(headerBanner);
   tui.addChild(transcriptContainer);
-  tui.addChild(new Spacer(1));
+  tui.addChild(activitySpacer);
   tui.addChild(activityContainer);
   tui.addChild(queuePanel);
+  tui.addChild(inputHintLine);
   tui.addChild(editor);
   tui.addChild(footerBar);
   tui.setFocus(editor);
@@ -1102,7 +1140,7 @@ function main() {
     },
     {
       name: "approve",
-      description: "一次性放行被拒绝的调用（无参数或 Alt+A 打开挑战列表）",
+      description: "一次性放行被拒绝的调用（无参数或 Ctrl+G 打开挑战列表）",
       argumentHint: "[<id>|last]",
       additionalArgumentHints: ["dismiss <id|last>"],
       getArgumentCompletions: (prefix) => {
@@ -1119,23 +1157,34 @@ function main() {
     },
     {
       name: "steer",
-      description: "在下一次工具调用完成后送达引导（Alt+Enter），或用 --cancel 立即中断并优先发送",
+      description: "在下一次工具调用完成后送达引导，或用 --cancel 立即中断并优先发送",
       argumentHint: "<text>",
-      additionalArgumentHints: ["--cancel <text>"],
+      additionalArgumentHints: ["--cancel <text>", "mode [steer|inject|queue]"],
+      getArgumentCompletions: (prefix) => "mode".startsWith(prefix.toLowerCase())
+        ? [{ value: "mode", label: "mode", description: "查看或切换运行中的 Enter 行为" }] : [],
+    },
+    {
+      name: "mode",
+      description: "查看或保存运行中的 Enter 行为（Shift+Tab 切换）",
+      argumentHint: "[steer|inject|queue]",
+      getArgumentCompletions: (prefix) => ["steer", "queue"]
+        .filter((value) => value.startsWith(prefix.toLowerCase()))
+        .map((value) => ({ value, label: value })),
     },
     {
       name: "queue",
-      description: "选择排队的请求，或按编号删除、编辑、置顶或中断当前轮次并优先发送",
+      description: "追加或选择排队的请求，也可按编号删除、编辑、置顶或中断当前轮次并优先发送",
       argumentHint: "[clear|drop <n>|edit <n>|top <n>]",
-      additionalArgumentHints: ["steer <n>"],
+      additionalArgumentHints: ["add <text>", "steer <n>"],
       getArgumentCompletions: (prefix) => [
+        { value: "add", label: "add", description: "将请求追加到队尾" },
         { value: "clear", label: "clear", description: "清空全部排队的请求" },
         { value: "drop", label: "drop", description: "删除指定编号的请求" },
         { value: "edit", label: "edit", description: "撤回指定编号的请求以便编辑" },
         { value: "top", label: "top", description: "将指定编号的请求置顶" },
       ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
     },
-    { name: "paste-image", description: "粘贴剪贴板图片并插入其路径（Alt+V）" },
+    { name: "paste-image", description: "粘贴剪贴板图片并插入其路径" },
     { name: "compact", description: "保存项目记忆并压缩上下文" },
     { name: "clear", description: "保存项目记忆并开启全新会话" },
     { name: "resume", description: "恢复或切换历史协调席会话（无参数打开选择器）", argumentHint: "[id|last]" },
@@ -1696,7 +1745,7 @@ function main() {
   // Send the guidance with its newlines and indentation intact.
   function steer(text, cancel = false) {
     if (!text.trim()) {
-      addNotice(cCyan("[steer]"), "/steer <text> 或 Alt+Enter 发送引导 · /steer --cancel <text> 立即中断");
+      addNotice(cCyan("[steer]"), "/steer <text> 发送引导 · /steer --cancel <text> 立即中断 · /steer mode 查看输入模式");
       return;
     }
     sendJson(cancel ? { type: "steer", text, cancel: true } : { type: "steer", text });
@@ -1704,6 +1753,10 @@ function main() {
 
   function steerSlash(line) {
     const text = steerArgument(line);
+    if (/^\s*mode(?:\s|$)/i.test(text)) {
+      sendJson({ type: "slash", line });
+      return;
+    }
     const flag = /^\s*--cancel(?:\r?\n|[ \t]|$)/.exec(text);
     steer(flag ? text.slice(flag[0].length) : text, Boolean(flag));
   }
@@ -1722,7 +1775,7 @@ function main() {
       return { consume: true };
     }
 
-    if (matchesKey(data, "alt+a") && !activeOverlayHandle) {
+    if (!activeOverlayHandle && (matchesKey(data, "ctrl+g") || matchesKey(data, "alt+a"))) {
       openApprovePicker();
       return { consume: true };
     }
@@ -1732,36 +1785,42 @@ function main() {
       return { consume: true };
     }
 
-    // Alt+Enter while a turn runs sends guidance ahead of the editor's own Enter handling.
-    if (matchesKey(data, "alt+enter") && !activeOverlayHandle && state.busy && !editorIsEmpty()) {
-      // the draft is sent as written (leading indentation, trailing spaces and newlines kept); trim only to test it
-      const raw = editorFullText();
-      // only a real command ("/compact", "/queue clear") is kept for Enter; a path such as /tmp/example is steered
-      if (isRegisteredSlashCommand(raw.trim())) {
-        addNotice(cCyan("[steer]"), "斜杠命令请直接按 Enter 执行。Alt+Enter 发送普通引导。");
-        return { consume: true };
-      }
-      editor.setText("");
-      editor.addToHistory(raw.trim());
-      steer(raw);
-      tui.requestRender();
-      return { consume: true };
-    }
-
-    // Enter on a "/steer ..." draft: taken here, before the editor trims what it submits, so the guidance keeps
-    // its first-line indentation and trailing whitespace. An open completion menu keeps Enter.
-    if (isSubmitEnter(data) && !activeOverlayHandle && !editorAutocompleteOpen()) {
-      const raw = editorFullText();
-      if (/^\s*\/steer(?:\s|$)/i.test(raw)) {
-        editor.setText("");
-        editor.addToHistory(raw.trim());
-        steerSlash(raw);
+    if (!activeOverlayHandle && !editorAutocompleteOpen()) {
+      if (matchesKey(data, "shift+tab")) {
+        const next = currentBusySubmitMode(state) === "steer" ? "queue" : "steer";
+        state.busySubmitMode = next;
         tui.requestRender();
+        sendJson({ type: "set_busy_submit_mode", mode: next });
         return { consume: true };
+      }
+      const enter = isSubmitEnter(data);
+      const altEnter = matchesKey(data, "alt+enter");
+      if (enter || altEnter) {
+        const raw = editorFullText();
+        if (enter && (STEER_COMMAND.test(raw) || QUEUE_ADD_COMMAND.test(raw))) {
+          editor.setText("");
+          editor.onSubmit(raw);
+          tui.requestRender();
+          return { consume: true };
+        }
+        if (state.busy && (altEnter || currentBusySubmitMode(state) === "steer") && !editorIsEmpty()) {
+          const text = raw.trim();
+          if (!isRegisteredSlashCommand(text)) {
+            editor.setText("");
+            editor.addToHistory(text);
+            steer(raw);
+            tui.requestRender();
+            return { consume: true };
+          }
+          if (altEnter) {
+            addNotice(cCyan("[steer]"), "斜杠命令请直接按 Enter 执行。");
+            return { consume: true };
+          }
+        }
       }
     }
 
-    // Alt+Up (or Up in an empty editor) while prompts wait: take the newest queued one back into the editor
+    // Up in an empty editor takes the newest queued prompt back for editing.
     if (!activeOverlayHandle && state.queuedItems.length > 0) {
       if (matchesKey(data, "alt+up") || (matchesKey(data, "up") && editorIsEmpty() && !editorAutocompleteOpen())) {
         popQueued();
@@ -1769,8 +1828,7 @@ function main() {
       }
     }
 
-    // Alt+V: paste the clipboard image; the host saves it and answers with insert_text (its path)
-    if (matchesKey(data, "alt+v") && !activeOverlayHandle) {
+    if (!activeOverlayHandle && (matchesKey(data, "ctrl+v") || matchesKey(data, "alt+v"))) {
       sendJson({ type: "paste_image" });
       return { consume: true };
     }
@@ -1852,6 +1910,10 @@ function main() {
         openQueuePicker();
         return;
       }
+      if (cmd === "/queue" && QUEUE_ADD_COMMAND.test(raw)) {
+        sendJson({ type: "prompt", text: raw });
+        return;
+      }
       if (cmd === "/model" && !arg) {
         openModelPicker();
         return;
@@ -1884,8 +1946,9 @@ function main() {
           new NoticeBlock(
             cBoldCyan("[help]"),
             [
-              "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 切换工具详情 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
-              "排队：轮次运行中按 Enter 进入排队 · Alt+Up（或空输入框按 ↑）撤回最新一条编辑",
+              "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 工具详情 · Ctrl+G 批准 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
+              "运行中：Enter 默认发送引导，Shift+Tab 切换引导/排队 · /queue add 追加到队尾 · 空输入框按 ↑ 撤回最新一条编辑",
+              "剪贴板有图片时，按 Ctrl+V 插入图片路径。",
               "命令：",
               ...slashCommands.map(({ name, description, argumentHint, additionalArgumentHints = [] }) => {
                 const usages = [argumentHint, ...additionalArgumentHints].map((hint) => `/${name}${hint ? ` ${hint}` : ""}`);
@@ -1941,6 +2004,12 @@ function main() {
     refreshActivity();
   }
 
+  function updateSnapshot(snapshot) {
+    if (!snapshot) return;
+    state.snapshot = snapshot;
+    state.busySubmitMode = snapshot.busy_submit_mode === "queue" ? "queue" : "steer";
+  }
+
   // ── Incoming Host NDJSON event handler ───────────────────────────────────
   function handleHostMessage(msg) {
     const t = String(msg.type || "");
@@ -1961,7 +2030,7 @@ function main() {
       if (msg.desk_name) state.deskName = msg.desk_name;
       if (msg.desk_root) state.deskRoot = msg.desk_root;
       if (Array.isArray(msg.lanes)) state.lanes = msg.lanes;
-      if (msg.snapshot) state.snapshot = msg.snapshot;
+      updateSnapshot(msg.snapshot);
       if (msg.serve_summary) state.serveSummary = msg.serve_summary;
       if (Array.isArray(msg.models)) state.models = msg.models;
       if (Array.isArray(msg.efforts)) state.efforts = msg.efforts;
@@ -1991,7 +2060,7 @@ function main() {
     }
 
     if (t === "status") {
-      if (msg.snapshot) state.snapshot = msg.snapshot;
+      updateSnapshot(msg.snapshot);
       // a desk renamed on the web page while this coordinator runs (the host follows settings.json live)
       const liveDeskName = typeof msg.desk_name === "string" && msg.desk_name.trim() ? msg.desk_name
         : (typeof msg.snapshot?.desk_name === "string" && msg.snapshot.desk_name.trim() ? msg.snapshot.desk_name : "");
@@ -2362,6 +2431,7 @@ export {
   FramedOverlay,
   HeaderBanner,
   InboxMessageBlock,
+  InputHintLine,
   NoticeBlock,
   PendingQueueBlock,
   QUEUE_PANEL_HINT,

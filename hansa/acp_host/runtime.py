@@ -43,12 +43,15 @@ from .. import notify, plugin, up
 from ..auto_approve import AutoApprovalService, DenialChallenge
 from ..auto_approve.backends import AgyACPClassifierBackend, ClassifierBackend, HTTPClassifierBackend
 from ..coord_antigravity import (
+    BUSY_SUBMIT_MODES,
     assert_not_cross_account_root,
     coordinator_antigravity_env,
     load_policy,
     map_effort,
+    policy_path,
     prepare_antigravity_desk,
     resolve_antigravity_bin,
+    save_ui_busy_submit_mode,
     split_antigravity_model_spec,
 )
 from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json, write_json
@@ -171,6 +174,52 @@ async def _run_clipboard_reader(cmd, *, stdout, timeout):
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
+
+
+async def _read_clipboard_metadata(cmd, *, timeout):
+    proc = await asyncio.create_subprocess_exec(*cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                stderr=subprocess.DEVNULL)
+    read = asyncio.create_task(proc.communicate())
+    try:
+        stdout, _ = await asyncio.wait_for(asyncio.shield(read), timeout)
+        return proc.returncode, stdout
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        await asyncio.gather(read, return_exceptions=True)
+        if proc.returncode is None:
+            await proc.wait()
+
+
+async def clipboard_has_image_async(*, runner=None, timeout: float = 1.0) -> bool:
+    """Check clipboard types without transferring the image or creating an attachment."""
+    if sys.platform == "darwin":
+        commands = [["osascript", "-e", "clipboard info"]]
+    elif sys.platform.startswith("linux"):
+        commands = [["wl-paste", "--list-types"], ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"]]
+    else:
+        return False
+
+    read = runner or _read_clipboard_metadata
+    deadline = time.monotonic() + timeout
+    for cmd in commands:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            code, stdout = await read(cmd, timeout=remaining)
+            if code:
+                continue
+            if sys.platform == "darwin":
+                # Finder offers file URLs with a TIFF icon even for ordinary files and folders.
+                return b"PNGf" in stdout or (b"TIFF" in stdout and b"furl" not in stdout)
+            return b"image/png" in stdout.splitlines()
+        except FileNotFoundError:
+            continue
+        except Exception:  # OS, subprocess and parsing failures all leave the hint hidden
+            return False
+    return False
 
 
 async def capture_clipboard_image_async(desk: Desk, *, runner=_run_clipboard_reader) -> tuple[Path | None, str]:
@@ -459,7 +508,13 @@ class AntigravityCoordinatorHost:
         raw_model = model_override or co.get("model") or self.provider.get("model") or "gemini-4-neon"
         raw_effort = effort_override or co.get("effort") or self.provider.get("effort") or ""
         self.model, self.thought_level = split_antigravity_model_spec(raw_model, raw_effort)
+        self._last_policy_bytes = self._policy_file_bytes()
         self.policy = load_policy(desk)
+        if not isinstance(self.policy.get("ui"), dict):
+            self.policy["ui"] = {}
+        mode = self.policy["ui"].get("busy_submit_mode", "steer")
+        self._busy_submit_mode = mode if mode in BUSY_SUBMIT_MODES else "steer"
+        self.policy["ui"]["busy_submit_mode"] = self._busy_submit_mode
         self.desk_name = self._desk_name_of(s)
 
         self.repos: list[Path] = sorted(
@@ -801,6 +856,7 @@ class AntigravityCoordinatorHost:
             "model": (drv.current_model if drv and drv.current_model else self.model),
             "thought_level": (drv.current_thought_level if drv and drv.current_thought_level else self.thought_level),
             "mode": drv.current_mode if drv else "default",
+            "busy_submit_mode": self._busy_submit_mode,
             # A06: not busy once a turn's terminal turn_end is going out, though the lock is held until it is out
             "busy": self._turn_lock.locked() and not self._turn_ending,
             "context_used": drv.context_used if drv else 0,
@@ -1141,22 +1197,25 @@ class AntigravityCoordinatorHost:
         """Queue principal guidance for the running principal turn's next PostToolUse (in-process callers only).
 
         Refused (`{"queued": False, "reason": ...}`) when no principal turn is in flight: idle, between prompts,
-        or a turn of another origin (hansa_untrusted inbox delivery, keepalive, system) -- guidance never rides
-        on a turn the principal did not start. The caller then sends it as an ordinary prompt instead."""
+        or a turn of another origin (hansa_untrusted inbox delivery, keepalive, system). Active-turn refusals
+        include that turn's origin so the frontend can decide how to handle the guidance."""
+        active = self._turn_lock.locked() and not self._turn_ending
+        origin = {"origin": self._active_turn_origin} if active else {}
         cleaned = (text or "").strip() if isinstance(text, str) else ""
         if not cleaned:
-            return {"queued": False, "reason": "empty steering text"}
+            return {"queued": False, "reason": "empty steering text", **origin}
         if len(cleaned) > MAX_STEER_CHARS:
-            return {"queued": False, "reason": f"steering text is longer than {MAX_STEER_CHARS} characters"}
+            return {"queued": False, "reason": f"steering text is longer than {MAX_STEER_CHARS} characters", **origin}
         drv = self.driver
         if self._closed or drv is None or not drv.session_id or not bool(getattr(drv, "is_running", True)):
-            return {"queued": False, "reason": "coordinator session not running"}
-        if not self._turn_lock.locked() or self._turn_ending:
+            return {"queued": False, "reason": "coordinator session not running", **origin}
+        if not active:
             return {"queued": False, "reason": "coordinator is idle"}
         if self._active_turn_origin != "principal":
-            return {"queued": False, "reason": f"active turn is not a principal turn ({self._active_turn_origin or 'none'})"}
+            return {"queued": False, "reason": f"active turn is not a principal turn ({self._active_turn_origin or 'none'})",
+                    **origin}
         if len(self._pending_steers) >= MAX_PENDING_STEERS:
-            return {"queued": False, "reason": f"steering queue is full ({MAX_PENDING_STEERS})"}
+            return {"queued": False, "reason": f"steering queue is full ({MAX_PENDING_STEERS})", **origin}
         self._pending_steers.append(PendingSteer(cleaned, drv.session_id))
         self._write_status_file()
         return {"queued": True, "mode": "midturn", "pending": len(self._pending_steers)}
@@ -2600,33 +2659,84 @@ class AntigravityCoordinatorHost:
         self._write_status_file()
         return ok
 
-    # ------------------------------------------------------------------ live web settings (settings.json)
+    # ------------------------------------------------------------------ live desk settings and UI policy
+
+    @property
+    def busy_submit_mode(self) -> str:
+        return self._busy_submit_mode
+
+    def set_busy_submit_mode(self, mode: str, *, persist: bool = True) -> dict[str, Any]:
+        normalized = mode.strip().lower() if isinstance(mode, str) else ""
+        if normalized == "inject":
+            normalized = "steer"
+        if normalized not in BUSY_SUBMIT_MODES:
+            return {"ok": False, "error": "输入模式须为 steer（引导）或 queue（排队）。"}
+        self._busy_submit_mode = self.policy["ui"]["busy_submit_mode"] = normalized
+        problems = save_ui_busy_submit_mode(self.desk, normalized) if persist else []
+        self._last_policy_bytes = self._policy_file_bytes()
+        self._write_status_file()
+        return {"ok": True, "mode": normalized, "persisted": not problems, "warning": "; ".join(problems)}
+
+    def _policy_file_bytes(self) -> bytes | None:
+        try:
+            return policy_path(self.desk).read_bytes()
+        except OSError:
+            return None
+
+    @staticmethod
+    def _busy_mode_from_policy_bytes(raw: bytes | None) -> str | None:
+        if raw is None:
+            return None
+        try:
+            policy = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        except ValueError:
+            return None
+        ui = policy.get("ui", {}) if isinstance(policy, dict) else None
+        mode = ui.get("busy_submit_mode", "steer") if isinstance(ui, dict) else None
+        return mode if mode in BUSY_SUBMIT_MODES else None
+
+    async def _sync_ui_policy(self) -> bool:
+        raw = self._policy_file_bytes()
+        previous = self._last_policy_bytes
+        if raw is None or raw == previous:
+            return False
+        self._last_policy_bytes = raw
+        mode = self._busy_mode_from_policy_bytes(raw)
+        if mode is None or mode == self._busy_submit_mode or mode == self._busy_mode_from_policy_bytes(previous):
+            return False
+        self._busy_submit_mode = self.policy["ui"]["busy_submit_mode"] = mode
+        self._write_status_file()
+        label = "排队" if mode == "queue" else "引导"
+        await self._emit({"type": "system_log", "text": f"hansa: 输入模式已切换为{label}（{mode}）。"})
+        await self._emit({"type": "status", "snapshot": self.status_snapshot()})
+        return True
 
     async def sync_desk_settings(self) -> dict[str, Any]:
-        """Follow settings.json changes made on the web page while this coordinator runs.
+        """Follow settings.json and coordinator UI policy changes while this coordinator runs.
 
         Called by the host's own periodic loop and by the pi-tui bridge's status ticks; serialized, so two callers
         never act on one change twice. Each value is compared with the last one acted on (the baseline), so a
         principal's own /model or /effort is never overwritten by a web value that did not change. An unreadable or
-        invalid settings.json skips the tick and leaves the baseline as it was. Returns {'ok', 'changed': [...]}."""
+        invalid settings.json leaves its baseline as it was. Returns {'ok', 'changed': [...]}."""
         async with self._settings_sync_lock:
             if self._closed:
                 return {"ok": False, "changed": []}
+            policy_changes = ["busy_submit_mode"] if await self._sync_ui_policy() else []
             # Desk.settings() answers a missing settings.json with the defaults (an empty workers_may_not_read):
             # acting on that would drop the saved no-read floor while the file is being replaced. So the file
             # itself must be there, a JSON object, and the same bytes before and after Desk.settings() read it.
             before = self._settings_file_bytes()
             if before is None:
-                return {"ok": False, "changed": []}
+                return {"ok": False, "changed": policy_changes}
             try:
                 s = self.desk.settings()
                 view = self._web_settings_view(s)
             except Exception:  # noqa: BLE001 - a settings file mid-write or broken: try again next tick
-                return {"ok": False, "changed": []}
+                return {"ok": False, "changed": policy_changes}
             if self._settings_file_bytes() != before:
-                return {"ok": False, "changed": []}  # replaced while being read: the next tick reads it whole
+                return {"ok": False, "changed": policy_changes}  # replaced while being read: try next tick
             if not isinstance(s, dict) or view["coord"] is None:
-                return {"ok": False, "changed": []}
+                return {"ok": False, "changed": policy_changes}
             changed: list[str] = []
             # the no-read floor first: a save that also changes the model never waits on agy's config RPC to tighten it
             if view["no_read"] != self._web_baseline.get("no_read"):
@@ -2648,7 +2758,7 @@ class AntigravityCoordinatorHost:
                 await self._emit({"type": "system_log", "text": f"hansa: 网页已将桌名改为 {self.desk_name}"})
             if changed:
                 self._write_status_file()
-            return {"ok": True, "changed": changed}
+            return {"ok": True, "changed": policy_changes + changed}
 
     def _settings_file_bytes(self) -> bytes | None:
         """settings.json's bytes when it is there and holds a JSON object; None when missing, unreadable or not."""

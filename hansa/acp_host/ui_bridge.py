@@ -26,13 +26,19 @@ import struct
 import sys
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from .. import notify, plugin
+from ..coord_antigravity import BUSY_SUBMIT_MODES
 from ..desk import Desk, read_json
 from . import MIN_NODE_VERSION, node_version, pi_tui_available  # noqa: F401  (re-exported)
 from .hook_rpc import ensure_private_socket_dir, remove_stale_socket, unlink_own_socket
-from .runtime import AntigravityCoordinatorHost, capture_clipboard_image, capture_clipboard_image_async
+from .runtime import (
+    AntigravityCoordinatorHost,
+    capture_clipboard_image,
+    capture_clipboard_image_async,
+    clipboard_has_image_async,
+)
 
 PI_TUI_DIR = Path(__file__).resolve().parent / "pi_tui"
 PI_TUI_ENTRY = PI_TUI_DIR / "main.mjs"
@@ -41,6 +47,7 @@ MAX_UI_LINE_BYTES = 2 * 1024 * 1024
 AUTH_TIMEOUT_SEC = 10.0  # a connection must authenticate within this long or it is closed
 WRITE_TIMEOUT_SEC = 5.0  # A06: a client that does not drain a frame within this long is closed, never waited on
 STATUS_INTERVAL_SEC = 5.0
+CLIPBOARD_POLL_INTERVAL_SEC = 2.5
 MAX_BACKLOG = 512  # frames kept for the frontend before it connects
 MAX_QUEUED_PROMPTS = 64  # A06: principal prompts waiting behind the running turn
 MAX_PENDING_SLASH = 16  # A02: slash commands waiting behind the running one
@@ -187,6 +194,8 @@ def _serve_summary(desk: Desk) -> dict[str, Any]:
 
 _STEER_COMMAND = re.compile(r"\A\s*/steer(?:\r?\n|[ \t])?", re.IGNORECASE)
 _STEER_CANCEL = re.compile(r"\A\s*--cancel(?:\r?\n|[ \t]|\Z)")
+_QUEUE_ADD = re.compile(r"\A\s*/queue\s+add(?:\r?\n|[ \t]|\Z)", re.IGNORECASE)
+_QUEUE_USAGE = "用法：/queue [add <text>|clear|drop <n>|edit <n>|top <n>|steer <n>]"
 
 
 def steer_argument(line: str) -> str:
@@ -473,6 +482,8 @@ async def _run_pi_tui_async(
     connect_timeout: float = CONNECT_TIMEOUT_SEC,
     is_tty: Any = None,
     login_runner: Any = None,
+    clipboard_probe: Callable[[], Awaitable[bool]] | None = None,
+    clipboard_poll_interval: float = CLIPBOARD_POLL_INTERVAL_SEC,
 ) -> int:
     from .runtime import _classify_turn_error
     from .tui import (
@@ -488,6 +499,7 @@ async def _run_pi_tui_async(
 
     tty_check = is_tty or _stdio_is_tty
     run_login_cmd = login_runner or _run_login_process
+    probe_clipboard = clipboard_probe or clipboard_has_image_async
     node_bin = shutil.which("node")
     if not node_bin:
         raise PiTuiStartError("node is not installed on PATH")
@@ -499,6 +511,8 @@ async def _run_pi_tui_async(
     token_path: Path | None = None
     quit_event = asyncio.Event()
     host_ready = asyncio.Event()
+    clipboard_has_image = False
+    clipboard_lock = asyncio.Lock()
     prompt_queue: deque[dict[str, Any]] = deque()
     queue_ready = asyncio.Event()
     next_prompt_id = 1
@@ -525,8 +539,13 @@ async def _run_pi_tui_async(
     async def send_queue_update() -> None:
         await bridge.send({"type": "queue_update", "count": len(prompt_queue), "items": queued_items()})
 
+    def ui_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
+        mode = snap.get("busy_submit_mode")
+        return {**snap, "busy_submit_mode": mode if mode in BUSY_SUBMIT_MODES else "steer",
+                "clipboard_has_image": clipboard_has_image}
+
     def _status_payload() -> dict[str, Any]:
-        snap = host.status_snapshot() if host is not None else {}
+        snap = ui_snapshot(host.status_snapshot() if host is not None else {})
         return {
             "type": "status",
             # the host follows a web rename live (sync_desk_settings); before it is up, the launch's own name
@@ -645,13 +664,33 @@ async def _run_pi_tui_async(
         text = "已请求中断当前轮次，优先处理新指引。" if steered_turn is not None else "已请求取消当前轮次。"
         await bridge.send({"type": "system_log", "level": "warn", "text": text})
 
+    async def refresh_clipboard_image() -> None:
+        nonlocal clipboard_has_image
+        async with clipboard_lock:
+            if quit_event.is_set():
+                return
+            try:
+                has_image = bool(await probe_clipboard())
+            except Exception:  # a failed probe hides the hint and lets polling continue
+                has_image = False
+            if has_image != clipboard_has_image and not quit_event.is_set():
+                clipboard_has_image = has_image
+                await bridge.send(_status_payload())
+
+    async def poll_clipboard() -> None:
+        await host_ready.wait()
+        while not quit_event.is_set():
+            await refresh_clipboard_image()
+            await asyncio.sleep(clipboard_poll_interval)
+
     async def paste_image() -> None:
         path, reason = await capture_clipboard_image_async(desk)
         if path is None:
             await bridge.send({"type": "system_log", "level": "warn", "text": reason})
-            return
-        await bridge.send({"type": "insert_text", "text": str(path)})
-        await bridge.send({"type": "system_log", "text": f"已插入剪贴板图片路径：{path.name}"})
+        else:
+            await bridge.send({"type": "insert_text", "text": str(path)})
+            await bridge.send({"type": "system_log", "text": f"已插入剪贴板图片路径：{path.name}"})
+        await refresh_clipboard_image()
 
     async def send_sessions_list() -> None:
         sessions: list[dict[str, Any]] = []
@@ -701,34 +740,71 @@ async def _run_pi_tui_async(
         next_prompt_id += 1
         return item
 
-    async def enqueue(text: str, *, steer: bool) -> None:
+    async def enqueue(text: str, *, steer: bool, front: bool = False) -> bool:
         if not text.strip():  # blank: nothing to send; otherwise the text is kept as written
-            return
+            return False
         if len(prompt_queue) >= MAX_QUEUED_PROMPTS:
             await bridge.send({"type": "system_log", "level": "warn",
                                "text": f"排队的请求已达上限（{MAX_QUEUED_PROMPTS} 条），本条未发送，请稍后重试。"})
-            return
+            return False
         item = new_prompt_item(text)
-        if steer:
+        if front or steer:
             prompt_queue.appendleft(item)
-            if active_turn is not None:
-                spawn_cancel(active_turn)
         else:
             prompt_queue.append(item)
+        if steer and not front and active_turn is not None:
+            spawn_cancel(active_turn)
         queue_ready.set()
         await send_queue_update()
+        return True
 
     async def steer_prompt(text: str, *, cancel: bool) -> None:
         if not text.strip():
             return
         if not cancel and active_turn is not None and host is not None:
-            res = host.queue_midturn_steer(text)
+            queue_steer = getattr(host, "queue_midturn_steer", None)
+            res = queue_steer(text) if queue_steer is not None else {}
             if res.get("queued") is True:
                 await bridge.send({"type": "steer_pending", "count": res["pending"],
                                    "preview": one_line_preview(text, 120)})
                 await bridge.send(_status_payload())
                 return
+            if res.get("origin") == "hansa_untrusted":
+                if await enqueue(text, steer=False, front=True):
+                    await bridge.send({"type": "system_log", "text":
+                                       "当前正在处理后台通知，已排至队首将在本轮结束后立即执行；如需立即中断请用 /steer --cancel。"})
+                return
+            if res.get("origin") == "principal":
+                await bridge.send({"type": "system_log", "level": "warn", "text": f"未能引导当前轮次：{res['reason']}"})
+                return
         await enqueue(text, steer=cancel or active_turn is not None)
+
+    async def busy_submit_command(mode: Any, *, report: bool = False) -> None:
+        if not host_ready.is_set() or host is None:
+            if not report:
+                await bridge.send(_status_payload())
+            text = "协调席仍在连接中，请稍候…"
+        elif report:
+            current = ui_snapshot(host.status_snapshot())["busy_submit_mode"]
+            label = "排队" if current == "queue" else "引导"
+            text = f"当前输入模式：{label}（{current}）。"
+        else:
+            res = host.set_busy_submit_mode(mode, persist=True)
+            await bridge.send(_status_payload())
+            if res["ok"]:
+                label = "排队" if res["mode"] == "queue" else "引导"
+                text = f"输入模式已切换为{label}（{res['mode']}）。"
+                if res["warning"]:
+                    text += f" 本次会话已生效，保存失败：{res['warning']}"
+            else:
+                text = res["error"]
+        await bridge.send({"type": "command_result", "text": text})
+
+    async def queue_add(text: str) -> None:
+        if text.strip():
+            await enqueue(text, steer=False)
+        else:
+            await bridge.send({"type": "command_result", "text": _QUEUE_USAGE})
 
     async def clear_queue() -> None:
         prompt_queue.clear()
@@ -772,10 +848,17 @@ async def _run_pi_tui_async(
         if mtype == "cancel":
             return spawn_cancel()
         if mtype == "prompt":
-            await enqueue(str(msg.get("text") or "").strip(), steer=False)
+            text = str(msg.get("text") or "")
+            if add := _QUEUE_ADD.match(text):
+                await queue_add(text[add.end():])
+            else:
+                await enqueue(text.strip(), steer=False)
             return None
         if mtype == "steer":
             await steer_prompt(str(msg.get("text") or ""), cancel=msg.get("cancel") is True)
+            return None
+        if mtype == "set_busy_submit_mode":
+            await busy_submit_command(msg.get("mode"))
             return None
         if mtype == "pop_queued":
             item = prompt_queue.pop() if prompt_queue else {"id": 0, "text": ""}
@@ -814,12 +897,22 @@ async def _run_pi_tui_async(
                 return None
             if cmd == "/paste-image":
                 return spawn_tracked(paste_image(), paste_tasks, 1)
+            if cmd == "/mode":
+                await busy_submit_command(arg, report=not arg)
+                return None
             if cmd == "/steer":
+                action, *value = arg.split(None, 1) or [""]
+                if action.lower() == "mode":
+                    await busy_submit_command(value[0] if value else "", report=not value)
+                    return None
                 text = steer_argument(raw_line)
                 flag = _STEER_CANCEL.match(text)
                 await steer_prompt(text[flag.end():] if flag else text, cancel=flag is not None)
                 return None
             if cmd == "/queue":
+                if add := _QUEUE_ADD.match(raw_line):
+                    await queue_add(raw_line[add.end():])
+                    return None
                 action, *index_arg = arg.lower().split(None, 1) or [""]
                 if action == "clear" and not index_arg:
                     await clear_queue()
@@ -836,8 +929,7 @@ async def _run_pi_tui_async(
                             pass  # larger than Python's integer string conversion limit
                     await change_queued_item("top" if action == "steer" else action, index, steer=action == "steer")
                 else:
-                    await bridge.send({"type": "command_result",
-                                       "text": "用法：/queue [clear|drop <n>|edit <n>|top <n>|steer <n>]"})
+                    await bridge.send({"type": "command_result", "text": _QUEUE_USAGE})
                 return None
             if not host_ready.is_set() or host is None:
                 await bridge.send({"type": "system_log", "level": "warn", "text": "协调席仍在连接中，请稍候…"})
@@ -863,6 +955,9 @@ async def _run_pi_tui_async(
     async def on_host_event(ev: dict[str, Any]) -> None:
         nonlocal active_turn
         etype = str(ev.get("type") or "")
+        if etype == "status":
+            await bridge.send(_status_payload())
+            return
         if etype == "turn_start":
             turn = active_turn or asyncio.Event()
             active_turn = turn
@@ -995,7 +1090,7 @@ async def _run_pi_tui_async(
             "desk_name": desk_name,
             "desk_root": str(desk.root),
             "lanes": _desk_lanes_summary(desk),
-            "snapshot": snap,
+            "snapshot": ui_snapshot(snap),
             "serve_summary": _serve_summary(desk),
             "models": h.available_models(),
             "efforts": h.available_efforts(),
@@ -1060,6 +1155,8 @@ async def _run_pi_tui_async(
             asyncio.create_task(prompt_worker()),
             asyncio.create_task(status_pusher()),
         ]
+        if clipboard_poll_interval > 0:
+            tasks.append(asyncio.create_task(poll_clipboard()))
         done, _ = await asyncio.wait({proc_wait_task, quit_wait_task}, return_when=asyncio.FIRST_COMPLETED)
         if quit_wait_task in done and node_proc.returncode is None:
             await bridge.send({"type": "shutdown"})
@@ -1124,6 +1221,8 @@ def run_pi_tui(
     clear_daily: str = "",
     resume_session_id: str = "",
     continue_last: bool = False,
+    clipboard_probe: Callable[[], Awaitable[bool]] | None = None,
+    clipboard_poll_interval: float = CLIPBOARD_POLL_INTERVAL_SEC,
 ) -> int:
     """Launch the MIT `@earendil-works/pi-tui` frontend backed by `AntigravityCoordinatorHost`.
 
@@ -1137,5 +1236,7 @@ def run_pi_tui(
             clear_daily=clear_daily,
             resume_session_id=resume_session_id,
             continue_last=continue_last,
+            clipboard_probe=clipboard_probe,
+            clipboard_poll_interval=clipboard_poll_interval,
         )
     )

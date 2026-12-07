@@ -5387,7 +5387,8 @@ class UIBridgeHardeningTest(DeskCase):
     def _launch(self, *, host_start=None, slash=None, node_connects=True, node_exit_code=None,
                 node_ignores_shutdown=False, connect_timeout=5.0, client_frames=(), frames_after_init=(),
                 host_cancel=None, host_list=None, quit_when=None, frame_hook=None, drain_hook=None,
-                host_prompt=None, is_tty=None, login_runner=None, ack_suspend=True):
+                host_prompt=None, is_tty=None, login_runner=None, ack_suspend=True,
+                clipboard_probe=None, clipboard_poll_interval=0):
         """Run _run_pi_tui_async with a fake Node process and host; the real UIBridgeServer serves the fake
         frontend's connection through its own reader loop. Returns (result or exception, record)."""
         from unittest import mock
@@ -5526,7 +5527,9 @@ class UIBridgeHardeningTest(DeskCase):
 
         async def run():
             return await self.ub._run_pi_tui_async(self.desk, connect_timeout=connect_timeout, is_tty=is_tty,
-                                                   login_runner=login_runner)
+                                                   login_runner=login_runner,
+                                                   clipboard_probe=clipboard_probe or mock.AsyncMock(return_value=False),
+                                                   clipboard_poll_interval=clipboard_poll_interval)
 
         with mock.patch.object(self.ub, "AntigravityCoordinatorHost", FakeHost), \
                 mock.patch.object(self.ub.shutil, "which", lambda name: "/usr/bin/node"), \
@@ -6177,7 +6180,58 @@ class UIBridgeHardeningTest(DeskCase):
                                              ["third", "first", "second\n  indented line", "fourth"], steer=True)
         self.assertEqual(updates[0], [4, 2, 3, 5])
 
-    def _run_steering_turn(self, messages, *, origin="principal", pending=0, inject=False):
+    def test_queue_add_keeps_whitespace_and_appends_behind_existing_prompts(self):
+        first = "    preserve this\n\tand this  \n\n"
+        second = "  keep the trailing spaces  "
+        frames, updates = self._run_queue_commands([
+            {"type": "prompt", "text": "  /QUEUE ADD\r\n" + first},
+            {"type": "slash", "line": "/queue add\t" + second},
+            {"type": "slash", "line": "/queue add  \n "},
+        ], ["first", "second\n  indented line", "third", "fourth", first, second])
+        self.assertEqual(updates[:2], [[2, 3, 4, 5, 6], [2, 3, 4, 5, 6, 7]])
+        self.assertTrue(any("add <text>" in f["text"] for f in frames if f["type"] == "command_result"))
+
+    def test_busy_submit_mode_frame_and_slashes_use_the_live_policy(self):
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+        from hansa.coord_antigravity import policy_path
+
+        target = policy_path(self.desk)
+
+        async def start(fake):
+            host = AntigravityCoordinatorHost(self.desk, on_event=fake.on_event, write_status_file=False)
+            fake.status_snapshot = host.status_snapshot
+            fake.set_busy_submit_mode = host.set_busy_submit_mode
+            fake.close = host.close
+            return host.status_snapshot()
+
+        def frame_hook(rec, frame):
+            if frame["type"] == "command_result" and "已切换" in frame["text"] and "steer" in frame["text"]:
+                target.write_text('{')
+
+        result, rec = self._launch(host_start=start, frame_hook=frame_hook,
+                                   client_frames=[{"type": "set_busy_submit_mode", "mode": "queue"}],
+                                   frames_after_init=[
+                                       {"type": "slash", "line": "/mode"},
+                                       {"type": "set_busy_submit_mode", "mode": "QUEUE"},
+                                       {"type": "slash", "line": "/steer mode"},
+                                       {"type": "slash", "line": "/steer mode inject"},
+                                       {"type": "slash", "line": "/mode invalid"},
+                                       {"type": "slash", "line": "/mode queue"},
+                                       {"type": "quit"},
+                                   ])
+        self.assertEqual(result, 0)
+        answers = [f["text"] for f in rec["frames"] if f["type"] == "command_result"]
+        expected = ["连接", "当前输入模式：引导", "已切换为排队", "当前输入模式：排队", "已切换为引导",
+                    "须为", "保存失败"]
+        self.assertEqual(len(answers), len(expected))
+        for answer, word in zip(answers, expected):
+            self.assertIn(word, answer)
+        self.assertEqual([f["snapshot"]["busy_submit_mode"] for f in rec["frames"] if f["type"] == "status"],
+                         ["steer", "queue", "steer", "steer", "queue"])
+        self.assertEqual(target.read_text(), '{')
+        self.assertEqual(rec["slash"], [])
+
+    def _run_steering_turn(self, messages, *, origin="principal", pending=0, inject=False, finish_after_log=""):
         from unittest import mock
 
         from hansa.acp_host.runtime import AntigravityCoordinatorHost
@@ -6204,8 +6258,11 @@ class UIBridgeHardeningTest(DeskCase):
             async def initial_turn():
                 rec["pending_status"] = asyncio.Event()
                 rec["injected_status"] = asyncio.Event()
+                rec["finish_turn"] = asyncio.Event()
                 send(rec, {"type": "prompt", "text": "ordinary prompt"}, *messages)
-                if pending:
+                if finish_after_log:
+                    await asyncio.wait_for(rec["finish_turn"].wait(), timeout=5)
+                elif pending:
                     await asyncio.wait_for(rec["pending_status"].wait(), timeout=5)
                     if inject:
                         host._note_turn_tool_call("tool-1")
@@ -6227,6 +6284,8 @@ class UIBridgeHardeningTest(DeskCase):
                     send(rec, {"type": "quit"})
 
         def on_frame(rec, frame):
+            if finish_after_log and frame["type"] == "system_log" and finish_after_log in frame["text"]:
+                rec["finish_turn"].set()
             if frame["type"] != "status" or not frame["snapshot"]["busy"]:
                 return
             count = frame["snapshot"]["pending_steers"]
@@ -6262,14 +6321,34 @@ class UIBridgeHardeningTest(DeskCase):
 
     def test_untrusted_and_keepalive_steering_cancel_and_requeue(self):
         text = "  use my instructions  "
-        for origin in ("hansa_untrusted", "hansa_keepalive"):
-            with self.subTest(origin=origin):
-                rec = self._run_steering_turn([{"type": "steer", "text": text}], origin=origin)
-                rec["host"].queue_midturn_steer.assert_called_once_with(text)
-                self.assertEqual(rec["host"].live_host.driver.cancels, 1)
+        for origin, cancel in (("hansa_untrusted", False), ("hansa_keepalive", False), ("hansa_untrusted", True)):
+            with self.subTest(origin=origin, cancel=cancel):
+                wait_for = "后台通知" if origin == "hansa_untrusted" and not cancel else ""
+                message = {"type": "slash", "line": "/steer --cancel " + text} if cancel else {"type": "steer", "text": text}
+                rec = self._run_steering_turn([message], origin=origin, finish_after_log=wait_for)
+                if cancel:
+                    rec["host"].queue_midturn_steer.assert_not_called()
+                else:
+                    rec["host"].queue_midturn_steer.assert_called_once_with(text)
+                self.assertEqual(rec["host"].live_host.driver.cancels, 0 if wait_for else 1)
                 self.assertEqual(rec["host"].live_host.driver.prompts,
                                  [("start", origin), (text, "principal"), ("ordinary prompt", "principal")])
                 self.assertFalse(any(f["type"].startswith("steer_") for f in rec["frames"]))
+                if wait_for:
+                    self.assertTrue(any("队首" in log and "/steer --cancel" in log for log in self._logs(rec)))
+
+    def test_principal_steering_refusal_warns_without_cancelling(self):
+        from hansa.acp_host.runtime import MAX_PENDING_STEERS, MAX_STEER_CHARS
+
+        too_long = "x" * (MAX_STEER_CHARS + 1)
+        full = [f"guidance {i}" for i in range(MAX_PENDING_STEERS)]
+        for accepted, refused, reason in (([], too_long, "longer"), (full, "overflow", "queue is full")):
+            with self.subTest(reason=reason):
+                rec = self._run_steering_turn([{"type": "steer", "text": text} for text in [*accepted, refused]],
+                                              finish_after_log=reason)
+                self.assertEqual(rec["host"].live_host.driver.cancels, 0)
+                self.assertEqual(rec["prompts"], ["start", *accepted, "ordinary prompt"])
+                self.assertTrue(any(reason in log for log in self._logs(rec, "warn")))
 
     def test_explicit_steer_cancel_bypasses_midturn_queue(self):
         text = "  stop here\n  keep this  \n"
@@ -6392,6 +6471,101 @@ class UIBridgeHardeningTest(DeskCase):
                 self.assertIsNone(path)
                 self.assertTrue(reason)
                 self.assertEqual(list(folder.iterdir()), [])
+
+    def test_clipboard_image_probe_reads_only_platform_metadata(self):
+        from unittest import mock
+
+        from hansa.acp_host.runtime import clipboard_has_image_async
+
+        mac = ["osascript", "-e", "clipboard info"]
+        wayland = ["wl-paste", "--list-types"]
+        x11 = ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"]
+        for platform, replies, commands, expected in (
+            ("darwin", [(0, b"{{class PNGf, 821}, {class furl, 57}}")], [mac], True),
+            ("darwin", [(0, b"{{TIFF picture, 5102}}")], [mac], True),
+            ("darwin", [(0, b"{{class furl, 57}, {TIFF picture, 345}}")], [mac], False),
+            ("darwin", [(0, b"{{Unicode text, 17}}")], [mac], False),
+            ("linux", [(0, b"text/plain\nimage/png\n")], [wayland], True),
+            ("linux", [(0, b"image/png-extra\nimage/jpeg\n")], [wayland], False),
+            ("linux", [FileNotFoundError(), (0, b"TARGETS\nimage/png\n")], [wayland, x11], True),
+            ("linux", [(1, b""), (0, b"image/png\n")], [wayland, x11], True),
+            ("linux", [FileNotFoundError(), FileNotFoundError()], [wayland, x11], False),
+            ("linux", [OSError()], [wayland], False),
+            ("linux", [asyncio.TimeoutError()], [wayland], False),
+            ("win32", [], [], False),
+        ):
+            with self.subTest(platform=platform, replies=replies), mock.patch.object(sys, "platform", platform):
+                read = mock.AsyncMock(side_effect=replies)
+                self.assertIs(asyncio.run(clipboard_has_image_async(runner=read)), expected)
+                self.assertEqual([call.args[0] for call in read.await_args_list], commands)
+                self.assertTrue(all(0 < call.kwargs["timeout"] <= 1 for call in read.await_args_list))
+        self.assertFalse((self.desk.state_dir / "attachments").exists())
+
+    def test_clipboard_image_probe_kills_and_reaps_a_timed_out_process(self):
+        from unittest import mock
+
+        from hansa.acp_host import runtime
+
+        async def run():
+            killed = asyncio.Event()
+            proc = mock.Mock(returncode=None, kill=killed.set)
+
+            async def communicate():
+                await killed.wait()
+                proc.returncode = -9
+                return b"image/png\n", None
+
+            proc.communicate = mock.AsyncMock(side_effect=communicate)
+            with mock.patch.object(sys, "platform", "linux"), \
+                    mock.patch.object(runtime.asyncio, "create_subprocess_exec", return_value=proc):
+                self.assertFalse(await asyncio.wait_for(runtime.clipboard_has_image_async(timeout=1), timeout=5))
+            self.assertTrue(killed.is_set())
+            self.assertEqual(proc.returncode, -9)
+            proc.communicate.assert_awaited_once()
+
+        asyncio.run(run())
+
+    def test_clipboard_poller_pushes_only_flips_and_stops_on_quit(self):
+        state = {"calls": 0, "stopped": False}
+
+        def on_frame(rec, frame):
+            if frame["type"] == "init":
+                state["reader"] = rec["reader"]
+
+        async def probe():
+            state["calls"] += 1
+            if state["calls"] <= 4:
+                return state["calls"] <= 2
+            state["reader"].feed_data(b'{"type":"quit"}\n')
+            try:
+                await asyncio.Event().wait()
+            finally:
+                state["stopped"] = True
+
+        result, rec = self._launch(frame_hook=on_frame, clipboard_probe=probe, clipboard_poll_interval=0.01)
+        self.assertEqual(result, 0)
+        init, = [f for f in rec["frames"] if f["type"] == "init"]
+        self.assertFalse(init["snapshot"]["clipboard_has_image"])
+        self.assertEqual(init["snapshot"]["busy_submit_mode"], "steer")
+        self.assertEqual([f["snapshot"]["clipboard_has_image"] for f in rec["frames"] if f["type"] == "status"],
+                         [True, False])
+        self.assertEqual(state["calls"], 5)
+        self.assertTrue(state["stopped"])
+
+    def test_paste_image_reprobes_even_with_periodic_polling_disabled(self):
+        from unittest import mock
+
+        path = self.desk.state_dir / "attachments" / "example.png"
+        probe = mock.AsyncMock(return_value=True)
+        with mock.patch.object(self.ub, "capture_clipboard_image_async", return_value=(path, "")):
+            result, rec = self._launch(frames_after_init=[{"type": "paste_image"}], clipboard_probe=probe,
+                                       quit_when=lambda f: f[-1]["type"] == "status")
+        self.assertEqual(result, 0)
+        probe.assert_awaited_once()
+        inserted = next(i for i, f in enumerate(rec["frames"]) if f["type"] == "insert_text")
+        status = next(i for i, f in enumerate(rec["frames"]) if f["type"] == "status")
+        self.assertLess(inserted, status)
+        self.assertTrue(rec["frames"][status]["snapshot"]["clipboard_has_image"])
 
     def test_paste_image_frame_and_slash_publish_path_or_warning(self):
         from unittest import mock
@@ -7528,7 +7702,7 @@ class MidTurnSteeringTest(DeskCase):
         for origin, res in seen.items():
             self.assertFalse(res["queued"], origin)
             self.assertIn("not a principal turn", res["reason"], origin)
-            self.assertIn(origin, res["reason"])
+            self.assertEqual(res["origin"], origin)
         self.assertEqual(host.pending_steers(), [])
 
     def test_queue_is_bounded_and_rejects_oversized_text(self) -> None:
@@ -7549,6 +7723,7 @@ class MidTurnSteeringTest(DeskCase):
         self.assertFalse(results[MAX_PENDING_STEERS]["queued"])
         self.assertIn("full", results[MAX_PENDING_STEERS]["reason"])
         self.assertIn("longer", results[-1]["reason"])
+        self.assertEqual([r["origin"] for r in results[-2:]], ["principal", "principal"])
         self.assertEqual(len(host.pending_steers()), MAX_PENDING_STEERS)
 
     # ------------------------------------------------------------------ injection
