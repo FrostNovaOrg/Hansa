@@ -206,7 +206,7 @@ function diffColorFn(rawLine) {
 
 const TOOL_OUTPUT_LINES_EXPANDED = 40;
 const QUEUE_PANEL_MAX_ROWS = 5;
-const QUEUE_PANEL_HINT = "/queue 选择 · Alt+Up 撤回编辑 · /queue clear 清空 · Alt+Enter 中断并优先发送";
+const QUEUE_PANEL_HINT = "/queue 选择 · Alt+Up 撤回编辑 · /queue clear 清空 · Alt+Enter 发送引导";
 const TERMINAL_TOOL_STATUSES = ["completed", "failed", "error", "cancelled", "canceled"];
 const TOOL_DETAIL_MODES = ["off", "latest", "all"];
 
@@ -353,7 +353,7 @@ class HeaderBanner {
     }
     lines.push(
       truncateToWidth(
-        `   ${cGray("Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · / 命令 · @ 文件 · Ctrl+O 切换工具详情 · Alt+Enter 插队 · Esc 取消")}`,
+        `   ${cGray("Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · / 命令 · @ 文件 · Ctrl+O 切换工具详情 · Alt+Enter 引导 · Esc 取消")}`,
         width,
       ),
     );
@@ -674,7 +674,15 @@ class FooterBar {
       parts2.push(cYellow(`排队:${this.state.queuedPrompts}`));
     }
     const indent2 = toolDetails && visibleWidth(toolDetails) + 3 > width ? " " : "   ";
-    const left2 = indent2 + parts2.join(cGray(" · "));
+    let left2 = indent2 + parts2.join(cGray(" · "));
+    const pendingSteers = Number(snap.pending_steers || 0);
+    let steerRow;
+    if (pendingSteers > 0) {
+      const badge = cYellow(`引导:${pendingSteers}`);
+      const withBadge = left2 + cGray(" · ") + badge;
+      if (visibleWidth(withBadge) <= width) left2 = withBadge;
+      else steerRow = `   ${badge}`;
+    }
     const right2 = this.state.ctrlCHint
       ? `${cYellow("再按一次 Ctrl+C 退出")} `
       : `${cGray("Ctrl+O 工具 · /help · /quit")} `;
@@ -688,7 +696,7 @@ class FooterBar {
       line2 = truncateToWidth(left2, width, toolDetails ? "" : undefined);
     }
 
-    return clampLines([line1, line2], width);
+    return clampLines(steerRow ? [line1, line2, steerRow] : [line1, line2], width);
   }
 }
 
@@ -1034,7 +1042,12 @@ function main() {
         return items.filter((i) => i.value.startsWith(prefix));
       },
     },
-    { name: "steer", description: "中断当前轮次并优先发送这条指引（Alt+Enter）", argumentHint: "<text>" },
+    {
+      name: "steer",
+      description: "在下一次工具调用完成后送达引导（Alt+Enter），或用 --cancel 立即中断并优先发送",
+      argumentHint: "<text>",
+      additionalArgumentHints: ["--cancel <text>"],
+    },
     {
       name: "queue",
       description: "选择排队的请求，或按编号删除、编辑、置顶或中断当前轮次并优先发送",
@@ -1605,15 +1618,19 @@ function main() {
     tui.requestRender();
   }
 
-  // Alt+Enter / /steer: the text goes to the front of the queue and the running turn is interrupted for it.
-  // The text is sent as written: its newlines and indentation are kept.
-  function steer(rawText) {
-    const text = String(rawText || "");
+  // Send the guidance with its newlines and indentation intact.
+  function steer(text, cancel = false) {
     if (!text.trim()) {
-      addNotice(cCyan("[steer]"), "用法：/steer <text>，或在轮次运行中输入后按 Alt+Enter");
+      addNotice(cCyan("[steer]"), "/steer <text> 或 Alt+Enter 发送引导 · /steer --cancel <text> 立即中断");
       return;
     }
-    sendJson({ type: "steer", text });
+    sendJson(cancel ? { type: "steer", text, cancel: true } : { type: "steer", text });
+  }
+
+  function steerSlash(line) {
+    const text = steerArgument(line);
+    const flag = /^\s*--cancel(?:\r?\n|[ \t]|$)/.exec(text);
+    steer(flag ? text.slice(flag[0].length) : text, Boolean(flag));
   }
 
   function popQueued() {
@@ -1640,13 +1657,13 @@ function main() {
       return { consume: true };
     }
 
-    // Alt+Enter while a turn runs: interrupt it and send this text first (ahead of the editor's own Enter handling)
+    // Alt+Enter while a turn runs sends guidance ahead of the editor's own Enter handling.
     if (matchesKey(data, "alt+enter") && !activeOverlayHandle && state.busy && !editorIsEmpty()) {
       // the draft is sent as written (leading indentation, trailing spaces and newlines kept); trim only to test it
       const raw = editorFullText();
       // only a real command ("/compact", "/queue clear") is kept for Enter; a path such as /tmp/example is steered
       if (isRegisteredSlashCommand(raw.trim())) {
-        addNotice(cCyan("[steer]"), "斜杠命令请直接按 Enter 执行；Alt+Enter 只用于中断并发送普通指引");
+        addNotice(cCyan("[steer]"), "斜杠命令请直接按 Enter 执行。Alt+Enter 发送普通引导。");
         return { consume: true };
       }
       editor.setText("");
@@ -1663,7 +1680,7 @@ function main() {
       if (/^\s*\/steer(?:\s|$)/i.test(raw)) {
         editor.setText("");
         editor.addToHistory(raw.trim());
-        steer(steerArgument(raw));
+        steerSlash(raw);
         tui.requestRender();
         return { consume: true };
       }
@@ -1773,7 +1790,7 @@ function main() {
         return;
       }
       if (cmd === "/steer") {
-        steer(steerArgument(raw));  // as written: only "/steer" and its one separator are removed
+        steerSlash(raw);
         return;
       }
       if (cmd === "/resume" && !arg) {
@@ -1930,6 +1947,17 @@ function main() {
       if (Array.isArray(msg.items)) setQueuedItems(msg.items);
       else if (state.queuedPrompts <= 0) setQueuedItems([]);
       tui.requestRender();
+      return;
+    }
+
+    if (t === "steer_pending") {
+      addNotice(cYellow("[引导已排队]"), "将在下一次工具调用完成后送达。立即中断请用 /steer --cancel。");
+      return;
+    }
+
+    if (t === "steer_injected") {
+      const texts = Array.isArray(msg.texts) ? msg.texts : [];
+      addNotice(cBoldYellow("[引导已注入]"), texts.map(sanitizeTerminalText).join("\n\n"), cYellow);
       return;
     }
 

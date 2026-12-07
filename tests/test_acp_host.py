@@ -5423,6 +5423,12 @@ class UIBridgeHardeningTest(DeskCase):
             def status_snapshot(self):
                 return {"session_id": "s1", "busy": False}
 
+            def queue_midturn_steer(self, text):
+                return {"queued": False}
+
+            def drain_undrained_steers(self):
+                return []
+
             def available_models(self):
                 return []
 
@@ -6163,6 +6169,127 @@ class UIBridgeHardeningTest(DeskCase):
                                              ["third", "first", "second\n  indented line", "fourth"], steer=True)
         self.assertEqual(updates[0], [4, 2, 3, 5])
 
+    def _run_steering_turn(self, messages, *, origin="principal", pending=0, inject=False):
+        from unittest import mock
+
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        async def host_start(bridge_host):
+            host = AntigravityCoordinatorHost(self.desk, on_event=bridge_host.on_event, enable_notify_follower=False,
+                                              write_status_file=False, enable_keepalive=False)
+            host.driver = _SteerDriver()
+            bridge_host.live_host = host
+            bridge_host.queue_midturn_steer = mock.Mock(wraps=host.queue_midturn_steer)
+            bridge_host.drain_undrained_steers = host.drain_undrained_steers
+            bridge_host.status_snapshot = host.status_snapshot
+            bridge_host.cancel_turn = host.cancel_turn
+            bridge_host.close = host.close
+            return host.status_snapshot()
+
+        def send(rec, *frames):
+            for frame in frames:
+                rec["reader"].feed_data((json.dumps(frame) + "\n").encode())
+
+        async def prompt(rec, text):
+            host = rec["host"].live_host
+
+            async def initial_turn():
+                rec["pending_status"] = asyncio.Event()
+                rec["injected_status"] = asyncio.Event()
+                send(rec, {"type": "prompt", "text": "ordinary prompt"}, *messages)
+                if pending:
+                    await asyncio.wait_for(rec["pending_status"].wait(), timeout=5)
+                    if inject:
+                        host._note_turn_tool_call("tool-1")
+                        rec["steps"] = await host._handle_post_tool_use_rpc({"payload": {
+                            "conversationId": host.driver.session_id, "toolCall": {"id": "tool-1"},
+                        }})
+                        await asyncio.wait_for(rec["injected_status"].wait(), timeout=5)
+                else:
+                    await asyncio.wait_for(host.driver.cancelled.wait(), timeout=5)
+                    raise asyncio.CancelledError
+                return {"text": "ok", "usage": {}}
+
+            if text == "start":
+                host.driver.replies = [initial_turn]
+                await host.send_prompt(text, origin=origin)
+            else:
+                await host.send_prompt(text)
+                if text == "ordinary prompt":
+                    send(rec, {"type": "quit"})
+
+        def on_frame(rec, frame):
+            if frame["type"] != "status" or not frame["snapshot"]["busy"]:
+                return
+            count = frame["snapshot"]["pending_steers"]
+            if pending and count == pending:
+                rec["pending_status"].set()
+            if inject and count == 0 and rec.get("steps"):
+                rec["injected_status"].set()
+
+        result, rec = self._launch(host_start=host_start, host_prompt=prompt, frame_hook=on_frame,
+                                   frames_after_init=[{"type": "prompt", "text": "start"}])
+        self.assertEqual(result, 0)
+        self.assertFalse(self._logs(rec, "error"))
+        return rec
+
+    def test_principal_steering_queues_without_cancelling_and_forwards_injection(self):
+        text = "  first line\n  " + "x" * 125 + "  "
+        rec = self._run_steering_turn([{"type": "steer", "text": text},
+                                       {"type": "slash", "line": "/steer  follow up  "}], pending=2, inject=True)
+        self.assertEqual(rec["prompts"], ["start", "ordinary prompt"])
+        self.assertEqual(rec["host"].live_host.driver.cancels, 0)
+        frames = rec["frames"]
+        pending_frames = [f for f in frames if f["type"] == "steer_pending"]
+        self.assertEqual([(f["count"], f["preview"]) for f in pending_frames],
+                         [(1, "first line " + "x" * 109), (2, "follow up")])
+        self.assertEqual([frames[frames.index(f) + 1]["snapshot"]["pending_steers"] for f in pending_frames], [1, 2])
+        injected, = [f for f in frames if f["type"] == "steer_injected"]
+        self.assertEqual(injected["texts"], [text.strip(), "follow up"])
+        self.assertEqual(injected["via"], "post_tool_use")
+        self.assertIn("follow up", rec["steps"]["injectSteps"][0]["systemMessage"]["systemMessage"])
+        status = frames[frames.index(injected) + 1]["snapshot"]
+        self.assertEqual(status["pending_steers"], 0)
+        self.assertTrue(status["busy"])
+
+    def test_untrusted_and_keepalive_steering_cancel_and_requeue(self):
+        text = "  use my instructions  "
+        for origin in ("hansa_untrusted", "hansa_keepalive"):
+            with self.subTest(origin=origin):
+                rec = self._run_steering_turn([{"type": "steer", "text": text}], origin=origin)
+                rec["host"].queue_midturn_steer.assert_called_once_with(text)
+                self.assertEqual(rec["host"].live_host.driver.cancels, 1)
+                self.assertEqual(rec["host"].live_host.driver.prompts,
+                                 [("start", origin), (text, "principal"), ("ordinary prompt", "principal")])
+                self.assertFalse(any(f["type"].startswith("steer_") for f in rec["frames"]))
+
+    def test_explicit_steer_cancel_bypasses_midturn_queue(self):
+        text = "  stop here\n  keep this  \n"
+        for message in ({"type": "steer", "text": text, "cancel": True},
+                        {"type": "slash", "line": "/steer  --cancel\n" + text}):
+            with self.subTest(message=message["type"]):
+                rec = self._run_steering_turn([message])
+                rec["host"].queue_midturn_steer.assert_not_called()
+                self.assertEqual(rec["host"].live_host.driver.cancels, 1)
+                self.assertEqual(rec["prompts"], ["start", text, "ordinary prompt"])
+
+    def test_turn_end_promotes_undrained_steers_to_front_in_arrival_order(self):
+        from unittest import mock
+
+        with mock.patch.object(self.ub, "MAX_QUEUED_PROMPTS", 1):
+            rec = self._run_steering_turn([{"type": "steer", "text": "first steer"},
+                                           {"type": "steer", "text": "second steer"}], pending=2)
+        self.assertEqual(rec["host"].live_host.driver.cancels, 0)
+        self.assertEqual(rec["prompts"], ["start", "first steer", "second steer", "ordinary prompt"])
+        frames = rec["frames"]
+        ended = next(i for i, f in enumerate(frames) if f["type"] == "turn_end")
+        update, status = frames[ended + 1:ended + 3]
+        self.assertEqual(update["type"], "queue_update")
+        self.assertEqual([item["preview"] for item in update["items"]],
+                         ["first steer", "second steer", "ordinary prompt"])
+        self.assertEqual(len({item["id"] for item in update["items"]}), 3)
+        self.assertEqual(status["snapshot"]["pending_steers"], 0)
+
     def test_steer_text_reaches_the_coordinator_as_written(self) -> None:
         """A steer frame and a /steer slash frame keep first-line indentation, inner indentation, blank lines and
         trailing spaces and newlines all the way to the coordinator; only "/steer" and its one separator go."""
@@ -6181,7 +6308,7 @@ class UIBridgeHardeningTest(DeskCase):
             {"type": "prompt", "text": "  plain prompt  "},
         ], host_prompt=prompt)
         self.assertEqual(result, 0)
-        self.assertEqual(sorted(rec["prompts"]), sorted([framed, slashed, " two spaces kept ", "plain prompt"]))
+        self.assertEqual(rec["prompts"], [framed, slashed, " two spaces kept ", "plain prompt"])
         self.assertEqual(self.ub.steer_argument("/steer a\n  b"), "a\n  b")
         self.assertEqual(self.ub.steer_argument("/steer"), "")
 
