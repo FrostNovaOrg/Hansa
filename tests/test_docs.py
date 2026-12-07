@@ -296,6 +296,21 @@ class DocsTest(unittest.TestCase):
             with self.subTest(term=term):
                 self.assertIn(term, guide)
 
+    def test_coordinator_guide_covers_live_web_settings_and_resume(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        sync = guide.split("### Live web settings sync", 1)[1].split("\n### ", 1)[0]
+        for term in ("same provider", "when idle", "next turn", "`/model`", "`/effort`", "changes again",
+                     "Switching providers", "clearing effort", "next coordinator start", "`workers_may_not_read`",
+                     "immediately", "flush its approval caches", "`desk_name`", "TUI header", "`coordinator_compact`",
+                     "re-evaluate the idle timer"):
+            with self.subTest(term=term):
+                self.assertIn(term, sync)
+        resume = guide.split("### Resume at startup", 1)[1].split("\n### ", 1)[0]
+        for term in ("`hansa up`", "`--resume`", "`--continue`", "`settings.json`", "`--model`", "`--effort`",
+                     "override", "`/resume`", "target session's own model and effort", "logs a notice"):
+            with self.subTest(term=term):
+                self.assertIn(term, resume)
+
     def test_coordinator_guide_scopes_steer_and_queue_to_pi_tui_and_states_tab_expansion(self):
         guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
         lines = {line.split(" — ", 1)[0]: line for line in guide.splitlines() if line.startswith("- `/")}

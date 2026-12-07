@@ -404,6 +404,34 @@ def _quoted(words: list) -> str:
     return _escaped(shlex.join(words))
 
 
+def _antigravity_live(desk: Desk, session: dict) -> dict:
+    """The live model and effort from a snapshot belonging to the running coordinator."""
+    pid, start = session.get("pid"), session.get("start")
+    live = {"running": False, "live_model": None, "live_effort": None}
+    if type(pid) is not int or pid <= 0:
+        return live
+    try:
+        live["running"] = up.still_runs({"session": session}) is not None
+    except (OSError, ValueError, OverflowError):
+        return live
+    if not live["running"]:
+        return live
+    for name in ("antigravity-status.json", up.COORDINATOR_STATUS):
+        snapshot = _read(desk.state_dir / name)
+        if not isinstance(snapshot, dict) or type(snapshot.get("pid")) is not int or snapshot["pid"] != pid:
+            continue
+        snapshot_start = snapshot.get("pid_start") or snapshot.get("start")
+        if start and snapshot_start and snapshot_start != start:
+            continue
+        model, effort = snapshot.get("model"), snapshot.get("effort")
+        if not isinstance(effort, str):
+            effort = snapshot.get("thought_level")
+        live.update(live_model=model if isinstance(model, str) else None,
+                    live_effort=effort if isinstance(effort, str) else None)
+        break
+    return live
+
+
 def status(desk: Desk) -> dict | None:
     """The coordinator's session as hansa status and the page show it: when it started; whether hansa loaded the mod
     at that start (loaded), and why not; the --autocompact options of its command line, quoted ('' when none); its
@@ -438,6 +466,7 @@ def status(desk: Desk) -> dict | None:
         ctx = coord_antigravity.load_policy(desk).get("context")
         ctx = ctx if isinstance(ctx, dict) else {}
         clear_rec = r if "clear_daily" in r else {"clear_daily": rec.get("clear_daily") or "", "root": False}
+        session = rec.get("session") if rec.get("coordinator_kind") == "antigravity" else None
         return {
             "kind": "antigravity",
             "started": started,
@@ -447,6 +476,7 @@ def status(desk: Desk) -> dict | None:
             "clear": _clear(desk, clear_rec, start, True),
             "context": _antigravity_compaction(ctx),
             **{k: _started(k, r.get(k)) if k in r else None for k in (*STARTED_WITH, *PAGE_AT_START)},
+            **_antigravity_live(desk, session if isinstance(session, dict) else who),
         }
     loaded = r.get("loaded") if isinstance(r.get("loaded"), bool) else None
     why = r.get("why") if loaded is False and isinstance(r.get("why"), str) else ""
@@ -482,10 +512,15 @@ def _clear(desk: Desk, r: dict, start: float, loaded) -> dict:
 
 
 def status_line(st: dict) -> str:
-    """The line on the coordinator's session, in hansa status and on the page: what hansa did at its start, and
-    nothing else."""
+    """The line on the coordinator's start and any live Antigravity model and effort."""
     if st.get("kind") == "antigravity":
-        return (f"Antigravity ACP coordinator started {st['started']}: "
+        details = []
+        if model := st.get("live_model"):
+            details.append(_escaped(model))
+        if effort := st.get("live_effort"):
+            details.append(f"effort {_escaped(effort)}")
+        current = f" ({', '.join(details)})" if details else ""
+        return (f"Antigravity ACP coordinator started {st['started']}{current}: "
                 "ACP host manages inbox, auto-approval, helpers and compaction.")
     if st.get("kind") == "notify" and st.get("mod"):
         # hansa up started it through its launcher, with the mod's line and idle compaction, and, from a launcher
@@ -673,12 +708,14 @@ def reach(s: dict, st: dict | None) -> dict:
     the page's values: an older launcher, or the page then held a coordinator model or effort hansa does not accept;
     the mod sends nothing until hansa up starts it again with values hansa accepts), 'recorded' (a session recorded
     with hansa notify on that hansa up's launcher did not start with the mod: the page's coordinator model, provider,
-    effort and working threshold do not reach it while it runs), 'antigravity' (ACP, where changes on the page take
-    effect at the next start) or 'none' (no start recorded). For 'mod' and 'launched', model and effort: 'turn' (the mod
+    effort and working threshold do not reach it while it runs), 'antigravity' (ACP) or 'none' (no start recorded).
+    For 'mod' and 'launched', model and effort: 'turn' (the mod
     sends the page's from the session's next turn), 'same' (the page holds what it held at the start: the mod sends
     nothing, so the session is on what it started with) or 'start' (a provider on another endpoint or login, a cleared
-    effort, or a value the mod would not send: it waits for the next start). For 'antigravity', both are 'start';
-    otherwise both are None. provider, model (its provider's when the page left it
+    effort, or a value the mod would not send: it waits for the next start). For 'antigravity', 'turn' also covers
+    applying while idle, 'same' compares with live values when available, and 'start' covers a provider switch,
+    a cleared effort, an invalid value, or no running coordinator. Other sessions get None for both fields.
+    provider, model (its provider's when the page left it
     blank) and effort: the page's now; at_start: what the page held at the start, started: what the session started
     with, each {provider, model, effort} or None."""
     page = page_coordinator(s)
@@ -691,9 +728,28 @@ def reach(s: dict, st: dict | None) -> dict:
     whole = bool(at["provider"]) and bool(at["model"]) and at["effort"] is not None
     started = {k: st.get(k) for k in STARTED_WITH}
     if st.get("kind") == "antigravity":
-        return {**out, "session": "antigravity", "model": "start", "effort": "start",
-                "at_start": at if whole else None,
-                "started": started if all(isinstance(v, str) for v in started.values()) else None}
+        from .coord_antigravity import map_effort
+
+        running = bool(st.get("started") and st.get("running", True))
+        out.update(session="antigravity", model="start", effort="start", running=running,
+                   at_start=at if whole else None,
+                   started=started if all(isinstance(v, str) for v in started.values()) else None)
+        if not running or not started["provider"]:
+            return out
+        if provider != started["provider"]:
+            out["model_why"] = "provider"
+            return out
+        if model_name_ok(model):
+            current_model = st.get("live_model") or at["model"] or started["model"]
+            out["model"] = "same" if model == current_model else "turn"
+        else:
+            out["model_why"] = "value"
+        if effort in EFFORTS[1:]:
+            current_effort = st.get("live_effort")
+            if current_effort is None:
+                current_effort = at["effort"] if at["effort"] is not None else started["effort"]
+            out["effort"] = "same" if map_effort(effort) == map_effort(current_effort or "") else "turn"
+        return out
     if st.get("kind") == "notify":
         # hansa up's launcher started it with the mod and handed over what the page held then: as hansa coordinator's
         if not st.get("mod"):
@@ -736,8 +792,9 @@ def page_line(s: dict, st: dict | None) -> str:
     """hansa status's and hansa explain's line on when the page's coordinator model and effort reach the coordinator's
     session (reach), and whether they differ from what the page held at its start; never what the mod sent."""
     if st and st.get("kind") == "antigravity":
-        return ("Antigravity coordinator model and effort: switch live in the TUI with /model and /effort, "
-                "or change them on the page for the next start.")
+        return ("Antigravity coordinator model and effort changes on the same provider apply when idle or from "
+                "the next turn. Use /model and /effort in the TUI to switch immediately. Switching providers or "
+                "clearing effort applies at the next start.")
     r = reach(s, st)
     if r["session"] == "none":
         return ("the page's coordinator model, provider and effort: no start of the coordinator's session is "
