@@ -1845,7 +1845,8 @@ class ACPHostHardeningTest(DeskCase):
 
         asyncio.run(run())
         srv = host.rpc_server
-        self.assertEqual(set(srv._handlers), {"pre_tool_use", "helper_call"})
+        # post_tool_use (g13 steering) only drains guidance the principal queued in-process; it needs no token
+        self.assertEqual(set(srv._handlers), {"pre_tool_use", "post_tool_use", "helper_call"})
         self.assertEqual(srv._tokens, {"helper_call": host._helper_rpc_token})
         self.assertGreaterEqual(len(host._helper_rpc_token), 32)
         # the token is only in helper_mcp's own environment, never in what agents (and their shells) inherit
@@ -7173,6 +7174,512 @@ class BackgroundHelperTest(DeskCase):
             self.assertEqual(list(self.host._bg_helper_results), [])
 
         asyncio.run(run())
+
+
+class _SteerDriver(_HostDriver):
+    """_HostDriver plus the session-reset calls the host makes on /clear and respawn."""
+
+    def __init__(self, replies=None, session_id: str = "coord-1") -> None:
+        super().__init__(replies)
+        self.session_id = session_id
+        self.closed_sessions = 0
+        self.closed = 0
+
+    async def close_session(self):
+        self.closed_sessions += 1
+
+    async def start(self):
+        return None
+
+    async def close(self, **_kw):
+        self.closed += 1
+
+
+class MidTurnSteeringTest(DeskCase):
+    """g13 Part 1: principal mid-turn steering through PostToolUse injectSteps (gates, schema, cleanup, shim)."""
+
+    def _host(self, driver=None):
+        from unittest import mock
+
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        events: list = []
+        host = AntigravityCoordinatorHost(self.desk, on_event=events.append, enable_notify_follower=False,
+                                          write_status_file=False, enable_keepalive=False)
+        host.driver = driver if driver is not None else _SteerDriver()
+        host.auto_approve = mock.MagicMock()
+        host.auto_approve.evaluate_pre_tool_use = mock.AsyncMock(
+            return_value={"decision": "auto_approve", "reason": "ok"})
+        return host, events
+
+    @staticmethod
+    def _pre(host, tool_call_id="tc-1", session="coord-1"):
+        tc = {"name": "view_file", "args": {"AbsolutePath": "/tmp/x"}}
+        if tool_call_id:
+            tc["id"] = tool_call_id
+        return host._handle_pre_tool_use_rpc({"payload": {"conversationId": session, "toolCall": tc}})
+
+    @staticmethod
+    def _post(host, tool_call_id="tc-1", session="coord-1"):
+        payload: dict = {"toolCall": {"name": "view_file", "args": {}}}
+        if session is not None:
+            payload["conversationId"] = session
+        if tool_call_id:
+            payload["toolCall"]["id"] = tool_call_id
+        return host._handle_post_tool_use_rpc({"event": "post_tool_use", "payload": payload, "meta": {}})
+
+    @staticmethod
+    def _expected(*texts):
+        from hansa.acp_host.runtime import STEER_PREAMBLE
+
+        return {"injectSteps": [{"systemMessage": {"systemMessage": STEER_PREAMBLE + "\n" + "\n\n".join(texts)}}]}
+
+    def _turn(self, host, scenario, origin="principal"):
+        """Run one turn whose prompt body is scenario() (awaited inside the in-flight prompt)."""
+        host.driver.replies = [scenario]
+        return host.send_prompt("do the task", origin=origin)
+
+    # ------------------------------------------------------------------ queueing
+
+    def test_queue_refused_without_a_running_principal_turn(self) -> None:
+        host, _ = self._host()
+        res = host.queue_midturn_steer("go left")
+        self.assertFalse(res["queued"])
+        self.assertIn("idle", res["reason"])
+        self.assertFalse(host.queue_midturn_steer("   ")["queued"])
+        host.driver = None
+        self.assertIn("not running", host.queue_midturn_steer("go left")["reason"])
+        self.assertEqual(host.pending_steers(), [])
+
+    def test_queue_refused_during_untrusted_keepalive_and_system_turns(self) -> None:
+        host, _ = self._host()
+        seen: dict = {}
+
+        async def run() -> None:
+            for origin in ("hansa_untrusted", "hansa_keepalive", "system"):
+                async def scenario(origin=origin):
+                    seen[origin] = host.queue_midturn_steer("take over")
+                    return {"text": "ok", "usage": {}}
+
+                await self._turn(host, scenario, origin=origin)
+
+        asyncio.run(run())
+        for origin, res in seen.items():
+            self.assertFalse(res["queued"], origin)
+            self.assertIn("not a principal turn", res["reason"], origin)
+            self.assertIn(origin, res["reason"])
+        self.assertEqual(host.pending_steers(), [])
+
+    def test_queue_is_bounded_and_rejects_oversized_text(self) -> None:
+        from hansa.acp_host.runtime import MAX_PENDING_STEERS, MAX_STEER_CHARS
+
+        host, _ = self._host()
+        results: list = []
+
+        async def scenario():
+            for i in range(MAX_PENDING_STEERS + 1):
+                results.append(host.queue_midturn_steer(f"s{i}"))
+            results.append(host.queue_midturn_steer("x" * (MAX_STEER_CHARS + 1)))
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(results[0], {"queued": True, "mode": "midturn", "pending": 1})
+        self.assertTrue(all(r["queued"] for r in results[:MAX_PENDING_STEERS]))
+        self.assertFalse(results[MAX_PENDING_STEERS]["queued"])
+        self.assertIn("full", results[MAX_PENDING_STEERS]["reason"])
+        self.assertIn("longer", results[-1]["reason"])
+        self.assertEqual(len(host.pending_steers()), MAX_PENDING_STEERS)
+
+    # ------------------------------------------------------------------ injection
+
+    def test_post_tool_use_injects_exact_schema_records_principal_request_and_emits(self) -> None:
+        host, events = self._host()
+        out: dict = {}
+
+        async def scenario():
+            out["queued"] = host.queue_midturn_steer("  use plan B  ")
+            out["queued2"] = host.queue_midturn_steer("and keep tests green")
+            out["status_before"] = host.status_snapshot()["pending_steers"]
+            out["pre"] = await self._pre(host, "tc-1")
+            out["post"] = await self._post(host, "tc-1")
+            out["status_after"] = host.status_snapshot()["pending_steers"]
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(out["queued"], {"queued": True, "mode": "midturn", "pending": 1})
+        self.assertEqual(out["queued2"]["pending"], 2)
+        self.assertEqual(out["pre"]["decision"], "auto_approve")
+        self.assertEqual(out["post"], self._expected("use plan B", "and keep tests green"))
+        self.assertEqual(set(out["post"]), {"injectSteps"})  # no extra metadata fields
+        msg = out["post"]["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertTrue(msg.startswith("[Principal mid-turn guidance"))
+        self.assertEqual((out["status_before"], out["status_after"]), (2, 0))
+        self.assertEqual(host.driver.transcript.principal_requests[-2:], ["use plan B", "and keep tests green"])
+        injected = [e for e in events if e.get("type") == "steer_injected"]
+        self.assertEqual(injected, [{"type": "steer_injected", "texts": ["use plan B", "and keep tests green"],
+                                     "via": "post_tool_use", "count": 2}])
+        self.assertEqual(host.pending_steers(), [])
+        end = [e for e in events if e.get("type") == "turn_end"][-1]
+        self.assertNotIn("undrained_steers", end)
+
+    def test_post_tool_use_without_pending_steers_returns_empty(self) -> None:
+        host, _ = self._host()
+        out: dict = {}
+
+        async def scenario():
+            await self._pre(host, "tc-1")
+            out["post"] = await self._post(host, "tc-1")
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(out["post"], {})
+
+    def test_tool_call_id_replay_and_unknown_ids_never_inject(self) -> None:
+        host, _ = self._host()
+        out: dict = {}
+
+        async def scenario():
+            host.queue_midturn_steer("first")
+            await self._pre(host, "tc-1")
+            out["first"] = await self._post(host, "tc-1")
+            host.queue_midturn_steer("second")
+            out["replay"] = await self._post(host, "tc-1")
+            out["unknown"] = await self._post(host, "tc-never-started")
+            out["still_pending"] = host.pending_steers()
+            await self._pre(host, "tc-2")
+            out["second"] = await self._post(host, "tc-2")
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(out["first"], self._expected("first"))
+        self.assertEqual(out["replay"], {})
+        self.assertEqual(out["unknown"], {})
+        self.assertEqual(out["still_pending"], ["second"])
+        self.assertEqual(out["second"], self._expected("second"))
+
+    def test_foreign_helper_or_missing_session_is_rejected(self) -> None:
+        host, _ = self._host()
+        out: dict = {}
+
+        async def scenario():
+            host.queue_midturn_steer("only for the coordinator")
+            await self._pre(host, "tc-1")
+            out["helper"] = await self._post(host, "tc-1", session="helper-sess-9")
+            out["missing"] = await self._post(host, "tc-1", session=None)
+            out["empty"] = await self._post(host, "tc-1", session="")
+            out["pending"] = host.pending_steers()
+            out["own"] = await self._post(host, "tc-1")
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual((out["helper"], out["missing"], out["empty"]), ({}, {}, {}))
+        self.assertEqual(out["pending"], ["only for the coordinator"])
+        self.assertEqual(out["own"], self._expected("only for the coordinator"))
+
+    def test_helper_pre_tool_use_never_grants_a_coordinator_allowance(self) -> None:
+        host, _ = self._host()
+        out: dict = {}
+
+        async def scenario():
+            host.queue_midturn_steer("guidance")
+            await self._pre(host, "tc-h", session="helper-sess-9")  # placed as a restricted role, not coordinator
+            out["ids"] = set(host._turn_tool_call_ids)
+            out["post"] = await self._post(host, "tc-h")
+            out["anon"] = await self._post(host, "")
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(out["ids"], set())
+        self.assertEqual((out["post"], out["anon"]), ({}, {}))
+
+    def test_id_less_post_tool_use_spends_the_turn_budget_once_per_call(self) -> None:
+        host, _ = self._host()
+        out: dict = {}
+
+        async def scenario():
+            host.queue_midturn_steer("one")
+            out["no_budget"] = await self._post(host, "")
+            await host._handle_driver_event({"type": "tool_call", "role": "coordinator", "session_id": "coord-1",
+                                             "tool_call_id": "", "name": "run_command"})
+            # a helper's or a foreign session's tool_call event adds no allowance
+            await host._handle_driver_event({"type": "tool_call", "role": "helper:scout", "session_id": "coord-1",
+                                             "tool_call_id": ""})
+            await host._handle_driver_event({"type": "tool_call", "role": "coordinator", "session_id": "other",
+                                             "tool_call_id": ""})
+            out["budget"] = host._turn_tool_call_budget
+            out["first"] = await self._post(host, "")
+            host.queue_midturn_steer("two")
+            out["second"] = await self._post(host, "")
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(out["no_budget"], {})
+        self.assertEqual(out["budget"], 1)
+        self.assertEqual(out["first"], self._expected("one"))
+        self.assertEqual(out["second"], {})
+        self.assertEqual(host._turn_tool_call_budget, 0)  # cleared at turn end
+        self.assertEqual(host._turn_tool_call_ids, set())
+
+    def test_post_tool_use_refused_outside_a_principal_turn(self) -> None:
+        from hansa.acp_host.runtime import PendingSteer
+
+        host, _ = self._host()
+        host._pending_steers.append(PendingSteer("stale", "coord-1"))
+        out: dict = {}
+
+        async def scenario():
+            await host._handle_driver_event({"type": "tool_call", "role": "coordinator", "session_id": "coord-1",
+                                             "tool_call_id": "tc-u"})
+            out["post"] = await self._post(host, "tc-u")
+            return {"text": "ok", "usage": {}}
+
+        async def run() -> None:
+            out["idle"] = await self._post(host, "tc-u")
+            await self._turn(host, scenario, origin="hansa_untrusted")
+
+        asyncio.run(run())
+        self.assertEqual((out["idle"], out["post"]), ({}, {}))
+        self.assertEqual(host.pending_steers(), ["stale"])
+        self.assertEqual(host.driver.transcript.principal_requests, [])
+
+    def test_steers_queued_for_another_session_are_dropped_not_injected(self) -> None:
+        from hansa.acp_host.runtime import PendingSteer
+
+        host, _ = self._host()
+        out: dict = {}
+
+        async def scenario():
+            host._pending_steers.append(PendingSteer("old session", "coord-0"))
+            await self._pre(host, "tc-1")
+            out["post"] = await self._post(host, "tc-1")
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(out["post"], {})
+        self.assertEqual(host.pending_steers(), [])
+
+    def test_post_tool_use_handler_fails_open_on_malformed_requests(self) -> None:
+        host, _ = self._host()
+        out: list = []
+
+        async def scenario():
+            host.queue_midturn_steer("x")
+            for req in (None, [], {"payload": None}, {"payload": []}, {"payload": {"conversationId": 7}},
+                        {"payload": {"conversationId": "coord-1", "toolCall": {"id": 5}}}):
+                out.append(await host._handle_post_tool_use_rpc(req))
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(out, [{}] * 6)
+
+    def test_post_tool_use_is_served_on_the_hook_socket_without_a_token(self) -> None:
+        # start()'s registration itself: test_f02_runtime_registers_only_hook_and_token_gated_helper_call
+        host, _ = self._host()
+
+        async def run() -> dict:
+            srv = hook_rpc.HookRPCServer(self.tmp / "unused.sock")  # never started: no socket
+            srv.register("post_tool_use", host._handle_post_tool_use_rpc)
+            return await _rpc_call(srv, {"event": "post_tool_use", "payload": {"conversationId": "coord-1"}})
+
+        self.assertEqual(asyncio.run(run()), {})  # idle: nothing to inject, never an error
+
+    # ------------------------------------------------------------------ fallback and cleanup
+
+    def test_tool_less_turn_leaves_steers_for_drain_at_turn_end(self) -> None:
+        from hansa.acp_host.runtime import PendingSteer
+
+        host, events = self._host()
+        drained: list = []
+
+        def on_event(ev):
+            events.append(ev)
+            if ev.get("type") == "turn_end" and ev.get("undrained_steers"):
+                drained.extend(host.drain_undrained_steers())
+
+        host._on_event = on_event
+
+        async def scenario():
+            host.queue_midturn_steer("answer in French")
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        end = [e for e in events if e.get("type") == "turn_end"][-1]
+        self.assertEqual(end["undrained_steers"], 1)
+        self.assertEqual(drained, ["answer in French"])
+        self.assertEqual(host.pending_steers(), [])
+        self.assertEqual(host.drain_undrained_steers(), [])
+        # a leftover for another session is never handed back as this session's
+        host._pending_steers.append(PendingSteer("foreign", "coord-0"))
+        self.assertEqual(host.drain_undrained_steers(), [])
+        self.assertEqual(host.pending_steers(), [])
+
+    def test_session_resets_clear_pending_steers(self) -> None:
+        from unittest import mock
+
+        from hansa.acp_host.runtime import PendingSteer
+
+        host, events = self._host()
+
+        def arm():
+            host._pending_steers.append(PendingSteer("keep going", host.driver.session_id))
+            host._turn_tool_call_ids.add("tc-1")
+            host._turn_tool_call_budget = 3
+
+        async def run() -> None:
+            host._open_coordinator_session = mock.AsyncMock()
+            host._hansa_status_snippet = mock.AsyncMock(return_value="")
+            arm()
+            await host._clear_session_unlocked(skip_memory_flush=True)
+            self.assertEqual(host.pending_steers(), [])
+            self.assertEqual((host._turn_tool_call_ids, host._turn_tool_call_budget), (set(), 0))
+            self.assertEqual(host.driver.closed_sessions, 1)
+            await asyncio.sleep(0)  # the steer_dropped notice goes out in the background
+
+            arm()
+            replacement = _SteerDriver(session_id="coord-2")
+            host._create_coordinator_driver = lambda: replacement
+            await host._respawn_coordinator_driver()
+            self.assertIs(host.driver, replacement)
+            self.assertEqual(host.pending_steers(), [])
+            await asyncio.sleep(0)
+
+            arm()
+            await host.close()
+            self.assertEqual(host.pending_steers(), [])
+            self.assertEqual(host.status_snapshot()["pending_steers"], 0)
+            await asyncio.sleep(0)
+
+        asyncio.run(run())
+        dropped = [e for e in events if e.get("type") == "steer_dropped"]
+        self.assertEqual([d["reason"] for d in dropped], ["session cleared", "coordinator respawned"])
+        self.assertTrue(all(d["texts"] == ["keep going"] and d["count"] == 1 for d in dropped))
+
+    def test_switch_session_clears_pending_steers(self) -> None:
+        from unittest import mock
+
+        from hansa.acp_host.runtime import PendingSteer
+
+        host, _ = self._host()
+        host._pending_steers.append(PendingSteer("stale", "coord-1"))
+        host._resolve_switch_target = mock.AsyncMock(return_value=("coord-9", "", []))
+        host._flush_memory_if_warranted = mock.AsyncMock(return_value=False)
+        seen: dict = {}
+
+        async def resume(sid, **_kw):
+            seen["pending_at_resume"] = host.pending_steers()
+            raise RuntimeError("not resumable here")
+
+        host._resume_driver_session = resume
+        host._restore_after_failed_switch = mock.AsyncMock(return_value=(True, "restored"))
+        res = asyncio.run(host.switch_session("coord-9"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(seen["pending_at_resume"], [])
+        self.assertEqual(host.pending_steers(), [])
+
+    # ------------------------------------------------------------------ PostToolUse shim
+
+    def test_post_tool_use_shim_fails_open_and_forwards_only_inject_steps(self) -> None:
+        from unittest import mock
+
+        payload = {"conversationId": "coord-1", "toolCall": {"id": "tc-1", "name": "view_file"}}
+        env = {"HANSA_HOOK_RPC_SOCKET": "/fake/hansa.sock", "HANSA_ROLE": "coordinator"}
+        good = {"injectSteps": [{"systemMessage": {"systemMessage": "steer"}}]}
+
+        def never(*_a, **_k):
+            raise AssertionError("no RPC expected")
+
+        with mock.patch.object(hook_shim, "_roundtrip", never):
+            self.assertEqual(hook_shim.handle_post_tool_use(payload, env={**env, "HANSA_CLASSIFIER_BYPASS": "1"}), {})
+            self.assertEqual(hook_shim.handle_post_tool_use(payload, env={}), {})
+            self.assertEqual(hook_shim.handle_post_tool_use(payload, env={"HANSA_HOOK_RPC_SOCKET": "  "}), {})
+
+        replies = [
+            ("connect refused", ConnectionRefusedError(61, "refused")),
+            ("timeout", socket.timeout("timed out")),
+            ("missing socket", FileNotFoundError(2, "no such file")),
+            ("empty", ""),
+            ("not json", "<html>"),
+            ("list", "[1]"),
+            ("error", json.dumps({"error": "boom", **good})),
+            ("no steps", "{}"),
+            ("steps not list", json.dumps({"injectSteps": {"systemMessage": {"systemMessage": "x"}}})),
+            ("empty steps", json.dumps({"injectSteps": []})),
+            ("flat message", json.dumps({"injectSteps": [{"systemMessage": "x"}]})),
+            ("non-str message", json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": 3}}]})),
+            ("blank message", json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "  "}}]})),
+            ("one bad step", json.dumps({"injectSteps": [good["injectSteps"][0], "x"]})),
+            ("decision reply", json.dumps({"decision": "deny", "reason": "x"})),
+        ]
+        for label, reply in replies:
+            def fake(_path, _req, *, timeout_sec, reply=reply):
+                if isinstance(reply, BaseException):
+                    raise reply
+                return reply
+
+            with mock.patch.object(hook_shim, "_roundtrip", fake):
+                self.assertEqual(hook_shim.handle_post_tool_use(payload, env=env), {}, label)
+
+        sent: list = []
+        extra = {"injectSteps": [{"systemMessage": {"systemMessage": "steer", "extra": 1}, "other": 2}],
+                 "decision": "deny", "meta": {"x": 1}}
+
+        def capture(path, req, *, timeout_sec):
+            sent.append((path, req, timeout_sec))
+            return json.dumps(extra)
+
+        with mock.patch.object(hook_shim, "_roundtrip", capture):
+            self.assertEqual(hook_shim.handle_post_tool_use(payload, env=env), good)
+        path, req, timeout_sec = sent[0]
+        self.assertEqual(path, "/fake/hansa.sock")
+        self.assertEqual(req["event"], "post_tool_use")
+        self.assertEqual(req["payload"], payload)
+        self.assertEqual(set(req["meta"]), {"role", "helper_run_id", "desk", "pid"})
+        self.assertEqual(req["meta"]["role"], "coordinator")
+        self.assertEqual(timeout_sec, hook_shim.POST_TOOL_USE_TIMEOUT_SEC)
+        self.assertLessEqual(hook_shim.POST_TOOL_USE_TIMEOUT_SEC, 5.0)
+
+    def test_post_tool_use_shim_cli_prints_empty_object_without_socket(self) -> None:
+        import subprocess
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HANSA_HOOK_RPC")}
+        script = REPO_ROOT / "hansa" / "acp_host" / "hook_shim.py"
+        for stdin in ('{"conversationId": "c", "toolCall": {"id": "t"}}', "not json", ""):
+            proc = subprocess.run([sys.executable, str(script), "post-tool-use"], input=stdin, text=True,
+                                  capture_output=True, env=env, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), {})
+        proc = subprocess.run([sys.executable, str(script), "post-tool-use"], input="{}", text=True,
+                              capture_output=True, env={**env, "HANSA_HOOK_RPC_SOCKET": str(self.tmp / "none.sock")},
+                              timeout=30)
+        self.assertEqual((proc.returncode, json.loads(proc.stdout)), (0, {}))
+
+    def test_post_tool_use_shim_roundtrip_through_the_host_handler(self) -> None:
+        skip_unless_unix_sockets(self)
+        host, _ = self._host()
+
+        async def run() -> dict:
+            srv = hook_rpc.HookRPCServer(self.tmp / "steer.sock")
+            srv.register("pre_tool_use", host._handle_pre_tool_use_rpc)
+            srv.register("post_tool_use", host._handle_post_tool_use_rpc)
+            await srv.start()
+            out: dict = {}
+            env = {"HANSA_HOOK_RPC_SOCKET": str(self.tmp / "steer.sock")}
+            payload = {"conversationId": "coord-1", "toolCall": {"id": "tc-1", "name": "view_file", "args": {}}}
+
+            async def scenario():
+                loop = asyncio.get_running_loop()
+                host.queue_midturn_steer("over the socket")
+                await loop.run_in_executor(None, lambda: hook_shim.handle_pre_tool_use(payload, env=env))
+                out["post"] = await loop.run_in_executor(None, lambda: hook_shim.handle_post_tool_use(payload, env=env))
+                return {"text": "ok", "usage": {}}
+
+            try:
+                await self._turn(host, scenario)
+            finally:
+                await srv.close()
+            return out
+
+        self.assertEqual(asyncio.run(run())["post"], self._expected("over the socket"))
 
 
 if __name__ == "__main__":

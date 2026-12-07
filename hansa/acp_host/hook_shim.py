@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ultra-thin stdlib-only Antigravity PreToolUse hook shim (<15ms).
+"""Ultra-thin stdlib-only Antigravity PreToolUse / PostToolUse hook shim (<15ms).
 
 Executed by `agy acp` from `<desk>/.agents/hooks.json` on every tool call.
 Forwards the tool call payload over the local 0600 Unix domain socket RPC to the
@@ -17,6 +17,13 @@ Security invariants:
   token, and principal-only controls are not reachable over this socket at all.
 - The socket timeout (RPC_TIMEOUT_SEC, 25s) stays strictly above the Auto-Approval service's
   total per-call deadline (`timeout_ms`, 15s by default), so the service always answers first.
+
+PostToolUse (`post-tool-use`, mid-turn principal steering):
+- Fail-open and never blocking: a classifier session, a missing socket, a connect/timeout/JSON/RPC error,
+  or any reply that is not a well-formed `injectSteps` list returns `{}` (no injection; the tool result is
+  untouched). The RPC uses a short deadline (POST_TOOL_USE_TIMEOUT_SEC) so a slow host never stalls a turn.
+- Only `{"injectSteps": [{"systemMessage": {"systemMessage": str}}, ...]}` is ever forwarded, rebuilt
+  field by field; any other key in the host reply is dropped.
 """
 from __future__ import annotations
 
@@ -29,6 +36,8 @@ from typing import Any
 
 RPC_TIMEOUT_SEC = 25.0
 VALID_DECISIONS = ("auto_approve", "deny")
+# PostToolUse steering RPC: total deadline (the hooks.json entry's own timeout is 5s too); fail-open on expiry
+POST_TOOL_USE_TIMEOUT_SEC = 5.0
 
 
 def _fail_safe(reason: str) -> dict[str, Any]:
@@ -50,7 +59,8 @@ def _rpc_timeout(env: dict[str, str] | None = None) -> float:
     return RPC_TIMEOUT_SEC
 
 
-def _call_rpc(sock_path: str, request: dict[str, Any], *, timeout_sec: float = RPC_TIMEOUT_SEC) -> dict[str, Any]:
+def _roundtrip(sock_path: str, request: dict[str, Any], *, timeout_sec: float) -> str:
+    """Send one JSON line over the Unix socket and return the stripped reply text (raises on any socket error)."""
     raw = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout_sec)
@@ -63,7 +73,11 @@ def _call_rpc(sock_path: str, request: dict[str, Any], *, timeout_sec: float = R
             if not buf:
                 break
             chunks.append(buf)
-    text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+
+def _call_rpc(sock_path: str, request: dict[str, Any], *, timeout_sec: float = RPC_TIMEOUT_SEC) -> dict[str, Any]:
+    text = _roundtrip(sock_path, request, timeout_sec=timeout_sec)
     if not text:
         return _fail_safe("Hansa policy RPC returned an empty response.")
     data = json.loads(text)
@@ -74,6 +88,17 @@ def _call_rpc(sock_path: str, request: dict[str, Any], *, timeout_sec: float = R
     if data.get("decision") not in VALID_DECISIONS:
         return _fail_safe("Hansa policy RPC returned an invalid decision object.")
     return {"decision": data["decision"], "reason": str(data.get("reason") or "")}
+
+
+def _meta(e: Any) -> dict[str, Any]:
+    return {
+        # advisory only: the host resolves the role from the session id it knows, and never grants
+        # "coordinator" to a call it cannot place (claimed roles are never trusted)
+        "role": (e.get("HANSA_HELPER_ROLE") or e.get("HANSA_ROLE") or "unknown").strip().lower(),
+        "helper_run_id": (e.get("HANSA_HELPER_RUN_ID") or "").strip(),
+        "desk": (e.get("HANSA_DESK") or "").strip(),
+        "pid": os.getpid(),
+    }
 
 
 def handle_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -87,22 +112,46 @@ def handle_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = No
     sock_path = (e.get("HANSA_HOOK_RPC_SOCKET") or "").strip()
     if not sock_path:
         return _fail_safe("HANSA_HOOK_RPC_SOCKET is not set, so the Hansa policy engine cannot be reached.")
-    req = {
-        "event": "pre_tool_use",
-        "payload": payload,
-        "meta": {
-            # advisory only: the host resolves the role from the session id it knows, and never grants
-            # "coordinator" to a call it cannot place (claimed roles are never trusted)
-            "role": (e.get("HANSA_HELPER_ROLE") or e.get("HANSA_ROLE") or "unknown").strip().lower(),
-            "helper_run_id": (e.get("HANSA_HELPER_RUN_ID") or "").strip(),
-            "desk": (e.get("HANSA_DESK") or "").strip(),
-            "pid": os.getpid(),
-        },
-    }
+    req = {"event": "pre_tool_use", "payload": payload, "meta": _meta(e)}
     try:
         return _call_rpc(sock_path, req, timeout_sec=_rpc_timeout(e))
     except Exception as exc:  # noqa: BLE001
         return _fail_safe(f"Hansa policy RPC error ({type(exc).__name__}).")
+
+
+def _sanitize_inject_steps(data: Any) -> dict[str, Any]:
+    """Rebuild a host reply as exactly {"injectSteps": [{"systemMessage": {"systemMessage": str}}]}, else {}."""
+    if not isinstance(data, dict) or data.get("error"):
+        return {}
+    steps = data.get("injectSteps")
+    if not isinstance(steps, list) or not steps:
+        return {}
+    out: list[dict[str, Any]] = []
+    for step in steps:
+        outer = step.get("systemMessage") if isinstance(step, dict) else None
+        msg = outer.get("systemMessage") if isinstance(outer, dict) else None
+        if not isinstance(msg, str) or not msg.strip():
+            return {}
+        out.append({"systemMessage": {"systemMessage": msg}})
+    return {"injectSteps": out}
+
+
+def handle_post_tool_use(payload: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
+    """PostToolUse: fetch pending principal steering from the host; fail-open to {} on any problem."""
+    try:
+        e = env if env is not None else os.environ
+        if e.get("HANSA_CLASSIFIER_BYPASS") == "1":
+            return {}
+        sock_path = (e.get("HANSA_HOOK_RPC_SOCKET") or "").strip()
+        if not sock_path:
+            return {}
+        req = {"event": "post_tool_use", "payload": payload, "meta": _meta(e)}
+        text = _roundtrip(sock_path, req, timeout_sec=POST_TOOL_USE_TIMEOUT_SEC)
+        if not text:
+            return {}
+        return _sanitize_inject_steps(json.loads(text))
+    except Exception:  # noqa: BLE001 - fail-open: PostToolUse never blocks or breaks the tool call
+        return {}
 
 
 def main() -> int:
@@ -117,6 +166,8 @@ def main() -> int:
 
     if event == "pre-tool-use":
         result = handle_pre_tool_use(payload)
+    elif event == "post-tool-use":
+        result = handle_post_tool_use(payload)
     else:
         result = {}
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
