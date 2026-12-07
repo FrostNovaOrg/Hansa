@@ -3345,9 +3345,9 @@ class Batch3HardeningTest(DeskCase):
 DENY_NEEDS_PRINCIPAL = json.dumps({"decision": "deny", "risk": "high", "authorization": "low", "reason": "needs the Principal"})
 
 
-class ApprovalPolicyUpgradeTest(DeskCase):
-    """g7: quote-aware prose parsing, the Tier-0 hard floor vs challengeable denies, and the authoritative
-    Principal `/approve` one-time grant (defensive regression tests with local stub classifiers only)."""
+class _ApprovalPolicyCase(DeskCase):
+    """Shared fixture (no tests of its own): a desk with notes/, .hansa/ and a lane repository, an empty PATH folder,
+    and helpers to call Tier 0 and the service."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -3392,6 +3392,11 @@ class ApprovalPolicyUpgradeTest(DeskCase):
             return []
         rows = [json.loads(l) for l in self.audit.read_text(encoding="utf-8").splitlines() if l.strip()]
         return [r for r in rows if source is None or r.get("source") == source]
+
+
+class ApprovalPolicyUpgradeTest(_ApprovalPolicyCase):
+    """g7: quote-aware prose parsing, the Tier-0 hard floor vs challengeable denies, and the authoritative
+    Principal `/approve` one-time grant (defensive regression tests with local stub classifiers only)."""
 
     # ------------------------------------------------------------------ (1) quote-aware _plain_words
 
@@ -4466,7 +4471,7 @@ class ClassifierBackendResetTest(DeskCase):
             asyncio.run(run())
 
 
-class UntrustedReleaseBoundaryTest(ApprovalPolicyUpgradeTest):
+class UntrustedReleaseBoundaryTest(_ApprovalPolicyCase):
     """g19 / d27 (Option 2): on an untrusted [hansa] turn the coordinator may list, show and ask for releases as
     Claude Code's coordinator may (hansa/up.py ALLOWED_WHOLE), but never answer one (yes/no) or stop one (--stop)."""
 
@@ -4523,6 +4528,21 @@ class UntrustedReleaseBoundaryTest(ApprovalPolicyUpgradeTest):
             with self.subTest(command=command):
                 self.assert_hard_deny(command)
 
+    def test_option_values_that_start_with_a_dash_are_taken_as_argparse_takes_them(self) -> None:
+        # CPython argparse (_parse_optional): `-`, a negative number and a word with a space are values, not options,
+        # so `--direct`/`--fixed` take them and the next word is the lane; `--` is never a value
+        for command in ("hansa release --direct - yes 1 ABCDEF", "hansa release --direct - no 1 ABCDEF",
+                        "hansa release --direct -1 yes 1 ABCDEF", "hansa release --direct \"-foo bar\" yes 1 ABCDEF",
+                        "hansa release --direct -- yes 1 ABCDEF", "hansa release --fixed - yes 1 ABCDEF",
+                        "hansa release --direct -.5 no 1 ABCDEF"):
+            for origin in ("hansa_untrusted", "system"):
+                with self.subTest(command=command, origin=origin):
+                    self.assert_hard_deny(command, origin=origin)
+        for command in ("hansa release --direct - a prod", "hansa release --direct -1 a prod",
+                        "hansa release --direct \"-foo bar\" a prod"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command, **self.U).decision, "auto_approve")
+
     def test_this_desk_reads_as_plainly_as_no_desk(self) -> None:
         other = self.tmp / "other-desk"
         other.mkdir()
@@ -4535,12 +4555,13 @@ class UntrustedReleaseBoundaryTest(ApprovalPolicyUpgradeTest):
                         f"hansa --desk {root} release --stop 1", f"hansa --desk {other} release --stop 1"):
             with self.subTest(command=command):
                 self.assert_hard_deny(command)
-        # a relative --desk resolves against each command's own working folder
+        # a relative --desk resolves against each command's own working folder (notes/), not the caller's (root):
+        # read against the caller's, `..` would name another desk and the note word `yes` would be refused
         ok = self.tier0("run_checks", {"commands": [
-            {"command": "hansa --desk . release lane-a target yes", "cwd": str(root)}]}, **self.U)
+            {"command": "hansa --desk .. release lane-a target yes", "cwd": str(root / "notes")}]}, **self.U)
         self.assertEqual(ok.decision, "auto_approve")
         no = self.tier0("run_checks", {"commands": [
-            {"command": "hansa --desk . release yes 1 ABC", "cwd": str(root)}]}, **self.U)
+            {"command": "hansa --desk .. release yes 1 ABC", "cwd": str(root / "notes")}]}, **self.U)
         self.assertEqual((no.decision, no.challengeable, no.reason), ("deny", False, UNTRUSTED_RELEASE_REASON))
 
     def test_a_helper_never_runs_a_release_on_an_untrusted_turn(self) -> None:

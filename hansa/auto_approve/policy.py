@@ -1819,6 +1819,17 @@ def _release_stop_option(word: str) -> bool:
     return name.startswith("--") and len(name) >= 3 and "--stop".startswith(name)
 
 
+def _is_release_option(word: str) -> bool:
+    """Whether argparse (CPython's _parse_optional) reads one word of `hansa release` as an option, not a value or a
+    positional word. `hansa release` has no option that looks like a negative number, so `-1` and `-.5` are words;
+    so are `-` and a word with a space and no `=` (`"-foo bar"`); `--` is the separator, handled by the caller."""
+    if not word.startswith("-") or len(word) < 2 or word == "--":
+        return False
+    if "=" in word:
+        return True
+    return not (re.fullmatch(r"-\d+|-\d*\.\d+", word) or " " in word)
+
+
 def _release_answer_or_stop(after: list[str]) -> bool:
     """Whether `hansa release <after>` answers a release (`yes`/`no` as its lane) or stops one (`--stop`).
 
@@ -1835,11 +1846,13 @@ def _release_answer_or_stop(after: list[str]) -> bool:
         i += 1
         if w == "--":  # everything after it is positional: the first word is the lane
             return i < len(after) and answer_name(after[i])
-        if w.startswith("-") and len(w) > 1:
+        if _is_release_option(w):
             name, eq, _ = w.partition("=")
             takes_value = name.startswith("--") and len(name) >= 3 and any(
                 o.startswith(name) for o in _RELEASE_VALUE_OPTIONS)
-            if takes_value and not eq and i < len(after) and not after[i].startswith("-"):
+            # argparse gives the option the next word unless that word is `--` or itself an option (`--direct -`,
+            # `--direct -1`, `--direct "-foo bar"` all take their value)
+            if takes_value and not eq and i < len(after) and after[i] != "--" and not _is_release_option(after[i]):
                 i += 1  # the option's value, not the lane
             continue
         return answer_name(w)  # the first positional word is the lane; the rest is the note
