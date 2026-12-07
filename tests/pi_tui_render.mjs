@@ -1,7 +1,7 @@
 // Render and state checks for the pi-tui frontend (hansa/acp_host/pi_tui/main.mjs).
 // usage: node tests/pi_tui_render.mjs [MAIN_MJS [PI_TUI_DIST_INDEX_JS]]
-// With the second argument the real @earendil-works/pi-tui width helpers are used; without it, stand-ins that
-// measure the same way (ANSI escapes are zero-width, wide East Asian and emoji characters two columns).
+// With the second argument the real @earendil-works/pi-tui components and width helpers are available.
+// Without it, width helpers measure with stand-ins (ANSI escapes are zero-width, wide characters two columns).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -105,7 +105,7 @@ class StubAutocompleteProvider {
   }
 }
 
-// launch({ realComponents: true }) uses pi-tui's own Editor, autocomplete provider, SelectList and key matching
+// launch({ realComponents: true }) uses pi-tui's own components, autocomplete provider and key matching
 // (only when the pi-tui dist path is given); keys are then sent as the terminal's byte sequences.
 async function launch({ realComponents = false, terminalRows } = {}) {
   const useReal = Boolean(realComponents && real);
@@ -129,7 +129,10 @@ async function launch({ realComponents = false, terminalRows } = {}) {
       },
     },
     "@earendil-works/pi-tui": {
-      Container, Markdown, Text, Spacer: class {},
+      Container: useReal ? real.Container : Container,
+      Markdown: useReal ? real.Markdown : Markdown,
+      Text: useReal ? real.Text : Text,
+      Spacer: useReal ? real.Spacer : class {},
       ProcessTerminal: class { get rows() { return screen?.terminalRows ?? terminalRows; } },
       CombinedAutocompleteProvider: useReal ? real.CombinedAutocompleteProvider : StubAutocompleteProvider,
       Editor: useReal ? real.Editor : class {
@@ -580,7 +583,7 @@ const widthsOk = (name, lines, width) => {
   assert.equal(lines.filter((l) => /^\s+\d+\. /.test(l)).length, 5);  // at most five rows, then a count
   assert.match(lines.at(-2), /还有 2 条/);
   assert(lines.at(-1).includes(m.QUEUE_PANEL_HINT));
-  for (const word of ["/queue 选择", "Alt+Up 撤回编辑", "/queue clear 清空", "Alt+Enter 中断并优先发送"]) {
+  for (const word of ["/queue 选择", "Alt+Up 撤回编辑", "/queue clear 清空", "Alt+Enter 发送引导"]) {
     assert(m.QUEUE_PANEL_HINT.includes(word), word);
   }
   // single-line previews: newlines and control characters never reach the panel
@@ -747,8 +750,13 @@ const widthsOk = (name, lines, width) => {
   // what reaches onSubmit (the editor's Enter) is steered as written too, trailing whitespace included
   q.editor.onSubmit("/steer keep this  \n\n");
   assert.deepEqual(q.sent.at(-1), { type: "steer", text: "keep this  \n\n" });
+  q.editor.onSubmit("/steer --cancel  interrupt here  \n");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: " interrupt here  \n", cancel: true });
+  q.editor.onSubmit("/steer --cancellation is a word");
+  assert.deepEqual(q.sent.at(-1), { type: "steer", text: "--cancellation is a word" });
   q.editor.setText("");
   before = q.sent.length;
+  q.editor.onSubmit("/steer --cancel");
   q.editor.onSubmit("/steer");
   assert.equal(q.sent.length, before);
   assert.match(q.transcript.children.at(-1).text, /\/steer <text>/);
@@ -804,7 +812,8 @@ const widthsOk = (name, lines, width) => {
   for (const name of ["steer", "queue", "paste-image", "approve"]) assert(names.includes(name), name);
   q.editor.onSubmit("/help");
   const help = q.transcript.children.at(-1).text;
-  for (const word of ["/steer", "/queue", "/paste-image", "Alt+V", "Alt+Enter", "Alt+Up", "/approve [<id>|last]"]) {
+  for (const word of ["/steer <text>", "/steer --cancel <text>", "工具调用完成", "/queue", "/paste-image",
+    "Alt+V", "Alt+Enter", "Alt+Up", "/approve [<id>|last]"]) {
     assert(help.includes(word), word);
   }
   for (const width of [20, 40, 80]) widthsOk("help", q.transcript.children.at(-1).render(width), width);
@@ -1388,14 +1397,60 @@ async function checkToolDetails(realComponents) {
   assert.equal(app.sent.length, before);
 }
 
+async function checkMidturnSteering(realComponents) {
+  const app = await launch({ realComponents });
+  const snapshot = { session_id: "s1", busy: true, model: "gemini", auto_approve: { mode: "supervised" } };
+  app.reply("init", { snapshot: { ...snapshot, busy: false } });
+  app.reply("turn_start", { origin: "principal", text: "检查发布说明" });
+  app.reply("tool_call", { role: "coordinator", tool_call_id: "t1", name: "view_file" });
+  const tool = app.transcript.children.at(-1);
+  app.reply("steer_pending", { count: 2, preview: "请检查第一项" });
+  const pending = app.transcript.children.at(-1);
+  assert(pending instanceof app.mod.NoticeBlock);
+  app.reply("status", { snapshot: { ...snapshot, pending_steers: 2 } });
+  const footer = app.screen.children.at(-1);
+  const pendingFooter = Array.from({ length: 101 }, (_, index) => footer.render(index + 20));
+  app.reply("tool_call_update", { role: "coordinator", tool_call_id: "t1", status: "completed" });
+  app.reply("text_chunk", { role: "coordinator", text: "检查前的回复" });
+  const before = app.transcript.children.at(-1);
+  app.reply("steer_injected", { texts: ["请检查第一项\n  保留缩进", "再查第二项"], count: 2, via: "post_tool_use" });
+  const injected = app.transcript.children.at(-1);
+  assert(injected instanceof app.mod.NoticeBlock);
+  app.reply("status", { snapshot: { ...snapshot, pending_steers: 0 } });
+  app.reply("text_chunk", { role: "coordinator", text: "检查后的回复" });
+  assert.match(before.text, /检查前/);
+  assert.doesNotMatch(before.text, /检查后/);
+  assert.equal(app.transcript.children.at(-1).text, "检查后的回复");
+  const ordered = app.transcript.children.filter((child) => [tool, pending, before, injected].includes(child));
+  assert.deepEqual(ordered, [tool, pending, before, injected]);
+
+  for (let width = 20; width <= 120; width++) {
+    const pendingLines = pending.render(width);
+    widthsOk("pending steering", pendingLines, width);
+    assert.match(pendingLines.map(plain).join("").replace(/\s/g, ""), /工具调用完成.*\/steer--cancel/);
+
+    const injectedLines = injected.render(width);
+    widthsOk("injected steering", injectedLines, width);
+    assert.match(injectedLines.map(plain).join("").replace(/\s/g, ""), /引导已注入.*请检查第一项.*保留缩进.*再查第二项/);
+
+    const withBadge = pendingFooter[width - 20];
+    widthsOk("pending steer footer", withBadge, width);
+    assert(withBadge.some((line) => line.includes(`${ESC}[33m引导:2`)));
+    assert(footer.render(width).every((line) => !line.includes("引导:")));
+    if (realComponents) widthsOk("real steering transcript", app.transcript.render(width), width);
+  }
+}
+
 await checkQueuePicker(false);
 await checkToolDetails(false);
+await checkMidturnSteering(false);
 
 // ── g6 with pi-tui's own Editor, autocomplete and SelectList, driven by terminal byte sequences ──
 let realChecks = "skipped (no pi-tui dist path given)";
 if (real) {
   await checkQueuePicker(true);
   await checkToolDetails(true);
+  await checkMidturnSteering(true);
   const r = await launch({ realComponents: true });
   const settle = () => new Promise((done) => setTimeout(done, 20));  // autocomplete requests are asynchronous
   const type = (text) => { for (const ch of text) r.press(ch); };
@@ -1465,6 +1520,9 @@ if (real) {
   await settle();
   assert.deepEqual(r.sent.at(-1), { type: "steer", text: "  第一行\n    第二行  \n" });
   assert.equal(r.editor.getText(), "");
+  paste("/steer --cancel\n  立即调整\n");
+  r.press(KEY.enter);
+  assert.deepEqual(r.sent.at(-1), { type: "steer", text: "  立即调整\n", cancel: true });
 
   // busy Alt+Enter steers a draft that starts with a path; a real command stays in the editor
   r.reply("status", { snapshot: { session_id: "s1", busy: true, challenges } });
