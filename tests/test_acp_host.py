@@ -6029,11 +6029,16 @@ class UIBridgeHardeningTest(DeskCase):
 
     def test_web_settings_drift_is_deduplicated_and_unreadable_ticks_recover(self):
         """g9: each status tick runs the host's sync_desk_settings: web model/effort apply live (alias normalized),
-        a busy turn defers them without stalling the ticks, a provider change is noticed once, an unreadable
-        settings file is skipped, and a desk rename reaches the status frame."""
+        a busy turn defers them without stalling the ticks, a provider change is noticed once, an unreadable or
+        missing settings file is skipped, a desk rename reaches the status frame, and the no-read floor and the
+        compaction thresholds are acted on mid-turn."""
         from unittest import mock
 
         from hansa.acp_host.runtime import AntigravityCoordinatorHost as RealHost
+        from hansa.auto_approve import AutoApprovalService
+
+        secret = self.tmp / "bridge-secret"
+        secret.mkdir()
 
         original = self.desk.settings()
         provider = original["coordinator"]["provider"]
@@ -6057,6 +6062,9 @@ class UIBridgeHardeningTest(DeskCase):
             real = RealHost(self.desk, on_event=host.on_event, enable_keepalive=False, write_status_file=False,
                             settings_sync_interval_sec=None)
             real.driver = state["driver"] = Driver(real.model, real.thought_level)
+            real.auto_approve = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[],
+                                                    no_read_roots=real.no_read_roots)
+            real.lifecycle = mock.Mock()
             state["real"] = real
             host.sync_desk_settings = real.sync_desk_settings
             type(host).desk_name = property(lambda _self: real.desk_name)
@@ -6067,6 +6075,8 @@ class UIBridgeHardeningTest(DeskCase):
 
         def coord(model, effort, prov=provider):
             return lambda: write(coordinator={"provider": prov, "model": model, "effort": effort})
+
+        latest = {"coordinator": {"provider": provider, "model": "m3", "effort": "low"}, "desk_name": "Renamed"}
 
         def lock():
             state["lock"] = asyncio.ensure_future(state["real"]._turn_lock.acquire())
@@ -6079,7 +6089,13 @@ class UIBridgeHardeningTest(DeskCase):
             coord("m2", "max"),  # alias: max is xhigh
             lock, coord("m3", "low"), lambda: None,  # a turn is running: deferred, ticks go on
             lambda: state["real"]._turn_lock.release(), lambda: None, lambda: None,
-            lambda: write(coordinator={"provider": provider, "model": "m3", "effort": "low"}, desk_name="Renamed"),
+            lambda: write(**latest),
+            lambda: None,
+            lambda: self.desk.settings_path.unlink(),  # missing for a moment: skipped, the floor is kept
+            lock, lambda: write(**latest, workers_may_not_read=[str(secret)],
+                                coordinator_compact={"idle_at": 150_000, "working_at": 550_000}),
+            lambda: state.setdefault("busy_floor", list(state["real"].auto_approve.no_read_roots)),
+            lambda: state["real"]._turn_lock.release(),
             lambda: None,
         ])
 
@@ -6115,6 +6131,12 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertEqual(names[0], self.desk.root.name)
         self.assertEqual(names[-1], "Renamed")
         self.assertTrue(any("Renamed" in x for x in logs))
+        # applied while the turn lock was held, from the bridge's own ticks
+        self.assertIn(secret.resolve(), state["busy_floor"])
+        self.assertEqual(state["real"].auto_approve._mode_revision, 1)
+        state["real"].lifecycle.schedule_check.assert_called_once()
+        self.assertEqual(len([x for x in logs if "不可读" in x]), 1)
+        self.assertEqual(len([x for x in logs if "压缩" in x]), 1)
 
     def test_a06_the_prompt_queue_is_bounded(self) -> None:
         from unittest import mock
