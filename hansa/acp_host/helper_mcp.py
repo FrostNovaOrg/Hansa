@@ -7,8 +7,9 @@ the private 0600 Unix socket (`$HANSA_HOOK_RPC_SOCKET`) to the ACP Host's `Helpe
 the per-launch token in `$HANSA_HELPER_RPC_TOKEN` (only this server's environment has it).
 
 Requests are read continuously; each `tools/call` runs in a worker thread, so parallel helper calls run at the same
-time, and every response frame is written whole under one stdout lock. With `background=true` the host answers at
-once with a run id and delivers the helper's final summary to the coordinator later, as an untrusted `[hansa]` turn.
+time, and every response frame is written whole under one stdout lock. Helpers run in the background by default
+(`background` omitted or true): the host answers at once with a run id and delivers the helper's final summary to the
+coordinator later, as an untrusted `[hansa]` turn. `background=false` waits and returns the output inline.
 """
 from __future__ import annotations
 
@@ -39,7 +40,13 @@ TOOLS: list[dict[str, Any]] = [
             "Antigravity ACP session with role-specific model, thinking level, max_turns, and permissions:\n"
             "- scout: fast read-only codebase/desk reconnaissance (strictly read-only)\n"
             "- reviewer: independent read-only code/diff/report review (strictly read-only)\n"
-            "- operator: host/workspace troubleshooting & setup commands (governed by auto-approval classifier)"
+            "- operator: host/workspace troubleshooting & setup commands (governed by auto-approval classifier)\n"
+            "Helpers run in the background by default: the call returns a run_id at once and Hansa delivers the "
+            "helper's final summary later as an untrusted [hansa] notification, so finish your turn instead of "
+            "waiting. Pass background=false only when you need to wait for the output inline.\n"
+            "The read-only scout and reviewer shells (HANSA_HELPER_BASH) allow hansa show/diff/git/status/explain "
+            "and grep/find/ls/cat/head/wc, but NOT raw git commands (use hansa git or hansa diff instead); pass cwd "
+            "as the desk root when the helper runs hansa diff."
         ),
         "inputSchema": {
             "type": "object",
@@ -72,10 +79,13 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "background": {
                     "type": "boolean",
+                    "default": True,
                     "description": (
-                        "Optional: run the helper in the background without blocking. Returns a run_id at once; "
-                        "Hansa delivers the helper's final summary to this session as an untrusted [hansa] "
-                        "notification when it finishes and you are idle. Finish your turn instead of waiting."
+                        "Optional, default true: helpers run in the background by default and the call returns a "
+                        "run_id at once; Hansa delivers the helper's final summary to this session as an untrusted "
+                        "[hansa] notification when it finishes and you are idle. Finish your turn instead of "
+                        "waiting. Pass background=false only when an explicit inline wait is required: the call "
+                        "then blocks until the helper finishes and returns its output inline."
                     ),
                 },
             },

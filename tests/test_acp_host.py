@@ -6623,21 +6623,91 @@ class BackgroundHelperTest(DeskCase):
 
         asyncio.run(run())
 
-    def test_omitted_background_keeps_the_synchronous_call(self) -> None:
+    def test_parse_background_input_matrix(self) -> None:
+        from hansa.acp_host.runtime import parse_background
+
+        for value in (None, True, "true", "TRUE", " True "):
+            with self.subTest(value=value):
+                self.assertEqual(parse_background(value), (True, ""))
+        for value in (False, "false", "FALSE", " False "):
+            with self.subTest(value=value):
+                self.assertEqual(parse_background(value), (False, ""))
+        for value in (1, 0, 123, 1.0, 0.0, [], [True], {}, {"x": True}, "yes", "no", "", " ", "1", "on", b"true"):
+            with self.subTest(value=value):
+                background, error = parse_background(value)
+                self.assertFalse(background)
+                self.assertIn("Invalid background", error)
+                self.assertIn("true or false", error)
+        self.assertLess(len(parse_background("x" * 5000)[1]), 120)  # the refused value is shown bounded
+
+    def test_omitted_or_true_background_runs_in_the_background(self) -> None:
         async def run() -> None:
-            self._next_output = ["sync report"]
-            task = asyncio.ensure_future(self._call(role="reviewer", prompt="review the diff"))  # no background key
-            await self._until(lambda: self.helpers and self.helpers[0].prompting.is_set())
-            self.assertFalse(task.done())  # the call waits for the helper
-            ctx = self.broker.lookup_session("hlp-1")
-            self.assertFalse(ctx.background)
-            self.assertEqual(ctx.launch_origin, "")
-            self.assertTrue(self.host._should_pause_coordinator_watchdog())
-            self.helpers[0].gate.set()
-            res = await asyncio.wait_for(task, 5)
-            self.assertTrue(res["ok"])
-            self.assertNotIn("background", res)
-            self.assertEqual(res["output"], "sync report")
+            self.hang_next = True
+            for extra in ({}, {"background": None}, {"background": True}, {"background": "true"},
+                          {"background": "TRUE"}):
+                with self.subTest(extra=extra):
+                    res = await asyncio.wait_for(self._call(role="scout", prompt="look", **extra), 5)
+                    self.assertTrue(res["ok"], res)
+                    self.assertIs(res["background"], True)
+                    self.assertEqual(res["status"], "running")
+                    self.assertIn(res["run_id"], self.host._bg_helper_tasks)
+            self.assertEqual(len(self._types("helper_started")), 5)
+            await self.host.close()
+
+        asyncio.run(run())
+
+    def test_an_invalid_background_value_is_refused_before_any_helper_starts(self) -> None:
+        async def run() -> None:
+            for value in (123, 1, 0, 1.5, "yes", "", [True], {"on": True}):
+                with self.subTest(value=value):
+                    res = await asyncio.wait_for(self._call(role="scout", prompt="x", background=value), 5)
+                    self.assertEqual(res["ok"], False)
+                    self.assertIn("Invalid background", res["error"])
+                    self.assertIn("true or false", res["error"])
+            self.broker._spawn_driver.assert_not_called()
+            self.assertEqual(self._types("helper_started"), [])
+            self.assertEqual((self.host._bg_helper_tasks, self.host._bg_helper_meta), ({}, {}))
+            self.assertEqual(self.broker.active_runs, {})
+
+        asyncio.run(run())
+
+    def test_non_string_call_arguments_are_refused_in_both_modes(self) -> None:
+        async def run() -> None:
+            bad = [({"role": v}, "role") for v in (123, ["scout"], True)]
+            bad += [({"prompt": v}, "prompt") for v in (123, ["look"], False)]
+            bad += [({"model": v}, "model") for v in (123, ["m"])]
+            bad += [({"thought_level": v}, "thought_level") for v in (2, ["low"])]
+            for background in (True, False):
+                for extra, word in bad:
+                    with self.subTest(background=background, extra=extra):
+                        args = {"role": "scout", "prompt": "x", **extra, "background": background}
+                        res = await asyncio.wait_for(self._call(**args), 5)
+                        self.assertFalse(res["ok"])
+                        self.assertIn(word, res["error"])
+            self.broker._spawn_driver.assert_not_called()
+            self.assertEqual(self._types("helper_started"), [])
+            self.assertEqual(self.host._bg_helper_tasks, {})
+
+        asyncio.run(run())
+
+    def test_false_background_keeps_the_synchronous_call(self) -> None:
+        async def run() -> None:
+            for n, value in enumerate((False, "false", "False"), start=1):
+                with self.subTest(value=value):
+                    self._next_output = [f"sync report {n}"]
+                    task = asyncio.ensure_future(
+                        self._call(role="reviewer", prompt="review the diff", background=value))
+                    await self._until(lambda: len(self.helpers) == n and self.helpers[-1].prompting.is_set())
+                    self.assertFalse(task.done())  # the call waits for the helper
+                    ctx = self.broker.lookup_session(f"hlp-{n}")
+                    self.assertFalse(ctx.background)
+                    self.assertEqual(ctx.launch_origin, "")
+                    self.assertTrue(self.host._should_pause_coordinator_watchdog())
+                    self.helpers[-1].gate.set()
+                    res = await asyncio.wait_for(task, 5)
+                    self.assertTrue(res["ok"])
+                    self.assertNotIn("background", res)
+                    self.assertEqual(res["output"], f"sync report {n}")
             self.assertEqual(self._types("helper_started"), [])
             self.assertEqual(list(self.host._bg_helper_results), [])
 
@@ -6816,7 +6886,7 @@ class BackgroundHelperTest(DeskCase):
 
     def test_a_foreground_helper_still_holds_delivery_back(self) -> None:
         async def run() -> None:
-            task = asyncio.ensure_future(self._call(role="scout", prompt="sync work"))
+            task = asyncio.ensure_future(self._call(role="scout", prompt="sync work", background=False))
             await self._until(lambda: self.helpers and self.helpers[0].prompting.is_set())
             self.host._bg_helper_results.append(self._result("coord-1", "r-q"))
             loop_task = asyncio.create_task(self.host._inbox_delivery_loop())
@@ -6882,8 +6952,7 @@ class BackgroundHelperTest(DeskCase):
                 for extra, word in bad:
                     with self.subTest(background=background, extra=extra):
                         args = {"role": "scout", "prompt": "x", **extra}
-                        if background:
-                            args["background"] = True
+                        args["background"] = background
                         res = await asyncio.wait_for(self._call(**args), 5)
                         self.assertFalse(res["ok"])
                         self.assertIn(word, res["error"])
@@ -6911,7 +6980,7 @@ class BackgroundHelperTest(DeskCase):
             self.assertEqual(done["tool_calls"], 3)
             # a failing synchronous run reports its count too
             self.fail_next = RuntimeError("agent crashed")
-            task = asyncio.ensure_future(self._call(role="scout", prompt="dig again"))
+            task = asyncio.ensure_future(self._call(role="scout", prompt="dig again", background=False))
             await self._until(lambda: len(self.helpers) == 2 and self.helpers[1].prompting.is_set())
             self.helpers[1].gate.set()
             res = await asyncio.wait_for(task, 5)
@@ -6926,8 +6995,7 @@ class BackgroundHelperTest(DeskCase):
                 for value in ("9" * 5000, "0" * 5000, "+" + "0" * 5000, "-" + "0" * 4999 + "1", "0" * 4000 + "201"):
                     with self.subTest(background=background, value=value[:8] + "..."):
                         args = {"role": "scout", "prompt": "x", "max_turns": value}
-                        if background:
-                            args["background"] = True
+                        args["background"] = background
                         res = await asyncio.wait_for(self._call(**args), 5)
                         self.assertFalse(res["ok"])
                         self.assertIn("max_turns", res["error"])
@@ -6937,7 +7005,8 @@ class BackgroundHelperTest(DeskCase):
             self.assertEqual(self._types("helper_started"), [])
             # zero-padded valid text: leading zeros (after an optional "+") are dropped, so it is 1 / 200
             self._next_output = ["padded fg"]
-            fg = asyncio.ensure_future(self._call(role="scout", prompt="fg", max_turns="0" * 5000 + "1"))
+            fg = asyncio.ensure_future(self._call(role="scout", prompt="fg", max_turns="0" * 5000 + "1",
+                                                         background=False))
             await self._until(lambda: self.helpers and self.helpers[0].prompting.is_set())
             self.assertEqual(self.helpers[0].prompt_kw["max_tool_calls"], 1)
             self.helpers[0].gate.set()
@@ -6956,7 +7025,7 @@ class BackgroundHelperTest(DeskCase):
             self.broker.policy = {"helpers": {"max_wall_sec": 0.2}}
             self.hang_next = True
             self.calls_before_hang = 3
-            res = await asyncio.wait_for(self._call(role="scout", prompt="slow fg"), 10)
+            res = await asyncio.wait_for(self._call(role="scout", prompt="slow fg", background=False), 10)
             self.assertFalse(res["ok"])
             self.assertIs(res["timed_out"], True)
             self.assertEqual(res["tool_calls"], 3)

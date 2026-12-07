@@ -142,6 +142,12 @@ _INT_TEXT_RE = re.compile(r"([+-]?)([0-9]+)")
 _MAX_TURNS_LIMIT = 200
 
 
+def _shown(value: Any) -> str:
+    """A bounded repr of a refused helper call argument, for its error message."""
+    shown = repr(value)
+    return shown[:37] + "..." if len(shown) > 40 else shown
+
+
 def parse_max_turns(value: Any) -> tuple[int | None, str]:
     """(max_turns, error) for a helper call's max_turns: None, an int (never a bool) or an exact base-10 integer
     string, in 1..200. Fractional numbers ("1.5", 200.5), floats, bools and anything else are refused, not rounded.
@@ -447,26 +453,32 @@ class HelperBroker:
     def prepare_call(
         self,
         *,
-        role: str,
-        prompt: str,
+        role: Any,
+        prompt: Any,
         cwd: str | None = None,
-        model: str = "",
-        thought_level: str = "",
+        model: Any = "",
+        thought_level: Any = "",
         max_turns: int | None = None,
     ) -> dict[str, Any]:
         """Check a helper call and resolve its spec without starting anything.
 
-        {"ok": False, "error": ...} for an unknown role, an empty prompt, an invalid max_turns (parse_max_turns), or a
-        cwd that is no string or lies outside the desk and lane repos; else {"ok": True, "role", "cwd", "model",
-        "thought_level", "max_turns", "system_prompt_append"}."""
-        norm_role = (role or "").strip().lower()
-        if norm_role not in HELPER_ROLES:
+        {"ok": False, "error": ...} for a role or prompt that is no string, an unknown role, an empty prompt, a model or
+        thought_level that is neither None nor a string, an invalid max_turns (parse_max_turns), or a cwd that is no
+        string or lies outside the desk and lane repos; else {"ok": True, "role", "cwd", "model", "thought_level",
+        "max_turns", "system_prompt_append"}."""
+        if not isinstance(role, str) or (norm_role := role.strip().lower()) not in HELPER_ROLES:
             return {
                 "ok": False,
-                "error": f"Invalid helper role {role!r}; must be one of {', '.join(HELPER_ROLES)}.",
+                "error": f"Invalid helper role {_shown(role)}; must be one of {', '.join(HELPER_ROLES)}.",
             }
-        if not (prompt or "").strip():
+        if not isinstance(prompt, str):
+            return {"ok": False, "error": f"Invalid helper prompt {_shown(prompt)}; it must be a string."}
+        if not prompt.strip():
             return {"ok": False, "error": "Helper prompt must not be empty."}
+        for name, value in (("model", model), ("thought_level", thought_level)):
+            if value is not None and not isinstance(value, str):
+                return {"ok": False, "error": f"Invalid {name} {_shown(value)}; it must be a string."}
+        model, thought_level = model or "", thought_level or ""
         max_turns, turns_error = parse_max_turns(max_turns)
         if turns_error:
             return {"ok": False, "error": turns_error}
@@ -499,11 +511,11 @@ class HelperBroker:
     async def run_helper(
         self,
         *,
-        role: str,
-        prompt: str,
+        role: Any,
+        prompt: Any,
         cwd: str | None = None,
-        model: str = "",
-        thought_level: str = "",
+        model: Any = "",
+        thought_level: Any = "",
         max_turns: int | None = None,
         parent_requests: list[str] | None = None,
         run_id: str | None = None,

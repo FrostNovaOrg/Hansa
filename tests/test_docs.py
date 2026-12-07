@@ -345,9 +345,20 @@ class DocsTest(unittest.TestCase):
         helpers = guide.split("### Concurrent and background helpers", 1)[1].split("\n### ", 1)[0]
         for term in ("`hansa_helper`", "concurrently", "same role", "`background=true`", "non-blocking",
                      "`run_id` immediately", "idle", "wakeup", "untrusted `[hansa]`", "session that launched",
-                     "drops the result"):
+                     "drops the result", "background by default", "`background=false`", "inline", "refused",
+                     "180-second MCP tool timeout", "not raw `git`", "desk root", "`hansa diff`"):
             with self.subTest(term=term):
                 self.assertIn(term, helpers)
+        # the coordinator's runtime prompt says the same: background is the default, background=false the opt-in
+        from hansa.coord_antigravity import antigravity_runtime_delta_prompt
+        from hansa.desk import Desk
+
+        prompt = antigravity_runtime_delta_prompt(Desk(ROOT))
+        for term in ("background by default", "`background=false`", "inline", "no raw `git`", "desk root"):
+            with self.subTest(prompt_term=term):
+                self.assertIn(term, prompt)
+        self.assertNotIn("Pass `background=true` to run", prompt)
+        self.assertLess(len((ROOT / "docs/map/antigravity.md").read_bytes()), 6000)
         progress = next(line for line in guide.splitlines() if line.startswith("- **Live helper progress.**"))
         for term in ("pi-tui", "intermediate tool calls", "out of the main transcript", "one compact tool block",
                      "activity line", "while the coordinator is idle", "submit prompts", "`(bg)`"):
