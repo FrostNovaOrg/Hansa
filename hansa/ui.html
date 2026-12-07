@@ -1140,6 +1140,10 @@ Object.assign(T, ZH ? {
   draftNote:"修改仅保留在当前页面，保存后才会生效。", discardConfirm:"放弃所有未保存的设置和未保存的密钥输入，并重新加载？",
   providersIntro:"连接模型服务商，设置各家的模型与思考强度。", coordinatorGroup:"协调员",
   coordinatorIntro:"选择协调员的模型，设置上下文压缩。", lanesIntro:"查看工作线及其运行边界。工作线由协调员设定。",
+  antigravityInput:"Antigravity 终端输入", busySubmitMode:"协调员忙碌时按 Enter",
+  busySubmitSteer:"无感注入引导（默认）", busySubmitQueue:"排队等待本轮结束",
+  busySubmitNote:"保存后会自动应用到运行中的 Antigravity TUI。也可用 /steer mode、/mode 或 Shift+Tab 切换。",
+  busySubmitSave:"保存输入方式", busySubmitSaved:"输入方式已保存。", busySubmitFailed:"未能保存输入方式。",
   securityGroup:"工作智能体不能读的", securityIntro:"列出工作智能体不能读的本机路径。", releasesGroup:"发布",
   releasesIntro:"选择哪些发布要等你点头，哪些内容不许发布。", alertsGroup:"提醒",
   alertsIntro:"设置提醒命令，以及需要通知你的等待时长。", pricesGroup:"价目",
@@ -1248,6 +1252,10 @@ Object.assign(T, ZH ? {
   draftNote:"Changes stay in this page until you save them.", discardConfirm:"Discard all unsaved settings and key inputs, and reload?",
   providersIntro:"Connect providers and choose their default model and effort.", coordinatorGroup:"Coordinator",
   coordinatorIntro:"Choose the coordinator model and context compaction limits.", lanesIntro:"Inspect lanes and their runtime boundaries. Lanes are managed by the coordinator.",
+  antigravityInput:"Antigravity terminal input", busySubmitMode:"Pressing Enter while the coordinator is busy",
+  busySubmitSteer:"Inject guidance mid-turn (default)", busySubmitQueue:"Queue until turn finishes",
+  busySubmitNote:"The running Antigravity TUI applies this automatically. You can also switch with /steer mode, /mode, or Shift+Tab.",
+  busySubmitSave:"Save input behavior", busySubmitSaved:"Input behavior saved.", busySubmitFailed:"Could not save input behavior.",
   securityGroup:"What workers may not read", securityIntro:"Manage local paths that workers must not read.", releasesGroup:"Releases",
   releasesIntro:"Choose which releases need approval and what content must stay local.", alertsGroup:"Alerts",
   alertsIntro:"Set the alert command and when a wait needs your attention.", pricesGroup:"Prices",
@@ -3175,6 +3183,9 @@ let settingsBaseline = null, settingsLoading = null, settingsSaving = false, set
 let settingsMessage = "", settingsProblems = [], KEY_DRAFTS = {}, newProviderName = "", newPriceName = "";
 let priceFetchRequest = null, priceFetchStatus = "", overwritePrices = false;
 let settingsDefaults = {};
+// This preference is stored in Antigravity's policy and saved by its own button.
+let antigravityUi = {mode:"steer", draft:"steer", readOnly:false, saved:false, problem:""};
+const antigravityUiDirty = () => antigravityUi.draft !== antigravityUi.mode;
 // The payload's <kind>_suggestion of each adapter kind; the entries saved as one ("name\nkind"), which a suggestion
 // never fills; the entries switched to one on this page since the load, whose card shows a suggestion's refusal.
 let ADAPTER_SUGGESTIONS = {}, SAVED_ADAPTER = new Set(), ADAPTER_CHOSEN = new Set();
@@ -3340,7 +3351,7 @@ async function loadDispatch() {
 }
 function ensureSettings() {
   const dispatch = loadDispatch();
-  if (S && (settingsDirty() || settingsSaving || priceFetchRequest || newProviderName || newPriceName || modelDraftPending())) return dispatch;
+  if (S && (settingsDirty() || antigravityUiDirty() || settingsSaving || priceFetchRequest || newProviderName || newPriceName || modelDraftPending())) return dispatch;
   if (!settingsLoading) settingsLoading = loadSettings(undefined, false, !!S).catch(e => {
     // Never loaded: with nothing to show, an answer not from hansa serve still says so here and offers a reload.
     if (!S && e?.notFromServe) $("#tab-settings").replaceChildren(h("div", {class:"notice", role:"alert", "data-load-failed":""}, ...loadFailed(e)));
@@ -3366,7 +3377,7 @@ function showSettingsGroup(key) {
   }
 }
 window.addEventListener("beforeunload", event => {
-  if (settingsDirty()) { event.preventDefault(); event.returnValue = ""; }
+  if (settingsDirty() || antigravityUiDirty()) { event.preventDefault(); event.returnValue = ""; }
 });
 /* the entries of what workers may not read that the coordinator added with hansa hide, as hansa recorded them */
 // What hansa always keeps from workers, read only: the server's list for this system (desk.built_in_no_read), those
@@ -3389,10 +3400,14 @@ async function loadSettings(problems, keepKeys = false, background = false) {
   const before = background ? JSON.stringify(S) : null, epoch = settingsEpoch;
   const [r, ev] = await Promise.all([api("/api/settings"), api("/api/events?event=lane_command_changed,lane_network_changed,lane_write_changed,lane_allow_changed&n=20")]);
   // A clean page may refresh on return, but a reply must never replace edits begun while it was in flight.
-  if (background && (epoch !== settingsEpoch || settingsSaving || settingsDirty() || JSON.stringify(S) !== before || newProviderName || newPriceName || modelDraftPending())) return;
+  if (background && (epoch !== settingsEpoch || settingsSaving || settingsDirty() || antigravityUiDirty() || JSON.stringify(S) !== before || newProviderName || newPriceName || modelDraftPending())) return;
   SERVE_CODE = {serve_code:r.serve_code || "", serve_code_message:r.serve_code_message};
   S = r.settings; DISK_FREE = r.disk_free; KEYS = r.keys; REV = r.rev; LANE_CMDS = ev; DENY_SKIPPED = r.deny_skipped || []; BUILT_IN_NO_READ = r.built_in_no_read || []; CODEX_HOMES_NO_READ = r.codex_homes_no_read || []; NO_READ_STOP = r.no_read_stop || "";
   settingsDefaults = r.settings_defaults || {};
+  const mode = r.antigravity_ui?.busy_submit_mode === "queue" ? "queue" : "steer";
+  const preserveInput = keepKeys && antigravityUiDirty();
+  antigravityUi = {mode, draft:preserveInput ? antigravityUi.draft : mode, readOnly:r.read_only === true,
+    saved:keepKeys && antigravityUi.saved && antigravityUi.mode === mode, problem:preserveInput ? antigravityUi.problem : ""};
   ADAPTER_SUGGESTIONS = Object.fromEntries(Object.keys(ADAPTER_KINDS).map(kind => [kind, r[kind + "_suggestion"] || null]));
   SAVED_ADAPTER = new Set(Object.keys(S.providers).filter(name => adapterKind(S.providers[name].kind))
     .map(name => name + "\n" + S.providers[name].kind));
@@ -3477,7 +3492,7 @@ async function saveSettings() {
   finally { settingsSaving = false; refreshSettingsState(); }
 }
 async function discardSettings() {
-  if (settingsSaving || (settingsDirty() && !window.confirm(T.discardConfirm))) return;
+  if (settingsSaving || ((settingsDirty() || antigravityUiDirty()) && !window.confirm(T.discardConfirm))) return;
   clearPriceFetch();
   settingsEpoch++;
   settingsPending = "reload"; settingsSaving = true; refreshSettingsState();
@@ -4147,6 +4162,46 @@ function lockSettingsFields(panel) {
     else if (!control.closest(".password-control")) control.disabled = true;
   }
 }
+function antigravityInputSection(coordinatorProvider) {
+  const locked = SETTINGS_LOCKED || antigravityUi.readOnly;
+  const status = h("span", {id:"antigravity-input-status", role:"status"});
+  const select = h("select", {id:"antigravity-busy-submit-mode", disabled:locked, onchange:e => {
+    antigravityUi.draft = e.target.value;
+    antigravityUi.saved = false; antigravityUi.problem = "";
+    update();
+  }}, h("option", {value:"steer"}, T.busySubmitSteer), h("option", {value:"queue"}, T.busySubmitQueue));
+  select.value = antigravityUi.draft;
+  const save = h("button", {id:"save-antigravity-input", type:"button", onclick:async () => {
+    if (locked || settingsSaving || !antigravityUiDirty()) return;
+    settingsEpoch++;
+    settingsPending = "save"; settingsSaving = true;
+    refreshSettingsState();
+    status.className = "muted"; status.textContent = T.saving;
+    try {
+      const r = await api("/api/antigravity-ui", {busy_submit_mode:antigravityUi.draft});
+      if (!r.ok) throw new Error(r.code === "settings_local_only" ? T.outsideLocked : (r.problems || []).join(" · "));
+      antigravityUi.mode = antigravityUi.draft = r.busy_submit_mode;
+      antigravityUi.saved = true; antigravityUi.problem = "";
+    } catch (e) {
+      antigravityUi.problem = [T.busySubmitFailed, e.message].filter(Boolean).join(" ");
+    } finally {
+      settingsSaving = false;
+      update();
+      refreshSettingsState();
+    }
+  }}, T.busySubmitSave);
+  function update() {
+    save.disabled = locked || !antigravityUiDirty();
+    status.className = antigravityUi.problem ? "bad" : antigravityUi.saved ? "ok" : "muted";
+    status.textContent = antigravityUi.problem || (antigravityUi.saved ? T.busySubmitSaved : locked ? T.readOnly : "");
+  }
+  const panel = section(T.antigravityInput, fields(field(T.busySubmitMode, select, T.busySubmitNote, "", true)),
+    h("div", {class:"row"}, save, status));
+  const showInput = () => { panel.hidden = entryKind(S.coordinator.provider) !== "antigravity"; };
+  coordinatorProvider.addEventListener("change", showInput);
+  showInput(); update();
+  return panel;
+}
 function priceTargets() {
   const targets = new Map();
   function add(model, name) {
@@ -4236,6 +4291,14 @@ function renderSettings(problems = settingsProblems) {
     matches:p => p === nameProblemAt.get("provider") || (p === T.invalidName && !nameProblemAt.size)});
   const newPrice = h("input", {value:newPriceName, placeholder:"model", "aria-label":T.priceName,
     oninput:e => { newPriceName = e.target.value; refreshSettingsState(); }});
+  const providerNames = Object.keys(S.providers);
+  const coordinatorProvider = pick(S.coordinator, "provider", providerNames, providerNames.map(name => {
+    const ak = adapterKind(entryKind(name));
+    return ak ? (ak.coordinatorSupported ? `${name} (Antigravity ACP)` : `${name} (${ak.labels().coordinator})`) : name;
+  }), providerNames.map(name => {
+    const ak = adapterKind(entryKind(name));
+    return !!ak && !ak.coordinatorSupported;
+  }));
   const groups = {
     providers: [section(T.connection,
       Object.entries(S.providers).filter(([name]) => connectionCard(name) === name).map(([name, p]) => providerCard(name, p)),
@@ -4245,18 +4308,11 @@ function renderSettings(problems = settingsProblems) {
       section(T.cooldown, fields(field(T.cooldown, bind(S, "cool_minutes", "number"), T.defaultMinutes(settingsDefaults.cool_minutes))))],
     coordinator: [
       section(T.compactTitle, fields(
-        field(T.provider, pick(S.coordinator, "provider", Object.keys(S.providers),
-          Object.keys(S.providers).map(name => {
-            const ak = adapterKind(entryKind(name));
-            return ak ? (ak.coordinatorSupported ? `${name} (Antigravity ACP)` : `${name} (${ak.labels().coordinator})`) : name;
-          }),
-          Object.keys(S.providers).map(name => {
-            const ak = adapterKind(entryKind(name));
-            return !!ak && !ak.coordinatorSupported;
-          })), "", "", true),
+        field(T.provider, coordinatorProvider, "", "", true),
         field(T.baseModel, bind(S.coordinator, "model")), field(T.effort, pick(S.coordinator, "effort", EFFORTS)),
         field(T.helpersModel, bind(S, "helpers_model"), T.helpersModelHint),
         field(T.helpersEffort, pick(S, "helpers_effort", EFFORTS, [T.helpersEffortDefault, ...EFFORTS.slice(1)]), T.helpersEffortHint))),
+      antigravityInputSection(coordinatorProvider),
       section(T.contextTitle, fields(
         field(T.compactIdle, bind(S.coordinator_compact, "idle_at", "number"), T.defaultTokens(settingsDefaults.coordinator_compact?.idle_at)),
         field(T.compactWorking, bind(S.coordinator_compact, "working_at", "number"), T.defaultTokens(settingsDefaults.coordinator_compact?.working_at))),

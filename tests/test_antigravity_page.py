@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
 git_env.apply()
 
-from hansa import alert, plugin, up, views, web  # noqa: E402
+from hansa import alert, coord_antigravity, plugin, up, views, web  # noqa: E402
 from hansa.desk import public_settings, validate, write_json  # noqa: E402
 from tests.kit import setUpModule, as_home  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
@@ -63,6 +63,51 @@ SCENARIOS = r'''
         check(run("settingsFailure") === "", "the save looks failed: " + message);
         for (const part of present) check(message.includes(part), "missing " + part + ": " + message);
         for (const part of absent) check(!message.includes(part), "unexpected " + part + ": " + message);
+      }
+      console.log(JSON.stringify({ok:true}));
+      return;
+    } else if (ask === "settings-fix-antigravity-input") {
+      const path = "/api/antigravity-ui", settings = given["/api/settings"], zh = process.argv[4] === "zh";
+      settings.antigravity_ui = {busy_submit_mode:"steer"};
+      settings.settings.providers.ag = {kind:"antigravity", model:"gemini-4-neon-high", effort:""};
+      settings.settings.coordinator.provider = "compatible";
+      await run("loadSettings()"); run('showSettingsGroup("coordinator")');
+      const group = () => run("settingsPanels.coordinator");
+      const selector = () => ids["#antigravity-busy-submit-mode"];
+      const save = () => ids["#save-antigravity-input"];
+      const status = () => ids["#antigravity-input-status"];
+      const choose = (el, value) => { el.value = value; el.on.change({target:el}); };
+      check(!visible(selector(), group()), "the selector is visible for a compatible coordinator");
+      const provider = find(el => el.tag === "select" && el.kids.some(o => o.value === "ag"), group());
+      choose(provider, "ag");
+      check(visible(selector(), group()) && selector().value === "steer", "Antigravity's default selector is missing");
+      for (const [mode, words] of [["steer", zh ? "无感注入引导" : "Inject guidance mid-turn"],
+                                  ["queue", zh ? "排队等待" : "Queue until turn finishes"]])
+        check(selector().kids.some(o => o.value === mode && o.textContent.includes(words)), "missing mode " + mode);
+      for (const shortcut of ["/steer mode", "/mode", "Shift+Tab"])
+        check(visibleText(shortcut, group()), "missing terminal shortcut " + shortcut);
+      choose(selector(), "queue");
+      await run("saveSettings()");
+      check(!Object.hasOwn(posted.settings, "antigravity_ui") && !Object.hasOwn(posted.settings, "busy_submit_mode"),
+        "the mode was sent in the main settings draft");
+      check(selector().value === "queue" && !save().disabled && !apiPosts.some(p => p.path === path),
+        "the main settings save did not preserve the separate draft");
+      given[path] = {ok:false, problems:["cannot parse policy"]};
+      await save().click();
+      check(status().className === "bad" && status().textContent.includes("cannot parse policy") && !save().disabled,
+        "a refused save should explain the error and allow retrying");
+      given[path] = {ok:true, busy_submit_mode:"queue"};
+      await save().click();
+      const last = apiPosts.at(-1);
+      check(last.path === path && last.body.busy_submit_mode === "queue", "the separate save sent the wrong request");
+      check(save().disabled && status().textContent.includes(zh ? "已保存" : "saved"), "the save did not confirm success");
+      const loaded = given["/api/settings"];
+      loaded.antigravity_ui = {busy_submit_mode:"queue"}; loaded.from_outside = true;
+      for (const wide of [false, true]) {
+        loaded.read_only = wide; loaded.settings.settings_from_outside = wide;
+        await run("loadSettings()");
+        check(visible(selector(), group()) && selector().value === "queue", "the persisted mode was not loaded");
+        check(selector().disabled && save().disabled, "a read-only page offers editable terminal input settings");
       }
       console.log(JSON.stringify({ok:true}));
       return;
@@ -287,6 +332,85 @@ class AntigravityPageTest(DeskCase):
 
     def test_coordinator_save_notes_explain_live_and_next_start_changes_in_both_languages(self):
         self.page_scenario("antigravity-save")
+
+    def test_terminal_input_settings_show_and_save_the_preference_in_both_languages(self):
+        self.page_scenario("antigravity-input")
+
+    def test_terminal_input_mode_reads_persisted_settings_and_prefers_fresh_live_status(self):
+        headers = {"Authorization": "Bearer " + self.desk.web_token(), "Host": "desk.example"}
+        handler = self.web_handler(self.desk)
+
+        def get(path):
+            code, body, _ = self.web_handler_request(handler, path, headers=headers)
+            self.assertEqual(code, 200)
+            return body
+
+        self.assertEqual(get("/api/settings")["antigravity_ui"], {"busy_submit_mode": "steer"})
+        self.assertEqual(get("/api/antigravity-status")["busy_submit_mode"], "steer")
+        self.assertEqual(coord_antigravity.save_ui_busy_submit_mode(self.desk, "queue"), [])
+        policy = get("/api/settings")
+        self.assertEqual(policy["antigravity_ui"]["busy_submit_mode"], "queue")
+        self.assertNotIn("antigravity_ui", policy["settings"])
+
+        session = self.record_antigravity_start()
+        path = self.desk.state_dir / up.COORDINATOR_STATUS
+        now = time.time()
+        for mode, updated_at, expected, running in (("steer", now, "steer", True),
+                ("invalid", now, "queue", True), ([], now, "queue", True), ("steer", now - 180, "queue", False)):
+            with self.subTest(mode=mode, running=running):
+                write_json(path, {**session, "busy_submit_mode": mode, "updated_at": updated_at})
+                reply = get("/api/antigravity-status")
+                self.assertEqual((reply["busy_submit_mode"], reply["running"]), (expected, running))
+        self.assertEqual(get("/api/settings")["antigravity_ui"]["busy_submit_mode"], "queue")
+
+    def test_terminal_input_save_uses_the_settings_guards(self):
+        path = "/api/antigravity-ui"
+        body = {"busy_submit_mode": "queue"}
+        for headers in ({"Authorization": None}, {"Authorization": "Bearer invalid"},
+                        {"X-Hansa": None}, {"X-Hansa": "yes"}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.settings_post(path, body, headers)[0], 403)
+        for headers in ({"Host": "desk.example"}, {"X-Forwarded-Host": "desk.example"}):
+            with self.subTest(headers=headers):
+                self.assert_settings_refused_from_outside(*self.settings_post(path, body, headers)[:2])
+
+        write_json(self.desk.settings_path, {**self.desk.settings(), "settings_from_outside": True})
+        wide = self.web_handler(self.desk, "0.0.0.0")
+        auth = {"Authorization": "Bearer " + self.desk.web_token(), "X-Hansa": "1"}
+        self.assertTrue(self.web_handler_request(wide, "/api/settings", headers=auth)[1]["read_only"])
+        code, reply, _ = self.web_handler_request(wide, path, method="POST", headers=auth, data=json.dumps(body).encode())
+        self.assertEqual((code, reply["ok"], reply["code"]), (200, False, "page_read_only"))
+        self.assertFalse(coord_antigravity.policy_path(self.desk).exists())
+        self.assertEqual(self.settings_post(path, body, {"Host": "desk.example"})[:2], (200, {"ok": True, **body}))
+
+    def test_terminal_input_save_validates_mode_and_preserves_policy(self):
+        path = "/api/antigravity-ui"
+        policy_path = coord_antigravity.policy_path(self.desk)
+        override = {"memory": {"enabled": False}, "ui": {"other_preference": True}}
+        write_json(policy_path, override)
+        before = policy_path.read_bytes()
+        for body in ({}, *({"busy_submit_mode": bad} for bad in (None, 1, True, ["queue"], {}, "QUEUE", " queue", "inject"))):
+            with self.subTest(body=body):
+                code, reply, _ = self.settings_post(path, body, {})
+                self.assertEqual((code, reply["code"], reply["field"]), (400, "invalid_value", "busy_submit_mode"))
+                self.assertIn("steer or queue", reply["problems"][0])
+                self.assertEqual(policy_path.read_bytes(), before)
+
+        settings_before = self.desk.settings_path.read_bytes()
+        for mode in ("queue", "steer"):
+            with self.subTest(mode=mode):
+                body = {"busy_submit_mode": mode}
+                self.assertEqual(self.settings_post(path, body, {})[:2], (200, {"ok": True, **body}))
+                self.assertEqual(json.loads(policy_path.read_bytes()), {**override, "ui": {**override["ui"], **body}})
+                self.assertEqual(self.desk.settings_path.read_bytes(), settings_before)
+
+        for content, fragment in ((b"{bad", "cannot parse"), (b"[]", "JSON object"), (b'{"ui": []}', "ui must")):
+            with self.subTest(content=content):
+                policy_path.write_bytes(content)
+                code, reply, _ = self.settings_post(path, {"busy_submit_mode": "queue"}, {})
+                self.assertEqual((code, reply["ok"]), (200, False))
+                self.assertIn(fragment, reply["problems"][0])
+                self.assertEqual(policy_path.read_bytes(), content)
 
     def record_antigravity_start(self):
         started_at = time.time()

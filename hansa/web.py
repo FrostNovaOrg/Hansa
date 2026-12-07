@@ -29,7 +29,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import alert, cost, disk, gaps, goals, history, notes, page_messages, pictures, price_catalog, release, run, views
+from . import alert, coord_antigravity, cost, disk, gaps, goals, history, notes, page_messages, pictures, price_catalog, release, run, views
 from .desk import Desk, KeyScrubError, SettingsError, account_web_token, compact_settings, coordinator_adapter_kind, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
 from .run import CHECK_PROVIDER_TIMEOUT, check_provider
 from .run_providers import run_output_hidden
@@ -298,14 +298,23 @@ def _antigravity_coordinator(settings: dict) -> bool:
     return bool(coordinator_adapter_kind(provider)) and provider.get("kind") == "antigravity"
 
 
+def _antigravity_busy_submit_mode(policy: dict) -> str:
+    ui = policy.get("ui")
+    mode = ui.get("busy_submit_mode") if isinstance(ui, dict) else None
+    return mode if mode in coord_antigravity.BUSY_SUBMIT_MODES else "steer"
+
+
 def _antigravity_status(desk: Desk) -> dict:
-    from .coord_antigravity import load_policy
     from .notify import live_antigravity_status
 
     live = live_antigravity_status(desk)
-    aa = load_policy(desk).get("auto_approve")
+    policy = coord_antigravity.load_policy(desk)
+    aa = policy.get("auto_approve")
     aa = aa if isinstance(aa, dict) else {}
-    return {"running": live is not None, "status": live or {}, "auto_approve": {
+    mode = (live or {}).get("busy_submit_mode")
+    if mode not in coord_antigravity.BUSY_SUBMIT_MODES:
+        mode = _antigravity_busy_submit_mode(policy)
+    return {"running": live is not None, "status": live or {}, "busy_submit_mode": mode, "auto_approve": {
         "enabled": bool(aa.get("enabled", True)), "backend": str(aa.get("backend", "agy_acp")),
         "two_stage": bool(aa.get("two_stage", True)),
     }}
@@ -730,8 +739,10 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 # and whether this request came from outside this machine, where the page cannot save them
                 # and whether hansa serve runs older code than is installed (run.serve_code): what to do about it
                 stale = run.serve_code(desk, run.server_state(desk))
+                mode = _antigravity_busy_submit_mode(coord_antigravity.load_policy(desk))
                 return self._send(200, {**public_settings(desk), "disk_free": disk.desk_free(desk)[0],
-                                        "from_outside": outside(self.headers), "serve_code": stale,
+                                        "from_outside": outside(self.headers), "read_only": everyone_outside,
+                                        "serve_code": stale, "antigravity_ui": {"busy_submit_mode": mode},
                                         **({"serve_code_message": page_messages.describe(stale)} if stale else {})})
             if url.path == "/api/cost/calendar":
                 return self._send(200, cost.calendar(desk))
@@ -810,13 +821,20 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                 if everyone_outside:  # the key and the page's answers travel unencrypted there: it only shows
                     return self._page_read_only()
                 if path not in OUTSIDE_OPEN_POSTS and self._settings_refused():
-                    settings = path in ("/api/settings", "/api/key")
+                    settings = path in ("/api/settings", "/api/key", "/api/antigravity-ui")
                     code = "settings_local_only" if settings else "outside_local_only"
                     problem = SETTINGS_LOCAL_ONLY if settings else OUTSIDE_LOCAL_ONLY.format(path=path)
                     return self._send(200, {"ok": False, "code": code, "problems": [problem],
                                             "problem_details": [{"code": code, "values": {}}]})
                 if path == "/api/settings":
                     return self._send(200, _save_settings(desk, body))
+                if path == "/api/antigravity-ui":
+                    mode = body.get("busy_submit_mode")
+                    if not isinstance(mode, str) or mode not in coord_antigravity.BUSY_SUBMIT_MODES:
+                        return self._bad_request("invalid_value", "busy_submit_mode", "busy_submit_mode must be steer or queue")
+                    problems = coord_antigravity.save_ui_busy_submit_mode(desk, mode)
+                    return self._send(200, {"ok": False, "problems": problems} if problems else
+                                      {"ok": True, "busy_submit_mode": mode})
                 if path == "/api/prices/fetch":
                     targets = body.get("targets")
                     if "targets" in body and (
