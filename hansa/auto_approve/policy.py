@@ -57,7 +57,6 @@ that no LLM classifier may ever override:
 from __future__ import annotations
 
 import fnmatch
-import glob
 import json
 import os
 import re
@@ -631,6 +630,25 @@ def _glob_reaches(pattern: str, hard: list[tuple[str, str]]) -> str:
     return ""
 
 
+def _glob_including_hidden(pattern: str) -> list[str]:
+    """Expand a normalized absolute glob, including dotfiles, on Python 3.9 as well."""
+    folder, name = os.path.split(pattern)
+    folders = _glob_including_hidden(folder) if any(c in folder for c in "*?[") else [folder]
+    matches = []
+    for parent in folders:
+        if any(c in name for c in "*?["):
+            try:
+                names = os.listdir(parent)
+            except OSError:
+                continue
+            matches.extend(os.path.join(parent, entry) for entry in fnmatch.filter(names, name))
+        else:
+            path = os.path.join(parent, name)
+            if os.path.lexists(path):
+                matches.append(path)
+    return matches
+
+
 def _has_brace_expansion(word: str) -> bool:
     return bool(re.search(r"\{[^{}]*(?:,|\.\.)[^{}]*\}", word))
 
@@ -668,7 +686,7 @@ def _scope_one(
                 scope.refusal = why
                 return
             try:
-                matches = glob.glob(base, include_hidden=True)
+                matches = _glob_including_hidden(base)
             except (OSError, ValueError, re.error):
                 matches = []
             if len(matches) > _MAX_GLOB_MATCHES:
@@ -1112,7 +1130,7 @@ def _candidate_refusal(
                 if why:
                     return why
             try:
-                matches = glob.glob(base, include_hidden=True)[:_MAX_GLOB_MATCHES]
+                matches = _glob_including_hidden(base)[:_MAX_GLOB_MATCHES]
             except (OSError, ValueError, re.error):
                 matches = []
             for m in matches:

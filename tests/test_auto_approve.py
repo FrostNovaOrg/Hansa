@@ -3748,7 +3748,7 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
         from hansa.auto_approve.policy import _plain_words, _prose_split
 
         body = "multi\nline task"
-        for extra in ("';'", "'CLAUDE.md'", "'&&'", "'|'", "'>'", "'a;b'", "\;", "'.hansa/desk.json'"):
+        for extra in ("';'", "'CLAUDE.md'", "'&&'", "'|'", "'>'", "'a;b'", r"\;", "'.hansa/desk.json'"):
             command = f"hansa add lane-a '{body}' {extra}"
             with self.subTest(command=command):
                 self.assertIsNotNone(_plain_words(command))

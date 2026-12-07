@@ -713,7 +713,10 @@ for line in sys.stdin:
                 self.assertEqual(host.driver.context_used, 32_000)
                 self.assertEqual(host.driver.session_id, "smart-sess-1")
 
-                # 3. Exceeding hard_rotate_tokens (440k) when /compact fails to shrink triggers session rotation
+                # 3. A stale /compact report defers rotation until a real turn confirms high usage.
+                await host.send_prompt("HIGH_STICKY", origin="principal")
+                self.assertEqual(host.driver.session_id, "smart-sess-1")
+                self.assertIs(host.driver.context_used_stale, True)
                 await host.send_prompt("HIGH_STICKY", origin="principal")
                 self.assertEqual(host.driver.session_id, "smart-sess-2")
                 self.assertLess(host.driver.context_used, 440_000)

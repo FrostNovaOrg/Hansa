@@ -18,7 +18,7 @@ import signal
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional, Union
 
 from .. import __version__ as HANSA_VERSION
 
@@ -279,8 +279,8 @@ def _to_plain_dict(obj: Any) -> dict[str, Any]:
 # A permission handler resolves autonomously: True allows once, False / None rejects once. A str
 # (legacy option id) is honoured only for its allow/reject intent: pick_option() still chooses the
 # exact *_once option, so a handler can never grant `allow_always` or answer `reject_always`.
-PermissionHandler = Callable[[PermissionPromptEvent], Awaitable["bool | str | None"]]
-EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+PermissionHandler = Callable[[PermissionPromptEvent], Awaitable[Optional[Union[bool, str]]]]
+EventCallback = Callable[[dict[str, Any]], Optional[Awaitable[None]]]
 
 PERMISSION_HANDLER_TIMEOUT_SEC = 30.0
 # RT-7: seconds an in-flight tool call without a toolCallId may pause the stall watchdog at most (its end

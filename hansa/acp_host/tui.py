@@ -84,22 +84,22 @@ def _format_status_line(desk: Desk, snap: dict[str, Any]) -> str:
 
 
 def _approval_notice(ev: dict[str, Any]) -> str:
-    match ev.get("type"):
-        case "auto_approve_decision" if ev.get("decision") == "deny":
-            reason = " ".join(ev["reason"].split())
-            if len(reason) > 180:
-                reason = reason[:177].rstrip() + "…"
-            return f"[auto-review denied] {ev.get('tool_name') or 'tool'} ({ev['role']}) — {reason} See /approval."
-        case "approval_challenge":
-            return (f"[approval challenge] {ev['tool_name']} ({ev['risk']}) · ID {ev['tool_call_id']}. "
-                    f"Inspect with /approval {ev['tool_call_id']} or grant one retry with /approve {ev['tool_call_id']}.")
-        case "approval_alert":
-            return f"[auto-review Tier-0 only] {ev['message']} See /autoreview or record what is needed with hansa ask."
-        case "approval_lockdown":
-            ids = ev.get("challenge_ids") or []
-            challenges = f" Challenge IDs: {', '.join(ids)}." if ids else ""
-            return (f"[auto-review LOCKDOWN] {ev['role']} ({ev['session_id']}) — {ev['reason']}."
-                    f"{challenges} Tier 0 remains active. See /approval, /autoreview or hansa ask.")
+    event_type = ev.get("type")
+    if event_type == "auto_approve_decision" and ev.get("decision") == "deny":
+        reason = " ".join(ev["reason"].split())
+        if len(reason) > 180:
+            reason = reason[:177].rstrip() + "…"
+        return f"[auto-review denied] {ev.get('tool_name') or 'tool'} ({ev['role']}) — {reason} See /approval."
+    if event_type == "approval_challenge":
+        return (f"[approval challenge] {ev['tool_name']} ({ev['risk']}) · ID {ev['tool_call_id']}. "
+                f"Inspect with /approval {ev['tool_call_id']} or grant one retry with /approve {ev['tool_call_id']}.")
+    if event_type == "approval_alert":
+        return f"[auto-review Tier-0 only] {ev['message']} See /autoreview or record what is needed with hansa ask."
+    if event_type == "approval_lockdown":
+        ids = ev.get("challenge_ids") or []
+        challenges = f" Challenge IDs: {', '.join(ids)}." if ids else ""
+        return (f"[auto-review LOCKDOWN] {ev['role']} ({ev['session_id']}) — {ev['reason']}."
+                f"{challenges} Tier 0 remains active. See /approval, /autoreview or hansa ask.")
     return ""
 
 
