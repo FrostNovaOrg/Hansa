@@ -717,6 +717,33 @@ async def _run_pi_tui_async(
         prompt_queue.clear()
         await send_queue_update()
 
+    async def change_queued_item(action: str, selector: Any, *, by_id: bool = False, steer: bool = False) -> None:
+        position = -1
+        if type(selector) is int and selector > 0:
+            if by_id:
+                position = next((i for i, item in enumerate(prompt_queue) if item["id"] == selector), -1)
+            elif selector <= len(prompt_queue):
+                position = selector - 1
+        if position < 0:
+            if by_id:
+                error = "找不到指定 ID 对应的排队请求。"
+            elif not prompt_queue:
+                error = "排队为空，没有可选的编号。"
+            else:
+                error = f"无效的排队编号：请输入 1 到 {len(prompt_queue)} 之间的整数。"
+            await bridge.send({"type": "command_result", "text": error})
+            return
+
+        item = prompt_queue[position]
+        del prompt_queue[position]
+        if action == "top":
+            prompt_queue.appendleft(item)
+            if steer and active_turn is not None:
+                spawn_cancel(active_turn)
+        await send_queue_update()
+        if action == "edit":
+            await bridge.send({"type": "queue_popped", **item})
+
     async def on_client_message(msg: dict[str, Any]) -> asyncio.Task[Any] | None:
         mtype = str(msg.get("type") or "")
         if mtype == "quit":
@@ -741,6 +768,11 @@ async def _run_pi_tui_async(
             return None
         if mtype == "clear_queue":
             await clear_queue()
+            return None
+        if mtype in ("queue_drop", "queue_edit", "queue_top"):
+            by_id = "id" in msg
+            await change_queued_item(mtype.removeprefix("queue_"), msg.get("id" if by_id else "index"),
+                                     by_id=by_id, steer=msg.get("steer") is True)
             return None
         if mtype == "paste_image":
             return spawn_tracked(paste_image(), paste_tasks, 1)
@@ -770,14 +802,24 @@ async def _run_pi_tui_async(
                 await enqueue(steer_argument(raw_line), steer=True)
                 return None
             if cmd == "/queue":
-                if arg.lower() == "clear":
+                action, *index_arg = arg.lower().split(None, 1) or [""]
+                if action == "clear" and not index_arg:
                     await clear_queue()
-                elif not arg:
+                elif not action:
                     lines = [f"排队的请求（{len(prompt_queue)} 条）"]
                     lines.extend(f"#{item['id']} {item['preview']}" for item in queued_items())
                     await bridge.send({"type": "command_result", "text": "\n".join(lines)})
+                elif action in ("drop", "edit", "top", "steer"):
+                    index = None
+                    if index_arg and re.fullmatch(r"[+-]?[0-9]+", index_arg[0]):
+                        try:
+                            index = int(index_arg[0])
+                        except ValueError:
+                            pass  # larger than Python's integer string conversion limit
+                    await change_queued_item("top" if action == "steer" else action, index, steer=action == "steer")
                 else:
-                    await bridge.send({"type": "command_result", "text": "用法：/queue 或 /queue clear"})
+                    await bridge.send({"type": "command_result",
+                                       "text": "用法：/queue [clear|drop <n>|edit <n>|top <n>|steer <n>]"})
                 return None
             if not host_ready.is_set() or host is None:
                 await bridge.send({"type": "system_log", "level": "warn", "text": "协调席仍在连接中，请稍候…"})
