@@ -1707,6 +1707,10 @@ function main() {
 
     if (t === "status") {
       if (msg.snapshot) state.snapshot = msg.snapshot;
+      // a desk renamed on the web page while this coordinator runs (the host follows settings.json live)
+      const liveDeskName = typeof msg.desk_name === "string" && msg.desk_name.trim() ? msg.desk_name
+        : (typeof msg.snapshot?.desk_name === "string" && msg.snapshot.desk_name.trim() ? msg.snapshot.desk_name : "");
+      if (liveDeskName) state.deskName = liveDeskName;
       if (msg.serve_summary) state.serveSummary = msg.serve_summary;
       // A06: an empty list from the host means "none advertised": clear stale choices instead of keeping them
       if (Array.isArray(msg.models)) state.models = msg.models;

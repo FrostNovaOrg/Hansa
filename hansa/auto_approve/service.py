@@ -231,6 +231,20 @@ class AutoApprovalService:
         self.challenges.clear_all()
         return self._mode_revision
 
+    async def update_no_read_roots(self, roots: list[Path]) -> int:
+        """Replace the no-read floor live (the principal changed workers_may_not_read on the web page).
+
+        Taken under `_eval_lock`, so no Tier-2 review is mid-flight while the floor changes, then
+        bump_mode_revision(): Tier-1 cached allows, the ledger and open challenges decided under the old floor are
+        dropped, and a review that started before the change fails its still_current check (denied). Tier 0 reads
+        self.no_read_roots on every call, and the new list is in place before the lock is waited for, so a call
+        arriving while a review holds the lock already meets the new floor. Returns the new revision."""
+        new_roots = [Path(r).resolve() for r in roots]
+        self.no_read_roots = list(new_roots)
+        async with self._eval_lock:
+            self.no_read_roots = new_roots
+            return self.bump_mode_revision()
+
     def _session_state(self, session_id: str) -> SessionApprovalState:
         st = self._sessions.get(session_id)
         if st is None:
