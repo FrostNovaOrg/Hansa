@@ -36,6 +36,21 @@ from tests.kit import setUpModule, HELPER_DENY_LINE, NEED_PROCESSES, NEED_UNIX_S
 from tests.desk_case import DeskCase, probe_minutes  # noqa: E402
 
 
+TRAILING_V1_CASES = (
+    ("https://api.anthropic.com/v1", "https://api.anthropic.com"),
+    ("https://api.anthropic.com/v1/", "https://api.anthropic.com"),
+    ("http://localhost:8080/api/anthropic/v1/", "http://localhost:8080/api/anthropic"),
+    ("https://proxy.example.com/v1/messages", "https://proxy.example.com"),
+    ("https://[::1]/proxy/V1/MESSAGES/?route=/v1#section", "https://[::1]/proxy?route=/v1#section"),
+    ("https://proxy.example.com", ""), ("https://v1/", ""), ("https://proxy.example.com/v10", ""),
+    ("https://proxy.example.com/v1/messages/batch", ""), ("https://proxy.example.com/?next=/v1", ""),
+    ("ftp://proxy.example.com/v1", ""), ("//proxy.example.com/v1", ""), ("https:///v1", ""),
+    ("https://:443/v1", ""), ("https://[bad/v1", ""), ("https://host:bad/v1", ""),
+    ("https://bad host/v1", ""), ("https://bad%2fhost/v1", ""), ("https://<host>/v1", ""),
+    ("https://host:65536/v1", ""), ("not a URL", ""), ("", ""),
+)
+
+
 class ProviderTest(DeskCase):
     def test_display_redacts_before_escaping_and_keeps_formatted_provider_detail(self):
         from hansa import release
@@ -1967,6 +1982,41 @@ class ProviderTest(DeskCase):
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), checked["detail"])
         self.assertTrue(self.page_post("/api/key", {"provider": "claude", "key": "sk-page-model-key"})["ok"])
         self.assertEqual(provider_problem(self.desk, self.desk.settings(), "claude"), "")
+
+    def test_strip_trailing_v1(self):
+        from hansa.run_providers import strip_trailing_v1
+        for url, expected in TRAILING_V1_CASES:
+            with self.subTest(url=url):
+                self.assertEqual(strip_trailing_v1(url), expected)
+
+    def test_compatible_unknown_model_check_suggests_stripping_a_trailing_api_route(self):
+        from hansa import run
+        s = self.desk.settings()
+        base = "https://proxy.example.com/anthropic"
+        answer = subprocess.CompletedProcess([], 1, json.dumps({"is_error": True, "api_error_status": 404,
+                                              "result": "API Error: 404 unknown model"}), "")
+        self.desk.write_key("claude", "sk-fixture-check")
+        prefix = run.model_text("opus", kind="compatible")
+        for suffix in ("", "/v1/messages/"):
+            with self.subTest(suffix=suffix):
+                s["providers"]["claude"] = {"kind": "compatible", "model": "opus", "effort": "", "base_url": base + suffix}
+                self.assertEqual(self.desk.save_settings(s), [])
+                with unittest.mock.patch.object(run.subprocess, "run", return_value=answer):
+                    check = run.check_provider(self.desk, "claude")
+                self.assertFalse(check["ok"])
+                msg = check["detail_message"]
+                self.assertEqual(msg["code"], "provider_model")
+                if not suffix:
+                    self.assertEqual(check["detail"], prefix)
+                    self.assertNotIn("suggested", msg["values"])
+                    continue
+                self.assertTrue(check["detail"].startswith(prefix))
+                self.assertEqual(msg["values"]["suggested"], base)
+                for lang, phrase in (("en", "unknown model"), ("zh", "误报为未知模型")):
+                    page = self.message_page(language=lang, check=check)
+                    for field in ("check", "status"):
+                        for word in ("/v1/messages", "404", phrase, base):
+                            self.assertIn(word, page[field])
 
     def test_unknown_model_ping_and_page_check_start_the_same_rest(self):
         from hansa import run
@@ -5157,6 +5207,38 @@ class ProviderTest(DeskCase):
     # `connection`, a row per entry on it.
     def test_with_no_connection_entries_each_card_shows_its_own_row_and_add_a_model_without_a_connection_choice(self):
         self.run_settings_fix_scenario("models-none")
+
+    def test_endpoint_warning_updates_in_place_and_the_correction_respects_read_only(self):
+        branch = '    } else throw new Error("unknown regression scenario: " + ask);'
+        scenario = r'''
+    } else if (ask === "settings-fix-endpoint") {
+      for (const [url, want] of given.endpointCases)
+        check(run("stripTrailingV1(" + JSON.stringify(url) + ")") === want, "wrong suggestion for " + url);
+      const base = "https://api.anthropic.com", pasted = base + "/v1/";
+      const card = () => find(el => el.attrs["data-provider-card"] === "compatible");
+      const warning = () => find(el => el.className.split(" ").includes("endpoint-warning"), card());
+      const input = find(el => el.tag === "input" && el.value === "https://example.org", card());
+      check(warning().hidden, "warning on a base URL");
+      input.focus(); change(input, pasted);
+      check(!warning().hidden && warning().textContent.includes("/v1/v1/messages"), "missing route warning");
+      check(document.activeElement === input && card().contains(input), "typing replaced the focused endpoint");
+      change(input, base); check(warning().hidden, "manual correction left warning visible");
+      change(input, pasted);
+      await warning().querySelector("button").click();
+      check(input.value === base && run("S.providers.compatible.base_url") === base, "correction lost");
+      check(warning().hidden && run('settingsBadge.getAttribute("data-tone")') === "dirty", "draft state after correction");
+
+      const saved = given["/api/settings"];
+      saved.from_outside = true; saved.settings.settings_from_outside = false;
+      saved.settings.providers.compatible.base_url = pasted;
+      await run("loadSettings()");
+      const locked = warning().querySelector("button");
+      check(!warning().hidden && locked.disabled, "correction available in read-only mode");
+      await locked.click();
+      check(run("S.providers.compatible.base_url") === pasted && !run("settingsDirty()"), "edited a locked endpoint");
+'''
+        self.PAGE_HARNESS = self.PAGE_HARNESS.replace(branch, scenario + branch)
+        self.run_settings_fix_scenario("endpoint", {"endpointCases": TRAILING_V1_CASES})
 
     def test_changing_a_rows_model_and_effort_saves_only_that_entrys_model_and_effort(self):
         self.run_settings_fix_scenario("models-edit")

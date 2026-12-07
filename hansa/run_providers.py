@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from . import account, after
 from .desk import (
@@ -400,6 +401,25 @@ def model_text(model: str, *, kind: str = "compatible") -> str:
     """A model rest has no deadline; use the same remedy in checks and provider views. kind: the provider's."""
     return (f"the provider does not know model {model}; rests until a check answers or the principal changes "
             + model_change_text(kind))
+
+
+def strip_trailing_v1(url: str) -> str:
+    """Suggest a base URL by removing only the final API route, preserving query and fragment."""
+    if not isinstance(url, str) or re.search(r"[\s\\\x00-\x1f\x7f]", url):
+        return ""
+    match = re.fullmatch(r"(https?://[^/?#]+(?:/[^?#]*)?)/v1(?:/messages)?/?([?#].*)?", url, re.I | re.ASCII)
+    if not match:
+        return ""
+    try:
+        parts = urlsplit(url)
+        # urlsplit separates the authority but also accepts forbidden host characters.
+        host = unquote(parts.hostname or "")
+        if not host or re.search(r"[\s\x00-\x1f\x7f#%/<>?@\[\\\]\^|]", host):
+            return ""
+        parts.port  # raises ValueError for a malformed or out-of-range port
+    except ValueError:
+        return ""
+    return match[1] + (match[2] or "")
 
 
 def rest_text(st: dict) -> str:
@@ -1024,7 +1044,7 @@ def check_provider(desk: Desk, name: str, timeout: int = CHECK_PROVIDER_TIMEOUT,
     (the program a recorded hansa serve start runs), else through this process's; Codex always uses its adapter.
     A good answer names any
     rest_ended (quota, login, model) or rest_kept (credit), separately from the model detail."""
-    from .page_messages import annotate, provider
+    from .page_messages import TRAILING_V1_NOTE, annotate, provider
     s = desk.settings()
     p = provider_entry(s, name)
     if not p:
@@ -1061,11 +1081,14 @@ def check_provider(desk: Desk, name: str, timeout: int = CHECK_PROVIDER_TIMEOUT,
             detail += ": answered, but stopped at the turn limit" if stopped else ""
         elif plan:
             detail = "provider message " + credit_plan_text(desk.redact(plan))
+        elif kind == "model":
+            detail = model_text(p["model"], kind=p["kind"])
+            if p.get("kind") == "compatible" and (suggested := strip_trailing_v1(p.get("base_url", ""))):
+                detail += TRAILING_V1_NOTE + suggested
         else:
             said = re.search(r'"message"\s*:\s*"([^"]{1,120})"', f"{run_diagnostic(run)} {r.stderr}")
             # the answer is redacted before the cut, which could split a key
-            detail = model_text(p["model"], kind=p["kind"]) if kind == "model" else \
-                (why or desk.redact((run.get("result") or r.stderr or r.stdout or "no answer").strip())[:200]) + \
+            detail = (why or desk.redact((run.get("result") or r.stderr or r.stdout or "no answer").strip())[:200]) + \
                 (f": {said.group(1)}" if said and why else "")
     except subprocess.TimeoutExpired:
         ok, detail = False, f"no answer in {timeout}s"
