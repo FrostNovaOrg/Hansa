@@ -113,9 +113,11 @@ async function launch({ realComponents = false, terminalRows } = {}) {
   const socket = Object.assign(new EventEmitter(), {
     setEncoding() {},
     write(line) { sent.push(JSON.parse(line)); },
+    end() { this.ended = true; },
   });
   let screen;
   const signals = {};
+  const exitCodes = [];
   const imports = {
     "node:fs": { default: { readFileSync: () => "tok", unlinkSync() {} } },
     "node:net": { default: { createConnection: () => socket } },
@@ -123,6 +125,7 @@ async function launch({ realComponents = false, terminalRows } = {}) {
       default: {
         argv: ["node", "main.mjs", "--socket", "s", "--token-file", "t"], cwd: () => "/desk",
         on(name, fn) { signals[name] = fn; },
+        exit(code) { exitCodes.push(code); },
       },
     },
     "@earendil-works/pi-tui": {
@@ -204,7 +207,7 @@ async function launch({ realComponents = false, terminalRows } = {}) {
   const [, transcript, , activity, queuePanel] = screen.children;
   const editor = screen.focus;
   return {
-    mod: entry.namespace, screen, sent, editor, transcript, activity, queuePanel, signals,
+    mod: entry.namespace, screen, sent, editor, transcript, activity, queuePanel, signals, socket, exitCodes,
     reply: (type, fields) => socket.emit("data", JSON.stringify({ type, ...fields }) + "\n"),
     raw: (chunk) => socket.emit("data", chunk),
     // what the TUI does with a key: the input listeners first, then the overlay or the focused editor
@@ -230,6 +233,7 @@ const state = {
     model: "gemini-4-neon-extra-long-model-name", thought_level: "xhigh", context_used: 400000,
     auto_approve: { mode: "auto" }, active_helpers: [{ role: "reviewer" }], stall: { stalled: true, elapsed_sec: 99 },
     keepalive: { state: "active", next_ping_in_sec: 200, cache_hits: 3, workers_extending: true },
+    challenges: [{ tool_call_id: "one" }, { tool_call_id: "two" }],
   },
   serveSummary: { running: 3, review: 2, releases: 1, asks: 4, at: 0 },
   connected: true, busy: true, showToolDetails: true, queuedPrompts: 5, ctrlCHint: true,
@@ -1008,8 +1012,8 @@ function checkHelperWidths(app, label) {
 }
 
 // the picker shows, for the selected challenge, its risk, ID, tool, command preview and cwd at every width
-function checkApprovePicker(overlay, previewWord, cwd) {
-  for (const width of [20, 40, 80, 120]) {
+function checkApprovePicker(overlay, previewWord, cwd, reason = "") {
+  for (let width = 20; width <= 120; width++) {
     const rows = overlay.render(width);
     widthsOk("approve picker", rows, width);
     const text = plain(rows.join("\n"));
@@ -1020,9 +1024,13 @@ function checkApprovePicker(overlay, previewWord, cwd) {
     const detail = rows.map(plain).map((r) => r.replace(/^[│\s]+|[│\s]+$/g, ""));
     const cwdAt = detail.findIndex((r) => /^cwd( |$)/.test(r));
     assert(cwdAt > 0, `a cwd row at ${width}:\n${text}`);
+    const hint = detail.slice(cwdAt + 1).join(" ").replace(/\s+/g, " ");
+    assert.match(hint, /d 忽\s*略/, `dismiss hint at ${width}: ${hint}`);
+    if (reason) assert(detail.some((row) => /^原因 /.test(row)), `reason label at ${width}`);
     if (width >= 80) {
       assert(detail.slice(cwdAt).join("").replace(/\s+/g, "").includes(`cwd${cwd}`.replace(/\s+/g, "")), `whole cwd at ${width}`);
       assert(text.includes(previewWord), `preview at ${width}`);
+      assert(text.includes(reason), `reason at ${width}`);
       const id = overlay.list.getSelectedItem().value;
       assert(text.replace(/[│\s]+/g, "").includes(`ID${id}`), `full ID at ${width}`);
     }
@@ -1073,6 +1081,11 @@ function checkApprovePicker(overlay, previewWord, cwd) {
   a.screen.overlay.list.onCancel();
   assert.equal(a.screen.overlay, null);
   assert.equal(a.sent.length, before);
+  assert.equal(a.press("alt+a")?.consume, true);
+  a.screen.overlay.list.setSelectedIndex(1);
+  a.press("d");
+  assert.equal(a.screen.overlay, null);
+  assert.deepEqual(a.sent.slice(before), [{ type: "slash", line: "/approval dismiss call-python-03" }]);
   // with an id or "last" it goes straight to the host
   for (const line of ["/approve last", "/approve call-older-0001"]) {
     a.editor.onSubmit(line);
@@ -1091,6 +1104,7 @@ const manyChallenges = Array.from({ length: 9 }, (_, i) => ({
   tool_call_id: `toolu_${String(i).padStart(2, "0")}_challenge_id_long`, challenge: `c${i}`, tool_name: "run_command",
   risk: ["low", "medium", "high"][i % 3], role: i % 2 ? "helper:operator" : "coordinator",
   args: { CommandLine: `python3 -m unittest ${"tests.test_module_with_a_long_name ".repeat(6)}-v # ${i}` },
+  reason: `需要确认 #${i} ${longCjk}`,
   cwd: `/Users/someone/work/desk/worktrees/a/very/deep/repository/folder/number-${i}/sub`, created_at: i,
 }));
 // What the TUI shows of the picker in a cols x rows terminal: rendered at the overlay's width, cut at its maxHeight.
@@ -1112,6 +1126,8 @@ function checkPickerFits(app, cols, rows) {
     const detail = shown.map((r) => r.replace(/^[│\s]+|[│\s]+$/g, ""));
     const cwdAt = detail.findIndex((r) => /^cwd( |$)/.test(r));
     assert(cwdAt > 0, `cwd row shown at ${cols}x${rows}, selection ${index}:\n${shown.join("\n")}`);
+    assert(detail.some((row) => /^原因 /.test(row)), `reason shown at ${cols}x${rows}`);
+    assert.match(detail.slice(cwdAt + 1).join(" ").replace(/\s+/g, " "), /d 忽\s*略/);
     const selected = shown.find((r) => r.includes("→ "));
     assert.match(selected, /→ \[(low|medium|high)\]/, `risk badge on the selected row at ${cols}x${rows}`);
     if (cols >= 120) {
@@ -1141,6 +1157,89 @@ for (const [cols, rows] of [[120, 24], [120, 32], [80, 24], [40, 24], [20, 24], 
   assert.equal(rowsShown.length, 8);
 }
 
+async function checkDisconnect({ realComponents = false } = {}) {
+  const useReal = realComponents && real;
+  const enter = useReal ? "\r" : "enter";
+  const ctrlC = useReal ? "\x03" : "ctrl+c";
+  for (const [event, reason, exitKey] of [
+    ["end", "协调席连接已关闭", enter],
+    ["error", "read ECONNRESET", "q"],
+    ["end", "协调席连接已关闭", ctrlC],
+  ]) {
+    const app = await launch({ realComponents });
+    app.reply("init", { snapshot: { busy: true } });
+    app.editor.onSubmit("/effort");
+    app.editor.setText("unsent draft");
+    assert(app.screen.overlay);
+    assert(app.activity.children.length > 0);
+    const before = app.sent.length;
+    if (event === "error") app.socket.emit("error", new Error(reason));
+    else app.socket.emit("end");
+    app.socket.emit("end");  // the first disconnect owns the notice
+    assert.equal(app.screen.overlay, null);
+    assert.equal(app.activity.children.length, 0);
+    assert.equal(app.exitCodes.length, 0);
+    assert.equal(app.screen.stops, undefined);
+    const notices = app.transcript.children.filter((child) => plain(child.badge || "") === "[disconnected]");
+    assert.equal(notices.length, 1);
+    const [notice] = notices;
+    for (const word of [reason, "hansa coordinator --continue", "hansa up", "Enter", "Ctrl+C"]) {
+      assert(notice.text.includes(word), word);
+    }
+    for (let width = 20; width <= 120; width++) widthsOk("disconnect notice", notice.render(width), width);
+    app.editor.onSubmit("discard this send");
+    app.press("x");
+    app.press("\n");
+    app.reply("status", { snapshot: { busy: true } });
+    assert.equal(app.activity.children.length, 0);
+    assert.equal(app.editor.getText(), "unsent draft");
+    assert.equal(app.exitCodes.length, 0);
+    app.press(exitKey);
+    assert.deepEqual(app.exitCodes, [0]);
+    assert.equal(app.screen.stops, 1);
+    assert.equal(app.sent.length, before);
+  }
+
+  const app = await launch({ realComponents });
+  app.reply("shutdown");
+  app.socket.emit("end");
+  app.socket.emit("error", new Error("closed"));
+  assert.deepEqual(app.exitCodes, [0]);
+  assert.equal(app.screen.stops, 1);
+  assert.equal(app.transcript.children.length, 0);
+}
+await checkDisconnect();
+
+async function checkHelpAndFooter(app, autocomplete) {
+  app.reply("status", { snapshot: { challenges: state.snapshot.challenges, busy: false } });
+  const commands = autocomplete.slashCommandList;
+  const before = app.sent.length;
+  app.editor.onSubmit("/help");
+  const help = app.transcript.children.at(-1);
+  const options = ["on", "off", "status", "30m", "1h", "2h", "now"];
+  const keepalive = commands.find((command) => command.name === "keepalive");
+  assert.equal(keepalive.argumentHint, `[${options.join("|")}]`);
+  assert(help.text.includes(`/keepalive ${keepalive.argumentHint}`));
+  assert(help.text.includes(keepalive.description));
+  assert(help.text.includes("/approval dismiss <id|last>"));
+  for (const command of commands) {
+    assert(help.text.includes(`/${command.name}${command.argumentHint ? ` ${command.argumentHint}` : ""} `));
+  }
+  for (const prefix of ["", "1", "2", "ST"]) {
+    const line = `/keepalive ${prefix}`;
+    const result = await autocomplete.getSuggestions([line], 0, line.length, { force: true });
+    assert.deepEqual(Array.from(result.items, (item) => item.value), options.filter((item) => item.startsWith(prefix.toLowerCase())));
+  }
+  assert.equal(app.sent.length, before);
+  for (let width = 20; width <= 120; width++) widthsOk("help notice", help.render(width), width);
+  const footer = app.screen.children.at(-1);
+  assert.match(footer.render(120)[1], /\x1b\[1;33mch:2\x1b\[0m/);
+  assert.match(footer.render(120)[1], /\/help/);
+  app.reply("status", { snapshot: { challenges: [], busy: false } });
+  assert.doesNotMatch(footer.render(120)[1], /ch:/);
+}
+await checkHelpAndFooter(ui, ui.editor.autocomplete);
+
 // ── g6 with pi-tui's own Editor, autocomplete and SelectList, driven by terminal byte sequences ──
 let realChecks = "skipped (no pi-tui dist path given)";
 if (real) {
@@ -1149,15 +1248,17 @@ if (real) {
   const type = (text) => { for (const ch of text) r.press(ch); };
   const paste = (text) => r.press(`\x1b[200~${text}\x1b[201~`);
   const KEY = { enter: "\r", altEnter: "\x1b\r", tab: "\t", newline: "\n", left: "\x1b[D", up: "\x1b[A", down: "\x1b[B",
-    altUp: "\x1b[1;3A", altV: "\x1bv", esc: "\x1b", ctrlC: "\x03" };
+    altUp: "\x1b[1;3A", altV: "\x1bv", altA: "\x1ba", esc: "\x1b", ctrlC: "\x03" };
   const challenges = [
     { tool_call_id: "toolu_01older", challenge: "c1", tool_name: "run_command", risk: "medium", role: "coordinator",
       args: { CommandLine: `python3 -m unittest ${"tests.test_module_with_a_long_name ".repeat(3)}-v` },
-      cwd: "/Users/someone/work/a/really/deep/desk/root/path/repo", created_at: 1 },
+      reason: "测试命令需要确认", cwd: "/Users/someone/work/a/really/deep/desk/root/path/repo", created_at: 1 },
     { tool_call_id: "toolu_02newer", challenge: "c2", tool_name: "write_file", risk: "high", role: "helper:operator",
-      args: { Path: "/desk/notes.md", Content: "[REDACTED]" }, cwd: "/desk", created_at: 2 },
+      args: { Path: "/desk/notes.md", Content: "[REDACTED]" }, reason: "需要确认写入目标", cwd: "/desk", created_at: 2 },
   ];
   r.reply("init", { snapshot: { session_id: "s1", busy: false, challenges } });
+  await checkHelpAndFooter(r, r.editor.autocompleteProvider);
+  r.reply("status", { snapshot: { session_id: "s1", busy: false, challenges } });
 
   // Tab after a pasted "/approve " offers "last" and the pending IDs; Tab again inserts the selection
   paste("/approve ");
@@ -1182,12 +1283,21 @@ if (real) {
   await settle();
   if (!r.screen.overlay) { r.press(KEY.enter); await settle(); }  // Enter may first close the command-name menu
   assert(r.screen.overlay, "the /approve picker opened");
-  checkApprovePicker(r.screen.overlay, "write_file", "/desk");
+  checkApprovePicker(r.screen.overlay, "write_file", "/desk", "需要确认写入目标");
   r.press(KEY.down);
-  checkApprovePicker(r.screen.overlay, "python3 -m unittest", "/Users/someone/work/a/really/deep/desk/root/path/repo");
+  checkApprovePicker(r.screen.overlay, "python3 -m unittest", "/Users/someone/work/a/really/deep/desk/root/path/repo", "测试命令需要确认");
   r.press(KEY.enter);
   assert.equal(r.screen.overlay, null);
   assert.deepEqual(r.sent.at(-1), { type: "slash", line: "/approve toolu_01older" });
+  const beforeDismiss = r.sent.length;
+  assert.equal(r.press(KEY.altA)?.consume, true);
+  assert(r.screen.overlay, "Alt+A opens the approval picker");
+  r.press(KEY.down);
+  r.press("D");
+  assert.equal(r.sent.length, beforeDismiss);
+  r.press("d");
+  assert.equal(r.screen.overlay, null);
+  assert.deepEqual(r.sent.slice(beforeDismiss), [{ type: "slash", line: "/approval dismiss toolu_01older" }]);
 
   // a multi-line /steer typed with Ctrl+J newlines reaches the host as written
   type("/steer repair this");
@@ -1240,6 +1350,9 @@ if (real) {
   checkPickerFits(tall, 120, 24);
   tall.screen.terminalRows = 18;  // the terminal shrank while the picker was open: the next render fits again
   checkPickerFits(tall, 120, 18);
+  tall.screen.terminalRows = 16;
+  checkPickerFits(tall, 20, 16);
+  await checkDisconnect({ realComponents: true });
   realChecks = "passed";
 }
 

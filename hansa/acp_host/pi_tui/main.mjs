@@ -635,11 +635,8 @@ class FooterBar {
     const helpers = Array.isArray(snap.active_helpers) ? snap.active_helpers : [];
     const stall = snap.stall || {};
 
-    const parts2 = [
-      cGray(
-        `auto ${aa.mode || "…"} A:${allowN} D:${denyN}` + (chN > 0 ? ` ch:${chN}` : ""),
-      ),
-    ];
+    const approvalCounts = cGray(`auto ${aa.mode || "…"} A:${allowN} D:${denyN}`);
+    const parts2 = [chN > 0 ? `${approvalCounts} ${cBoldYellow(`ch:${chN}`)}` : approvalCounts];
     const ka = snap.keepalive;
     if (ka && typeof ka === "object") {
       if (ka.state === "pinging") {
@@ -673,7 +670,7 @@ class FooterBar {
     const left2 = `   ${parts2.join(cGray(" · "))}`;
     const right2 = this.state.ctrlCHint
       ? `${cYellow("再按一次 Ctrl+C 退出")} `
-      : `${cGray("Ctrl+O 工具 · /autoreview · /quit")} `;
+      : `${cGray("Ctrl+O 工具 · /help · /quit")} `;
 
     const wL2 = visibleWidth(left2);
     const wR2 = visibleWidth(right2);
@@ -689,18 +686,29 @@ class FooterBar {
 }
 
 class FramedOverlay {
-  constructor({ title, subtitle = "", list, borderColorFn = cCyan, footerHint = "" }) {
+  constructor({ title, subtitle = "", list, borderColorFn = cCyan, footerHint = "", wrapFooter = false }) {
     this.title = title;
     this.subtitle = subtitle;
     this.list = list;
     this.borderColorFn = borderColorFn;
     this.footerHint = footerHint;
+    this.wrapFooter = wrapFooter;
   }
   invalidate() {
     this.list?.invalidate();
   }
   handleInput(data) {
     this.list?.handleInput(data);
+  }
+  footerRows(width) {
+    if (!this.wrapFooter) return [this.footerHint];
+    const rows = [];
+    for (const hint of this.footerHint.split(" · ")) {
+      const joined = `${rows.at(-1)} · ${hint}`;
+      if (rows.length && visibleWidth(joined) <= width) rows[rows.length - 1] = joined;
+      else rows.push(...wrapTextWithAnsi(hint, Math.max(1, width)));
+    }
+    return rows;
   }
   render(width) {
     const w = Math.max(4, Math.floor(width));
@@ -721,14 +729,15 @@ class FramedOverlay {
     if (this.subtitle) {
       pushRow(cDim(this.subtitle));
     }
+    const footerRows = this.footerRows(inner);
     if (this.list) {
-      for (const line of this.list.render(inner)) {
+      for (const line of this.list.render(inner, footerRows.length - 1)) {
         pushRow(line);
       }
     }
     if (this.footerHint) {
       out.push(b("├" + "─".repeat(w - 2) + "┤"));
-      pushRow(cGray(this.footerHint));
+      for (const line of footerRows) pushRow(cGray(line));
     }
     out.push(b("╰" + "─".repeat(w - 2) + "╯"));
     return clampLines(out, width);
@@ -746,21 +755,19 @@ class ResumeSelectList extends SelectList {
 }
 
 // The /approve picker: one row per challenge, "[risk] short-id tool" (the risk first, so a 20-column pane still
-// shows it), then the selected challenge's full ID, command preview and cwd on rows of their own, so a long
-// command can never push the cwd out of view.
+// shows it), then the selected challenge's ID, command preview, reason and cwd on rows of their own.
 //
 // Height: the TUI cuts an overlay at its maxHeight. The list gets rowBudget() rows (the overlay's height less its
-// frame); the detail rows shrink first (preview, then ID, then the cwd's wrap), then fewer challenges are shown at
-// once (the list scrolls), so the selected challenge's cwd always stays inside the budget.
+// frame and any wrapped hint rows). The details shrink to keep the selected challenge, reason and cwd visible.
 const APPROVE_PICKER_MAX_HEIGHT_PCT = 80;
 const FRAME_CHROME_ROWS = 5;  // FramedOverlay: top border, subtitle, footer rule, footer hint, bottom border
 const CHALLENGE_DETAIL_CAPS = [
-  { role: true, id: 2, preview: 3, cwd: 6 },
-  { role: true, id: 1, preview: 2, cwd: 4 },
-  { role: true, id: 1, preview: 1, cwd: 3 },
-  { role: false, id: 1, preview: 1, cwd: 2 },
-  { role: false, id: 0, preview: 1, cwd: 2 },
-  { role: false, id: 0, preview: 0, cwd: 1 },
+  { role: true, id: 2, preview: 3, reason: 2, cwd: 6 },
+  { role: true, id: 1, preview: 2, reason: 2, cwd: 4 },
+  { role: true, id: 1, preview: 1, reason: 1, cwd: 3 },
+  { role: false, id: 1, preview: 1, reason: 1, cwd: 2 },
+  { role: false, id: 0, preview: 1, reason: 1, cwd: 2 },
+  { role: false, id: 0, preview: 0, reason: 1, cwd: 1 },
 ];
 
 class ChallengeSelectList extends SelectList {
@@ -772,7 +779,9 @@ class ChallengeSelectList extends SelectList {
   detailRows(d, innerW, caps) {
     const detail = (label, text, maxRows) => {
       if (maxRows <= 0) return [];
-      const wrapped = wrapTextWithAnsi(`${label} ${text}`, innerW);
+      const content = `${label} ${text}`;
+      if (maxRows === 1) return [`  ${cDim(truncateToWidth(content, innerW, "…"))}`];
+      const wrapped = wrapTextWithAnsi(content, innerW);
       const shown = wrapped.slice(0, maxRows);
       if (wrapped.length > shown.length) shown[shown.length - 1] = truncateToWidth(`${shown.at(-1)}…`, innerW, "…");
       return shown.map((line) => `  ${cDim(line)}`);
@@ -780,16 +789,25 @@ class ChallengeSelectList extends SelectList {
     const out = caps.role ? [`  ${challengeRiskBadge(d.risk)} ${cDim(oneLine(d.role, 24))}`] : [];
     out.push(...detail("ID", d.id, caps.id));
     if (d.preview) out.push(...detail("命令", d.preview, caps.preview));
+    if (d.reason) out.push(...detail("原因", d.reason, caps.reason));
     out.push(...detail("cwd", d.cwd || "（未记录）", caps.cwd));
     return out;
   }
-  render(width) {
+  handleInput(data) {
+    if (matchesKey(data, "d")) {
+      const item = this.getSelectedItem();
+      if (item) this.onDismiss?.(item);
+      return;
+    }
+    super.handleInput(data);
+  }
+  render(width, extraFrameRows = 0) {
     const w = Math.max(1, Math.floor(width));
     const d = this.getSelectedItem()?.details;
     if (!d) return super.render(w);
     const innerW = Math.max(1, w - 2);
     const n = (this.filteredItems ?? this.items).length;
-    const rawBudget = Math.floor(Number(this.rowBudget?.()));
+    const rawBudget = Math.floor(Number(this.rowBudget()) - extraFrameRows);
     const budget = Number.isFinite(rawBudget) ? Math.max(1, rawBudget) : Infinity;
     const listRows = (visible) => visible + (n > visible ? 1 : 0);  // the real SelectList adds "(i/n)" when it scrolls
     let details = this.detailRows(d, innerW, CHALLENGE_DETAIL_CAPS[0]);
@@ -892,9 +910,11 @@ function main() {
   // Socket connection to Python Host
   let sock = null;
   let exiting = false;
+  let gracefulShutdown = false;
+  let disconnected = false;
 
   function sendJson(obj) {
-    if (!sock || sock.destroyed) return;
+    if (disconnected || !sock || sock.destroyed) return;
     try {
       sock.write(JSON.stringify(obj) + "\n");
     } catch {
@@ -902,109 +922,113 @@ function main() {
     }
   }
 
-  let registeredSlashNames = new Set();
+  const keepaliveOptions = [
+    { value: "on", description: "开启保活并刷新空闲计时" },
+    { value: "off", description: "关闭本次会话缓存保活" },
+    { value: "status", description: "查看保活状态与命中统计" },
+    { value: "30m", description: "保活最长空闲 30 分钟" },
+    { value: "1h", description: "保活最长空闲 1 小时" },
+    { value: "2h", description: "保活最长空闲 2 小时" },
+    { value: "now", description: "立即执行一次静默保活探测" },
+  ];
+  const slashCommands = [
+    {
+      name: "model",
+      description: "切换协调席模型（无参数打开列表）",
+      argumentHint: "[model-id]",
+      getArgumentCompletions: (prefix) => {
+        const items = (state.models || []).map((m) => ({
+          value: m.value,
+          label: m.label || m.value,
+          description: m.description || (m.value === state.snapshot?.model ? "当前" : ""),
+        }));
+        if (!prefix) return items;
+        const low = prefix.toLowerCase();
+        return items.filter(
+          (i) => i.value.toLowerCase().includes(low) || i.label.toLowerCase().includes(low),
+        );
+      },
+    },
+    {
+      name: "effort",
+      description: "切换推理档位（无参数打开列表）",
+      argumentHint: "[low|medium|high|xhigh]",
+      getArgumentCompletions: (prefix) => {
+        const items = (state.efforts || []).map((e) => ({
+          value: e.value,
+          label: e.label || e.value,
+          description: e.description || "",
+        }));
+        if (!prefix) return items;
+        const low = prefix.toLowerCase();
+        return items.filter((i) => i.value.toLowerCase().startsWith(low));
+      },
+    },
+    {
+      name: "approval",
+      description: "查看最近的拒绝和一次性挑战，或忽略挑战",
+      argumentHint: "[id]",
+      additionalArgumentHints: ["dismiss <id|last>"],
+    },
+    {
+      name: "autoreview",
+      description: "查看自动批准状态、计数、预算或解除锁定",
+      argumentHint: "[status|unlock [session-id]]",
+      getArgumentCompletions: (prefix) => [
+        { value: "status", label: "status", description: "查看自动批准状态" },
+        { value: "unlock", label: "unlock", description: "解除协调席会话锁定" },
+      ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
+    },
+    {
+      name: "approve",
+      description: "一次性放行被拒绝的调用（无参数或 Alt+A 打开挑战列表）",
+      argumentHint: "[<id>|last]",
+      additionalArgumentHints: ["dismiss <id|last>"],
+      getArgumentCompletions: (prefix) => {
+        const chs = Array.isArray(state.snapshot?.challenges) ? state.snapshot.challenges : [];
+        const items = [{ value: "last", label: "last", description: "最近一次被拒绝的调用" }];
+        for (const c of chs) {
+          const id = String(c?.tool_call_id || "");
+          if (!id) continue;
+          items.push({ value: id, label: id, description: `${oneLine(c.tool_name, 40)} (${oneLine(c.risk, 20)})` });
+        }
+        if (!prefix) return items;
+        return items.filter((i) => i.value.startsWith(prefix));
+      },
+    },
+    { name: "steer", description: "中断当前轮次并优先发送这条指引（Alt+Enter）", argumentHint: "<text>" },
+    {
+      name: "queue",
+      description: "查看或清空排队的请求",
+      argumentHint: "[clear]",
+      getArgumentCompletions: (prefix) => [
+        { value: "clear", label: "clear", description: "清空全部排队的请求" },
+      ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
+    },
+    { name: "paste-image", description: "粘贴剪贴板图片并插入其路径（Alt+V）" },
+    { name: "compact", description: "保存项目记忆并压缩上下文" },
+    { name: "clear", description: "保存项目记忆并开启全新会话" },
+    { name: "resume", description: "恢复或切换历史协调席会话（无参数打开选择器）", argumentHint: "[id|last]" },
+    { name: "handoff", description: "将本地会话摘要交接到新会话（默认最近一次）", argumentHint: "[last|<id>]" },
+    {
+      name: "keepalive",
+      description: "开启、关闭或查看缓存保活，设置 30 分钟、1 小时或 2 小时的空闲时限，或立即探测",
+      argumentHint: `[${keepaliveOptions.map((item) => item.value).join("|")}]`,
+      getArgumentCompletions: (prefix) => keepaliveOptions
+        .filter((item) => item.value.startsWith(prefix.toLowerCase()))
+        .map((item) => ({ ...item, label: item.value })),
+    },
+    { name: "login", description: "在本终端登录 Antigravity 以切换账号，成功后自动重连" },
+    { name: "reconnect", description: "在别处登录后重连：重启协调席、分类器与助手的 agy 进程" },
+    { name: "status", description: "查看工作台与自动批准详细状态" },
+    { name: "tools", description: "展开或折叠全部工具调用详情 (Ctrl+O)" },
+    { name: "cancel", description: "取消当前正在进行的轮次 (Esc)" },
+    { name: "help", description: "显示快捷键与斜杠命令说明" },
+    { name: "quit", description: "安全退出协调席 TUI" },
+  ];
+  const registeredSlashNames = new Set([...slashCommands.map((c) => c.name), ...FRONTEND_ONLY_COMMANDS]);
 
   function refreshAutocomplete() {
-    const slashCommands = [
-      {
-        name: "model",
-        description: "切换协调席模型（无参数打开列表）",
-        argumentHint: "[model-id]",
-        getArgumentCompletions: (prefix) => {
-          const items = (state.models || []).map((m) => ({
-            value: m.value,
-            label: m.label || m.value,
-            description: m.description || (m.value === state.snapshot?.model ? "当前" : ""),
-          }));
-          if (!prefix) return items;
-          const low = prefix.toLowerCase();
-          return items.filter(
-            (i) => i.value.toLowerCase().includes(low) || i.label.toLowerCase().includes(low),
-          );
-        },
-      },
-      {
-        name: "effort",
-        description: "切换推理档位（无参数打开列表）",
-        argumentHint: "[low|medium|high|xhigh]",
-        getArgumentCompletions: (prefix) => {
-          const items = (state.efforts || []).map((e) => ({
-            value: e.value,
-            label: e.label || e.value,
-            description: e.description || "",
-          }));
-          if (!prefix) return items;
-          const low = prefix.toLowerCase();
-          return items.filter((i) => i.value.toLowerCase().startsWith(low));
-        },
-      },
-      { name: "approval", description: "查看最近的拒绝和一次性挑战", argumentHint: "[id]" },
-      {
-        name: "autoreview",
-        description: "查看自动批准状态、计数、预算或解除锁定",
-        argumentHint: "[status|unlock [session-id]]",
-        getArgumentCompletions: (prefix) => [
-          { value: "status", label: "status", description: "查看自动批准状态" },
-          { value: "unlock", label: "unlock", description: "解除协调席会话锁定" },
-        ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
-      },
-      {
-        name: "approve",
-        description: "一次性放行被拒绝的调用（无参数打开挑战列表）",
-        argumentHint: "[<tool_call_id>|last]",
-        getArgumentCompletions: (prefix) => {
-          const chs = Array.isArray(state.snapshot?.challenges) ? state.snapshot.challenges : [];
-          const items = [{ value: "last", label: "last", description: "最近一次被拒绝的调用" }];
-          for (const c of chs) {
-            const id = String(c?.tool_call_id || "");
-            if (!id) continue;
-            items.push({ value: id, label: id, description: `${oneLine(c.tool_name, 40)} (${oneLine(c.risk, 20)})` });
-          }
-          if (!prefix) return items;
-          return items.filter((i) => i.value.startsWith(prefix));
-        },
-      },
-      { name: "steer", description: "中断当前轮次并优先发送这条指引（Alt+Enter）", argumentHint: "<text>" },
-      {
-        name: "queue",
-        description: "查看或清空排队的请求",
-        argumentHint: "[clear]",
-        getArgumentCompletions: (prefix) => [
-          { value: "clear", label: "clear", description: "清空全部排队的请求" },
-        ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
-      },
-      { name: "paste-image", description: "粘贴剪贴板图片并插入其路径（Alt+V）" },
-      { name: "compact", description: "保存项目记忆并压缩上下文" },
-      { name: "clear", description: "保存项目记忆并开启全新会话" },
-      { name: "resume", description: "恢复或切换历史协调席会话（无参数打开选择器）", argumentHint: "[id|last]" },
-      { name: "handoff", description: "将本地会话摘要交接到新会话（默认最近一次）", argumentHint: "[last|<id>]" },
-      {
-        name: "keepalive",
-        description: "管理 5 分钟上下文缓存保活（on/off/30m/1h/now）",
-        argumentHint: "[on|off|status|30m|1h|now]",
-        getArgumentCompletions: (prefix) => {
-          const items = [
-            { value: "status", label: "status", description: "查看保活状态与命中统计" },
-            { value: "on", label: "on", description: "开启保活并刷新空闲计时" },
-            { value: "off", label: "off", description: "关闭本次会话缓存保活" },
-            { value: "30m", label: "30m", description: "保活最长空闲 30 分钟" },
-            { value: "60m", label: "60m", description: "保活最长空闲 60 分钟" },
-            { value: "2h", label: "2h", description: "保活最长空闲 2 小时" },
-            { value: "now", label: "now", description: "立即执行一次静默保活探测" },
-          ];
-          if (!prefix) return items;
-          return items.filter((i) => i.value.startsWith(prefix.toLowerCase()));
-        },
-      },
-      { name: "login", description: "在本终端登录 Antigravity 以切换账号，成功后自动重连" },
-      { name: "reconnect", description: "在别处登录后重连：重启协调席、分类器与助手的 agy 进程" },
-      { name: "status", description: "查看工作台与自动批准详细状态" },
-      { name: "tools", description: "展开或折叠全部工具调用详情 (Ctrl+O)" },
-      { name: "cancel", description: "取消当前正在进行的轮次 (Esc)" },
-      { name: "help", description: "显示快捷键与斜杠命令说明" },
-      { name: "quit", description: "安全退出协调席 TUI" },
-    ];
-    registeredSlashNames = new Set([...slashCommands.map((c) => c.name.toLowerCase()), ...FRONTEND_ONLY_COMMANDS]);
     editor.setAutocompleteProvider(
       new ArgumentAwareAutocompleteProvider(slashCommands, state.deskRoot || process.cwd()),
     );
@@ -1296,7 +1320,10 @@ function main() {
         value: id,
         label: `[${risk}] ${id.slice(0, 10)} ${oneLine(c.tool_name, 32) || "tool"}`,
         // the host already redacted args (public_args_preview); shown on the selected challenge's detail rows
-        details: { id: oneLine(id, 200), risk, role: c.role, preview: formatArgsPreview(c.args), cwd: oneLine(c.cwd, 400) },
+        details: {
+          id: oneLine(id, 200), risk, role: c.role, preview: formatArgsPreview(c.args),
+          reason: oneLine(c.reason, 400), cwd: oneLine(c.cwd, 400),
+        },
       });
     }
     if (items.length === 0) {
@@ -1320,6 +1347,10 @@ function main() {
       closeOverlay();
       sendJson({ type: "slash", line: `/approve ${item.value}` });
     };
+    list.onDismiss = (item) => {
+      closeOverlay();
+      sendJson({ type: "slash", line: `/approval dismiss ${item.value}` });
+    };
     list.onCancel = () => closeOverlay();
     const newest = challenges.at(-1) || {};
     const overlay = new FramedOverlay({
@@ -1327,7 +1358,8 @@ function main() {
       subtitle: `${items.length} 个待处理挑战 · 最新 ${oneLine(newest.tool_name, 32)} ${challengeRiskBadge(oneLine(newest.risk, 16))}`,
       list,
       borderColorFn: cYellow,
-      footerHint: "↑↓ 选择 · Enter 允许重试一次 · Esc 取消",
+      footerHint: "↑↓ 选择 · Enter 允许重试一次 · d 忽略 · Esc 取消",
+      wrapFooter: true,
     });
     activeOverlayHandle = tui.showOverlay(overlay, {
       anchor: "center",
@@ -1494,6 +1526,19 @@ function main() {
 
   // ── Global keyboard shortcuts ────────────────────────────────────────────
   tui.addInputListener((data) => {
+    if (disconnected) {
+      if ((matchesKey(data, "enter") && !matchesKey(data, "ctrl+j"))
+        || matchesKey(data, "q") || matchesKey(data, "ctrl+c")) {
+        requestQuit();
+      }
+      return { consume: true };
+    }
+
+    if (matchesKey(data, "alt+a") && !activeOverlayHandle) {
+      openApprovePicker();
+      return { consume: true };
+    }
+
     if (matchesKey(data, "ctrl+o")) {
       toggleToolDetails();
       return { consume: true };
@@ -1593,6 +1638,7 @@ function main() {
 
   // ── Editor submit handler ────────────────────────────────────────────────
   editor.onSubmit = (rawText) => {
+    if (disconnected) return;
     const raw = String(rawText || "");
     const text = raw.trim();
     if (!text) return;
@@ -1643,11 +1689,12 @@ function main() {
             cBoldCyan("[help]"),
             [
               "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 展开/折叠工具 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
-              "排队：轮次运行中按 Enter 进入排队 · Alt+Up（或空输入框按 ↑）撤回最新一条编辑 · Alt+Enter 中断并优先发送 · /steer <text> · /queue [clear]",
-              "图片：Alt+V 或 /paste-image 把剪贴板图片存为附件并插入路径",
-              "命令：/model [id] · /effort [low|medium|high|xhigh] · /keepalive [on|off|30m|1h|now] · /approval [id] · /approve [<id>|last]（无参数打开挑战列表）· /autoreview [status|unlock] · /compact · /clear · /resume [id|last] · /status · /tools · /cancel · /quit",
-              "账号：/login 在本终端登录以切换账号（成功后自动重连）· /reconnect 在别处登录后重连协调席、分类器与助手进程（收件箱通知会保留）",
-              "交接：/handoff [last|<id>] 将本地历史摘要带入新会话",
+              "排队：轮次运行中按 Enter 进入排队 · Alt+Up（或空输入框按 ↑）撤回最新一条编辑",
+              "命令：",
+              ...slashCommands.map(({ name, description, argumentHint, additionalArgumentHints = [] }) => {
+                const usages = [argumentHint, ...additionalArgumentHints].map((hint) => `/${name}${hint ? ` ${hint}` : ""}`);
+                return `${usages.join(" · ")} — ${description}`;
+              }),
             ].join("\n"),
             cDim,
           ),
@@ -2021,8 +2068,29 @@ function main() {
     }
 
     if (t === "shutdown") {
+      gracefulShutdown = true;
       requestQuit();
     }
+  }
+
+  function holdDisconnected(reason) {
+    if (gracefulShutdown || exiting || disconnected) return;
+    disconnected = true;
+    state.connected = false;
+    state.busy = false;
+    if (state.ctrlCTimer) clearTimeout(state.ctrlCTimer);
+    state.ctrlCHint = false;
+    closeOverlay();
+    hideLoader();
+    tui.setFocus(null);
+    addNotice(cBoldRed("[disconnected]"), [
+      reason,
+      "恢复会话或重新启动：",
+      "hansa coordinator --continue",
+      "hansa up",
+      "按 Enter、q 或 Ctrl+C 退出。",
+    ].join("\n"), cYellow);
+    resumeTty();
   }
 
   // ── Start TUI & connect AF_UNIX NDJSON socket ────────────────────────────
@@ -2038,7 +2106,7 @@ function main() {
   sock.on("data", (chunk) => {
     lineBuf += chunk;
     let idx;
-    while ((idx = lineBuf.indexOf("\n")) !== -1) {
+    while (!exiting && !disconnected && (idx = lineBuf.indexOf("\n")) !== -1) {
       const line = lineBuf.slice(0, idx).trim();
       lineBuf = lineBuf.slice(idx + 1);
       if (!line) continue;
@@ -2064,16 +2132,8 @@ function main() {
       }
     }
   });
-  sock.on("end", () => {
-    if (!exiting) requestQuit();
-  });
-  sock.on("error", (err) => {
-    if (!exiting) {
-      transcriptContainer.addChild(new NoticeBlock(cBoldRed("[socket]"), String(err?.message || err), cRed));
-      tui.requestRender();
-      setTimeout(() => requestQuit(), 400);
-    }
-  });
+  sock.on("end", () => holdDisconnected("协调席连接已关闭。"));
+  sock.on("error", (err) => holdDisconnected(oneLine(err?.message || err, 200) || "协调席连接出错。"));
 
   process.on("SIGTERM", () => requestQuit());
   // during /login a Ctrl+C is the sign-in's to handle (it ends with a non-zero code), never a reason to quit
