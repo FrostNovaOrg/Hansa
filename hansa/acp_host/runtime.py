@@ -291,6 +291,10 @@ _TURN_ERROR_TEXT = (
 )
 
 
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")  # NaN / Infinity: not a settings file hansa wrote
+
+
 def desk_coordinator_spec(s: dict[str, Any]) -> tuple[str, str, str] | None:
     """(provider, model, thought_level) the desk's settings choose for the coordinator, normalized as the host's own
     start normalizes them (coordinator.* falling back to the provider's; 'max' -> 'xhigh'; a legacy '<model>-high'
@@ -2116,14 +2120,15 @@ class AntigravityCoordinatorHost:
             if not isinstance(s, dict) or view["coord"] is None:
                 return {"ok": False, "changed": []}
             changed: list[str] = []
-            if view["coord"] != self._web_baseline.get("coord"):
-                self._web_baseline["coord"] = view["coord"]
-                changed.append("coordinator")
-                await self._on_web_coordinator_change(view["coord"])
+            # the no-read floor first: a save that also changes the model never waits on agy's config RPC to tighten it
             if view["no_read"] != self._web_baseline.get("no_read"):
                 self._web_baseline["no_read"] = view["no_read"]
                 changed.append("workers_may_not_read")
                 await self._on_web_no_read_change(*view["no_read_parts"])
+            if view["coord"] != self._web_baseline.get("coord"):
+                self._web_baseline["coord"] = view["coord"]
+                changed.append("coordinator")
+                await self._on_web_coordinator_change(view["coord"])
             if view["compact"] != self._web_baseline.get("compact"):
                 self._web_baseline["compact"] = view["compact"]
                 changed.append("coordinator_compact")
@@ -2141,7 +2146,7 @@ class AntigravityCoordinatorHost:
         """settings.json's bytes when it is there and holds a JSON object; None when missing, unreadable or not."""
         try:
             raw = self.desk.settings_path.read_bytes()
-            return raw if isinstance(json.loads(raw.decode("utf-8")), dict) else None
+            return raw if isinstance(json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant), dict) else None
         except (OSError, ValueError):
             return None
 
@@ -2161,9 +2166,11 @@ class AntigravityCoordinatorHost:
                               "text": f"hansa: 网页所选的协调席提供方为 {provider}，下次重启协调席后生效"
                                       f"（当前仍为 {self.provider_name}）。"})
             return
-        if (model, level) == (self.model, self.thought_level):
-            self._drop_pending_web_coord()  # back to what runs: an older queued change is stale
-            return  # already what runs: no set_config_option, no prompt-cache churn
+        # Equal to what runs, and nothing queued or being sent that would change it: no set_config_option, no
+        # prompt-cache churn. Otherwise (an earlier switch in flight) it is queued, so saving back is not lost.
+        if (model, level) == (self.model, self.thought_level) and not self._web_apply_running \
+                and self._pending_web_coord is None:
+            return
         if not self._turn_lock_free():
             self._pending_web_coord = (model, level)  # the latest change wins
             await self._emit({"type": "system_log",

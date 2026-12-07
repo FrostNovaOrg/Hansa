@@ -3335,16 +3335,17 @@ class AntigravityWebSettingsSyncTest(DeskCase):
             # coordinator.model / effort blank: the provider's model and effort are the fallback
             s = self.desk.settings()
             s["coordinator"]["model"] = s["coordinator"]["effort"] = ""
-            s["providers"]["claude"].update(model="gemini-4-neon", effort="low")
+            # (not the built-in default gemini-4-neon, so a missing provider fallback cannot pass by accident)
+            s["providers"]["claude"].update(model="gemini-4-custom-fallback", effort="low")
             self.desk.settings_path.write_text(json.dumps(s), encoding="utf-8")
             await sync()
-            self.assertEqual(drv.sets[-2:], [("model", "gemini-4-neon"), ("thought_level", "low")])
+            self.assertEqual(drv.sets[-2:], [("model", "gemini-4-custom-fallback"), ("thought_level", "low")])
 
             # a cleared effort (here and as the provider's fallback) is never sent, not even as an empty value;
             # it applies at the next start
             sets = len(drv.sets)
-            _write_settings(self.desk, coordinator={"provider": "claude", "model": "gemini-4-neon", "effort": ""},
-                            providers_effort="")
+            _write_settings(self.desk, coordinator={"provider": "claude", "model": "gemini-4-custom-fallback",
+                                                    "effort": ""}, providers_effort="")
             await sync()
             self.assertEqual(len(drv.sets), sets)
             self.assertEqual(host.thought_level, "low")
@@ -3684,6 +3685,79 @@ class AntigravityWebSettingsSyncTest(DeskCase):
             self.assertEqual((await host.sync_desk_settings())["changed"], ["workers_may_not_read"])
             self.assertNotIn(secret.resolve(), svc.no_read_roots)
             self.assertEqual(svc._mode_revision, rev + 1)
+
+        asyncio.run(run())
+
+    def test_a_combined_save_tightens_the_floor_before_the_model_rpc_returns(self) -> None:
+        import asyncio
+
+        host, drv, events = self._host()
+        secret = self.tmp / "combined-secret"
+        secret.mkdir()
+        svc = self._approval_service(host)
+
+        async def run():
+            drv.gate = asyncio.Event()  # agy's set_config_option hangs until released
+            s = self.desk.settings()
+            s["coordinator"]["model"] = "gemini-4-neon"
+            s["workers_may_not_read"] = [str(secret)]
+            self.desk.settings_path.write_text(json.dumps(s), encoding="utf-8")
+            sync = asyncio.ensure_future(host.sync_desk_settings())
+            while not drv.sets:
+                await asyncio.sleep(0)
+            self.assertEqual(drv.sets, [("model", "gemini-4-neon")])  # the model RPC is in flight...
+            self.assertIn(secret.resolve(), svc.no_read_roots)  # ...and the floor is already tightened
+            self.assertEqual(svc._mode_revision, 1)
+            drv.gate.set()
+            res = await asyncio.wait_for(sync, 5)
+            self.assertEqual(res["changed"], ["workers_may_not_read", "coordinator"])
+
+        asyncio.run(run())
+
+    def test_a_settings_file_with_nan_is_skipped(self) -> None:
+        import asyncio
+
+        host, drv, events = self._host()
+
+        async def run():
+            baseline = dict(host._web_baseline)
+            s = self.desk.settings()
+            s["desk_name"] = "Not applied"
+            text = json.dumps(s)[:-1] + ', "stray": NaN}'
+            self.desk.settings_path.write_text(text, encoding="utf-8")
+            self.assertEqual(await host.sync_desk_settings(), {"ok": False, "changed": []})
+            self.assertEqual(host._web_baseline, baseline)
+            self.assertNotEqual(host.desk_name, "Not applied")
+            self.desk.settings_path.write_text(json.dumps(s), encoding="utf-8")  # valid again: applied
+            self.assertEqual((await host.sync_desk_settings())["changed"], ["desk_name"])
+
+        asyncio.run(run())
+
+    def test_saving_back_while_a_switch_is_in_flight_restores_the_original(self) -> None:
+        import asyncio
+
+        host, drv, events = self._host()
+        original = (host.model, host.thought_level)  # opus / xhigh
+
+        async def run():
+            await host._turn_lock.acquire()  # a turn: the first change is queued
+            self._coord(model="gemini-4-hydrogen", effort="low")
+            await host.sync_desk_settings()
+            drv.gate = asyncio.Event()  # its ACP switch will hang in flight
+            host._turn_lock.release()
+            while not drv.sets:
+                await asyncio.sleep(0)
+            self.assertTrue(host._web_apply_running)
+            self.assertEqual((host.model, host.thought_level), original)  # not switched yet
+            self._coord(model="opus", effort="max")  # saved back to the original while the switch is in flight
+            await asyncio.wait_for(host.sync_desk_settings(), 5)
+            self.assertEqual(host._pending_web_coord, original)  # queued, not lost
+            drv.gate.set()
+            await self._settle(host)
+            self.assertEqual((host.model, host.thought_level), original)
+            self.assertEqual(drv.sets, [("model", "gemini-4-hydrogen"), ("thought_level", "low"),
+                                        ("model", "opus"), ("thought_level", "xhigh")])
+            self.assertEqual(await host.sync_desk_settings(), {"ok": True, "changed": []})
 
         asyncio.run(run())
 
