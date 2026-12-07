@@ -559,9 +559,11 @@ class HelperBrokerBackgroundTest(DeskCase):
         self.assertFalse(broker.prepare_call(role="builder", prompt="x")["ok"])
         self.assertFalse(broker.prepare_call(role="scout", prompt=" ")["ok"])
         self.assertIn("outside", broker.prepare_call(role="scout", prompt="x", cwd="/etc")["error"])
-        for turns in (500, 0, 1.5, True, "2.5"):
+        for turns in (500, 0, 1.5, True, "2.5", "9" * 5000, "0" * 5000, "-0", "+" + "0" * 4000 + "201"):
             self.assertIn("max_turns", broker.prepare_call(role="scout", prompt="x", max_turns=turns)["error"])
         self.assertIn("cwd", broker.prepare_call(role="scout", prompt="x", cwd=False)["error"])
+        self.assertEqual(helper_broker.parse_max_turns("0" * 5000 + "1"), (1, ""))
+        self.assertEqual(helper_broker.parse_max_turns("+" + "0" * 5000 + "200"), (200, ""))
         spec = broker.prepare_call(role=" Reviewer ", prompt="x", max_turns="200")
         self.assertTrue(spec["ok"])
         self.assertEqual((spec["role"], spec["max_turns"], spec["cwd"]), ("reviewer", 200, self.desk.root))

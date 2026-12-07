@@ -6337,6 +6337,18 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertEqual(len([t for t in self._logs(rec, "error") if t.startswith("请求失败")]), 2)
 
 
+class _RecordingDeque(__import__("collections").deque):
+    """A deque that records every append (to prove a result was never queued, not only gone again)."""
+
+    def __init__(self, items, log: list) -> None:
+        super().__init__(items, maxlen=getattr(items, "maxlen", None))
+        self._log = log
+
+    def append(self, item) -> None:
+        self._log.append(item)
+        super().append(item)
+
+
 class _GatedHelperDriver:
     """A helper driver whose prompt waits for its gate (no agy acp); one per run, each with its own session id."""
 
@@ -6353,6 +6365,7 @@ class _GatedHelperDriver:
         self.role = ""
         self.fail: BaseException | None = None  # raised from prompt once its calls are counted
         self.calls_before_fail = 0
+        self.calls_before_hang = 0  # tool calls started before a hang (a wall-clock timeout then ends the run)
         self._tool_calls_this_turn = 0
 
     async def new_session(self, **_kw):
@@ -6362,6 +6375,7 @@ class _GatedHelperDriver:
         self.prompt_kw = kw
         self.prompting.set()
         if self.hang:
+            self._tool_calls_this_turn = self.calls_before_hang
             await asyncio.Event().wait()
         await self.gate.wait()
         if self.fail is not None:
@@ -6403,12 +6417,14 @@ class BackgroundHelperTest(DeskCase):
         self._next_output: list[str] = []
         self.hang_next = False
         self.fail_next: BaseException | None = None
+        self.calls_before_hang = 0
 
         async def spawn(role, run_id, cwd):
             out = self._next_output.pop(0) if self._next_output else f"report {len(self.helpers) + 1}"
             drv = _GatedHelperDriver(f"hlp-{len(self.helpers) + 1}", output=out, hang=self.hang_next)
             if self.fail_next is not None:
                 drv.fail, drv.calls_before_fail = self.fail_next, 3
+            drv.calls_before_hang = self.calls_before_hang
             self.helpers.append(drv)
             return drv
 
@@ -6821,6 +6837,83 @@ class BackgroundHelperTest(DeskCase):
             res = await asyncio.wait_for(task, 5)
             self.assertFalse(res["ok"])
             self.assertEqual(res["tool_calls"], 3)
+
+        asyncio.run(run())
+
+    def test_long_or_zero_padded_max_turns_text_is_checked_without_conversion_errors(self) -> None:
+        async def run() -> None:
+            for background in (True, False):
+                for value in ("9" * 5000, "0" * 5000, "+" + "0" * 5000, "-" + "0" * 4999 + "1", "0" * 4000 + "201"):
+                    with self.subTest(background=background, value=value[:8] + "..."):
+                        args = {"role": "scout", "prompt": "x", "max_turns": value}
+                        if background:
+                            args["background"] = True
+                        res = await asyncio.wait_for(self._call(**args), 5)
+                        self.assertFalse(res["ok"])
+                        self.assertIn("max_turns", res["error"])
+                        self.assertIn("between 1 and 200", res["error"])  # our message, not Python's digit limit
+                        self.assertLess(len(res["error"]), 200)
+            self.broker._spawn_driver.assert_not_called()
+            self.assertEqual(self._types("helper_started"), [])
+            # zero-padded valid text: leading zeros (after an optional "+") are dropped, so it is 1 / 200
+            self._next_output = ["padded fg"]
+            fg = asyncio.ensure_future(self._call(role="scout", prompt="fg", max_turns="0" * 5000 + "1"))
+            await self._until(lambda: self.helpers and self.helpers[0].prompting.is_set())
+            self.assertEqual(self.helpers[0].prompt_kw["max_tool_calls"], 1)
+            self.helpers[0].gate.set()
+            self.assertTrue((await asyncio.wait_for(fg, 5))["ok"])
+            bg = await self._call(role="scout", prompt="bg", max_turns="+" + "0" * 5000 + "200", background=True)
+            self.assertTrue(bg["ok"], bg)
+            await self._until(lambda: len(self.helpers) == 2 and self.helpers[1].prompting.is_set())
+            self.assertEqual(self.helpers[1].prompt_kw["max_tool_calls"], 200)
+            self.helpers[1].gate.set()
+            await asyncio.wait_for(self._wait_for(lambda e: e.get("type") == "helper_done"), 5)
+
+        asyncio.run(run())
+
+    def test_a_wall_clock_timeout_reports_the_tool_calls_made_before_it(self) -> None:
+        async def run() -> None:
+            self.broker.policy = {"helpers": {"max_wall_sec": 0.2}}
+            self.hang_next = True
+            self.calls_before_hang = 3
+            res = await asyncio.wait_for(self._call(role="scout", prompt="slow fg"), 10)
+            self.assertFalse(res["ok"])
+            self.assertIs(res["timed_out"], True)
+            self.assertEqual(res["tool_calls"], 3)
+            await self._call(role="scout", prompt="slow bg", background=True)
+            done = await asyncio.wait_for(self._wait_for(lambda e: e.get("type") == "helper_done"), 10)
+            self.assertIs(done["timed_out"], True)
+            self.assertEqual(done["tool_calls"], 3)
+
+        asyncio.run(run())
+
+    def test_close_queues_nothing_when_the_helper_done_observer_swallows_cancellation(self) -> None:
+        async def run() -> None:
+            in_observer = asyncio.Event()
+            swallowed = asyncio.Event()
+
+            async def observer(event):
+                self._on_event(event)
+                if event.get("type") == "helper_done":
+                    in_observer.set()
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        swallowed.set()  # returns normally: the run goes on past helper_done after close began
+                        return
+
+            self.host._on_event = observer
+            await self._call(role="scout", prompt="quick", background=True)
+            await self._until(lambda: self.helpers and self.helpers[0].prompting.is_set())
+            appended: list = []
+            self.host._bg_helper_results = _RecordingDeque(self.host._bg_helper_results, appended)
+            self.helpers[0].gate.set()
+            await asyncio.wait_for(in_observer.wait(), 5)
+            await asyncio.wait_for(self.host.close(), 10)
+            self.assertTrue(swallowed.is_set())
+            self.assertEqual(self.host._bg_helper_tasks, {})
+            self.assertEqual(appended, [])  # never appended after close began
+            self.assertEqual(list(self.host._bg_helper_results), [])
 
         asyncio.run(run())
 

@@ -138,24 +138,35 @@ def resolve_helper_spec(
 
 
 STANDBY_RUN_ID = "standby"  # the role and run id a warm standby process is started with
-_INT_TEXT_RE = re.compile(r"[+-]?[0-9]+")
+_INT_TEXT_RE = re.compile(r"([+-]?)([0-9]+)")
+_MAX_TURNS_LIMIT = 200
 
 
 def parse_max_turns(value: Any) -> tuple[int | None, str]:
     """(max_turns, error) for a helper call's max_turns: None, an int (never a bool) or an exact base-10 integer
-    string, in 1..200. Fractional numbers ("1.5", 200.5), floats, bools and anything else are refused, not rounded."""
+    string, in 1..200. Fractional numbers ("1.5", 200.5), floats, bools and anything else are refused, not rounded.
+
+    Integer text is checked by its significant digits before any conversion (leading zeros after an optional "+"
+    dropped), so a very long string is refused with this error, never Python's digit-limit ValueError."""
     if value is None:
         return None, ""
-    error = f"Invalid max_turns {value!r}; it must be an integer between 1 and 200."
+    shown = repr(value)
+    if len(shown) > 40:
+        shown = shown[:37] + "..."
+    error = f"Invalid max_turns {shown}; it must be an integer between 1 and {_MAX_TURNS_LIMIT}."
     if isinstance(value, bool):
         return None, error
     if isinstance(value, int):
         turns = value
-    elif isinstance(value, str) and _INT_TEXT_RE.fullmatch(value.strip()):
-        turns = int(value.strip(), 10)
+    elif isinstance(value, str) and (m := _INT_TEXT_RE.fullmatch(value.strip())):
+        sign, digits = m.group(1), m.group(2).lstrip("0")
+        # all zeros, a negative value, or more significant digits than the limit has: out of range, unconverted
+        if not digits or sign == "-" or len(digits) > len(str(_MAX_TURNS_LIMIT)):
+            return None, error
+        turns = int(digits, 10)
     else:
         return None, error
-    if not 1 <= turns <= 200:
+    if not 1 <= turns <= _MAX_TURNS_LIMIT:
         return None, error
     return turns, ""
 
