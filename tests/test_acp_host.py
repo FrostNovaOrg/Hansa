@@ -5423,6 +5423,30 @@ class UIBridgeHardeningTest(DeskCase):
         init, = [f for f in frames if f["type"] == "init"]
         self.assertEqual(init["replayed_messages"], [])
 
+    def test_bridge_sends_current_status_after_each_helper_lifecycle_event(self):
+        helper = {"role": "scout", "run_id": "scout-1", "background": True}
+        started = {"type": "helper_started", **helper}
+        done = {"type": "helper_done", **helper, "ok": True}
+
+        async def host_start(host):
+            active = []
+            host.status_snapshot = lambda: {"session_id": "s1", "busy": False, "active_helpers": list(active)}
+            active.append(helper)
+            await host.on_event(started)
+            active.clear()
+            await host.on_event(done)
+            return host.status_snapshot()
+
+        result, rec = self._launch(host_start=host_start, frames_after_init=[{"type": "quit"}])
+        self.assertEqual(result, 0, rec)
+        frames = rec["frames"]
+        for event, expected in ((started, [helper]), (done, [])):
+            with self.subTest(event=event["type"]):
+                self.assertEqual(frames.count(event), 1)
+                status = frames[frames.index(event) + 1]
+                self.assertEqual(status["type"], "status")
+                self.assertEqual(status["snapshot"]["active_helpers"], expected)
+
     def test_a02_a_blocking_slash_command_does_not_delay_cancel_or_quit(self) -> None:
         state: dict = {}
 

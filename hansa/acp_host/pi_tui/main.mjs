@@ -253,6 +253,14 @@ function isHelperRole(role) {
   return String(role || "").startsWith("helper:");
 }
 
+function helperRole(role) {
+  return role ? (isHelperRole(role) ? role : `helper:${role}`) : "";
+}
+
+function helperRunKey(msg) {
+  return String(msg.run_id || msg.session_id || helperRole(msg.role));
+}
+
 // the coordinator's own call that runs a helper (hansa_helper, possibly MCP-prefixed); args.role names the helper
 function helperToolRole(block) {
   if (!block || block.role !== "coordinator") return null;
@@ -268,9 +276,9 @@ function activeHelperTool(run) {
   return String(run?.tool || "");
 }
 
-function formatHelperProgress(run, now = Date.now()) {
+function formatHelperProgress(run, now = Date.now(), discriminator = "") {
   if (!run) return "";
-  const parts = [`[${run.role}] step ${run.steps}`];
+  const parts = [`[${run.role}${discriminator}] step ${run.steps}`];
   const tool = activeHelperTool(run);
   if (tool) parts.push(oneLine(tool, 40));
   else if (run.thinking) parts.push("思考中");
@@ -650,7 +658,7 @@ class FooterBar {
       }
     }
     if (helpers.length > 0) {
-      parts2.push(cMagenta(`helpers:${helpers.map((h) => h.role).join(",")}`));
+      parts2.push(cMagenta(`helpers:${helpers.map((h) => `${h.role}${h.background ? "(bg)" : ""}`).join(",")}`));
     }
     if (stall.stalled) {
       parts2.push(cBoldYellow(`[STALL ${Math.round(Number(stall.elapsed_sec || 0))}s]`));
@@ -828,7 +836,7 @@ function main() {
     busySince: 0,
     queuedPrompts: 0,
     queuedItems: [],
-    helperRuns: new Map(), // "helper:<role>" -> live progress of a running helper
+    helperRuns: new Map(), // run_id, session_id, or helper role -> live progress
     showToolDetails: false,
     ctrlCHint: false,
     ctrlCTimer: null,
@@ -1051,29 +1059,39 @@ function main() {
       activeLoader.setMessage("正在连接 Antigravity ACP 协调席…");
       return;
     }
-    if (pendingResume && !state.busy) {
-      activeLoader.setMessage(RESUME_LOADING_MESSAGE);
-      return;
-    }
     const elapsed = state.busySince ? Math.max(0, Math.floor((Date.now() - state.busySince) / 1000)) : 0;
     const parts = [];
-    if (activeToolLabel) parts.push(`执行工具 · ${activeToolLabel}`);
+    if (!state.busy) parts.push(pendingResume ? RESUME_LOADING_MESSAGE : "后台助手运行中");
+    else if (activeToolLabel) parts.push(`执行工具 · ${activeToolLabel}`);
     else if (activeThoughtSnippet) parts.push(`思考中 · ${activeThoughtSnippet}`);
     else parts.push("协调席运行中");
     if (elapsed > 0) parts.push(`${elapsed}s`);
     const now = Date.now();
-    for (const run of state.helperRuns.values()) parts.push(formatHelperProgress(run, now));
-    parts.push("Esc 取消");
+    const runs = [...state.helperRuns.values()].filter((run) => state.busy || run.background);
+    for (const run of runs) {
+      const sameRole = runs.filter((other) => other.role === run.role);
+      const discriminator = sameRole.length > 1 ? `#${run.ordinal}` : "";
+      parts.push(formatHelperProgress(run, now, discriminator));
+    }
+    if (state.busy) parts.push("Esc 取消");
     activeLoader.setMessage(parts.join(" · "));
   }
 
   // ── Live helper progress (helper:<role> tool calls, thoughts and stalls) ──
-  function helperRun(role) {
-    let run = state.helperRuns.get(role);
+  function helperRun(msg) {
+    const key = helperRunKey(msg);
+    let run = state.helperRuns.get(key);
     if (!run) {
       // tools: running tool calls, call key -> label, oldest first (calls can overlap)
-      run = { role, steps: 0, tools: new Map(), anonSeq: 0, thinking: false, stallSec: 0, startedAt: Date.now() };
-      state.helperRuns.set(role, run);
+      const role = helperRole(msg.role);
+      const sameRole = [...state.helperRuns.values()].filter((other) => other.role === role);
+      run = {
+        role, runId: String(msg.run_id || ""), background: false,
+        ordinal: 1 + Math.max(0, ...sameRole.map((other) => other.ordinal)),
+        steps: 0, tools: new Map(), anonSeq: 0, thinking: false, stallSec: 0,
+        startedAt: msg.started_at > 0 ? msg.started_at * 1000 : Date.now(),
+      };
+      state.helperRuns.set(key, run);
     }
     return run;
   }
@@ -1081,8 +1099,8 @@ function main() {
   function trackHelperEvent(t, msg) {
     const role = String(msg.role || "");
     if (!isHelperRole(role)) return false;
-    const run = helperRun(role);
-    const key = toolBlockKey(msg);
+    const run = helperRun(msg);
+    const key = String(msg.tool_call_id || "");
     if (t === "tool_call") {
       run.steps += 1;
       const label = String(msg.name || msg.title || "tool");
@@ -1114,16 +1132,42 @@ function main() {
     } else if (t === "stall_warning") {
       run.stallSec = Number(msg.elapsed_sec || 0) || 0;
     }
-    if (state.busy) updateLoaderText();
+    refreshActivity();
     return true;
   }
 
-  // the coordinator's helper call finished: that helper is no longer running ("" = role unknown, so all of them)
-  function clearHelperProgress(role) {
-    if (role === null || role === undefined) return;
-    if (role) state.helperRuns.delete(role);
-    else state.helperRuns.clear();
-    if (state.busy) updateLoaderText();
+  function clearForegroundHelpers() {
+    for (const [key, run] of state.helperRuns) {
+      if (!run.background) state.helperRuns.delete(key);
+    }
+  }
+
+  function clearLegacyHelperProgress(role) {
+    if (role === null) return;
+    // The coordinator's tool update has no helper run_id. Identified runs are reconciled by status.
+    const matches = [...state.helperRuns].filter(([, run]) => !run.background && (!role || run.role === role));
+    if (matches.length === 1 && !matches[0][1].runId) state.helperRuns.delete(matches[0][0]);
+  }
+
+  function syncHelpersFromSnapshot(helpers) {
+    if (!Array.isArray(helpers)) return;
+    const activeIds = new Set(helpers.filter((helper) => helper.run_id).map(helperRunKey));
+    for (const [key, run] of state.helperRuns) {
+      if (run.runId && !activeIds.has(key)) state.helperRuns.delete(key);
+    }
+    for (const helper of helpers) {
+      if (helper.background && helper.role) helperRun(helper).background = true;
+    }
+  }
+
+  function refreshActivity() {
+    if (!state.connected || ttySuspended) return;
+    if (state.busy || pendingResume || [...state.helperRuns.values()].some((run) => run.background)) {
+      if (!activeLoader) showLoader();
+      updateLoaderText();
+    } else if (activeLoader) {
+      hideLoader();
+    }
   }
 
   function showLoader(initialMsg) {
@@ -1372,11 +1416,7 @@ function main() {
     } catch {
       // keep going: the next render tries again
     }
-    if (state.busy) {
-      // the loader was hidden for the login; the coordinator is still busy (the reconnect, say)
-      showLoader("协调席运行中…");
-      updateLoaderText();
-    }
+    refreshActivity();
     tui.requestRender();
   }
 
@@ -1589,7 +1629,7 @@ function main() {
           tui.requestRender();
         } else if (!pendingResume) {
           pendingResume = true;
-          showLoader(RESUME_LOADING_MESSAGE);
+          refreshActivity();
           sendJson({ type: "list_sessions" });
         }
         return;
@@ -1632,27 +1672,27 @@ function main() {
 
   function endBusy() {
     finalizeMarkdown();
-    state.helperRuns.clear();
+    clearForegroundHelpers();
     state.busy = false;
     state.busySince = 0;
-    hideLoader();
-    if (pendingResume) showLoader(RESUME_LOADING_MESSAGE);
+    activeThoughtSnippet = "";
+    activeToolLabel = "";
+    refreshActivity();
   }
 
   // A06: the host's snapshot is authoritative in both directions. busy=true (a turn, /compact, /clear, a resume
   // holding the coordinator) shows the loader and lets Esc / Ctrl+C send cancel even without a turn_start;
   // busy=false clears a busy state a lost turn_end left behind.
-  function syncBusyFromSnapshot(snapshot) {
-    if (!snapshot || typeof snapshot !== "object" || !("busy" in snapshot)) return;
-    const busy = Boolean(snapshot.busy);
-    if (busy && !state.busy) {
+  function syncActivityFromSnapshot(snapshot) {
+    syncHelpersFromSnapshot(snapshot?.active_helpers);
+    if (snapshot?.busy && !state.busy) {
       state.busy = true;
       state.busySince = Date.now();
-      showLoader("协调席运行中…");
-      updateLoaderText();
-    } else if (!busy && state.busy) {
+    } else if (snapshot?.busy === false && state.busy) {
       endBusy();
+      return;
     }
+    refreshActivity();
   }
 
   // ── Incoming Host NDJSON event handler ───────────────────────────────────
@@ -1681,7 +1721,7 @@ function main() {
       if (Array.isArray(msg.efforts)) state.efforts = msg.efforts;
       refreshAutocomplete();
       hideLoader();
-      syncBusyFromSnapshot(msg.snapshot);
+      syncActivityFromSnapshot(msg.snapshot);
       if (Array.isArray(msg.replayed_messages) && msg.replayed_messages.length > 0) {
         renderReplayedHistory(msg.replayed_messages, state.snapshot?.session_id, msg.title, { clearTranscript: false });
       }
@@ -1691,8 +1731,7 @@ function main() {
 
     if (t === "sessions_list" && pendingResume) {
       pendingResume = false;
-      if (state.busy) updateLoaderText();
-      else hideLoader();
+      refreshActivity();
       openResumePicker(msg.sessions);
       return;
     }
@@ -1719,7 +1758,7 @@ function main() {
       if (Array.isArray(msg.queued_items)) setQueuedItems(msg.queued_items);
       // an older host reports only the count: zero still means the queue is empty
       else if (msg.queued_prompts === 0) setQueuedItems([]);
-      syncBusyFromSnapshot(msg.snapshot);
+      syncActivityFromSnapshot(msg.snapshot);
       tui.requestRender();
       return;
     }
@@ -1772,13 +1811,22 @@ function main() {
       state.busySince = Date.now();
       activeThoughtSnippet = "";
       activeToolLabel = "";
-      state.helperRuns.clear();
+      clearForegroundHelpers();
       // only the principal's own prompts enter the transcript here, in the order their turns run
       // (inbox, system and keepalive turns never show as the principal's words)
       if (msg.origin === "principal" && typeof msg.text === "string" && msg.text.trim()) {
         transcriptContainer.addChild(new UserMessageBlock(msg.text));
       }
       showLoader(msg.origin === "hansa_untrusted" ? "处理收件箱事件…" : "思考中…");
+      if (state.helperRuns.size) updateLoaderText();
+      return;
+    }
+
+    if (t === "helper_started" || t === "helper_done") {
+      if (t === "helper_started" && msg.role) helperRun(msg).background = Boolean(msg.background);
+      if (t === "helper_done") state.helperRuns.delete(helperRunKey(msg));
+      // Background results already arrive through the coordinator's inbox wakeup.
+      refreshActivity();
       return;
     }
 
@@ -1821,6 +1869,7 @@ function main() {
     }
 
     if (t === "tool_call") {
+      if (trackHelperEvent(t, msg)) return;
       // Finalize current markdown paragraph so chronological interleaving stays clear
       finalizeMarkdown();
       const tb = new ToolCallBlock(msg, () => state.showToolDetails);
@@ -1828,23 +1877,22 @@ function main() {
       if (key) toolBlocks.set(key, tb);
       allToolBlocks.push(tb);
       transcriptContainer.addChild(tb);
-      // a helper's tool shows in its own progress segment; the coordinator's own tool stays the main activity
-      if (!trackHelperEvent(t, msg)) activeToolLabel = tb.name;
+      activeToolLabel = tb.name;
       if (state.busy) updateLoaderText();
       tui.requestRender();
       return;
     }
 
     if (t === "tool_call_update") {
+      if (trackHelperEvent(t, msg)) return;
       const key = toolBlockKey(msg);
       const tb = key ? toolBlocks.get(key) : null;
       if (tb) {
         tb.update(msg);
       }
-      const helper = trackHelperEvent(t, msg);
       if (TERMINAL_TOOL_STATUSES.includes(String(msg.status || ""))) {
-        if (!helper) activeToolLabel = "";
-        if (tb) clearHelperProgress(helperToolRole(tb));
+        activeToolLabel = "";
+        if (tb) clearLegacyHelperProgress(helperToolRole(tb));
         if (state.busy) updateLoaderText();
       }
       tui.requestRender();

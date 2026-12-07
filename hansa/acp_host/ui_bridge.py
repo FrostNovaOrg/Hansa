@@ -817,6 +817,8 @@ async def _run_pi_tui_async(
         await bridge.send(ev)
         if etype in (
             "turn_end",
+            "helper_started",
+            "helper_done",
             "usage_update",
             "config_update",
             "auto_approve_decision",

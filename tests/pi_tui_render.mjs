@@ -1,14 +1,22 @@
 // Render and state checks for the pi-tui frontend (hansa/acp_host/pi_tui/main.mjs).
-// usage: node --experimental-vm-modules pi_tui_render.mjs MAIN_MJS [PI_TUI_DIST_INDEX_JS]
+// usage: node tests/pi_tui_render.mjs [MAIN_MJS [PI_TUI_DIST_INDEX_JS]]
 // With the second argument the real @earendil-works/pi-tui width helpers are used; without it, stand-ins that
 // measure the same way (ANSI escapes are zero-width, wide East Asian and emoji characters two columns).
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 
-const source = readFileSync(process.argv[2], "utf8");
+if (!vm.SourceTextModule) {
+  const result = spawnSync(process.execPath, [...process.execArgv, "--experimental-vm-modules", ...process.argv.slice(1)],
+    { stdio: "inherit" });
+  if (result.error) throw result.error;
+  process.exit(result.status ?? 1);
+}
+
+const source = readFileSync(process.argv[2] ?? new URL("../hansa/acp_host/pi_tui/main.mjs", import.meta.url), "utf8");
 const real = process.argv[3] ? await import(pathToFileURL(process.argv[3]).href) : null;
 
 const ANSI = /\x1b\[[0-9;]*m/y;
@@ -138,9 +146,12 @@ async function launch({ realComponents = false, terminalRows } = {}) {
         isShowingAutocomplete() { return this.autocompleteOpen; }
         setAutocompleteProvider(provider) { this.autocomplete = provider; }
       },
-      Loader: class {
-        constructor(_tui, _spinner, _messageColor, text) { this.text = text; }
-        setMessage(text) { this.text = text; }
+      Loader: real ? class extends real.Loader {
+        start() { this.updateDisplay(); }  // render the real loader without a spinner timer in the fixture
+      } : class {
+        constructor(_tui, _spinner, _messageColor, message) { this.message = message; }
+        setMessage(message) { this.message = message; }
+        render(width) { return ["", ...wrapTextWithAnsi(`⠋ ${this.message}`, width - 2).map((line) => ` ${line} `)]; }
         stop() {}
       },
       SelectList: useReal ? real.SelectList : class {
@@ -792,7 +803,7 @@ const widthsOk = (name, lines, width) => {
   const h = await launch();
   h.reply("init", { snapshot: { session_id: "s1", busy: false } });
   h.reply("turn_start", { origin: "principal", text: "scan the repo" });
-  const loader = () => h.activity.children[0].text;
+  const loader = () => h.activity.children[0].message;
   h.reply("tool_call", { session_id: "s1", role: "coordinator", tool_call_id: "c1", name: "hansa_helper",
     args: { role: "scout", prompt: "find it" } });
   h.reply("tool_call", { session_id: "h1", role: "helper:scout", tool_call_id: "x1", name: "list_dir" });
@@ -830,7 +841,7 @@ const widthsOk = (name, lines, width) => {
   h.reply("tool_call_update", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y2", status: "completed" });
   assert.match(loader(), /\[helper:reviewer\] step 3 · \d+s/);
   h.reply("tool_call", { session_id: "h2", role: "helper:reviewer", tool_call_id: "y4", name: "grep_search" });
-  // turn_end alone clears every helper: a later busy snapshot (a /compact, say) shows none of them
+  // turn_end clears foreground helpers: a later busy snapshot (a /compact, say) shows none of them
   h.reply("turn_end", {});
   assert.equal(h.activity.children.length, 0);
   h.reply("status", { snapshot: { session_id: "s1", busy: true } });
@@ -845,7 +856,7 @@ const widthsOk = (name, lines, width) => {
   assert.match(loader(), /思考中 · planning the fix/);
   assert.doesNotMatch(loader(), /helper musing/);
   assert.match(loader(), /\[helper:operator\] step 0 · 思考中/);
-  // an MCP-prefixed helper call without a role clears every helper when it ends
+  // an MCP-prefixed call without a role clears the single legacy foreground helper when it ends
   h.reply("tool_call", { session_id: "s1", role: "coordinator", tool_call_id: "c2", name: "mcp_hansa_hansa_helper", args: {} });
   h.reply("tool_call_update", { session_id: "s1", role: "coordinator", tool_call_id: "c2", status: "failed" });
   assert.doesNotMatch(loader(), /helper:/);
@@ -857,6 +868,118 @@ const widthsOk = (name, lines, width) => {
     "helper:reviewer");
   assert.equal(m.helperToolRole({ role: "coordinator", name: "run_command", title: "", args: {} }), null);
   assert.equal(m.helperToolRole({ role: "helper:scout", name: "hansa_helper", title: "", args: {} }), null);
+}
+
+function checkHelperWidths(app, label) {
+  const components = [app.screen.children[0], ...app.transcript.children, ...app.activity.children,
+    app.screen.children.at(-1)];
+  for (let width = 20; width <= 120; width++) {
+    for (const component of components) {
+      if (component.render) widthsOk(label, component.render(width), width);
+    }
+  }
+}
+
+// ── g10: concurrent runs show independent progress without interrupting coordinator Markdown ──
+{
+  const app = await launch();
+  app.reply("init", { snapshot: { busy: false } });
+  app.reply("turn_start", { origin: "principal", text: "Search for both entry points" });
+  for (const id of ["c1", "c2"]) {
+    app.reply("tool_call", { role: "coordinator", tool_call_id: id, name: "hansa_helper", args: { role: "scout" } });
+  }
+  const first = { role: "helper:scout", session_id: "h", run_id: "first", tool_call_id: "search" };
+  const second = { ...first, run_id: "second" };
+  const markdown = (text) => app.reply("text_chunk", { role: "coordinator", text });
+  const activity = () => app.activity.children[0].message;
+  markdown("I found **two");
+  const children = app.transcript.children.slice();
+  app.reply("helper_started", { role: "scout", run_id: first.run_id });
+  app.reply("tool_call", { ...first, name: "list_dir" });
+  app.reply("tool_call", { ...second, name: "read_file" });
+  app.reply("tool_call_update", { ...first, session_id: undefined, status: "completed", output_preview: "helper-only output" });
+  assert.doesNotMatch(activity(), /list_dir/);
+  assert.match(activity(), /step 1 · read_file/);
+  app.reply("tool_call", { ...first, tool_call_id: "search2", name: "batch_search" });
+  // A tool update can arrive without a start. It still updates the right helper and stays off the transcript.
+  app.reply("tool_call_update", { ...second, tool_call_id: "extra", status: "in_progress", title: "Read notes" });
+  markdown(" entry points**.");
+  assert.deepEqual(app.transcript.children, children);
+  assert.equal(children.at(-1).text, "I found **two entry points**.");
+  assert.match(activity(), /\[helper:scout#1\] step 2 · batch_search/);
+  assert.match(activity(), /\[helper:scout#2\] step 1 · Read notes/);
+  const blocks = children.filter((b) => b instanceof app.mod.ToolCallBlock);
+  assert.deepEqual(blocks.map((b) => b.name), ["hansa_helper", "hansa_helper"]);
+  checkHelperWidths(app, "concurrent helpers");
+
+  app.reply("tool_call_update", { role: "coordinator", tool_call_id: "c1", status: "completed" });
+  assert.equal(blocks[0].status, "completed");
+  assert.equal(blocks[1].status, "in_progress");
+  app.reply("status", { snapshot: { busy: true, active_helpers: [{ role: "scout", run_id: "second" }] } });
+  assert.doesNotMatch(activity(), /batch_search/);
+  assert.match(activity(), /\[helper:scout\] step 1 · Read notes/);
+  // Older frames can still distinguish concurrent helpers by their sessions.
+  app.reply("helper_done", second);
+  for (const [session_id, name] of [["h1", "list_dir"], ["h2", "read_file"]]) {
+    app.reply("tool_call", { role: "helper:scout", session_id, name });
+  }
+  assert.match(activity(), /\[helper:scout#1\] step 1 · list_dir/);
+  assert.match(activity(), /\[helper:scout#2\] step 1 · read_file/);
+  assert.equal(app.transcript.children.length, children.length);
+}
+
+// ── g10: background work stays visible across turns and keeps the idle editor available ──
+{
+  const app = await launch();
+  app.reply("init", { snapshot: { busy: false } });
+  app.reply("turn_start", { origin: "principal", text: "Check the test coverage in the background" });
+  const background = { role: "scout", run_id: "bg1", background: true };
+  const activity = () => app.activity.children[0].message;
+  app.reply("tool_call", { role: "coordinator", tool_call_id: "c1", name: "hansa_helper", args: { role: "scout" } });
+  app.reply("helper_started", background);
+  app.reply("tool_call", { ...background, role: "helper:scout", tool_call_id: "x", name: "batch_search" });
+  app.reply("tool_call", { role: "helper:scout", run_id: "fg1", name: "read_file" });
+  app.reply("tool_call_update", { role: "coordinator", tool_call_id: "c1", status: "completed" });
+  app.reply("turn_end", {});
+  assert.match(activity(), /后台助手运行中.*\[helper:scout\] step 1 · batch_search/);
+  assert.doesNotMatch(activity(), /Esc 取消|read_file/);
+  const before = app.sent.length;
+  app.screen.input("escape");
+  app.editor.onSubmit("New question while the scout works");
+  assert.deepEqual(app.sent.slice(before), [{ type: "prompt", text: "New question while the scout works" }]);
+  app.reply("turn_start", { origin: "principal", text: "New question while the scout works" });
+  assert.match(activity(), /step 1 · batch_search/);
+  app.reply("status", { snapshot: { busy: false, active_helpers: [background] } });
+  assert.match(activity(), /后台助手运行中.*step 1 · batch_search/);
+  assert.match(plain(app.screen.children.at(-1).render(120).join("\n")), /helpers:scout\(bg\)/);
+
+  const other = { ...background, run_id: "bg2" };
+  app.reply("helper_started", other);
+  app.reply("tool_call_update", { ...other, role: "helper:scout", tool_call_id: "y", title: "Index documents" });
+  assert.match(activity(), /\[helper:scout#1\] step 1 · batch_search/);
+  assert.match(activity(), /\[helper:scout#2\] step 0 · Index documents/);
+  checkHelperWidths(app, "idle background helpers");
+  const transcriptLength = app.transcript.children.length;
+  app.reply("helper_done", other);
+  assert.doesNotMatch(activity(), /Index documents/);
+  assert.match(activity(), /step 1 · batch_search/);
+  app.reply("helper_done", background);
+  assert.equal(app.activity.children.length, 0);
+  assert.equal(app.transcript.children.length, transcriptLength);  // the inbox wakeup will show the result
+
+  // A snapshot can restore a missed start or clear a missed done. An omitted list gives no new information.
+  app.reply("status", { snapshot: { busy: false, active_helpers: [background] } });
+  assert.match(activity(), /后台助手运行中.*\[helper:scout\] step 0/);
+  app.reply("status", { snapshot: { busy: false } });
+  assert.match(activity(), /后台助手运行中/);
+  app.reply("status", { snapshot: { busy: false, active_helpers: [] } });
+  assert.equal(app.activity.children.length, 0);
+
+  app.reply("helper_started", { role: "operator", background: true });
+  app.reply("tool_call", { role: "helper:operator", name: "inspect" });
+  assert.match(activity(), /\[helper:operator\] step 1 · inspect/);
+  app.reply("helper_done", { role: "operator" });
+  assert.equal(app.activity.children.length, 0);
 }
 
 // the picker shows, for the selected challenge, its risk, ID, tool, command preview and cwd at every width
