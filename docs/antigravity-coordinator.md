@@ -107,7 +107,13 @@ Built-in TUI/CLI slash commands:
 - **Live helper progress.** While the coordinator waits on a helper, the activity line shows each running helper after the coordinator's own activity, for example `[helper:scout] step 4 · batch_search · 18s`. The line counts the helper's tool calls and shows its newest still-running tool, using the tool's in-progress title once the host sends one, or its thinking state. When a helper runs overlapping calls, ending one leaves the others shown. The line also shows any silent-model stall and the helper's run time. A helper's entry clears when the coordinator's `hansa_helper` call for it completes, and all entries clear when the turn ends.
 - **Ctrl+O tool details.** The expanded view shows up to 40 lines of each tool's output. The host sends up to 4,000 characters per tool update. Unified diffs are coloured: `diff --git` lines bold, `@@` hunk headers cyan, added lines green and removed lines red, with `+++`/`---` file headers bold rather than green or red. A failed call that printed a patch, such as `git diff --no-index` exiting 1, keeps these colours on its diff lines; its other lines stay red. Terminal control sequences in tool output are dropped, and every line is wrapped or cut to the pane width, down to 20 columns.
 - **Images and long pastes.** `Alt+V` does what `/paste-image` does. The editor collapses a pasted text block of more than 10 lines or 1,000 characters into a `[paste #N …]` marker. The full text is still sent with the prompt.
-- **Web settings drift.** pi-tui checks the desk's coordinator settings every few seconds. If the web page changes the coordinator model or effort, it shows a notice that `/model` or `/effort` switches now, or that a restart applies the change. If the web page changes the coordinator provider, the notice says the change takes effect at the next coordinator restart.
+
+### Live web settings sync
+
+- **Coordinator model and effort.** On the same provider, the running Antigravity coordinator applies web changes automatically when idle or from the next turn. Use `/model` and `/effort` in the TUI to switch immediately. A manual selection lasts until the corresponding web setting changes again. Switching providers or clearing effort takes effect at the next coordinator start.
+- **Read restrictions.** Changes to `workers_may_not_read` take effect immediately for the running Antigravity coordinator and flush its approval caches. Workers, verifiers and Claude Code coordinators use the new rules at their next start.
+- **Desk name.** Changes to `desk_name` update the TUI header.
+- **Compaction.** Changes to `coordinator_compact` re-evaluate the idle timer. The coordinator still follows the limits and disabled settings in its policy.
 
 ### Resume at startup
 
@@ -118,6 +124,8 @@ After an account switch, both startup options try the same automatic local hando
 Pending inbox notifications survive a failed turn and an account reconnect while the host is running. The host puts a failed batch back at the front of the queue. Transient errors retry with backoff up to 60 seconds. Quota, sign-in, billing or unavailable-model errors pause delivery until recovery. The terminal names `/login` and `/reconnect` after a quota, sign-in or billing failure. A successful reconnect wakes delivery as soon as the coordinator and helpers are idle.
 
 When `hansa up` restarts an Antigravity coordinator, it automatically resumes the last recorded conversation. If its transcript is missing, Hansa starts a fresh session.
+
+Startup resume through `hansa up`, `--resume`, or `--continue` uses the coordinator model and effort from the desk's `settings.json`. The CLI flags `--model` and `--effort` override those settings. The live `/resume` command keeps the target session's own model and effort and logs a notice if they differ from `settings.json`.
 
 The `/resume` picker, plain CLI list, prefix lookup, and `last` shortcut, along with `--continue`, only expose coordinator sessions recorded for this desk. Classifier, helper, and other desks' sessions are excluded from discovery.
 

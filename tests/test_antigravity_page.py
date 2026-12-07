@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
 git_env.apply()
 
-from hansa import alert, views  # noqa: E402
+from hansa import alert, plugin, up, views, web  # noqa: E402
 from hansa.desk import public_settings, validate, write_json  # noqa: E402
 from tests.kit import setUpModule, as_home  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
@@ -29,6 +29,43 @@ PAGE = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
 # The scenarios below run inside the settings-fix part of DeskCase.PAGE_HARNESS (its find, run, check, change, has,
 # visibleText, given, posted and settingsPostReply), before its last "unknown scenario" branch.
 SCENARIOS = r'''
+    } else if (ask === "settings-fix-antigravity-save") {
+      const zh = process.argv[4] === "zh", turn = zh ? "下一轮" : "next turn", start = zh ? "下次启动" : "next start";
+      const live = [zh ? "空闲" : "idle", turn, "/model", "/effort"];
+      const base = {session:"antigravity", model:"same", effort:"same", model_why:""};
+      const cases = [
+        ['S.coordinator.model = "gemini-next"', {...base, model:"turn"}, live, [start]],
+        ['S.coordinator.effort = "high"', {...base, effort:"turn"}, live, [start]],
+        ['S.coordinator.model = "gemini-next"; S.coordinator.effort = "high"',
+          {...base, model:"turn", effort:"turn"}, [...live, zh ? "模型和思考强度" : "model and effort"], [start]],
+        ['S.coordinator.model = "gemini-first"; S.coordinator.effort = "xhigh"', base, [start], [turn]],
+        ['S.coordinator.effort = ""', {...base, effort:"start"}, [start, zh ? "清空" : "cleared effort"], [turn]],
+        ['S.coordinator.provider = "other"', {...base, model:"start", effort:"start", model_why:"provider"},
+          [start, zh ? "切换服务商" : "new provider"], [turn]],
+        ['S.coordinator.model = "--invalid"', {...base, model:"start", model_why:"value"}, [start], [turn]],
+        ['S.coordinator.model = "gemini-first"', {...base, model:"start", effort:"start"}, [start], [turn]],
+        ['S.coordinator.model = "gemini-next"; S.coordinator.effort = ""', {...base, model:"turn", effort:"start"},
+          [...live, start, zh ? "清空" : "cleared effort"], []],
+        ['S.providers.compatible.model = "gemini-next"', {...base, model:"turn", moved:true}, live, []],
+        ['S.coordinator_compact.idle_at = 200000; S.coordinator_compact.working_at = 300000; S.helpers_effort = "low"',
+          base, [run("T.savedAntigravityCompact"), run("T.savedHelpersCurrent")], [start, turn]],
+        ['S.workers_may_not_read = ["/private/example"]', undefined,
+          zh ? ["正在运行的 Antigravity", "立即", "Claude Code", "工作智能体", start]
+             : ["running Antigravity", "immediately", "Claude Code", "workers", start], [turn]],
+      ];
+      for (const [edit, reach, present, absent] of cases) {
+        // Each save starts from the same draft baseline.
+        run('S.coordinator = {provider:"compatible", effort:"max"}; settingsBaseline = settingText(S)');
+        run(edit);
+        settingsPostReply = {ok:true, coordinator_reach:reach};
+        await run("saveSettings()");
+        const message = run("settingsSaveState.textContent");
+        check(run("settingsFailure") === "", "the save looks failed: " + message);
+        for (const part of present) check(message.includes(part), "missing " + part + ": " + message);
+        for (const part of absent) check(!message.includes(part), "unexpected " + part + ": " + message);
+      }
+      console.log(JSON.stringify({ok:true}));
+      return;
     } else if (ask === "settings-fix-antigravity-autoreview") {
       const reply = given["/api/antigravity-status"];
       const zh = process.argv[4] === "zh";
@@ -247,6 +284,124 @@ class AntigravityPageTest(DeskCase):
 
     def test_the_form_fills_the_suggestion_and_saves_only_the_kinds_fields_with_its_help_and_command(self):
         self.page_scenario("antigravity-card")
+
+    def test_coordinator_save_notes_explain_live_and_next_start_changes_in_both_languages(self):
+        self.page_scenario("antigravity-save")
+
+    def record_antigravity_start(self):
+        started_at = time.time()
+        session = {"pid": os.getpid(), "start": up.proc_start(os.getpid())}
+        write_json(self.desk.state_dir / "coordinator.json", {"kind": "antigravity", "at": started_at})
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {
+            "kind": "coordinator", "coordinator_kind": "antigravity", "session": session,
+        })
+        plugin.record_start(self.desk, {
+            "kind": "antigravity", "start": started_at, "provider": "ag", "model": "gemini-first", "effort": "max",
+            "page_provider": "ag", "page_model": "gemini-first", "page_effort": "max",
+        })
+        return session
+
+    def test_status_reads_only_the_running_coordinators_snapshot(self):
+        session = self.record_antigravity_start()
+        path = self.desk.state_dir / "antigravity-status.json"
+        snapshot = {**session, "model": "gemini-live", "effort": "high"}
+
+        st = plugin.status(self.desk)
+        self.assertTrue(st["running"])
+        self.assertIsNone(st["live_model"])
+        self.assertIsNone(st["live_effort"])
+        self.assertIn("ACP host manages inbox", plugin.status_line(st))
+        self.assertNotIn("effort", plugin.status_line(st))
+        self.assertEqual((st["kind"], st["provider"], st["page_model"]), ("antigravity", "ag", "gemini-first"))
+
+        for content in ("not JSON", "[]", json.dumps({**snapshot, "pid": os.getpid() + 1}),
+                        json.dumps({**snapshot, "start": "another-start"})):
+            with self.subTest(content=content):
+                path.write_text(content, encoding="utf-8")
+                st = plugin.status(self.desk)
+                self.assertEqual((st["live_model"], st["live_effort"]), (None, None))
+        write_json(path, snapshot)
+        st = plugin.status(self.desk)
+        self.assertEqual((st["live_model"], st["live_effort"]), ("gemini-live", "high"))
+        self.assertIn("(gemini-live, effort high)", plugin.status_line(st))
+
+        write_json(path, {**snapshot, "start": "", "effort": []})
+        st = plugin.status(self.desk)
+        self.assertEqual((st["live_model"], st["live_effort"]), ("gemini-live", None))
+        self.assertIn("(gemini-live)", plugin.status_line(st))
+        write_json(path, {**snapshot, "model": {}})
+        st = plugin.status(self.desk)
+        self.assertEqual((st["live_model"], st["live_effort"]), (None, "high"))
+        self.assertIn("(effort high)", plugin.status_line(st))
+
+        with unittest.mock.patch.object(up, "alive", return_value=False):
+            st = plugin.status(self.desk)
+        self.assertFalse(st["running"])
+        self.assertEqual((st["live_model"], st["live_effort"]), (None, None))
+
+    def test_status_reads_the_acp_hosts_thought_level(self):
+        session = self.record_antigravity_start()
+        write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {
+            **session, "model": "gemini-live", "thought_level": "xhigh",
+        })
+        st = plugin.status(self.desk)
+        self.assertEqual((st["live_model"], st["live_effort"]), ("gemini-live", "xhigh"))
+
+    def test_reach_classifies_antigravity_model_and_effort_per_field(self):
+        self.record_antigravity_start()
+        st = plugin.status(self.desk)
+        cases = [
+            ("ag", "gemini-next", "high", "turn", "turn", None),
+            ("ag", "gemini-first", "max", "same", "same", None),
+            ("ag", "gemini-first", "xhigh", "same", "same", None),
+            ("ag", "gemini-next", "", "turn", "start", None),
+            ("other", "gemini-next", "high", "start", "start", "provider"),
+            ("ag", "--invalid", "high", "start", "turn", "value"),
+            ("ag", "gemini-first", "unsupported", "same", "start", None),
+        ]
+        for provider, model, effort, model_when, effort_when, why in cases:
+            with self.subTest(provider=provider, model=model, effort=effort):
+                settings = {"coordinator": {"provider": provider, "model": model, "effort": effort}}
+                r = plugin.reach(settings, st)
+                self.assertTrue(r["running"])
+                self.assertEqual(r["session"], "antigravity")
+                self.assertEqual((r["model"], r["effort"], r.get("model_why")), (model_when, effort_when, why))
+
+        settings = {"coordinator": {"provider": "ag", "model": "gemini-next", "effort": "high"}}
+        for stopped in ({"kind": "antigravity"}, {**st, "running": False}):
+            r = plugin.reach(settings, stopped)
+            self.assertEqual((r["session"], r["model"], r["effort"]), ("antigravity", "start", "start"))
+            self.assertFalse(r["running"])
+            self.assertNotIn("model_why", r)
+
+        live = {**st, "live_model": "gemini-next", "live_effort": "high"}
+        r = plugin.reach(settings, live)
+        self.assertEqual((r["model"], r["effort"]), ("same", "same"))
+        settings["coordinator"].update(model="gemini-first", effort="max")
+        r = plugin.reach(settings, live)
+        self.assertEqual((r["model"], r["effort"]), ("turn", "turn"))
+        r = plugin.reach(settings, {**live, "live_effort": "xhigh"})
+        self.assertEqual(r["effort"], "same")
+
+        line = plugin.page_line(settings, st)
+        for words in ("same provider", "when idle", "next turn", "/model", "/effort",
+                      "Switching providers", "clearing effort", "next start"):
+            self.assertIn(words, line)
+
+    def test_settings_save_returns_live_reach_for_the_running_antigravity_coordinator(self):
+        settings = self.desk.settings()
+        settings["providers"]["ag"] = self.ag_entry(model="gemini-first")
+        settings["coordinator"] = {"provider": "ag", "effort": "max"}
+        self.assertEqual(self.desk.save_settings(settings), [])
+        settings["coordinator"].update(model="gemini-next", effort="high")
+        stopped = web._coordinator_reach(self.desk, {**settings, "coordinator": {"provider": "default"}})
+        self.assertEqual((stopped["session"], stopped["model"], stopped["effort"]), ("antigravity", "start", "start"))
+        self.record_antigravity_start()
+        saved = web._save_settings(self.desk, {"settings": settings})
+        self.assertTrue(saved["ok"], saved)
+        r = saved["coordinator_reach"]
+        self.assertEqual((r["session"], r["model"], r["effort"]), ("antigravity", "turn", "turn"))
+        self.assertTrue(r["moved"])
 
     def test_read_only_antigravity_card_shows_live_autoreview_status_in_both_languages(self):
         path = self.desk.state_dir / "coordinator-status.json"
