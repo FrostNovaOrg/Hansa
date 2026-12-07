@@ -1498,6 +1498,13 @@ starts the server and the coordinator. A second `hansa up` on the same desk
 says another is starting it and waits for that one to finish, then finds the
 server running (`server already running (pid N)`) and the coordinator started.
 
+To restart a running desk, use `hansa up --restart` inside it or
+`hansa --desk DIR up --restart` from an outside terminal. Hansa checks each
+running process against its recorded PID and start time, sends SIGTERM, and
+waits up to ten seconds for it to stop before starting its replacement with
+the saved settings. From a coordinator session, the command restarts only
+the server. Restart a Claude Desktop coordinator in the app.
+
 With no saved start, hansa says so and uses the defaults and the current
 shell's allowed launch variables. After starting it waits up to eight seconds
 for the server's lock and page to be ready, then prints the pid, page port and

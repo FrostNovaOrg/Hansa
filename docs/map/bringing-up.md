@@ -6,7 +6,7 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 
 ## Where to enter
 
-- `hansa/up.py::desk_up`, `hansa/up.py::server_up`, `hansa/up.py::coordinator_up`: `hansa up`.
+- `hansa/up.py::desk_up`, `hansa/up.py::server_up`, `hansa/up.py::coordinator_up`: `hansa up [--restart]`.
 
 ## Data
 
@@ -18,7 +18,7 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 
 ## Traps
 
-- A restart replays its recorded hansa, options and launch variables, and refuses a recorded program that is not hansa's or claude; a new option needs its record and replay.
+- Restart verifies PID and start time before SIGTERM and replays validated launch settings.
 - The mod is loaded only into the coordinator's session; workers never get it. Its tests run in Claude Code's kit (`tests/test_mod.py`).
 - A new file under `hansa/` ships only if `shipped` says so.
 - On macOS a desk belongs to whoever runs hansa; the account switch is Linux's alone.

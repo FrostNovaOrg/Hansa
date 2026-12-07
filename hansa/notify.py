@@ -333,12 +333,15 @@ def _item(desk: Desk, e: dict, me=None):
                     + (f" (it ran: {desk.redact(e['command'])})" if e.get("command") and why != "setup" else ""))
             line = f"{said}: {m.get('title', '')} · next: {_next_step(desk, tid)}"
         elif kind == "task_merged":
+            from .goals import completion_reminder
             how = ("in its turn behind a merge check, without a check of its own" if e.get("waited") else
                    "after its merge check passed")
             key, line = ("merge", tid), (f"{tid} merged into {e.get('into')} {how}: {m.get('title', '')}"
                                          + (f" · note: {m['unverified']}" if m.get("unverified") else "")
                                          + (f" · its merge check ran: {desk.redact(e['command'])}"
                                             if e.get("command") and not e.get("waited") else ""))
+            if reminder := completion_reminder(desk, m.get("goal")):
+                line += " · " + reminder
         else:
             key, line = ("task", tid), task_line(desk, m)
         if kind in ("merge_check_ended", "task_merged"):
