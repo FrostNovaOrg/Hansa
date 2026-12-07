@@ -6,7 +6,7 @@ Primary UX: Rich Textual terminal TUI (`HansaCoordinatorApp`) with:
 - Streaming conversation & tool call log with badged `[hansa]` untrusted inbox posts and
   `[helper:scout|reviewer|operator]` activity.
 - Passive notices for denials, retry challenges, Tier-0-only fallback and lockdown.
-- Slash commands: `/approval`, `/approve <id>`, `/autoreview`, `/compact`, `/clear`, `/resume [last|id]`, `/handoff [last|id]`, `/model <m>`,
+- Slash commands: `/approval`, `/approval dismiss <id|last>`, `/approve <id>`, `/autoreview`, `/compact`, `/clear`, `/resume [last|id]`, `/handoff [last|id]`, `/model <m>`,
   `/effort <low|medium|high|xhigh>`, `/status`, `/cancel`, `/login`, `/reconnect`, `/quit`.
 - `/login` signs the coordinator's agy in on this terminal (pi-tui and the plain CLI hand it the terminal), then
   `/reconnect` runs on its own; `/reconnect` alone reloads the coordinator, classifier and helper `agy acp` processes
@@ -34,6 +34,8 @@ from .. import plugin
 from ..desk import Desk, read_json
 from . import pi_tui_available, textual_available
 from .runtime import AntigravityCoordinatorHost, capture_clipboard_image_async
+
+KEEPALIVE_ARGUMENT_HINT = "[on|off|status|30m|1h|2h|now]"
 
 
 def _format_status_line(desk: Desk, snap: dict[str, Any]) -> str:
@@ -101,6 +103,39 @@ def _approval_notice(ev: dict[str, Any]) -> str:
     return ""
 
 
+def _approval_tier_counts(aa: dict[str, Any]) -> str:
+    return (
+        f"Tier 0: {aa.get('tier0_allow', 0)} allow, {aa.get('tier0_deny', 0)} deny"
+        f" · Tier 1: {aa.get('tier1_cache_hit', 0)} cache hits"
+        f" · Tier 2: {aa.get('tier2_allow', 0)} allow, {aa.get('tier2_deny', 0)} deny"
+    )
+
+
+def _show_status(host: AntigravityCoordinatorHost, emit_fn: Callable[[str], None]) -> None:
+    snap = host.status_snapshot()
+    emit_fn("[status] " + _format_status_line(host.desk, snap))
+    aa = snap.get("auto_approve") or {}
+    emit_fn(f"  Auto-approval mode: {aa.get('mode') or 'unavailable'}")
+    if aa:
+        emit_fn(f"  {_approval_tier_counts(aa)}")
+        emit_fn(f"  Fallback denials: {aa.get('fallback_denials', 0)} · Lockdown denials: {aa.get('lockdown_denials', 0)}")
+    locked = aa.get("lockdown") or {}
+    count = locked.get("count", 0)
+    lockdown = f"{count} active" if count else "inactive"
+    emit_fn(f"  Lockdown: {lockdown}")
+    for session in locked.get("sessions", []):
+        emit_fn(f"    {session['session_id']} — {session['reason']}")
+    emit_fn(f"  Active challenges: {len(snap.get('challenges') or [])} · /approval")
+    ka = snap.get("keepalive") or {}
+    keepalive = ka.get("state") or "unavailable"
+    if ka.get("paused_reason"):
+        keepalive += f" ({ka['paused_reason']})"
+    emit_fn(f"  Keepalive: {keepalive}")
+    helpers = [f"{helper['role']}{' (background)' if helper.get('background') else ''}"
+               for helper in snap.get("active_helpers") or []]
+    emit_fn(f"  Active helpers ({len(helpers)}): {', '.join(helpers) or 'none'}")
+
+
 def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
     snap = host.status_snapshot()
     aa = snap["auto_approve"]
@@ -110,8 +145,7 @@ def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
         emit_fn(f"  {session['session_id']} — {session['reason']}")
     if aa["fallback_reason"]:
         emit_fn(f"  {aa['fallback_reason']}")
-    emit_fn(f"  Tier 0: {aa['tier0_allow']} allow, {aa['tier0_deny']} deny · Tier 1: {aa['tier1_cache_hit']} cache hits"
-            f" · Tier 2: {aa['tier2_allow']} allow, {aa['tier2_deny']} deny")
+    emit_fn(f"  {_approval_tier_counts(aa)}")
     emit_fn(f"  Fallback denials: {aa['fallback_denials']} · Lockdown denials: {aa['lockdown_denials']}")
     budget = aa["http_budget"]
     limit = budget["limit_usd"]
@@ -374,9 +408,7 @@ async def _handle_slash_command(
             emit_fn(f"[system] Thinking level -> {host.thought_level}" if ok else f"[system] Invalid effort {arg!r}.")
         return False
     if cmd == "/status":
-        snap = host.status_snapshot()
-        emit_fn("[status] " + _format_status_line(host.desk, snap))
-        emit_fn(json.dumps(snap.get("auto_approve") or {}, ensure_ascii=False))
+        _show_status(host, emit_fn)
         return False
     if cmd == "/autoreview":
         sub = arg.split(None, 1)
@@ -398,14 +430,30 @@ async def _handle_slash_command(
     if cmd in ("/approval", "/approve"):
         aa = host.auto_approve
         challenges = aa.challenges.list_challenges() if aa else []
-        if cmd == "/approve" and arg.lower() == "last":
+        sub = arg.split(None, 1)
+        dismiss = bool(sub and sub[0].lower() == "dismiss")
+        if dismiss:
+            if len(sub) < 2:
+                emit_fn("[approval] Usage: /approval dismiss <id|last>")
+                return False
+            arg = sub[1]
+        if (dismiss or cmd == "/approve") and arg.lower() == "last":
             if not challenges:
-                emit_fn("[approve] No active approval challenge pending.")
+                label = "approval" if dismiss else "approve"
+                emit_fn(f"[{label}] No active approval challenge pending.")
                 return False
             newest = challenges[-1]
             if all(getattr(c, "created_at", None) is not None for c in challenges):
                 newest = max(reversed(challenges), key=lambda c: c.created_at)
             arg = newest.tool_call_id
+        if dismiss:
+            dismissed = aa.challenges.dismiss(arg) if aa else None
+            if dismissed is None:
+                emit_fn(f"[approval] No active challenge found for {arg!r}.")
+            else:
+                host._write_status_file()
+                emit_fn(f"[approval] Dismissed challenge {dismissed.tool_call_id}.")
+            return False
         if arg:
             ch = next((c for c in challenges if arg in (c.tool_call_id, c.challenge)), None)
             if ch is None:
@@ -422,7 +470,8 @@ async def _handle_slash_command(
                 else:
                     emit_fn("[approval] Ask the coordinator to retry.")
             return False
-        emit_fn(f"[approval] Active passive challenges ({len(challenges)}) · /approval <id> · /approve <id>")
+        emit_fn(f"[approval] Active passive challenges ({len(challenges)}) · /approval <id> · /approve <id>"
+                " · /approval dismiss <id|last>")
         for ch in challenges:
             emit_fn(f"  {ch.tool_call_id} · {ch.role} · {ch.risk} · {ch.tool_name} — {ch.reason}")
         if host.recent_approval_denials:
@@ -465,13 +514,15 @@ async def _handle_slash_command(
             ka.set_enabled(True, max_idle_minutes=mins)
             emit_fn(f"[keepalive] Enabled for up to {int(mins)}m idle ({ka.summary_text()})")
             return False
-        emit_fn("[keepalive] Usage: /keepalive [on|off|status|now|30m|1h|2h]")
+        emit_fn(f"[keepalive] Usage: /keepalive {KEEPALIVE_ARGUMENT_HINT}")
         return False
     emit_fn(
-        "[help] Commands: /approval [id], /approve <id|last>, /autoreview [status|unlock], /keepalive [on|off|30m|1h|now], "
-        "/compact, /clear, /resume [last|<id>], /handoff [last|<id>] (carry local context into a fresh session), "
-        "/model <id>, /effort <level>, /paste-image, /status, /cancel, "
-        "/login (switch the Antigravity account), /reconnect (reload agy after a login elsewhere), /quit"
+        "[help] Commands: /approval [id], /approval dismiss <id|last>, /approve <id|last>, "
+        "/approve dismiss <id|last>, /autoreview [status|unlock [session-id]], "
+        f"/keepalive {KEEPALIVE_ARGUMENT_HINT}, /compact, /clear, /resume [id|last], "
+        "/handoff [last|<id>] (carry local context into a fresh session), "
+        "/model [model-id], /effort [low|medium|high|xhigh], /paste-image, /status, /cancel, "
+        "/login (switch the Antigravity account), /reconnect (reload agy after a login elsewhere), /help, /quit"
     )
     return False
 

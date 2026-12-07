@@ -110,7 +110,9 @@ Built-in TUI/CLI slash commands:
 
 ### Concurrent and background helpers
 
-The coordinator can issue multiple `hansa_helper` calls concurrently, including calls for the same role. Each foreground call waits for its own result. Set `background=true` for a non-blocking helper. It returns a `run_id` immediately so the coordinator can finish the turn while the helper works.
+The coordinator can issue multiple `hansa_helper` calls concurrently, including calls for the same role. Helpers run in the background by default: a call with `background` omitted or `background=true` is non-blocking. It returns a `run_id` immediately so the coordinator can finish the turn while the helper works, and a coordinator turn never blocks on a helper or runs into the 180-second MCP tool timeout by accident. Pass `background=false` only when the coordinator must wait for the output inline. Each such foreground call waits for its own result. Any other `background` value, such as `1` or `"yes"`, is refused before a helper starts.
+
+The read-only scout and reviewer shells allow `hansa show`, `hansa diff`, `hansa git`, `hansa status`, `hansa explain` and `grep`, `find`, `ls`, `cat`, `head` and `wc`, but not raw `git` commands. A helper that runs `hansa diff` needs `cwd` set to the desk root.
 
 When the coordinator is idle, Hansa delivers the finished helper's result as a wakeup in the untrusted `[hansa]` inbox envelope. Delivery is scoped to the session that launched the helper. If `/clear` or `/resume` has moved the coordinator to a different session by delivery time, Hansa drops the result.
 

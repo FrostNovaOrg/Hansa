@@ -31,6 +31,46 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class MergeTest(DeskCase):
+    def test_last_merge_suggests_recording_the_goal_outcome(self):
+        self.hansa("goal", "add", "Deliver hello")
+        tid = self.desk.new_task("Add hello.txt", lane="a", goal="g1")
+        self.settle(Dispatcher(self.desk), tid)
+        reminder = 'hansa goal done g1 "<outcome>"'
+        self.assertIn(reminder, self.hansa("merge", tid))
+        self.assertEqual(self.desk.meta(tid)["state"], "merged")
+        event = self.events("task_merged")[-1]
+
+        def inbox(**fields):
+            [item] = notify.items_for(self.desk, [{**event, **fields}], {})
+            self.assertIn(f"{tid} merged", item["line"])
+            return item["line"]
+
+        for fields in ({"merge_checked": True}, {"waited": True}):
+            self.assertIn(reminder, inbox(**fields))
+        other = self.desk.new_task("Related work", lane="a", goal="g1")
+        for state in ("queued", "running", "done"):
+            self.desk.update(other, state=state)
+            self.assertNotIn(reminder, inbox(merge_checked=True), state)
+        self.desk.update(other, state="merged")
+        self.hansa("ask", "Confirm delivery", "--goal", "g1")
+        self.assertNotIn(reminder, inbox(merge_checked=True))
+        self.hansa("ask", "--close", "1", "Confirmed")
+        self.assertIn(reminder, inbox(merge_checked=True))
+        with unittest.mock.patch.object(cli.goals, "still_open", side_effect=OSError("unavailable")):
+            self.assertNotIn(reminder, inbox(merge_checked=True))
+        self.hansa("goal", "done", "g1", "Delivered")
+        self.assertNotIn(reminder, inbox(merge_checked=True))
+
+    def test_goal_lookup_failure_does_not_interrupt_merge(self):
+        self.hansa("goal", "add", "Deliver hello")
+        tid = self.desk.new_task("Add hello.txt", lane="a", goal="g1")
+        self.settle(Dispatcher(self.desk), tid)
+        with unittest.mock.patch.object(cli.goals, "goal", side_effect=OSError("unavailable")):
+            said = self.hansa("merge", tid)
+        self.assertIn(f"{tid} merged", said)
+        self.assertNotIn("hansa goal done", said)
+        self.assertEqual(self.desk.meta(tid)["state"], "merged")
+
     def test_task_ids_merge_keeps_the_id_in_the_commit_and_event(self):
         tid = self.desk.new_task("Add hello.txt", lane="a")
         self.settle(Dispatcher(self.desk), tid)

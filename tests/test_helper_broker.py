@@ -506,6 +506,14 @@ class HelperMCPConcurrencyTest(unittest.TestCase):
         self.assertEqual(props["background"]["type"], "boolean")
         self.assertIn("run_id", props["background"]["description"])
         self.assertNotIn("background", helper_mcp.TOOLS[0]["inputSchema"]["required"])
+        # background is the default; background=false is the opt-in inline wait
+        self.assertIs(props["background"]["default"], True)
+        for word in ("background by default", "background=false", "inline"):
+            self.assertIn(word, props["background"]["description"])
+        desc = helper_mcp.TOOLS[0]["description"]
+        for word in ("background by default", "run_id", "background=false", "HANSA_HELPER_BASH", "hansa show",
+                     "grep/find/ls/cat/head/wc", "NOT raw git", "desk root", "hansa diff"):
+            self.assertIn(word, desc)
 
         replies = [
             {"ok": True, "background": True, "run_id": "abc123def456", "role": "scout", "model": "gemini-4-hydrogen",
@@ -567,6 +575,40 @@ class HelperBrokerBackgroundTest(DeskCase):
         spec = broker.prepare_call(role=" Reviewer ", prompt="x", max_turns="200")
         self.assertTrue(spec["ok"])
         self.assertEqual((spec["role"], spec["max_turns"], spec["cwd"]), ("reviewer", 200, self.desk.root))
+        self.assertIsNone(broker._standby)
+        self.assertEqual(broker.active_runs, {})
+
+    def test_prepare_call_refuses_non_string_arguments_cleanly(self) -> None:
+        broker = self._broker([])
+        for role in (123, ["scout"], True, None, {"r": "scout"}, 1.5):
+            with self.subTest(role=role):
+                res = broker.prepare_call(role=role, prompt="x")
+                self.assertFalse(res["ok"])
+                self.assertIn("role", res["error"])
+        for prompt in (123, ["look"], True, None, {"p": "x"}, 0):
+            with self.subTest(prompt=prompt):
+                res = broker.prepare_call(role="scout", prompt=prompt)
+                self.assertFalse(res["ok"])
+                self.assertIn("prompt", res["error"])
+        for name in ("model", "thought_level"):
+            for value in (123, ["gemini-4-neon"], True, False, {"x": 1}, 2.5):
+                with self.subTest(name=name, value=value):
+                    res = broker.prepare_call(role="scout", prompt="x", **{name: value})
+                    self.assertFalse(res["ok"])
+                    self.assertIn(name, res["error"])
+                    self.assertIn("string", res["error"])
+        long = broker.prepare_call(role=list(range(1000)), prompt="x")["error"]
+        self.assertLess(len(long), 200)  # a refused value is shown bounded
+        # None or a string still passes for model and thought_level
+        for model, thought in ((None, None), ("", ""), ("gemini-4-hydrogen", "low")):
+            with self.subTest(model=model, thought=thought):
+                self.assertTrue(broker.prepare_call(role="scout", prompt="x", model=model, thought_level=thought)["ok"])
+        spec = broker.prepare_call(role="scout", prompt="x", model="gemini-4-hydrogen", thought_level="low")
+        self.assertEqual((spec["model"], spec["thought_level"]), ("gemini-4-hydrogen", "low"))
+        # run_helper refuses the same way, before starting anything
+        res = asyncio.run(broker.run_helper(role="scout", prompt=["x"]))
+        self.assertFalse(res["ok"])
+        self.assertIn("prompt", res["error"])
         self.assertIsNone(broker._standby)
         self.assertEqual(broker.active_runs, {})
 
