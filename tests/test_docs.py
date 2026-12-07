@@ -328,7 +328,7 @@ class DocsTest(unittest.TestCase):
         # only pasted tabs are expanded: the Tab key completes, it never types a tab
         self.assertNotIn("typed or pasted", guide)
         self.assertNotIn("first-line indentation, inner indentation", guide)  # the old, tab-blind promise
-        alt_enter = next(line for line in guide.splitlines() if line.startswith("- **Interrupt and steer.**"))
+        alt_enter = next(line for line in guide.splitlines() if line.startswith("- **Send guidance from the editor.**"))
         for term in ("`Alt+Enter`", "untrimmed", "pasted literal tabs into spaces", "`/tmp/example`"):
             with self.subTest(term=term):
                 self.assertIn(term, alt_enter)

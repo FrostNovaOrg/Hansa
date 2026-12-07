@@ -186,6 +186,7 @@ def _serve_summary(desk: Desk) -> dict[str, Any]:
 
 
 _STEER_COMMAND = re.compile(r"\A\s*/steer(?:\r?\n|[ \t])?", re.IGNORECASE)
+_STEER_CANCEL = re.compile(r"\A\s*--cancel(?:\r?\n|[ \t]|\Z)")
 
 
 def steer_argument(line: str) -> str:
@@ -694,16 +695,20 @@ async def _run_pi_tui_async(
             "text": f"等待执行的命令已达上限（{MAX_PENDING_SLASH} 条），本条未执行。",
         })
 
-    async def enqueue(text: str, *, steer: bool) -> None:
+    def new_prompt_item(text: str) -> dict[str, Any]:
         nonlocal next_prompt_id
+        item = {"id": next_prompt_id, "text": text}
+        next_prompt_id += 1
+        return item
+
+    async def enqueue(text: str, *, steer: bool) -> None:
         if not text.strip():  # blank: nothing to send; otherwise the text is kept as written
             return
         if len(prompt_queue) >= MAX_QUEUED_PROMPTS:
             await bridge.send({"type": "system_log", "level": "warn",
                                "text": f"排队的请求已达上限（{MAX_QUEUED_PROMPTS} 条），本条未发送，请稍后重试。"})
             return
-        item = {"id": next_prompt_id, "text": text}
-        next_prompt_id += 1
+        item = new_prompt_item(text)
         if steer:
             prompt_queue.appendleft(item)
             if active_turn is not None:
@@ -712,6 +717,18 @@ async def _run_pi_tui_async(
             prompt_queue.append(item)
         queue_ready.set()
         await send_queue_update()
+
+    async def steer_prompt(text: str, *, cancel: bool) -> None:
+        if not text.strip():
+            return
+        if not cancel and active_turn is not None and host is not None:
+            res = host.queue_midturn_steer(text)
+            if res.get("queued") is True:
+                await bridge.send({"type": "steer_pending", "count": res["pending"],
+                                   "preview": one_line_preview(text, 120)})
+                await bridge.send(_status_payload())
+                return
+        await enqueue(text, steer=cancel or active_turn is not None)
 
     async def clear_queue() -> None:
         prompt_queue.clear()
@@ -758,8 +775,7 @@ async def _run_pi_tui_async(
             await enqueue(str(msg.get("text") or "").strip(), steer=False)
             return None
         if mtype == "steer":
-            # guidance reaches the coordinator as written: leading indentation, inner lines and trailing whitespace
-            await enqueue(str(msg.get("text") or ""), steer=True)
+            await steer_prompt(str(msg.get("text") or ""), cancel=msg.get("cancel") is True)
             return None
         if mtype == "pop_queued":
             item = prompt_queue.pop() if prompt_queue else {"id": 0, "text": ""}
@@ -799,7 +815,9 @@ async def _run_pi_tui_async(
             if cmd == "/paste-image":
                 return spawn_tracked(paste_image(), paste_tasks, 1)
             if cmd == "/steer":
-                await enqueue(steer_argument(raw_line), steer=True)
+                text = steer_argument(raw_line)
+                flag = _STEER_CANCEL.match(text)
+                await steer_prompt(text[flag.end():] if flag else text, cancel=flag is not None)
                 return None
             if cmd == "/queue":
                 action, *index_arg = arg.lower().split(None, 1) or [""]
@@ -857,7 +875,10 @@ async def _run_pi_tui_async(
         if etype == "turn_end":
             active_turn = None
             helper_tool_call_ids.clear()
-            queue_ready.set()  # a queued prompt may have been waiting behind an inbox turn
+            undrained = host.drain_undrained_steers() if host is not None else []
+            # These steers were already accepted. Preserve them even if the regular queue is full.
+            items = [new_prompt_item(text) for text in undrained]
+            prompt_queue.extendleft(reversed(items))
         helper_finished = False
         if ev.get("role") == "coordinator" and (call_id := str(ev.get("tool_call_id") or "")):
             if etype == "tool_call" and "hansa_helper" in str(ev.get("name") or "").lower():
@@ -870,8 +891,13 @@ async def _run_pi_tui_async(
                 helper_tool_call_ids.discard(call_id)
                 helper_finished = True
         await bridge.send(ev)
+        if etype == "turn_end":
+            if undrained:
+                await send_queue_update()
+            queue_ready.set()  # a queued prompt may have been waiting behind an inbox turn
         if helper_finished or etype in (
             "turn_end",
+            "steer_injected",
             "helper_started",
             "helper_done",
             "usage_update",
