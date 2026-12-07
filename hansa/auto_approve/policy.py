@@ -25,10 +25,12 @@ that no LLM classifier may ever override:
 - Hansa's own MCP tools match by exact name only (never by substring).
 - Hansa commands on the fast path are exactly the coordinator's allow-list in hansa/up.py
   (ALLOWED_WHOLE / ALLOWED_EXACT / ALLOWED_SUB), with the plain command word `hansa`;
-  untrusted [hansa] turns never run `hansa release` and send state-changing forms to review.
+  untrusted [hansa] turns may ask for, list and show releases (`hansa release [L [TARGET] [note]]`, `--show`,
+  `--direct`) as Claude Code's coordinator may, never answer one (`hansa release yes|no ...`) or stop one
+  (`--stop`), and send state-changing forms to review.
 - Strict read-only enforcement for scout and reviewer helpers via hansa/helper_bash.py::refusal().
 - Hansa coordinator invariants: coordinator edits desk notes/ (never lane repos directly);
-  untrusted [hansa] turns never auto-approve releases or out-of-desk writes.
+  untrusted [hansa] turns never answer or stop a release, nor auto-approve out-of-desk writes.
 - One narrow read-only carve-out: the coordinator may read its own active conversation's
   truncated tool output (`.../brain/<active id>/.system_generated/steps/<step>/output.txt`).
 - Two read/edit carve-outs aligned with Claude Code's coordinator permissions (hansa/cli.py::permissions):
@@ -66,6 +68,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .. import helper_bash
+from ..desk import answer_name
 from ..up import ALLOWED_EXACT, ALLOWED_SUB, ALLOWED_WHOLE
 
 NATIVE_SUBAGENT_TOOLS = frozenset({
@@ -1796,6 +1799,56 @@ def _option_values(after: list[str], full: str, min_len: int) -> list[str] | Non
     return found
 
 
+# `hansa release`'s own options (hansa/cli.py): --show ID, --stop ID and --direct WHY take a value, --fixed takes one
+# optionally, -h/--help none. argparse takes a long option by any start of its name, so `--st` is `--stop` (and the
+# ambiguous `--s` is counted as `--stop` too: refusing it changes nothing, as hansa would refuse it as well).
+_RELEASE_VALUE_OPTIONS = ("--show", "--stop", "--direct", "--fixed")
+
+
+def _release_stop_option(word: str) -> bool:
+    """Whether one word is `hansa release --stop` (any start of it at least three characters long, `=VALUE` too)."""
+    name = word.partition("=")[0]
+    return name.startswith("--") and len(name) >= 3 and "--stop".startswith(name)
+
+
+def _release_answer_or_stop(after: list[str]) -> bool:
+    """Whether `hansa release <after>` answers a release (`yes`/`no` as its lane) or stops one (`--stop`).
+
+    Follows argparse as hansa/cli.py sets it up, and leans to refusing where a reading is unclear: every option word
+    before `--` counts (`--stop` as a note word after `--` does not), the first positional word, after the values the
+    options take, is the lane, compared with hansa.desk.answer_name (any case, surrounding whitespace); an answer word
+    given as an option's value is counted as well."""
+    options = after[:after.index("--")] if "--" in after else after
+    if any(_release_stop_option(w) for w in options):
+        return True
+    i = 0
+    while i < len(after):
+        w = after[i]
+        i += 1
+        if w == "--":  # everything after it is positional: the first word is the lane
+            return i < len(after) and answer_name(after[i])
+        if w.startswith("-") and len(w) > 1:
+            name, eq, _ = w.partition("=")
+            takes_value = name.startswith("--") and len(name) >= 3 and any(
+                o.startswith(name) for o in _RELEASE_VALUE_OPTIONS)
+            if takes_value and not eq and i < len(after) and not after[i].startswith("-"):
+                if answer_name(after[i]):
+                    return True
+                i += 1  # the option's value, not the lane
+            continue
+        return answer_name(w)  # the first positional word is the lane; the rest is the note
+    return False
+
+
+def _untrusted_release_refusal_in(words: list[str]) -> bool:
+    """Whether the words after a `release` in a hansa command not read plainly (another desk, options before the
+    command) name an answer (`yes`/`no`) or a `--stop` anywhere: such a command is refused, not reviewed."""
+    if "release" not in words:
+        return False
+    after = words[words.index("release") + 1:]
+    return any(answer_name(w) or _release_stop_option(w) for w in after)
+
+
 def _untrusted_review_reason(rest: list[str]) -> str:
     """Why an allow-listed hansa command still needs review on an untrusted [hansa] turn; '' if it does not."""
     sub, after = rest[0], rest[1:]
@@ -1889,26 +1942,28 @@ def classify_hansa_command(
     """Tier-0 verdict for one plain `hansa ...` command line; None when it is not one.
 
     Principal turns: exactly hansa/up.py's allow-list is auto-approved; any other form goes to review.
-    Untrusted [hansa] turns: the same list, but `hansa release` in any form is denied and the
-    state-changing forms (resume, concurrency N, lane set/try, ask --close, decide --by principal) go to review.
+    Untrusted [hansa] turns: the same list, as Claude Code's coordinator has it (asking for, listing and showing
+    releases included), but answering a release (`hansa release yes|no ...`) or stopping one (`--stop`) is denied,
+    and the state-changing forms (resume, concurrency N, lane set/try, ask --close, decide --by principal) go to review.
     A `--desk DIR` (or `--desk=DIR`) must name the current desk (`desk_root`, resolved with realpath against `cwd`);
-    any other desk, a malformed value or no known desk root goes to review (an untrusted release is still denied)."""
+    any other desk, a malformed value or no known desk root goes to review; on an untrusted turn a `yes`, `no` or
+    `--stop` after its `release` is still denied (so are options before the command)."""
     rest = _hansa_rest(command)
     if rest is None:
         return None
     if any(w.startswith("--") and _desk_option(w)[0] for w in rest):
         pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
         if not desk_ok:
-            if untrusted and "release" in rest:
+            if untrusted and _untrusted_release_refusal_in(rest):
                 return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
             return Tier0Verdict("review", DESK_MISMATCH_REASON)
         rest = pinned
     if not rest or rest[0].startswith("-"):
-        if untrusted and "release" in rest:
+        if untrusted and _untrusted_release_refusal_in(rest):
             return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
         return Tier0Verdict("review", "hansa's options go after its command; this form needs review.")
     if untrusted:
-        if rest[0] == "release":
+        if rest[0] == "release" and _release_answer_or_stop(rest[1:]):
             return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
         why = _untrusted_review_reason(rest)
         if why:
@@ -1919,11 +1974,14 @@ def classify_hansa_command(
 
 
 def _untrusted_release(command: str) -> bool:
-    """Whether a command on an untrusted turn asks for a hansa release in any form."""
+    """Whether a command on an untrusted turn answers or stops a hansa release (or may: see below).
+
+    One plain hansa command is judged by classify_hansa_command (a plain request, list or --show passes)."""
     verdict = classify_hansa_command(command, untrusted=True)
     if verdict is not None:
         return verdict.decision == "deny" and verdict.reason == UNTRUSTED_RELEASE_REASON
-    # Anything but one plain hansa command: the whole text decides, as before (fail-closed).
+    # Anything but one plain hansa command (chained, wrapped, expanded): any `hansa ... release` in the whole text is
+    # refused (fail-closed), as an answer or a --stop could hide in it.
     return bool(re.search(r"\bhansa\b[\s\S]*\brelease\b", command))
 
 
@@ -2267,7 +2325,9 @@ def _evaluate_tier0(
                     "Dispatch a worker task via `hansa add` instead.",
                 )
 
-    # 6. Untrusted [hansa] turn boundary: never run a release from an automated turn
+    # 6. Untrusted [hansa] turn boundary: never answer (yes/no) or stop (--stop) a release from an automated turn;
+    # a plain request, list or --show passes on to the hansa allow-list (10), as on Claude Code; a hansa release in
+    # a chained, wrapped or expanded command is refused whole
     if is_untrusted and low in COMMAND_TOOLS:
         if any(_untrusted_release(c) for c in _extract_commands(args)):
             return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
