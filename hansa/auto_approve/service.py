@@ -231,6 +231,18 @@ class AutoApprovalService:
         self.challenges.clear_all()
         return self._mode_revision
 
+    async def update_no_read_roots(self, roots: list[Path]) -> int:
+        """Replace the no-read floor live (the principal changed workers_may_not_read on the web page).
+
+        The new floor and bump_mode_revision() happen together, with no await in between and none before them: on the
+        one event loop that is atomic. Tier-1 cached allows, the ledger and open challenges decided under the old
+        floor are dropped at once, and a Tier-2 review already in flight (holding `_eval_lock` across the classifier
+        call) fails its still_current check when it resumes, so it ends in a deny. Waiting for `_eval_lock` first
+        would let that review pass still_current before the revision moved. Tier 0 reads self.no_read_roots on every
+        call, so the next call meets the new floor. Returns the new revision."""
+        self.no_read_roots = [Path(r).resolve() for r in roots]
+        return self.bump_mode_revision()
+
     def _session_state(self, session_id: str) -> SessionApprovalState:
         st = self._sessions.get(session_id)
         if st is None:
@@ -290,6 +302,8 @@ class AutoApprovalService:
             "always_ask_patterns": self.config.get("always_ask_patterns", []),
             "allow_command_prefixes": self.config.get("allow_command_prefixes", []),
             "extra_policy": self.config.get("extra_policy", ""),
+            # defense in depth: a decision is bound to the no-read floor it was made under (Tier-1 key, still_current)
+            "no_read_roots": sorted(str(p) for p in self.no_read_roots),
         }
         return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 

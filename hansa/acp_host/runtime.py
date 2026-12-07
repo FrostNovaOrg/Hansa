@@ -63,6 +63,8 @@ COORDINATOR_STATUS_FILE = "coordinator-status.json"
 # The role a tool call gets when the host cannot place its session (an unknown or empty conversation id, or a
 # claimed role such as the warm pool's "standby"): read-only, never the coordinator's.
 RESTRICTED_ROLE = "scout"
+# How often a running coordinator re-reads settings.json for web changes (sync_desk_settings); None: never.
+SETTINGS_SYNC_INTERVAL_SEC = 5.0
 
 _MAC_CLIPBOARD_PNG = """use framework "AppKit"
 on run argv
@@ -289,6 +291,28 @@ _TURN_ERROR_TEXT = (
 )
 
 
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")  # NaN / Infinity: not a settings file hansa wrote
+
+
+def desk_coordinator_spec(s: dict[str, Any]) -> tuple[str, str, str] | None:
+    """(provider, model, thought_level) the desk's settings choose for the coordinator, normalized as the host's own
+    start normalizes them (coordinator.* falling back to the provider's; 'max' -> 'xhigh'; a legacy '<model>-high'
+    suffix split off).
+    None when the settings carry no coordinator object."""
+    co = s.get("coordinator") if isinstance(s, dict) else None
+    if not isinstance(co, dict):
+        return None
+    provider = str(co.get("provider") or "")
+    prov = provider_entry(s, provider)
+    prov = prov if isinstance(prov, dict) else {}
+    model, level = split_antigravity_model_spec(
+        str(co.get("model") or prov.get("model") or "gemini-4-neon"),
+        str(co.get("effort") or prov.get("effort") or ""),
+    )
+    return provider, model, level
+
+
 def _classify_turn_error(exc: BaseException, upstream_error: str = "") -> str:
     text = f"{type(exc).__name__} {exc} {getattr(exc, 'last_upstream_error', '')} {upstream_error}".lower()
     for kind, markers in _TURN_ERROR_TEXT:
@@ -319,6 +343,7 @@ class AntigravityCoordinatorHost:
         enable_keepalive: bool = True,
         resume_session_id: str = "",
         continue_last: bool = False,
+        settings_sync_interval_sec: float | None = SETTINGS_SYNC_INTERVAL_SEC,
     ) -> None:
         self.desk = desk
         # Startup-only: reattach to this coordinator session (or the desk's latest) instead of session/new.
@@ -349,16 +374,21 @@ class AntigravityCoordinatorHost:
         raw_effort = effort_override or co.get("effort") or self.provider.get("effort") or ""
         self.model, self.thought_level = split_antigravity_model_spec(raw_model, raw_effort)
         self.policy = load_policy(desk)
+        self.desk_name = self._desk_name_of(s)
 
         self.repos: list[Path] = sorted(
             {Path(ln["repo"]).resolve() for ln in s.get("lanes", {}).values() if isinstance(ln.get("repo"), str) and os.path.isabs(ln["repo"])}
         )
         kept_no_read, _, _ = no_read_parts(s, desk.root)
-        home_dir = Path(os.path.expanduser("~"))
-        self.no_read_roots: list[Path] = [
-            *(Path(p) for p in kept_no_read),
-            *(home_dir / rel for rel in home_secrets(shell_startup=False)),
-        ]
+        self.no_read_roots: list[Path] = self._no_read_roots_from(kept_no_read)
+        # Live web settings: the last settings.json values acted on (sync_desk_settings compares each read with it)
+        self._web_baseline: dict[str, Any] = self._web_settings_view(s)
+        self._pending_web_coord: tuple[str, str] | None = None  # (model, thought_level) waiting for the turn to end
+        self._pending_web_task: asyncio.Task[None] | None = None
+        self._web_apply_running = False  # a web model/effort change is being sent to agy right now
+        self._settings_sync_lock = asyncio.Lock()
+        self._settings_sync_interval_sec = settings_sync_interval_sec
+        self._settings_task: asyncio.Task[None] | None = None
 
         pid = os.getpid()
         self.hook_rpc_socket = self._safe_unix_socket_path(desk.state_dir, f"hook-rpc-{pid}.sock")
@@ -408,6 +438,35 @@ class AntigravityCoordinatorHost:
         # A12: this session's usage counters showed running totals (sticky until the session changes)
         self._usage_is_cumulative = False
         self.close_errors: list[str] = []  # RT-10: steps of the last close() that failed
+
+    def _desk_name_of(self, s: dict[str, Any]) -> str:
+        name = s.get("desk_name")
+        return (name.strip() if isinstance(name, str) else "") or self.desk.root.name
+
+    @staticmethod
+    def _no_read_roots_from(kept_no_read: Any) -> list[Path]:
+        """What the auto-approval floor keeps every agent from reading: the principal's list plus the account's secrets."""
+        home_dir = Path(os.path.expanduser("~"))
+        return [
+            *(Path(p) for p in kept_no_read),
+            *(home_dir / rel for rel in home_secrets(shell_startup=False)),
+        ]
+
+    def _web_settings_view(self, s: dict[str, Any]) -> dict[str, Any]:
+        """The settings.json values a running coordinator follows live, in comparable form."""
+        cc = s.get("coordinator_compact")
+        # The no-read floor is compared by its effective result (what is kept from agents, what cannot be applied),
+        # so an unrelated lane edit (a timeout, say) never resets approval state; a lane repository that newly
+        # overlaps an entry does change the result, and is acted on.
+        kept, _, stops = no_read_parts(s, self.desk.root)
+        kept, stops = [str(p) for p in kept], [str(x) for x in stops]
+        return {
+            "coord": desk_coordinator_spec(s),
+            "no_read": json.dumps([kept, stops], sort_keys=True),
+            "no_read_parts": (kept, stops),
+            "compact": json.dumps(cc if isinstance(cc, dict) else None, sort_keys=True, default=str),
+            "desk_name": self._desk_name_of(s),
+        }
 
     @staticmethod
     def _safe_unix_socket_path(state_dir: Path, filename: str) -> Path:
@@ -628,6 +687,7 @@ class AntigravityCoordinatorHost:
             "start": self._proc_start,
             "started_at": self._started_at,
             "desk": str(self.desk.root),
+            "desk_name": self.desk_name,
             "provider": self.provider_name,
             "session_id": drv.session_id if drv else "",
             "model": (drv.current_model if drv and drv.current_model else self.model),
@@ -1077,6 +1137,9 @@ class AntigravityCoordinatorHost:
             if self._write_status_file_enabled:
                 self._status_task = asyncio.create_task(self._status_heartbeat_loop())
                 self._write_status_file()
+            if self._settings_sync_interval_sec is not None and self._settings_sync_interval_sec > 0:
+                # live web settings for every frontend (pi-tui ticks call sync_desk_settings too; it is serialized)
+                self._settings_task = asyncio.create_task(self._settings_sync_loop(self._settings_sync_interval_sec))
             return self.status_snapshot()
         except BaseException:
             await self.close()
@@ -1158,18 +1221,65 @@ class AntigravityCoordinatorHost:
         if self.driver.current_thought_level:
             self.thought_level = self.driver.current_thought_level
 
-    async def _resume_driver_session(self, session_id: str, *, replay_history: bool = True) -> dict[str, Any]:
-        """Reattach the coordinator driver to session_id; keeps its model/thought level unless explicitly overridden."""
+    async def _resume_driver_session(
+        self, session_id: str, *, replay_history: bool = True, startup: bool = False
+    ) -> dict[str, Any]:
+        """Reattach the coordinator driver to session_id.
+
+        At startup (hansa up, --resume, --continue) the desk's chosen model and thought level (settings.json, or an
+        explicit --model / --effort) are asked for, so a restart never reverts them; a blank thought level leaves the
+        session's own. A live /resume keeps the resumed session's own unless explicitly overridden (its prompt-cache
+        key). When agy keeps another value than the one asked for, the actual one is adopted and a warning says so."""
         assert self.driver is not None
+        if startup:
+            want_model, want_level = self.model, self.thought_level
+        else:
+            want_model = self.model if self._explicit_model_override else ""
+            want_level = self.thought_level if self._explicit_effort_override else ""
         res = await self.driver.resume_session(
             session_id,
-            model=self.model if self._explicit_model_override else "",
-            thought_level=self.thought_level if self._explicit_effort_override else "",
+            model=want_model,
+            thought_level=want_level,
             replay_history=replay_history,
             **self._session_kwargs(),
         )
         self._sync_effective_model()
+        await self._warn_if_config_kept(want_model, want_level, what="the resumed session")
         return res
+
+    async def _warn_if_config_kept(self, want_model: str, want_level: str, *, what: str) -> bool:
+        """Warn when agy kept another model or thought level than the one asked for (self.* already hold agy's)."""
+        kept = []
+        if want_model and self.model and self.model != want_model:
+            kept.append(f"model {self.model} (requested {want_model})")
+        if want_level and self.thought_level and self.thought_level != want_level:
+            kept.append(f"thought level {self.thought_level} (requested {want_level})")
+        if not kept:
+            return False
+        await self._emit({"type": "system_log", "level": "warn",
+                          "text": f"hansa: agy kept {' and '.join(kept)} for {what}; using what agy reports"})
+        return True
+
+    async def _note_resumed_differs_from_desk(self) -> None:
+        """After a live /resume: say when the resumed session's model or thought level is not the desk's choice."""
+        try:
+            spec = desk_coordinator_spec(self.desk.settings())
+        except Exception:  # noqa: BLE001 - an unreadable settings file only skips the note
+            return
+        if spec is None or spec[0] != self.provider_name:
+            return
+        _, model, level = spec
+        diff = []
+        if not self._explicit_model_override and model and self.model and model != self.model:
+            diff.append(f"model {self.model} (settings: {model})")
+        # Intentional: a blank effort in settings.json means "no effort preference" (startup sends none either), so
+        # a resumed session's effort alone is never reported as differing from it; only a non-blank desk effort is.
+        if not self._explicit_effort_override and level and self.thought_level and level != self.thought_level:
+            diff.append(f"thought level {self.thought_level} (settings: {level})")
+        if diff:
+            await self._emit({"type": "system_log",
+                              "text": f"hansa: the resumed session keeps its own {' and '.join(diff)}; "
+                                      "use /model or /effort to switch it"})
 
     async def _open_coordinator_session(self) -> None:
         assert self.driver is not None
@@ -1191,7 +1301,7 @@ class AntigravityCoordinatorHost:
         resume_error = ""
         if target:
             try:
-                res = await self._resume_driver_session(target)
+                res = await self._resume_driver_session(target, startup=True)
                 self.replayed_history = list(res.get("replayed_messages") or [])
                 if self.lifecycle is not None:
                     self.lifecycle.context_used = self.driver.context_used
@@ -1252,6 +1362,7 @@ class AntigravityCoordinatorHost:
         if self.driver is None:
             return {"ok": False, "error": "coordinator session not running"}
         async with self._turn_lock:
+            self._drop_pending_web_coord()  # the principal chose a session: a web change queued earlier is stale
             sid, err, candidates = await self._resolve_switch_target(target)
             if err:
                 return {"ok": False, "error": err, **({"candidates": candidates} if candidates else {})}
@@ -1296,6 +1407,8 @@ class AntigravityCoordinatorHost:
             replayed = self.replayed_history
             await self._emit({"type": "session_resumed", "session_id": sid, "title": title,
                               "replayed_messages": replayed})
+            # after the resumed frame, so a frontend that redraws the transcript for it still shows the note
+            await self._note_resumed_differs_from_desk()
             return {"ok": True, "session_id": sid, "title": title, "replayed_count": len(replayed),
                     "replayed_messages": replayed}
 
@@ -1537,6 +1650,9 @@ class AntigravityCoordinatorHost:
         if origin == "principal":
             await self._preempt_keepalive()
         async with self._turn_lock:
+            if self._pending_web_coord is not None:
+                # a web model/effort change queued during the previous turn: before this turn's prompt starts
+                await self._apply_pending_web_coord_unlocked()
             try:
                 result = await self._run_prompt_turn(text, origin=origin)
             except BaseException as exc:
@@ -1948,12 +2064,15 @@ class AntigravityCoordinatorHost:
             await self._clear_session_unlocked()
 
     async def switch_model(self, model: str) -> bool:
+        self._drop_pending_web_coord()  # the principal's own choice wins over a web change still queued
         if self.driver is None:
             return False
         base, eff = split_antigravity_model_spec(model)
         ok = await self.driver.set_config_if_supported("model", base)
         if ok:
             self.model = self.driver.current_model or base
+            # the level agy reports after the model change (it may reset it), never a stale one
+            self.thought_level = self.driver.current_thought_level or self.thought_level
             if self.helper_broker is not None:
                 self.helper_broker.coordinator_model = self.model
         if eff:
@@ -1963,6 +2082,7 @@ class AntigravityCoordinatorHost:
         return ok
 
     async def switch_effort(self, effort: str) -> bool:
+        self._drop_pending_web_coord()  # the principal's own choice wins over a web change still queued
         if self.driver is None:
             return False
         mapped = map_effort(effort) or effort.strip().lower()
@@ -1971,6 +2091,223 @@ class AntigravityCoordinatorHost:
             self.thought_level = self.driver.current_thought_level or mapped
         self._write_status_file()
         return ok
+
+    # ------------------------------------------------------------------ live web settings (settings.json)
+
+    async def sync_desk_settings(self) -> dict[str, Any]:
+        """Follow settings.json changes made on the web page while this coordinator runs.
+
+        Called by the host's own periodic loop and by the pi-tui bridge's status ticks; serialized, so two callers
+        never act on one change twice. Each value is compared with the last one acted on (the baseline), so a
+        principal's own /model or /effort is never overwritten by a web value that did not change. An unreadable or
+        invalid settings.json skips the tick and leaves the baseline as it was. Returns {'ok', 'changed': [...]}."""
+        async with self._settings_sync_lock:
+            if self._closed:
+                return {"ok": False, "changed": []}
+            # Desk.settings() answers a missing settings.json with the defaults (an empty workers_may_not_read):
+            # acting on that would drop the saved no-read floor while the file is being replaced. So the file
+            # itself must be there, a JSON object, and the same bytes before and after Desk.settings() read it.
+            before = self._settings_file_bytes()
+            if before is None:
+                return {"ok": False, "changed": []}
+            try:
+                s = self.desk.settings()
+                view = self._web_settings_view(s)
+            except Exception:  # noqa: BLE001 - a settings file mid-write or broken: try again next tick
+                return {"ok": False, "changed": []}
+            if self._settings_file_bytes() != before:
+                return {"ok": False, "changed": []}  # replaced while being read: the next tick reads it whole
+            if not isinstance(s, dict) or view["coord"] is None:
+                return {"ok": False, "changed": []}
+            changed: list[str] = []
+            # the no-read floor first: a save that also changes the model never waits on agy's config RPC to tighten it
+            if view["no_read"] != self._web_baseline.get("no_read"):
+                self._web_baseline["no_read"] = view["no_read"]
+                changed.append("workers_may_not_read")
+                await self._on_web_no_read_change(*view["no_read_parts"])
+            if view["coord"] != self._web_baseline.get("coord"):
+                self._web_baseline["coord"] = view["coord"]
+                changed.append("coordinator")
+                await self._on_web_coordinator_change(view["coord"])
+            if view["compact"] != self._web_baseline.get("compact"):
+                self._web_baseline["compact"] = view["compact"]
+                changed.append("coordinator_compact")
+                await self._on_web_compact_change()
+            if view["desk_name"] != self._web_baseline.get("desk_name"):
+                self._web_baseline["desk_name"] = view["desk_name"]
+                changed.append("desk_name")
+                self.desk_name = view["desk_name"]
+                await self._emit({"type": "system_log", "text": f"hansa: 网页已将桌名改为 {self.desk_name}"})
+            if changed:
+                self._write_status_file()
+            return {"ok": True, "changed": changed}
+
+    def _settings_file_bytes(self) -> bytes | None:
+        """settings.json's bytes when it is there and holds a JSON object; None when missing, unreadable or not."""
+        try:
+            raw = self.desk.settings_path.read_bytes()
+            return raw if isinstance(json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant), dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _drop_pending_web_coord(self) -> None:
+        """Forget a web model/effort change still waiting for the turn to end (and stop its waiter)."""
+        self._pending_web_coord = None
+        task = self._pending_web_task
+        if task is not None and not task.done() and not self._web_apply_running:
+            task.cancel()  # still waiting for the turn lock (an apply under way is left to finish)
+
+    async def _on_web_coordinator_change(self, spec: tuple[str, str, str]) -> None:
+        provider, model, level = spec
+        if provider != self.provider_name:
+            # another provider is never switched live: a same-provider change queued earlier is stale now
+            self._drop_pending_web_coord()
+            await self._emit({"type": "system_log",
+                              "text": f"hansa: 网页所选的协调席提供方为 {provider}，下次重启协调席后生效"
+                                      f"（当前仍为 {self.provider_name}）。"})
+            return
+        # Equal to what runs, and nothing queued or being sent that would change it: no set_config_option, no
+        # prompt-cache churn. Otherwise (an earlier switch in flight) it is queued, so saving back is not lost.
+        if (model, level) == (self.model, self.thought_level) and not self._web_apply_running \
+                and self._pending_web_coord is None:
+            return
+        if not self._turn_lock_free():
+            self._pending_web_coord = (model, level)  # the latest change wins
+            await self._emit({"type": "system_log",
+                              "text": f"hansa: 网页已更改协调席设置（模型 {model}，思考强度 {level or '未设置'}），"
+                                      "当前回合结束后生效。"})
+            self._ensure_pending_web_task()
+            return
+        async with self._turn_lock:  # free just above: taken at once, no await in between
+            self._pending_web_coord = (model, level)
+            await self._apply_pending_web_coord_unlocked()  # a failure is a warning, never a broken tick
+
+    def _turn_lock_free(self) -> bool:
+        """True when `async with self._turn_lock` would take the lock without waiting (asyncio.Lock's own fast path:
+        unlocked and nobody queued for it), so a settings tick never waits behind a turn."""
+        lock = self._turn_lock
+        if lock.locked():
+            return False
+        waiters = getattr(lock, "_waiters", None)
+        return not waiters or all(w.cancelled() for w in waiters)
+
+    def _ensure_pending_web_task(self) -> None:
+        """Wait for the running turn's lock in the background, then apply the queued web change (FIFO lock: before a
+        prompt that arrives later; send_prompt also applies it first)."""
+        task = self._pending_web_task
+        if task is not None and not task.done():
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self._apply_pending_web_coord_when_free())
+        except RuntimeError:
+            return
+        self._pending_web_task = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _apply_pending_web_coord_when_free(self) -> None:
+        # a change queued while an earlier one was being applied is applied too, not left for the next prompt
+        while self._pending_web_coord is not None and not self._closed:
+            async with self._turn_lock:
+                await self._apply_pending_web_coord_unlocked()
+            self._write_status_file()
+
+    async def _apply_pending_web_coord_unlocked(self) -> None:
+        """Apply a queued web model/effort change; the caller holds self._turn_lock. Never raises."""
+        pending, self._pending_web_coord = self._pending_web_coord, None
+        if pending is None or self._closed:
+            return
+        self._web_apply_running = True
+        try:
+            await self._apply_web_coord_unlocked(*pending)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a failed switch never fails the turn that follows
+            await self._emit({"type": "system_log", "level": "warn",
+                              "text": f"hansa: 网页协调席设置未能应用（{_describe_error(exc)}）"})
+        finally:
+            self._web_apply_running = False
+
+    async def _apply_web_coord_unlocked(self, model: str, level: str) -> None:
+        """Switch the live session to the web's model / thought level; the caller holds self._turn_lock."""
+        if (model, level) == (self.model, self.thought_level):
+            return
+        drv = self.driver
+        if drv is None or not drv.session_id:
+            # no live session: the next session/new opens with these
+            self.model = model or self.model
+            if level:
+                self.thought_level = level
+            if self.helper_broker is not None:
+                self.helper_broker.coordinator_model = self.model
+            await self._emit({"type": "system_log",
+                              "text": f"hansa: 网页协调席设置（模型 {self.model}，思考强度 {self.thought_level or '未设置'}）"
+                                      "将在下次打开会话时生效。"})
+            self._write_status_file()
+            return
+        applied: list[str] = []
+        if model and model != self.model:
+            if await drv.set_config_if_supported("model", model):
+                self.model = drv.current_model or model
+                # agy may reset the thought level with the model (xhigh -> high): read it back before deciding
+                # whether the web's level still needs sending
+                self.thought_level = drv.current_thought_level or self.thought_level
+                if self.helper_broker is not None:
+                    self.helper_broker.coordinator_model = self.model
+            if self.model == model:
+                applied.append(f"模型 {self.model}")
+        if level and level != self.thought_level:
+            if await drv.set_config_if_supported("thought_level", level):
+                self.thought_level = drv.current_thought_level or level
+            if self.thought_level == level:
+                applied.append(f"思考强度 {self.thought_level}")
+        if applied:
+            await self._emit({"type": "system_log", "text": f"hansa: 已按网页设置切换协调席：{'，'.join(applied)}"})
+        if not level and self.thought_level:
+            await self._emit({"type": "system_log",
+                              "text": f"hansa: 网页已清除思考强度；本会话保持 {self.thought_level}，"
+                                      "清除将在下次启动协调席时生效。"})
+        await self._warn_if_config_kept(model, level, what="the web settings")
+        self._write_status_file()
+
+    async def _on_web_no_read_change(self, kept: list[str], stops: list[str]) -> None:
+        """Put workers_may_not_read's new effective list (no_read_parts) into the auto-approval floor at once; an
+        entry that cannot be applied keeps the floor as it was (fail closed)."""
+        if stops:
+            await self._emit({"type": "system_log", "level": "warn",
+                              "text": "hansa: 网页的“工作者不可读”列表有无法应用的条目，保留原有的不可读范围："
+                                      + "；".join(str(x) for x in stops)[:600]})
+            return
+        roots = self._no_read_roots_from(kept)
+        self.no_read_roots = roots
+        if self.auto_approve is not None:
+            await self.auto_approve.update_no_read_roots(roots)
+        await self._emit({"type": "system_log",
+                          "text": f"hansa: 已按网页设置更新工作者不可读范围（{len(kept)} 项），之前缓存的自动批准已失效。"})
+
+    async def _on_web_compact_change(self) -> None:
+        lc = self.lifecycle
+        if lc is not None:
+            try:
+                lc.schedule_check()  # a lowered idle_at is acted on now; working_at is read at every check
+            except Exception:  # noqa: BLE001
+                pass
+        await self._emit({"type": "system_log", "text": "hansa: 已按网页设置更新协调席压缩阈值。"})
+
+    async def _settings_sync_loop(self, interval: float) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(interval)
+                if self._closed:
+                    return
+                try:
+                    await self.sync_desk_settings()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - one bad tick never ends the loop
+                    pass
+        except asyncio.CancelledError:
+            return
 
     def approve_challenge_once(self, identifier: str) -> bool:
         if self.auto_approve is None:
@@ -2254,7 +2591,7 @@ class AntigravityCoordinatorHost:
     async def close(self) -> None:
         self._closed = True
         tasks_to_await: list[asyncio.Task[Any]] = []
-        for task in (self._inbox_task, self._status_task, *list(self._bg_tasks)):
+        for task in (self._inbox_task, self._status_task, self._settings_task, *list(self._bg_tasks)):
             if task is not None:
                 if not task.done():
                     task.cancel()
@@ -2326,6 +2663,7 @@ async def run_one_off(
         enable_keepalive=False,
         resume_session_id=resume_session_id,
         continue_last=continue_last,
+        settings_sync_interval_sec=None,  # one prompt and out: nothing to follow live
     )
     await host.start()
     try:

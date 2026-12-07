@@ -6028,39 +6028,115 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertEqual(list(folder.iterdir()), [])
 
     def test_web_settings_drift_is_deduplicated_and_unreadable_ticks_recover(self):
+        """g9: each status tick runs the host's sync_desk_settings: web model/effort apply live (alias normalized),
+        a busy turn defers them without stalling the ticks, a provider change is noticed once, an unreadable or
+        missing settings file is skipped, a desk rename reaches the status frame, and the no-read floor and the
+        compaction thresholds are acted on mid-turn."""
         from unittest import mock
 
-        running = {"provider": "test-provider", "model": "m1", "effort": "low"}
-        model = dict(running, model="m2", effort="high")
-        provider = dict(model, provider="other")
-        sequence = iter([None, running, model, model, provider, provider, running, model])
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost as RealHost
+        from hansa.auto_approve import AutoApprovalService
+
+        secret = self.tmp / "bridge-secret"
+        secret.mkdir()
+
         original = self.desk.settings()
+        provider = original["coordinator"]["provider"]
+        state: dict = {}
+
+        class Driver:
+            session_id = "s1"
+
+            def __init__(self, model, level):
+                self.current_model, self.current_thought_level, self.sets = model, level, []
+
+            async def set_config_if_supported(self, config_id, value):
+                self.sets.append((config_id, value))
+                if config_id == "model":
+                    self.current_model = value
+                else:
+                    self.current_thought_level = value
+                return True
 
         async def host_start(host):
-            host.provider_name, host.model, host.thought_level = running.values()
+            real = RealHost(self.desk, on_event=host.on_event, enable_keepalive=False, write_status_file=False,
+                            settings_sync_interval_sec=None)
+            real.driver = state["driver"] = Driver(real.model, real.thought_level)
+            real.auto_approve = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[],
+                                                    no_read_roots=real.no_read_roots)
+            real.lifecycle = mock.Mock()
+            state["real"] = real
+            host.sync_desk_settings = real.sync_desk_settings
+            type(host).desk_name = property(lambda _self: real.desk_name)
             return host.status_snapshot()
+
+        def write(**changes):
+            self.desk.settings_path.write_text(json.dumps(dict(original, **changes)))
+
+        def coord(model, effort, prov=provider):
+            return lambda: write(coordinator={"provider": prov, "model": model, "effort": effort})
+
+        latest = {"coordinator": {"provider": provider, "model": "m3", "effort": "low"}, "desk_name": "Renamed"}
+
+        def lock():
+            state["lock"] = asyncio.ensure_future(state["real"]._turn_lock.acquire())
+
+        steps = iter([
+            lambda: self.desk.settings_path.write_text("{"),  # unreadable: skipped
+            lambda: write(),  # what runs: nothing to do
+            coord("m2", "high"), coord("m2", "high"),  # applied live once
+            coord("m9", "low", "other"), coord("m9", "low", "other"),  # noticed once, never switched
+            coord("m2", "max"),  # alias: max is xhigh
+            lock, coord("m3", "low"), lambda: None,  # a turn is running: deferred, ticks go on
+            lambda: state["real"]._turn_lock.release(), lambda: None, lambda: None,
+            lambda: write(**latest),
+            lambda: None,
+            lambda: self.desk.settings_path.unlink(),  # missing for a moment: skipped, the floor is kept
+            lock, lambda: write(**latest, workers_may_not_read=[str(secret)],
+                                coordinator_compact={"idle_at": 150_000, "working_at": 550_000}),
+            lambda: state.setdefault("busy_floor", list(state["real"].auto_approve.no_read_roots)),
+            lambda: state["real"]._turn_lock.release(),
+            lambda: None,
+        ])
 
         def tick(rec, frame):
             if frame["type"] != "status":
                 return
-            value = next(sequence, "done")
-            if value == "done":
-                rec["reader"].feed_data(b'{"type":"quit"}\n')
+            step = next(steps, None)
+            if step is None:
+                if "quit" not in state:
+                    state["quit"] = True
+                    rec["reader"].feed_data(b'{"type":"quit"}\n')
             else:
-                contents = json.dumps(dict(original, coordinator=value)) if value else "{"
-                self.desk.settings_path.write_text(contents)
+                step()
 
         with mock.patch.object(self.ub, "STATUS_INTERVAL_SEC", 0):
             result, rec = self._launch(host_start=host_start, frame_hook=tick)
         self.assertEqual(result, 0)
         logs = self._logs(rec)
-        self.assertEqual(len(logs), 3)
-        self.assertEqual(logs[0], logs[2])
-        for word in ("m2", "high", "/model", "/effort"):
-            self.assertIn(word, logs[0])
-        self.assertIn("other", logs[1])
-        self.assertIn("重启", logs[1])
-        self.assertNotIn("/model", logs[1])
+        self.assertEqual(state["driver"].sets, [("model", "m2"), ("thought_level", "high"), ("thought_level", "xhigh"),
+                                                ("model", "m3"), ("thought_level", "low")])
+        provider_notes = [x for x in logs if "other" in x]
+        self.assertEqual(len(provider_notes), 1)
+        self.assertIn("重启", provider_notes[0])
+        self.assertEqual(len([x for x in logs if "m2" in x and "high" in x]), 1)
+        self.assertEqual(len([x for x in logs if "xhigh" in x]), 1)
+        deferred = [i for i, x in enumerate(logs) if "m3" in x and "回合结束" in x]
+        applied = [i for i, x in enumerate(logs) if "m3" in x and "回合结束" not in x]
+        self.assertEqual(len(deferred), 1)
+        self.assertEqual(len(applied), 1)
+        self.assertLess(deferred[0], applied[0])
+        self.assertEqual(self._logs(rec, "warn"), [])
+        names = [f.get("desk_name") for f in rec["frames"] if f["type"] == "status"]
+        self.assertEqual(names[0], self.desk.root.name)
+        self.assertEqual(names[-1], "Renamed")
+        self.assertTrue(any("Renamed" in x for x in logs))
+        # applied while the turn lock was held, from the bridge's own ticks
+        self.assertIn(secret.resolve(), state["busy_floor"])
+        self.assertEqual(state["real"].auto_approve._mode_revision, 1)
+        state["real"].lifecycle.schedule_check.assert_called_once()
+        self.assertEqual(len([x for x in logs if "不可读" in x]), 1)
+        self.assertEqual(len([x for x in logs if "压缩" in x]), 1)
 
     def test_a06_the_prompt_queue_is_bounded(self) -> None:
         from unittest import mock

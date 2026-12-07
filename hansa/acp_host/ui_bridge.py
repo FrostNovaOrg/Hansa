@@ -197,16 +197,6 @@ def one_line_preview(text: str, limit: int) -> str:
     return " ".join(text.split())[:limit]
 
 
-def read_coordinator_settings_tuple(desk: Desk) -> tuple[str, str, str] | None:
-    try:
-        co = desk.settings().get("coordinator")
-        if isinstance(co, dict):
-            return str(co.get("provider") or ""), str(co.get("model") or ""), str(co.get("effort") or "")
-    except Exception:  # a temporarily unreadable settings file must not stop status updates
-        pass
-    return None
-
-
 class UIBridgeServer:
     """Private 0600 AF_UNIX NDJSON server bridging `AntigravityCoordinatorHost` <-> `pi-tui`.
 
@@ -512,7 +502,6 @@ async def _run_pi_tui_async(
     queue_ready = asyncio.Event()
     next_prompt_id = 1
     active_turn: asyncio.Event | None = None  # one per turn, set when it can receive cancellation
-    initial_web: tuple[str, str, str] | None = None
     host: AntigravityCoordinatorHost | None = None
     start_error = ""
     slash_lock = asyncio.Lock()
@@ -538,6 +527,9 @@ async def _run_pi_tui_async(
         snap = host.status_snapshot() if host is not None else {}
         return {
             "type": "status",
+            # the host follows a web rename live (sync_desk_settings); before it is up, the launch's own name
+            "desk_name": live_name if isinstance(live_name := getattr(host, "desk_name", ""), str) and live_name
+            else desk_name,
             "snapshot": snap,
             "serve_summary": _serve_summary(desk),
             "models": host.available_models() if host is not None else [],
@@ -874,29 +866,25 @@ async def _run_pi_tui_async(
     async def status_pusher() -> None:
         await host_ready.wait()
         assert host is not None
-        last_notified_web = initial_web
         while not quit_event.is_set():
             await asyncio.sleep(STATUS_INTERVAL_SEC)
             if quit_event.is_set():
                 break
+            # Web settings take effect live: the host applies what changed (its notices reach the frontend as
+            # system_log events) before this tick's status, so the status already shows the result. A busy turn
+            # never blocks this: the host queues a model/effort change until the turn ends.
+            sync = getattr(host, "sync_desk_settings", None)
+            if sync is not None:
+                try:
+                    await sync()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - a failed sync never stops status updates
+                    pass
             await bridge.send(_status_payload())
-            web = read_coordinator_settings_tuple(desk)
-            if web is None or web == last_notified_web:
-                continue
-            last_notified_web = web
-            if web == (host.provider_name, host.model, host.thought_level):
-                continue
-            provider, model_name, effort_name = web
-            if provider != host.provider_name:
-                notice = f"网页所选的协调席提供方为 {provider}，下次重启协调席后生效。"
-            else:
-                notice = (f"网页已更改协调席设置（模型 {model_name}，思考强度 {effort_name}）。"
-                          "可用 /model 或 /effort 立即切换，也可重启协调席。")
-            await bridge.send({"type": "system_log", "text": notice})
 
     async def start_host() -> None:
-        nonlocal host, start_error, initial_web
-        initial_web = read_coordinator_settings_tuple(desk)
+        nonlocal host, start_error
         h = AntigravityCoordinatorHost(
             desk,
             provider_name=provider_name,

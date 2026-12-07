@@ -328,6 +328,25 @@ beforeKey = ui.sent.length;
 ui.screen.input("escape");
 assert.equal(ui.sent.length, beforeKey);
 
+// ── g9: a desk renamed on the web page reaches the header through the next status frame ──
+{
+  const named = await launch();
+  const header = named.screen.children[0];
+  named.reply("init", { desk_name: "old-desk", snapshot: { session_id: "s1", busy: false } });
+  assert.match(header.render(80).join("\n"), /old-desk/);
+  const rendersBefore = named.screen.renders || 0;
+  named.reply("status", { desk_name: "renamed-desk", snapshot: { session_id: "s1", busy: false, desk_name: "renamed-desk" } });
+  assert.equal(named.screen.renders > rendersBefore, true);  // the status frame re-renders
+  const shown = header.render(80).join("\n");
+  assert.match(shown, /renamed-desk/);
+  assert.doesNotMatch(shown, /old-desk/);
+  // an older host's status without a name leaves the shown name alone; the snapshot's name serves when alone
+  named.reply("status", { snapshot: { session_id: "s1", busy: false } });
+  assert.match(header.render(80).join("\n"), /renamed-desk/);
+  named.reply("status", { desk_name: "  ", snapshot: { session_id: "s1", busy: false, desk_name: "from-snapshot" } });
+  assert.match(header.render(80).join("\n"), /from-snapshot/);
+}
+
 // an init snapshot that is busy (attached mid-turn) is synced too, and its empty choices replace the defaults
 const mid = await launch();
 mid.reply("init", { snapshot: { session_id: "s9", busy: true }, models: [], efforts: [] });
