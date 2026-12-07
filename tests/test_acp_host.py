@@ -4208,6 +4208,7 @@ class ACPHostHardeningTest(DeskCase):
             drv = _HostDriver([wait_for_cancel])
             drv.context_used = 230_000
             host, _ = self._host(drv)
+            host._keepalive_cancel_grace_sec = 0.2
             host.policy["memory"]["enabled"] = False
             lc = host.lifecycle = lifecycle.ContextLifecycleManager(
                 self.desk, on_compact=host.compact_with_memory_flush, on_clear=host.clear_session_with_memory_flush,
@@ -4466,22 +4467,29 @@ class ACPHostHardeningTest(DeskCase):
                 self.assertEqual(len(drv.prompts), attempts)
                 self.assertEqual(host._active_turn_origin, "")
 
-    def test_ka4_closing_host_during_backoff_stops_prompt_retries(self) -> None:
-        drv = _HostDriver()
-        host, _ = self._host(drv)
-        host._cancel_retry_delays = (0,)
+    def test_ka4_host_close_or_driver_stop_during_backoff_stops_prompt_retries(self) -> None:
         error = RuntimeError("the running prompt is being cancelled")
 
-        async def refuse_prompt():
-            asyncio.get_running_loop().call_soon(setattr, host, "_closed", True)
-            raise error
+        for state in ("host closed", "driver stopped"):
+            with self.subTest(state=state):
+                drv = _HostDriver()
+                host, _ = self._host(drv)
+                host._cancel_retry_delays = (0,)
 
-        drv.replies = [refuse_prompt]
-        with self.assertRaises(RuntimeError) as raised:
-            asyncio.run(host._driver_prompt("question", origin="principal"))
-        self.assertIs(raised.exception, error)
-        self.assertEqual(len(drv.prompts), 1)
-        self.assertEqual(host._active_turn_origin, "")
+                async def refuse_prompt():
+                    loop = asyncio.get_running_loop()
+                    if state == "host closed":
+                        loop.call_soon(setattr, host, "_closed", True)
+                    else:
+                        loop.call_soon(setattr, drv, "is_running", False)
+                    raise error
+
+                drv.replies = [refuse_prompt]
+                with self.assertRaises(RuntimeError) as raised:
+                    asyncio.run(host._driver_prompt("question", origin="principal"))
+                self.assertIs(raised.exception, error)
+                self.assertEqual(len(drv.prompts), 1)
+                self.assertEqual(host._active_turn_origin, "")
 
     def test_ka4_user_cancel_skips_ping_without_counting_an_error(self) -> None:
         from hansa.acp_host.keepalive import CacheKeepaliveManager
