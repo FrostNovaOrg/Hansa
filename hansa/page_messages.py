@@ -9,6 +9,10 @@ from __future__ import annotations
 import re
 
 
+TRAILING_V1_NOTE = (". Claude Code appends /v1/messages automatically. A trailing /v1 in the endpoint "
+                    "can cause a 404 that looks like an unknown model. Try ")
+
+
 def message(code: str, text: str, **values) -> dict:
     return {"code": code, "values": values, "text": text}
 
@@ -58,7 +62,9 @@ PATTERNS = [
     ("provider_overloaded", r"the provider was overloaded \((?P<said>.*)\)"),
     ("provider_server", r"the provider had a server error \((?P<said>.*)\)"),
     ("provider_network", r"the connection to the provider failed \((?P<said>.*)\)"),
-    ("provider_model", r"the provider does not know model (?P<model>.+); rests until a check answers or the principal changes (?P<change>its model in settings|its model on the page \(Settings, Providers\)|its model or key on the page \(Settings, Providers\))"),
+    ("provider_model", r"the provider does not know model (?P<model>.+); rests until a check answers or the principal changes "
+                       r"(?P<change>its model in settings|its model on the page \(Settings, Providers\)|its model or key on the page \(Settings, Providers\))"
+                       rf"(?:{re.escape(TRAILING_V1_NOTE)}(?P<suggested>.+))?"),
     # run.antigravity_problem: the adapter or agy cannot be run, or the adapter's shim is missing
     ("antigravity_cannot_run", r"Antigravity (?P<what>adapter|program) cannot be run: (?P<path>.+) \(missing or not an executable file\)"),
     ("antigravity_missing", r"Antigravity adapter is missing: (?P<path>.+)"),
@@ -101,6 +107,8 @@ def describe(text: str, *, codex: bool = False, kind: str = "") -> dict:
                     values["principal_zh"] = principal_turn_text(values["error"], values["at"], zh=True)
             if code == "provider_model":  # the remedy follows the provider's kind (run.model_change_text)
                 values = model_values(values["model"], model_kind(values.pop("change"), kind))
+                if match["suggested"]:
+                    values["suggested"] = match["suggested"]
             if code == "coordinator_review":
                 values["tasks"] = [dict(task=m[1], minutes=m[2]) for m in re.finditer(r"(t\d+) for (\d+) min", values["tasks"])]
             return message(code, text, **values)

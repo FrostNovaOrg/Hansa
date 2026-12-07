@@ -139,6 +139,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
 .field-label { display:block; font-size:12px; font-weight:550; }
 .field:focus-within > .field-label { color:var(--link); }
 .field-note { color:var(--muted); font-size:12px; line-height:1.65; }
+.endpoint-warning { display:grid; justify-items:start; gap:6px; margin-bottom:6px; padding:8px 10px; border-radius:7px; background:var(--warn-bg); }
 .built-in { border:1px solid var(--line); border-radius:8px; padding:10px 12px; margin:0 0 14px; background:var(--surface); min-width:0; }
 .built-in h3 { margin:0 0 6px; font-size:13px; }
 .built-in p { margin:6px 0; }
@@ -684,6 +685,9 @@ const T = ZH ? {
   autoReviewTiers:(a, d, cache, a2, d2) => `第 0 层 ${a} 放行 / ${d} 拒绝 · 第 1 层 ${cache} 命中 · 第 2 层 ${a2} 放行 / ${d2} 拒绝`,
   autoReviewLockdown:(n, denials) => `${n} 个会话已锁定 · 锁定后拒绝 ${denials} 次`,
   effortDefault:"默认", endpoint:"接口地址", loginDir:"登录目录（空＝默认）", key:"密钥", keySet:"已填", keyMissing:"未填",
+  endpointHint:"填写基础地址，例如 https://api.anthropic.com。无需加 /v1，Claude Code 会自动追加 /v1/messages。",
+  endpointWarning:"末尾多余的 /v1 可能导致路径重复（如 /v1/v1/messages），返回的 404 会被误报为未知模型。",
+  stripEndpoint:"去掉末尾 /v1",
   saveKey:"保存密钥", clearKey:"清除密钥", keyHint:"在这里输入密钥", check:"Ping", checking:"Ping 中…",
   keyUse:"保存在本机；网页不回显已保存的内容。运行 Hansa 的系统账号及工作智能体或适配器可读取密钥。请求会把密钥发给上方的服务商接口地址。",
   keyTransport:"HTTP 会以未加密方式传送密钥。远程接口请使用 HTTPS；HTTP 仅适用于可信的本机适配器。",
@@ -951,6 +955,9 @@ const T = ZH ? {
   autoReviewTiers:(a, d, cache, a2, d2) => `Tier 0 ${a} allow / ${d} deny · Tier 1 ${cache} hits · Tier 2 ${a2} allow / ${d2} deny`,
   autoReviewLockdown:(n, denials) => `${n} locked sessions · ${denials} lockdown denials`,
   effortDefault:"default", endpoint:"Endpoint", loginDir:"Login directory (blank = default)", key:"Key", keySet:"set", keyMissing:"missing",
+  endpointHint:"Enter the base URL, e.g. https://api.anthropic.com. Omit /v1 because Claude Code appends /v1/messages automatically.",
+  endpointWarning:"A trailing /v1 can duplicate the path (e.g. /v1/v1/messages). The resulting 404 can look like an unknown model.",
+  stripEndpoint:"Remove trailing /v1",
   saveKey:"Save key", clearKey:"Clear key", keyHint:"Enter a key here", check:"Ping", checking:"pinging…",
   keyUse:"Saved on this machine; the page does not show the saved value. The OS account running hansa and its worker or adapter can read it. Requests send it to the provider endpoint above.",
   keyTransport:"HTTP sends the key without encryption. Use HTTPS for remote endpoints; reserve HTTP for trusted local adapters.",
@@ -2180,7 +2187,8 @@ const serverMessagesZh = {
   provider_network:v => `连接服务商失败（${v.said}）`,
   provider_credit:v => (v.plan ? `套餐无法使用该服务商，需要升级（${v.plan}），自 ${when(v.since)} 起休息，等你在网页上确认已升级`
     : `余额不足，自 ${when(v.since)} 起休息，等你在网页上确认充值`) + (v.shared ? "；由另一个工作台发现" : ""),
-  provider_model:v => `服务商不认识模型 ${v.model}；休息到检查通过，或负责人${modelChangeZh(v.kind || (v.codex ? "codex" : ""))}`,
+  provider_model:v => `服务商不认识模型 ${v.model}；休息到检查通过，或负责人${modelChangeZh(v.kind || (v.codex ? "codex" : ""))}`
+    + (v.suggested ? `。Claude Code 会自动追加 /v1/messages。接口地址末尾的 /v1 可能导致 404，被误报为未知模型。请试用 ${v.suggested}` : ""),
   provider_rest:v => `休息到 ${when(v.until)}（${reasonText(v.reason)}）` + (v.how === "reset" ? "；按错误给的重置时间再加一分钟"
     : v.minutes ? `；错误没给重置时间，休息 ${v.minutes} 分钟` : ""),
   provider_save_key:v => `${reasonText(v.reason)}；保存新密钥可恢复，也可在密钥到位后运行 hansa ping ${v.provider}`,
@@ -4126,6 +4134,30 @@ function addModelRow(card) {
     }}, T.addModel)),
     h("p", {class:"field-note", id:id + "-note"}, T.nameRule), error);
 }
+function stripTrailingV1(url) {
+  if (typeof url !== "string" || /[\s\\\x00-\x1f\x7f]/.test(url)) return "";
+  const match = /^(https?:\/\/[^/?#]+(?:\/[^?#]*)?)\/v1(?:\/messages)?\/?([?#].*)?$/i.exec(url);
+  if (!match) return "";
+  try {
+    if (!new URL(url).hostname) return "";
+  } catch { return ""; }
+  return match[1] + (match[2] || "");
+}
+function endpointField(p) {
+  const input = bind(p, "base_url");
+  const button = h("button", {type:"button", disabled:SETTINGS_LOCKED, onclick:() => {
+    const suggested = stripTrailingV1(input.value);
+    if (SETTINGS_LOCKED || !suggested) return;
+    input.value = p.base_url = suggested;
+    warning.hidden = true;
+    refreshSettingsState();
+    input.focus();
+  }}, T.stripEndpoint);
+  const warning = h("div", {class:"warn endpoint-warning", hidden:!stripTrailingV1(input.value)},
+    h("span", {}, T.endpointWarning), button);
+  input.addEventListener("input", () => { warning.hidden = !stripTrailingV1(input.value); });
+  return field(T.endpoint, input, [warning, T.endpointHint]);
+}
 /* A card: the connection once (kind and its fields, the key, the Codex fields), then its Models. */
 function providerCard(name, p) {
   const saveKey = h("button", {disabled:SETTINGS_LOCKED || !(KEY_DRAFTS[name] || "").trim(),
@@ -4141,7 +4173,7 @@ function providerCard(name, p) {
     OLD_CODEX_PROVIDERS.includes(name) && p.kind === "compatible"
       ? h("p", {class:"field-note", "data-old-codex":""}, T.oldCodex(name, T.codex)) : null,
     hasConnection ? null : fields(field(T.kind, kindSel), ...(p.kind === "compatible"
-        ? [field(T.endpoint, bind(p, "base_url")), field(T.key,
+        ? [endpointField(p), field(T.key,
             h("div", {}, h("div", {class:"row"}, h("span", {class:"key-status " + (KEYS[name] ? "ok" : "warn")}, icon(KEYS[name] ? "check" : "security"), KEYS[name] ? T.keySet : T.keyMissing), passwordControl(keyBox)),
               h("div", {class:"row", style:"margin-top:8px"},
                 saveKey,
