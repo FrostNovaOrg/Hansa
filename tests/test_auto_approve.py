@@ -33,6 +33,7 @@ from hansa.auto_approve import (  # noqa: E402
 )
 from hansa.auto_approve.policy import (  # noqa: E402
     DESK_MISMATCH_REASON,
+    UNTRUSTED_HELPER_RELEASE_REASON,
     UNTRUSTED_RELEASE_REASON,
     classify_hansa_command,
 )
@@ -4503,11 +4504,80 @@ class UntrustedReleaseBoundaryTest(ApprovalPolicyUpgradeTest):
             "hansa release no", "hansa release no 1 ABCDEF why", "hansa release NO 1 ABCDEF",
             "hansa release -- no 1 ABCDEF", "hansa release -- yes 1 ABCDEF",
             "hansa release --direct why yes 1 ABCDEF", "hansa release --direct=why yes 1 ABCDEF",
-            "hansa release --show 1 yes", "hansa release --fixed yes 1 ABCDEF", "hansa release --fixed no",
+            "hansa release --show 1 yes", "hansa release --fixed none yes 1 ABC", "hansa release --fixed=none yes 1 ABC",
             "hansa release -h yes 1 ABCDEF", "hansa release --help no 1 ABCDEF",
         ):
             with self.subTest(command=command):
                 self.assert_hard_deny(command)
+
+    def test_option_values_are_never_read_as_an_answer(self) -> None:
+        # as hansa/cli.py parses it: `--direct no` is the option's value, the lane is the next word
+        for command in ("hansa release --direct no a prod", "hansa release --direct=no a prod",
+                        "hansa release --direct yes a prod", "hansa release --direct YES a prod",
+                        "hansa release --dir no a prod"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command, **self.U).decision, "auto_approve")
+        for command in ("hansa release --direct why yes 1 ABC", "hansa release --direct=why yes 1 ABC",
+                        "hansa release --fixed none yes 1 ABC", "hansa release --fixed=none yes 1 ABC",
+                        "hansa release --direct no no 1 ABC"):
+            with self.subTest(command=command):
+                self.assert_hard_deny(command)
+
+    def test_this_desk_reads_as_plainly_as_no_desk(self) -> None:
+        other = self.tmp / "other-desk"
+        other.mkdir()
+        root = self.desk.root
+        for command in (f"hansa --desk {root} release lane-a target yes", f"hansa --desk {root} release lane-a -- --stop",
+                        f"hansa --desk={root} release lane-a target no", f"hansa --desk {root} release --direct no a"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command, **self.U).decision, "auto_approve")
+        for command in (f"hansa --desk {root} release yes 1 ABC", f"hansa --desk {other} release yes 1 ABC",
+                        f"hansa --desk {root} release --stop 1", f"hansa --desk {other} release --stop 1"):
+            with self.subTest(command=command):
+                self.assert_hard_deny(command)
+        # a relative --desk resolves against each command's own working folder
+        ok = self.tier0("run_checks", {"commands": [
+            {"command": "hansa --desk . release lane-a target yes", "cwd": str(root)}]}, **self.U)
+        self.assertEqual(ok.decision, "auto_approve")
+        no = self.tier0("run_checks", {"commands": [
+            {"command": "hansa --desk . release yes 1 ABC", "cwd": str(root)}]}, **self.U)
+        self.assertEqual((no.decision, no.challengeable, no.reason), ("deny", False, UNTRUSTED_RELEASE_REASON))
+
+    def test_a_helper_never_runs_a_release_on_an_untrusted_turn(self) -> None:
+        other = self.tmp / "other-desk"
+        other.mkdir()
+        for command in ("hansa release demo", "hansa release", "hansa release --show 1", "hansa release lane-a target",
+                        f"hansa --desk {self.desk.root} release demo", f"hansa --desk {other} release demo",
+                        "hansa -v release demo", "hansa release yes 1 ABC", "hansa release --stop 1"):
+            for origin in ("hansa_untrusted", "system"):
+                with self.subTest(command=command, origin=origin):
+                    v = self.cmd(command, role="operator", origin=origin)
+                    self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                    self.assertIn("[hansa] turn", v.reason)
+                    self.assertIn("hansa ask", v.reason)
+                    self.assertIn(v.reason, (UNTRUSTED_HELPER_RELEASE_REASON, UNTRUSTED_RELEASE_REASON))
+        v = self.cmd("hansa release demo", role="operator", **self.U)
+        self.assertEqual(v.reason, UNTRUSTED_HELPER_RELEASE_REASON)
+        # always_ask never turns the helper's floor into a challenge
+        v = self.cmd("hansa release demo", role="operator", always_ask_patterns=["release"], **self.U)
+        self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        # the helper's other hansa commands are not touched by this rule
+        self.assertNotEqual(self.cmd("hansa status", role="operator", **self.U).reason, UNTRUSTED_HELPER_RELEASE_REASON)
+        # classify_hansa_command alone: the role decides, the coordinator stays the default
+        self.assertEqual(classify_hansa_command("hansa release demo", untrusted=True).decision, "auto_approve")
+        self.assertEqual(classify_hansa_command("hansa release demo", untrusted=True, role="operator").reason,
+                         UNTRUSTED_HELPER_RELEASE_REASON)
+        self.assertEqual(classify_hansa_command("hansa release demo", untrusted=False, role="operator").decision,
+                         "auto_approve")
+
+    def test_release_reasons_say_what_is_refused(self) -> None:
+        self.assertNotIn("Release commands are never run", UNTRUSTED_RELEASE_REASON)
+        for reason in (UNTRUSTED_RELEASE_REASON, UNTRUSTED_HELPER_RELEASE_REASON):
+            self.assertIn("[hansa] turn", reason)
+            self.assertIn("hansa ask", reason)
+        for word in ("yes|no", "--stop", "wrapped"):
+            self.assertIn(word, UNTRUSTED_RELEASE_REASON)
+        self.assertIn("Only the coordinator", UNTRUSTED_HELPER_RELEASE_REASON)
 
     def test_stops_are_hard_denied(self) -> None:
         for command in (

@@ -35,8 +35,8 @@ Guarantees:
   (`circuit_breaker_tripped`), never as a second record.
 - Tier-0 hard floor vs challengeable denies: a Tier-0 hard deny (protected paths, secrets, .hansa/, hooks,
   settings writes, lane-repo edits, publish/push, native subagents, read-only helper limits, an untrusted turn's
-  release answer (`hansa release yes|no`), release stop (`--stop`) or `hansa release` in a non-plain shell command,
-  untrusted memory_save, destructive commands) never creates a DenialChallenge and no grant can lift it. A challengeable
+  release answer (`hansa release yes|no`), release stop (`--stop`), `hansa release` in a non-plain shell command or
+  any helper's (operator's) `hansa release`, untrusted memory_save, destructive commands) never creates a DenialChallenge and no grant can lift it. A challengeable
   Tier-0 deny (an explicit `always_ask_patterns` match) is denied at once AND registers a DenialChallenge; Tier 1
   and Tier 2 never see it. A non-critical Tier-2 model denial registers a challenge too, also the one that trips
   the circuit breaker (its grant is redeemed only after the lockdown is lifted).

@@ -25,9 +25,9 @@ that no LLM classifier may ever override:
 - Hansa's own MCP tools match by exact name only (never by substring).
 - Hansa commands on the fast path are exactly the coordinator's allow-list in hansa/up.py
   (ALLOWED_WHOLE / ALLOWED_EXACT / ALLOWED_SUB), with the plain command word `hansa`;
-  untrusted [hansa] turns may ask for, list and show releases (`hansa release [L [TARGET] [note]]`, `--show`,
-  `--direct`) as Claude Code's coordinator may, never answer one (`hansa release yes|no ...`) or stop one
-  (`--stop`), and send state-changing forms to review.
+  on untrusted [hansa] turns the coordinator may ask for, list and show releases (`hansa release [L [TARGET]
+  [note]]`, `--show`, `--direct`) as Claude Code's coordinator may, never answer one (`hansa release yes|no ...`)
+  or stop one (`--stop`); a helper (the operator) never runs `hansa release` there; state-changing forms go to review.
 - Strict read-only enforcement for scout and reviewer helpers via hansa/helper_bash.py::refusal().
 - Hansa coordinator invariants: coordinator edits desk notes/ (never lane repos directly);
   untrusted [hansa] turns never answer or stop a release, nor auto-approve out-of-desk writes.
@@ -185,10 +185,18 @@ PROSE_HANSA_FORMS = (
 # the start of its name, so any start of at least three characters counts.
 PROSE_PATH_OPTIONS = ("--file", "--attach")
 
+# On an untrusted turn the coordinator may list, show and ask for releases (as on Claude Code); these are refused.
 UNTRUSTED_RELEASE_REASON = (
-    "Release commands are never run from an automated [hansa] turn. Report that the release "
-    "is ready (e.g. with `hansa ask`) and let the Principal start it in a principal turn."
+    "Answering a release (`hansa release yes|no`), stopping one (`hansa release --stop`) or a `hansa release` inside "
+    "a chained, wrapped or expanded command is never run from an automated [hansa] turn. Report what the release "
+    "needs (e.g. with `hansa ask`) and let the Principal answer or stop it in a principal turn."
 )
+# Only the coordinator asks for releases: a helper (the operator) never runs `hansa release` on an untrusted turn.
+UNTRUSTED_HELPER_RELEASE_REASON = (
+    "Only the coordinator asks for a release: a helper's `hansa release` is never run from an automated [hansa] "
+    "turn. Report that the release is ready (e.g. with `hansa ask`) and let the coordinator ask for it."
+)
+_UNTRUSTED_RELEASE_REASONS = (UNTRUSTED_RELEASE_REASON, UNTRUSTED_HELPER_RELEASE_REASON)
 
 # The read-only active-session carve-out (Decision #6): tools that only read one file.
 ACTIVE_OUTPUT_READ_TOOLS = frozenset({"read_file", "view_file"})
@@ -1816,8 +1824,8 @@ def _release_answer_or_stop(after: list[str]) -> bool:
 
     Follows argparse as hansa/cli.py sets it up, and leans to refusing where a reading is unclear: every option word
     before `--` counts (`--stop` as a note word after `--` does not), the first positional word, after the values the
-    options take, is the lane, compared with hansa.desk.answer_name (any case, surrounding whitespace); an answer word
-    given as an option's value is counted as well."""
+    options take, is the lane, compared with hansa.desk.answer_name (any case, surrounding whitespace). A word an
+    option takes as its value (`--direct no`, `--fixed none`) is that value, as for hansa/cli.py, never the lane."""
     options = after[:after.index("--")] if "--" in after else after
     if any(_release_stop_option(w) for w in options):
         return True
@@ -1832,8 +1840,6 @@ def _release_answer_or_stop(after: list[str]) -> bool:
             takes_value = name.startswith("--") and len(name) >= 3 and any(
                 o.startswith(name) for o in _RELEASE_VALUE_OPTIONS)
             if takes_value and not eq and i < len(after) and not after[i].startswith("-"):
-                if answer_name(after[i]):
-                    return True
                 i += 1  # the option's value, not the lane
             continue
         return answer_name(w)  # the first positional word is the lane; the rest is the note
@@ -1938,31 +1944,45 @@ def classify_hansa_command(
     untrusted: bool,
     cwd: Path | None = None,
     desk_root: Path | None = None,
+    role: str = "coordinator",
 ) -> Tier0Verdict | None:
     """Tier-0 verdict for one plain `hansa ...` command line; None when it is not one.
 
     Principal turns: exactly hansa/up.py's allow-list is auto-approved; any other form goes to review.
-    Untrusted [hansa] turns: the same list, as Claude Code's coordinator has it (asking for, listing and showing
-    releases included), but answering a release (`hansa release yes|no ...`) or stopping one (`--stop`) is denied,
-    and the state-changing forms (resume, concurrency N, lane set/try, ask --close, decide --by principal) go to review.
+    Untrusted [hansa] turns, coordinator: the same list, as Claude Code's coordinator has it (asking for, listing and
+    showing releases included), but answering a release (`hansa release yes|no ...`) or stopping one (`--stop`) is
+    denied, and the state-changing forms (resume, concurrency N, lane set/try, ask --close, decide --by principal) go
+    to review. Untrusted turns, any other role (the operator helper): every `hansa release` is denied, as only the
+    coordinator asks for releases.
     A `--desk DIR` (or `--desk=DIR`) must name the current desk (`desk_root`, resolved with realpath against `cwd`);
     any other desk, a malformed value or no known desk root goes to review; on an untrusted turn a `yes`, `no` or
     `--stop` after its `release` is still denied (so are options before the command)."""
     rest = _hansa_rest(command)
     if rest is None:
         return None
+    helper = (role or "").strip().lower() != "coordinator"
+
+    def unread_release(words: list[str]) -> Tier0Verdict | None:
+        """The deny for a release in a form not read plainly (another desk, options before the command)."""
+        if not untrusted:
+            return None
+        if helper and "release" in words:
+            return Tier0Verdict("deny", UNTRUSTED_HELPER_RELEASE_REASON)
+        if _untrusted_release_refusal_in(words):
+            return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
+        return None
+
     if any(w.startswith("--") and _desk_option(w)[0] for w in rest):
         pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
         if not desk_ok:
-            if untrusted and _untrusted_release_refusal_in(rest):
-                return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
-            return Tier0Verdict("review", DESK_MISMATCH_REASON)
+            return unread_release(rest) or Tier0Verdict("review", DESK_MISMATCH_REASON)
         rest = pinned
     if not rest or rest[0].startswith("-"):
-        if untrusted and _untrusted_release_refusal_in(rest):
-            return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
-        return Tier0Verdict("review", "hansa's options go after its command; this form needs review.")
+        return unread_release(rest) or Tier0Verdict(
+            "review", "hansa's options go after its command; this form needs review.")
     if untrusted:
+        if rest[0] == "release" and helper:
+            return Tier0Verdict("deny", UNTRUSTED_HELPER_RELEASE_REASON)
         if rest[0] == "release" and _release_answer_or_stop(rest[1:]):
             return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
         why = _untrusted_review_reason(rest)
@@ -1973,16 +1993,31 @@ def classify_hansa_command(
     return Tier0Verdict("review", HANSA_NOT_ALLOWED_REASON)
 
 
-def _untrusted_release(command: str) -> bool:
-    """Whether a command on an untrusted turn answers or stops a hansa release (or may: see below).
+def _untrusted_release_reason(
+    command: str, *, cwd: Path | None = None, desk_root: Path | None = None, role: str = "coordinator",
+) -> str:
+    """The reason a command on an untrusted turn is refused as a hansa release; '' when it is not refused so.
 
-    One plain hansa command is judged by classify_hansa_command (a plain request, list or --show passes)."""
-    verdict = classify_hansa_command(command, untrusted=True)
+    One plain hansa command is judged by classify_hansa_command with the command's own working folder and the desk
+    root (so `--desk <this desk>` reads as plainly as no --desk): the coordinator's plain request, list or --show
+    passes, an answer or a --stop does not; a helper's `hansa release` never passes."""
+    verdict = classify_hansa_command(command, untrusted=True, cwd=cwd, desk_root=desk_root, role=role)
     if verdict is not None:
-        return verdict.decision == "deny" and verdict.reason == UNTRUSTED_RELEASE_REASON
+        if verdict.decision == "deny" and verdict.reason in _UNTRUSTED_RELEASE_REASONS:
+            return verdict.reason
+        return ""
     # Anything but one plain hansa command (chained, wrapped, expanded): any `hansa ... release` in the whole text is
     # refused (fail-closed), as an answer or a --stop could hide in it.
-    return bool(re.search(r"\bhansa\b[\s\S]*\brelease\b", command))
+    if re.search(r"\bhansa\b[\s\S]*\brelease\b", command):
+        return UNTRUSTED_RELEASE_REASON
+    return ""
+
+
+def _untrusted_release(
+    command: str, *, cwd: Path | None = None, desk_root: Path | None = None, role: str = "coordinator",
+) -> bool:
+    """Whether a command on an untrusted turn is refused as a hansa release (see _untrusted_release_reason)."""
+    return bool(_untrusted_release_reason(command, cwd=cwd, desk_root=desk_root, role=role))
 
 
 def _safe_hansa_command(command: str, *, allow_mutating: bool) -> bool:
@@ -2326,11 +2361,15 @@ def _evaluate_tier0(
                 )
 
     # 6. Untrusted [hansa] turn boundary: never answer (yes/no) or stop (--stop) a release from an automated turn;
-    # a plain request, list or --show passes on to the hansa allow-list (10), as on Claude Code; a hansa release in
-    # a chained, wrapped or expanded command is refused whole
+    # the coordinator's plain request, list or --show passes on to the hansa allow-list (10), as on Claude Code; a
+    # helper's (operator's) hansa release is always refused; a hansa release in a chained, wrapped or expanded command
+    # is refused whole. Each command is read with its own working folder and the desk root (--desk <this desk>).
     if is_untrusted and low in COMMAND_TOOLS:
-        if any(_untrusted_release(c) for c in _extract_commands(args)):
-            return Tier0Verdict("deny", UNTRUSTED_RELEASE_REASON)
+        for command, raw_cwd in _extract_command_items(args):
+            why = _untrusted_release_reason(command, cwd=_command_cwd(raw_cwd, cwd, homes), desk_root=desk_root,
+                                            role=norm_role)
+            if why:
+                return Tier0Verdict("deny", why)
 
     # 7. User explicit always_ask patterns: never auto-approved by Tier 0, 1 or 2. Checked after every hard deny
     # above (so a challenge is never offered for an action the hard floor refuses) and before every Tier-0
@@ -2387,7 +2426,8 @@ def _evaluate_tier0(
         verdicts: list[Tier0Verdict] = []
         for c, ccwd, scope in scoped:
             if desk_pin_refusal(c, cwd=ccwd, desk_root=desk_root):
-                hv = classify_hansa_command(c, untrusted=is_untrusted, cwd=ccwd, desk_root=desk_root)
+                hv = classify_hansa_command(c, untrusted=is_untrusted, cwd=ccwd, desk_root=desk_root,
+                                            role=norm_role)
                 verdicts.append(hv if hv is not None else Tier0Verdict("review", DESK_MISMATCH_REASON))
                 continue
             if not helper_bash.refusal(c):
@@ -2399,7 +2439,8 @@ def _evaluate_tier0(
                 else:
                     verdicts.append(Tier0Verdict("auto_approve", "Read-only command verified by helper_bash."))
                 continue
-            hv = classify_hansa_command(c, untrusted=is_untrusted, cwd=ccwd, desk_root=desk_root)
+            hv = classify_hansa_command(c, untrusted=is_untrusted, cwd=ccwd, desk_root=desk_root,
+                                        role=norm_role)
             if hv is not None:
                 verdicts.append(hv)
                 continue
