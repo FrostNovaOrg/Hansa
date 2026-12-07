@@ -169,14 +169,21 @@ class ChallengeRegistry:
             vals = [c for c in vals if c.session_id == session_id]
         return vals
 
-    def approve_once(self, identifier: str) -> OneTimeGrant | None:
-        """Mint a single-use grant by tool_call_id or challenge UUID; removes the challenge."""
+    def dismiss(self, identifier: str) -> DenialChallenge | None:
+        """Remove a challenge by tool_call_id or challenge UUID without granting a retry."""
         rec = self._challenges.get(identifier)
         if rec is None:
             rec = next((c for c in self._challenges.values() if c.challenge == identifier), None)
+        if rec is not None:
+            del self._challenges[rec.tool_call_id]
+            self.sequence += 1
+        return rec
+
+    def approve_once(self, identifier: str) -> OneTimeGrant | None:
+        """Mint a single-use grant by tool_call_id or challenge UUID; removes the challenge."""
+        rec = self.dismiss(identifier)
         if rec is None:
             return None
-        self._challenges.pop(rec.tool_call_id, None)
         grant = OneTimeGrant(
             challenge=rec.challenge,
             tool_call_id=rec.tool_call_id,
@@ -187,7 +194,6 @@ class ChallengeRegistry:
             mode_revision=rec.mode_revision,
         )
         self._grants[grant.challenge] = grant
-        self.sequence += 1
         return grant
 
     def consume_grant(

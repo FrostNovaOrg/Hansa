@@ -21,6 +21,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from hansa.acp_host.session_driver import TranscriptBuffer  # noqa: E402
 from hansa.auto_approve import (  # noqa: E402
     AutoApprovalService,
+    ChallengeRegistry,
     EvidenceBudgetError,
     build_review_evidence,
     classify_approval,
@@ -32,6 +33,89 @@ from hansa.auto_approve import (  # noqa: E402
 )
 from tests.desk_case import DeskCase  # noqa: E402
 from tests.kit import setUpModule  # noqa: E402,F401
+
+
+class ApprovalTuiTest(DeskCase):
+    def register_challenge(self, registry, identifier):
+        return registry.register(
+            tool_call_id=identifier, fingerprint=identifier, session_id="coord-1", role="coordinator",
+            prefix_revision=0, mode_revision=0, tool_name="run_command", args={}, cwd=str(self.desk.root),
+            reason="Requires confirmation", risk="medium",
+        )
+
+    def test_dismiss_matches_call_id_and_uuid_without_granting_retry(self):
+        registry = ChallengeRegistry()
+        first = self.register_challenge(registry, "first")
+        second = self.register_challenge(registry, "second")
+        sequence = registry.sequence
+        self.assertIs(registry.dismiss(first.tool_call_id), first)
+        self.assertIs(registry.dismiss(second.challenge), second)
+        self.assertIsNone(registry.dismiss(second.challenge))
+        self.assertEqual(registry.sequence, sequence + 2)
+        self.assertEqual(registry.list_challenges(), [])
+        for challenge in (first, second):
+            self.assertIsNone(registry.consume_grant(
+                fingerprint=challenge.fingerprint, session_id=challenge.session_id, role=challenge.role,
+                prefix_revision=challenge.prefix_revision, mode_revision=challenge.mode_revision,
+            ))
+
+    def test_approval_dismiss_id_last_and_alias(self):
+        from hansa.acp_host.tui import _handle_slash_command
+
+        host = unittest.mock.Mock()
+        registry = host.auto_approve.challenges = ChallengeRegistry()
+        by_id = self.register_challenge(registry, "by-id")
+        newest = self.register_challenge(registry, "newest")
+        older = self.register_challenge(registry, "older")
+        newest.created_at, older.created_at = 20, 10
+
+        async def run():
+            for command, selected in ((f"/approval dismiss {by_id.tool_call_id}", by_id),
+                                      ("/approval dismiss last", newest),
+                                      (f"/approve dismiss {older.challenge}", older)):
+                lines = []
+                self.assertFalse(await _handle_slash_command(host, command, lines.append))
+                self.assertIn("Dismissed", lines[0])
+                self.assertIn(selected.tool_call_id, lines[0])
+                self.assertNotIn(selected, registry.list_challenges())
+            for command, message in (("/approval dismiss missing", "No active challenge"),
+                                     ("/approval dismiss last", "No active approval challenge"),
+                                     ("/approval dismiss", "dismiss <id|last>")):
+                lines = []
+                self.assertFalse(await _handle_slash_command(host, command, lines.append))
+                self.assertIn(message, lines[0])
+
+        asyncio.run(run())
+        self.assertEqual(host._write_status_file.call_count, 3)
+        host.approve_challenge_once.assert_not_called()
+
+    def test_status_is_readable_and_help_lists_dismiss_and_keepalive(self):
+        from hansa.acp_host.tui import _handle_slash_command
+
+        host = unittest.mock.Mock(desk=self.desk)
+        host.status_snapshot.return_value = {
+            "auto_approve": {
+                "mode": "lockdown", "tier0_allow": 3, "tier0_deny": 2, "tier1_cache_hit": 4,
+                "tier2_allow": 5, "tier2_deny": 6,
+                "lockdown": {"count": 1, "sessions": [{"session_id": "coord-1", "reason": "Review required"}]},
+            },
+            "challenges": [{"tool_call_id": "call-1"}],
+            "keepalive": {"state": "paused", "paused_reason": "idle"},
+            "active_helpers": [{"role": "scout", "background": True}, {"role": "reviewer"}],
+        }
+        lines = []
+        self.assertFalse(asyncio.run(_handle_slash_command(host, "/status", lines.append)))
+        status = "\n".join(lines)
+        for detail in ("Auto-approval mode: lockdown", "Tier 0: 3 allow, 2 deny", "Tier 1: 4 cache hits",
+                       "Tier 2: 5 allow, 6 deny", "Lockdown: 1 active", "coord-1", "Active challenges: 1",
+                       "Keepalive: paused (idle)", "Active helpers (2)", "scout (background)", "reviewer"):
+            self.assertIn(detail, status)
+        self.assertFalse(any(line.lstrip().startswith("{") for line in lines))
+
+        lines.clear()
+        self.assertFalse(asyncio.run(_handle_slash_command(host, "/help", lines.append)))
+        self.assertIn("/keepalive [on|off|status|30m|1h|2h|now]", lines[0])
+        self.assertIn("/approval dismiss <id|last>", lines[0])
 
 
 class StubBackend:
