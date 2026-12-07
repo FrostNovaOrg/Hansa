@@ -207,7 +207,7 @@ function diffColorFn(rawLine) {
 const TOOL_OUTPUT_LINES_EXPANDED = 40;
 const QUEUE_PANEL_MAX_ROWS = 5;
 const QUEUE_PANEL_HINT = "Alt+Up 撤回编辑 · /queue clear 清空 · Alt+Enter 中断并优先发送";
-const TERMINAL_TOOL_STATUSES = ["completed", "failed", "cancelled"];
+const TERMINAL_TOOL_STATUSES = ["completed", "failed", "error", "cancelled", "canceled"];
 
 // commands handled in this frontend alone (aliases not offered in the completion list)
 const FRONTEND_ONLY_COMMANDS = ["exit"];
@@ -430,7 +430,7 @@ class ToolCallBlock {
     if (ev.status) this.status = String(ev.status);
     if (ev.title && ev.title !== this.name) this.title = String(ev.title);
     if (ev.output_preview) this.outputPreview = String(ev.output_preview);
-    if (["completed", "failed", "cancelled"].includes(this.status) && this.endedAt === null) {
+    if (TERMINAL_TOOL_STATUSES.includes(this.status) && this.endedAt === null) {
       this.endedAt = Date.now();
     }
     this.invalidate();
@@ -444,10 +444,11 @@ class ToolCallBlock {
       return this._cache;
     }
     const isHelper = this.role !== "coordinator";
+    const failed = this.status === "failed" || this.status === "error";
     let icon;
     if (this.status === "completed") icon = cGreen("✓");
-    else if (this.status === "failed") icon = cRed("✗");
-    else if (this.status === "cancelled") icon = cYellow("⊘");
+    else if (failed) icon = cRed("✗");
+    else if (this.status === "cancelled" || this.status === "canceled") icon = cYellow("⊘");
     else icon = cCyan("⟳");
 
     const roleTag = isHelper ? `${cMagenta(`[${this.role}]`)} ` : "";
@@ -458,7 +459,7 @@ class ToolCallBlock {
     let summary = `  ${icon} ${roleTag}${cDim(this.name)}`;
     if (argHint) summary += ` ${cGray(argHint)}`;
     summary += dur;
-    if (!expanded && this.status === "failed" && this.outputPreview) {
+    if (!expanded && failed && this.outputPreview) {
       summary += ` ${cRed("— " + oneLine(this.outputPreview, 80))}`;
     }
 
@@ -1142,11 +1143,13 @@ function main() {
     }
   }
 
-  function clearLegacyHelperProgress(role) {
+  function clearFinishedForegroundHelper(role) {
     if (role === null) return;
-    // The coordinator's tool update has no helper run_id. Identified runs are reconciled by status.
     const matches = [...state.helperRuns].filter(([, run]) => !run.background && (!role || run.role === role));
-    if (matches.length === 1 && !matches[0][1].runId) state.helperRuns.delete(matches[0][0]);
+    // A status frame reconciles concurrent runs by ID when the tool update cannot identify the finished run.
+    for (const [key, run] of matches) {
+      if (matches.length === 1 || (role && !run.runId)) state.helperRuns.delete(key);
+    }
   }
 
   function syncHelpersFromSnapshot(helpers) {
@@ -1892,7 +1895,7 @@ function main() {
       }
       if (TERMINAL_TOOL_STATUSES.includes(String(msg.status || ""))) {
         activeToolLabel = "";
-        if (tb) clearLegacyHelperProgress(helperToolRole(tb));
+        if (tb && tb.args.background !== true) clearFinishedForegroundHelper(helperToolRole(tb));
         if (state.busy) updateLoaderText();
       }
       tui.requestRender();

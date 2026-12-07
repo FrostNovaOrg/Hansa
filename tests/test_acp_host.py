@@ -5447,6 +5447,62 @@ class UIBridgeHardeningTest(DeskCase):
                 self.assertEqual(status["type"], "status")
                 self.assertEqual(status["snapshot"]["active_helpers"], expected)
 
+    def test_bridge_refreshes_status_on_terminal_coordinator_helper_updates(self):
+        other = {"role": "scout", "run_id": "still-running"}
+
+        def start(call_id, name):
+            return {"type": "tool_call", "role": "coordinator", "tool_call_id": call_id, "name": name}
+
+        def update(call_id, status, *, role="coordinator"):
+            # ACP updates can omit the name.
+            return {"type": "tool_call_update", "role": role, "tool_call_id": call_id, "status": status}
+
+        stale = update("old", "completed")
+        other_done = update("c0", "completed")
+        done = [update(f"c{i}", status) for i, status in enumerate(
+            ("completed", "failed", "error", "cancelled", "canceled"), start=1
+        )]
+        first = done[0]
+        ignored = [update("c1", "in_progress"), update("c1", "completed", role="helper:scout"),
+                   update("plain", "completed")]
+        repeated = {**first, "output_preview": "repeated update"}
+
+        async def host_start(host):
+            active = [other]
+            host.status_snapshot = lambda: {"session_id": "s1", "busy": True, "active_helpers": list(active)}
+            await host.on_event(start("c0", "hansa_helper"))
+            await host.on_event(start("plain", "read_file"))
+            for event in done:
+                active.append({"role": "scout", "run_id": event["tool_call_id"]})
+                await host.on_event(start(event["tool_call_id"], "mcp_hansa_hansa_helper"))
+                if event == first:
+                    for ignored_event in ignored:
+                        await host.on_event(ignored_event)
+                active.pop()
+                await host.on_event(event)
+            active.clear()
+            await host.on_event(other_done)
+            await host.on_event(repeated)
+            await host.on_event(start("old", "hansa_helper"))
+            await host.on_event({"type": "turn_end"})
+            await host.on_event(stale)
+            return host.status_snapshot()
+
+        result, rec = self._launch(host_start=host_start, frames_after_init=[{"type": "quit"}])
+        self.assertEqual(result, 0, rec)
+        frames = rec["frames"]
+        for event in done:
+            with self.subTest(status=event["status"]):
+                following = frames[frames.index(event) + 1]
+                self.assertEqual(following["type"], "status")
+                self.assertEqual(following["snapshot"]["active_helpers"], [other])
+        following = frames[frames.index(other_done) + 1]
+        self.assertEqual(following["type"], "status")
+        self.assertEqual(following["snapshot"]["active_helpers"], [])
+        for event in [*ignored, repeated, stale]:
+            with self.subTest(event=event):
+                self.assertNotEqual(frames[frames.index(event) + 1]["type"], "status")
+
     def test_a02_a_blocking_slash_command_does_not_delay_cancel_or_quit(self) -> None:
         state: dict = {}
 

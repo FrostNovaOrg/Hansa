@@ -880,6 +880,21 @@ function checkHelperWidths(app, label) {
   }
 }
 
+// A foreground helper with a run ID clears on the coordinator's completion, before any status frame.
+{
+  const app = await launch();
+  app.reply("init", { snapshot: { busy: false } });
+  app.reply("turn_start", { origin: "principal", text: "Find the configuration loader" });
+  app.reply("tool_call", { role: "coordinator", tool_call_id: "c1", name: "hansa_helper", args: { role: "scout" } });
+  app.reply("tool_call", { role: "helper:scout", run_id: "fg1", name: "read_file" });
+  const activity = () => app.activity.children[0].message;
+  assert.match(activity(), /\[helper:scout\] step 1 · read_file/);
+  app.reply("tool_call_update", { role: "coordinator", tool_call_id: "c1", status: "completed" });
+  assert.doesNotMatch(activity(), /helper:scout|read_file/);
+  assert.match(activity(), /Esc 取消/);
+  checkHelperWidths(app, "single foreground helper finished");
+}
+
 // ── g10: concurrent runs show independent progress without interrupting coordinator Markdown ──
 {
   const app = await launch();
@@ -915,6 +930,8 @@ function checkHelperWidths(app, label) {
   app.reply("tool_call_update", { role: "coordinator", tool_call_id: "c1", status: "completed" });
   assert.equal(blocks[0].status, "completed");
   assert.equal(blocks[1].status, "in_progress");
+  assert.match(activity(), /\[helper:scout#1\] step 2 · batch_search/);
+  assert.match(activity(), /\[helper:scout#2\] step 1 · Read notes/);
   app.reply("status", { snapshot: { busy: true, active_helpers: [{ role: "scout", run_id: "second" }] } });
   assert.doesNotMatch(activity(), /batch_search/);
   assert.match(activity(), /\[helper:scout\] step 1 · Read notes/);
@@ -925,6 +942,8 @@ function checkHelperWidths(app, label) {
   }
   assert.match(activity(), /\[helper:scout#1\] step 1 · list_dir/);
   assert.match(activity(), /\[helper:scout#2\] step 1 · read_file/);
+  app.reply("tool_call_update", { role: "coordinator", tool_call_id: "c2", status: "canceled" });
+  assert.doesNotMatch(activity(), /helper:scout/);
   assert.equal(app.transcript.children.length, children.length);
 }
 
@@ -935,11 +954,17 @@ function checkHelperWidths(app, label) {
   app.reply("turn_start", { origin: "principal", text: "Check the test coverage in the background" });
   const background = { role: "scout", run_id: "bg1", background: true };
   const activity = () => app.activity.children[0].message;
-  app.reply("tool_call", { role: "coordinator", tool_call_id: "c1", name: "hansa_helper", args: { role: "scout" } });
+  app.reply("tool_call", { role: "coordinator", tool_call_id: "c1", name: "hansa_helper",
+    args: { role: "scout", background: true } });
   app.reply("helper_started", background);
   app.reply("tool_call", { ...background, role: "helper:scout", tool_call_id: "x", name: "batch_search" });
+  app.reply("tool_call", { role: "coordinator", tool_call_id: "c2", name: "hansa_helper", args: { role: "scout" } });
   app.reply("tool_call", { role: "helper:scout", run_id: "fg1", name: "read_file" });
   app.reply("tool_call_update", { role: "coordinator", tool_call_id: "c1", status: "completed" });
+  assert.match(activity(), /read_file/);
+  app.reply("tool_call_update", { role: "coordinator", tool_call_id: "c2", status: "error" });
+  assert.doesNotMatch(activity(), /read_file/);
+  assert.match(activity(), /\[helper:scout\] step 1 · batch_search/);
   app.reply("turn_end", {});
   assert.match(activity(), /后台助手运行中.*\[helper:scout\] step 1 · batch_search/);
   assert.doesNotMatch(activity(), /Esc 取消|read_file/);

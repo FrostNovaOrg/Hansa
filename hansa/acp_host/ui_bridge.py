@@ -502,6 +502,7 @@ async def _run_pi_tui_async(
     queue_ready = asyncio.Event()
     next_prompt_id = 1
     active_turn: asyncio.Event | None = None  # one per turn, set when it can receive cancellation
+    helper_tool_call_ids: set[str] = set()
     host: AntigravityCoordinatorHost | None = None
     start_error = ""
     slash_lock = asyncio.Lock()
@@ -813,9 +814,21 @@ async def _run_pi_tui_async(
             return
         if etype == "turn_end":
             active_turn = None
+            helper_tool_call_ids.clear()
             queue_ready.set()  # a queued prompt may have been waiting behind an inbox turn
+        helper_finished = False
+        if ev.get("role") == "coordinator" and (call_id := str(ev.get("tool_call_id") or "")):
+            if etype == "tool_call" and "hansa_helper" in str(ev.get("name") or "").lower():
+                helper_tool_call_ids.add(call_id)
+            elif (
+                etype == "tool_call_update"
+                and call_id in helper_tool_call_ids
+                and ev.get("status") in ("completed", "failed", "error", "cancelled", "canceled")
+            ):
+                helper_tool_call_ids.discard(call_id)
+                helper_finished = True
         await bridge.send(ev)
-        if etype in (
+        if helper_finished or etype in (
             "turn_end",
             "helper_started",
             "helper_done",
