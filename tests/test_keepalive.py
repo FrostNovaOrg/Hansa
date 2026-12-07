@@ -96,11 +96,14 @@ class KeepaliveTimerTest(unittest.TestCase):
             # Advancing the clock past the interval and re-checking fires exactly one more ping.
             now[0] += mgr.interval_sec + 1.0
             mgr.reschedule()
-            self.assertTrue(timer.cancelled() or timer.cancelling())
+            # The timer catches CancelledError and exits. Wait for it without cancelling it ourselves.
+            done, _ = await asyncio.wait({timer}, timeout=WAIT_LIMIT_SEC)
+            self.assertIn(timer, done)
             await wait_for(lambda: mgr.pings_sent == 2)
             await settle()
             self.assertEqual((ping.calls, ping.cancelled), (2, 0))
             self.assertIsNotNone(mgr._timer_task)
+            self.assertIsNot(mgr._timer_task, timer)
             await mgr.aclose()
 
         asyncio.run(run())

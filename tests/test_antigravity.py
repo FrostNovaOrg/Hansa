@@ -57,7 +57,9 @@ from tests import test_hansa
 from tests.test_project_memory import VendoredMemoryTest
 
 assert importlib.util.find_spec('acp') is None
-assert not {'tests.test_acp_host', 'tests.test_helper_broker', 'tests.test_antigravity_e2e'} & sys.modules.keys()
+acp_suites = {'tests.test_acp_host', 'tests.test_helper_broker', 'tests.test_antigravity_e2e',
+              'tests.test_coord_antigravity_acp'}
+assert not acp_suites & sys.modules.keys()
 loader = unittest.TestLoader()
 memory = [test.id() for suite in loader.loadTestsFromModule(test_hansa) for test in suite
           if type(test) is VendoredMemoryTest]

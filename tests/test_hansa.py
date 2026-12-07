@@ -15372,7 +15372,10 @@ class OnlyUnsandboxedTest(unittest.TestCase):
 class WorkflowTest(unittest.TestCase):
     """The CI contract, alongside the suite's selection and runner tests; no YAML dependency needed."""
 
-    ACP_SUITES = ("tests.test_acp_host", "tests.test_helper_broker", "tests.test_antigravity_e2e")
+    ACP_SUITES = (
+        "tests.test_acp_host", "tests.test_helper_broker", "tests.test_antigravity_e2e",
+        "tests.test_coord_antigravity_acp",
+    )
 
     def setUp(self):
         self.workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/tests.yml").read_text()
@@ -16794,6 +16797,10 @@ class PageLanguageTest(unittest.TestCase):
                         self.assertTrue(control["disabled"] or control["readOnly"], (group["key"], control))
                     self.assertTrue(all(group["folds"]), group["key"])
                 self.assertTrue({"input", "select", "textarea", "checkbox", "button"}.issubset(kinds))
+                self.assertTrue(page["cliCopies"])
+                for control in page["cliCopies"]:
+                    self.assertFalse(control["disabled"], control)
+                self.assertTrue(page["inputSaveDisabled"])
                 self.assertEqual(page["copyable"]["value"], "copyable-model")
                 self.assertTrue(page["copyable"]["readOnly"])
                 self.assertFalse(page["copyable"]["disabled"])
@@ -16834,6 +16841,7 @@ class PageLanguageTest(unittest.TestCase):
             for outside, switch in ((False, False), (False, True), (True, True)):
                 with self.subTest(lang=lang, outside=outside, switch=switch):
                     page = self.outside_settings_page(lang, outside, switch)
+                    self.assertTrue(page["inputSaveDisabled"])
                     for group in page["groups"]:
                         self.assertFalse(group["firstIsNotice"])
                         self.assertEqual(group["notices"], [])
@@ -19166,11 +19174,19 @@ from tests.test_server import ServerTest  # noqa: E402 - the server, status, wai
 from tests.test_page import PageTest  # noqa: E402 - the page, split out of DeskTest
 from tests.test_page import ForwardedDeskRequestTest  # noqa: E402 - forwarding requests between desk pages
 from tests.test_page import PageChineseWordsTest  # noqa: E402 - the page's Chinese words, read from the file
-from tests.test_antigravity_page import AntigravityPageTest  # noqa: E402 - kind antigravity on the page and in messages
+from tests.test_antigravity_page import AntigravityPageTest, PiTuiResumeTest  # noqa: E402 - Antigravity page and terminal
 from tests.test_price_catalog import CatalogTest, PriceCatalogPageTest  # noqa: E402 - manual price lookup and drafts
-from tests.test_project_memory import VendoredMemoryTest  # noqa: E402 - vendored project-memory with readonly/untrusted guards
-from tests.test_coord_antigravity import CoordAntigravityTest  # noqa: E402 - Antigravity ACP coordinator desk prep and policy
-from tests.test_auto_approve import AutoApproveDeterministicTest, Tier0PolicyPhase2Test  # noqa: E402 - deterministic auto-approval tests
+from tests.test_project_memory import DeskCaseMemoryIsolationTest, VendoredMemoryTest  # noqa: E402 - project memory
+from tests.test_coord_antigravity import CoordAntigravityTest  # noqa: E402 - Antigravity coordinator settings
+from tests.test_auto_approve import (  # noqa: E402 - auto-review policy, classifier and terminal notices
+    ApprovalPolicyFifthRoundTest, ApprovalPolicyFollowUpTest, ApprovalPolicyFourthRoundTest, ApprovalPolicySixthRoundTest,
+    ApprovalPolicyThirdRoundTest, ApprovalPolicyUpgradeTest, ApprovalTuiTest, AutoApproveDeterministicTest,
+    Batch3HardeningTest, ClassifierBackendResetTest, Tier0PolicyPhase2Test, UntrustedReleaseBoundaryTest,
+)
+from tests.test_keepalive import KeepaliveCompactionTest, KeepaliveTimerTest, LifecycleTimerTest  # noqa: E402 - session timers
+from tests.test_web_ux import (  # noqa: E402 - web page interactions and styles
+    AnswerFromPageTest, PageCssTest, PageUxTest, SettingsServeCodeTest, TodoCloseRouteTest,
+)
 from tests.test_notify import NotifyTest  # noqa: E402 - the coordinator's session, notifying and posts, split out of DeskTest
 from tests.bench.test_1 import BenchChannelTest  # noqa: E402 - local bench queue, no VM
 from tests.bench.test_2 import BenchSnapshotTest  # noqa: E402 - local admission snapshots, no VM

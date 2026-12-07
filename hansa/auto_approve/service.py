@@ -56,6 +56,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ..acp_host.asyncio_compat import LoopLock
 from ..acp_host.session_driver import TranscriptBuffer
 from .audit import AuditError, write_audit_record
 from .backends import ClassifierBackend, HTTPClassifierBackend
@@ -221,7 +222,7 @@ class AutoApprovalService:
         self._day_key: str = ""
         self._day_usd: float = 0.0
         self._mode_revision: int = 0
-        self._eval_lock = asyncio.Lock()
+        self._eval_lock = LoopLock()
 
     # ------------------------------------------------------------------ state helpers
 

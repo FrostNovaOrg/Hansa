@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import unittest
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -15,6 +16,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from hansa import notify  # noqa: E402
 from hansa.acp_host import hook_rpc, hook_shim, inbox_bridge, lifecycle, session_driver  # noqa: E402
+from hansa.acp_host.asyncio_compat import LoopEvent  # noqa: E402
 from hansa.desk import Desk, default_settings  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
 from tests.kit import setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
@@ -1743,7 +1745,7 @@ class _HostDriver:
         self.replies = list(replies or [])
         self.prompts: list = []
         self.cancels = 0
-        self.cancelled = asyncio.Event()
+        self.cancelled = LoopEvent()
 
     async def prompt(self, text, **kw):
         self.prompts.append((text, kw.get("origin")))
@@ -5161,24 +5163,35 @@ class UIBridgeHardeningTest(DeskCase):
             try:
                 await bridge.send({"type": "boot"})
 
+                @asynccontextmanager
                 async def connect(token):
                     reader, writer = await asyncio.open_unix_connection(str(sock))
-                    writer.write((json.dumps({"type": "auth", "token": token}) + "\n").encode())
-                    writer.write(b'{"type": "prompt", "text": "x"}\n')
-                    await writer.drain()
-                    return reader, writer
+                    try:
+                        writer.write((json.dumps({"type": "auth", "token": token}) + "\n").encode())
+                        writer.write(b'{"type": "prompt", "text": "x"}\n')
+                        await writer.drain()
+                        yield reader
+                    finally:
+                        writer.close()
+                        with suppress(ConnectionResetError):
+                            await asyncio.wait_for(writer.wait_closed(), timeout=5)
 
-                r, w = await connect("wrong")
-                self.assertEqual(await asyncio.wait_for(r.read(), timeout=5), b"")  # closed, nothing sent
-                w.close()
-                r1, w1 = await connect(self.TOKEN)
-                self.assertEqual(json.loads(await asyncio.wait_for(r1.readline(), timeout=5)), {"type": "boot"})
-                r2, w2 = await connect(self.TOKEN)
-                self.assertEqual(await asyncio.wait_for(r2.read(), timeout=5), b"")
-                w2.close()
-                await bridge.send({"type": "status"})
-                self.assertEqual(json.loads(await asyncio.wait_for(r1.readline(), timeout=5)), {"type": "status"})
-                w1.close()
+                async def assert_refused(reader):
+                    try:
+                        data = await asyncio.wait_for(reader.read(), timeout=5)
+                    except ConnectionResetError:
+                        # Linux can reset the socket when the server closes it with an unread prompt.
+                        data = b""
+                    self.assertEqual(data, b"")
+
+                async with connect("wrong") as rejected:
+                    await assert_refused(rejected)
+                async with connect(self.TOKEN) as active:
+                    self.assertEqual(json.loads(await asyncio.wait_for(active.readline(), timeout=5)), {"type": "boot"})
+                    async with connect(self.TOKEN) as rejected:
+                        await assert_refused(rejected)
+                    await bridge.send({"type": "status"})
+                    self.assertEqual(json.loads(await asyncio.wait_for(active.readline(), timeout=5)), {"type": "status"})
                 self.assertEqual(received, [{"type": "prompt", "text": "x"}])
             finally:
                 await bridge.close()

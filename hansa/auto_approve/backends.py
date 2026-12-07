@@ -28,6 +28,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..acp_host.asyncio_compat import LoopLock
 from ..acp_host.session_driver import ACPProcessDriver
 from .classifier import ReviewStage, build_stage_prompt
 from .evidence import redact_evidence_json
@@ -79,7 +80,7 @@ class AgyACPClassifierBackend:
         self._drivers: dict[ReviewStage, ACPProcessDriver] = {}
         self._call_counts: dict[ReviewStage, int] = {"fast": 0, "full": 0}  # reviews on the current process
         self._session_counts: dict[ReviewStage, int] = {"fast": 0, "full": 0}  # reviews on the current session
-        self._locks: dict[ReviewStage, asyncio.Lock] = {"fast": asyncio.Lock(), "full": asyncio.Lock()}
+        self._locks: dict[ReviewStage, LoopLock] = {"fast": LoopLock(), "full": LoopLock()}
 
     def _stage_spec(self, stage: ReviewStage) -> tuple[str, str]:
         if stage == "fast":

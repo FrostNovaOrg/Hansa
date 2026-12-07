@@ -6742,12 +6742,14 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
     const button = (root, key) => descendants(root, "button").find(el => el.textContent === run("T." + key));
     const describe = el => ({tag:el.tag, type:el.type, text:el.textContent, value:el.value,
       disabled:disabled(el), readOnly:!!el.readOnly});
-    const groups = [];
+    const groups = [], cliCopies = [], inputSave = ids["#save-antigravity-input"];
     for (const [key] of run("SETTINGS_GROUPS")) {
       await run(`settingsNavButtons.${key}`).click();
       const panel = run(`settingsPanels.${key}`);
-      const edits = controls(panel).filter(el => !el.closest(".runtime-toolbar") &&
-        !(el.tag === "button" && (el.closest(".password-control") || el.textContent === run("T.saveKey"))));
+      const edits = controls(panel).filter(el => !el.closest(".runtime-toolbar, .cli-chip") &&
+        !(el.tag === "button" && (el.closest(".password-control") || el.textContent === run("T.saveKey") ||
+          el === inputSave)));
+      cliCopies.push(...descendants(panel, "button").filter(el => el.closest(".cli-chip")).map(describe));
       const folds = descendants(panel, "details");
       for (const fold of folds) if (!fold.open) await descendants(fold, "summary")[0].click();
       const saves = descendants(tab, "button").filter(el => [run("T.save"), run("T.saveKey")].includes(el.textContent));
@@ -6764,6 +6766,7 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
     const pasteKeptReadOnly = beforePaste === run("JSON.stringify(PUSH_DRAFTS)");
     const model = descendants(run("settingsPanels.providers"), "input").find(el => el.value === "copyable-model");
     const copyable = describe(model), dirty = run("settingsDirty()");
+    const inputSaveDisabled = disabled(inputSave);
     const dispatchBefore = controls(run("dispatchPanel")).map(describe);
     const history = ids["#settings-history"];
     await descendants(history, "summary")[0].click();
@@ -6789,8 +6792,9 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
       model.value = "changed-model"; model.on.input({target:model});
       await run("settingsSaveButton").click();
     }
-    console.log(JSON.stringify({groups, copyable, dirty, pasteKeptReadOnly, historyOpen:history.open, historyControls,
-      revealEnabled, revealed, dispatchBefore, openControls, posts:apiPosts, posted})); return;
+    console.log(JSON.stringify({groups, cliCopies, inputSaveDisabled, copyable, dirty, pasteKeptReadOnly,
+      historyOpen:history.open, historyControls, revealEnabled, revealed, dispatchBefore, openControls,
+      posts:apiPosts, posted})); return;
   }
   if (ask === "outside-settings") {
     const run = code => vm.runInContext(code, ctx), tab = ids["#tab-settings"];
