@@ -138,6 +138,34 @@ def resolve_helper_spec(
 
 
 STANDBY_RUN_ID = "standby"  # the role and run id a warm standby process is started with
+_INT_TEXT_RE = re.compile(r"[+-]?[0-9]+")
+
+
+def parse_max_turns(value: Any) -> tuple[int | None, str]:
+    """(max_turns, error) for a helper call's max_turns: None, an int (never a bool) or an exact base-10 integer
+    string, in 1..200. Fractional numbers ("1.5", 200.5), floats, bools and anything else are refused, not rounded."""
+    if value is None:
+        return None, ""
+    error = f"Invalid max_turns {value!r}; it must be an integer between 1 and 200."
+    if isinstance(value, bool):
+        return None, error
+    if isinstance(value, int):
+        turns = value
+    elif isinstance(value, str) and _INT_TEXT_RE.fullmatch(value.strip()):
+        turns = int(value.strip(), 10)
+    else:
+        return None, error
+    if not 1 <= turns <= 200:
+        return None, error
+    return turns, ""
+
+
+def _calls_so_far(drv: Any) -> int:
+    """Tool calls the helper's current turn had started (0 without a driver), for a failed run's report."""
+    try:
+        return max(0, int(getattr(drv, "_tool_calls_this_turn", 0) or 0)) if drv is not None else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 class HelperDeadlineExceeded(Exception):
@@ -350,6 +378,8 @@ class HelperBroker:
             self.schedule_warm_up()
 
     def _validate_cwd(self, requested_cwd: str | None) -> Path:
+        if requested_cwd is not None and not isinstance(requested_cwd, str):
+            raise ValueError(f"Invalid helper cwd {requested_cwd!r}; it must be a folder path (a string).")
         if not requested_cwd:
             return self.desk.root
         cand = Path(requested_cwd).expanduser()
@@ -415,8 +445,9 @@ class HelperBroker:
     ) -> dict[str, Any]:
         """Check a helper call and resolve its spec without starting anything.
 
-        {"ok": False, "error": ...} for an unknown role, an empty prompt or a cwd outside the desk and lane repos;
-        else {"ok": True, "role", "cwd", "model", "thought_level", "max_turns", "system_prompt_append"}."""
+        {"ok": False, "error": ...} for an unknown role, an empty prompt, an invalid max_turns (parse_max_turns), or a
+        cwd that is no string or lies outside the desk and lane repos; else {"ok": True, "role", "cwd", "model",
+        "thought_level", "max_turns", "system_prompt_append"}."""
         norm_role = (role or "").strip().lower()
         if norm_role not in HELPER_ROLES:
             return {
@@ -425,6 +456,9 @@ class HelperBroker:
             }
         if not (prompt or "").strip():
             return {"ok": False, "error": "Helper prompt must not be empty."}
+        max_turns, turns_error = parse_max_turns(max_turns)
+        if turns_error:
+            return {"ok": False, "error": turns_error}
 
         try:
             run_cwd = self._validate_cwd(cwd)
@@ -601,6 +635,7 @@ class HelperBroker:
                 "run_id": run_id,
                 "role": norm_role,
                 "timed_out": True,
+                "tool_calls": _calls_so_far(drv),
                 "error": f"Helper {norm_role} exceeded its wall-clock limit ({max_wall:.1f}s) and was stopped.",
             }
         except ACPStallTimeoutError as exc:
@@ -609,6 +644,7 @@ class HelperBroker:
                 "run_id": run_id,
                 "role": norm_role,
                 "stalled": True,
+                "tool_calls": _calls_so_far(drv),
                 "error": str(exc),
             }
         except Exception as exc:  # noqa: BLE001
@@ -616,6 +652,7 @@ class HelperBroker:
                 "ok": False,
                 "run_id": run_id,
                 "role": norm_role,
+                "tool_calls": _calls_so_far(drv),
                 "error": f"Helper {norm_role} failed ({type(exc).__name__}): {exc}",
             }
         finally:

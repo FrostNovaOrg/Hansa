@@ -54,7 +54,7 @@ from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json,
 from ..project_memory import build_pre_compact_prompt, mark_pre_compact_flushed, set_turn_origin
 from . import hook_shim
 from .handoff import build_session_handoff
-from .helper_broker import MAX_BACKGROUND_HELPERS, HelperBroker
+from .helper_broker import MAX_BACKGROUND_HELPERS, HelperBroker, parse_max_turns
 from .hook_rpc import HookRPCServer, ensure_private_socket_dir
 from .inbox_bridge import MAX_BATCH_BYTES, InboxBridge, InboxMessage, _clip_utf8, envelope
 from .keepalive import CacheKeepaliveManager
@@ -87,21 +87,6 @@ class BackgroundHelperResult:
 
 def _wants_background(value: Any) -> bool:
     return value is True or (isinstance(value, str) and value.strip().lower() == "true")
-
-
-def _background_max_turns(value: Any) -> tuple[int | None, str]:
-    """(max_turns, error) for a background call: checked before it is launched, never failing later."""
-    if value is None:
-        return None, ""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return None, f"Invalid max_turns {value!r}; it must be an integer between 1 and 200."
-    try:
-        turns = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None, f"Invalid max_turns {value!r}; it must be an integer between 1 and 200."
-    if not 1 <= turns <= 200:
-        return None, f"Invalid max_turns {value!r}; it must be an integer between 1 and 200."
-    return turns, ""
 
 
 def _format_background_helper_result(res: dict[str, Any], role: str, run_id: str, duration_ms: int) -> str:
@@ -1081,13 +1066,17 @@ class AntigravityCoordinatorHost:
         parent_reqs = list(self.driver.transcript.principal_requests) if self.driver else []
         if _wants_background(args.get("background")):
             return await self._launch_background_helper(args, parent_reqs)
+        # the same strict checks as a background call (prepare_call checks again): never rounded or clamped
+        max_turns, error = parse_max_turns(args.get("max_turns"))
+        if error:
+            return {"ok": False, "error": error}
         return await self.helper_broker.run_helper(
             role=str(args.get("role") or ""),
             prompt=str(args.get("prompt") or ""),
             cwd=args.get("cwd"),
             model=str(args.get("model") or ""),
             thought_level=str(args.get("thought_level") or ""),
-            max_turns=int(args["max_turns"]) if args.get("max_turns") is not None else None,
+            max_turns=max_turns,
             parent_requests=parent_reqs,
         )
 
@@ -1102,7 +1091,7 @@ class AntigravityCoordinatorHost:
         launch_session_id = drv.session_id if drv is not None else ""
         if self._closed or not launch_session_id:
             return {"ok": False, "error": "Background helpers need a running coordinator session."}
-        max_turns, error = _background_max_turns(args.get("max_turns"))
+        max_turns, error = parse_max_turns(args.get("max_turns"))
         if error:
             return {"ok": False, "error": error}
         if len(self._bg_helper_meta) >= MAX_BACKGROUND_HELPERS:
@@ -1163,22 +1152,38 @@ class AntigravityCoordinatorHost:
         launch_session_id: str,
         launch_origin: str,
     ) -> None:
-        """One background helper run: helper_done, then its summary queued for the launching session."""
-        started = time.time()
+        """One background helper run: helper_done, then its summary queued for the launching session.
+
+        The task stays in _bg_helper_tasks until helper_done is out and the result queued, so close() cancels and
+        awaits it at any point; nothing is queued once the host is closed."""
         try:
-            try:
-                assert self.helper_broker is not None
-                res = await self.helper_broker.run_helper(
-                    **call, parent_requests=parent_reqs, run_id=run_id, background=True, launch_origin=launch_origin
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - reported as a failed run, never lost
-                res = {"ok": False, "run_id": run_id, "role": role,
-                       "error": f"Helper {role} failed ({type(exc).__name__}): {exc}"}
+            await self._finish_background_helper(run_id, role, call, parent_reqs, launch_session_id, launch_origin)
         finally:
             self._bg_helper_tasks.pop(run_id, None)
             self._bg_helper_meta.pop(run_id, None)
+
+    async def _finish_background_helper(
+        self,
+        run_id: str,
+        role: str,
+        call: dict[str, Any],
+        parent_reqs: list[str],
+        launch_session_id: str,
+        launch_origin: str,
+    ) -> None:
+        started = time.time()
+        try:
+            assert self.helper_broker is not None
+            res = await self.helper_broker.run_helper(
+                **call, parent_requests=parent_reqs, run_id=run_id, background=True, launch_origin=launch_origin
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported as a failed run, never lost
+            res = {"ok": False, "run_id": run_id, "role": role,
+                   "error": f"Helper {role} failed ({type(exc).__name__}): {exc}"}
+        # no longer running (status and the cap), though the task stays tracked until it has reported
+        self._bg_helper_meta.pop(run_id, None)
         if self._closed:
             return
         if not isinstance(res, dict):
@@ -1196,6 +1201,8 @@ class AntigravityCoordinatorHost:
             await self._emit(done)
         except Exception:  # noqa: BLE001 - an observer failure never loses the result
             pass
+        if self._closed:  # closed while helper_done was going out: nothing is queued after close()
+            return
         self._bg_helper_results.append(BackgroundHelperResult(
             run_id=run_id, role=role, launch_session_id=launch_session_id,
             text=_format_background_helper_result(res, role, run_id, duration_ms),

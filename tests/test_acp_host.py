@@ -6351,6 +6351,9 @@ class _GatedHelperDriver:
         self.prompt_kw: dict = {}
         self.closed = False
         self.role = ""
+        self.fail: BaseException | None = None  # raised from prompt once its calls are counted
+        self.calls_before_fail = 0
+        self._tool_calls_this_turn = 0
 
     async def new_session(self, **_kw):
         self.session_id = self._sid
@@ -6361,6 +6364,9 @@ class _GatedHelperDriver:
         if self.hang:
             await asyncio.Event().wait()
         await self.gate.wait()
+        if self.fail is not None:
+            self._tool_calls_this_turn = self.calls_before_fail
+            raise self.fail
         return {"text": self.output, "usage": {}, "tool_calls_count": 2, "model": "gemini-4-neon"}
 
     async def close(self, **_kw):
@@ -6396,10 +6402,13 @@ class BackgroundHelperTest(DeskCase):
         self.helpers: list[_GatedHelperDriver] = []
         self._next_output: list[str] = []
         self.hang_next = False
+        self.fail_next: BaseException | None = None
 
         async def spawn(role, run_id, cwd):
             out = self._next_output.pop(0) if self._next_output else f"report {len(self.helpers) + 1}"
             drv = _GatedHelperDriver(f"hlp-{len(self.helpers) + 1}", output=out, hang=self.hang_next)
+            if self.fail_next is not None:
+                drv.fail, drv.calls_before_fail = self.fail_next, 3
             self.helpers.append(drv)
             return drv
 
@@ -6521,7 +6530,7 @@ class BackgroundHelperTest(DeskCase):
     def test_omitted_background_keeps_the_synchronous_call(self) -> None:
         async def run() -> None:
             self._next_output = ["sync report"]
-            task = asyncio.ensure_future(self._call(role="reviewer", prompt="review the diff", background=False))
+            task = asyncio.ensure_future(self._call(role="reviewer", prompt="review the diff"))  # no background key
             await self._until(lambda: self.helpers and self.helpers[0].prompting.is_set())
             self.assertFalse(task.done())  # the call waits for the helper
             ctx = self.broker.lookup_session("hlp-1")
@@ -6601,18 +6610,17 @@ class BackgroundHelperTest(DeskCase):
     def test_a_transient_delivery_failure_requeues_the_result_at_the_front(self) -> None:
         async def run() -> None:
             self.driver.replies = [RuntimeError("503 overloaded")]
-            res = await self._call(role="scout", prompt="look", background=True)
-            await self._until(lambda: self.helpers and self.helpers[0].prompting.is_set())
+            # two finished helpers queued: the first one's failed delivery goes back before the second
+            self.host._bg_helper_results.append(self._result("coord-1", "r-first"))
+            self.host._bg_helper_results.append(self._result("coord-1", "r-second"))
             loop_task = asyncio.create_task(self.host._inbox_delivery_loop())
             try:
-                self.helpers[0].gate.set()
-                await asyncio.wait_for(self._wait_for(
-                    lambda e: e.get("type") == "turn_end" and e.get("origin") == "hansa_untrusted"
-                    and e.get("result")), 5)
-                attempts = [p for p in self.driver.prompts if res["run_id"] in p[0]]
-                self.assertEqual(len(attempts), 2)
-                self.assertEqual(attempts[0], attempts[1])
-                self.assertEqual(list(self.host._bg_helper_results), [])
+                self.host._inbox_retry_event.set()
+                await self._until(lambda: len(self.driver.prompts) == 3 and not self.host._bg_helper_results)
+                order = ["r-first" if "r-first" in p[0] else "r-second" for p in self.driver.prompts]
+                self.assertEqual(order, ["r-first", "r-first", "r-second"])
+                self.assertEqual(self.driver.prompts[0], self.driver.prompts[1])
+                self.assertEqual({p[1] for p in self.driver.prompts}, {"hansa_untrusted"})
             finally:
                 loop_task.cancel()
                 await asyncio.gather(loop_task, return_exceptions=True)
@@ -6623,14 +6631,26 @@ class BackgroundHelperTest(DeskCase):
         from unittest import mock
 
         async def run() -> None:
-            # (1) a result queued for coord-1, then /resume to coord-2: the switch drops it
+            # (1) a result queued for coord-1, then the public /resume (switch_session) to coord-2: dropped
             await self._call(role="scout", prompt="a", background=True)
             await self._until(lambda: len(self.helpers) == 1 and self.helpers[0].prompting.is_set())
             self.helpers[0].gate.set()
             await self._until(lambda: self.host._bg_helper_results)
-            self.driver.session_id = "coord-2"
-            self.host._after_session_change(context_used=0)
+            self.driver.close_session = mock.AsyncMock()
+
+            async def resume(sid, **_kw):
+                self.driver.session_id = sid
+                return {"replayed_messages": []}
+
+            self.host._resolve_switch_target = mock.AsyncMock(return_value=("coord-2", "", []))
+            self.host._flush_memory_if_warranted = mock.AsyncMock(return_value=False)
+            self.host._resume_driver_session = mock.AsyncMock(side_effect=resume)
+            self.host.list_resumable_sessions = mock.AsyncMock(return_value=[])
+            switched = await self.host.switch_session("coord-2")
+            self.assertTrue(switched["ok"], switched)
+            self.assertEqual(self.driver.session_id, "coord-2")
             self.assertEqual(list(self.host._bg_helper_results), [])
+            self.assertEqual(self.driver.prompts, [])
 
             # (2) a helper launched in coord-2 finishing after /clear opened coord-3: dropped at delivery, with a note
             await self._call(role="scout", prompt="b", background=True)
@@ -6672,7 +6692,7 @@ class BackgroundHelperTest(DeskCase):
         from hansa.acp_host.runtime import BackgroundHelperResult
 
         return BackgroundHelperResult(run_id=run_id, role="scout", launch_session_id=session_id,
-                                      text="[hansa] Background helper scout finished")
+                                      text=f"[hansa] Background helper scout finished (run_id={run_id})")
 
     def test_a_background_run_keeps_its_launch_origin_for_tool_calls(self) -> None:
         from hansa.acp_host.helper_broker import HelperSessionContext
@@ -6741,10 +6761,93 @@ class BackgroundHelperTest(DeskCase):
             done = await asyncio.wait_for(self._wait_for(lambda e: e.get("type") == "helper_done"), 10)
             self.assertFalse(done["ok"])
             self.assertTrue(done.get("timed_out"))
-            await self._until(lambda: self.host._bg_helper_results)
-            item = self.host._bg_helper_results[0]
-            self.assertIn("timed out", item.text)
-            self.assertIn(res["run_id"], item.text)
+            loop_task = asyncio.create_task(self.host._inbox_delivery_loop())
+            try:
+                await asyncio.wait_for(self._wait_for(
+                    lambda e: e.get("type") == "turn_end" and e.get("origin") == "hansa_untrusted"
+                    and e.get("result")), 5)
+                text, origin = self.driver.prompts[-1]
+                self.assertEqual(origin, "hansa_untrusted")
+                self.assertTrue(text.startswith("[hansa]"))
+                self.assertIn("timed out", text)
+                self.assertIn(res["run_id"], text)
+                self.assertEqual(list(self.host._bg_helper_results), [])
+            finally:
+                loop_task.cancel()
+                await asyncio.gather(loop_task, return_exceptions=True)
+
+        asyncio.run(run())
+
+    def test_fractional_max_turns_and_a_non_string_cwd_are_refused_at_once(self) -> None:
+        async def run() -> None:
+            bad = [({"max_turns": v}, "max_turns") for v in (1.5, 200.5, 2.0, "1.5", " ", [3])]
+            bad += [({"cwd": v}, "cwd") for v in (False, 123, ["/tmp"])]
+            for background in (True, False):
+                for extra, word in bad:
+                    with self.subTest(background=background, extra=extra):
+                        args = {"role": "scout", "prompt": "x", **extra}
+                        if background:
+                            args["background"] = True
+                        res = await asyncio.wait_for(self._call(**args), 5)
+                        self.assertFalse(res["ok"])
+                        self.assertIn(word, res["error"])
+            self.broker._spawn_driver.assert_not_called()
+            self.assertEqual(self._types("helper_started"), [])
+            self.assertEqual(self.host._bg_helper_tasks, {})
+            # exact integers (and exact base-10 integer text) in 1..200 still pass the check
+            from hansa.acp_host.helper_broker import parse_max_turns
+
+            self.assertEqual([parse_max_turns(v) for v in (None, 1, 200, "7")],
+                             [(None, ""), (1, ""), (200, ""), (7, "")])
+
+        asyncio.run(run())
+
+    def test_a_stalled_helper_reports_the_tool_calls_it_had_made(self) -> None:
+        async def run() -> None:
+            self.fail_next = session_driver.ACPStallTimeoutError(
+                "stalled", elapsed_sec=150.0, tool_calls_started=3, context_used=0)
+            await self._call(role="scout", prompt="dig", background=True)
+            await self._until(lambda: self.helpers and self.helpers[0].prompting.is_set())
+            self.helpers[0].gate.set()
+            done = await asyncio.wait_for(self._wait_for(lambda e: e.get("type") == "helper_done"), 5)
+            self.assertFalse(done["ok"])
+            self.assertTrue(done.get("stalled"))
+            self.assertEqual(done["tool_calls"], 3)
+            # a failing synchronous run reports its count too
+            self.fail_next = RuntimeError("agent crashed")
+            task = asyncio.ensure_future(self._call(role="scout", prompt="dig again"))
+            await self._until(lambda: len(self.helpers) == 2 and self.helpers[1].prompting.is_set())
+            self.helpers[1].gate.set()
+            res = await asyncio.wait_for(task, 5)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["tool_calls"], 3)
+
+        asyncio.run(run())
+
+    def test_close_while_helper_done_is_going_out_awaits_the_task_and_queues_nothing(self) -> None:
+        async def run() -> None:
+            in_observer = asyncio.Event()
+            release = asyncio.Event()
+
+            async def slow_observer(event):
+                self._on_event(event)
+                if event.get("type") == "helper_done":
+                    in_observer.set()
+                    await release.wait()
+
+            self.host._on_event = slow_observer
+            await self._call(role="scout", prompt="quick", background=True)
+            await self._until(lambda: self.helpers and self.helpers[0].prompting.is_set())
+            task = next(iter(self.host._bg_helper_tasks.values()))
+            self.helpers[0].gate.set()
+            await asyncio.wait_for(in_observer.wait(), 5)
+            self.assertIn(task, self.host._bg_helper_tasks.values())  # still tracked while reporting
+            await asyncio.wait_for(self.host.close(), 10)
+            self.assertTrue(task.done())
+            self.assertEqual(self.host._bg_helper_tasks, {})
+            release.set()
+            await asyncio.sleep(0.05)
+            self.assertEqual(list(self.host._bg_helper_results), [])
 
         asyncio.run(run())
 
