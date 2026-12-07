@@ -130,6 +130,29 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(r["prices"]["free"]["in"], 0)
         self.assertEqual(r["not_found"], ["bool", "bad", "nan", "incomplete", "huge", "opus-4.6"])
 
+    def test_kindless_effort_names_try_exact_then_base(self):
+        catalog = {"google": {"models": {"neon": entry(1), "neon-high": entry(7)}}}
+        for kind in ({}, {"kind": ""}):
+            with self.subTest(kind=kind):
+                targets = [{**kind, "model": model} for model in
+                           ("neon-xhigh", "neon-high", "absent-low", "high", "-high", "?", "classifier")]
+                result = pc.lookup_prices(catalog, targets)
+                self.assertEqual(result["prices"], {"neon": {"in": 1, "out": 2}, "neon-high": {"in": 7, "out": 2}})
+                self.assertEqual(result["not_found"], ["absent-low", "high", "classifier"])
+        result = pc.lookup_prices(catalog, [{"kind": "antigravity", "model": "neon-high"},
+                                            {"kind": "codex", "model": "neon-xhigh"}])
+        self.assertEqual(result["prices"], {"neon": {"in": 1, "out": 2}})
+        self.assertEqual(result["not_found"], ["neon-xhigh"])
+
+    def test_effort_fallback_counts_each_base_once_and_keeps_first_price(self):
+        catalog = {"anthropic": {"models": {"neon": entry(1)}}, "google": {"models": {"neon": entry(5)}}}
+        for first, rate in (({"model": "neon", "kind": "antigravity"}, 5), ({"model": "neon-high"}, 1)):
+            with self.subTest(first=first), mock.patch.object(pc, "MAX_TARGETS", 2):
+                result = pc.lookup_prices(catalog, [first, {"model": "neon-xhigh"}, {"model": "neon"},
+                                                    {"model": "unknown-high"}, {"model": "past-limit"}])
+                self.assertEqual(result["prices"], {"neon": {"in": rate, "out": 2}})
+                self.assertEqual(result["not_found"], ["unknown-high"])
+
     def test_fallback_targets_cost_history_and_limit(self):
         desk = mock.Mock()
         desk.settings.return_value = {

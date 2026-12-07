@@ -30,6 +30,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import account, notify, release, session_value, up
+from .coord_antigravity import split_antigravity_model_spec
 from .desk import Desk, event_record, provider_entry, read_json, write_json
 from .run import HOLDING_VERDICTS
 
@@ -46,6 +47,10 @@ SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{7,63}")
 
 def price_for(model: str, prices: dict):
     pr = prices.get(model) or prices.get(re.sub(r"-\d{8}$", "", model))
+    if not pr:
+        base, effort = split_antigravity_model_spec(model)
+        if effort:
+            pr = prices.get(base) or prices.get(re.sub(r"-\d{8}$", "", base))
     if not pr:
         return None
     i = pr["in"]
@@ -118,7 +123,10 @@ def worker_rows(desk: Desk, since: float, s: dict | None = None, tasks: list | N
             when = run["when"]
             if when < since:
                 continue
+            provider = provider_entry(s, run["provider"]) or {}
             for i, (model, u) in enumerate(run["usage"].items()):
+                if provider.get("kind") == "antigravity":
+                    model = split_antigravity_model_spec(model)[0]
                 usd, source, _ = pricing(model, u, s["prices"])
                 rows.append({"day": _day(when), "seat": seat, "lane": m.get("lane", ""), "task": m["id"],
                              "provider": run["provider"], "model": model, "goal": m.get("goal", ""),
@@ -644,7 +652,7 @@ def antigravity_rows(desk: Desk, since: float) -> list:
                     ts = _ts(rec.get("created_at") or rec.get("timestamp"))
                     if not ts or ts < since:
                         continue
-                    model = _usage_label(rec.get("model"), session_model)
+                    model = split_antigravity_model_spec(_usage_label(rec.get("model"), session_model))[0]
                     think_tok = _safe_int(rec.get("thought_tokens") if rec.get("thought_tokens") is not None else rec.get("thinking_tokens"))
                     u = {
                         "in": _safe_int(rec.get("input_tokens")),
@@ -678,7 +686,7 @@ def antigravity_rows(desk: Desk, since: float) -> list:
                     continue
                 role = _usage_label(rec.get("role"), "helper")
                 seat = _usage_label(rec.get("seat"), f"helper:{role}")
-                model = _usage_label(rec.get("model"), "?")
+                model = split_antigravity_model_spec(_usage_label(rec.get("model"), "?"))[0]
                 provider = _usage_label(rec.get("provider"), configured_provider)
                 u = rec.get("usage") if isinstance(rec.get("usage"), dict) else {}
                 norm_u = {k: _safe_int(u.get(k)) for k in TOKEN_FIELDS}
@@ -706,7 +714,7 @@ def antigravity_rows(desk: Desk, since: float) -> list:
                 ts = _ts(rec.get("timestamp"))
                 if not ts or ts < since:
                     continue
-                model = _usage_label(rec.get("model"), "classifier")
+                model = split_antigravity_model_spec(_usage_label(rec.get("model"), "classifier"))[0]
                 stage = _usage_label(rec.get("stage"), "")
                 provider = _usage_label(rec.get("provider"), configured_provider)
                 row = per[(_day(ts), "classifier", model, provider, stage)]
