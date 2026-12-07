@@ -285,6 +285,9 @@
 ## `hansa/plugin.py`
 - `hansa/plugin.py`
 
+## `hansa/price_catalog.py`
+- `hansa/price_catalog.py`
+
 ## `hansa/project_files.py`
 - `hansa/project_files.py`
 
@@ -405,6 +408,7 @@
 - `tests/test_notify.py`
 - `tests/test_page.py`
 - `tests/test_pictures.py`
+- `tests/test_price_catalog.py`
 - `tests/test_project_memory.py`
 - `tests/test_providers.py`
 - `tests/test_push_services.py`

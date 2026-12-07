@@ -10,7 +10,7 @@ Saves use [desk](desk.md), `alert_push`, `rests` and [release](release.md). Aler
 
 ## Dependencies
 
-`web` loads `desk`, `run`, `views`, `alert`, `cost`, `goals`, `gaps`, `notes`, `history`, `pictures`, `release` and `disk`. It imports `hansa/run_providers.py::run_output_hidden` and `hansa/run_results.py::quiet_process_event` to hide command text in event replies after a safety stop. Handlers import `alert_push`, `alert_services` and `rests`. `cli` and `views` import `web` in functions. GET `/` rereads `hansa/ui.html`.
+`web` loads `desk`, `run`, `views`, `alert`, `cost`, `price_catalog`, `goals`, `gaps`, `notes`, `history`, `pictures`, `release` and `disk`. It imports `hansa/run_providers.py::run_output_hidden` and `hansa/run_results.py::quiet_process_event` to hide command text in event replies after a safety stop. Handlers import `alert_push`, `alert_services` and `rests`. `cli` and `views` import `web` in functions. GET `/` rereads `hansa/ui.html`.
 
 ## Where a change starts
 
@@ -25,6 +25,7 @@ Saves use [desk](desk.md), `alert_push`, `rests` and [release](release.md). Aler
 - Release answers in `hansa/ui.html::releaseBlock` and `hansa/release.py::answer`. Stop uses `hansa/ui.html::releaseStop` and `hansa/release.py::stop_release`.
 - Pause and resume in `hansa/ui.html::loadDispatch` and `hansa/desk.py::Desk.pause`
 - Settings fields and saves in `hansa/ui.html::renderSettings` and `hansa/web.py::_save_settings`. Refusals use `hansa/ui.html::settingsReplyProblems`.
+- The Prices button in `hansa/ui.html::fetchPrices` posts draft models to `/api/prices/fetch` and fills the editable table. Save applies the reviewed rates. See [catalog lookup](records.md).
 - Providers, models and keys in `hansa/ui.html::providerCard` and `hansa/desk.py::Desk.write_key`
 - Ping in `hansa/ui.html::checkButton`. Top-up confirmation in `hansa/ui.html::topUpProvider` and `hansa/web.py::_top_up_provider`.
 - Alert test and push addresses in `hansa/ui.html::alertSection` and `hansa/web.py::_push_test`

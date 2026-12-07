@@ -1129,6 +1129,9 @@ Object.assign(T, ZH ? {
   releasesIntro:"选择哪些发布要等你点头，哪些内容不许发布。", alertsGroup:"提醒",
   alertsIntro:"设置提醒命令，以及需要通知你的等待时长。", pricesGroup:"价目",
   pricesIntro:"设置 token 单价，用于成本页估算。金额单位为美元／百万 token。",
+  fetchPrices:"从 models.dev 拉取价格", overwritePrices:"覆盖已有价目", fetchingPrices:"正在拉取价格…",
+  priceFetchFailed:"未能拉取价格，请稍后重试。", priceTargetLimit:"每次最多可查询 200 个模型。",
+  priceFetchSummary:(filled, skipped, missing) => `已填入 ${filled} 项，已跳过 ${skipped} 项，未找到 ${missing} 项。请核对价目后保存设置。`,
   readOnly:"只读", learnMore:"查看完整说明", advanced:"其余各项（只读）", connection:"连接信息",
   keySeparate:"密钥单独保存，不随“保存设置”提交。", keyPending:"有密钥尚未保存，请在模型服务商中单独保存。", keySaved:"密钥已保存。", keyCleared:"密钥已清除。",
   nameRule:"只能用小写字母、数字和 '-'，最多 32 个字符，以字母或数字开头，且不能与已有的服务商重名。", invalidModel:"模型名称不能为空或重复。",
@@ -1234,6 +1237,9 @@ Object.assign(T, ZH ? {
   releasesIntro:"Choose which releases need approval and what content must stay local.", alertsGroup:"Alerts",
   alertsIntro:"Set the alert command and when a wait needs your attention.", pricesGroup:"Prices",
   pricesIntro:"Token rates for the Cost page. All rates are USD per million tokens.",
+  fetchPrices:"Fetch prices from models.dev", overwritePrices:"Overwrite existing", fetchingPrices:"Fetching prices…",
+  priceFetchFailed:"Could not fetch prices. Please try again.", priceTargetLimit:"A fetch can include up to 200 models.",
+  priceFetchSummary:(filled, skipped, missing) => `Filled ${filled} · Skipped ${skipped} · Not found ${missing}. Review the prices, then Save settings.`,
   readOnly:"Read only", learnMore:"Full explanation", advanced:"Other fields (read only)", connection:"Connection",
   keySeparate:"Keys are saved separately from Save settings.", keyPending:"Some keys are unsaved. Save them separately under Providers.", keySaved:"Key saved.", keyCleared:"Key cleared.",
   nameRule:"Use lowercase letters, digits and '-': at most 32 characters, starting with a letter or digit, and not the name of a provider already here.", invalidModel:"Enter a unique, non-empty model name.",
@@ -3146,6 +3152,7 @@ Object.assign(T, ZH ? {
 // Drafts live only in this page's memory. In particular, keys never enter browser storage or settings JSON.
 let settingsBaseline = null, settingsLoading = null, settingsSaving = false, settingsGroup = "providers", settingsEpoch = 0;
 let settingsMessage = "", settingsProblems = [], KEY_DRAFTS = {}, newProviderName = "", newPriceName = "";
+let priceFetchRequest = null, priceFetchStatus = "", overwritePrices = false;
 let settingsDefaults = {};
 // The payload's <kind>_suggestion of each adapter kind; the entries saved as one ("name\nkind"), which a suggestion
 // never fills; the entries switched to one on this page since the load, whose card shows a suggestion's refusal.
@@ -3312,7 +3319,7 @@ async function loadDispatch() {
 }
 function ensureSettings() {
   const dispatch = loadDispatch();
-  if (S && (settingsDirty() || settingsSaving || newProviderName || newPriceName || modelDraftPending())) return dispatch;
+  if (S && (settingsDirty() || settingsSaving || priceFetchRequest || newProviderName || newPriceName || modelDraftPending())) return dispatch;
   if (!settingsLoading) settingsLoading = loadSettings(undefined, false, !!S).catch(e => {
     // Never loaded: with nothing to show, an answer not from hansa serve still says so here and offers a reload.
     if (!S && e?.notFromServe) $("#tab-settings").replaceChildren(h("div", {class:"notice", role:"alert", "data-load-failed":""}, ...loadFailed(e)));
@@ -3393,6 +3400,7 @@ async function loadSettings(problems, keepKeys = false, background = false) {
 }
 async function saveSettings() {
   if (settingsSaving || !S || SETTINGS_LOCKED) return;
+  clearPriceFetch();
   const pendingNames = ["provider", "price"].filter(kind => (kind === "provider" ? newProviderName : newPriceName) !== "");
   nameProblemAt.clear();
   const nameProblems = [...pendingNames.map(settingsNameProblem),
@@ -3448,6 +3456,7 @@ async function saveSettings() {
 }
 async function discardSettings() {
   if (settingsSaving || (settingsDirty() && !window.confirm(T.discardConfirm))) return;
+  clearPriceFetch();
   settingsEpoch++;
   settingsPending = "reload"; settingsSaving = true; refreshSettingsState();
   try { await loadSettings(); }
@@ -4116,6 +4125,74 @@ function lockSettingsFields(panel) {
     else if (!control.closest(".password-control")) control.disabled = true;
   }
 }
+function priceTargets() {
+  const targets = new Map();
+  function add(model, name) {
+    if (!model || targets.has(model)) return;
+    const provider = name && S.providers[connectionCard(name)];
+    targets.set(model, {model, kind:provider?.kind || "", base_url:provider?.base_url || ""});
+  }
+  for (const [name, provider] of Object.entries(S.providers)) add(provider.model, name);
+  add(S.coordinator.model, S.coordinator.provider);
+  add(S.helpers_model, S.coordinator.provider);
+  for (const model of Object.keys(S.prices)) add(model);
+  return [...targets.values()];
+}
+function clearPriceFetch() {
+  priceFetchRequest = null;
+  priceFetchStatus = "";
+  overwritePrices = false;
+  updatePriceFetchControls();
+}
+function updatePriceFetchControls() {
+  const disabled = SETTINGS_LOCKED || !!priceFetchRequest;
+  $("#fetch-prices").disabled = disabled;
+  $("#overwrite-prices").disabled = disabled;
+  $("#overwrite-prices").checked = overwritePrices;
+  $("#price-fetch-status").textContent = priceFetchStatus;
+}
+async function fetchPrices() {
+  if (SETTINGS_LOCKED || settingsSaving || priceFetchRequest) return;
+  const targets = priceTargets();
+  if (targets.length > 200) {
+    priceFetchStatus = T.priceTargetLimit; updatePriceFetchControls(); return;
+  }
+  const request = Symbol(), before = new Map(Object.entries(S.prices).map(([m, p]) => [m, settingText(p)]));
+  priceFetchRequest = request;
+  settingsEpoch++; // A pending background reload must leave this draft in place.
+  priceFetchStatus = T.fetchingPrices;
+  updatePriceFetchControls();
+  try {
+    const reply = await api("/api/prices/fetch", {targets});
+    if (priceFetchRequest !== request) return;
+    if (SETTINGS_LOCKED) { priceFetchStatus = T.outsideLocked; return; }
+    if (!reply.ok) {
+      priceFetchStatus = outsideRefusal(reply) || T.priceFetchFailed;
+      return;
+    }
+    const filled = [];
+    let skipped = 0;
+    for (const [model, price] of Object.entries(reply.prices)) {
+      const existing = Object.hasOwn(S.prices, model) ? S.prices[model] : undefined;
+      const placeholder = existing?.in === 0 && existing.out === 0 &&
+        !["cache_read", "cache_write", "cache_write_1h"].some(key => Object.hasOwn(existing, key));
+      if (before.get(model) !== settingText(existing) || (existing && !placeholder && !overwritePrices)) skipped++;
+      else filled.push([model, price]);
+    }
+    if (filled.length) {
+      S.prices = {...S.prices, ...Object.fromEntries(filled)};
+      renderSettings();
+    }
+    priceFetchStatus = T.priceFetchSummary(filled.length, skipped, reply.not_found.length);
+  } catch (e) {
+    if (priceFetchRequest === request) priceFetchStatus = T.priceFetchFailed;
+  } finally {
+    if (priceFetchRequest === request) {
+      priceFetchRequest = null;
+      updatePriceFetchControls();
+    }
+  }
+}
 function renderSettings(problems = settingsProblems) {
   settingsProblems = (problems || []).map(pushProblem);
   exceptionRefreshers = []; fieldRecords = [];
@@ -4199,6 +4276,10 @@ function renderSettings(problems = settingsProblems) {
         }}, (S.release_mailbox_allow || []).join("\n")), T.mailboxHint, T.releaseMailboxAllow, true)))],
     alerts: alertSection(),
     prices: [section(T.prices, h("p", {class:"field-note"}, T.pricesNote),
+      h("div", {class:"row"}, h("button", {id:"fetch-prices", type:"button", onclick:fetchPrices}, T.fetchPrices),
+        h("label", {class:"tick"}, h("input", {id:"overwrite-prices", type:"checkbox",
+          onchange:e => { overwritePrices = e.target.checked; }}), T.overwritePrices)),
+      h("p", {id:"price-fetch-status", class:"field-note", role:"status", "aria-live":"polite"}),
       table([T.model, T.in, T.out, T.cacheRead, T.cacheWrite, T.cacheWrite1h, ""], Object.entries(S.prices).map(([m, p]) => [m,
         ...[["in", T.in], ["out", T.out], ["cache_read", T.cacheRead], ["cache_write", T.cacheWrite], ["cache_write_1h", T.cacheWrite1h]].map(([k, label]) => {
           const input = bind(p, k, "number"); input.setAttribute("aria-label", `${m} · ${label}`); return input;
@@ -4239,6 +4320,7 @@ function renderSettings(problems = settingsProblems) {
     settingsHistory()
   ]));
   showSettingsGroup(settingsGroup);
+  updatePriceFetchControls();
   refreshSettingsState();
 }
 
