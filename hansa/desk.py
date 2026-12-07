@@ -4677,6 +4677,31 @@ class Desk:
             write_json(self.asks_path, asks)
         self.event("ask_closed", id=n, by=by, coordinator=True, reason=reason)
 
+    ASK_ANSWER_MAX = 4000
+
+    def answer_ask_from_page(self, n: int, answer: str) -> dict:
+        """The principal's answer to an open to-do, given on the web page's To-dos tab; it closes the to-do.
+        ValueError (the page shows its words) for an empty or over-long answer, or a to-do missing or closed."""
+        if not isinstance(answer, str):
+            raise ValueError("answer must be text")
+        answer = self.redact(answer.strip())
+        if not answer:
+            raise ValueError("give an answer to close the to-do")
+        if len(answer) > self.ASK_ANSWER_MAX:
+            raise ValueError(f"the answer is longer than {self.ASK_ANSWER_MAX} characters")
+        with self.lock():
+            asks = self.asks()
+            a = next((a for a in asks if a.get("id") == n), None)
+            if not a:
+                raise ValueError(f"there is no to-do #{n} on this desk")
+            if a.get("closed"):
+                raise ValueError(f"to-do #{n} is already closed; nothing changed")
+            a.update(closed=now(), answer=answer, closed_by="page", reason="")
+            write_json(self.asks_path, asks)
+            updated = dict(a)
+        self.event("ask_closed", id=n, by="page", coordinator=False, answer=answer)
+        return updated
+
     def read_web_token(self) -> str:
         """Read this desk's private page key without creating or repairing the file."""
         return _read_web_token(self.state_dir / "web-token", require_private=True)

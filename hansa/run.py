@@ -1162,14 +1162,27 @@ def serve_session(desk: Desk, st: dict = None) -> str:
     return serve_session_text(names) if names else ""
 
 
+_LOADED_BUILD, _LOADED_INSTALLED = build, installed  # hansa's own, cached once: the code this process loaded
+
+
 def serve_code(desk: Desk, st: dict = None) -> str:
     """'' unless hansa serve runs other code than is installed now (installed since, but not restarted); then
     what to do about it, in a line. A server that did not record its code (started on a hansa before this
-    record) is told by when it started: before the code now installed was."""
+    record) is told by when it started: before the code now installed was. What is installed now is read afresh
+    (past build's and installed's caches), so hansa serve itself, which cached its own at start, sees an upgrade
+    made while it runs; a stand-in put in place of either (a test's) is asked instead."""
     st = st or server_state(desk)
     if st["state"] == "gone":
         return ""
-    now_build, now_at = build(), installed()
+
+    def fresh(name, loaded):
+        here, package = globals()[name], getattr(sys.modules[__package__], name)
+        if here is not loaded:
+            return here()
+        if package is not loaded:
+            return package()
+        return loaded.__wrapped__()
+    now_build, now_at = fresh("build", _LOADED_BUILD), fresh("installed", _LOADED_INSTALLED)
     rec = read_json(desk.state_dir / "serve-code", {})
     if isinstance(rec, dict) and rec.get("pid") == st["pid"] and isinstance(rec.get("build"), str):
         at = rec.get("installed") if isinstance(rec.get("installed"), (int, float)) else 0

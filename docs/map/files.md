@@ -417,3 +417,4 @@
 - `tests/test_server.py`
 - `tests/test_settings_history.py`
 - `tests/test_verify.py`
+- `tests/test_web_ux.py`

@@ -29,7 +29,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import alert, cost, disk, gaps, goals, history, notes, pictures, price_catalog, release, views
+from . import alert, cost, disk, gaps, goals, history, notes, page_messages, pictures, price_catalog, release, run, views
 from .desk import Desk, KeyScrubError, SettingsError, account_web_token, compact_settings, coordinator_adapter_kind, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
 from .run import CHECK_PROVIDER_TIMEOUT, check_provider
 from .run_providers import run_output_hidden
@@ -728,8 +728,11 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
             if url.path == "/api/settings":
                 # with the free space of the desk's volume, shown beside the floor (hansa/disk.py)
                 # and whether this request came from outside this machine, where the page cannot save them
+                # and whether hansa serve runs older code than is installed (run.serve_code): what to do about it
+                stale = run.serve_code(desk, run.server_state(desk))
                 return self._send(200, {**public_settings(desk), "disk_free": disk.desk_free(desk)[0],
-                                        "from_outside": outside(self.headers)})
+                                        "from_outside": outside(self.headers), "serve_code": stale,
+                                        **({"serve_code_message": page_messages.describe(stale)} if stale else {})})
             if url.path == "/api/cost/calendar":
                 return self._send(200, cost.calendar(desk))
             if url.path == "/api/cost":
@@ -855,6 +858,13 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                     commit = _post_text(body.get("commit", ""), "commit")
                     command = _post_text(body.get("command", ""), "command")
                     return self._send(200, release.answer(desk, rid, yes, reason, commit, command, by="page"))
+                if path == "/api/todos/close":  # the principal's answer to an open to-do, which closes it
+                    n, answer = body.get("id"), body.get("answer")
+                    if type(n) is not int:  # a bool is not a to-do's number
+                        return self._bad_request("invalid_type", "id", "id must be a whole number")
+                    if not isinstance(answer, str):
+                        return self._bad_request("invalid_type", "answer", "answer must be text")
+                    return self._send(200, {"ok": True, "ask": desk.answer_ask_from_page(n, answer)})
                 if path == "/api/alert/test":  # the principal's test of the alert command; no command sends one
                     return self._send(200, alert.test(desk))
                 if path == "/api/alert/push-test":

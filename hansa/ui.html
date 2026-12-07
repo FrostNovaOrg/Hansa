@@ -360,6 +360,21 @@ dialog.picture-view p.picture-missing { position:absolute; inset:0; display:flex
 .cost-warning { display:flex; gap:9px; padding:12px 14px; margin:14px 0 0; border-radius:7px; color:var(--warn); background:var(--warn-bg); font-size:12px; }
 .cost-warning .icon { margin-top:2px; }
 .cost-warning p { margin:0; }
+.cost-warning-body { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
+.cost-warning-action { font-size:12px; padding:4px 10px; }
+.todo-answer { min-width:220px; }
+.todo-answer .row { display:flex; gap:6px; flex-wrap:wrap; }
+.todo-answer input { flex:1 1 160px; min-width:0; }
+.todo-answer .field-error { margin:4px 0 0; }
+#tab-tasks [aria-busy="true"] > :not(.cost-toolbar) { opacity:.55; transition:opacity .15s; }
+.cli-chip { display:inline-flex; align-items:center; gap:6px; margin-top:6px; padding:3px 4px 3px 9px; border:1px solid var(--line); border-radius:7px; background:var(--surface); font-size:12px; max-width:100%; }
+.cli-chip code { overflow-wrap:anywhere; }
+.cli-chip-copy { font-size:11px; padding:2px 8px; }
+.cli-chip-copy[data-copied="true"] { color:var(--ok); }
+.cli-chip-feedback { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }
+.stale-serve { border-color:var(--warn); background:var(--warn-bg); color:var(--warn); }
+.stale-serve strong { display:block; margin-bottom:4px; }
+.stale-serve p { margin:4px 0; color:var(--fg); }
 .cost-breakdowns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 20px; }
 .cost-breakdowns > section { min-width:0; }
 .cost-breakdowns > .cost-wide { grid-column:1 / -1; }
@@ -642,7 +657,7 @@ const T = ZH ? {
   pictures:"图片", verifierSaw:"核验者看到的", pictureCount:n => `${n} 张图片`, picturesMore:n => `另有 ${n} 个任务`, pictureMissing:"图片无法加载", pictureClose:"关闭", pictureRealSize:"点按图片查看原尺寸", pictureFit:"再点按图片恢复适应屏幕",
   picturePrevious:"上一张", pictureNext:"下一张", panelClose:"关闭", taskPanelLoading:"正在加载任务…", taskPanelMissing:id => `没有任务 ${id}`,
   taskPanelFailed:"无法加载任务", taskPanelBack:"返回：", taskPanelBackTo:id => `返回 ${id}`,
-  asks:"待办", todos:"待办", todosIntro:"仅展示。请在对话中回复，由协调员记录结果并关闭；所有事项永久保留。",
+  asks:"待办", todos:"待办", todosIntro:"可以在对话中回复，由协调员记录结果并关闭；也可以在未完成的待办旁写下答复并关闭。所有事项永久保留。",
   todoWhat:"待办内容", todoWork:"工作", todoLoading:"正在加载待办…", todoPage:(p, n, total) => `第 ${p} / ${n} 页 · 共 ${total} 件待办`, todoWhy:"为何只有你能做", todoHolds:"工作等待此事", todoContinues:"工作继续", todoSince:"提出时间", todoOutcome:"结果", todoClosed:"关闭时间", todoOpen:"未完成", todoDone:"已关闭", principalDetails:"详情",
   providers:"模型服务商", kind:"类型", subscription:"订阅", compatible:"兼容接口", model:"模型", effort:"思考强度",
   codex:"Codex（OpenAI 的命令行工具）", codexPath:"Codex 程序（完整路径）", codexHome:"Codex 主目录（完整路径）",
@@ -909,7 +924,7 @@ const T = ZH ? {
   pictures:"Pictures", verifierSaw:"What the verifier saw", pictureCount:n => `${n} picture${n === 1 ? "" : "s"}`, picturesMore:n => `and ${n} more`, pictureMissing:"picture could not be loaded", pictureClose:"Close", pictureRealSize:"Tap or click the picture to see it at its real size", pictureFit:"Tap or click it again to fit it to the screen",
   picturePrevious:"Previous", pictureNext:"Next", panelClose:"Close", taskPanelLoading:"Loading the task…", taskPanelMissing:id => `There is no task ${id}`,
   taskPanelFailed:"The task could not be loaded", taskPanelBack:"Back to:", taskPanelBackTo:id => `Back to ${id}`,
-  asks:"To-dos", todos:"To-dos", todosIntro:"Read-only. Answer in the conversation; the coordinator records the outcome and closes each item. Every item is kept.",
+  asks:"To-dos", todos:"To-dos", todosIntro:"Answer in the conversation, and the coordinator records the outcome and closes the item; or write your answer beside an open item and close it here. Every item is kept.",
   todoWhat:"What", todoWork:"Work", todoLoading:"Loading to-dos…", todoPage:(p, n, total) => `Page ${p} of ${n} · ${total} to-dos`, todoWhy:"Why only you", todoHolds:"Work waits", todoContinues:"Work goes on", todoSince:"Since", todoOutcome:"Outcome", todoClosed:"Closed at", todoOpen:"Open", todoDone:"Closed", principalDetails:"Details",
   providers:"Providers", kind:"Kind", subscription:"subscription", compatible:"compatible endpoint", model:"Model", effort:"Effort",
   codex:"Codex (OpenAI's command line)", codexPath:"Codex program (full path)", codexHome:"Codex home (full path)",
@@ -2592,13 +2607,7 @@ function buildAntigravityCard(ag) {
     reviewNotes.map(note => h("div", {class:"field-note"}, note))));
 }
 async function renderStatus(force) {
-  // Status offers Ping and top-ups before Settings is opened. Read the existing settings reply for the rule,
-  // without holding up reading or replacing the settings form's drafts. Until it arrives, both stay disabled.
-  if (!outsideRuleLoaded && !outsideRuleFlight) {
-    outsideRuleFlight = api("/api/settings").then(reply => {
-      if (!outsideRuleLoaded) readOutsideRule(reply);
-    }).catch(() => {}).finally(() => { outsideRuleFlight = null; });
-  }
+  ensureOutsideRule();  // Ping and top-ups stay disabled until the rule arrives
   const [status, events] = await Promise.allSettled([api("/api/status"), api("/api/events")]);
   statusUnreached = [status, events].some(x => x.status === "rejected" && x.reason?.unreached);
   statusForeign = [status, events].find(x => x.status === "rejected" && x.reason?.notFromServe)?.reason.message || null;
@@ -2886,6 +2895,7 @@ function checkButton(name, after) {
 }
 
 /* ---------- settings ---------- */
+let SERVE_CODE = {serve_code:""};  // hansa serve on other code than is installed (run.serve_code), from the settings reply
 let S = null, DISK_FREE = null, KEYS = {}, CREDIT_RESTS = {}, CREDIT_MESSAGES = {}, MODEL_MESSAGES = {}, OLD_CODEX_PROVIDERS = [], REV = null, LANE_CMDS = [], DENY_SKIPPED = [], BUILT_IN_NO_READ = [], CODEX_HOMES_NO_READ = [], NO_READ_STOP = "", RELEASE_UNMATCHED = [], FORBIDDEN_LAPSED = [], RELEASE_LAST = {}, LANE_WARNINGS = [], ALERT_OUTSIDE = [], ALERT_UNBOUND = [];
 // Outside and locked: only reading, release answers/stops and pause/resume stay open.
 let SETTINGS_LOCKED = true, outsideRuleLoaded = false, outsideRuleFlight = null;
@@ -2897,7 +2907,18 @@ function readOutsideRule(reply) {
     for (const button of document.querySelectorAll("#tab-status button")) {
       if (button.getAttribute("data-outside-action") !== null) button.disabled = SETTINGS_LOCKED;
     }
+    refreshTodoControls();
   }
+}
+// Status and To-dos offer changes before Settings is opened. Read the existing settings reply for the rule,
+// without holding up reading or replacing the settings form's drafts. Until it arrives, those stay disabled.
+function ensureOutsideRule() {
+  if (!outsideRuleLoaded && !outsideRuleFlight) {
+    outsideRuleFlight = api("/api/settings").then(reply => {
+      if (!outsideRuleLoaded) readOutsideRule(reply);
+    }).catch(() => {}).finally(() => { outsideRuleFlight = null; });
+  }
+  return outsideRuleFlight || Promise.resolve();
 }
 const outsideRefusal = reply => reply?.code === "outside_local_only" ? T.outsideLocked : "";
 // Public, masked entries and service instructions come from the settings reply. Private drafts stay in memory.
@@ -3369,6 +3390,7 @@ async function loadSettings(problems, keepKeys = false, background = false) {
   const [r, ev] = await Promise.all([api("/api/settings"), api("/api/events?event=lane_command_changed,lane_network_changed,lane_write_changed,lane_allow_changed&n=20")]);
   // A clean page may refresh on return, but a reply must never replace edits begun while it was in flight.
   if (background && (epoch !== settingsEpoch || settingsSaving || settingsDirty() || JSON.stringify(S) !== before || newProviderName || newPriceName || modelDraftPending())) return;
+  SERVE_CODE = {serve_code:r.serve_code || "", serve_code_message:r.serve_code_message};
   S = r.settings; DISK_FREE = r.disk_free; KEYS = r.keys; REV = r.rev; LANE_CMDS = ev; DENY_SKIPPED = r.deny_skipped || []; BUILT_IN_NO_READ = r.built_in_no_read || []; CODEX_HOMES_NO_READ = r.codex_homes_no_read || []; NO_READ_STOP = r.no_read_stop || "";
   settingsDefaults = r.settings_defaults || {};
   ADAPTER_SUGGESTIONS = Object.fromEntries(Object.keys(ADAPTER_KINDS).map(kind => [kind, r[kind + "_suggestion"] || null]));
@@ -4119,8 +4141,8 @@ function providerCard(name, p) {
 function lockSettingsFields(panel) {
   if (!SETTINGS_LOCKED) return;
   for (const control of panel.querySelectorAll("input, textarea, select, button")) {
-    // Dispatch remains allowed; text and Show/Hide remain available for reading and copying.
-    if (control.closest(".runtime-toolbar")) continue;
+    // Dispatch remains allowed; text, Show/Hide and Copy remain available for reading and copying.
+    if (control.closest(".runtime-toolbar") || control.closest(".cli-chip")) continue;
     if (["INPUT", "TEXTAREA"].includes(control.tagName) && !["checkbox", "radio"].includes(control.type)) control.readOnly = true;
     else if (!control.closest(".password-control")) control.disabled = true;
   }
@@ -4193,6 +4215,14 @@ async function fetchPrices() {
     }
   }
 }
+// While hansa serve runs other code than is installed, Settings says so first, with the command to start it again.
+function staleServeNotice() {
+  if (!SERVE_CODE.serve_code) return null;
+  return h("div", {class:"notice stale-serve", role:"alert", "data-stale-serve":""},
+    h("strong", {}, icon("error"), " ", T.staleServeTitle),
+    h("p", {}, fieldText(SERVE_CODE, "serve_code")),
+    h("p", {}, T.staleServeHint), cliChip(SERVE_RESTART_COMMAND));
+}
 function renderSettings(problems = settingsProblems) {
   settingsProblems = (problems || []).map(pushProblem);
   exceptionRefreshers = []; fieldRecords = [];
@@ -4236,9 +4266,14 @@ function renderSettings(problems = settingsProblems) {
       section(T.general, fields(field(T.deskName, bind(S, "desk_name"), T.deskNameHint, "", true),
         field(T.outsideTitle, bind(S, "settings_from_outside", "bool"), T.outsideNote, "", true)),
         h("p", {class:"field-note"}, T.runtimeReadOnly), fields(
-        field(T.concurrency, h("div", {class:"readonly-value"}, S.concurrency), "", T.concurrencyNote),
-        field(T.diskFloor, h("div", {class:"readonly-value"}, S.disk_floor ? `${S.disk_floor} GB` : T.diskFloorOff),
-          DISK_FREE == null ? "" : `${T.diskFree} ${(DISK_FREE / 1e9).toFixed(1)} GB`, T.diskFloorNote))),
+        field(T.concurrency, h("div", {}, h("div", {class:"readonly-value"}, S.concurrency), cliChip(`hansa concurrency ${S.concurrency}`)),
+          "", T.concurrencyNote),
+        field(T.diskFloor, h("div", {}, h("div", {class:"readonly-value"}, S.disk_floor ? `${S.disk_floor} GB` : T.diskFloorOff),
+          cliChip(`hansa disk-floor ${S.disk_floor || 0}`)),
+          DISK_FREE == null ? "" : `${T.diskFree} ${(DISK_FREE / 1e9).toFixed(1)} GB`, T.diskFloorNote),
+        ...(Object.hasOwn(S, "memory_floor") ? [field(T.memoryFloor, h("div", {},
+          h("div", {class:"readonly-value"}, S.memory_floor ? `${S.memory_floor} GB` : T.memoryFloorOff),
+          cliChip(`hansa memory-floor ${S.memory_floor || 0}`)))] : []))),
       section(T.lanes, h("div", {class:"notice"}, h("strong", {}, T.readOnly), h("p", {}, T.lanesNote)),
         h("p", {class:"field-note"}, T.briefNote),
         ...(LANE_WARNINGS.length ? [h("p", {class:"warn"}, T.laneWarnings), h("ul", {}, LANE_WARNINGS.map(p => h("li", {class:"warn mono"}, p)))] : []),
@@ -4277,7 +4312,7 @@ function renderSettings(problems = settingsProblems) {
     alerts: alertSection(),
     prices: [section(T.prices, h("p", {class:"field-note"}, T.pricesNote),
       h("div", {class:"row"}, h("button", {id:"fetch-prices", type:"button", onclick:fetchPrices}, T.fetchPrices),
-        h("label", {class:"tick"}, h("input", {id:"overwrite-prices", type:"checkbox",
+        h("label", {class:"tick price-overwrite-tick"}, h("input", {id:"overwrite-prices", type:"checkbox",
           onchange:e => { overwritePrices = e.target.checked; }}), T.overwritePrices)),
       h("p", {id:"price-fetch-status", class:"field-note", role:"status", "aria-live":"polite"}),
       table([T.model, T.in, T.out, T.cacheRead, T.cacheWrite, T.cacheWrite1h, ""], Object.entries(S.prices).map(([m, p]) => [m,
@@ -4306,6 +4341,7 @@ function renderSettings(problems = settingsProblems) {
   settingsDiscardButton = h("button", {onclick:discardSettings}, T.reload);
   const settingsForeign = settingsProblems.some(p => String(p).startsWith(T.notFromServe));
   $("#tab-settings").replaceChildren(...shown([
+    staleServeNotice(),
     SETTINGS_LOCKED ? h("div", {class:"notice", role:"status", "data-outside-notice":""}, T.outsideLocked) : null,
     h("div", {class:"settings-head"}, h("div", {}, h("div", {class:"eyebrow"}, "HANSA / ", T.settings), h("h1", {}, T.settings), h("p", {}, T.settingsIntro)), settingsBadge),
     settingsRebase ? h("div", {class:"notice", role:"status"}, settingsRebase) : null,
@@ -4322,6 +4358,7 @@ function renderSettings(problems = settingsProblems) {
   showSettingsGroup(settingsGroup);
   updatePriceFetchControls();
   refreshSettingsState();
+  if (focusPricesPending) focusFetchPrices();  // Cost's jump to Prices, on Settings' first load too
 }
 
 /* ---------- settings changes: independent of the status poll ---------- */
@@ -4533,8 +4570,125 @@ async function loadGaps() {
   }
 }
 
+/* ---------- shortcuts: words, copyable commands, the jump to Prices ---------- */
+Object.assign(T, ZH ? {
+  openPrices:"前往设置价目",
+  todoAnswer:"你的答复", todoAnswerClose:"答复并关闭", todoClosing:"正在关闭…", todoAnswerEmpty:"请先写下答复。",
+  todoAnswerLong:n => `答复不能超过 ${n} 个字符。`, todoCloseFailed:"无法关闭这件待办",
+  clearFilters:"清空筛选",
+  copy:"复制", copied:"已复制", copyFailed:"无法复制，请手动选中命令。", copyCommand:c => `复制命令：${c}`,
+  staleServeTitle:"hansa serve 运行的不是现在安装的代码",
+  staleServeHint:"在工作台里运行下面的命令，用新代码重启后台和协调员；重启后重新加载本页。",
+  memoryFloor:"可用内存下限", memoryFloorOff:"关闭"
+} : {
+  openPrices:"Open Prices settings",
+  todoAnswer:"Your answer", todoAnswerClose:"Answer and close", todoClosing:"Closing…", todoAnswerEmpty:"Write an answer first.",
+  todoAnswerLong:n => `An answer may be at most ${n} characters.`, todoCloseFailed:"Could not close this to-do",
+  clearFilters:"Clear filters",
+  copy:"Copy", copied:"Copied", copyFailed:"Could not copy; select the command by hand.", copyCommand:c => `Copy the command: ${c}`,
+  staleServeTitle:"hansa serve runs other code than is installed now",
+  staleServeHint:"Run the command below in the desk to restart its server and coordinator on the new code, then reload this page.",
+  memoryFloor:"Available memory floor", memoryFloorOff:"off"
+});
+// The command that restarts the desk's server (and coordinator) as last run, on the code installed now.
+const SERVE_RESTART_COMMAND = "hansa up --restart";
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch (e) { /* not allowed here: fall back to a selection */ }
+  try {
+    const box = h("textarea", {readonly:true, "aria-hidden":"true", style:"position:fixed;top:-1000px;opacity:0"}, text);
+    document.body.append(box); box.select?.();
+    const done = document.execCommand?.("copy") === true;
+    box.remove(); return done;
+  } catch (e) { return false; }
+}
+// A command shown as code with its own Copy button; the button says Copied (or that it could not) for a moment.
+function cliChip(command) {
+  const feedback = h("span", {class:"cli-chip-feedback", role:"status", "aria-live":"polite"});
+  let timer = null;
+  const button = h("button", {type:"button", class:"cli-chip-copy", "data-copy":command, title:T.copyCommand(command),
+    "aria-label":T.copyCommand(command), onclick: async () => {
+      const done = await copyText(command);
+      button.textContent = done ? T.copied : T.copy;
+      feedback.textContent = done ? T.copied : T.copyFailed;
+      button.setAttribute("data-copied", String(done));
+      clearTimeout(timer);
+      timer = setTimeout(() => { button.textContent = T.copy; feedback.textContent = ""; button.removeAttribute("data-copied"); }, 1600);
+      return done;
+    }}, T.copy);
+  return h("span", {class:"cli-chip", "data-cli":command}, h("code", {class:"mono"}, command), button, feedback);
+}
+let focusPricesPending = false;
+function focusFetchPrices() {
+  if (current !== "settings" || !settingsPanels.prices || settingsPanels.prices.hidden || $("#tab-settings").hidden) return false;
+  const button = $("#fetch-prices");
+  if (!button) return false;
+  button.scrollIntoView?.({block:"center", behavior:"smooth"});
+  button.focus?.({preventScroll:true});
+  return true;
+}
+// From Cost's warning about models with no price: Settings, on Prices, with the fetch button in view and focused,
+// whether Settings was loaded before or is loaded now for the first time (renderSettings focuses it then).
+function openPricesSettings() {
+  settingsGroup = "prices";
+  keepChoice("sessionStorage", sessionKey("hansa.settingsSection"), "prices");
+  focusPricesPending = true;
+  const loading = show("settings");
+  if (settingsPanels.prices) showSettingsGroup("prices");
+  focusFetchPrices();
+  return Promise.resolve(loading).then(() => {
+    if (!focusPricesPending) return;
+    focusPricesPending = false;
+    if (current !== "settings") return;
+    if (settingsPanels.prices) showSettingsGroup("prices");
+    focusFetchPrices();
+  });
+}
+
 /* ---------- to-dos ---------- */
-let todosPage = 1, todosState = "", todosEpoch = 0;
+let todosPage = 1, todosState = "", todosEpoch = 0, todoControls = [];
+const TODO_ANSWER_MAX = 4000;
+function refreshTodoControls() { for (const update of todoControls) update(); }
+// An open to-do's answer box and button: the answer closes it (POST /api/todos/close), and the list reloads.
+function todoAnswerForm(a) {
+  let submitting = false;
+  const input = h("input", {type:"text", maxlength:TODO_ANSWER_MAX, placeholder:T.todoAnswer, "aria-label":`#${a.id} · ${T.todoAnswer}`,
+    "data-todo-answer":a.id});
+  const error = h("p", {class:"field-error", role:"alert", hidden:true});
+  const button = h("button", {type:"submit", "data-todo-close":a.id}, T.todoAnswerClose);
+  const update = () => {
+    input.disabled = button.disabled = SETTINGS_LOCKED || submitting;
+    button.title = SETTINGS_LOCKED ? T.outsideLocked : "";
+    button.textContent = submitting ? T.todoClosing : T.todoAnswerClose;
+  };
+  const fail = text => { error.textContent = text; error.hidden = false; };
+  const submit = async e => {
+    e?.preventDefault?.();
+    if (SETTINGS_LOCKED || submitting) return;
+    const answer = input.value.trim();
+    if (!answer) return fail(T.todoAnswerEmpty);
+    if (answer.length > TODO_ANSWER_MAX) return fail(T.todoAnswerLong(TODO_ANSWER_MAX));
+    submitting = true; error.hidden = true; error.textContent = ""; update();
+    let closed = false;
+    try {
+      const r = await api("/api/todos/close", {id:a.id, answer});
+      if (r?.ok !== true) throw new Error(outsideRefusal(r) || (r?.problems || []).join("; ") || T.todoCloseFailed);
+      closed = true;
+    } catch (e) {
+      fail(`${T.todoCloseFailed}: ${String(e?.message || e)}`);
+    } finally {
+      submitting = false; update();
+    }
+    if (closed) return loadTodos();
+  };
+  update();
+  todoControls.push(update);
+  return h("form", {class:"todo-answer", onsubmit:submit}, h("div", {class:"row"}, input, button), error);
+}
+function todoOutcome(a) {
+  return a.closed ? h("pre", {}, linkedTaskText(a.reason || a.answer || "—")) : todoAnswerForm(a);
+}
 async function loadTodos() {
   const host = $("#tab-todos"), epoch = ++todosEpoch;
   const filter = h("select", {"aria-label":T.taskState, onchange:e => {
@@ -4543,16 +4697,19 @@ async function loadTodos() {
     h("option", {value, selected:value === todosState}, label)));
   const results = h("div", {"aria-live":"polite"}, T.todoLoading);
   host.replaceChildren(pageHeading(T.todos, T.todosIntro), filter, results);
+  // The answer boxes follow the outside rule (SETTINGS_LOCKED), read once from the settings reply.
+  if (!outsideRuleLoaded) ensureOutsideRule();
   try {
     const r = await api(`/api/todos?page=${todosPage}&state=${todosState}`);
     if (epoch !== todosEpoch) return;
     todosPage = r.page;
     const turn = page => { todosPage = page; return loadTodos(); };
+    todoControls = [];
     results.replaceChildren(h("p", {}, T.todoPage(r.page, r.pages, r.total)),
       table(["#", T.todoWhat, T.todoWhy, T.todoWork, T.todoSince, T.taskState, T.todoOutcome, T.todoClosed],
         r.rows.map(a => [a.id, h("pre", {}, linkedTaskText(a.text)), h("pre", {}, a.why || "—"),
           a.holds ? T.todoHolds : T.todoContinues, when(a.created), a.closed ? T.todoDone : T.todoOpen,
-          h("pre", {}, linkedTaskText(a.reason || a.answer || "—")), when(a.closed)])),
+          todoOutcome(a), when(a.closed)])),
       h("div", {class:"cost-toolbar"},
         h("button", {disabled:r.page <= 1, onclick:() => turn(r.page - 1)}, T.newerPage),
         h("button", {disabled:r.page >= r.pages, onclick:() => turn(r.page + 1)}, T.olderPage)));
@@ -4562,7 +4719,14 @@ async function loadTodos() {
 }
 
 /* ---------- all tasks ---------- */
-let tasksEpoch = 0, tasksPage = 1, tasksControls, tasksResults;
+let tasksEpoch = 0, tasksPage = 1, tasksControls, tasksResults, tasksClear, tasksWordsTimer = null, tasksShown = false;
+const TASKS_DEFAULTS = {state:"", lane:"", words:"", days:"all"}, TASKS_WORDS_WAIT = 250;
+const tasksFiltered = () => Object.entries(TASKS_DEFAULTS).some(([key, value]) => tasksControls[key].value !== value);
+function updateTasksClear() {
+  if (!tasksClear) return;
+  const on = tasksFiltered();
+  tasksClear.hidden = !on; tasksClear.disabled = !on;
+}
 async function loadTasks() {
   const host = $("#tab-tasks");
   if (!tasksControls) {
@@ -4573,20 +4737,31 @@ async function loadTasks() {
       days:select("tasks-days", T.queuedAt, COST_PERIODS.map(n => h("option", {value:String(n), selected:n === "all"}, T.periodDays(n))))
     };
     tasksControls.days.value = "all";
-    const filter = () => { tasksPage = 1; return loadTasks(); };
+    const filter = () => { clearTimeout(tasksWordsTimer); tasksWordsTimer = null; tasksPage = 1; updateTasksClear(); return loadTasks(); };
     for (const key of ["state", "lane", "days"]) tasksControls[key].addEventListener("change", filter);
+    // Typing filters by title once it pauses for a quarter second; Enter (the form) filters at once.
+    tasksControls.words.addEventListener("input", () => {
+      updateTasksClear();
+      clearTimeout(tasksWordsTimer);
+      tasksWordsTimer = setTimeout(filter, TASKS_WORDS_WAIT);
+    });
+    tasksClear = h("button", {type:"button", id:"tasks-clear", hidden:true, disabled:true, onclick:() => {
+      for (const [key, value] of Object.entries(TASKS_DEFAULTS)) tasksControls[key].value = value;
+      return filter();
+    }}, T.clearFilters);
     tasksResults = h("div", {"aria-live":"polite"});
     host.replaceChildren(pageHeading(T.tasks, T.tasksIntro),
       h("form", {class:"cost-toolbar", onsubmit:e => { e.preventDefault(); return filter(); }},
         Object.entries(tasksControls).map(([key, control]) => h("label", {},
           {state:T.taskState, lane:T.lane, words:T.taskTitle, days:T.queuedAt}[key], " ", control)),
-        h("button", {type:"submit"}, T.applyFilters)), tasksResults);
+        h("button", {type:"submit"}, T.applyFilters), tasksClear), tasksResults);
   }
   const epoch = ++tasksEpoch;
   const query = new URLSearchParams({page:String(tasksPage), ...Object.fromEntries(
     Object.entries(tasksControls).map(([key, control]) => [key, control.value]))});
+  // Results already shown stay in place, dimmed, until the new ones arrive; only a first load says Loading.
   tasksResults.setAttribute("aria-busy", "true");
-  tasksResults.replaceChildren(h("p", {class:"muted"}, T.tasksLoading));
+  if (!tasksShown) tasksResults.replaceChildren(h("p", {class:"muted"}, T.tasksLoading));
   try {
     const r = await api("/api/tasks?" + query);
     if (epoch !== tasksEpoch) return;
@@ -4605,6 +4780,7 @@ async function loadTasks() {
           when(m.created), when(m.finished), m.verdict ? T["v_" + m.verdict] || m.verdict : ""].map(c => h("td", {}, c)));
     });
     const turn = page => { tasksPage = page; return loadTasks(); };
+    tasksShown = true;
     tasksResults.replaceChildren(
       h("p", {}, T.taskPage(r.page, r.pages, r.total)),
       rows.length ? h("div", {class:"scroll"}, h("table", {},
@@ -4614,9 +4790,9 @@ async function loadTasks() {
         h("button", {disabled:r.page <= 1, onclick:() => turn(r.page - 1)}, T.newerPage),
         h("button", {disabled:r.page >= r.pages, onclick:() => turn(r.page + 1)}, T.olderPage)));
   } catch (e) {
-    if (epoch === tasksEpoch) tasksResults.replaceChildren(...loadFailed(e, T.tasksLoadFailed, loadTasks));
+    if (epoch === tasksEpoch) { tasksShown = false; tasksResults.replaceChildren(...loadFailed(e, T.tasksLoadFailed, loadTasks)); }
   } finally {
-    if (epoch === tasksEpoch) tasksResults.setAttribute("aria-busy", "false");
+    if (epoch === tasksEpoch) { tasksResults.setAttribute("aria-busy", "false"); updateTasksClear(); }
   }
 }
 
@@ -4837,7 +5013,9 @@ function renderCost(r) {
       r.coordinator_uncounted ? h("div", {class:"cost-warning"}, icon("error"), h("p", {}, !ZH ? r.coordinator_uncounted
         : T.coordinatorUncountedWhy[r.coordinator_uncounted_kind]?.replaceAll("{where}", r.coordinator_uncounted_where || "")
           ?? T.coordinatorUncounted.replaceAll("{user}", r.coordinator_user || "另一用户"))) : null,
-      r.unpriced_models.length ? h("div", {class:"cost-warning"}, icon("prices"), h("p", {}, T.unpriced + " " + r.unpriced_models.join(", ") + " — " + T.setPrice)) : null) : null,
+      r.unpriced_models.length ? h("div", {class:"cost-warning", "data-unpriced":""}, icon("prices"), h("div", {class:"cost-warning-body"},
+        h("p", {}, T.unpriced + " " + r.unpriced_models.join(", ") + " — " + T.setPrice),
+        h("button", {type:"button", class:"cost-warning-action", "data-open-prices":"", onclick:openPricesSettings}, T.openPrices))) : null) : null,
     timelineSection(),
     r ? sections.length ? h("div", {class:"cost-breakdowns"}, sections) : dashboardPanel(T.cost, "cost", 0, emptyState(T.noCost, T.noCostNote, "cost"))
       : dashboardPanel(T.cost, "cost", null, costPlaceholder)
