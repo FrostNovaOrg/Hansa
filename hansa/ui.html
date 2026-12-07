@@ -4312,7 +4312,7 @@ function renderSettings(problems = settingsProblems) {
     alerts: alertSection(),
     prices: [section(T.prices, h("p", {class:"field-note"}, T.pricesNote),
       h("div", {class:"row"}, h("button", {id:"fetch-prices", type:"button", onclick:fetchPrices}, T.fetchPrices),
-        h("label", {class:"tick"}, h("input", {id:"overwrite-prices", type:"checkbox",
+        h("label", {class:"tick price-overwrite-tick"}, h("input", {id:"overwrite-prices", type:"checkbox",
           onchange:e => { overwritePrices = e.target.checked; }}), T.overwritePrices)),
       h("p", {id:"price-fetch-status", class:"field-note", role:"status", "aria-live":"polite"}),
       table([T.model, T.in, T.out, T.cacheRead, T.cacheWrite, T.cacheWrite1h, ""], Object.entries(S.prices).map(([m, p]) => [m,
@@ -4578,7 +4578,7 @@ Object.assign(T, ZH ? {
   clearFilters:"清空筛选",
   copy:"复制", copied:"已复制", copyFailed:"无法复制，请手动选中命令。", copyCommand:c => `复制命令：${c}`,
   staleServeTitle:"hansa serve 运行的不是现在安装的代码",
-  staleServeHint:"先停止它（hansa menu 里按 x、在它的终端按 Ctrl-C，或 kill 它的进程号），再运行下面的命令启动新代码；页面随后重新加载即可。",
+  staleServeHint:"在工作台里运行下面的命令，用新代码重启后台和协调员；重启后重新加载本页。",
   memoryFloor:"可用内存下限", memoryFloorOff:"关闭"
 } : {
   openPrices:"Open Prices settings",
@@ -4587,11 +4587,11 @@ Object.assign(T, ZH ? {
   clearFilters:"Clear filters",
   copy:"Copy", copied:"Copied", copyFailed:"Could not copy; select the command by hand.", copyCommand:c => `Copy the command: ${c}`,
   staleServeTitle:"hansa serve runs other code than is installed now",
-  staleServeHint:"Stop it (x in hansa menu, Ctrl-C in its terminal, or kill its process), then start the new code with the command below and reload this page.",
+  staleServeHint:"Run the command below in the desk to restart its server and coordinator on the new code, then reload this page.",
   memoryFloor:"Available memory floor", memoryFloorOff:"off"
 });
-// The command that starts hansa serve again once the stale one is stopped (hansa up does not stop a running one).
-const SERVE_RESTART_COMMAND = "hansa up";
+// The command that restarts the desk's server (and coordinator) as last run, on the code installed now.
+const SERVE_RESTART_COMMAND = "hansa up --restart";
 async function copyText(text) {
   try {
     if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }

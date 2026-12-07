@@ -2,7 +2,9 @@
 POST /api/todos/close), the Tasks filters (debounced title, Clear filters, results kept while reloading), and
 Settings' stale-server notice with copyable commands (serve_code in GET /api/settings). Offline: the web handler
 runs without a socket, the page in node's vm with the shared stand-in DOM (DeskCase.PAGE_HARNESS)."""
+import contextlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -13,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tests.git_env as git_env  # noqa: E402,F401 - as hansa is imported: every git in a test reads it
 
+import hansa  # noqa: E402
 from hansa import cost, run, views, web  # noqa: E402
 from hansa.desk import Desk, public_settings, read_json  # noqa: E402
 from tests.kit import setUpModule  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
@@ -117,6 +120,17 @@ SCENARIOS = r'''
       check(!locked.disabled && !lockedInput.disabled, "the rule's change did not reopen the answer box");
       lockedInput.value = "Done"; run("SETTINGS_LOCKED = true"); await submit(descendants(rowOf(8), "form")[0]);
       check(closes.length === 3, "sent while locked");
+      // Opened before Status or Settings read the rule, To-dos asks for it itself.
+      for (const [outside, open] of [[true, false], [false, true]]) {
+        given["/api/settings"] = {...given["/api/settings"], from_outside:outside,
+          settings:{...given["/api/settings"].settings, settings_from_outside:false}};
+        run("outsideRuleLoaded = false; outsideRuleFlight = null; SETTINGS_LOCKED = true");
+        const asked = settingsGetCount;
+        await run("loadTodos()"); await flush(); await flush();
+        const box = descendants(rowOf(8), "input")[0];
+        check(settingsGetCount === asked + 1, "To-dos did not read the outside rule");
+        check(box.disabled === !open && run("SETTINGS_LOCKED") === outside, "the rule did not set the answer box: " + outside);
+      }
     } else if (ask === "settings-fix-ux-tasks") {
       const zh = process.argv[4] === "zh", flush = () => new Promise(resolve => setImmediate(resolve));
       const gets = () => apiGets.filter(p => p.startsWith("/api/tasks?"));
@@ -164,6 +178,24 @@ SCENARIOS = r'''
       check(q.get("page") === "1" && q.get("state") === "" && q.get("lane") === "" && q.get("words") === "" && q.get("days") === "all",
         "cleared filters not requested: " + q);
       check(clear.hidden && clear.disabled, "Clear filters still shown at the defaults");
+      // A slower, older reply never replaces the newer one, nor ends the newer one's busy state.
+      const report = given["/api/tasks"], gates = [];
+      ctx.fetch = async (...args) => {
+        const r = await original(...args);
+        if (args[0].startsWith("/api/tasks")) { const g = gates.shift(); if (g) await g.promise; }
+        return r;
+      };
+      const gated = () => { let open; const promise = new Promise(resolve => { open = resolve; }); gates.push({promise}); return open; };
+      report.rows = [{id:"t0901", title:"Old reply"}];
+      const openOld = gated(); const older = run("loadTasks()"); await flush();
+      report.rows = [{id:"t0902", title:"New reply"}];
+      const openNew = gated(); const newer = run("loadTasks()"); await flush();
+      check(results.attrs["aria-busy"] === "true", "not busy while two loads run");
+      openNew(); await newer; await flush();
+      check(results.textContent.includes("New reply") && results.attrs["aria-busy"] === "false", "newer reply not shown");
+      openOld(); await older; await flush();
+      check(results.textContent.includes("New reply") && !results.textContent.includes("Old reply") &&
+        results.attrs["aria-busy"] === "false", "the older reply replaced the newer one");
       ctx.fetch = original;
     } else if (ask === "settings-fix-ux-settings") {
       const zh = process.argv[4] === "zh", copies = [];
@@ -175,12 +207,23 @@ SCENARIOS = r'''
         banner.textContent.includes(zh ? "请重启 hansa serve" : "restart it") && banner.textContent.includes("1.0.0"),
         "the notice does not say what runs: " + banner.textContent);
       const chip = (cmd, root) => find(el => el.className === "cli-chip" && el.attrs["data-cli"] === cmd, root);
-      check(chip("hansa up", banner), "no copyable start command in the notice");
+      check(chip("hansa up --restart", banner), "no copyable restart command in the notice");
+      check(banner.textContent.includes(run("T.staleServeHint")) && !/Ctrl-C|kill/.test(banner.textContent),
+        "the notice still asks for a manual stop: " + banner.textContent);
+      await descendants(chip("hansa up --restart", banner), "button")[0].click();
+      check(copies.at(-1) === "hansa up --restart", "the restart command did not copy: " + copies.at(-1));
       run('showSettingsGroup("lanes")');
       const lanes = run("settingsPanels.lanes"), S = run("S");
       const commands = [`hansa concurrency ${S.concurrency}`, `hansa disk-floor ${S.disk_floor || 0}`];
-      if (Object.hasOwn(S, "memory_floor")) commands.push(`hansa memory-floor ${S.memory_floor || 0}`);
-      for (const cmd of commands) check(chip(cmd, lanes), "no command chip " + cmd);
+      check(Object.hasOwn(S, "memory_floor"), "the settings reply has no memory floor to show");
+      commands.push(`hansa memory-floor ${S.memory_floor || 0}`);
+      for (const cmd of commands) {
+        const box = chip(cmd, lanes), button = descendants(box || {kids:[]}, "button")[0];
+        check(box && button, "no command chip " + cmd);
+        await button.click();
+        check(copies.at(-1) === cmd && button.textContent === run("T.copied"), "chip did not copy its own command: " + cmd);
+        await advance(1600);
+      }
       const concurrency = chip(commands[0], lanes), copy = descendants(concurrency, "button")[0];
       const feedback = find(el => el.attrs.role === "status", concurrency);
       check(copy.textContent === run("T.copy") && copy.attrs["aria-label"].includes(commands[0]), "Copy button words");
@@ -201,6 +244,10 @@ SCENARIOS = r'''
       run("SETTINGS_LOCKED = false");
       run('SERVE_CODE = {serve_code:""}; renderSettings()');
       check(!find(el => el.attrs["data-stale-serve"] !== undefined), "a notice with no stale server");
+      // An older reply without the memory floor: no memory-floor field or chip.
+      run('delete S.memory_floor; renderSettings(); showSettingsGroup("lanes")');
+      check(!find(el => el.className === "cli-chip" && el.attrs["data-cli"].startsWith("hansa memory-floor"), run("settingsPanels.lanes")) &&
+        chip(commands[1], run("settingsPanels.lanes")), "memory-floor chip without a memory floor");
 '''
 
 
@@ -286,6 +333,37 @@ class AnswerFromPageTest(DeskCase):
             self.desk.answer_ask_from_page(n, "Again")
         self.assertIn("already closed", str(caught.exception))
         self.assertEqual((self.desk.asks_path.read_bytes(), self.desk.events_path.read_bytes()), after)
+
+    def test_the_answer_is_read_and_written_under_the_desks_lock(self):
+        n = self.desk.add_ask("Grant access")
+        held, seen = [], []
+        lock = self.desk.lock
+
+        @contextlib.contextmanager
+        def watched():
+            with lock():
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+        real_asks = Desk.asks
+
+        def asks(desk):
+            seen.append(("read", bool(held)))
+            return real_asks(desk)
+        import hansa.desk as desk_module
+        real_write = desk_module.write_json
+
+        def write(path, data, *a, **kw):
+            if Path(path) == self.desk.asks_path:
+                seen.append(("write", bool(held)))
+            return real_write(path, data, *a, **kw)
+        with unittest.mock.patch.object(self.desk, "lock", watched), \
+                unittest.mock.patch.object(Desk, "asks", asks), \
+                unittest.mock.patch.object(desk_module, "write_json", write):
+            self.desk.answer_ask_from_page(n, "Yes")
+        self.assertEqual(seen, [("read", True), ("write", True)])
 
     def test_a_to_do_the_coordinator_closed_is_not_answered(self):
         n = self.desk.add_ask("Grant access")
@@ -391,6 +469,53 @@ class SettingsServeCodeTest(DeskCase):
         self.assertEqual(body["serve_code"], STALE)
         self.assertEqual(body["serve_code_message"]["code"], "serve_code")
         self.assertEqual(body["serve_code_message"]["values"]["build"], "1.0.0")
+
+    def test_a_running_server_sees_an_upgrade_installed_while_it_runs(self):
+        """hansa serve keeps build() and installed() cached from its start (what record_serve_code records); an
+        install that replaces BUILD later, with those caches left as they are, still shows in /api/settings."""
+        package = self.tmp / "installed" / "hansa"
+        package.mkdir(parents=True)
+        (package / "BUILD").write_text("oldbuild\n")
+        os.utime(package / "BUILD", (1790000000, 1790000000))
+        for f in (hansa.build, hansa.installed):
+            f.cache_clear()
+            self.addCleanup(f.cache_clear)  # later tests get this checkout's own answers again
+        with unittest.mock.patch.object(hansa, "__file__", str(package / "__init__.py")), \
+                unittest.mock.patch.object(hansa, "_handed", ""):
+            loaded = hansa.build(), hansa.installed()  # primed as hansa serve primes them at its start
+            self.assertEqual(loaded, (f"{hansa.__version__} oldbuild", 1790000000))
+            run.record_serve_code(self.desk)
+            self.assertEqual(read_json(self.desk.state_dir / "serve-code", {})["build"], loaded[0])
+            state = {"state": "up", "pid": os.getpid(), "quiet": 0, "answers": True}
+            with unittest.mock.patch.object(run, "server_state", return_value=state):
+                self.assertEqual(self.settings()["serve_code"], "")  # nothing installed since
+                (package / "BUILD").write_text("newbuild\n")
+                os.utime(package / "BUILD", (1790086400, 1790086400))
+                self.assertEqual((hansa.build(), hansa.installed()), loaded)  # the caches still hold the old answers
+                body = self.settings()
+        self.assertIn("oldbuild", body["serve_code"])
+        self.assertIn(f"{hansa.__version__} newbuild", body["serve_code"])
+        self.assertTrue(body["serve_code"].endswith("restart it"))
+        self.assertEqual(body["serve_code_message"]["code"], "serve_code")
+        self.assertEqual(body["serve_code_message"]["values"]["build"], f"{hansa.__version__} newbuild")
+
+    def test_a_stand_in_for_build_or_installed_is_asked_instead_of_the_installed_code(self):
+        state = {"state": "up", "pid": 4242}
+        from hansa.desk import write_json
+        write_json(self.desk.state_dir / "serve-code", {"pid": 4242, "build": "same", "installed": 1700000000})
+        for target in (run, hansa):
+            with self.subTest(patched=target.__name__), \
+                    unittest.mock.patch.object(target, "build", return_value="same"), \
+                    unittest.mock.patch.object(target, "installed", return_value=1700000000):
+                self.assertEqual(run.serve_code(self.desk, state), "")
+
+
+class PageCssTest(unittest.TestCase):
+    def test_tasks_results_dim_while_busy(self):
+        page = PAGE.read_text()
+        rule = page[page.index('#tab-tasks [aria-busy="true"]'):]
+        self.assertIn("opacity:", rule[:rule.index("}")])
+        self.assertIn('class:"tick price-overwrite-tick"', page)  # not a release tick, which tests find by "tick"
 
 
 if __name__ == "__main__":

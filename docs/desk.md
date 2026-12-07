@@ -1064,8 +1064,9 @@ the page token, gzip and ETags, with `last` (default 50) and optional `kind`
 It returns `recording_since` and `entries`, shared with `hansa explain history`.
 
 While `hansa serve` runs other code than is installed, Settings starts with a notice saying
-so (`serve_code` in `/api/settings`, as in `hansa status`) and the command that starts it
-again once stopped, with a Copy button. Lanes shows the commands that set concurrency, the
+so (`serve_code` in `/api/settings`, as in `hansa status`; the running server reads what is
+installed afresh, so it sees an upgrade made while it runs) and
+[`hansa up --restart`](#starting-the-server-and-the-coordinator-again), with a Copy button. Lanes shows the commands that set concurrency, the
 disk floor and the memory floor beside their read-only values, each with a Copy button.
 
 Settings are grouped into Providers, Coordinator, Lanes, What workers
