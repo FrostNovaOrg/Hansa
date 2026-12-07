@@ -576,6 +576,52 @@ class PendingQueueBlock {
   }
 }
 
+// Summary labels are unstyled, single-line strings from statusline.json.
+function footerText(value, maxLength = 80) {
+  return typeof value === "string"
+    ? value.replace(/\p{Cc}/gu, " ").replace(/\s+/g, " ").trim().slice(0, maxLength)
+    : "";
+}
+
+const serveCount = (n) => Number.isSafeInteger(n) && n > 0 ? n : 0;
+
+function serveActivity(parts, entries) {
+  let count = 0;
+  for (const work of Array.isArray(entries) ? entries : []) {
+    let label;
+    if (work?.kind === "try") {
+      const lane = footerText(work.lane, 20);
+      if (lane) label = `工作线${lane}试跑`;
+    } else if ((work?.kind === "release" || work?.kind === "watch") && serveCount(work.id)) {
+      label = `发布#${work.id}${work.kind === "release" ? "进行中" : "监测"}`;
+    }
+    if (!label) continue;
+    if (count < 2) parts.push(cCyan(label));
+    count++;
+  }
+  if (count > 2) parts.push(cGray(`+${count - 2}项`));
+  return count;
+}
+
+function footerParts(parts, width) {
+  let line = parts[0];
+  for (const part of parts.slice(1)) {
+    if (visibleWidth(line) + 1 + visibleWidth(part) > width) break;
+    line += ` ${part}`;
+  }
+  return line;
+}
+
+function footerRight(left, right, width) {
+  const gap = width - visibleWidth(left) - visibleWidth(right) - 1;
+  return right && gap >= 2 ? left + " ".repeat(gap) + right + " " : left;
+}
+
+function footerRow(parts, right, width) {
+  const left = parts.join(" ");
+  return visibleWidth(left) <= width ? footerRight(left, right, width) : footerParts(parts, width);
+}
+
 class FooterBar {
   constructor(state) {
     this.state = state;
@@ -583,32 +629,114 @@ class FooterBar {
   invalidate() {}
   render(width) {
     const snap = this.state.snapshot || {};
+    const line1 = this.renderDesk(width);
+    const line2 = this.renderSession(snap, width);
+    const line3 = this.renderInteraction(snap, width);
+    return clampLines([line1, line2, line3], width);
+  }
+
+  renderDesk(width) {
     const serve = this.state.serveSummary || {};
-    const deskLabel = serve.desk || this.state.deskName || "desk";
-
-    // Line 1 left: desk + live serve counters + model/effort
-    const countParts = [];
-    for (const [key, lbl, fn] of [
-      ["running", "run", cBoldCyan],
-      ["review", "rev", cBoldYellow],
-      ["releases", "rel", cBoldMagenta],
-      ["asks", "ask", cBoldRed],
-    ]) {
-      const v = serve[key];
-      if (typeof v === "number" && v > 0) countParts.push(fn(`${lbl}:${v}`));
-    }
-    if (typeof serve.at === "number" && Date.now() / 1000 - serve.at > 120) {
-      countParts.push(cRed("serve:stale"));
-    }
+    const deskLabel = footerText(serve.desk) || footerText(this.state.deskName) || "desk";
     const dot = this.state.connected ? (this.state.busy ? cYellow("●") : cGreen("●")) : cGray("○");
-    const modelPart = snap.model
-      ? `${cBold(snap.model)} ${cDim(`(${snap.thought_level || "default"})`)}`
-      : cDim("connecting…");
-    let left1 = ` ${dot} ${cBold(deskLabel)}`;
-    if (countParts.length) left1 += ` ${cGray("·")} ${countParts.join(" ")}`;
-    left1 += ` ${cGray("·")} ${modelPart}`;
+    const parts = [];
+    let cost = "";
+    let noChannel = "";
+    const age = Number.isFinite(serve.at) ? Date.now() / 1000 - serve.at : null;
+    if (age === null) {
+      parts.push(cRed("后台未运行"));
+    } else if (age > 120) {
+      parts.push(cRed(`后台停更 ${Math.floor(age / 60)}m`));
+    } else {
+      if (serve.paused === true) parts.push(cBoldRed("派发暂停"));
+      if (serve.disk_low === true) parts.push(cBoldRed("磁盘低"));
+      if (serve.memory_low === true) parts.push(cBoldRed("内存低"));
+      if (Number.isFinite(serve.api_errors_since) && serve.api_errors_since > 0) {
+        const since = new Date(serve.api_errors_since * 1000);
+        if (Number.isFinite(since.getTime())) {
+          const time = [since.getHours(), since.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
+          parts.push(cBoldRed(`API出错(${time})`));
+        }
+      }
+      const push = Array.isArray(serve.push_failed)
+        ? serve.push_failed.filter((s) => typeof s === "string" && /^[A-Za-z0-9_-]{1,20}$/.test(s)).slice(0, 5)
+        : [];
+      if (push.length) parts.push(cBoldRed(`推送失败:${push.join(",")}`));
+      for (const [key, label, color] of [
+        ["releases", "发布", cBoldMagenta],
+        ["todos", "待办", cBoldRed],
+        ["running", "进行", cBoldCyan],
+        ["queued", "待跑", cCyan],
+        ["review", "待审", cBoldYellow],
+        ["failed_24h", "24h失败", cRed],
+      ]) {
+        const count = serveCount(serve[key]);
+        if (count) parts.push(color(`${label}:${count}`));
+      }
+      const atWork = serveActivity(parts, serve.at_work);
+      if (!serveCount(serve.running) && !serveCount(serve.queued) && !atWork) parts.push(cGray("空闲"));
+      if (serve.no_channel === true) noChannel = cGray("无提醒渠道");
+      if (Number.isFinite(serve.usd_24h) && serve.usd_24h >= 0) cost = cDim(`24h $${Math.round(serve.usd_24h)}`);
+    }
 
-    // Line 1 right: context budget
+    // Keep room for the first status even when a long desk name fills a narrow pane.
+    const deskWidth = Math.max(1, width - 6 - visibleWidth(parts[0]));
+    const head = ` ${dot} ${cBold(truncateToWidth(deskLabel, deskWidth, "…"))} ${cGray("·")} ${parts[0]}`;
+    parts[0] = head;
+    const left = parts.join(" ");
+    if (visibleWidth(left) > width) return footerParts(parts, width);
+    const withCost = footerRight(left, cost, width);
+    if (noChannel) {
+      const withChannel = `${left} ${noChannel}`;
+      if (visibleWidth(withChannel) <= width) {
+        const both = footerRight(withChannel, cost, width);
+        if (withCost === left || both !== withChannel) return both;
+      }
+    }
+    return withCost;
+  }
+
+  renderSession(snap, width) {
+    const model = footerText(snap.model);
+    const effort = footerText(snap.thought_level, 20) || "default";
+    const modelPart = model ? `${cBold(model)} ${cDim(`(${effort})`)}` : cDim("connecting…");
+    const aa = snap.auto_approve || {};
+    const allowN =
+      Number(aa.tier0_allow || 0) + Number(aa.tier1_cache_hit || 0) + Number(aa.tier2_allow || 0);
+    const denyN = Number(aa.tier0_deny || 0) + Number(aa.tier2_deny || 0)
+      + Number(aa.fallback_denials || 0) + Number(aa.lockdown_denials || 0);
+    const chN = !this.state.disconnected && Array.isArray(snap.challenges) ? snap.challenges.length : 0;
+    const lockdown = Array.isArray(snap.approval_lockdown) && snap.approval_lockdown.length > 0;
+    const lock = lockdown ? cBoldRed("[锁死]") : "";
+    const parts = [` ${modelPart}`, cGray(`auto ${footerText(aa.mode, 20) || "…"} A:${allowN} D:${denyN}`)];
+    if (chN > 0) parts.push(cBoldYellow(`ch:${chN}`));
+    if (lock) {
+      if (visibleWidth(parts.join(" ")) + 1 + visibleWidth(lock) > width) parts.splice(1);
+      parts.push(lock);
+    }
+    const ka = snap.keepalive;
+    if (ka && typeof ka === "object") {
+      if (ka.state === "pinging") {
+        parts.push(cCyan("cache:ping…"));
+      } else if (ka.state === "active") {
+        const sec = ka.next_ping_in_sec != null ? Math.max(0, Math.round(Number(ka.next_ping_in_sec))) : null;
+        const cd = sec != null ? `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, "0")}s` : "on";
+        const hits = Number(ka.cache_hits || 0);
+        const wMark = ka.workers_extending ? "+w" : "";
+        parts.push(cCyan(`cache:${cd}${hits > 0 ? `(${hits}✓)` : ""}${wMark}`));
+      } else if (ka.state === "paused") {
+        parts.push(cGray(`cache:暂停(${footerText(ka.paused_reason, 40) || "idle"})`));
+      } else if (ka.state === "standby") {
+        parts.push(cGray("cache:待机"));
+      } else if (ka.state === "off") {
+        parts.push(cGray("cache:关"));
+      }
+    }
+    const helpers = Array.isArray(snap.active_helpers) ? snap.active_helpers : [];
+    if (helpers.length > 0) {
+      parts.push(cMagenta(`helpers:${helpers.map((h) => `${footerText(h.role, 40)}${h.background ? "(bg)" : ""}`).join(",")}`));
+    }
+
     const used = Number(snap.context_used || 0);
     const size = Math.max(1, Number(snap.context_size || 1_048_576));
     const pct = (used / size) * 100;
@@ -619,84 +747,31 @@ class FooterBar {
     if (hardTok > 0 && used >= hardTok) ctxText = cBoldRed(ctxText + " [ROTATE]");
     else if (warnTok > 0 && used >= warnTok) ctxText = cBoldYellow(ctxText + " [HIGH]");
     else ctxText = cDim(ctxText);
-    const right1 = `${ctxText} `;
+    return footerRow(parts, ctxText, width);
+  }
 
-    const wL1 = visibleWidth(left1);
-    const wR1 = visibleWidth(right1);
-    let line1;
-    if (wL1 + wR1 + 2 <= width) {
-      line1 = left1 + " ".repeat(width - wL1 - wR1) + right1;
-    } else {
-      line1 = truncateToWidth(`${left1}  ${right1}`, width);
-    }
-
-    // Line 2: auto-approve counters, active helpers, stall warning, tool toggle state, ctrl-c hint
-    const aa = snap.auto_approve || {};
-    const allowN =
-      Number(aa.tier0_allow || 0) + Number(aa.tier1_cache_hit || 0) + Number(aa.tier2_allow || 0);
-    const denyN = Number(aa.tier0_deny || 0) + Number(aa.tier2_deny || 0)
-      + Number(aa.fallback_denials || 0) + Number(aa.lockdown_denials || 0);
-    const chN = Array.isArray(snap.challenges) ? snap.challenges.length : 0;
-    const helpers = Array.isArray(snap.active_helpers) ? snap.active_helpers : [];
-    const stall = snap.stall || {};
-
-    const approvalCounts = cGray(`auto ${aa.mode || "…"} A:${allowN} D:${denyN}`);
-    const parts2 = [chN > 0 ? `${approvalCounts} ${cBoldYellow(`ch:${chN}`)}` : approvalCounts];
-    const ka = snap.keepalive;
-    if (ka && typeof ka === "object") {
-      if (ka.state === "pinging") {
-        parts2.push(cCyan("cache:ping…"));
-      } else if (ka.state === "active") {
-        const sec = ka.next_ping_in_sec != null ? Math.max(0, Math.round(Number(ka.next_ping_in_sec))) : null;
-        const cd = sec != null ? `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, "0")}s` : "on";
-        const hits = Number(ka.cache_hits || 0);
-        const wMark = ka.workers_extending ? "+w" : "";
-        parts2.push(cCyan(`cache:${cd}${hits > 0 ? `(${hits}✓)` : ""}${wMark}`));
-      } else if (ka.state === "paused") {
-        parts2.push(cGray(`cache:暂停(${ka.paused_reason || "idle"})`));
-      } else if (ka.state === "standby") {
-        parts2.push(cGray("cache:待机"));
-      } else if (ka.state === "off") {
-        parts2.push(cGray("cache:关"));
-      }
-    }
-    if (helpers.length > 0) {
-      parts2.push(cMagenta(`helpers:${helpers.map((h) => `${h.role}${h.background ? "(bg)" : ""}`).join(",")}`));
-    }
-    if (stall.stalled) {
-      parts2.push(cBoldYellow(`[STALL ${Math.round(Number(stall.elapsed_sec || 0))}s]`));
-    }
+  renderInteraction(snap, width) {
+    const parts = [];
     const toolDetails = { latest: "工具详情:最近/失败", all: "工具详情:全开" }[this.state.toolDetailMode];
-    if (toolDetails) {
-      parts2.unshift(cCyan(toolDetails));
-    }
-    if (this.state.queuedPrompts > 0) {
-      parts2.push(cYellow(`排队:${this.state.queuedPrompts}`));
-    }
-    const indent2 = toolDetails && visibleWidth(toolDetails) + 3 > width ? " " : "   ";
-    let left2 = indent2 + parts2.join(cGray(" · "));
+    if (toolDetails) parts.push(cCyan(toolDetails));
     const pendingSteers = Number(snap.pending_steers || 0);
-    let steerRow;
-    if (pendingSteers > 0) {
-      const badge = cYellow(`引导:${pendingSteers}`);
-      const withBadge = left2 + cGray(" · ") + badge;
-      if (visibleWidth(withBadge) <= width) left2 = withBadge;
-      else steerRow = `   ${badge}`;
+    const steer = pendingSteers > 0 ? cYellow(`引导:${pendingSteers}`) : "";
+    if (this.state.queuedPrompts > 0) {
+      const queue = cYellow(`排队:${this.state.queuedPrompts}`);
+      if (!steer || visibleWidth(` ${[...parts, queue, steer].join(" ")}`) <= width) parts.push(queue);
     }
-    const right2 = this.state.ctrlCHint
-      ? `${cYellow("再按一次 Ctrl+C 退出")} `
-      : `${cGray("Ctrl+O 工具 · /help · /quit")} `;
-
-    const wL2 = visibleWidth(left2);
-    const wR2 = visibleWidth(right2);
-    let line2;
-    if (wL2 + wR2 + 2 <= width) {
-      line2 = left2 + " ".repeat(width - wL2 - wR2) + right2;
-    } else {
-      line2 = truncateToWidth(left2, width, toolDetails ? "" : undefined);
-    }
-
-    return clampLines(steerRow ? [line1, line2, steerRow] : [line1, line2], width);
+    if (steer) parts.push(steer);
+    const pause = footerText(snap.inbox_retry_paused, 40);
+    if (pause) parts.push(cBoldYellow(`收件箱暂停(${pause})`));
+    const inbox = Number(snap.inbox_pending);
+    if (Number.isFinite(inbox) && inbox > 0) parts.push(cCyan(`收件箱:${inbox}`));
+    const stall = snap.stall || {};
+    if (stall.stalled) parts.push(cBoldYellow(`[STALL ${Math.round(Number(stall.elapsed_sec || 0))}s]`));
+    if (parts.length > 0) parts[0] = ` ${parts[0]}`;
+    const hint = this.state.disconnected ? cDim("Enter/q/Ctrl+C 退出")
+      : this.state.ctrlCHint ? cYellow("再按一次 Ctrl+C 退出")
+        : cGray("Ctrl+O 工具 · /help · /quit");
+    return footerRow(parts, hint, width);
   }
 }
 
@@ -897,6 +972,7 @@ function main() {
       { value: "xhigh", label: "xhigh", description: "最高档推理" },
     ],
     connected: false,
+    disconnected: false,
     busy: false,
     busySince: 0,
     queuedPrompts: 0,
@@ -957,10 +1033,9 @@ function main() {
   let sock = null;
   let exiting = false;
   let gracefulShutdown = false;
-  let disconnected = false;
 
   function sendJson(obj) {
-    if (disconnected || !sock || sock.destroyed) return;
+    if (state.disconnected || !sock || sock.destroyed) return;
     try {
       sock.write(JSON.stringify(obj) + "\n");
     } catch {
@@ -1639,7 +1714,7 @@ function main() {
 
   // ── Global keyboard shortcuts ────────────────────────────────────────────
   tui.addInputListener((data) => {
-    if (disconnected) {
+    if (state.disconnected) {
       if ((matchesKey(data, "enter") && !matchesKey(data, "ctrl+j"))
         || matchesKey(data, "q") || matchesKey(data, "ctrl+c")) {
         requestQuit();
@@ -1751,7 +1826,7 @@ function main() {
 
   // ── Editor submit handler ────────────────────────────────────────────────
   editor.onSubmit = (rawText) => {
-    if (disconnected) return;
+    if (state.disconnected) return;
     const raw = String(rawText || "");
     const text = raw.trim();
     if (!text) return;
@@ -2209,8 +2284,8 @@ function main() {
   }
 
   function holdDisconnected(reason) {
-    if (gracefulShutdown || exiting || disconnected) return;
-    disconnected = true;
+    if (gracefulShutdown || exiting || state.disconnected) return;
+    state.disconnected = true;
     state.connected = false;
     state.busy = false;
     if (state.ctrlCTimer) clearTimeout(state.ctrlCTimer);
@@ -2241,7 +2316,7 @@ function main() {
   sock.on("data", (chunk) => {
     lineBuf += chunk;
     let idx;
-    while (!exiting && !disconnected && (idx = lineBuf.indexOf("\n")) !== -1) {
+    while (!exiting && !state.disconnected && (idx = lineBuf.indexOf("\n")) !== -1) {
       const line = lineBuf.slice(0, idx).trim();
       lineBuf = lineBuf.slice(idx + 1);
       if (!line) continue;

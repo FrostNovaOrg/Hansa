@@ -512,6 +512,104 @@ const widthsOk = (name, lines, width) => {
   }
 };
 
+async function checkStatusFooter() {
+  const app = await launch({ realComponents: Boolean(real) });
+  const footer = app.screen.children.at(-1);
+  const at = Date.now() / 1000;
+  const page = "https://example.invalid/desk";
+  const snapshot = {
+    model: "gemini", thought_level: "high", context_used: 400_000,
+    auto_approve: { mode: "auto", tier0_allow: 2, tier1_cache_hit: 1, tier2_allow: 2, lockdown_denials: 2 },
+    challenges: [{}, {}], approval_lockdown: ["session"],
+    keepalive: { state: "active", next_ping_in_sec: 200, cache_hits: 3, workers_extending: true },
+    active_helpers: [{ role: "scout", background: true }], pending_steers: 2,
+    inbox_retry_paused: "rate_limit\n\u0007", inbox_pending: "4", stall: { stalled: true, elapsed_sec: 12.6 },
+  };
+  const render = (width = 120) => {
+    const lines = footer.render(width);
+    assert.equal(lines.length, 3, `footer height at ${width}`);
+    widthsOk("status footer", lines, width);
+    assert(lines.every((line) => !line.includes(page)));
+    return lines;
+  };
+  app.reply("init", { desk_name: "fallback", snapshot });
+  assert.match(render()[0], /fallback.*\x1b\[31m后台未运行/);
+  const update = (summary) => app.reply("status", { serve_summary: { at, page, ...summary } });
+  update({ at: at - 190, desk: "old", paused: true, todos: 2, usd_24h: 10 });
+  assert.match(render()[0], /old.*\x1b\[31m后台停更 3m/);
+  assert.doesNotMatch(render()[0], /派发暂停|待办:|24h \$/);
+
+  update({ desk: "Desk\u0085\nA\u0007", paused: true, disk_low: true, memory_low: true,
+    api_errors_since: new Date(2025, 4, 1, 9, 7).getTime() / 1000,
+    push_failed: ["bark", "https://push.invalid/key", "svc_2", "x\n", {}], releases: 2, todos: 3,
+  });
+  const alertLine = render()[0];
+  assert.match(alertLine, /\x1b\[1mDesk A\x1b\[0m/);
+  const red = (label) => `${ESC}[1;31m${label}${ESC}[0m`;
+  const alerts = ["派发暂停", "磁盘低", "内存低", "API出错(09:07)", "推送失败:bark,svc_2"].map(red);
+  const alertAndWait = [...alerts, `${ESC}[1;35m发布:2${ESC}[0m`, red("待办:3")];
+  let from = 0;
+  for (const badge of alertAndWait) {
+    const index = alertLine.indexOf(badge, from);
+    assert(index >= 0, `missing or out of order: ${plain(badge)}`);
+    from = index + badge.length;
+  }
+  assert.doesNotMatch(plain(alertLine), /\p{Cc}|push\.invalid/);
+  const narrowAlert = render(30)[0];
+  assert(narrowAlert.includes(red("派发暂停")));
+  assert(narrowAlert.includes(red("磁盘低")));
+  assert.doesNotMatch(narrowAlert, /待办|24h \$/);
+
+  const work = [null, { kind: "unknown", id: 1 }, { kind: "release", id: "9" }, { kind: "release", id: 9 },
+    { kind: "watch", id: 11 }, { kind: "try", lane: "codex" }, { kind: "try", lane: 42 }];
+  update({ desk: "demo", releases: 2, todos: 3, asks: 99, running: 1, queued: 2, review: 3, failed_24h: 4,
+    no_channel: true, at_work: work, usd_24h: 132.8 });
+  const [desk, session, interaction] = render();
+  assert.match(plain(desk), /发布:2 待办:3 进行:1 待跑:2 待审:3 24h失败:4 发布#9进行中 发布#11监测 \+1项 无提醒渠道 +24h \$133/);
+  assert.doesNotMatch(desk, /ask|99|空闲|排队|codex/);
+  assert.match(plain(session), /gemini \(high\) auto auto A:5 D:2 ch:2 \[锁死\] cache:3m20s\(3✓\)\+w helpers:scout\(bg\) +ctx .*\[HIGH\]/);
+  assert(session.includes(red("[锁死]")));
+  assert.match(interaction, /\x1b\[1;33m收件箱暂停\(rate_limit\)\x1b\[0m/);
+  assert.match(interaction, /\x1b\[36m收件箱:4\x1b\[0m/);
+  assert.match(interaction, /\[STALL 13s\]/);
+  assert.match(interaction, /Ctrl\+O 工具 · \/help · \/quit/);
+
+  app.reply("status", { queued_prompts: 5 });
+  app.press(real ? "\x0f" : "ctrl+o");
+  assert.match(plain(render()[2]), /工具详情:最近\/失败 排队:5 引导:2/);
+  assert.match(render(20)[2], /工具详情:最近\/失败/);
+  assert.match(render(30)[2], /引导:2/);
+  assert.doesNotMatch(render(30)[2], /Ctrl\+O|\/help|\/quit/);
+  for (let width = 20; width <= 120; width++) render(width);
+  app.press(real ? "\x03" : "ctrl+c");
+  assert.match(render()[2], /\x1b\[33m再按一次 Ctrl\+C 退出\x1b\[0m/);
+
+  update({ at_work: [{ kind: "try", lane: "a\u001b\nb" + "z".repeat(30), target: page }], usd_24h: 0 });
+  assert.match(plain(render()[0]), /工作线a bz{17}试跑 +24h \$0/);
+  assert.doesNotMatch(render()[0], /空闲/);
+  update({ desk: "x", no_channel: true, usd_24h: 0 });
+  assert.match(plain(render()[0]), /空闲 无提醒渠道 +24h \$0/);
+  assert.match(render(23)[0], /空闲.*24h \$0/);
+  assert.doesNotMatch(render(23)[0], /无提醒渠道/);
+  assert.match(render(20)[0], /空闲/);
+  update({ desk: 12, asks: 9, paused: "true", disk_low: 1, memory_low: [], api_errors_since: Number.MAX_VALUE,
+    push_failed: ["z".repeat(21), "one", "two", "three", "four", "five", "six"], no_channel: 1,
+    releases: -1, todos: "2", running: 1.5, queued: -5, review: null, failed_24h: true, usd_24h: -1,
+    at_work: [{ kind: "watch", id: 0 }, { kind: "try", lane: "\u0000\n" }],
+  });
+  const clean = plain(render()[0]);
+  assert.match(clean, /fallback.*推送失败:one,two,three,four,five 空闲/);
+  assert.doesNotMatch(clean, /six|派发暂停|磁盘低|内存低|API出错|无提醒渠道|发布:|待办:|进行:|待跑:|待审:|24h|监测|试跑/);
+  update({ at: "123", usd_24h: 0 });
+  assert.match(render()[0], /后台未运行/);
+  assert.doesNotMatch(render()[0], /24h \$/);
+  app.reply("status", { snapshot: { model: "gemini", context_used: 440_000, approval_lockdown: "session" } });
+  assert.match(render()[1], /\[ROTATE\]/);
+  assert.doesNotMatch(render()[1], /锁死|ch:/);
+  assert.doesNotMatch(render()[2], /收件箱|引导:|STALL/);
+}
+await checkStatusFooter();
+
 // ── g6 (3): the expanded tool view shows up to 40 output lines and colours unified diffs ──
 {
   assert.equal(m.TOOL_OUTPUT_LINES_EXPANDED, 40);
@@ -1184,7 +1282,10 @@ async function checkDisconnect({ realComponents = false } = {}) {
     ["end", "协调席连接已关闭", ctrlC],
   ]) {
     const app = await launch({ realComponents });
-    app.reply("init", { snapshot: { busy: true } });
+    app.reply("init", { snapshot: { busy: true, challenges: [{}] } });
+    const footer = app.screen.children.at(-1);
+    assert.match(footer.render(120)[1], /ch:1/);
+    assert.match(footer.render(120)[2], /Ctrl\+O 工具 · \/help · \/quit/);
     app.editor.onSubmit("/effort");
     app.editor.setText("unsent draft");
     assert(app.screen.overlay);
@@ -1197,6 +1298,14 @@ async function checkDisconnect({ realComponents = false } = {}) {
     assert.equal(app.activity.children.length, 0);
     assert.equal(app.exitCodes.length, 0);
     assert.equal(app.screen.stops, undefined);
+    assert.doesNotMatch(footer.render(120)[1], /ch:/);
+    assert.match(footer.render(120)[2], /\x1b\[2mEnter\/q\/Ctrl\+C 退出\x1b\[0m/);
+    for (let width = 20; width <= 120; width++) {
+      const lines = footer.render(width);
+      assert.equal(lines.length, 3);
+      assert.doesNotMatch(lines[2], /Ctrl\+O|\/help|\/quit/);
+      widthsOk("disconnected footer", lines, width);
+    }
     const notices = app.transcript.children.filter((child) => plain(child.badge || "") === "[disconnected]");
     assert.equal(notices.length, 1);
     const [notice] = notices;
@@ -1251,7 +1360,7 @@ async function checkHelpAndFooter(app, autocomplete) {
   for (let width = 20; width <= 120; width++) widthsOk("help notice", help.render(width), width);
   const footer = app.screen.children.at(-1);
   assert.match(footer.render(120)[1], /\x1b\[1;33mch:2\x1b\[0m/);
-  assert.match(footer.render(120)[1], /\/help/);
+  assert.match(footer.render(120)[2], /\/help/);
   app.reply("status", { snapshot: { challenges: [], busy: false } });
   assert.doesNotMatch(footer.render(120)[1], /ch:/);
 }
@@ -1435,7 +1544,8 @@ async function checkMidturnSteering(realComponents) {
 
     const withBadge = pendingFooter[width - 20];
     widthsOk("pending steer footer", withBadge, width);
-    assert(withBadge.some((line) => line.includes(`${ESC}[33m引导:2`)));
+    assert.equal(withBadge.length, 3);
+    assert(withBadge[2].includes(`${ESC}[33m引导:2`));
     assert(footer.render(width).every((line) => !line.includes("引导:")));
     if (realComponents) widthsOk("real steering transcript", app.transcript.render(width), width);
   }
