@@ -5,6 +5,10 @@ Injected per-session via ACP `session/new` `mcpServers` (zero global MCP config 
 Forwards `hansa_helper(role, prompt, cwd?, model?, thought_level?, max_turns?)` calls over
 the private 0600 Unix socket (`$HANSA_HOOK_RPC_SOCKET`) to the ACP Host's `HelperBroker`, authenticated with
 the per-launch token in `$HANSA_HELPER_RPC_TOKEN` (only this server's environment has it).
+
+Requests are read continuously; each `tools/call` runs in a worker thread, so parallel helper calls run at the same
+time, and every response frame is written whole under one stdout lock. With `background=true` the host answers at
+once with a run id and delivers the helper's final summary to the coordinator later, as an untrusted `[hansa]` turn.
 """
 from __future__ import annotations
 
@@ -12,6 +16,8 @@ import json
 import os
 import socket
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 SERVER_NAME = "hansa-helper"
@@ -22,6 +28,8 @@ RPC_TIMEOUT_SEC = 600.0
 # The host's per-launch helper RPC token: set only in this MCP server's own environment (session/new mcpServers),
 # never in the agent's or its shells' environment; the host rejects a helper_call without it.
 TOKEN_ENV = "HANSA_HELPER_RPC_TOKEN"
+MAX_CONCURRENT_CALLS = 16  # tools/call requests running at once; further ones queue in the executor
+_STDOUT_LOCK = threading.Lock()  # one response frame at a time: frames never interleave on stdout
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -62,6 +70,14 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "integer",
                     "description": "Optional hard limit on tool calls for this helper run (1-200).",
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional: run the helper in the background without blocking. Returns a run_id at once; "
+                        "Hansa delivers the helper's final summary to this session as an untrusted [hansa] "
+                        "notification when it finishes and you are idle. Finish your turn instead of waiting."
+                    ),
+                },
             },
             "required": ["role", "prompt"],
         },
@@ -92,12 +108,11 @@ def _read_message() -> tuple[dict[str, Any] | None, str]:
 
 def _write_message(msg: dict[str, Any], mode: str = "ndjson") -> None:
     payload = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    stdout = sys.stdout.buffer
-    if mode == "lsp":
-        stdout.write(f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload)
-    else:
-        stdout.write(payload + b"\n")
-    stdout.flush()
+    frame = f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload if mode == "lsp" else payload + b"\n"
+    with _STDOUT_LOCK:
+        stdout = sys.stdout.buffer
+        stdout.write(frame)
+        stdout.flush()
 
 
 def _call_broker(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -139,6 +154,16 @@ def _call_broker(arguments: dict[str, Any]) -> dict[str, Any]:
             "content": [{"type": "text", "text": str(resp.get("error") or "Helper call failed.")}],
             "isError": True,
         }
+    if resp.get("background") is True:
+        role = resp.get("role")
+        text = (
+            f"[hansa_helper:{role} | background | run_id={resp.get('run_id')} | model={resp.get('model')} "
+            f"| thought={resp.get('thought_level') or 'default'}]\n\n"
+            f"The {role} helper is running in the background (run_id={resp.get('run_id')}). Hansa will deliver its "
+            "final summary to this session as an untrusted [hansa] notification when it finishes; finish your "
+            "turn instead of waiting or polling for it."
+        )
+        return {"content": [{"type": "text", "text": text}], "isError": False}
     header = (
         f"[hansa_helper:{resp.get('role')} | model={resp.get('model')} "
         f"| thought={resp.get('thought_level') or 'default'} | calls={resp.get('tool_calls')} "
@@ -189,17 +214,49 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
-def main() -> int:
-    while True:
-        try:
-            req, mode = _read_message()
-        except Exception:
-            break
-        if req is None:
-            break
+def _run_tool_call(req: dict[str, Any], mode: str) -> None:
+    """One tools/call in a worker thread: always answers its own id, never raises."""
+    try:
         resp = _handle_request(req)
-        if resp is not None:
-            _write_message(resp, mode=mode)
+    except Exception as exc:  # noqa: BLE001 - an internal error answers the call instead of dropping it
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req.get("id"),
+            "error": {"code": -32603, "message": f"Internal error: {type(exc).__name__}"},
+        }
+    if resp is None:
+        return
+    try:
+        _write_message(resp, mode=mode)
+    except (OSError, ValueError):  # the client went away
+        pass
+
+
+def main() -> int:
+    """Read requests until EOF; tools/call runs concurrently, the rest is answered inline. At EOF the calls still
+    running finish and answer before the process exits."""
+    executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_CALLS, thread_name_prefix="hansa-helper-call")
+    try:
+        while True:
+            try:
+                req, mode = _read_message()
+            except Exception:
+                break
+            if req is None:
+                break
+            if not isinstance(req, dict):
+                continue
+            if req.get("method") == "tools/call" and req.get("id") is not None:
+                executor.submit(_run_tool_call, req, mode)
+                continue
+            resp = _handle_request(req)
+            if resp is not None:
+                try:
+                    _write_message(resp, mode=mode)
+                except (OSError, ValueError):
+                    break
+    finally:
+        executor.shutdown(wait=True)
     return 0
 
 

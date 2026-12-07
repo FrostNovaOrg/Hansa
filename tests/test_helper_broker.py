@@ -361,5 +361,270 @@ class HelperBrokerResetTest(DeskCase):
         asyncio.run(run())
 
 
+# helper_mcp.py run as its own process with _call_broker replaced by a delay (no socket): stdio, threads and framing
+MCP_DELAY_WRAPPER = """
+import json, sys, threading, time
+sys.path.insert(0, sys.argv[1])
+from hansa.acp_host import helper_mcp
+
+delay = float(sys.argv[2])
+running = {"now": 0, "peak": 0}
+lock = threading.Lock()
+
+def fake_call(arguments):
+    with lock:
+        running["now"] += 1
+        running["peak"] = max(running["peak"], running["now"])
+    time.sleep(delay)
+    with lock:
+        peak = running["peak"]
+        running["now"] -= 1
+    return {"content": [{"type": "text", "text": f"{arguments.get('prompt')} peak={peak}"}], "isError": False}
+
+helper_mcp._call_broker = fake_call
+raise SystemExit(helper_mcp.main())
+"""
+
+
+def _tool_call(req_id, prompt, **extra):
+    return {"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+            "params": {"name": "hansa_helper", "arguments": {"role": "scout", "prompt": prompt, **extra}}}
+
+
+class HelperMCPConcurrencyTest(unittest.TestCase):
+    """g10 Part 1: parallel hansa_helper calls run at the same time; response frames never interleave."""
+
+    def _run_main(self, data: bytes, fake_call):
+        import io
+        import time
+        from unittest import mock
+
+        from hansa.acp_host import helper_mcp
+
+        stdin = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8")
+        out = io.BytesIO()
+        stdout = io.TextIOWrapper(out, encoding="utf-8")
+        with mock.patch.object(helper_mcp, "_call_broker", fake_call), \
+                mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout):
+            t0 = time.monotonic()
+            rc = helper_mcp.main()
+            took = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        return out.getvalue(), took
+
+    def test_two_overlapping_tool_calls_run_concurrently_in_process(self) -> None:
+        import threading
+        import time
+
+        delay = 0.8
+        both_in = threading.Barrier(2, timeout=10)  # broken (and the test failed) if the calls ran one after another
+
+        def fake_call(arguments):
+            both_in.wait()
+            time.sleep(delay)
+            return {"content": [{"type": "text", "text": arguments["prompt"]}], "isError": False}
+
+        data = "".join(json.dumps(m) + "\n" for m in (
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            _tool_call(11, "first"),
+            _tool_call(12, "second"),
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        )).encode("utf-8")
+        raw, took = self._run_main(data, fake_call)
+        frames = [json.loads(line) for line in raw.decode("utf-8").splitlines()]  # each line one whole frame
+        by_id = {f["id"]: f for f in frames}
+        self.assertEqual(sorted(by_id), [1, 2, 11, 12])
+        self.assertEqual(len(frames), 4)
+        self.assertEqual(by_id[11]["result"]["content"][0]["text"], "first")
+        self.assertEqual(by_id[12]["result"]["content"][0]["text"], "second")
+        for f in frames:
+            self.assertEqual(f["jsonrpc"], "2.0")
+        self.assertLess(took, 2 * delay)  # wall time under the sum of the two delays
+        # the light ping is answered inline before the slow tool calls finish
+        self.assertLess([f["id"] for f in frames].index(2), [f["id"] for f in frames].index(11))
+
+    def test_lsp_framed_calls_answer_whole_frames(self) -> None:
+        import threading
+
+        both_in = threading.Barrier(2, timeout=10)
+
+        def fake_call(arguments):
+            both_in.wait()
+            return {"content": [{"type": "text", "text": arguments["prompt"] * 2000}], "isError": False}
+
+        data = b""
+        for msg in (_tool_call("a", "x"), _tool_call("b", "y")):
+            body = json.dumps(msg).encode("utf-8")
+            data += f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+        raw, _ = self._run_main(data, fake_call)
+        got = {}
+        while raw:
+            head, _, rest = raw.partition(b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"Content-Length: "), head[:40])
+            length = int(head.split(b":", 1)[1])
+            frame = json.loads(rest[:length].decode("utf-8"))
+            got[frame["id"]] = frame["result"]["content"][0]["text"]
+            raw = rest[length:]
+        self.assertEqual(got, {"a": "x" * 2000, "b": "y" * 2000})
+
+    def test_a_failing_tool_call_still_answers_its_own_id(self) -> None:
+        def fake_call(arguments):
+            raise RuntimeError("boom")
+
+        raw, _ = self._run_main((json.dumps(_tool_call(5, "x")) + "\n").encode("utf-8"), fake_call)
+        frame = json.loads(raw.decode("utf-8"))
+        self.assertEqual(frame["id"], 5)
+        self.assertEqual(frame["error"]["code"], -32603)
+
+    def test_two_overlapping_tool_calls_run_concurrently_over_real_stdio(self) -> None:
+        import tempfile
+        import time
+
+        delay = 1.0
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapper = Path(tmp) / "mcp_delay_wrapper.py"
+            wrapper.write_text(MCP_DELAY_WRAPPER, encoding="utf-8")
+            data = "".join(json.dumps(m) + "\n" for m in (_tool_call(1, "one"), _tool_call(2, "two")))
+            t0 = time.monotonic()
+            proc = subprocess.run([sys.executable, str(wrapper), str(REPO_ROOT), str(delay)], input=data, text=True,
+                                  capture_output=True, timeout=30, check=True)
+            took = time.monotonic() - t0
+        frames = [json.loads(line) for line in proc.stdout.splitlines()]
+        texts = {f["id"]: f["result"]["content"][0]["text"] for f in frames}
+        self.assertEqual(sorted(texts), [1, 2])
+        self.assertTrue(texts[1].startswith("one "))
+        self.assertTrue(texts[2].startswith("two "))
+        self.assertIn("peak=2", " ".join(texts.values()))  # both calls were in flight at once
+        self.assertLess(took, 2 * delay + 1.5)  # under the serialized sum plus interpreter start-up room
+
+    def test_background_response_and_schema(self) -> None:
+        from unittest import mock
+
+        from hansa.acp_host import helper_mcp
+
+        props = helper_mcp.TOOLS[0]["inputSchema"]["properties"]
+        self.assertEqual(props["background"]["type"], "boolean")
+        self.assertIn("run_id", props["background"]["description"])
+        self.assertNotIn("background", helper_mcp.TOOLS[0]["inputSchema"]["required"])
+
+        replies = [
+            {"ok": True, "background": True, "run_id": "abc123def456", "role": "scout", "model": "gemini-4-hydrogen",
+             "thought_level": "low", "status": "running"},
+            {"ok": True, "role": "scout", "model": "gemini-4-neon", "thought_level": "high", "tool_calls": 3,
+             "duration_ms": 120, "output": "the report"},
+        ]
+
+        class FakeSock:
+            def __init__(self, *_a):
+                self._reply = json.dumps(replies.pop(0)).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def settimeout(self, _t): ...
+            def connect(self, _p): ...
+            def sendall(self, _d): ...
+            def shutdown(self, _h): ...
+
+            def recv(self, _n):
+                out, self._reply = self._reply, b""
+                return out
+
+        env = {"HANSA_HOOK_RPC_SOCKET": "/x.sock", helper_mcp.TOKEN_ENV: "t"}
+        with mock.patch.object(helper_mcp.socket, "socket", FakeSock), mock.patch.dict(os.environ, env):
+            bg = helper_mcp._call_broker({"role": "scout", "prompt": "p", "background": True})
+            sync = helper_mcp._call_broker({"role": "scout", "prompt": "p"})
+        self.assertFalse(bg["isError"])
+        text = bg["content"][0]["text"]
+        for word in ("scout", "abc123def456", "gemini-4-hydrogen", "low", "background", "[hansa]"):
+            self.assertIn(word, text)
+        # the synchronous answer keeps its format
+        self.assertEqual(sync["content"][0]["text"],
+                         "[hansa_helper:scout | model=gemini-4-neon | thought=high | calls=3 | 120ms]\n\nthe report")
+
+
+class HelperBrokerBackgroundTest(DeskCase):
+    """g10 Part 1: the broker side of background runs (run id, flags, events tagged with the run id)."""
+
+    def _broker(self, events):
+        return helper_broker.HelperBroker(
+            desk=self.desk, command_factory=lambda _r: [], base_env={}, hook_rpc_socket="", authorized_repos=[],
+            policy={}, coordinator_model="gemini-4-neon", on_event=events.append, warm_pool=True)
+
+    def test_prepare_call_checks_without_starting_anything(self) -> None:
+        broker = self._broker([])
+        self.assertFalse(broker.prepare_call(role="builder", prompt="x")["ok"])
+        self.assertFalse(broker.prepare_call(role="scout", prompt=" ")["ok"])
+        self.assertIn("outside", broker.prepare_call(role="scout", prompt="x", cwd="/etc")["error"])
+        for turns in (500, 0, 1.5, True, "2.5", "9" * 5000, "0" * 5000, "-0", "+" + "0" * 4000 + "201"):
+            self.assertIn("max_turns", broker.prepare_call(role="scout", prompt="x", max_turns=turns)["error"])
+        self.assertIn("cwd", broker.prepare_call(role="scout", prompt="x", cwd=False)["error"])
+        self.assertEqual(helper_broker.parse_max_turns("0" * 5000 + "1"), (1, ""))
+        self.assertEqual(helper_broker.parse_max_turns("+" + "0" * 5000 + "200"), (200, ""))
+        spec = broker.prepare_call(role=" Reviewer ", prompt="x", max_turns="200")
+        self.assertTrue(spec["ok"])
+        self.assertEqual((spec["role"], spec["max_turns"], spec["cwd"]), ("reviewer", 200, self.desk.root))
+        self.assertIsNone(broker._standby)
+        self.assertEqual(broker.active_runs, {})
+
+    def test_event_callback_tags_the_run_id(self) -> None:
+        events: list = []
+        broker = self._broker(events)
+        cb = broker._event_callback("run-a")
+        cb({"type": "text_chunk", "role": "helper:scout", "session_id": "s"})
+        cb({"type": "text_chunk", "run_id": "kept"})
+        self.assertEqual([e["run_id"] for e in events], ["run-a", "kept"])
+        self.assertEqual(broker._event_callback(helper_broker.STANDBY_RUN_ID), events.append)  # a standby has no run
+
+    def test_a_claimed_standby_runs_in_the_background_with_its_events_tagged(self) -> None:
+        events: list = []
+        broker = self._broker(events)
+
+        class Standby:
+            def __init__(self):
+                self.is_running = True
+                self.session_id = ""
+                self.transcript = None
+                self.role = "helper:standby"
+                self._on_event = broker._event_callback(helper_broker.STANDBY_RUN_ID)
+                self._on_permission = None
+                self.closed = False
+
+            async def new_session(self, **_kw):
+                from hansa.acp_host.session_driver import TranscriptBuffer
+
+                self.session_id = "hlp-standby"
+                self.transcript = TranscriptBuffer()
+
+            async def prompt(self, text, **kw):
+                self.ctx = broker.lookup_session(self.session_id, helper_broker.STANDBY_RUN_ID)
+                res = self._on_event({"type": "text_chunk", "role": self.role, "session_id": self.session_id})
+                if asyncio.iscoroutine(res):
+                    await res
+                return {"text": "done", "usage": {}, "tool_calls_count": 0}
+
+            async def close(self, **_kw):
+                self.closed = True
+
+        standby = Standby()
+        broker._standby = standby
+        broker.schedule_warm_up = lambda: None
+
+        res = asyncio.run(broker.run_helper(role="scout", prompt="look", run_id="given-run-id", background=True,
+                                            launch_origin="principal"))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["run_id"], "given-run-id")
+        self.assertTrue(res["background"])
+        self.assertTrue(standby.ctx.background)
+        self.assertTrue(standby.ctx.from_standby)
+        self.assertEqual(standby.ctx.launch_origin, "principal")
+        self.assertEqual(events, [{"type": "text_chunk", "role": "helper:scout", "session_id": "hlp-standby",
+                                   "run_id": "given-run-id"}])
+        self.assertTrue(standby.closed)
+
+
 if __name__ == "__main__":
     unittest.main()
