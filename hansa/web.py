@@ -29,7 +29,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import alert, cost, disk, gaps, goals, history, notes, pictures, release, views
+from . import alert, cost, disk, gaps, goals, history, notes, pictures, price_catalog, release, views
 from .desk import Desk, KeyScrubError, SettingsError, account_web_token, compact_settings, coordinator_adapter_kind, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
 from .run import CHECK_PROVIDER_TIMEOUT, check_provider
 from .run_providers import run_output_hidden
@@ -160,6 +160,8 @@ def _desk_forward_timeout(path: str, *, post: bool) -> float:
         route = urllib.parse.urlparse("/" + path.lstrip("/")).path
         if route == "/api/check":
             return CHECK_PROVIDER_TIMEOUT + 5
+        if route == "/api/prices/fetch":
+            return 25
         if route in ("/api/alert/test", "/api/alert/push-test"):
             from .alert_services import SERVICES
             push = max(service.deadline_s for service in SERVICES.values())
@@ -812,6 +814,18 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                                             "problem_details": [{"code": code, "values": {}}]})
                 if path == "/api/settings":
                     return self._send(200, _save_settings(desk, body))
+                if path == "/api/prices/fetch":
+                    targets = body.get("targets")
+                    if "targets" in body and (
+                        not isinstance(targets, list) or len(targets) > price_catalog.MAX_TARGETS
+                        or any(not isinstance(t, dict) or not isinstance(t.get("model"), str)
+                               or any(not isinstance(t.get(k, ""), str) for k in ("kind", "base_url"))
+                               for t in targets)
+                    ):
+                        return self._bad_request("invalid_type", "targets",
+                                                 "targets must be a list of up to 200 objects with a model string"
+                                                 " and optional kind and base_url strings")
+                    return self._send(200, price_catalog.fetch_desk_prices(desk, targets))
                 if path == "/api/key":
                     provider = _post_text(body["provider"], "provider")
                     desk.write_key(provider, _post_text(body.get("key", ""), "key"), by="page")

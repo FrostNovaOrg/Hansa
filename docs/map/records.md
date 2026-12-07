@@ -1,4 +1,4 @@
-# `hansa/goals.py`, `hansa/gaps.py`, `hansa/notes.py`, `hansa/cost.py`, `hansa/after.py`, `hansa/rests.py`
+# `hansa/goals.py`, `hansa/gaps.py`, `hansa/notes.py`, `hansa/cost.py`, `hansa/price_catalog.py`, `hansa/after.py`, `hansa/rests.py`
 
 ## Responsibility
 
@@ -10,6 +10,7 @@ The desk's records beside the tasks themselves. `hansa/goals.py`: goals and prod
 - `hansa/gaps.py::collect` and `hansa/gaps.py::mark`: findings, and their outcome.
 - `hansa/notes.py::archive`: moving a section out of a note.
 - `hansa/cost.py::report`, `hansa/cost.py::task_runs`, `hansa/cost.py::scan` and `hansa/cost.py::price_for`: what `hansa cost` and the page's cost add up.
+- `hansa/price_catalog.py::fetch_desk_prices` downloads the public models.dev catalog on request. `hansa/price_catalog.py::lookup_prices` matches settings and unpriced usage from the last 30 days locally. Only Save writes the reviewed prices.
 - `hansa/after.py::validate` and `hansa/after.py::pending`: dependencies at `hansa add`, and what a task still waits for.
 - `hansa/rests.py::start_rest`, `hansa/rests.py::end_rest` and `hansa/rests.py::record`: a provider's rest, here and account-wide.
 

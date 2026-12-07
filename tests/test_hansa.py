@@ -19039,6 +19039,7 @@ from tests.test_page import PageTest  # noqa: E402 - the page, split out of Desk
 from tests.test_page import ForwardedDeskRequestTest  # noqa: E402 - forwarding requests between desk pages
 from tests.test_page import PageChineseWordsTest  # noqa: E402 - the page's Chinese words, read from the file
 from tests.test_antigravity_page import AntigravityPageTest  # noqa: E402 - kind antigravity on the page and in messages
+from tests.test_price_catalog import CatalogTest, PriceCatalogPageTest  # noqa: E402 - manual price lookup and drafts
 from tests.test_project_memory import VendoredMemoryTest  # noqa: E402 - vendored project-memory with readonly/untrusted guards
 from tests.test_coord_antigravity import CoordAntigravityTest  # noqa: E402 - Antigravity ACP coordinator desk prep and policy
 from tests.test_auto_approve import AutoApproveDeterministicTest, Tier0PolicyPhase2Test  # noqa: E402 - deterministic auto-approval tests

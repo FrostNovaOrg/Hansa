@@ -29,7 +29,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | [bringing up](bringing-up.md) | `hansa/up.py`, `hansa/menu.py`, `hansa/doctor.py`, `hansa/plugin.py`, `hansa/mod`, `bin`, `hansa/__init__.py`, `hansa/account.py`, `install.sh` | Installing, the launcher, the menu, `hansa doctor`, saved starts and `hansa up`, the coordinator's mod, and the desk's account on Linux. |
 | [notify](notify.md) | `hansa/notify.py` | Followers that tell a coordinator's session, through its inbox, of its tasks and of events of the whole desk. |
 | [alerts](alerts.md) | `hansa/alert.py`, `hansa/alert_*.py`, `hansa/aes.py` | Alerts to the principal: the alert command and push services. |
-| [records](records.md) | `hansa/goals.py`, `hansa/gaps.py`, `hansa/notes.py`, `hansa/cost.py`, `hansa/after.py`, `hansa/rests.py` | Goals and decisions, verification findings, notes, cost, queuing after merges, and shared provider rests. |
+| [records](records.md) | `hansa/goals.py`, `hansa/gaps.py`, `hansa/notes.py`, `hansa/cost.py`, `hansa/price_catalog.py`, `hansa/after.py`, `hansa/rests.py` | Goals and decisions, verification findings, notes, cost and on-demand catalog prices, queuing after merges, and shared provider rests. |
 | [resources](resources.md) | `hansa/disk.py`, `hansa/memory.py` | Free space and memory floors that hold new starts, and the daily trim. |
 | [worker support](worker-support.md) | `hansa/worker_agent.py`, `hansa/worker_monitor.py`, `hansa/project_files.py`, `hansa/srt_output.py`, `hansa/pictures.py`, `hansa/attach.py` | A worker's hooks, its project settings put back, sandboxed output, its pictures and a task's attachments. |
 | [bench](bench.md) | `hansa/bench`, `contrib/bench` | The optional Linux VM bench for workers' checks. |
