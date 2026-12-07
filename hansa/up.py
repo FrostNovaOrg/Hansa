@@ -9,15 +9,16 @@ import pwd
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import SESSION, SESSION_PREFIXES, account, notify, session_value, without_session
+from . import SESSION, SESSION_PREFIXES, account, notify, session_value, session_vars, without_session
 from .desk import Desk, _desks_entries, coordinator_adapter_kind, desks_file, desks_list_problem, listed_desks, now, program, provider_entry, read_json, write_json, write_text
-from .run import alive, proc_args, proc_cwd, proc_start, process_table, server_state
+from .run import _state, alive, proc_args, proc_cwd, proc_start, process_table, server_holder, server_state
 
 DEFAULTS = {"host": "127.0.0.1", "port": 8765, "every": 3.0}
 START_ENV = ("PATH", "LANG", "HANSA_CLAUDE", "HANSA_TMUX", "HANSA_PYTHON", "HANSA_ANTIGRAVITY_BIN",
@@ -323,11 +324,38 @@ def launch_tmux(desk: Desk, rec: dict, cmd: list, env: dict, tmux: str, log: Pat
     return shlex.join(attach)
 
 
-def server_up(desk: Desk) -> bool:
+def stop_for_restart(name: str, pid, start, stopped) -> bool:
+    if type(pid) is not int or pid <= 1 or not start or proc_start(pid) != start:
+        print(f"Cannot restart the {name}: could not verify its recorded PID and start time.", file=sys.stderr)
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass  # it ended after the identity check
+    except OSError as e:
+        print(f"Cannot stop the {name} (pid {pid}): {e}", file=sys.stderr)
+        return False
+    end = time.monotonic() + 10
+    while not stopped():
+        if time.monotonic() >= end:
+            print(f"The {name} (pid {pid}) did not stop within 10 seconds. No replacement started.", file=sys.stderr)
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def server_up(desk: Desk, restart: bool = False) -> bool:
     st = server_state(desk)
     if st["state"] != "gone":
-        print(f"server already running (pid {st['pid']})")
-        return True
+        if not restart:
+            print(f"server already running (pid {st['pid']})")
+            return True
+        pid, start = server_holder(desk)
+        if pid != st["pid"]:
+            print("Cannot restart the server: the PID in serve.lock changed.", file=sys.stderr)
+            return False
+        if not stop_for_restart("server", pid, start, lambda: server_state(desk)["state"] == "gone"):
+            return False
     rec = read_json(desk.state_dir / "serve-start.json", {}) or {}
     if not rec:
         print("No recorded server start; using the defaults and this shell's launch settings.")
@@ -946,13 +974,18 @@ def interactive(words: list) -> bool:
     return not any(x in ONE_OFF for x in words[:words.index("--") if "--" in words else len(words)])
 
 
+def _session_runs(pid, start: str) -> bool:
+    # A terminated coordinator can keep its PID until the terminal that started it reaps it.
+    return type(pid) is int and pid > 0 and alive(pid, start) and _state(pid) != "Z"
+
+
 def running_coordinator(desk: Desk) -> dict:
     """The desk's coordinator's session that runs now, other than this process: the recorded one while its process
-    still runs (still_runs), else a session hansa posts to whose process runs. {pid, name, attach}: name as its
-    follower last recorded it ('' none yet); attach, the tmux command that reaches it when its start record says it
-    runs in tmux, else ''. {} when none runs."""
+    still runs (still_runs), a live follower's session, or the Antigravity status record. Includes the recorded
+    pid and start time, follower name, tmux attach command and whether the session runs in Claude Desktop.
+    Returns {} when none runs."""
     rec = read_coordinator(desk)
-    lives = [r for r in notify.live_records(desk) if isinstance(r.get("session"), dict) and not notify.gone(r["session"])]
+    lives = [r for r in notify.live_records(desk) if still_runs(r)]
     sess = rec.get("session") if still_runs(rec) not in (None, os.getpid()) else None
     if sess is None:
         sess = next((r["session"] for r in lives if r["session"].get("pid") != os.getpid()), None)
@@ -960,11 +993,11 @@ def running_coordinator(desk: Desk) -> dict:
         ag_st = read_json(desk.state_dir / COORDINATOR_STATUS, None)
         ag_pid = ag_st.get("pid") if isinstance(ag_st, dict) else None
         ag_start = ag_st.get("start") if isinstance(ag_st, dict) else None
-        if isinstance(ag_pid, int) and ag_pid > 0 and ag_pid != os.getpid() and alive(ag_pid, ""):
+        if ag_pid != os.getpid() and _session_runs(ag_pid, ""):
             now_start = proc_start(ag_pid)
             # A09: the status file names its process's start: a later process that reuses the pid is not it
             if not (isinstance(ag_start, str) and ag_start and now_start and ag_start != now_start):
-                sess = {"pid": ag_pid, "start": now_start}
+                sess = {"pid": ag_pid, "start": ag_start}
     if not sess:
         return {}
     name = next((r.get("name") or "" for r in lives if notify.same(r.get("session"), sess)), "")
@@ -976,7 +1009,7 @@ def running_coordinator(desk: Desk) -> dict:
         launch = rec.get("env") if isinstance(rec.get("env"), dict) else {}
         tmux = program("tmux") or program("tmux", env=launch) or "tmux"
         attach = attach_command(tmux, server, session, {k: v for k, v in launch.items() if k == "TMUX_TMPDIR"})
-    return {"pid": sess.get("pid"), "name": name, "attach": attach,
+    return {"pid": sess.get("pid"), "start": sess.get("start"), "name": name, "attach": attach,
             "desktop": notify.same(rec.get("session"), sess) and in_desktop(rec)}
 
 
@@ -1251,7 +1284,7 @@ def still_runs(rec: dict):
     """The recorded session's pid when that process still runs (the same pid, started at the same time)."""
     sess = rec.get("session") if isinstance(rec.get("session"), dict) else {}
     pid = sess.get("pid")
-    return pid if isinstance(pid, int) and alive(pid, str(sess.get("start") or "")) else None
+    return pid if _session_runs(pid, str(sess.get("start") or "")) else None
 
 
 def restart_line(desk: Desk, rec: dict) -> str:
@@ -1837,13 +1870,29 @@ def pane_ended(prefix: list, pane: str, env: dict) -> bool:
     return r.returncode != 0 or r.stdout.strip() != "0"
 
 
-def coordinator_up(desk: Desk) -> bool:
+def coordinator_up(desk: Desk, restart: bool = False) -> bool:
     """Start the coordinator's session again as it last started, in tmux, unless one hears from hansa or the
     recorded one still runs."""
-    hearing = notify.names(desk)
-    if hearing:
-        print(f"coordinator: hansa posts to {', '.join(hearing)}; nothing started")
-        return True
+    if restart:
+        if session_vars():  # includes HANSA_COORDINATOR_PID, even after hansa clears it from environ
+            print("Server restarted. To restart this coordinator, run hansa up --restart from an outside terminal.")
+            return True
+        found = running_coordinator(desk)
+        if found:
+            if found["desktop"] or in_desktop(read_coordinator(desk)):
+                print("Server restarted. Restart the coordinator in the Claude desktop app.")
+                return True
+            pid, start = found["pid"], found["start"]
+            if not stop_for_restart("coordinator", pid, start, lambda: not _session_runs(pid, start)):
+                return False
+            if other := running_coordinator(desk):
+                print(f"Coordinator pid {other['pid']} is still running. No replacement started.", file=sys.stderr)
+                return False
+    else:
+        hearing = notify.names(desk)
+        if hearing:
+            print(f"coordinator: hansa posts to {', '.join(hearing)}; nothing started")
+            return True
     rec = read_coordinator(desk)
     pid = still_runs(rec)
     if pid:  # even one that does not hear from hansa: a second session would continue the same conversation
@@ -2056,17 +2105,13 @@ def recorded_start_problem(desk: Desk) -> str:
     return ""
 
 
-def desk_up(desk: Desk) -> bool:
+def desk_up(desk: Desk, restart: bool = False) -> bool:
     """The desk's startup sequence: the server, then the coordinator's session. Nothing when a record names a
     program that is not hansa's or claude (recorded_start_problem)."""
     theirs = account.desk_account(desk.root)
     if theirs:
-        command = shlex.join([hansa_command(), "--desk", str(desk.root), "up"])
+        command = shlex.join([hansa_command(), "--desk", str(desk.root), "up"] + (["--restart"] if restart else []))
         print(f"This desk belongs to {theirs}; run as {theirs}: {command}")
-        return False
-    refused = recorded_start_problem(desk)
-    if refused:
-        print(f"hansa: {refused}", file=sys.stderr)
         return False
     desk.state_dir.mkdir(mode=0o700, exist_ok=True)
     # One hansa up at a time per desk: two at once would each start the server (tmux: "duplicate session: serve")
@@ -2078,8 +2123,14 @@ def desk_up(desk: Desk) -> bool:
             print("Another hansa up is starting this desk's server and coordinator; waiting for it to finish.",
                   flush=True)
             fcntl.flock(held, fcntl.LOCK_EX)
-        ok = server_up(desk)
-        return coordinator_up(desk) and ok
+        refused = recorded_start_problem(desk)
+        if refused:
+            print(f"hansa: {refused}", file=sys.stderr)
+            return False
+        ok = server_up(desk, restart=restart)
+        if restart and not ok:
+            return False
+        return coordinator_up(desk, restart=restart) and ok
 
 
 def installation_up(command: str) -> bool:

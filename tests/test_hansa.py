@@ -11,6 +11,7 @@ import hashlib
 import importlib
 import inspect
 import io
+import itertools
 import json
 import os
 import pwd
@@ -3429,6 +3430,62 @@ class UpTest(unittest.TestCase):
             all_desks.assert_called_once()
             self.assertEqual(one.call_count, 2)
 
+    def test_restart_requires_one_desk(self):
+        with self.outside_desk(), unittest.mock.patch.object(menu, "available") as menu_available, \
+                self.assertRaisesRegex(SystemExit, "--desk DIR"):
+            main(["up", "--restart"])
+        menu_available.assert_not_called()
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as usage:
+            main(["up", "--restart", "--all"])
+        self.assertEqual(usage.exception.code, 2)
+        self.assertIn("not allowed", err.getvalue())
+
+    def test_restart_replays_saved_server_after_shutdown_or_when_already_gone(self):
+        rec = self.record()
+        (self.desk.state_dir / "web-port").write_text(str(self.options.port))
+        for initially_running in (True, False):
+            states = [self.running, self.gone] if initially_running else [self.gone]
+            with self.subTest(initially_running=initially_running), \
+                    unittest.mock.patch.object(up, "server_state", side_effect=[*states, self.running]), \
+                    unittest.mock.patch.object(up, "server_holder", return_value=(123, "old-start")), \
+                    unittest.mock.patch.object(up, "proc_start", return_value="old-start"), \
+                    unittest.mock.patch.object(up.os, "kill") as kill, \
+                    unittest.mock.patch.object(up, "program", return_value="/tools/tmux"), \
+                    unittest.mock.patch.object(up, "launch_tmux", return_value="tmux attach") as launch:
+                self.assertIn("server started", self.say("up", "--restart"))
+                self.assertEqual(launch.call_args.args[2], up.serve_command(self.desk, rec))
+                if initially_running:
+                    kill.assert_called_once_with(123, signal.SIGTERM)
+                else:
+                    kill.assert_not_called()
+
+    def test_restart_refuses_unverified_server_or_timeout(self):
+        for pid, start, live, timeout in ((456, "saved", "saved", False), (123, "", "", False),
+                                          (123, "saved", "new", False), (123, "saved", "saved", True)):
+            with self.subTest(pid=pid, start=start, live=live), \
+                    unittest.mock.patch.object(up, "server_state", return_value=self.running), \
+                    unittest.mock.patch.object(up, "server_holder", return_value=(pid, start)), \
+                    unittest.mock.patch.object(up, "proc_start", return_value=live), \
+                    unittest.mock.patch.object(up.os, "kill") as kill, \
+                    unittest.mock.patch.object(up.time, "monotonic", side_effect=[100, 110]), \
+                    unittest.mock.patch.object(up, "serve_command") as launch, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertFalse(up.desk_up(self.desk, restart=True))
+                launch.assert_not_called()
+                up.coordinator_up.assert_not_called()
+                self.assertIn("10 seconds" if timeout else "PID", err.getvalue())
+                self.assertEqual(kill.call_count, int(timeout))
+
+    def test_restart_checks_owner_and_saved_commands_before_stopping_anything(self):
+        for owner, problem in (("other-user", ""), ("", "invalid start")):
+            with self.subTest(owner=owner), unittest.mock.patch.object(account, "desk_account", return_value=owner), \
+                    unittest.mock.patch.object(up, "recorded_start_problem", return_value=problem), \
+                    unittest.mock.patch.object(up, "server_up") as server, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(up.desk_up(self.desk, restart=True))
+                server.assert_not_called()
+                up.coordinator_up.assert_not_called()
+
     def test_up_outside_a_desk_without_a_menu_refuses_and_names_the_desks_and_the_two_forms(self):
         from hansa import menu, up
         roots = []
@@ -4280,7 +4337,8 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertFalse(up.prints(["--", "-p"]))
         self.assertFalse(up.prints(["--name", "n"]))
 
-    def coordinator_up(self, rec=None, tmux="/tools/tmux", answers=(1, "%5\n", "0\n"), hearing=(), pane_said=None):
+    def coordinator_up(self, rec=None, tmux="/tools/tmux", answers=(1, "%5\n", "0\n"), hearing=(), pane_said=None,
+                       restart=False):
         """hansa up's coordinator part with this record: what it said, the tmux calls it made, and its answer.
         pane_said: what the pane writes as it ends (up.kept_pane), written as tmux makes it."""
         from hansa import up
@@ -4301,7 +4359,7 @@ class CoordinatorUpTest(unittest.TestCase):
                 unittest.mock.patch.object(notify, "names", return_value=list(hearing)), \
                 unittest.mock.patch.object(up.subprocess, "run", side_effect=run) as ran, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            ok = up.coordinator_up(self.desk)
+            ok = up.coordinator_up(self.desk, restart=restart)
         return out.getvalue(), ran.call_args_list, ok
 
     @staticmethod
@@ -4818,8 +4876,67 @@ class CoordinatorUpTest(unittest.TestCase):
             self.assertFalse(up.desk_up(self.desk))
             with unittest.mock.patch.object(account, "desk_account", return_value="desk-owner"):
                 self.assertFalse(up.desk_up(self.desk))
-        server.assert_called_once_with(self.desk)
-        coordinator.assert_called_once_with(self.desk)
+        server.assert_called_once_with(self.desk, restart=False)
+        coordinator.assert_called_once_with(self.desk, restart=False)
+
+    def test_restart_from_inside_the_session_leaves_coordinator_running(self):
+        for var in ("CLAUDECODE", "HANSA_COORDINATOR_PID"):
+            with self.subTest(var=var), unittest.mock.patch.dict(hansa.SESSION, {var: "4242"}), \
+                    unittest.mock.patch.object(up.os, "kill") as kill:
+                said, calls, ok = self.coordinator_up({"session": self.SESS}, restart=True)
+                self.assertEqual((calls, ok), ([], True))
+                self.assertIn("Server restarted", said)
+                self.assertIn("outside terminal", said)
+                kill.assert_not_called()
+
+    def test_restart_stops_recorded_or_live_session_and_resumes_in_tmux(self):
+        for source in ("record", "follower", "status"):
+            rec = {"kind": "coordinator", "tmux": {"session": "work"}, "conversation": {"how": "resume",
+                   "id": "b1a0434b-c2a4-44ed-8483-1d9adcd9bd8d"}}
+            if source == "record":
+                rec["session"] = self.SESS
+            followers = [{"session": self.SESS}] if source == "follower" else []
+            if source == "status":
+                write_json(self.desk.state_dir / up.COORDINATOR_STATUS, self.SESS)
+            with self.subTest(source=source), unittest.mock.patch.object(up.os, "kill") as kill, \
+                    unittest.mock.patch.object(up, "proc_start", return_value=self.SESS["start"]), \
+                    unittest.mock.patch.object(notify, "live_records", return_value=followers), \
+                    unittest.mock.patch.object(up, "alive", side_effect=lambda *args: not kill.called):
+                said, calls, ok = self.coordinator_up(rec, restart=True)
+                self.assertTrue(ok, said)
+                kill.assert_called_once_with(self.SESS["pid"], signal.SIGTERM)
+                self.assertIn("coordinator started in tmux", said)
+                self.assertIn("--resume", self.pane_words(calls[1]))
+                self.assertIn(rec["conversation"]["id"], self.pane_words(calls[1]))
+
+    def test_restart_resumes_after_real_coordinator_exits_before_parent_reaps_it(self):
+        child = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        start = up.proc_start(child.pid)
+        if not start:
+            self.skipTest("the sandbox cannot read the coordinator's process start time")
+        rec = {"kind": "coordinator", "session": {"pid": child.pid, "start": start}}
+        said, calls, ok = self.coordinator_up(rec, restart=True)
+        self.assertTrue(ok, said)
+        self.assertEqual(child.wait(timeout=10), -signal.SIGTERM)
+        self.assertIn("--continue", self.pane_words(calls[1]))
+
+    def test_restart_leaves_desktop_and_unverified_coordinators_alone_and_waits_for_exit(self):
+        for desktop, start, live in ((True, "saved", "saved"), (False, "", "live"),
+                                     (False, "saved", "new"), (False, "saved", "saved")):
+            rec = {"kind": "coordinator", "session": {"pid": 4242, "start": start},
+                   "entrypoint": "claude-desktop" if desktop else "cli"}
+            timeout = not desktop and start == live
+            with self.subTest(rec=rec, live=live), unittest.mock.patch.object(up, "alive", return_value=True), \
+                    unittest.mock.patch.object(up, "proc_start", return_value=live), \
+                    unittest.mock.patch.object(up.os, "kill") as kill, \
+                    unittest.mock.patch.object(up.time, "monotonic", side_effect=[100, 110]), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                said, calls, ok = self.coordinator_up(rec, restart=True)
+                self.assertEqual((calls, ok), ([], desktop))
+                self.assertIn("desktop app" if desktop else "10 seconds" if timeout else "PID", said + err.getvalue())
+                self.assertEqual(kill.call_count, int(timeout))
 
     def test_the_launcher_starts_the_follower_records_and_execs_claude_with_the_inbox(self):
         from hansa import up
@@ -6044,6 +6161,17 @@ class DisplayTextTest(unittest.TestCase):
 
 
 class DeskTest(DeskCase):
+    def test_show_output_flags_are_mutually_exclusive(self):
+        flags = ("--full", "--report", "--check", "--check-log", "--merge-check-log")
+        for first, second in itertools.combinations(flags, 2):
+            with self.subTest(flags=(first, second)), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as usage:
+                main(["show", "t0001", first, second])
+            self.assertEqual(usage.exception.code, 2)
+            self.assertIn("not allowed", err.getvalue())
+            self.assertIn(first, err.getvalue().splitlines()[-1])
+            self.assertIn(second, err.getvalue().splitlines()[-1])
+
     def test_external_text_controls_are_visible_on_display_paths(self):
         hostile = "A\x07B\rC\x1b]0;x\x07D\u202eE\x00F"
         stripped = r"A\x07B\rCD\u202eE\x00F"

@@ -1167,6 +1167,8 @@ def cmd_merge(a):
         print(f"note: {note}. It is merged: this is a note, not a stop")
     if said:
         print(f"note: {said}")
+    if reminder := goals.completion_reminder(desk, m.get("goal")):
+        print(reminder)
 
 
 def _unverified_later(desk: Desk, m: dict) -> str:
@@ -2547,6 +2549,8 @@ def cmd_up(a):
     if getattr(a, "all", False) and desk is not None:
         raise SystemExit("hansa: up --all is for outside a desk, without --desk or HANSA_DESK")
     if desk is None:
+        if a.restart:
+            raise SystemExit("hansa: up --restart needs one desk. Run inside it or use hansa --desk DIR up --restart.")
         if not getattr(a, "all", False):
             from . import menu
             if menu.available():
@@ -2554,7 +2558,7 @@ def cmd_up(a):
             raise SystemExit(up.no_desk_text())
         ok = up.all_desks_up()
     else:  # a named folder that is not a desk was refused by Desk.find
-        ok = up.desk_up(desk)
+        ok = up.desk_up(desk, restart=a.restart)
     if not ok:
         raise SystemExit(1)
 
@@ -5391,7 +5395,9 @@ def main(argv=None):
     p.add_argument("--lang", choices=("zh", "en"), help="screen language (default: the shell's locale)")
     p = add("up", cmd_up, "start this desk's server and the coordinator's session again as they last ran; outside "
             "a desk in a terminal, open the principal's menu")
-    p.add_argument("--all", action="store_true", help="outside a desk: start every listed desk without the menu")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--all", action="store_true", help="outside a desk: start every listed desk without the menu")
+    g.add_argument("--restart", action="store_true", help="restart this desk's server and coordinator as last run")
     p.epilog = see_more("bringing-up")
     p = add("serve", cmd_serve, "run the dispatcher and the web page in the foreground (what hansa up starts)")
     p.add_argument("--host", default=up.DEFAULTS["host"], help="this machine's own address (default 127.0.0.1); "

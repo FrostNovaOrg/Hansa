@@ -98,6 +98,19 @@ def still_open(desk: Desk, gid: str, tasks: list | None = None) -> list:
 OPEN_STATES = {**{state: state for state in UNFINISHED}, **dict.fromkeys(REVIEW, "waiting for review")}
 
 
+def completion_reminder(desk: Desk, gid: str | None) -> str:
+    """A suggestion after a merge, if the goal still exists and its work is settled."""
+    if gid:
+        try:
+            goal(desk, gid, open_only=True)
+            if not still_open(desk, gid):
+                return (f"Goal {gid} has no open tasks or to-dos. If you reached the goal, "
+                        f'run hansa goal done {gid} "<outcome>".')
+        except (Exception, SystemExit):  # optional advice must never interrupt a merge or its notification
+            pass
+    return ""
+
+
 def end(desk: Desk, gid: str, state: str, outcome: str) -> list:
     """Ends the goal even with work still open under it, and returns that work (still_open)."""
     with desk.lock():
