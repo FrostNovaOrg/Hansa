@@ -400,6 +400,13 @@ def _classify_turn_error(exc: BaseException, upstream_error: str = "") -> str:
     return "server_error" if isinstance(exc, ACPStallTimeoutError) else "unknown"
 
 
+def _is_prompt_cancelling_error(exc: BaseException) -> bool:
+    if isinstance(exc, (ACPStallTimeoutError, asyncio.CancelledError)):
+        return False
+    message = str(exc).lower()
+    return "running prompt is being cancelled" in message or "running prompt is being canceled" in message
+
+
 class AntigravityCoordinatorHost:
     """Full Route 2A runtime driving Antigravity (`agy acp`) as a Hansa coordinator."""
 
@@ -517,6 +524,8 @@ class AntigravityCoordinatorHost:
         # A real principal prompt cancels an in-flight keepalive ping (session/cancel) instead of waiting for it.
         self._keepalive_preempted_by = ""
         self._keepalive_prompt_task: asyncio.Future[dict[str, Any]] | None = None
+        self._keepalive_cancel_grace_sec = 5.0
+        self._cancel_retry_delays = (0.25, 0.5, 1.0, 1.5, 2.0, 2.5)
         # Last usage counters a coordinator turn reported in this session (cumulative-counter detection).
         self._usage_baseline: dict[str, int] = {}
         # A12: this session's usage counters showed running totals (sticky until the session changes)
@@ -2040,12 +2049,27 @@ class AntigravityCoordinatorHost:
     async def _driver_prompt(self, text: str, *, origin: str, what: str = "turn", **kwargs: Any) -> dict[str, Any]:
         """Every coordinator prompt: project-memory learns its origin (PM-1, never blocking), then it runs under the
         wedge guard (RT-3)."""
-        assert self.driver is not None
+        driver = self.driver
+        assert driver is not None
+        delays = iter(self._cancel_retry_delays if origin != "hansa_keepalive" else ())
+
+        def can_retry() -> bool:
+            return not self._closed and self.driver is driver and getattr(driver, "is_running", True)
+
         self._set_memory_turn_origin(origin)
         prev_origin = self._active_turn_origin
         self._active_turn_origin = origin
         try:
-            return await self._guard_wedged(self.driver.prompt(text, origin=origin, **kwargs), what)
+            while True:
+                try:
+                    return await self._guard_wedged(driver.prompt(text, origin=origin, **kwargs), what)
+                except Exception as exc:
+                    delay = next(delays, None)
+                    if delay is None or not _is_prompt_cancelling_error(exc) or not can_retry():
+                        raise
+                    await asyncio.sleep(delay)
+                    if not can_retry():
+                        raise
         finally:
             self._active_turn_origin = prev_origin
 
@@ -2075,15 +2099,29 @@ class AntigravityCoordinatorHost:
         """Cancel a silent ping so an incoming turn or lifecycle action can take the turn lock."""
         if not self._keepalive_in_progress or self.driver is None:
             return
-        self._keepalive_preempted_by = by
-        try:
-            # tell the agent to stop the ping, but never wait long for it to answer
-            await asyncio.wait_for(self.driver.cancel(), timeout=1.0)
-        except Exception:  # noqa: BLE001 - timeout or a failed cancel: the ping task is cancelled below anyway
-            pass
+        if not self._keepalive_preempted_by:
+            self._keepalive_preempted_by = by
         task = self._keepalive_prompt_task
-        if task is not None and not task.done():
-            task.cancel()
+        try:
+            try:
+                await asyncio.wait_for(self.driver.cancel(), timeout=1.0)
+            except Exception:  # A failed notification still leaves the ping its grace period.
+                pass
+            if task is not None and not task.done():
+                # session/cancel is a notification. The prompt reply signals that agy has settled.
+                grace = max(0.05, float(self._keepalive_cancel_grace_sec))
+                await asyncio.wait_for(asyncio.shield(task), timeout=grace)
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if caller is not None and caller.cancelling():
+                if task is not None and not task.done():
+                    task.cancel()
+                raise
+            if task is None or not task.cancelled():
+                raise
+        except Exception:  # Timeout or failed wait. run_keepalive_ping handles the ping's result.
+            if task is not None and not task.done():
+                task.cancel()
 
     def _turn_error_kind(self, exc: BaseException) -> str:
         return _classify_turn_error(exc, getattr(self.driver, "last_upstream_error", ""))
@@ -2794,6 +2832,9 @@ class AntigravityCoordinatorHost:
         return True
 
     async def cancel_turn(self) -> None:
+        if self._keepalive_in_progress:
+            await self._preempt_keepalive(by="user cancel")
+            return
         if self.driver is not None:
             await self.driver.cancel()
 

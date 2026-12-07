@@ -4208,6 +4208,7 @@ class ACPHostHardeningTest(DeskCase):
             drv = _HostDriver([wait_for_cancel])
             drv.context_used = 230_000
             host, _ = self._host(drv)
+            host._keepalive_cancel_grace_sec = 0.2
             host.policy["memory"]["enabled"] = False
             lc = host.lifecycle = lifecycle.ContextLifecycleManager(
                 self.desk, on_compact=host.compact_with_memory_flush, on_clear=host.clear_session_with_memory_flush,
@@ -4356,12 +4357,20 @@ class ACPHostHardeningTest(DeskCase):
         from unittest import mock
 
         drv = _HostDriver()
+        started, settled = asyncio.Event(), asyncio.Event()
 
         async def ping_until_cancelled():
+            started.set()
             await drv.cancelled.wait()
+            await asyncio.sleep(0.15)  # agy is still cancelling after session/cancel returns
+            settled.set()
             return {"text": "", "stop_reason": "cancelled", "usage": {}}
 
-        drv.replies = [ping_until_cancelled, {"text": "answer", "usage": {}}]
+        async def answer_question():
+            self.assertTrue(settled.is_set(), "principal prompt overlapped the cancelling ping")
+            return {"text": "answer", "usage": {}}
+
+        drv.replies = [ping_until_cancelled, answer_question]
         drv.context_used = 41_000
         host, _ = self._host(drv)
         host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=False))
@@ -4369,10 +4378,7 @@ class ACPHostHardeningTest(DeskCase):
 
         async def run():
             ping = asyncio.create_task(host.run_keepalive_ping("ping"))
-            for _ in range(200):
-                if host._keepalive_in_progress:
-                    break
-                await asyncio.sleep(0.01)
+            await asyncio.wait_for(started.wait(), 5)
             answer = await asyncio.wait_for(host.send_prompt("real question"), timeout=10)
             return await ping, answer
 
@@ -4402,6 +4408,7 @@ class ACPHostHardeningTest(DeskCase):
 
         drv.replies = [ping_ignoring_cancel, {"text": "answer", "usage": {}}]
         host, _ = self._host(drv)
+        host._keepalive_cancel_grace_sec = 0.2
         host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=False))
         host.keepalive = mock.Mock()
 
@@ -4423,6 +4430,128 @@ class ACPHostHardeningTest(DeskCase):
         self.assertEqual((drv.cancels, ping_cancelled), (1, [True]))
         self.assertIsNone(host._keepalive_prompt_task)
         self.assertFalse(host._keepalive_in_progress)
+
+    def test_ka4_retry_transient_cancellation_for_principal_and_system_prompts(self) -> None:
+        for origin in ("principal", "system"):
+            with self.subTest(origin=origin):
+                drv = _HostDriver([
+                    RuntimeError("Can't add this prompt to session X: the running prompt is being cancelled; "
+                                 "wait for it to finish, then send this prompt again"),
+                    RuntimeError("The RUNNING PROMPT IS BEING CANCELED"),
+                    {"text": "answer"},
+                ])
+                host, _ = self._host(drv)
+                host._cancel_retry_delays = (0, 0)
+                self.assertEqual(asyncio.run(host.send_prompt("question", origin=origin)), {"text": "answer"})
+                self.assertEqual(drv.prompts, [("question", origin)] * 3)
+                self.assertEqual(host._active_turn_origin, "")
+
+    def test_ka4_prompt_retry_limits(self) -> None:
+        from hansa.acp_host.session_driver import ACPStallTimeoutError
+
+        message = "the running prompt is being cancelled"
+        for origin, error, attempts in (
+            ("hansa_keepalive", RuntimeError(message), 1),
+            ("principal", RuntimeError("unrelated error"), 1),
+            ("system", ACPStallTimeoutError(message, elapsed_sec=1, tool_calls_started=0, context_used=0), 1),
+            ("principal", asyncio.CancelledError(message), 1),
+            ("principal", RuntimeError(message), 3),
+        ):
+            with self.subTest(origin=origin, error=type(error), attempts=attempts):
+                drv = _HostDriver([error] * attempts)
+                host, _ = self._host(drv)
+                host._cancel_retry_delays = (0, 0)
+                with self.assertRaises(type(error)) as raised:
+                    asyncio.run(host._driver_prompt("question", origin=origin))
+                self.assertIs(raised.exception, error)
+                self.assertEqual(len(drv.prompts), attempts)
+                self.assertEqual(host._active_turn_origin, "")
+
+    def test_ka4_host_close_or_driver_stop_during_backoff_stops_prompt_retries(self) -> None:
+        error = RuntimeError("the running prompt is being cancelled")
+
+        for state in ("host closed", "driver stopped"):
+            with self.subTest(state=state):
+                drv = _HostDriver()
+                host, _ = self._host(drv)
+                host._cancel_retry_delays = (0,)
+
+                async def refuse_prompt():
+                    loop = asyncio.get_running_loop()
+                    if state == "host closed":
+                        loop.call_soon(setattr, host, "_closed", True)
+                    else:
+                        loop.call_soon(setattr, drv, "is_running", False)
+                    raise error
+
+                drv.replies = [refuse_prompt]
+                with self.assertRaises(RuntimeError) as raised:
+                    asyncio.run(host._driver_prompt("question", origin="principal"))
+                self.assertIs(raised.exception, error)
+                self.assertEqual(len(drv.prompts), 1)
+                self.assertEqual(host._active_turn_origin, "")
+
+    def test_ka4_user_cancel_skips_ping_without_counting_an_error(self) -> None:
+        from hansa.acp_host.keepalive import CacheKeepaliveManager
+
+        async def run():
+            drv = _HostDriver()
+            started = asyncio.Event()
+
+            async def ping_until_cancelled():
+                started.set()
+                await drv.cancelled.wait()
+                raise RuntimeError("ping cancelled")
+
+            drv.replies = [ping_until_cancelled]
+            host, _ = self._host(drv)
+            ka = host.keepalive = CacheKeepaliveManager(on_ping=host.run_keepalive_ping)
+            try:
+                ping = asyncio.create_task(ka.ping_now(force=True))
+                await asyncio.wait_for(started.wait(), 5)
+                await host.cancel_turn()
+                result = await asyncio.wait_for(ping, 5)
+                self.assertTrue(result.get("skipped"))
+                self.assertIn("user cancel", result["error"])
+                self.assertEqual((drv.cancels, ka.consecutive_errors), (1, 0))
+            finally:
+                await ka.aclose()
+
+        asyncio.run(run())
+
+    def test_ka4_cancelling_a_preempting_caller_preserves_the_first_reason(self) -> None:
+        async def run():
+            drv = _HostDriver()
+            host, _ = self._host(drv)
+            started, both_cancelled = asyncio.Event(), asyncio.Event()
+
+            async def ping_until_cancelled():
+                started.set()
+                await asyncio.Event().wait()
+
+            async def notify_cancel():
+                await _HostDriver.cancel(drv)
+                if drv.cancels == 2:
+                    both_cancelled.set()
+
+            drv.replies = [ping_until_cancelled]
+            drv.cancel = notify_cancel
+            ping = asyncio.create_task(host.run_keepalive_ping("ping"))
+            await asyncio.wait_for(started.wait(), 5)
+            first = asyncio.create_task(host.cancel_turn())
+            await asyncio.wait_for(drv.cancelled.wait(), 5)
+            second = asyncio.create_task(host.send_prompt("question"))
+            await asyncio.wait_for(both_cancelled.wait(), 5)
+            second.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await second
+            await asyncio.wait_for(first, 5)
+            result = await asyncio.wait_for(ping, 5)
+            self.assertTrue(result["skipped"])
+            self.assertIn("user cancel", result["error"])
+            self.assertEqual(drv.prompts, [("ping", "hansa_keepalive")])
+
+        asyncio.run(run())
 
     def test_rt12_runtime_log_and_keepalive_callbacks_are_tracked(self) -> None:
         from unittest import mock
