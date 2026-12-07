@@ -340,6 +340,20 @@ class DocsTest(unittest.TestCase):
         self.assertIn("`/approve last`", approve)
         self.assertIn("Both forms work in pi-tui and in the plain CLI", approve)
 
+    def test_coordinator_guide_covers_concurrent_and_background_helpers(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        helpers = guide.split("### Concurrent and background helpers", 1)[1].split("\n### ", 1)[0]
+        for term in ("`hansa_helper`", "concurrently", "same role", "`background=true`", "non-blocking",
+                     "`run_id` immediately", "idle", "wakeup", "untrusted `[hansa]`", "session that launched",
+                     "drops the result"):
+            with self.subTest(term=term):
+                self.assertIn(term, helpers)
+        progress = next(line for line in guide.splitlines() if line.startswith("- **Live helper progress.**"))
+        for term in ("pi-tui", "intermediate tool calls", "out of the main transcript", "one compact tool block",
+                     "activity line", "while the coordinator is idle", "submit prompts", "`(bg)`"):
+            with self.subTest(term=term):
+                self.assertIn(term, progress)
+
     def test_coordinator_guide_and_map_describe_the_approval_floor_and_principal_grant(self):
         guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
         section = guide.split("#### Hard floor and challengeable denials", 1)[1].split("\n## ", 1)[0]
