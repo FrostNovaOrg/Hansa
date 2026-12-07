@@ -410,7 +410,10 @@ State, lane, title words and queued-time filters combine. Title words are matche
 without case, and every word must occur in the title. Queue periods are the same
 rolling 1, 7, 30 and 90 days or all history as Work and cost; all history is the
 default. A bounded period leaves out tasks without a recorded queue time. Lane
-choices include lanes in old task records. Changing filters starts at page one;
+choices include lanes in old task records. Title words filter once typing pauses for a
+quarter second, or at once with Enter or **Filter**. **Clear filters**, shown while any
+filter differs from its default, resets them all. While new results load, the shown ones
+stay in place, dimmed. Changing filters starts at page one;
 Previous page and Next page move toward newer and older tasks. Returning to the
 tab refreshes its records while keeping its filters for this page load.
 `/api/tasks` accepts `page` (starting at 1), `state`, `lane`, `words` and `days`
@@ -551,7 +554,14 @@ The To-dos section lists every item, open and closed, newest first, 50 per page,
 with an all/open/closed filter. It includes the outcome and closure time. Nothing
 is trimmed. Requests recorded by older versions appear here too, and open ones
 can be closed with the same command. Old page answers remain visible as outcomes.
-The page has no endpoint for recording, answering or closing to-dos;
+Each open to-do has an answer box and **Answer and close**: the answer (at most 4,000
+characters, saved keys redacted) closes it, as answered on the page (`closed_by`
+`page`), and the list reloads; a refusal shows beside the box. `POST /api/todos/close`
+takes `{"id": N, "answer": "..."}` with the page key and `X-Hansa: 1`, and answers
+`{"ok": true, "ask": ...}` or HTTP 400 for an empty or over-long answer, or a to-do missing
+or already closed. Like other changes, it is refused from outside this machine while
+the outside switch is off. The `ask_closed` event records the answer; the page does not
+post it to the coordinator's session, which reads it with `hansa ask --closed`.
 `GET /api/todos?page=1&state=open` reads them with the usual bearer key.
 Omit `state` for all items or use `closed`; page numbers are clamped to the
 available pages. Text, reasons and outcomes display as plain text. A task id in a
@@ -613,7 +623,7 @@ polls back off up to a minute, and the next poll or Retry that gets an answer
 clears the notice. A write in that state (Release, Save settings) says, in the
 page's language, that the page cannot reach `hansa serve`, that nothing was sent,
 and that `hansa up` starts it again, rather than the browser's "Failed to fetch".
-The To-dos tab only reads: it shows the shorter message that the page cannot
+When it cannot load, the To-dos tab shows the shorter message that the page cannot
 reach `hansa serve` and that `hansa up` starts it again, with Retry.
 A page opened without its token, or with a wrong one, shows only "Forbidden: open
 the address printed by hansa web" in its language and stops polling.
@@ -929,7 +939,9 @@ all-history export is named `cost-all.csv`.
 
 ### Unpriced tokens and the cost chart
 
-Unpriced models and a coordinator that is not counted remain explicit warnings:
+Unpriced models and a coordinator that is not counted remain explicit warnings; the
+unpriced warning's **Open Prices settings** opens Settings on Prices with the fetch button
+focused. For the uncounted coordinator,
 `coordinator_uncounted` says why, `coordinator_uncounted_kind` names the reason
 (`user`, `untied`, `login`, `missing` or `unreadable`) and
 `coordinator_uncounted_where` the folder or file it names, for the page's
@@ -1050,6 +1062,11 @@ minute while visible and open, separately from Status. `GET /api/history` uses
 the page token, gzip and ETags, with `last` (default 50) and optional `kind`
 (`lane` or `provider`) plus `name`; invalid filters or limits return HTTP 400.
 It returns `recording_since` and `entries`, shared with `hansa explain history`.
+
+While `hansa serve` runs other code than is installed, Settings starts with a notice saying
+so (`serve_code` in `/api/settings`, as in `hansa status`) and the command that starts it
+again once stopped, with a Copy button. Lanes shows the commands that set concurrency, the
+disk floor and the memory floor beside their read-only values, each with a Copy button.
 
 Settings are grouped into Providers, Coordinator, Lanes, What workers
 may not read, Releases, Alerts and Prices. Select a group in the directory; full

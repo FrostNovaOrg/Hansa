@@ -474,7 +474,7 @@ class PageTest(DeskCase):
             "/api/task?id=t0040": {"meta": {"id": "t0040", "title": "First try", "state": "failed"}, "text": "First report"},
             "/api/task?id=t0043": {"meta": {"id": "t0043", "title": "Review task", "state": "done"}, "text": "Review report"},
             "/api/todos": {"rows": [{"id": 3, "text": said, "why": "", "holds": False, "created": 1700000000,
-                                     "reason": "Done in t0041"}], "page": 1, "pages": 1, "total": 1},
+                                     "closed": 1700000100, "reason": "Done in t0041"}], "page": 1, "pages": 1, "total": 1},
             "notFound": ["/api/task?id=t9999"],
             "pictures": {"t0042/0": "image/png", "t0042/1": "image/png"},
         }
@@ -3726,13 +3726,14 @@ class PageTest(DeskCase):
     # -- what an alert asks of the principal, who reads it on a phone in the alert language ---------------------------
 
     def test_page_refuses_all_todo_writes_open_or_closed(self):
+        """No route but /api/todos/close (the principal's answer, tests/test_web_ux.py) writes a to-do."""
         self.desk.add_ask("Review <b>x</b>", why="Only the principal has access", holds=True)
         headers = {"Authorization": "Bearer " + self.desk.web_token(), "X-Hansa": "1"}
         for closed in (False, True):
             if closed:
                 self.hansa_out("ask", "--close", "1", "Access granted")
             before = self.desk.asks_path.read_bytes(), self.desk.events_path.read_bytes()
-            for path in ("/api/ask/close", "/api/ask/answer", "/api/ask", "/api/todos", "/api/todos/close"):
+            for path in ("/api/ask/close", "/api/ask/answer", "/api/ask", "/api/todos", "/api/todos/open"):
                 code, _, _ = self.web_request(path, method="POST", headers=headers,
                     data=json.dumps({"id": 1, "text": "new", "answer": "Yes", "outcome": "Done"}).encode())
                 self.assertEqual(code, 404)
