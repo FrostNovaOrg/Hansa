@@ -133,6 +133,7 @@
 
 ## `hansa/acp_host`
 - `hansa/acp_host/__init__.py`
+- `hansa/acp_host/asyncio_compat.py`
 - `hansa/acp_host/handoff.py`
 - `hansa/acp_host/helper_broker.py`
 - `hansa/acp_host/helper_mcp.py`
@@ -391,6 +392,7 @@
 - `tests/test_changelog.py`
 - `tests/test_codex.py`
 - `tests/test_coord_antigravity.py`
+- `tests/test_coord_antigravity_acp.py`
 - `tests/test_cost.py`
 - `tests/test_docs.py`
 - `tests/test_doctor.py`

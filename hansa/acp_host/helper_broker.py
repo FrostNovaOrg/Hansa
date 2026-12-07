@@ -35,6 +35,7 @@ from typing import Any, Awaitable, Callable
 
 from ..coord_antigravity import HELPER_ROLES, map_effort, split_antigravity_model_spec
 from ..desk import Desk
+from .asyncio_compat import LoopLock
 from .session_driver import (
     ACPProcessDriver,
     ACPStallTimeoutError,
@@ -245,7 +246,7 @@ class HelperBroker:
         self._by_run_id: dict[str, HelperSessionContext] = {}
         self._active_drivers: dict[str, ACPProcessDriver] = {}
         self._standby: ACPProcessDriver | None = None
-        self._standby_lock = asyncio.Lock()
+        self._standby_lock = LoopLock()
         self._warm_task: asyncio.Task[None] | None = None
         self._closed = False
 
@@ -379,11 +380,8 @@ class HelperBroker:
         if task is not None:
             if not task.done():
                 task.cancel()
-            try:
-                await task
-            except BaseException:  # noqa: BLE001 - a cancelled or failed warm-up only leaves no standby
-                if (current := asyncio.current_task()) is not None and current.cancelling():
-                    raise
+            # A failed or cancelled warm-up leaves no standby. Cancellation of the reset still propagates.
+            await asyncio.gather(task, return_exceptions=True)
         async with self._standby_lock:
             standby, self._standby = self._standby, None
             if standby is not None:

@@ -21,6 +21,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .asyncio_compat import LoopEvent
 from .hook_rpc import ensure_private_socket_dir, remove_stale_socket, unlink_own_socket
 
 MAX_INBOX_BYTES = 1024 * 1024  # one connection's total
@@ -111,7 +112,7 @@ class InboxBridge:
         self.max_batch_bytes = max(1024, int(max_batch_bytes))
         self._pending: deque[InboxMessage] = deque()
         self._front_requeued = False
-        self._ready = asyncio.Event()
+        self._ready = LoopEvent()
         self._server: asyncio.AbstractServer | None = None
         self.received_count = 0
         self.dropped_count = 0

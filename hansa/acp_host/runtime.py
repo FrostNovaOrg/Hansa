@@ -57,6 +57,7 @@ from ..coord_antigravity import (
 from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json, write_json
 from ..project_memory import build_pre_compact_prompt, mark_pre_compact_flushed, set_turn_origin
 from . import hook_shim
+from .asyncio_compat import LoopEvent, LoopLock
 from .handoff import build_session_handoff
 from .helper_broker import MAX_BACKGROUND_HELPERS, HelperBroker, parse_max_turns
 from .hook_rpc import HookRPCServer, ensure_private_socket_dir
@@ -527,7 +528,7 @@ class AntigravityCoordinatorHost:
         self._pending_web_coord: tuple[str, str] | None = None  # (model, thought_level) waiting for the turn to end
         self._pending_web_task: asyncio.Task[None] | None = None
         self._web_apply_running = False  # a web model/effort change is being sent to agy right now
-        self._settings_sync_lock = asyncio.Lock()
+        self._settings_sync_lock = LoopLock()
         self._settings_sync_interval_sec = settings_sync_interval_sec
         self._settings_task: asyncio.Task[None] | None = None
 
@@ -548,14 +549,14 @@ class AntigravityCoordinatorHost:
         self.keepalive: CacheKeepaliveManager | None = None
         self.driver: ACPProcessDriver | None = None
 
-        self._turn_lock = asyncio.Lock()
+        self._turn_lock = LoopLock()
         self._pending_post_compact_hard_rotate = False
         self._keepalive_in_progress = False
         self._inbox_task: asyncio.Task[None] | None = None
         self._inbox_retry_base_sec = max(0.0, inbox_retry_base_sec)
         self._inbox_retry_delay = 0.0
         self._inbox_retry_paused_reason = ""
-        self._inbox_retry_event = asyncio.Event()
+        self._inbox_retry_event = LoopEvent()
         self._last_turn_failed = False
         self._last_turn_error_kind = ""
         self._status_task: asyncio.Task[None] | None = None
@@ -2169,18 +2170,14 @@ class AntigravityCoordinatorHost:
             if task is not None and not task.done():
                 # session/cancel is a notification. The prompt reply signals that agy has settled.
                 grace = max(0.05, float(self._keepalive_cancel_grace_sec))
-                await asyncio.wait_for(asyncio.shield(task), timeout=grace)
-        except asyncio.CancelledError:
-            caller = asyncio.current_task()
-            if caller is not None and caller.cancelling():
-                if task is not None and not task.done():
+                # Waiting without awaiting the task's result keeps a cancelled ping distinct from caller cancellation.
+                _, pending = await asyncio.wait({task}, timeout=grace)
+                if pending:
                     task.cancel()
-                raise
-            if task is None or not task.cancelled():
-                raise
-        except Exception:  # Timeout or failed wait. run_keepalive_ping handles the ping's result.
+        except asyncio.CancelledError:
             if task is not None and not task.done():
                 task.cancel()
+            raise
 
     def _turn_error_kind(self, exc: BaseException) -> str:
         return _classify_turn_error(exc, getattr(self.driver, "last_upstream_error", ""))
@@ -2391,13 +2388,12 @@ class AntigravityCoordinatorHost:
                     stall_abort_sec=35.0,
                     inspect_transcript_errors=False,
                 ))
-                try:
-                    res = await self._keepalive_prompt_task
-                except asyncio.CancelledError:
-                    current = asyncio.current_task()
-                    if self._keepalive_preempted_by and not (current is not None and current.cancelling()):
-                        return preempted()
-                    raise
+                # A cancelled ping is returned as a result. Cancellation of this turn still raises directly.
+                [res] = await asyncio.gather(self._keepalive_prompt_task, return_exceptions=True)
+                if isinstance(res, asyncio.CancelledError) and self._keepalive_preempted_by:
+                    return preempted()
+                if isinstance(res, BaseException):
+                    raise res
                 if self._keepalive_preempted_by:
                     return preempted()
                 usage = res.get("usage")
@@ -2789,7 +2785,7 @@ class AntigravityCoordinatorHost:
         if (model, level) == (self.model, self.thought_level) and not self._web_apply_running \
                 and self._pending_web_coord is None:
             return
-        if not self._turn_lock_free():
+        if not self._turn_lock.can_acquire_immediately():
             self._pending_web_coord = (model, level)  # the latest change wins
             await self._emit({"type": "system_log",
                               "text": f"hansa: 网页已更改协调席设置（模型 {model}，思考强度 {level or '未设置'}），"
@@ -2799,15 +2795,6 @@ class AntigravityCoordinatorHost:
         async with self._turn_lock:  # free just above: taken at once, no await in between
             self._pending_web_coord = (model, level)
             await self._apply_pending_web_coord_unlocked()  # a failure is a warning, never a broken tick
-
-    def _turn_lock_free(self) -> bool:
-        """True when `async with self._turn_lock` would take the lock without waiting (asyncio.Lock's own fast path:
-        unlocked and nobody queued for it), so a settings tick never waits behind a turn."""
-        lock = self._turn_lock
-        if lock.locked():
-            return False
-        waiters = getattr(lock, "_waiters", None)
-        return not waiters or all(w.cancelled() for w in waiters)
 
     def _ensure_pending_web_task(self) -> None:
         """Wait for the running turn's lock in the background, then apply the queued web change (FIFO lock: before a

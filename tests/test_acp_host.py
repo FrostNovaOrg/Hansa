@@ -16,6 +16,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from hansa import notify  # noqa: E402
 from hansa.acp_host import hook_rpc, hook_shim, inbox_bridge, lifecycle, session_driver  # noqa: E402
+from hansa.acp_host.asyncio_compat import LoopEvent  # noqa: E402
 from hansa.desk import Desk, default_settings  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
 from tests.kit import setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
@@ -1744,7 +1745,7 @@ class _HostDriver:
         self.replies = list(replies or [])
         self.prompts: list = []
         self.cancels = 0
-        self.cancelled = asyncio.Event()
+        self.cancelled = LoopEvent()
 
     async def prompt(self, text, **kw):
         self.prompts.append((text, kw.get("origin")))

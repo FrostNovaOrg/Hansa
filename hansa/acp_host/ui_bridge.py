@@ -32,6 +32,7 @@ from .. import notify, plugin
 from ..coord_antigravity import BUSY_SUBMIT_MODES
 from ..desk import Desk, read_json
 from . import MIN_NODE_VERSION, node_version, pi_tui_available  # noqa: F401  (re-exported)
+from .asyncio_compat import LoopEvent, LoopLock
 from .hook_rpc import ensure_private_socket_dir, remove_stale_socket, unlink_own_socket
 from .runtime import (
     AntigravityCoordinatorHost,
@@ -236,9 +237,9 @@ class UIBridgeServer:
         self._writer: asyncio.StreamWriter | None = None
         self._backlog: list[dict[str, Any]] = []
         self.backlog_dropped = 0  # frames dropped because the backlog was full
-        self._connected = asyncio.Event()
+        self._connected = LoopEvent()
         self._closed = False
-        self._send_lock = asyncio.Lock()
+        self._send_lock = LoopLock()
         self._client_tasks: set[asyncio.Task[Any]] = set()
         self.rejected: list[str] = []  # why each refused connection was refused (newest last, bounded)
 

@@ -15372,7 +15372,10 @@ class OnlyUnsandboxedTest(unittest.TestCase):
 class WorkflowTest(unittest.TestCase):
     """The CI contract, alongside the suite's selection and runner tests; no YAML dependency needed."""
 
-    ACP_SUITES = ("tests.test_acp_host", "tests.test_helper_broker", "tests.test_antigravity_e2e")
+    ACP_SUITES = (
+        "tests.test_acp_host", "tests.test_helper_broker", "tests.test_antigravity_e2e",
+        "tests.test_coord_antigravity_acp",
+    )
 
     def setUp(self):
         self.workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/tests.yml").read_text()
@@ -19174,10 +19177,7 @@ from tests.test_page import PageChineseWordsTest  # noqa: E402 - the page's Chin
 from tests.test_antigravity_page import AntigravityPageTest, PiTuiResumeTest  # noqa: E402 - Antigravity page and terminal
 from tests.test_price_catalog import CatalogTest, PriceCatalogPageTest  # noqa: E402 - manual price lookup and drafts
 from tests.test_project_memory import DeskCaseMemoryIsolationTest, VendoredMemoryTest  # noqa: E402 - project memory
-from tests.test_coord_antigravity import (  # noqa: E402 - Antigravity coordinator settings and session lifecycle
-    AntigravityReconnectTest, AntigravityResumeFixesTest, AntigravityResumeRound3Test, AntigravityResumeRound4Test,
-    AntigravityResumeTest, AntigravityWebSettingsSyncTest, CoordAntigravityTest,
-)
+from tests.test_coord_antigravity import CoordAntigravityTest  # noqa: E402 - Antigravity coordinator settings
 from tests.test_auto_approve import (  # noqa: E402 - auto-review policy, classifier and terminal notices
     ApprovalPolicyFifthRoundTest, ApprovalPolicyFollowUpTest, ApprovalPolicyFourthRoundTest, ApprovalPolicySixthRoundTest,
     ApprovalPolicyThirdRoundTest, ApprovalPolicyUpgradeTest, ApprovalTuiTest, AutoApproveDeterministicTest,
