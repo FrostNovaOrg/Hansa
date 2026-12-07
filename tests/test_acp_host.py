@@ -5960,6 +5960,87 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertTrue(any("上限" in line for line in self._logs(rec, "warn")))
         self.assertTrue(any("优先" in line for line in self._logs(rec)))
 
+    def _run_queue_commands(self, commands, expected_prompts, *, steer=False):
+        queued = ["first", "second\n  indented line", "third", "fourth"]
+
+        def send(rec, frame):
+            rec["reader"].feed_data((json.dumps(frame) + "\n").encode())
+
+        async def prompt(rec, text):
+            if text == "start":
+                rec["release_turn"] = asyncio.Event()
+                for item in queued:
+                    send(rec, {"type": "prompt", "text": item})
+                for command in commands:
+                    send(rec, command)
+                if not steer:
+                    send(rec, {"type": "slash", "line": "/queue"})
+                await rec["release_turn"].wait()
+            elif len(rec["prompts"]) == 1 + len(expected_prompts):
+                send(rec, {"type": "quit"})
+
+        async def cancel(rec):
+            if steer:
+                rec["release_turn"].set()
+
+        def after_frame(rec, frame):
+            if frame["type"] == "command_result" and frame["text"].startswith("排队的请求"):
+                rec["release_turn"].set()
+
+        result, rec = self._launch(frames_after_init=[{"type": "prompt", "text": "start"}],
+                                   host_prompt=prompt, host_cancel=cancel, frame_hook=after_frame)
+        self.assertEqual(result, 0)
+        self.assertEqual(rec["cancels"], int(steer))
+        self.assertEqual(rec["prompts"], ["start", *expected_prompts])
+        updates = [[item["id"] for item in f["items"]] for f in rec["frames"] if f["type"] == "queue_update"]
+        self.assertEqual(updates[:6], [[1], [], [2], [2, 3], [2, 3, 4], [2, 3, 4, 5]])
+        return rec["frames"], updates[6:]
+
+    def test_per_item_queue_drop_and_edit_frames(self):
+        for drop, edit in [({"id": 4}, {"index": 2}), ({"index": 3}, {"id": 3})]:
+            with self.subTest(drop=drop, edit=edit):
+                frames, updates = self._run_queue_commands([
+                    {"type": "queue_drop", **drop},
+                    {"type": "queue_drop", "id": 4, "index": 1},  # stale ID must not drop its former neighbour
+                    {"type": "queue_edit", **edit},
+                ], ["first", "fourth"])
+                self.assertEqual(updates, [[2, 3, 5], [2, 5], [5], []])
+                pop_indices = [i for i, frame in enumerate(frames) if frame["type"] == "queue_popped"]
+                self.assertEqual(len(pop_indices), 1)
+                popped = pop_indices[0]
+                self.assertEqual(frames[popped]["id"], 3)
+                self.assertEqual(frames[popped]["text"], "second\n  indented line")
+                self.assertEqual(frames[popped - 1]["type"], "queue_update")
+                self.assertTrue(any(f["type"] == "command_result" and "ID" in f["text"] for f in frames))
+
+    def test_per_item_queue_top_frames_with_and_without_steering(self):
+        for selector in ({"id": 5}, {"index": 4}):
+            for steer in (False, True):
+                with self.subTest(selector=selector, steer=steer):
+                    frames, updates = self._run_queue_commands([{"type": "queue_top", **selector, "steer": steer}],
+                                                               ["fourth", "first", "second\n  indented line", "third"],
+                                                               steer=steer)
+                    self.assertEqual(updates, [[5, 2, 3, 4], [2, 3, 4], [3, 4], [4], []])
+                    self.assertFalse(any(f["type"] == "queue_popped" for f in frames))
+
+    def test_per_item_queue_slashes_validate_indices_before_mutating(self):
+        invalid = [f"/queue {action} {index}".rstrip()
+                   for action in ("drop", "edit", "top", "steer")
+                   for index in ("", "x", "1.5", "0", "-2", "5", "1 2", "9" * 5000)]
+        commands = [*invalid, "/queue drop 1", "/queue edit 1", "/queue top 2"]
+        frames, updates = self._run_queue_commands([{"type": "slash", "line": line} for line in commands],
+                                                   ["fourth", "third"])
+        results = [f["text"] for f in frames if f["type"] == "command_result" and "编号" in f["text"]]
+        self.assertEqual(len(results), len(invalid))
+        self.assertTrue(all("1 到 4" in line and "整数" in line for line in results))
+        self.assertEqual(updates, [[3, 4, 5], [4, 5], [5, 4], [4], []])
+        self.assertEqual([f["text"] for f in frames if f["type"] == "queue_popped"], ["second\n  indented line"])
+
+    def test_per_item_queue_steer_slash_cancels_the_active_turn(self):
+        _, updates = self._run_queue_commands([{"type": "slash", "line": "/queue steer 3"}],
+                                             ["third", "first", "second\n  indented line", "fourth"], steer=True)
+        self.assertEqual(updates[0], [4, 2, 3, 5])
+
     def test_steer_text_reaches_the_coordinator_as_written(self) -> None:
         """A steer frame and a /steer slash frame keep first-line indentation, inner indentation, blank lines and
         trailing spaces and newlines all the way to the coordinator; only "/steer" and its one separator go."""

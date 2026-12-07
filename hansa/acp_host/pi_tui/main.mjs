@@ -206,8 +206,9 @@ function diffColorFn(rawLine) {
 
 const TOOL_OUTPUT_LINES_EXPANDED = 40;
 const QUEUE_PANEL_MAX_ROWS = 5;
-const QUEUE_PANEL_HINT = "Alt+Up 撤回编辑 · /queue clear 清空 · Alt+Enter 中断并优先发送";
+const QUEUE_PANEL_HINT = "/queue 选择 · Alt+Up 撤回编辑 · /queue clear 清空 · Alt+Enter 中断并优先发送";
 const TERMINAL_TOOL_STATUSES = ["completed", "failed", "error", "cancelled", "canceled"];
+const TOOL_DETAIL_MODES = ["off", "latest", "all"];
 
 // commands handled in this frontend alone (aliases not offered in the completion list)
 const FRONTEND_ONLY_COMMANDS = ["exit"];
@@ -352,7 +353,7 @@ class HeaderBanner {
     }
     lines.push(
       truncateToWidth(
-        `   ${cGray("Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · / 命令 · @ 文件 · Ctrl+O 展开工具 · Alt+Enter 插队 · Esc 取消")}`,
+        `   ${cGray("Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · / 命令 · @ 文件 · Ctrl+O 切换工具详情 · Alt+Enter 插队 · Esc 取消")}`,
         width,
       ),
     );
@@ -438,13 +439,23 @@ class ToolCallBlock {
   invalidate() {
     this._cache = null;
   }
+  get failed() {
+    return this.status === "failed" || this.status === "error";
+  }
+  formatArgs() {
+    try {
+      return JSON.stringify(this.args, null, 2);
+    } catch {
+      return String(this.args);
+    }
+  }
   render(width) {
-    const expanded = Boolean(this.isExpandedFn());
+    const expanded = Boolean(this.isExpandedFn(this));
     if (this._cache && this._cacheW === width && this._cacheExpanded === expanded) {
       return this._cache;
     }
     const isHelper = this.role !== "coordinator";
-    const failed = this.status === "failed" || this.status === "error";
+    const failed = this.failed;
     let icon;
     if (this.status === "completed") icon = cGreen("✓");
     else if (failed) icon = cRed("✗");
@@ -468,19 +479,13 @@ class ToolCallBlock {
       const innerW = Math.max(2, width - 6);
       const argKeys = Object.keys(this.args || {});
       if (argKeys.length > 0) {
-        let argJson = "";
-        try {
-          argJson = JSON.stringify(this.args, null, 2);
-        } catch {
-          argJson = String(this.args);
-        }
-        const argLines = argJson.split("\n").slice(0, 8);
-        for (const al of argLines) {
+        const argLines = this.formatArgs().split("\n");
+        for (const al of argLines.slice(0, 8)) {
           for (const w of wrapTextWithAnsi(al, innerW)) {
             lines.push(`    ${cGray("│")} ${cGray(w)}`);
           }
         }
-        if (argJson.split("\n").length > 8) {
+        if (argLines.length > 8) {
           lines.push(`    ${cGray("│ …")}`);
         }
       }
@@ -661,13 +666,15 @@ class FooterBar {
     if (stall.stalled) {
       parts2.push(cBoldYellow(`[STALL ${Math.round(Number(stall.elapsed_sec || 0))}s]`));
     }
-    if (this.state.showToolDetails) {
-      parts2.push(cCyan("工具详情:开"));
+    const toolDetails = { latest: "工具详情:最近/失败", all: "工具详情:全开" }[this.state.toolDetailMode];
+    if (toolDetails) {
+      parts2.unshift(cCyan(toolDetails));
     }
     if (this.state.queuedPrompts > 0) {
       parts2.push(cYellow(`排队:${this.state.queuedPrompts}`));
     }
-    const left2 = `   ${parts2.join(cGray(" · "))}`;
+    const indent2 = toolDetails && visibleWidth(toolDetails) + 3 > width ? " " : "   ";
+    const left2 = indent2 + parts2.join(cGray(" · "));
     const right2 = this.state.ctrlCHint
       ? `${cYellow("再按一次 Ctrl+C 退出")} `
       : `${cGray("Ctrl+O 工具 · /help · /quit")} `;
@@ -678,7 +685,7 @@ class FooterBar {
     if (wL2 + wR2 + 2 <= width) {
       line2 = left2 + " ".repeat(width - wL2 - wR2) + right2;
     } else {
-      line2 = truncateToWidth(left2, width);
+      line2 = truncateToWidth(left2, width, toolDetails ? "" : undefined);
     }
 
     return clampLines([line1, line2], width);
@@ -761,6 +768,7 @@ class ResumeSelectList extends SelectList {
 // frame and any wrapped hint rows). The details shrink to keep the selected challenge, reason and cwd visible.
 const APPROVE_PICKER_MAX_HEIGHT_PCT = 80;
 const FRAME_CHROME_ROWS = 5;  // FramedOverlay: top border, subtitle, footer rule, footer hint, bottom border
+const QUEUE_PICKER_MAX_HEIGHT_PCT = 80;
 const CHALLENGE_DETAIL_CAPS = [
   { role: true, id: 2, preview: 3, reason: 2, cwd: 6 },
   { role: true, id: 1, preview: 2, reason: 2, cwd: 4 },
@@ -825,6 +833,36 @@ class ChallengeSelectList extends SelectList {
   }
 }
 
+class QueueSelectList extends SelectList {
+  constructor(items, terminal) {
+    super(items, items.length, SELECT_LIST_THEME);
+    this.terminal = terminal;
+  }
+  handleInput(data) {
+    const action = Object.keys(QUEUE_PICKER_ACTIONS).find((key) => matchesKey(data, key));
+    if (action) {
+      const item = this.getSelectedItem();
+      if (item) this.onAction?.(item, QUEUE_PICKER_ACTIONS[action]);
+      return;
+    }
+    super.handleInput(data);
+  }
+  render(width, extraFrameRows = 0) {
+    const rows = this.terminal.rows;
+    if (rows > 0) {
+      const budget = Math.floor(rows * QUEUE_PICKER_MAX_HEIGHT_PCT / 100) - FRAME_CHROME_ROWS - extraFrameRows;
+      this.maxVisible = this.items.length <= budget ? this.items.length : Math.max(1, budget - 1);
+    }
+    return super.render(width);
+  }
+}
+
+const QUEUE_PICKER_ACTIONS = {
+  t: { type: "queue_top", steer: false },
+  e: { type: "queue_edit" },
+  d: { type: "queue_drop" },
+};
+
 // ── Main application ────────────────────────────────────────────────────────
 function main() {
   const { socketPath, tokenFile } = parseArgs(process.argv);
@@ -856,7 +894,7 @@ function main() {
     queuedPrompts: 0,
     queuedItems: [],
     helperRuns: new Map(), // run_id, session_id, or helper role -> live progress
-    showToolDetails: false,
+    toolDetailMode: "off",
     ctrlCHint: false,
     ctrlCTimer: null,
   };
@@ -999,10 +1037,14 @@ function main() {
     { name: "steer", description: "中断当前轮次并优先发送这条指引（Alt+Enter）", argumentHint: "<text>" },
     {
       name: "queue",
-      description: "查看或清空排队的请求",
-      argumentHint: "[clear]",
+      description: "选择排队的请求，或按编号删除、编辑、置顶或中断当前轮次并优先发送",
+      argumentHint: "[clear|drop <n>|edit <n>|top <n>]",
+      additionalArgumentHints: ["steer <n>"],
       getArgumentCompletions: (prefix) => [
         { value: "clear", label: "clear", description: "清空全部排队的请求" },
+        { value: "drop", label: "drop", description: "删除指定编号的请求" },
+        { value: "edit", label: "edit", description: "撤回指定编号的请求以便编辑" },
+        { value: "top", label: "top", description: "将指定编号的请求置顶" },
       ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
     },
     { name: "paste-image", description: "粘贴剪贴板图片并插入其路径（Alt+V）" },
@@ -1021,7 +1063,14 @@ function main() {
     { name: "login", description: "在本终端登录 Antigravity 以切换账号，成功后自动重连" },
     { name: "reconnect", description: "在别处登录后重连：重启协调席、分类器与助手的 agy 进程" },
     { name: "status", description: "查看工作台与自动批准详细状态" },
-    { name: "tools", description: "展开或折叠全部工具调用详情 (Ctrl+O)" },
+    {
+      name: "tools",
+      description: "切换工具详情（关闭 → 最近/失败 → 全开，Ctrl+O），或查看最近一次调用的完整详情",
+      argumentHint: "[last|off|latest|all]",
+      getArgumentCompletions: (prefix) => ["last", ...TOOL_DETAIL_MODES]
+        .filter((value) => value.startsWith(prefix.toLowerCase()))
+        .map((value) => ({ value, label: value })),
+    },
     { name: "cancel", description: "取消当前正在进行的轮次 (Esc)" },
     { name: "help", description: "显示快捷键与斜杠命令说明" },
     { name: "quit", description: "安全退出协调席 TUI" },
@@ -1308,6 +1357,40 @@ function main() {
     });
   }
 
+  function openQueuePicker() {
+    closeOverlay();
+    const items = state.queuedItems.map((item, index) => ({
+      value: String(item.id),
+      id: item.id,
+      label: `${index + 1}. ${item.preview || "（空）"}`,
+    }));
+    if (items.length === 0) {
+      addNotice(cCyan("[queue]"), "排队为空，没有待发送的请求。");
+      return;
+    }
+    const list = new QueueSelectList(items, terminal);
+    list.onAction = (item, action) => {
+      closeOverlay();
+      sendJson({ ...action, id: item.id });
+    };
+    list.onSelect = (item) => list.onAction(item, { type: "queue_top", steer: true });
+    list.onCancel = closeOverlay;
+    const overlay = new FramedOverlay({
+      title: "排队的请求",
+      subtitle: `${items.length} 条`,
+      list,
+      borderColorFn: cYellow,
+      footerHint: "↑↓ 选择 · Enter 中断并置顶 · t 置顶 · e 编辑 · d 删除 · Esc 关闭",
+      wrapFooter: true,
+    });
+    activeOverlayHandle = tui.showOverlay(overlay, {
+      anchor: "center",
+      width: "85%",
+      minWidth: 44,
+      maxHeight: `${QUEUE_PICKER_MAX_HEIGHT_PCT}%`,
+    });
+  }
+
   // bare /approve: pick one of the pending challenges (the host's redacted previews), Enter sends /approve <id>
   function openApprovePicker() {
     const challenges = Array.isArray(state.snapshot?.challenges) ? state.snapshot.challenges : [];
@@ -1455,10 +1538,23 @@ function main() {
     tui.requestRender();
   }
 
-  function toggleToolDetails() {
-    state.showToolDetails = !state.showToolDetails;
+  function setToolDetailMode(mode) {
+    state.toolDetailMode = mode;
     for (const tb of allToolBlocks) tb.invalidate();
     tui.requestRender();
+  }
+
+  function cycleToolDetails() {
+    const current = TOOL_DETAIL_MODES.indexOf(state.toolDetailMode);
+    setToolDetailMode(TOOL_DETAIL_MODES[(current + 1) % TOOL_DETAIL_MODES.length]);
+  }
+
+  function showLastTool() {
+    const tb = allToolBlocks.at(-1);
+    const text = tb
+      ? `${oneLine(tb.name)}\n参数：\n${tb.formatArgs()}\n输出：\n${sanitizeTerminalText(tb.outputPreview) || "（无输出）"}`
+      : "暂无工具调用。";
+    addNotice(cCyan("[tools last]"), text);
   }
 
   function requestQuit() {
@@ -1540,7 +1636,7 @@ function main() {
     }
 
     if (matchesKey(data, "ctrl+o")) {
-      toggleToolDetails();
+      cycleToolDetails();
       return { consume: true };
     }
 
@@ -1653,7 +1749,15 @@ function main() {
         return;
       }
       if (cmd === "/tools") {
-        toggleToolDetails();
+        const mode = arg.toLowerCase();
+        if (!mode) cycleToolDetails();
+        else if (mode === "last") showLastTool();
+        else if (TOOL_DETAIL_MODES.includes(mode)) setToolDetailMode(mode);
+        else addNotice(cCyan("[tools]"), "用法：/tools [last|off|latest|all]");
+        return;
+      }
+      if (cmd === "/queue" && !arg) {
+        openQueuePicker();
         return;
       }
       if (cmd === "/model" && !arg) {
@@ -1688,7 +1792,7 @@ function main() {
           new NoticeBlock(
             cBoldCyan("[help]"),
             [
-              "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 展开/折叠工具 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
+              "快捷键：Enter 发送 · Shift+Enter / Ctrl+J 换行 · ↑↓ 历史 · Tab 补全 · Ctrl+O 切换工具详情 · Esc 取消轮次 · Ctrl+C 清空/取消/双击退出",
               "排队：轮次运行中按 Enter 进入排队 · Alt+Up（或空输入框按 ↑）撤回最新一条编辑",
               "命令：",
               ...slashCommands.map(({ name, description, argumentHint, additionalArgumentHints = [] }) => {
@@ -1830,7 +1934,7 @@ function main() {
     }
 
     if (t === "queue_popped") {
-      // the newest queued prompt, taken back for editing; an empty text means the queue was already empty
+      // A queued prompt taken back for editing; an empty text means the queue was already empty.
       const text = String(msg.text || "");
       if (text) {
         if (editorIsEmpty()) editor.setText(text);
@@ -1922,10 +2026,13 @@ function main() {
       if (trackHelperEvent(t, msg)) return;
       // Finalize current markdown paragraph so chronological interleaving stays clear
       finalizeMarkdown();
-      const tb = new ToolCallBlock(msg, () => state.showToolDetails);
+      const previous = allToolBlocks.at(-1);
+      const tb = new ToolCallBlock(msg, (block) => state.toolDetailMode === "all"
+        || (state.toolDetailMode === "latest" && (block === allToolBlocks.at(-1) || block.failed)));
       const key = toolBlockKey(msg);
       if (key) toolBlocks.set(key, tb);
       allToolBlocks.push(tb);
+      if (state.toolDetailMode === "latest") previous?.invalidate();
       transcriptContainer.addChild(tb);
       activeToolLabel = tb.name;
       if (state.busy) updateLoaderText();

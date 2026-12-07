@@ -173,7 +173,13 @@ async function launch({ realComponents = false, terminalRows } = {}) {
           return rows;
         }
         invalidate() {}
-        handleInput() {}
+        handleInput(data) {
+          const index = this.selectedIndex || 0;
+          if (data === "up") this.setSelectedIndex((index - 1 + this.items.length) % this.items.length);
+          if (data === "down") this.setSelectedIndex((index + 1) % this.items.length);
+          if (data === "enter") this.onSelect?.(this.getSelectedItem());
+          if (data === "escape") this.onCancel?.();
+        }
       },
       TuiMainScreen: class extends Container {
         constructor() { super(); screen = this; }
@@ -236,7 +242,7 @@ const state = {
     challenges: [{ tool_call_id: "one" }, { tool_call_id: "two" }],
   },
   serveSummary: { running: 3, review: 2, releases: 1, asks: 4, at: 0 },
-  connected: true, busy: true, showToolDetails: true, queuedPrompts: 5, ctrlCHint: true,
+  connected: true, busy: true, toolDetailMode: "all", queuedPrompts: 5, ctrlCHint: true,
 };
 const list = { render: (w) => [`${"x".repeat(w + 30)}`, longCjk, ""], invalidate() {}, handleInput() {} };
 const components = {
@@ -574,7 +580,7 @@ const widthsOk = (name, lines, width) => {
   assert.equal(lines.filter((l) => /^\s+\d+\. /.test(l)).length, 5);  // at most five rows, then a count
   assert.match(lines.at(-2), /还有 2 条/);
   assert(lines.at(-1).includes(m.QUEUE_PANEL_HINT));
-  for (const word of ["Alt+Up 撤回编辑", "/queue clear 清空", "Alt+Enter 中断并优先发送"]) {
+  for (const word of ["/queue 选择", "Alt+Up 撤回编辑", "/queue clear 清空", "Alt+Enter 中断并优先发送"]) {
     assert(m.QUEUE_PANEL_HINT.includes(word), word);
   }
   // single-line previews: newlines and control characters never reach the panel
@@ -694,7 +700,7 @@ const widthsOk = (name, lines, width) => {
   assert.equal(q.sent.length, before);
   assert.equal(q.editor.text, "idle text");
   q.editor.setText("");
-  // /steer <text> steers; bare /steer explains itself; /queue and /queue clear go to the host
+  // /steer <text> steers; bare /steer explains itself; queue subcommands go to the host
   q.editor.onSubmit("/steer use the smaller fix");
   assert.deepEqual(q.sent.at(-1), { type: "steer", text: "use the smaller fix" });
   // a multi-line /steer keeps its newlines and indentation; only "/steer" and its one separator are removed
@@ -746,7 +752,7 @@ const widthsOk = (name, lines, width) => {
   q.editor.onSubmit("/steer");
   assert.equal(q.sent.length, before);
   assert.match(q.transcript.children.at(-1).text, /\/steer <text>/);
-  for (const line of ["/queue", "/queue clear", "/paste-image"]) {
+  for (const line of ["/queue clear", "/queue drop 1", "/queue edit 1", "/queue top 1", "/queue steer 1", "/paste-image"]) {
     q.editor.onSubmit(line);
     assert.deepEqual(q.sent.at(-1), { type: "slash", line });
   }
@@ -788,6 +794,8 @@ const widthsOk = (name, lines, width) => {
   assert.deepEqual(await forced("/approve ca"), { prefix: "ca", values: ["call-1"] });
   assert.deepEqual(await forced("/queue cl"), { prefix: "cl", values: ["clear"] });
   assert.deepEqual(await forced("/queue clear"), { prefix: "clear", values: ["clear"] });
+  assert.deepEqual(await forced("/queue "), { prefix: "", values: ["clear", "drop", "edit", "top"] });
+  assert.deepEqual(await forced("/tools l"), { prefix: "l", values: ["last", "latest"] });
   assert.equal(await forced("look at /tmp/fi"), null);  // anything else still goes to path completion
   assert.equal(await forced("/login "), null);  // a command without argument completions too
 
@@ -1240,9 +1248,154 @@ async function checkHelpAndFooter(app, autocomplete) {
 }
 await checkHelpAndFooter(ui, ui.editor.autocomplete);
 
+async function checkQueuePicker(realComponents) {
+  const app = await launch({ realComponents, terminalRows: 24 });
+  const enter = realComponents ? "\r" : "enter";
+  const down = realComponents ? "\x1b[B" : "down";
+  const escape = realComponents ? "\x1b" : "escape";
+  const submit = (line) => {
+    if (realComponents) {
+      app.editor.setText(line);
+      app.press(enter);
+    } else app.editor.onSubmit(line);
+  };
+  const items = Array.from({ length: 12 }, (_, i) => ({ id: 40 + i * 2, preview: `job ${i + 1} ${longCjk}` }));
+  app.reply("init", { snapshot: { busy: true } });
+  app.reply("queue_update", { count: items.length, items });
+  const before = app.sent.length;
+  submit("/queue");
+  assert(app.screen.overlay instanceof app.mod.FramedOverlay);
+  assert.equal(app.screen.overlay.list.items.length, items.length);
+  assert.equal(app.sent.length, before);
+  for (let width = 20; width <= 120; width++) {
+    const lines = app.screen.overlay.render(width);
+    widthsOk("queue picker", lines, width);
+    assert(lines.length <= Math.floor(24 * 0.8), `queue picker height at width ${width}`);
+    const footer = lines.slice(lines.findIndex((line) => line.includes("├")) + 1).map(plain).join(" ");
+    for (const key of ["Enter", "t 置顶", "e 编辑", "d 删除", "Esc"]) assert(footer.includes(key), key);
+    assert.match(plain(lines.at(-1)), /╰.*╯/);
+    assert(lines.filter((line) => / \d+\. job /.test(plain(line))).length > 5, `queue rows at width ${width}`);
+  }
+  app.screen.terminalRows = 16;
+  assert(app.screen.overlay.render(20).length <= Math.floor(app.screen.terminalRows * 0.8));
+  app.press(escape);
+  assert.equal(app.screen.overlay, null);
+  assert.equal(app.sent.length, before);
+
+  for (const [key, action] of [
+    [enter, { type: "queue_top", steer: true }], ["t", { type: "queue_top", steer: false }],
+    ["e", { type: "queue_edit" }], ["d", { type: "queue_drop" }],
+  ]) {
+    submit("/queue");
+    for (let i = 1; i < items.length; i++) app.press(down);
+    assert.match(app.screen.overlay.render(20).map(plain).join("\n"), /→ 12\. job/);
+    const sentBefore = app.sent.length;
+    app.press(key);
+    assert.equal(app.screen.overlay, null);
+    assert.deepEqual(app.sent.slice(sentBefore), [{ ...action, id: items.at(-1).id }]);
+    if (key === "e") {
+      app.reply("queue_popped", { id: items.at(-1).id, text: "full draft\n  second line" });
+      assert.equal(app.editor.getText(), "full draft\n  second line");
+    }
+  }
+
+  app.reply("queue_update", { count: 0, items: [] });
+  const sentBefore = app.sent.length;
+  submit("/queue");
+  assert.equal(app.screen.overlay, null);
+  assert.equal(app.sent.length, sentBefore);
+  assert.match(app.transcript.children.at(-1).text, /排队为空/);
+}
+
+async function checkToolDetails(realComponents) {
+  const app = await launch({ realComponents });
+  const ctrlO = realComponents ? "\x0f" : "ctrl+o";
+  const submit = (line) => {
+    if (realComponents) {
+      app.editor.setText(line);
+      app.press("\r");
+    } else app.editor.onSubmit(line);
+  };
+  app.reply("init", { snapshot: { busy: false } });
+  const before = app.sent.length;
+  submit("/tools last");
+  assert.match(app.transcript.children.at(-1).text, /暂无工具调用/);
+
+  const tool = (tool_call_id, status, args = {}, output_preview = `${tool_call_id} details`) => {
+    app.reply("tool_call", { tool_call_id, name: tool_call_id, args });
+    app.reply("tool_call_update", { tool_call_id, status, output_preview });
+    return app.transcript.children.at(-1);
+  };
+  const old = tool("old", "completed");
+  const failed = tool("failed", "failed");
+  const error = tool("error", "error");
+  const previous = tool("previous", "completed");
+  const footer = app.screen.children.at(-1);
+  const mode = (width) => footer.render(width).map(plain).join("\n");
+  const expanded = (...blocks) => blocks.map((block) => block.render(80).length > 1);
+
+  assert.doesNotMatch(mode(120), /工具详情:/);
+  assert.deepEqual(expanded(old, failed, error, previous), [false, false, false, false]);
+  assert.equal(app.press(ctrlO)?.consume, true);
+  assert.match(mode(20), /工具详情:最近\/失败/);
+  assert.deepEqual(expanded(old, failed, error, previous), [false, true, true, true]);
+
+  const args = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`a${i}`, `arg ${i}`]));
+  const output = Array.from({ length: 52 }, (_, i) => `line ${String(i + 1).padStart(3, "0")}`);
+  output.push(`tail\t${ESC}[31mplain\u0007`);
+  let invalidations = 0;
+  const invalidate = previous.invalidate.bind(previous);
+  previous.invalidate = () => { invalidations++; invalidate(); };
+  const newest = tool("newest", "completed", args, output.join("\r\n"));
+  assert.equal(invalidations, 1);
+  assert.deepEqual(expanded(old, failed, error, previous, newest), [false, true, true, false, true]);
+  app.reply("tool_call_update", { tool_call_id: "previous", status: "failed" });
+  assert.deepEqual(expanded(old, failed, error, previous, newest), [false, true, true, true, true]);
+  assert.doesNotMatch(newest.render(80).map(plain).join("\n"), /line 052/);
+
+  submit("/tools last");
+  const notice = app.transcript.children.at(-1);
+  assert(notice instanceof app.mod.NoticeBlock);
+  assert.match(notice.text, /^newest\n/);
+  const [argsText, outputText] = notice.text.split("参数：\n")[1].split("\n输出：\n");
+  assert.deepEqual(JSON.parse(argsText), args);
+  assert.equal(outputText, [...output.slice(0, -1), "tail    [31mplain"].join("\n"));
+  assert.match(mode(120), /工具详情:最近\/失败/);
+  for (let width = 20; width <= 120; width++) {
+    const lines = notice.render(width);
+    widthsOk("tools last", lines, width);
+    assert.match(lines.map(plain).join("\n"), /line 052/);
+    widthsOk("tool detail footer", footer.render(width), width);
+  }
+
+  app.press(ctrlO);
+  assert.match(mode(20), /工具详情:全开/);
+  assert.deepEqual(expanded(old, failed, error, previous, newest), [true, true, true, true, true]);
+  app.press(ctrlO);
+  assert.doesNotMatch(mode(120), /工具详情:/);
+  assert.deepEqual(expanded(old, failed, error, previous, newest), [false, false, false, false, false]);
+  for (const expected of [/工具详情:最近\/失败/, /工具详情:全开/]) {
+    submit("/tools");
+    assert.match(mode(120), expected);
+  }
+  submit("/tools");
+  assert.doesNotMatch(mode(120), /工具详情:/);
+  for (const [arg, expected] of [["all", "全开"], ["latest", "最近/失败"], ["off", ""]]) {
+    submit(`/tools ${arg}`);
+    if (expected) assert(mode(120).includes(`工具详情:${expected}`));
+    else assert.doesNotMatch(mode(120), /工具详情:/);
+  }
+  assert.equal(app.sent.length, before);
+}
+
+await checkQueuePicker(false);
+await checkToolDetails(false);
+
 // ── g6 with pi-tui's own Editor, autocomplete and SelectList, driven by terminal byte sequences ──
 let realChecks = "skipped (no pi-tui dist path given)";
 if (real) {
+  await checkQueuePicker(true);
+  await checkToolDetails(true);
   const r = await launch({ realComponents: true });
   const settle = () => new Promise((done) => setTimeout(done, 20));  // autocomplete requests are asynchronous
   const type = (text) => { for (const ch of text) r.press(ch); };
