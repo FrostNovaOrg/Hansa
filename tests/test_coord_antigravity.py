@@ -71,6 +71,38 @@ class CoordAntigravityTest(DeskCase):
         pre_cmd_env = hooks_env["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
         self.assertNotIn("HANSA_HOOK_RPC_SOCKET=", pre_cmd_env)
 
+    def test_render_hooks_json_wires_post_tool_use_steering_beside_project_memory(self) -> None:
+        """g13: hansa-auto-approve gains a fail-open PostToolUse steering hook; project-memory's stays as it was."""
+        hooks = coord_antigravity.render_hooks_json(
+            desk_root=self.desk.root, hook_rpc_socket="/tmp/fake rpc.sock", python_exe="/usr/bin/python3")
+        aa = hooks["hansa-auto-approve"]
+        self.assertEqual(set(aa), {"PreToolUse", "PostToolUse"})
+        self.assertEqual(len(aa["PostToolUse"]), 1)
+        entry = aa["PostToolUse"][0]
+        self.assertEqual(entry["matcher"], "*")
+        self.assertEqual(len(entry["hooks"]), 1)
+        post = entry["hooks"][0]
+        self.assertEqual((post["type"], post["timeout"]), ("command", 5))
+        self.assertTrue(post["command"].endswith(" post-tool-use"))
+        self.assertIn("hook_shim.py", post["command"])
+        self.assertIn("${HANSA_HOOK_RPC_SOCKET:-'/tmp/fake rpc.sock'}", post["command"])
+        pre = aa["PreToolUse"][0]["hooks"][0]
+        self.assertTrue(pre["command"].endswith(" pre-tool-use"))
+        self.assertGreaterEqual(pre["timeout"], 15)
+        # project-memory's own PostToolUse is untouched
+        mem_post = hooks["hansa-project-memory"]["PostToolUse"]
+        self.assertEqual(len(mem_post), 1)
+        self.assertEqual(mem_post[0]["matcher"], "*")
+        self.assertIn("agy_hook.py", mem_post[0]["hooks"][0]["command"])
+        self.assertTrue(mem_post[0]["hooks"][0]["command"].endswith(" post-tool-use"))
+        self.assertNotIn("HANSA_HOOK_RPC_SOCKET", mem_post[0]["hooks"][0]["command"])
+
+        bare = coord_antigravity.render_hooks_json(desk_root=self.desk.root, enable_memory=False)
+        self.assertNotIn("hansa-project-memory", bare)
+        bare_post = bare["hansa-auto-approve"]["PostToolUse"][0]["hooks"][0]["command"]
+        self.assertNotIn("HANSA_HOOK_RPC_SOCKET=", bare_post)
+        self.assertTrue(bare_post.endswith(" post-tool-use"))
+
     def test_bin_hansa_prefers_local_venv_and_hansa_python(self) -> None:
         """P0-1: bin/hansa prefers HANSA_PYTHON, then $HERE/.venv/bin/python3, before system python3."""
         import shutil
