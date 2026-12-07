@@ -21,7 +21,8 @@ Security invariants:
 PostToolUse (`post-tool-use`, mid-turn principal steering):
 - Fail-open and never blocking: a classifier session, a missing socket, a connect/timeout/JSON/RPC error,
   or any reply that is not a well-formed `injectSteps` list returns `{}` (no injection; the tool result is
-  untouched). The RPC uses a short deadline (POST_TOOL_USE_TIMEOUT_SEC) so a slow host never stalls a turn.
+  untouched). The RPC has one wall-clock deadline (POST_TOOL_USE_TIMEOUT_SEC) across connect, send and every
+  read, so a slow or dribbling host never stalls a turn past it.
 - Only `{"injectSteps": [{"systemMessage": {"systemMessage": str}}, ...]}` is ever forwarded, rebuilt
   field by field; any other key in the host reply is dropped.
 """
@@ -31,6 +32,7 @@ import json
 import os
 import socket
 import sys
+import time
 from typing import Any
 
 
@@ -38,6 +40,8 @@ RPC_TIMEOUT_SEC = 25.0
 VALID_DECISIONS = ("auto_approve", "deny")
 # PostToolUse steering RPC: total deadline (the hooks.json entry's own timeout is 5s too); fail-open on expiry
 POST_TOOL_USE_TIMEOUT_SEC = 5.0
+# A reply larger than this is refused (the largest steering reply is 16 texts of 16,000 characters)
+MAX_REPLY_BYTES = 4 * 1024 * 1024
 
 
 def _fail_safe(reason: str) -> dict[str, Any]:
@@ -59,19 +63,37 @@ def _rpc_timeout(env: dict[str, str] | None = None) -> float:
     return RPC_TIMEOUT_SEC
 
 
+def _remaining(deadline: float) -> float:
+    """Seconds left before deadline (time.monotonic); raises socket.timeout once it has passed."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise socket.timeout("Hansa hook RPC deadline passed")
+    return left
+
+
 def _roundtrip(sock_path: str, request: dict[str, Any], *, timeout_sec: float) -> str:
-    """Send one JSON line over the Unix socket and return the stripped reply text (raises on any socket error)."""
+    """Send one JSON line over the Unix socket and return the stripped reply text (raises on any socket error).
+
+    timeout_sec bounds the whole round trip (one monotonic deadline set before connect), not each socket call:
+    every connect, send and read gets only the time still left, so a chunked or slow reply cannot outlast it."""
+    deadline = time.monotonic() + timeout_sec
     raw = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout_sec)
+        sock.settimeout(_remaining(deadline))
         sock.connect(sock_path)
+        sock.settimeout(_remaining(deadline))
         sock.sendall(raw)
         sock.shutdown(socket.SHUT_WR)
         chunks: list[bytes] = []
+        total = 0
         while True:
+            sock.settimeout(_remaining(deadline))
             buf = sock.recv(65536)
             if not buf:
                 break
+            total += len(buf)
+            if total > MAX_REPLY_BYTES:
+                raise ValueError("Hansa hook RPC reply is too large")
             chunks.append(buf)
     return b"".join(chunks).decode("utf-8", errors="replace").strip()
 

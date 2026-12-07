@@ -527,11 +527,16 @@ class AntigravityCoordinatorHost:
         self._pending_steers: deque[PendingSteer] = deque(maxlen=MAX_PENDING_STEERS)
         # The origin of the coordinator prompt in flight ("" between prompts); set around every _driver_prompt.
         self._active_turn_origin = ""
-        # The running coordinator turn's tool calls (hook ids from pre_tool_use, ACP ids from driver tool_call
-        # events), the ones a PostToolUse already used, and calls seen without an id; cleared at turn start/end.
+        # One-use PostToolUse accounting for the running coordinator turn (all cleared at turn start and end):
+        # - _turn_tool_call_ids: named tool calls registered (hook ids from pre_tool_use, ACP ids from driver
+        #   tool_call events); _turn_anon_tool_calls: registered calls that carried no id;
+        # - _turn_steered_tool_ids: named calls whose PostToolUse was already used;
+        # - _turn_steer_injections: PostToolUse slots used so far, named and id-less alike (with or without text).
+        # Every use needs _turn_steer_injections < registered calls, so N calls allow at most N uses in total.
         self._turn_tool_call_ids: set[str] = set()
-        self._steer_consumed_tool_call_ids: set[str] = set()
-        self._turn_tool_call_budget = 0
+        self._turn_anon_tool_calls = 0
+        self._turn_steered_tool_ids: set[str] = set()
+        self._turn_steer_injections = 0
 
     def _desk_name_of(self, s: dict[str, Any]) -> str:
         name = s.get("desk_name")
@@ -1135,7 +1140,7 @@ class AntigravityCoordinatorHost:
         if len(cleaned) > MAX_STEER_CHARS:
             return {"queued": False, "reason": f"steering text is longer than {MAX_STEER_CHARS} characters"}
         drv = self.driver
-        if self._closed or drv is None or not drv.session_id:
+        if self._closed or drv is None or not drv.session_id or not bool(getattr(drv, "is_running", True)):
             return {"queued": False, "reason": "coordinator session not running"}
         if not self._turn_lock.locked() or self._turn_ending:
             return {"queued": False, "reason": "coordinator is idle"}
@@ -1171,10 +1176,21 @@ class AntigravityCoordinatorHost:
             end["undrained_steers"] = len(self._pending_steers)
         return end
 
+    @property
+    def _steer_consumed_tool_call_ids(self) -> set[str]:
+        """The named tool calls whose PostToolUse was used this turn (alias of _turn_steered_tool_ids)."""
+        return self._turn_steered_tool_ids
+
+    @property
+    def _turn_tool_call_budget(self) -> int:
+        """PostToolUse slots left this turn: registered tool calls (named and id-less) minus slots used."""
+        return max(0, len(self._turn_tool_call_ids) + self._turn_anon_tool_calls - self._turn_steer_injections)
+
     def _reset_turn_tool_calls(self) -> None:
         self._turn_tool_call_ids.clear()
-        self._steer_consumed_tool_call_ids.clear()
-        self._turn_tool_call_budget = 0
+        self._turn_anon_tool_calls = 0
+        self._turn_steered_tool_ids.clear()
+        self._turn_steer_injections = 0
 
     def _reset_steering(self, reason: str) -> None:
         """Session change (clear, switch, handoff, respawn, reconnect): no steering carries into another session.
@@ -1192,10 +1208,32 @@ class AntigravityCoordinatorHost:
         if not self._principal_turn_active():
             return
         if tool_call_id:
-            if tool_call_id in self._turn_tool_call_ids:
-                return
-            self._turn_tool_call_ids.add(tool_call_id)
-        self._turn_tool_call_budget += 1
+            self._turn_tool_call_ids.add(tool_call_id)  # a set: a call seen twice (hook and ACP) counts once
+        else:
+            self._turn_anon_tool_calls += 1
+
+    @staticmethod
+    def _post_tool_use_call_id(payload: dict[str, Any]) -> str | None:
+        """The PostToolUse payload's tool call id: "" when absent (missing, None or empty), None when malformed.
+
+        Malformed (refused outright, never treated as id-less): toolCall present but not an object, any id field
+        (toolCall.id, toolCallId, tool_call_id) present with a non-string value (number, bool, object, list), or
+        id fields that disagree."""
+        tc = payload.get("toolCall")
+        if tc is not None and not isinstance(tc, dict):
+            return None
+        candidates = [(tc or {}).get("id"), payload.get("toolCallId"), payload.get("tool_call_id")]
+        found: set[str] = set()
+        for value in candidates:
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                return None
+            if value.strip():
+                found.add(value.strip())
+        if len(found) > 1:
+            return None
+        return next(iter(found), "")
 
     async def _handle_post_tool_use_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
         """Hook RPC entry for PostToolUse: `injectSteps` with pending principal guidance, else {}; never raises."""
@@ -1220,19 +1258,19 @@ class AntigravityCoordinatorHost:
                 break
         if not session_id or session_id != drv.session_id:
             return {}
-        # (c) one PostToolUse per tool call of this turn: a known, unused id, or else an unused id-less allowance
-        tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-        raw_id = tc.get("id") or payload.get("toolCallId") or payload.get("tool_call_id") or ""
-        tool_call_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        # (c) one PostToolUse slot per registered tool call of this turn, shared by named and id-less calls: a
+        # named call must be registered and not yet used, and every use (either kind) needs a slot left
+        tool_call_id = self._post_tool_use_call_id(payload)
+        if tool_call_id is None:
+            return {}
+        registered = len(self._turn_tool_call_ids) + self._turn_anon_tool_calls
+        if self._turn_steer_injections >= registered:
+            return {}
         if tool_call_id:
-            if tool_call_id not in self._turn_tool_call_ids or tool_call_id in self._steer_consumed_tool_call_ids:
+            if tool_call_id not in self._turn_tool_call_ids or tool_call_id in self._turn_steered_tool_ids:
                 return {}
-            self._steer_consumed_tool_call_ids.add(tool_call_id)
-            self._turn_tool_call_budget = max(0, self._turn_tool_call_budget - 1)
-        else:
-            if self._turn_tool_call_budget <= 0:
-                return {}
-            self._turn_tool_call_budget -= 1
+            self._turn_steered_tool_ids.add(tool_call_id)
+        self._turn_steer_injections += 1
         if not self._pending_steers:
             return {}
         texts = self._take_steers_for(drv.session_id)
