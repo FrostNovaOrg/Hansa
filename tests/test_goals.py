@@ -375,10 +375,19 @@ class GoalTest(DeskCase):
         self.hansa("decide", "Old scope", "--why", "Requested")
         self.hansa("decide", "New scope", "--why", "New request", "--replaces", "d2")
         before = goals.entries(self.desk)
-        for did, reason in (("d99", "no decision d99"), ("d2", "d2 was already replaced by d3")):
-            with self.subTest(did=did):
+        # Every id given is checked, not only the last one: a bad id first must be refused too.
+        for ids, reason in (
+            (("d1", "d99"), "no decision d99"),
+            (("d99", "d1"), "no decision d99"),
+            (("d1", "d2"), "d2 was already replaced by d3"),
+            (("d2", "d1"), "d2 was already replaced by d3"),
+        ):
+            with self.subTest(replaces=ids):
+                args = ["decide", "New format", "--why", "New request"]
+                for did in ids:
+                    args += ["--replaces", did]
                 with self.assertRaisesRegex(SystemExit, reason):
-                    self.hansa("decide", "New format", "--why", "New request", "--replaces", "d1", "--replaces", did)
+                    self.hansa(*args)
                 self.assertEqual(goals.entries(self.desk), before)
                 self.assertIn("d1 Old format", self.hansa("decisions"))
 
