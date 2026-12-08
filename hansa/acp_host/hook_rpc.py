@@ -4,25 +4,77 @@ Serves the agent-facing control planes on a per-process private socket:
 1. `pre_tool_use`: invoked by `hook_shim.py` from coordinator and helper `agy acp` processes.
    Its socket path is exported to every agent process (and so to their child shells), so it
    only ever answers policy decisions.
+   `pre_invocation`: invoked by `hook_shim.py` before every coordinator model call; it only drains mid-turn
+   guidance the principal queued in-process (fail-open).
 2. `helper_call`: invoked by `helper_mcp.py` stdio MCP proxy to dispatch pseudo-subagents. It is
    registered with a per-launch random token that only the helper MCP server's own environment
    carries (never the agent's or its shells'), and a request without that token is rejected.
 
 Principal-only controls (challenge approval, status, challenge listing) are never served here:
 the TUI calls the host in-process (`approve_challenge_once`).
+
+Delivery confirmation: while a socket request is being served, `current_delivery()` returns that request's
+`Delivery` (its start time on the monotonic clock, and on_sent / on_failed callbacks). The server calls the
+on_sent callbacks only after the reply was written and drained, and the on_failed callbacks when the handler
+raised or the write failed (the peer already gave up and closed). A handler called directly (not over a socket)
+sees no Delivery, so it commits at once. HandlerFn keeps its signature.
 """
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hmac
 import json
 import os
 import stat
+import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
 
 HandlerFn = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 MAX_RPC_LINE_BYTES = 4 * 1024 * 1024
+
+
+class Delivery:
+    """One socket request's delivery state: when it was accepted, and what to run once the reply is (not) sent."""
+
+    def __init__(self, started: Optional[float] = None) -> None:
+        self.started = time.monotonic() if started is None else started
+        self._on_sent: list[Callable[[], None]] = []
+        self._on_failed: list[Callable[[], None]] = []
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+    def on_sent(self, fn: Callable[[], None]) -> None:
+        self._on_sent.append(fn)
+
+    def on_failed(self, fn: Callable[[], None]) -> None:
+        self._on_failed.append(fn)
+
+    def _run(self, sent: bool) -> None:
+        fns = self._on_sent if sent else self._on_failed
+        self._on_sent, self._on_failed = [], []  # each request settles once
+        for fn in fns:
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 - a callback failure never breaks the server
+                pass
+
+    def settle_sent(self) -> None:
+        self._run(True)
+
+    def settle_failed(self) -> None:
+        self._run(False)
+
+
+_CURRENT_DELIVERY: contextvars.ContextVar[Optional[Delivery]] = contextvars.ContextVar(
+    "hansa_hook_rpc_delivery", default=None)
+
+
+def current_delivery() -> Optional[Delivery]:
+    """The Delivery of the socket request being served in this task, or None (a direct in-process call)."""
+    return _CURRENT_DELIVERY.get()
 
 
 def ensure_private_socket_dir(directory: Path) -> Path:
@@ -117,6 +169,9 @@ class HookRPCServer:
         unlink_own_socket(self.socket_path)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        delivery = Delivery()
+        ctx_token = _CURRENT_DELIVERY.set(delivery)
+        handler_ok = False
         try:
             # readline() loops over socket chunks until '\n' or EOF (respecting server limit=MAX_RPC_LINE_BYTES),
             # avoiding macOS AF_UNIX 8 KB partial-read truncation on large payloads.
@@ -134,14 +189,25 @@ class HookRPCServer:
                     resp = {"ok": False, "error": f"unauthorized: {event} needs the host's token"}
                 else:
                     resp = await handler(req)
+                    handler_ok = True
         except Exception as exc:  # noqa: BLE001
             resp = {"error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            _CURRENT_DELIVERY.reset(ctx_token)
+        sent = False
         try:
             writer.write((json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
             await writer.drain()
+            sent = True
         except Exception:
             pass
         finally:
+            # two-phase delivery: on_sent only once the reply was written and drained; otherwise (the peer timed
+            # out and closed, the handler failed, or this task was cancelled) on_failed
+            if sent and handler_ok:
+                delivery.settle_sent()
+            else:
+                delivery.settle_failed()
             writer.close()
             try:
                 await writer.wait_closed()

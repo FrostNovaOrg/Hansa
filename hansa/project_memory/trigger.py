@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -95,9 +96,36 @@ def _default_state(conversation_id: str) -> Dict[str, Any]:
     }
 
 
+# Poll interval while waiting for a contended runtime lock with a timeout.
+_LOCK_POLL_SEC = 0.02
+
+
+def _acquire_flock(fd: int, timeout: Optional[float]) -> None:
+    """Take an exclusive flock on fd: block (timeout None), or poll a non-blocking attempt until timeout seconds
+    have passed and raise TimeoutError while another process still holds it."""
+    if timeout is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("project-memory runtime lock is held by another process")
+        time.sleep(min(_LOCK_POLL_SEC, left))
+
+
 @contextlib.contextmanager
-def _runtime_lock(name: str, data_root: Optional[Path] = None) -> Iterator[None]:
-    """Cross-process advisory lock around runtime state read-modify-write updates."""
+def _runtime_lock(name: str, data_root: Optional[Path] = None, timeout: Optional[float] = None) -> Iterator[None]:
+    """Cross-process advisory lock around runtime state read-modify-write updates.
+
+    timeout None (every existing caller) blocks until the lock is free; a number waits at most that many seconds
+    and raises TimeoutError (an OSError) when the lock is still held."""
     if readonly_mode():
         yield  # nothing is written in readonly mode, so there is nothing to serialize
         return
@@ -105,7 +133,7 @@ def _runtime_lock(name: str, data_root: Optional[Path] = None) -> Iterator[None]
     lock_path = _state_dir(data_root) / f".{safe}.lock"
     fh = open(lock_path, "a", encoding="utf-8")
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        _acquire_flock(fh.fileno(), timeout)
         try:
             yield
         finally:
@@ -373,24 +401,41 @@ def set_turn_origin(
         return state
 
 
-def is_awaiting_checkpoint(conversation_id: str, *, data_root: Optional[Path] = None) -> bool:
+def is_awaiting_checkpoint(
+    conversation_id: str,
+    *,
+    data_root: Optional[Path] = None,
+    lock_timeout: Optional[float] = 0.25,
+) -> bool:
     """True while a Stop-hook Memory Checkpoint is pending for this conversation (awaiting_checkpoint_reply).
 
     The ACP Host defers mid-turn principal steering while this holds, so steering is never injected into the
-    checkpoint continuation; the steers stay queued and turn_end resends them as the next prompt."""
+    checkpoint continuation; the steers stay queued and turn_end resends them as the next prompt. When another
+    process holds the runtime lock past lock_timeout seconds the answer is True (fail-safe: defer, never block
+    the caller's hook past its own deadline)."""
     if not conversation_id:
         return False
-    with _runtime_lock(conversation_id, data_root):
-        if not _state_path(conversation_id, data_root).is_file():
-            return False
-        return bool(load_runtime_state(conversation_id, data_root).get("awaiting_checkpoint_reply"))
+    try:
+        with _runtime_lock(conversation_id, data_root, timeout=lock_timeout):
+            if not _state_path(conversation_id, data_root).is_file():
+                return False
+            return bool(load_runtime_state(conversation_id, data_root).get("awaiting_checkpoint_reply"))
+    except TimeoutError:
+        return True
 
 
-def clear_awaiting_checkpoint(conversation_id: str, *, data_root: Optional[Path] = None) -> None:
-    """Drop a stale awaiting_checkpoint_reply flag (a no-op in readonly mode or when nothing is pending)."""
+def clear_awaiting_checkpoint(
+    conversation_id: str,
+    *,
+    data_root: Optional[Path] = None,
+    lock_timeout: Optional[float] = 0.5,
+) -> None:
+    """Drop a stale awaiting_checkpoint_reply flag (a no-op in readonly mode or when nothing is pending).
+
+    Raises TimeoutError (an OSError) when another process holds the runtime lock past lock_timeout seconds."""
     if not conversation_id or readonly_mode():
         return
-    with _runtime_lock(conversation_id, data_root):
+    with _runtime_lock(conversation_id, data_root, timeout=lock_timeout):
         if not _state_path(conversation_id, data_root).is_file():
             return
         state = load_runtime_state(conversation_id, data_root)

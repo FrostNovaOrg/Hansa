@@ -269,6 +269,80 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertFalse(is_awaiting_checkpoint("conv-g22d", data_root=self.data_root))
         clear_awaiting_checkpoint("conv-g22d", data_root=self.data_root)
 
+    def _hold_lock(self, name: str):
+        """Hold the runtime lock for name through a second open file, as another process would."""
+        import fcntl
+
+        from hansa.project_memory.trigger import _state_dir
+
+        fh = open(_state_dir(self.data_root) / f".{name}.lock", "a", encoding="utf-8")
+        self.addCleanup(fh.close)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        return fh
+
+    def test_runtime_lock_timeout_raises_and_default_still_blocks(self) -> None:
+        """t0221: _runtime_lock(timeout=...) gives up with TimeoutError on contention; timeout=None waits."""
+        import threading
+        import time
+
+        from hansa.project_memory.trigger import _runtime_lock
+
+        holder = self._hold_lock("conv-lock")
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            with _runtime_lock("conv-lock", self.data_root, timeout=0.2):
+                self.fail("the lock is held elsewhere")
+        waited = time.monotonic() - t0
+        self.assertGreaterEqual(waited, 0.15)
+        self.assertLess(waited, 2.0)
+        self.assertTrue(issubclass(TimeoutError, OSError))
+        with self.assertRaises(TimeoutError):
+            with _runtime_lock("conv-lock", self.data_root, timeout=0):
+                pass
+
+        release = threading.Timer(0.3, holder.close)
+        release.start()
+        self.addCleanup(release.cancel)
+        t0 = time.monotonic()
+        with _runtime_lock("conv-lock", self.data_root):  # the default blocks until the holder lets go
+            got = time.monotonic() - t0
+        self.assertGreaterEqual(got, 0.2)
+        with _runtime_lock("conv-lock", self.data_root, timeout=0.2):  # free now: taken at once
+            pass
+
+    def test_awaiting_checkpoint_fails_safe_while_the_lock_is_held(self) -> None:
+        """t0221: a held lock answers True (defer steering) within lock_timeout; clearing raises TimeoutError and
+        changes nothing; both work again once the lock is released."""
+        import time
+
+        from hansa.project_memory import clear_awaiting_checkpoint, is_awaiting_checkpoint, load_runtime_state
+        from hansa.project_memory.trigger import save_runtime_state
+
+        st = load_runtime_state("conv-held", self.data_root)
+        st["awaiting_checkpoint_reply"] = True
+        save_runtime_state(st, self.data_root)
+        self.assertTrue(is_awaiting_checkpoint("conv-held", data_root=self.data_root))
+        clear_awaiting_checkpoint("conv-held", data_root=self.data_root)
+        self.assertFalse(is_awaiting_checkpoint("conv-held", data_root=self.data_root))
+
+        holder = self._hold_lock("conv-held")
+        t0 = time.monotonic()
+        self.assertTrue(is_awaiting_checkpoint("conv-held", data_root=self.data_root))  # unknown: defer
+        self.assertTrue(is_awaiting_checkpoint("conv-held", data_root=self.data_root, lock_timeout=0.05))
+        self.assertLess(time.monotonic() - t0, 2.0)
+        st = load_runtime_state("conv-held", self.data_root)
+        st["awaiting_checkpoint_reply"] = True
+        save_runtime_state(st, self.data_root)
+        with self.assertRaises(TimeoutError):
+            clear_awaiting_checkpoint("conv-held", data_root=self.data_root, lock_timeout=0.05)
+        self.assertTrue(load_runtime_state("conv-held", self.data_root)["awaiting_checkpoint_reply"])
+        # a different conversation's lock is not this one's
+        self.assertFalse(is_awaiting_checkpoint("conv-free", data_root=self.data_root))
+        holder.close()
+        self.assertTrue(is_awaiting_checkpoint("conv-held", data_root=self.data_root))
+        clear_awaiting_checkpoint("conv-held", data_root=self.data_root)
+        self.assertFalse(is_awaiting_checkpoint("conv-held", data_root=self.data_root))
+
     def test_clear_awaiting_checkpoint_is_a_no_op_in_readonly_mode(self) -> None:
         from hansa.project_memory import clear_awaiting_checkpoint, is_awaiting_checkpoint, load_runtime_state
         from hansa.project_memory.trigger import save_runtime_state

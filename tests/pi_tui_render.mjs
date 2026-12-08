@@ -1676,6 +1676,35 @@ async function checkMidturnSteering(realComponents) {
     assert.match(bare.map(plain).join("").replace(/\s/g, ""), /引导已丢弃.*1条引导未送达已丢弃.*会话已更换/);
     if (realComponents) widthsOk("real steering transcript", app.transcript.render(width), width);
   }
+
+  // t0221: the host reports dropped steering after session_resumed / session_handoff, whose transcript redraw
+  // clears everything before it; the notice that follows the frame stays visible
+  for (const [frame, fields, reason, banner] of [
+    ["session_resumed", { session_id: "coord-22", title: "旧会话", replayed_messages: [{ role: "user", text: "之前的问题" }] },
+      "session switched", /已恢复会话/],
+    ["session_handoff", { from_session_id: "coord-23", to_session_id: "coord-24", message_count: 1,
+      replayed_messages: [{ role: "user", text: "之前的问题" }] }, "session handed off", /上下文交接/],
+  ]) {
+    app.reply("steer_pending", { count: 1, preview: "旧提示" });
+    const before = app.transcript.children.at(-1);
+    app.reply(frame, fields);
+    assert(!app.transcript.children.includes(before), `${frame} redraws the transcript`);
+    app.reply("steer_dropped", { texts: ["改用方案丙"], count: 1, reason });
+    const kept = app.transcript.children.at(-1);
+    assert(kept instanceof app.mod.NoticeBlock);
+    assert(app.transcript.children.includes(kept));
+    for (let width = 20; width <= 120; width++) {
+      const lines = kept.render(width);
+      widthsOk(`dropped steering after ${frame}`, lines, width);
+      const flat = lines.map(plain).join("").replace(/\s/g, "");
+      assert.match(flat, /引导已丢弃.*1条引导未送达已丢弃.*重新发送.*改用方案丙/);
+      assert(flat.includes(reason.replace(/\s/g, "")));
+      const whole = app.transcript.children.flatMap((child) => child.render(width)).map(plain).join("").replace(/\s/g, "");
+      assert.match(whole, banner);
+      assert(whole.indexOf("引导已丢弃") > whole.search(banner), `${frame}: the notice follows the session banner`);
+      if (realComponents) widthsOk("real steering transcript", app.transcript.render(width), width);
+    }
+  }
 }
 
 await checkQueuePicker(false);
