@@ -9481,6 +9481,144 @@ class MidTurnSteeringTest(DeskCase):
         self.assertEqual([e["texts"] for e in events if e.get("type") == "steer_injected"],
                          [["via the shim"], ["via a reader of EOF"]])
 
+    # ------------------------------------------------------------------ t0225: errors raised while closing
+
+    def test_a_close_error_after_drain_rolls_back_instead_of_injecting(self) -> None:
+        # drain() can return while the reply still sits in the transport buffer; the peer's close then surfaces
+        # as BrokenPipeError from wait_closed(): the reply never arrived, so the steers go back to the queue
+        host, events, promoted = self._promoting_host()
+        srv = self._served(host)
+        out: dict = {}
+
+        class CloseFailsWriter(_FakeWriter):
+            closes = 0
+
+            def close(self):
+                CloseFailsWriter.closes += 1
+
+            async def drain(self):
+                return None  # returns at once: the bytes are only buffered
+
+            async def wait_closed(self):
+                await asyncio.sleep(0)
+                raise BrokenPipeError(32, "Broken pipe")
+
+        async def scenario():
+            host.queue_midturn_steer("first")
+            host.queue_midturn_steer("second")
+            reader = asyncio.StreamReader()
+            reader.feed_data((json.dumps(self._inv_req(1)) + "\n").encode())
+            reader.feed_eof()
+            await srv._handle_client(reader, CloseFailsWriter())
+            await asyncio.sleep(0)
+            out["pending"] = host.pending_steers()
+            out["seen"] = set(host._turn_seen_invocation_nums)
+            out["injected"] = [e for e in events if e.get("type") == "steer_injected"]
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(CloseFailsWriter.closes, 1)  # closed once, not again in the cleanup path
+        self.assertEqual(out["pending"], ["first", "second"])
+        self.assertEqual(out["seen"], set())
+        self.assertEqual(out["injected"], [])
+        self.assertEqual([e for e in events if e.get("type") == "steer_injected"], [])
+        self.assertEqual(host.driver.transcript.principal_requests, [])
+        self.assertEqual(promoted, ["first", "second"])  # turn_end resends every rolled-back steer
+        self.assertEqual([e for e in events if e.get("type") == "steer_dropped"], [])
+
+    def test_hook_rpc_settles_failed_when_wait_closed_raises(self) -> None:
+        order: list = []
+
+        class CloseFailsWriter(_FakeWriter):
+            def close(self):
+                order.append("close")
+
+            async def wait_closed(self):
+                order.append("wait_closed")
+                raise ConnectionResetError("peer reset while the reply was flushed")
+
+        async def handler(_req):
+            d = hook_rpc.current_delivery()
+            d.on_sent(lambda: order.append("on_sent"))
+            d.on_failed(lambda: order.append("on_failed"))
+            return {}
+
+        async def run():
+            srv = hook_rpc.HookRPCServer(self.tmp / "unused.sock")
+            srv.register("probe", handler)
+            reader = asyncio.StreamReader()
+            reader.feed_data(b'{"event": "probe"}\n')
+            reader.feed_eof()
+            await srv._handle_client(reader, CloseFailsWriter())
+
+        asyncio.run(run())
+        self.assertEqual(order, ["close", "wait_closed", "on_failed"])
+
+    def test_real_socket_peer_closing_on_a_buffered_reply_rolls_back(self) -> None:
+        import threading
+
+        skip_unless_unix_sockets(self)
+        host, events, promoted = self._promoting_host()
+        path = str(self.tmp / "buffered.sock")
+        texts = [f"{i}:" + "x" * 15000 for i in range(3)]  # a ~45 KB reply: below the 64 KiB drain threshold
+        sent_request = threading.Event()
+        let_go = threading.Event()
+
+        def rude_client():
+            """Sends the request, never reads the reply, and closes once the host has taken the steers."""
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(10)
+                sock.connect(path)
+                sock.sendall((json.dumps(self._inv_req(1)) + "\n").encode())
+                sock.shutdown(socket.SHUT_WR)
+                sent_request.set()
+                let_go.wait(10)
+
+        async def run() -> dict:
+            srv = self._start_server(host, "buffered.sock")
+            original = srv._handle_client
+
+            async def small_send_buffer(reader, writer):
+                # a small kernel send buffer keeps most of the reply in asyncio's transport buffer after drain()
+                writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                await original(reader, writer)
+
+            srv._handle_client = small_send_buffer
+            await srv.start()
+            out: dict = {}
+
+            async def scenario():
+                loop = asyncio.get_running_loop()
+                for text in texts:
+                    host.queue_midturn_steer(text)
+                client = loop.run_in_executor(None, rude_client)
+                deadline = loop.time() + 10
+                while host.pending_steers() and loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+                out["taken"] = not host.pending_steers()
+                await asyncio.sleep(0.2)  # drain() has returned; the rest of the reply is still buffered
+                let_go.set()  # the peer closes without reading
+                await client
+                while len(host.pending_steers()) < len(texts) and loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+                out["pending"] = host.pending_steers()
+                return {"text": "ok", "usage": {}}
+
+            try:
+                await self._turn(host, scenario)
+            finally:
+                let_go.set()
+                await srv.close()
+            return out
+
+        out = asyncio.run(run())
+        self.assertTrue(out["taken"])  # the reply had taken the steers from the queue
+        self.assertEqual(out["pending"], texts)  # all of them back, in order
+        self.assertEqual([e for e in events if e.get("type") == "steer_injected"], [])
+        self.assertEqual(host.driver.transcript.principal_requests, [])
+        self.assertEqual(promoted, texts)
+        self.assertEqual([e for e in events if e.get("type") == "steer_dropped"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

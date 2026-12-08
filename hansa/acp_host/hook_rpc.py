@@ -15,8 +15,9 @@ the TUI calls the host in-process (`approve_challenge_once`).
 
 Delivery confirmation: while a socket request is being served, `current_delivery()` returns that request's
 `Delivery` (its start time on the monotonic clock, and on_sent / on_failed callbacks). The server calls the
-on_sent callbacks only after the reply was written and drained, and the on_failed callbacks when the handler
-raised or the write failed (the peer already gave up and closed). A handler called directly (not over a socket)
+on_sent callbacks only after the reply was written, drained and the socket closed without error, and the
+on_failed callbacks when the handler raised or the write, drain or close failed (the peer already gave up and
+closed). Both run after the socket is closed, so no callback delays the client's EOF. A handler called directly (not over a socket)
 sees no Delivery, so it commits at once. HandlerFn keeps its signature.
 """
 from __future__ import annotations
@@ -195,22 +196,30 @@ class HookRPCServer:
         finally:
             _CURRENT_DELIVERY.reset(ctx_token)
         sent = False
+        closed = False
         try:
             writer.write((json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
             await writer.drain()
+            # drain() returns while up to 64 KiB may still sit in the transport's buffer: only a close that flushes
+            # it without a socket error (BrokenPipeError, ConnectionResetError, ...) proves the reply went out
+            closed = True
+            writer.close()
+            await writer.wait_closed()
             sent = True
         except Exception:
             pass
         finally:
-            # close first: the shim sees EOF as soon as the reply is out, so no settle callback (a status-file write,
-            # say) can hold the shim past its own deadline
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-            # two-phase delivery: on_sent only once the reply was written and drained; otherwise (the peer timed
-            # out and closed, the handler failed, or this task was cancelled) on_failed
+            if not closed:
+                # close first: the shim sees EOF as soon as the reply is out, so no settle callback (a status-file
+                # write, say) can hold the shim past its own deadline
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+            # two-phase delivery, strictly after the socket is closed: on_sent only once the reply was written,
+            # drained and closed without error; otherwise (the peer timed out and closed, the handler failed, or
+            # this task was cancelled) on_failed
             if sent and handler_ok:
                 delivery.settle_sent()
             else:
