@@ -5628,6 +5628,61 @@ class CoordinatorUpTest(unittest.TestCase):
             self.assertEqual(given.partition("\n---\n")[0].partition("\ntools: ")[2],
                              f"Read, Bash\n{HELPER_DENY_LINE}\n{hook}")
 
+    def test_the_read_only_helpers_shell_is_not_fooled_by_hash_options_or_nul(self):
+        from hansa import helper_bash
+        # `#` is an ordinary character: bash and zsh start a comment only at the start of a word, so nothing after
+        # one may hide a second command or a redirection from the rule (shlex would otherwise drop it as a comment)
+        for no in ("cat notes#x>out.txt", "cat a#b;touch c", "cat a#b|tee c", "hansa show t1#x>o", "ls x #>y",
+                   "cat a#b > out", "cat a#b >> out", "cat a#b &> out"):
+            with self.subTest(command=no):
+                self.assertNotEqual(helper_bash.refusal(no), "", no)
+        # quoted, escaped, or inside a file name, `#` is one literal word, as the shell reads it
+        for ok in ("cat notes#1.md", 'grep -n "# Round" plan.md', 'cat "a>b"', r"cat a\>b", "cat #notes"):
+            with self.subTest(command=ok):
+                self.assertEqual(helper_bash.refusal(ok), "", ok)
+        # a NUL byte can end a command where a reader of the string does not expect it
+        for no in ("cat a\x00b", "hansa show t1\x00"):
+            with self.subTest(command=no):
+                self.assertNotEqual(helper_bash.refusal(no), "", no)
+        # notes lists; archive moves a section, and --to names its other file, wherever each stands
+        for ok in ("hansa notes", "hansa notes plan.md", "hansa notes archive/plan.md"):
+            with self.subTest(command=ok):
+                self.assertEqual(helper_bash.refusal(ok), "", ok)
+        for no in ("hansa notes --to x archive plan.md Round", "hansa notes -- archive plan.md Round",
+                   "hansa notes --to=x archive plan.md Round", "hansa notes --full plan.md",
+                   "hansa notes plan.md --to archive", "hansa notes archive", "hansa notes plan.md archive",
+                   "hansa notes archive plan.md Round", "hansa notes plan.md -1"):
+            with self.subTest(command=no):
+                self.assertNotEqual(helper_bash.refusal(no), "", no)
+        # gaps lists alone or with --all alone; show ID reads one note; mark writes one
+        for ok in ("hansa gaps", "hansa gaps --all", "hansa gaps show t12.1"):
+            with self.subTest(command=ok):
+                self.assertEqual(helper_bash.refusal(ok), "", ok)
+        for no in ("hansa gaps --all mark 3 fixed done", "hansa gaps '' mark 3 fixed done",
+                   "hansa gaps mark n1 fixed why", "hansa gaps ''", "hansa gaps --all show t1",
+                   "hansa gaps --all --all", "hansa gaps show", "hansa gaps show t12.1 extra"):
+            with self.subTest(command=no):
+                self.assertNotEqual(helper_bash.refusal(no), "", no)
+        # the other hansa forms the rule passes stay as they were
+        for ok in ("hansa goal list", "hansa goal show g1", "hansa lane", "hansa desks", "hansa desks --json",
+                   "hansa show t1", "hansa diff t1 --stat", "hansa git a log -3", "hansa status",
+                   "hansa explain lane a", "hansa help topics", "hansa decisions --all", "hansa changelog a",
+                   "hansa cost --json"):
+            with self.subTest(command=ok):
+                self.assertEqual(helper_bash.refusal(ok), "", ok)
+        for no in ("hansa desks --forget /x", "hansa desks --json --forget /x", "hansa goal add x",
+                   "hansa lane set a check x", "hansa merge t1", "hansa --desk X status", "hansa",
+                   "hansa gapsx", "hansa notess"):
+            with self.subTest(command=no):
+                self.assertNotEqual(helper_bash.refusal(no), "", no)
+        # the hook still exits 2 with the reason in brackets, as before
+        r = subprocess.run([sys.executable, "-I", str(Path(helper_bash.__file__))], input=json.dumps(
+            {"tool_name": "Bash", "tool_input": {"command": "cat notes#x>out.txt"}}),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("only reads, so it runs reading commands only (", r.stderr)
+        self.assertIn("redirects", r.stderr)
+
     def test_a_rule_claude_code_would_split_stops_the_launch_as_it_stops_hansa_coordinator(self):
         odd = Desk(self.tmp / "odd) desk")
         for d in (odd.root, odd.tasks_dir, odd.state_dir):
