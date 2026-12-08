@@ -2269,14 +2269,18 @@ def state_text(desk: Desk, r: dict, s: dict | None = None, zh: bool = False, mov
         # the tick that let it go out lapsed since: hansa serve's next look (_not_ready) returns it to waiting, or
         # voids an after-merge one; until then it is not said to go out without asking
         lapsed = tick_lapsed(s, r.get("lane"), r.get("target") or "", zh=zh)
+        # on a paused desk, the clause that it waits until the desk is resumed, as an approved request says it
+        paused = waits_text(desk, s, r, zh=zh) if desk.paused() else ""
         if zh:
             return (f"原本不用问你就发布，但{lapsed or '这个发布目标已不在你的清单上'}；发出之前会重新检查这次批准"
-                    + ("（到时勾选仍无效就作废）" if r.get("after_merge") else "（到时勾选仍无效就等你点头）"))
+                    + ("（到时勾选仍无效就作废）" if r.get("after_merge") else "（到时勾选仍无效就等你点头）")
+                    + (f"；{paused}" if paused else ""))
         lapsed = lapsed or "the target is no longer on the principal's list"
         return (f"was to go out without asking, but {lapsed}; "
                 "the approval will be looked at again before it goes out"
                 + (": voided if the tick still does not count then" if r.get("after_merge")
-                   else ": if the tick still does not count then, it waits for the principal's yes"))
+                   else ": if the tick still does not count then, it waits for the principal's yes")
+                + (f"; {paused}" if paused else ""))
     if st == "approved":
         if zh:
             how = ("不用问你就发布（这个发布目标在你的清单上）" if r.get("without_asking")

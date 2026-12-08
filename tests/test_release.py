@@ -3798,6 +3798,39 @@ class ReleaseTest(DeskCase):
         self.assertEqual((segment["kind"], segment["result"]), ("release", "stopped"))
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
+    def test_status_of_a_lapsed_tick_on_a_paused_desk_says_it_waits_for_the_resume(self):
+        from hansa import release
+        self.with_targets(web="true")
+        self.tick_targets("web")
+        self.hansa("release", "a", "web")
+        self.assertEqual(release.get(self.desk, 1)["state"], "approved")
+        self.hansa("pause", "reviewing")
+        self.hansa("lane", "target", "a", "web", "echo changed")
+        [row] = views.status(self.desk)["releases"]
+        self.assertTrue(row["tick_lapsed"])
+        for said, words in ((row["what"], ("will be looked at again", "waits until the desk is resumed", "reviewing")),
+                            (row["what_zh"], ("重新检查这次批准", "等工作台恢复", "reviewing")),
+                            (self.hansa("status"), ("will be looked at again", "waits until the desk is resumed"))):
+            for word in words:
+                self.assertIn(word, said)
+        harness = self.tmp / "status-page.js"
+        harness.write_text(self.PAGE_HARNESS)
+        for language in ("en", "zh"):
+            shown = subprocess.run(["node", str(harness), str(Path(cli.__file__).with_name("ui.html")), "status", language],
+                                   input=json.dumps({"/api/status": views.status(self.desk)}),
+                                   capture_output=True, text=True, timeout=60)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            text = json.loads(shown.stdout)
+            with self.subTest(language=language):
+                self.assertIn("will be looked at again" if language == "en" else "重新检查这次批准", text)
+                self.assertIn("waits until the desk is resumed" if language == "en" else "等工作台恢复", text)
+        # resumed: the clause goes, the lapse is still said
+        self.hansa("resume")
+        [row] = views.status(self.desk)["releases"]
+        self.assertIn("will be looked at again", row["what"])
+        self.assertNotIn("waits until the desk is resumed", row["what"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
     def test_status_recent_events_release_waits_for_principals_answer_again(self):
         from hansa import release
         self.with_targets(web="true")
