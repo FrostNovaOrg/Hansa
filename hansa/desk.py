@@ -4715,13 +4715,16 @@ def public_settings(desk: Desk) -> dict:
     # lanes on the principal's list of lanes released without asking that are no longer what the list recorded:
     # their releases wait for the yes until the list is saved again
     listed = s.get("releases_without_asking") if isinstance(s.get("releases_without_asking"), list) else []
-    # gone: a target no lane has now, which the page shows among the ticks with what it was, to be unticked
+    # gone: a target no lane has now, which the page shows among the ticks with what it was, to be unticked; a stale
+    # entry of a target that another saved entry matches as it is now is left out: that tick counts (lane_listed)
+    read = [(x, lane, target, observed, listed_mismatch(s, x, now_as=observed))
+            for x in listed if isinstance(x, (str, dict)) for lane, target in [listed_key(x)]
+            for observed in [listed_as(s.get("lanes", {}).get(lane), target, s.get("lanes"))]]
+    counts = {(lane, target) for x, lane, target, _, why in read if isinstance(x, dict) and not why}
     unmatched = [{"lane": lane, "target": target, "why": why, "why_zh": listed_mismatch(s, x, True, observed),
                   "gone": target not in lane_targets(s.get("lanes", {}).get(lane)),
                   "was": str(x.get("command", x.get("release", ""))) if isinstance(x, dict) else ""}
-                 for x in listed if isinstance(x, (str, dict)) for lane, target in [listed_key(x)]
-                 for observed in [listed_as(s.get("lanes", {}).get(lane), target, s.get("lanes"))]
-                 for why in [listed_mismatch(s, x, now_as=observed)] if why]
+                 for x, lane, target, observed, why in read if why and (lane, target) not in counts]
     # exceptions of forbidden words the page saved for a lane that no longer has the repository and base branch it
     # had then: the page shows each, with a button to save it again
     from . import alert_push, alert_services, release

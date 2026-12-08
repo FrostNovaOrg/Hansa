@@ -2238,6 +2238,20 @@ class PageTest(DeskCase):
             release.ask(self.desk, "a", target="linux", after_merge=True)
         page_rows()
         self.assertEqual(release.releases(self.desk)[0]["state"], "approved")
+        # the tick lapses before the server looks again: the page no longer says it goes out without asking
+        self.hansa("lane", "target", "a", "linux", "echo again")
+        page_rows()
+        for language in ("en", "zh"):
+            result = subprocess.run(["node", str(harness), str(Path(cli.__file__).with_name("ui.html")), "status",
+                                     language], input=json.dumps({"/api/status": views.status(self.desk)}),
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = json.loads(result.stdout)
+            with self.subTest(language=language, lapsed=True):
+                self.assertIn("will be looked at again before it goes out" if language == "en"
+                              else "发出之前会重新检查这次批准", text)
+                self.assertIn("voided if the tick still does not count" if language == "en" else "到时勾选仍无效就作废", text)
+                self.assertNotIn("this target is ticked in Settings" if language == "en" else "设置里勾了这个发布目标", text)
 
     # -- fixed targets, and the forbidden-word scan without the desk lock -------------------------------------------
     def test_page_status_warning_messages(self):
