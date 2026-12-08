@@ -215,6 +215,72 @@ class VendoredMemoryTest(unittest.TestCase):
         should, why, _ = evaluate_stop(proj, conversation_id="conv-arg", turn_origin="system", data_root=self.data_root)
         self.assertEqual((should, why), (False, "non_principal_turn"))
 
+    def test_awaiting_checkpoint_follows_the_stop_hook_and_clears_on_request(self) -> None:
+        """g22: the ACP Host defers mid-turn steering while a Stop-hook Memory Checkpoint continuation runs
+        (is_awaiting_checkpoint) and drops a stale flag at turn start / end (clear_awaiting_checkpoint)."""
+        import hansa.project_memory as pm
+        from hansa.project_memory import clear_awaiting_checkpoint, is_awaiting_checkpoint, load_runtime_state
+        from hansa.project_memory.trigger import _state_path
+
+        self.assertIn("is_awaiting_checkpoint", pm.__all__)
+        self.assertIn("clear_awaiting_checkpoint", pm.__all__)
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        conv = "conv-g22"
+        # no state yet: not awaiting, and clearing creates no state file
+        self.assertFalse(is_awaiting_checkpoint(conv, data_root=self.data_root))
+        clear_awaiting_checkpoint(conv, data_root=self.data_root)
+        self.assertFalse(_state_path(conv, self.data_root).exists())
+        self.assertFalse(is_awaiting_checkpoint("", data_root=self.data_root))
+        clear_awaiting_checkpoint("", data_root=self.data_root)
+
+        for _ in range(6):
+            record_tool_use(conv, "write_file", {"Path": "notes/g22.md"}, data_root=self.data_root)
+        set_turn_origin(conv, "principal", data_root=self.data_root)
+        self.assertFalse(is_awaiting_checkpoint(conv, data_root=self.data_root))
+        should, why, _ = evaluate_stop(proj, conversation_id=conv, data_root=self.data_root)
+        self.assertTrue(should, why)  # the Stop hook asked for a checkpoint continuation
+        self.assertTrue(is_awaiting_checkpoint(conv, data_root=self.data_root))
+        # another conversation and another memory home see nothing
+        self.assertFalse(is_awaiting_checkpoint("conv-other", data_root=self.data_root))
+        self.assertFalse(is_awaiting_checkpoint(conv, data_root=self.tmp / "elsewhere"))
+
+        before = load_runtime_state(conv, self.data_root)
+        clear_awaiting_checkpoint(conv, data_root=self.data_root)
+        after = load_runtime_state(conv, self.data_root)
+        self.assertFalse(is_awaiting_checkpoint(conv, data_root=self.data_root))
+        # only the flag changes: score, counters and checkpoint bookkeeping stay as the Stop hook left them
+        for key in ("score", "turns_since_checkpoint", "checkpoints_count", "last_checkpoint_ts", "turn_origin"):
+            self.assertEqual(after.get(key), before.get(key), key)
+        # the checkpoint's own Stop then evaluates normally (no safety-valve clear is left to consume)
+        _, why, _ = evaluate_stop(proj, conversation_id=conv, data_root=self.data_root)
+        self.assertNotEqual(why, "safety_valve_clear")
+
+        # the pre-compact flush prompt sets it too, and mark_pre_compact_flushed clears it
+        record_tool_use("conv-g22b", "write_file", {"Path": "a.py"}, data_root=self.data_root)
+        self.assertIsNotNone(build_pre_compact_prompt(str(self.desk_dir), "conv-g22b", min_score=1.0,
+                                                      data_root=self.data_root))
+        self.assertTrue(is_awaiting_checkpoint("conv-g22b", data_root=self.data_root))
+
+        # a hand-edited, non-bool flag is never read as "awaiting"
+        _state_path("conv-g22c", self.data_root).write_text(
+            json.dumps({"conversation_id": "conv-g22c", "awaiting_checkpoint_reply": "yes"}), encoding="utf-8")
+        self.assertFalse(is_awaiting_checkpoint("conv-g22c", data_root=self.data_root))
+        _state_path("conv-g22d", self.data_root).write_text("not json", encoding="utf-8")
+        self.assertFalse(is_awaiting_checkpoint("conv-g22d", data_root=self.data_root))
+        clear_awaiting_checkpoint("conv-g22d", data_root=self.data_root)
+
+    def test_clear_awaiting_checkpoint_is_a_no_op_in_readonly_mode(self) -> None:
+        from hansa.project_memory import clear_awaiting_checkpoint, is_awaiting_checkpoint, load_runtime_state
+        from hansa.project_memory.trigger import save_runtime_state
+
+        st = load_runtime_state("conv-ro-g22", self.data_root)
+        st["awaiting_checkpoint_reply"] = True
+        save_runtime_state(st, self.data_root)
+        with mock.patch.dict(os.environ, {"PROJECT_MEMORY_MODE": "readonly"}):
+            clear_awaiting_checkpoint("conv-ro-g22", data_root=self.data_root)
+            self.assertTrue(is_awaiting_checkpoint("conv-ro-g22", data_root=self.data_root))
+        self.assertTrue(is_awaiting_checkpoint("conv-ro-g22", data_root=self.data_root))
+
     # --- hardening (F-06, PM-2..PM-19) -------------------------------------------------------
 
     def run_mcp(self, lines: list[str], env_extra: dict[str, str] | None = None) -> list[dict]:
@@ -1540,7 +1606,9 @@ class VendoredMemoryTest(unittest.TestCase):
         """Every public writer under PROJECT_MEMORY_MODE=readonly leaves the disk untouched, on an
         existing memory home and on a brand-new one."""
         from hansa.project_memory import (
+            clear_awaiting_checkpoint,
             get_active_conversation,
+            is_awaiting_checkpoint,
             load_runtime_state,
             mark_pre_compact_flushed,
             prune_stale_runtime,
@@ -1580,6 +1648,10 @@ class VendoredMemoryTest(unittest.TestCase):
                 record_active_conversation(proj.key, "conv-ro")
                 set_turn_origin("conv-ro", "hansa_untrusted")
                 mark_pre_compact_flushed("conv-seed")
+                clear_awaiting_checkpoint("conv-seed")
+                clear_awaiting_checkpoint("conv-ro")
+                is_awaiting_checkpoint("conv-seed")
+                is_awaiting_checkpoint("conv-ro")
                 self.assertEqual(prune_stale_runtime(max_age_days=0), 0)
                 self.assertEqual(evaluate_stop(proj, conversation_id="conv-seed")[:2], (False, "readonly_mode"))
                 self.assertIsNone(build_pre_compact_prompt(str(self.desk_dir), "conv-seed", min_score=0.0))

@@ -56,7 +56,13 @@ from ..coord_antigravity import (
     split_antigravity_model_spec,
 )
 from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json, write_json
-from ..project_memory import build_pre_compact_prompt, mark_pre_compact_flushed, set_turn_origin
+from ..project_memory import (
+    build_pre_compact_prompt,
+    clear_awaiting_checkpoint,
+    is_awaiting_checkpoint,
+    mark_pre_compact_flushed,
+    set_turn_origin,
+)
 from . import hook_shim
 from .asyncio_compat import LoopEvent, LoopLock
 from .handoff import build_session_handoff
@@ -79,7 +85,7 @@ SETTINGS_SYNC_INTERVAL_SEC = 5.0
 MAX_BG_HELPER_RESULTS = 50
 # One delivered background helper summary (its header and output), envelope text excluded.
 MAX_BG_HELPER_RESULT_BYTES = MAX_BATCH_BYTES
-# Mid-turn principal steering (PostToolUse injectSteps): queued texts at most, and one text's length at most.
+# Mid-turn principal steering (PreInvocation injectSteps): queued texts at most, and one text's length at most.
 MAX_PENDING_STEERS = 16
 MAX_STEER_CHARS = 16_000
 STEER_PREAMBLE = "[Principal mid-turn guidance -- apply immediately in this turn without abandoning valid progress]"
@@ -588,21 +594,15 @@ class AntigravityCoordinatorHost:
         # A12: this session's usage counters showed running totals (sticky until the session changes)
         self._usage_is_cumulative = False
         self.close_errors: list[str] = []  # RT-10: steps of the last close() that failed
-        # Mid-turn steering: principal texts waiting for the running principal turn's next PostToolUse hook. Only
+        # Mid-turn steering: principal texts waiting for the running principal turn's next PreInvocation hook. Only
         # queue_midturn_steer (in-process, the principal's own frontend) adds to it; the hook socket only drains it.
         self._pending_steers: deque[PendingSteer] = deque(maxlen=MAX_PENDING_STEERS)
         # The origin of the coordinator prompt in flight ("" between prompts); set around every _driver_prompt.
         self._active_turn_origin = ""
-        # One-use PostToolUse accounting for the running coordinator turn (all cleared at turn start and end):
-        # - _turn_tool_call_ids: named tool calls registered (hook ids from pre_tool_use, ACP ids from driver
-        #   tool_call events); _turn_anon_tool_calls: registered calls that carried no id;
-        # - _turn_steered_tool_ids: named calls whose PostToolUse was already used;
-        # - _turn_steer_injections: PostToolUse slots used so far, named and id-less alike (with or without text).
-        # Every use needs _turn_steer_injections < registered calls, so N calls allow at most N uses in total.
-        self._turn_tool_call_ids: set[str] = set()
-        self._turn_anon_tool_calls = 0
-        self._turn_steered_tool_ids: set[str] = set()
-        self._turn_steer_injections = 0
+        # One-use PreInvocation accounting for the running coordinator turn (cleared at turn start and end, on a
+        # session change and on close): the invocationNum values already answered. A set, not a high-water mark,
+        # so one replayed or out-of-order high number never blocks the turn's later model calls.
+        self._turn_seen_invocation_nums: set[int] = set()
 
     def _desk_name_of(self, s: dict[str, Any]) -> str:
         name = s.get("desk_name")
@@ -1120,10 +1120,6 @@ class AntigravityCoordinatorHost:
                 self.keepalive.on_usage_update(used)
         elif etype in ("stall_warning", "stall_timeout", "upstream_error"):
             self._write_status_file()
-        elif etype == "tool_call" and event.get("role") == "coordinator":
-            drv = self.driver
-            if drv is not None and drv.session_id and event.get("session_id") == drv.session_id:
-                self._note_turn_tool_call(str(event.get("tool_call_id") or ""))
         await self._emit(event)
 
     async def _handle_pre_tool_use_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -1164,8 +1160,6 @@ class AntigravityCoordinatorHost:
             session_id, str(meta.get("role") or ""), str(meta.get("helper_run_id") or ""), default_cwd=cwd
         )
 
-        if role == "coordinator":
-            self._note_turn_tool_call(tool_call_id)
         approval_session = session_id or (self.driver.session_id if self.driver else "coordinator")
         decision = await self.auto_approve.evaluate_pre_tool_use(
             session_id=approval_session,
@@ -1181,7 +1175,7 @@ class AntigravityCoordinatorHost:
         self._report_approval_decision(decision, approval_session, role, tool_name, tool_call_id, source="pre_tool_use")
         return decision
 
-    # ------------------------------------------------------------------ mid-turn steering (PostToolUse)
+    # ------------------------------------------------------------------ mid-turn steering (PreInvocation)
 
     def _principal_turn_active(self) -> bool:
         """A principal prompt is in flight on the live coordinator session (not ending, not between prompts)."""
@@ -1197,7 +1191,7 @@ class AntigravityCoordinatorHost:
         )
 
     def queue_midturn_steer(self, text: str) -> dict[str, Any]:
-        """Queue principal guidance for the running principal turn's next PostToolUse (in-process callers only).
+        """Queue principal guidance for the running principal turn's next PreInvocation (in-process callers only).
 
         Refused (`{"queued": False, "reason": ...}`) when no principal turn is in flight: idle, between prompts,
         or a turn of another origin (hansa_untrusted inbox delivery, keepalive, system). Active-turn refusals
@@ -1234,7 +1228,8 @@ class AntigravityCoordinatorHost:
         return [p.text for p in items if session_id and p.launch_session_id == session_id]
 
     def drain_undrained_steers(self) -> list[str]:
-        """At turn_end: take the steers no PostToolUse delivered (a tool-less turn), so the caller resends them."""
+        """At turn_end: take the steers no PreInvocation delivered (the turn ended first, or a Stop-hook Memory
+        Checkpoint deferred them), so the caller resends them as the next prompt."""
         drv = self.driver
         texts = self._take_steers_for(drv.session_id if drv is not None else "")
         if texts:
@@ -1247,21 +1242,13 @@ class AntigravityCoordinatorHost:
             end["undrained_steers"] = len(self._pending_steers)
         return end
 
-    @property
-    def _steer_consumed_tool_call_ids(self) -> set[str]:
-        """The named tool calls whose PostToolUse was used this turn (alias of _turn_steered_tool_ids)."""
-        return self._turn_steered_tool_ids
+    def _reset_turn_invocations(self) -> None:
+        self._turn_seen_invocation_nums.clear()
 
-    @property
-    def _turn_tool_call_budget(self) -> int:
-        """PostToolUse slots left this turn: registered tool calls (named and id-less) minus slots used."""
-        return max(0, len(self._turn_tool_call_ids) + self._turn_anon_tool_calls - self._turn_steer_injections)
-
-    def _reset_turn_tool_calls(self) -> None:
-        self._turn_tool_call_ids.clear()
-        self._turn_anon_tool_calls = 0
-        self._turn_steered_tool_ids.clear()
-        self._turn_steer_injections = 0
+    def _end_turn_steering_state(self) -> None:
+        """Turn start and turn end: forget the turn's invocation numbers and any stale Memory Checkpoint flag."""
+        self._reset_turn_invocations()
+        self._clear_memory_checkpoint_active()
 
     def _reset_steering(self, reason: str) -> None:
         """Session change (clear, switch, handoff, respawn, reconnect): no steering carries into another session.
@@ -1269,51 +1256,45 @@ class AntigravityCoordinatorHost:
         Dropped texts are reported (steer_dropped) so the frontend can tell the principal or resend them."""
         dropped = [p.text for p in self._pending_steers]
         self._pending_steers.clear()
-        self._reset_turn_tool_calls()
+        self._reset_turn_invocations()
         if dropped:
             self._spawn_bg(self._emit({"type": "steer_dropped", "texts": dropped, "count": len(dropped),
                                        "reason": reason}))
 
-    def _note_turn_tool_call(self, tool_call_id: str) -> None:
-        """Count a coordinator tool call of the running principal prompt (the PostToolUse gate's allowance)."""
-        if not self._principal_turn_active():
+    def _memory_data_root(self) -> Path | None:
+        """The project-memory runtime root agy's hooks use (PROJECT_MEMORY_HOME pinned in the agy env), else None."""
+        home = (self.env.get("PROJECT_MEMORY_HOME") or "").strip()
+        return Path(home) if home else None
+
+    def _is_memory_checkpoint_active(self, session_id: str) -> bool:
+        """A Stop-hook Memory Checkpoint continuation is running for session_id (project memory enabled only)."""
+        if not session_id or not self.policy.get("memory", {}).get("enabled", True):
+            return False
+        return is_awaiting_checkpoint(session_id, data_root=self._memory_data_root())
+
+    def _clear_memory_checkpoint_active(self) -> None:
+        """Turn start and end: drop a stale awaiting-checkpoint flag so it never defers a later turn's steering."""
+        drv = self.driver
+        if drv is None or not drv.session_id or not self.policy.get("memory", {}).get("enabled", True):
             return
-        if tool_call_id:
-            self._turn_tool_call_ids.add(tool_call_id)  # a set: a call seen twice (hook and ACP) counts once
-        else:
-            self._turn_anon_tool_calls += 1
+        try:
+            clear_awaiting_checkpoint(drv.session_id, data_root=self._memory_data_root())
+        except (OSError, ValueError, TypeError):  # a state write failure never blocks or fails the turn
+            pass
 
     @staticmethod
-    def _post_tool_use_call_id(payload: dict[str, Any]) -> str | None:
-        """The PostToolUse payload's tool call id: "" when absent (missing, None or empty), None when malformed.
+    def _strict_int(value: Any) -> int | None:
+        """value when it is a real int (never a bool), else None."""
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
-        Malformed (refused outright, never treated as id-less): toolCall present but not an object, any id field
-        (toolCall.id, toolCallId, tool_call_id) present with a non-string value (number, bool, object, list), or
-        id fields that disagree."""
-        tc = payload.get("toolCall")
-        if tc is not None and not isinstance(tc, dict):
-            return None
-        candidates = [(tc or {}).get("id"), payload.get("toolCallId"), payload.get("tool_call_id")]
-        found: set[str] = set()
-        for value in candidates:
-            if value is None:
-                continue
-            if not isinstance(value, str):
-                return None
-            if value.strip():
-                found.add(value.strip())
-        if len(found) > 1:
-            return None
-        return next(iter(found), "")
-
-    async def _handle_post_tool_use_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
-        """Hook RPC entry for PostToolUse: `injectSteps` with pending principal guidance, else {}; never raises."""
+    async def _handle_pre_invocation_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Hook RPC entry for PreInvocation: `injectSteps` with pending principal guidance, else {}; never raises."""
         try:
-            return self._post_tool_use_steps(req)
-        except Exception:  # noqa: BLE001 - fail-open: no injection, the tool result is untouched
+            return self._pre_invocation_steps(req)
+        except Exception:  # noqa: BLE001 - fail-open: no injection, the model call goes ahead unchanged
             return {}
 
-    def _post_tool_use_steps(self, req: dict[str, Any]) -> dict[str, Any]:
+    def _pre_invocation_steps(self, req: dict[str, Any]) -> dict[str, Any]:
         payload = req.get("payload") if isinstance(req, dict) and isinstance(req.get("payload"), dict) else {}
         # (a) a principal prompt is in flight on the live coordinator session
         if not self._principal_turn_active():
@@ -1329,19 +1310,20 @@ class AntigravityCoordinatorHost:
                 break
         if not session_id or session_id != drv.session_id:
             return {}
-        # (c) one PostToolUse slot per registered tool call of this turn, shared by named and id-less calls: a
-        # named call must be registered and not yet used, and every use (either kind) needs a slot left
-        tool_call_id = self._post_tool_use_call_id(payload)
-        if tool_call_id is None:
+        # (c) a Stop-hook Memory Checkpoint continuation is running: defer. The steers stay queued (never drained
+        # here), so turn_end reports them as undrained and the frontend resends them as the next prompt.
+        if self._is_memory_checkpoint_active(drv.session_id):
             return {}
-        registered = len(self._turn_tool_call_ids) + self._turn_anon_tool_calls
-        if self._turn_steer_injections >= registered:
+        # (d) one answer per model call of this turn: invocationNum a positive int not yet seen this turn, and
+        # initialNumSteps (when given) a non-negative int; bools, strings, floats and replays are refused
+        invocation_num = self._strict_int(payload.get("invocationNum"))
+        if invocation_num is None or invocation_num <= 0 or invocation_num in self._turn_seen_invocation_nums:
             return {}
-        if tool_call_id:
-            if tool_call_id not in self._turn_tool_call_ids or tool_call_id in self._turn_steered_tool_ids:
+        if payload.get("initialNumSteps") is not None:
+            initial_steps = self._strict_int(payload.get("initialNumSteps"))
+            if initial_steps is None or initial_steps < 0:
                 return {}
-            self._turn_steered_tool_ids.add(tool_call_id)
-        self._turn_steer_injections += 1
+        self._turn_seen_invocation_nums.add(invocation_num)
         if not self._pending_steers:
             return {}
         texts = self._take_steers_for(drv.session_id)
@@ -1349,7 +1331,7 @@ class AntigravityCoordinatorHost:
             return {}
         for text in texts:
             drv.transcript.record_principal_request(text)
-        self._spawn_bg(self._emit({"type": "steer_injected", "texts": texts, "via": "post_tool_use",
+        self._spawn_bg(self._emit({"type": "steer_injected", "texts": texts, "via": "pre_invocation",
                                    "count": len(texts)}))
         self._write_status_file()
         message = STEER_PREAMBLE + "\n" + "\n\n".join(texts)
@@ -1567,7 +1549,7 @@ class AntigravityCoordinatorHost:
             #    here; the TUI calls approve_challenge_once() in-process.
             self.rpc_server = HookRPCServer(self.hook_rpc_socket)
             self.rpc_server.register("pre_tool_use", self._handle_pre_tool_use_rpc)
-            self.rpc_server.register("post_tool_use", self._handle_post_tool_use_rpc)
+            self.rpc_server.register("pre_invocation", self._handle_pre_invocation_rpc)
             self.rpc_server.register("helper_call", self._handle_helper_call_rpc, token=self._helper_rpc_token)
             await self.rpc_server.start()
 
@@ -2213,7 +2195,7 @@ class AntigravityCoordinatorHost:
         try:
             result = await self._run_prompt_turn(text, origin=origin)
         except BaseException as exc:
-            self._reset_turn_tool_calls()
+            self._end_turn_steering_state()
             error = "cancelled" if isinstance(exc, asyncio.CancelledError) else f"{type(exc).__name__}: {exc}"
             end = {"type": "turn_end", "origin": origin, "result": None, "error": error}
             self._note_undrained_steers(end)
@@ -2228,7 +2210,7 @@ class AntigravityCoordinatorHost:
                 pass
             raise
         else:
-            self._reset_turn_tool_calls()
+            self._end_turn_steering_state()
             if origin != "hansa_keepalive":
                 self._record_turn()
                 self.trigger_inbox_retry()
@@ -2257,7 +2239,7 @@ class AntigravityCoordinatorHost:
             max_retries = max(0, int(wd.get("stall_max_retries", 1) or 0))
             wd_kwargs = self._watchdog_kwargs()
 
-            self._reset_turn_tool_calls()
+            self._end_turn_steering_state()  # a fresh turn: no invocation seen yet, no stale checkpoint flag
             await self._emit({"type": "turn_start", "origin": origin, "text": text})
             self._write_status_file()
             if not self._driver_has_live_session():
@@ -3275,7 +3257,7 @@ class AntigravityCoordinatorHost:
         self._bg_helper_meta.clear()
         self._bg_helper_results.clear()
         self._pending_steers.clear()
-        self._reset_turn_tool_calls()
+        self._reset_turn_invocations()
         # RT-10: each step on its own, so one failing step never leaks the resources after it
         steps: list[tuple[str, Callable[[], Awaitable[Any]] | None]] = [
             ("keepalive", self.keepalive.aclose if self.keepalive is not None else None),

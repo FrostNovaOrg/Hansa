@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ultra-thin stdlib-only Antigravity PreToolUse / PostToolUse hook shim (<15ms).
+"""Ultra-thin stdlib-only Antigravity PreToolUse / PreInvocation hook shim (<15ms).
 
 Executed by `agy acp` from `<desk>/.agents/hooks.json` on every tool call.
 Forwards the tool call payload over the local 0600 Unix domain socket RPC to the
@@ -18,13 +18,16 @@ Security invariants:
 - The socket timeout (RPC_TIMEOUT_SEC, 55s) stays strictly above the Auto-Approval service's
   total per-call deadline (`timeout_ms`, 45s by default), so the service always answers first.
 
-PostToolUse (`post-tool-use`, mid-turn principal steering):
+PreInvocation (`pre-invocation`, mid-turn principal steering before each model call):
+- Antigravity's PostToolUse honours only `overwriteResult` (never `injectSteps`); PreInvocation fires before
+  every model call and does honour `injectSteps`, so steering rides PreInvocation.
 - Fail-open and never blocking: a classifier session, a missing socket, a connect/timeout/JSON/RPC error,
-  or any reply that is not a well-formed `injectSteps` list returns `{}` (no injection; the tool result is
-  untouched). The RPC has one wall-clock deadline (POST_TOOL_USE_TIMEOUT_SEC) across connect, send and every
-  read, so a slow or dribbling host never stalls a turn past it.
+  a reply that is not valid UTF-8, or any reply that is not a well-formed `injectSteps` list returns `{}`
+  (no injection). The RPC has one wall-clock deadline (PRE_INVOCATION_TIMEOUT_SEC) across connect, send and
+  every read, so a slow or dribbling host never stalls a model call past it.
 - Only `{"injectSteps": [{"systemMessage": {"systemMessage": str}}, ...]}` is ever forwarded, rebuilt
-  field by field; any other key in the host reply is dropped.
+  field by field; any other key (terminationBehavior, userMessage, errorMessage, ...) is dropped.
+- The retired `post-tool-use` argument is no longer handled and returns `{}`.
 """
 from __future__ import annotations
 
@@ -38,8 +41,8 @@ from typing import Any
 
 RPC_TIMEOUT_SEC = 55.0
 VALID_DECISIONS = ("auto_approve", "deny")
-# PostToolUse steering RPC: total deadline (the hooks.json entry's own timeout is 5s too); fail-open on expiry
-POST_TOOL_USE_TIMEOUT_SEC = 5.0
+# PreInvocation steering RPC: total deadline (the hooks.json entry's own timeout is 5s too); fail-open on expiry
+PRE_INVOCATION_TIMEOUT_SEC = 5.0
 # A reply larger than this is refused (the largest steering reply is 16 texts of 16,000 characters)
 MAX_REPLY_BYTES = 4 * 1024 * 1024
 
@@ -71,11 +74,12 @@ def _remaining(deadline: float) -> float:
     return left
 
 
-def _roundtrip(sock_path: str, request: dict[str, Any], *, timeout_sec: float) -> str:
+def _roundtrip(sock_path: str, request: dict[str, Any], *, timeout_sec: float, errors: str = "replace") -> str:
     """Send one JSON line over the Unix socket and return the stripped reply text (raises on any socket error).
 
     timeout_sec bounds the whole round trip (one monotonic deadline set before connect), not each socket call:
-    every connect, send and read gets only the time still left, so a chunked or slow reply cannot outlast it."""
+    every connect, send and read gets only the time still left, so a chunked or slow reply cannot outlast it.
+    errors="strict" makes a reply that is not valid UTF-8 raise UnicodeDecodeError instead of being patched."""
     deadline = time.monotonic() + timeout_sec
     raw = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -95,7 +99,7 @@ def _roundtrip(sock_path: str, request: dict[str, Any], *, timeout_sec: float) -
             if total > MAX_REPLY_BYTES:
                 raise ValueError("Hansa hook RPC reply is too large")
             chunks.append(buf)
-    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+    return b"".join(chunks).decode("utf-8", errors=errors).strip()
 
 
 def _call_rpc(sock_path: str, request: dict[str, Any], *, timeout_sec: float = RPC_TIMEOUT_SEC) -> dict[str, Any]:
@@ -158,8 +162,8 @@ def _sanitize_inject_steps(data: Any) -> dict[str, Any]:
     return {"injectSteps": out}
 
 
-def handle_post_tool_use(payload: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
-    """PostToolUse: fetch pending principal steering from the host; fail-open to {} on any problem."""
+def handle_pre_invocation(payload: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
+    """PreInvocation: fetch pending principal steering from the host; fail-open to {} on any problem."""
     try:
         e = env if env is not None else os.environ
         if e.get("HANSA_CLASSIFIER_BYPASS") == "1":
@@ -167,12 +171,13 @@ def handle_post_tool_use(payload: dict[str, Any], env: dict[str, str] | None = N
         sock_path = (e.get("HANSA_HOOK_RPC_SOCKET") or "").strip()
         if not sock_path:
             return {}
-        req = {"event": "post_tool_use", "payload": payload, "meta": _meta(e)}
-        text = _roundtrip(sock_path, req, timeout_sec=POST_TOOL_USE_TIMEOUT_SEC)
+        req = {"event": "pre_invocation", "payload": payload, "meta": _meta(e)}
+        # strict decoding: a reply that is not valid UTF-8 fails open instead of injecting U+FFFD-patched text
+        text = _roundtrip(sock_path, req, timeout_sec=PRE_INVOCATION_TIMEOUT_SEC, errors="strict")
         if not text:
             return {}
         return _sanitize_inject_steps(json.loads(text))
-    except Exception:  # noqa: BLE001 - fail-open: PostToolUse never blocks or breaks the tool call
+    except Exception:  # noqa: BLE001 - fail-open: PreInvocation never blocks or breaks the model call
         return {}
 
 
@@ -188,8 +193,8 @@ def main() -> int:
 
     if event == "pre-tool-use":
         result = handle_pre_tool_use(payload)
-    elif event == "post-tool-use":
-        result = handle_post_tool_use(payload)
+    elif event == "pre-invocation":
+        result = handle_pre_invocation(payload)
     else:
         result = {}
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")

@@ -373,6 +373,32 @@ def set_turn_origin(
         return state
 
 
+def is_awaiting_checkpoint(conversation_id: str, *, data_root: Optional[Path] = None) -> bool:
+    """True while a Stop-hook Memory Checkpoint is pending for this conversation (awaiting_checkpoint_reply).
+
+    The ACP Host defers mid-turn principal steering while this holds, so steering is never injected into the
+    checkpoint continuation; the steers stay queued and turn_end resends them as the next prompt."""
+    if not conversation_id:
+        return False
+    with _runtime_lock(conversation_id, data_root):
+        if not _state_path(conversation_id, data_root).is_file():
+            return False
+        return bool(load_runtime_state(conversation_id, data_root).get("awaiting_checkpoint_reply"))
+
+
+def clear_awaiting_checkpoint(conversation_id: str, *, data_root: Optional[Path] = None) -> None:
+    """Drop a stale awaiting_checkpoint_reply flag (a no-op in readonly mode or when nothing is pending)."""
+    if not conversation_id or readonly_mode():
+        return
+    with _runtime_lock(conversation_id, data_root):
+        if not _state_path(conversation_id, data_root).is_file():
+            return
+        state = load_runtime_state(conversation_id, data_root)
+        if state.get("awaiting_checkpoint_reply"):
+            state["awaiting_checkpoint_reply"] = False
+            save_runtime_state(state, data_root)
+
+
 def mark_pre_compact_flushed(
     conversation_id: str,
     *,

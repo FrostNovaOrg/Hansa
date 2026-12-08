@@ -78,37 +78,55 @@ class CoordAntigravityTest(DeskCase):
         pre_cmd_env = hooks_env["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
         self.assertNotIn("HANSA_HOOK_RPC_SOCKET=", pre_cmd_env)
 
-    def test_render_hooks_json_wires_post_tool_use_steering_beside_project_memory(self) -> None:
-        """g13: hansa-auto-approve gains a fail-open PostToolUse steering hook; project-memory's stays as it was."""
+    def test_render_hooks_json_wires_pre_invocation_steering_beside_project_memory(self) -> None:
+        """g22: hansa-auto-approve steers through a flat, fail-open PreInvocation hook (PostToolUse never honours
+        injectSteps); project-memory's grouped PostToolUse stays as it was."""
         hooks = coord_antigravity.render_hooks_json(
             desk_root=self.desk.root, hook_rpc_socket="/tmp/fake rpc.sock", python_exe="/usr/bin/python3")
         aa = hooks["hansa-auto-approve"]
-        self.assertEqual(set(aa), {"PreToolUse", "PostToolUse"})
-        self.assertEqual(len(aa["PostToolUse"]), 1)
-        entry = aa["PostToolUse"][0]
-        self.assertEqual(entry["matcher"], "*")
-        self.assertEqual(len(entry["hooks"]), 1)
-        post = entry["hooks"][0]
-        self.assertEqual((post["type"], post["timeout"]), ("command", 5))
-        self.assertTrue(post["command"].endswith(" post-tool-use"))
-        self.assertIn("hook_shim.py", post["command"])
-        self.assertIn("${HANSA_HOOK_RPC_SOCKET:-'/tmp/fake rpc.sock'}", post["command"])
+        self.assertEqual(set(aa), {"PreToolUse", "PreInvocation"})
+        self.assertNotIn("PostToolUse", aa)
+        # PreInvocation is a flat list of handler objects: no matcher / hooks wrapper (like SessionStart / Stop)
+        self.assertEqual(len(aa["PreInvocation"]), 1)
+        inv = aa["PreInvocation"][0]
+        self.assertEqual(set(inv), {"type", "command", "timeout"})
+        self.assertEqual((inv["type"], inv["timeout"]), ("command", 5))
+        self.assertTrue(inv["command"].endswith(" pre-invocation"))
+        self.assertIn("hook_shim.py", inv["command"])
+        self.assertIn("${HANSA_HOOK_RPC_SOCKET:-'/tmp/fake rpc.sock'}", inv["command"])
+        self.assertNotIn("post-tool-use", inv["command"])
         pre = aa["PreToolUse"][0]["hooks"][0]
+        self.assertEqual(aa["PreToolUse"][0]["matcher"], "*")
         self.assertTrue(pre["command"].endswith(" pre-tool-use"))
         self.assertEqual(pre["timeout"], 65)
-        # project-memory's own PostToolUse is untouched
-        mem_post = hooks["hansa-project-memory"]["PostToolUse"]
+        # project-memory's own PostToolUse is untouched (grouped, matcher "*")
+        mem = hooks["hansa-project-memory"]
+        self.assertEqual(set(mem), {"SessionStart", "PostToolUse", "Stop"})
+        mem_post = mem["PostToolUse"]
         self.assertEqual(len(mem_post), 1)
         self.assertEqual(mem_post[0]["matcher"], "*")
         self.assertIn("agy_hook.py", mem_post[0]["hooks"][0]["command"])
         self.assertTrue(mem_post[0]["hooks"][0]["command"].endswith(" post-tool-use"))
         self.assertNotIn("HANSA_HOOK_RPC_SOCKET", mem_post[0]["hooks"][0]["command"])
+        for flat in ("SessionStart", "Stop"):
+            self.assertEqual(set(mem[flat][0]), {"type", "command", "timeout"}, flat)
 
         bare = coord_antigravity.render_hooks_json(desk_root=self.desk.root, enable_memory=False)
         self.assertNotIn("hansa-project-memory", bare)
-        bare_post = bare["hansa-auto-approve"]["PostToolUse"][0]["hooks"][0]["command"]
-        self.assertNotIn("HANSA_HOOK_RPC_SOCKET=", bare_post)
-        self.assertTrue(bare_post.endswith(" post-tool-use"))
+        self.assertEqual(set(bare["hansa-auto-approve"]), {"PreToolUse", "PreInvocation"})
+        bare_inv = bare["hansa-auto-approve"]["PreInvocation"][0]["command"]
+        self.assertNotIn("HANSA_HOOK_RPC_SOCKET=", bare_inv)
+        self.assertTrue(bare_inv.endswith(" pre-invocation"))
+
+    def test_written_hooks_json_has_no_steering_post_tool_use(self) -> None:
+        info = coord_antigravity.prepare_antigravity_desk(self.desk, hook_rpc_socket="", enable_memory=True)
+        text = Path(info["hooks_path"]).read_text(encoding="utf-8")
+        hooks = json.loads(text)
+        self.assertEqual(hooks["hansa-auto-approve"]["PreInvocation"][0]["timeout"], 5)
+        shim_posts = [h for group in hooks.values() for entry in group.get("PostToolUse", [])
+                      for h in entry.get("hooks", []) if "hook_shim.py" in h["command"]]
+        self.assertEqual(shim_posts, [])
+        self.assertEqual(text.count("pre-invocation"), 1)
 
     def test_bin_hansa_prefers_local_venv_and_hansa_python(self) -> None:
         """P0-1: bin/hansa prefers HANSA_PYTHON, then $HERE/.venv/bin/python3, before system python3."""
