@@ -7165,6 +7165,105 @@ class DeskTest(DeskCase):
         self.desk.write_key("zai", shorter + "-tail")
         self.assertEqual(self.desk.redact(f"{shorter}-tail and {shorter}"), "[key of zai] and [key of mimo]")
 
+    # -- Desk.redact: the signature value of a signed address (summarized in docs/desk.md) -----------------------
+    def test_redact_replaces_an_aws_v4_signature_and_keeps_its_credential(self):
+        text = ("GET https://store.invalid/a?X-Amz-Signature="
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&X-Amz-Credential=DEMO")
+        self.assertEqual(self.desk.redact(text), "GET https://store.invalid/a?X-Amz-Signature=[redacted]"
+                                                 "&X-Amz-Credential=DEMO")
+
+    def test_redact_replaces_an_azure_sas_signature_and_keeps_its_expiry(self):
+        text = "PUT https://blob.invalid/c/a?sig=RmljdGl0aW91c0RpZ2VzdA%3D%3D&se=2099-01-01"
+        self.assertEqual(self.desk.redact(text),
+                         "PUT https://blob.invalid/c/a?sig=[redacted]&se=2099-01-01")
+
+    def test_redact_replaces_a_google_v4_signature_and_keeps_its_algorithm(self):
+        text = ("GET https://storage.invalid/a?X-Goog-Algorithm=GOOG4-RSA-SHA256"
+                "&X-Goog-Signature=0123abcd0123abcd0123abcd0123abcd")
+        self.assertEqual(self.desk.redact(text), "GET https://storage.invalid/a?X-Goog-Algorithm=GOOG4-RSA-SHA256"
+                                                 "&X-Goog-Signature=[redacted]")
+
+    def test_redact_replaces_a_google_v2_signature_and_keeps_its_access_id(self):
+        text = ("GET https://storage.invalid/a?GoogleAccessId=demo&Expires=4000000000"
+                "&Signature=SW52ZW50ZWRTaWduYXR1cmU%3D")
+        self.assertEqual(self.desk.redact(text), "GET https://storage.invalid/a?GoogleAccessId=demo"
+                                                 "&Expires=4000000000&Signature=[redacted]")
+
+    def test_redact_replaces_a_github_asset_jwt_only_on_a_githubusercontent_host(self):
+        jwt = "eyJhbGciOiJub25lIn0.ZGVtbw.bWFkZXVw"
+        text = f"GET https://release-assets.githubusercontent.com/demo/a?jwt={jwt}"
+        self.assertEqual(self.desk.redact(text),
+                         "GET https://release-assets.githubusercontent.com/demo/a?jwt=[redacted]")
+        self.assertEqual(self.desk.redact(f"GET https://objects.githubusercontent.com/demo/a?jwt={jwt}"),
+                         "GET https://objects.githubusercontent.com/demo/a?jwt=[redacted]")
+        self.assertEqual(self.desk.redact(f"GET https://cache.invalid/demo/a?jwt={jwt}"),
+                         f"GET https://cache.invalid/demo/a?jwt={jwt}")
+        self.assertEqual(self.desk.redact("GET https://release-assets.githubusercontent.com/demo/a?jwt=abc"),
+                         "GET https://release-assets.githubusercontent.com/demo/a?jwt=abc")
+
+    def test_redact_replaces_a_long_generic_token_signature_or_sig(self):
+        for name in ("token", "signature", "sig"):
+            with self.subTest(name=name):
+                text = f"fetch https://cache.invalid/pkg?{name}=demo_0123456789abcdef&part=2"
+                self.assertEqual(self.desk.redact(text),
+                                 f"fetch https://cache.invalid/pkg?{name}=[redacted]&part=2")
+
+    def test_redact_replaces_each_copy_of_a_signature_parameter_in_one_address(self):
+        text = ("https://cache.invalid/pkg?token=demo_0123456789abcdef"
+                "&token=demo_fedcba9876543210")
+        self.assertEqual(self.desk.redact(text),
+                         "https://cache.invalid/pkg?token=[redacted]&token=[redacted]")
+
+    def test_redact_replaces_signatures_in_two_addresses_written_without_a_space(self):
+        text = ("see https://a.invalid/a?X-Amz-Signature=abc;"
+                "https://b.invalid/b?X-Amz-Signature=def.")
+        self.assertEqual(self.desk.redact(text), "see https://a.invalid/a?X-Amz-Signature=[redacted];"
+                                                 "https://b.invalid/b?X-Amz-Signature=[redacted].")
+
+    def test_redact_keeps_a_short_token_or_sig_value(self):
+        text = "https://cache.invalid/a?token=abc&sig=1"
+        self.assertEqual(self.desk.redact(text), text)
+
+    def test_redact_keeps_a_signed_looking_parameter_outside_an_address(self):
+        text = "the token=demo_0123456789abcdef sits in a sentence, not in an address"
+        self.assertEqual(self.desk.redact(text), text)
+
+    def test_redact_keeps_the_punctuation_after_a_signed_address(self):
+        self.assertEqual(self.desk.redact("see (https://cache.invalid/a?sig=RmljdGl0aW91c0RpZ2VzdA%3D%3D&se=2099)."),
+                         "see (https://cache.invalid/a?sig=[redacted]&se=2099).")
+        self.assertEqual(self.desk.redact('"https://cache.invalid/a?token=demo_0123456789abcdef"'),
+                         '"https://cache.invalid/a?token=[redacted]"')
+
+    def test_redact_keeps_a_signature_parameter_in_an_address_fragment(self):
+        text = ("https://cache.invalid/a?token=demo_0123456789abcdef"
+                "#token=demo_fedcba9876543210")
+        self.assertEqual(self.desk.redact(text),
+                         "https://cache.invalid/a?token=[redacted]#token=demo_fedcba9876543210")
+
+    def test_redact_reads_an_address_written_with_ampersand_entities_as_it_is(self):
+        for separator in ("&amp;", "&"):
+            with self.subTest(separator=separator):
+                text = f"https://cache.invalid/a?X-Amz-Signature=abc{separator}X-Amz-Credential=DEMO"
+                self.assertEqual(self.desk.redact(text),
+                                 f"https://cache.invalid/a?X-Amz-Signature=[redacted]{separator}X-Amz-Credential=DEMO")
+
+    def test_redact_replaces_a_known_key_before_a_signed_address_value(self):
+        key = "sk-demo-signed-address-123456"
+        self.desk.write_key("demo", key)
+        for text, want in (
+                (f"https://cache.invalid/a?X-Amz-Signature={key}",
+                 "https://cache.invalid/a?X-Amz-Signature=[key of demo]"),
+                (f"https://cache.invalid/a?token={key}",
+                 "https://cache.invalid/a?token=[key of demo]"),
+                (f"https://cache.invalid/a?X-Amz-Credential={key}&X-Amz-Signature=abc&X-Amz-Date=1",
+                 "https://cache.invalid/a?X-Amz-Credential=[key of demo]&X-Amz-Signature=[redacted]&X-Amz-Date=1")):
+            with self.subTest(text=text):
+                self.assertEqual(self.desk.redact(text), want)
+
+    def test_redact_leaves_text_without_an_address_unchanged(self):
+        text = "plain words with token=demo_0123456789abcdef and sig=1, in no address\n" * 200
+        self.assertEqual(self.desk.redact(text), text)
+
     def test_hansa_git_runs_no_gpg_for_a_signed_commit(self):
         made = self.tmp / "gpg-ran"
         script = self.tmp / "gpg.sh"

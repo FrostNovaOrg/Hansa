@@ -2570,6 +2570,17 @@ def picture_tasks(r: dict, tasks: list, records: dict) -> tuple:
     return found[:PICTURE_TASKS], len(found)
 
 
+def _redacted_lines(desk: Desk, lines) -> list:
+    """Saved output lines with the keys hansa knows and signed-address signatures replaced, so a record kept
+    before either was replaced still shows them removed on the page."""
+    lines = list(lines or [])
+    if not lines:
+        return []
+    if all(isinstance(line, str) for line in lines):  # one pass of Desk.redact, and its keys read once
+        return desk.redact("\n".join(lines)).split("\n")
+    return [desk.redact(line) if isinstance(line, str) else line for line in lines]
+
+
 def page_rows(desk: Desk, s: dict, tasks=None) -> list:
     """For the page and hansa status: the open releases and the latest ended ones of the past week."""
     rs = releases(desk)
@@ -2589,10 +2600,13 @@ def page_rows(desk: Desk, s: dict, tasks=None) -> list:
                                      "stop_asked", "stopped_by", "stop_reason", "answered_by", "channel",
                                      "outside", "outside_folders")}
         if r.get("watch"):
+            watch_run = {k: v for k, v in (r.get("watch_run") or {}).items()
+                         if k in ("state", "exit", "started", "ended", "tail", "problem",
+                                  "stop_asked", "stopped_by", "stop_reason")}
+            if isinstance(watch_run.get("tail"), list):  # kept before signatures were replaced, or by an older hansa
+                watch_run["tail"] = _redacted_lines(desk, watch_run["tail"])
             row.update(watch=r["watch"], watch_timeout_min=r.get("watch_timeout_min", WATCH_TIMEOUT_MIN),
-                       watch_run={k: v for k, v in (r.get("watch_run") or {}).items()
-                                  if k in ("state", "exit", "started", "ended", "tail", "problem",
-                                           "stop_asked", "stopped_by", "stop_reason")},
+                       watch_run=watch_run,
                        watch_what=watch_text(r), watch_what_zh=watch_text(r, zh=True))
         row.update({k: r[k] for k in ("direct", "direct_count", "direct_reason", "direct_hold") if k in r})
         c = r.get("code") or {}  # whether a code went out, and when; never the code, nor its hash
@@ -2604,7 +2618,7 @@ def page_rows(desk: Desk, s: dict, tasks=None) -> list:
         row["checked"] = r.get("checked", r.get("count"))
         moved = stale_both(desk, s, r) if waits else None  # once per waiting release
         row["what"], row["what_zh"] = state_text(desk, r, s, moved=moved), state_text(desk, r, s, zh=True, moved=moved)
-        row["tail"] = (r.get("tail") or [])[-TAIL:]
+        row["tail"] = _redacted_lines(desk, (r.get("tail") or [])[-TAIL:])
         row["picture_tasks"], row["picture_tasks_count"] = picture_tasks(r, tasks, records)
         if waits:
             row["moved"], row["moved_zh"] = moved

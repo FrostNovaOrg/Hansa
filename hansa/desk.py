@@ -3882,6 +3882,88 @@ _DISPLAY_CHARS = {
 }
 _DISPLAY_BLOCK_CHARS = {**_DISPLAY_CHARS, ord("\t"): "\t", ord("·"): "·"}
 
+# A short-lived signature in an address is as good as the key that signed it, and hansa does not know it as a key.
+# In every http(s) address with a host, the value of these query parameters is replaced, whole and in any case:
+# X-Amz-Signature and X-Goog-Signature always; sig when sv, se or sp is beside it; Signature when GoogleAccessId
+# and Expires are; jwt on a githubusercontent.com host with three base64url parts; and token, signature or sig
+# with at least 16 base64url characters or percent escapes. The parameter's name, the host, the path, the other
+# parameters and the text around the address stay. Only the query is read, never the fragment. A value hansa
+# already replaced with a key's label (`[key of ...]`) is left as it is: the known keys go first.
+_SIGNED_ADDRESS = re.compile(r"https?://(?:\[key of [^\]\n]{0,200}\]|[^\s<>\"'`])+", re.IGNORECASE)
+_SCHEME = re.compile(r"(?=https?://)", re.IGNORECASE)  # where a second address starts in one run of text
+_ADDRESS_TRAILING = re.compile(r"[).,;:!?\]}]+$")
+_JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+_AZURE_MARKS = frozenset(("sv", "se", "sp"))
+_GOOGLE_MARKS = frozenset(("googleaccessid", "expires"))
+
+
+def _signature_like(value: str) -> bool:
+    """Whether a query value could be a signature: at least 16 base64url characters (letters, digits, dash,
+    underscore, dot, tilde) or percent escapes in it."""
+    units, i = 0, 0
+    while i < len(value):
+        if value[i] == "%" and len(value) >= i + 3 and all(c in string.hexdigits for c in value[i + 1:i + 3]):
+            i += 3
+        elif value[i].isascii() and (value[i].isalnum() or value[i] in "-_.~"):
+            i += 1
+        else:
+            i += 1
+            continue
+        units += 1
+        if units >= 16:
+            return True
+    return False
+
+
+def _address_host(url: str) -> str:
+    """The host of an address in lower case, without user information or port."""
+    authority = re.split(r"[/?#]", url.split("://", 1)[-1], 1)[0]
+    host = authority.rsplit("@", 1)[-1]
+    if host.startswith("["):  # an IPv6 literal, where a port follows the bracket
+        return host.split("]", 1)[0] + ("]" if "]" in host else "")
+    return host.split(":", 1)[0].lower()
+
+
+def _redact_address(url: str) -> str:
+    """One address: the value of each signature parameter in its query replaced; the address itself when
+    nothing is replaced."""
+    trailing = _ADDRESS_TRAILING.search(url)  # a sentence's period, a closing bracket or quote pair
+    suffix = trailing.group(0) if trailing else ""
+    trimmed = url[:-len(suffix)] if suffix else url
+    before, hash_mark, fragment = trimmed.partition("#")
+    base, question, query = before.partition("?")
+    host = _address_host(base)
+    if not question or not host:
+        return url
+    params = [piece.partition("=") for piece in query.split("&")]
+    names = {name.lower() for name, _, _ in params}
+    replaced = False
+    out = []
+    for name, equals, value in params:
+        drop = False
+        if equals and not value.startswith("["):  # a key's label, already replaced
+            lowered = name.lower()
+            if lowered in ("x-amz-signature", "x-goog-signature"):
+                drop = True
+            elif lowered == "jwt":
+                drop = host.endswith("githubusercontent.com") and bool(_JWT.fullmatch(value))
+            elif lowered in ("token", "signature", "sig"):
+                marked = ((lowered == "signature" and _GOOGLE_MARKS <= names)
+                          or (lowered == "sig" and not _AZURE_MARKS.isdisjoint(names)))
+                drop = marked or _signature_like(value)
+        out.append(name + "=[redacted]" if drop else name + equals + value)
+        replaced = replaced or drop
+    return base + "?" + "&".join(out) + hash_mark + fragment + suffix if replaced else url
+
+
+def _redact_addresses(text: str) -> str:
+    """Replace the signature value of each signed address in `text` with `[redacted]`, as the comment above
+    says; everything else in the address and around it stays as it is."""
+    def redact_run(match):
+        # one run can hold more than one address, with no space between them: `a...;https://b...`
+        return "".join(part for part in map(_redact_address, _SCHEME.split(match.group(0))) if part)
+    return _SIGNED_ADDRESS.sub(redact_run, text)
+
 
 class Desk:
     def __init__(self, root) -> None:
@@ -4391,7 +4473,7 @@ class Desk:
     def redact(self, text: str) -> str:
         for n, k in sorted(self.keys().items(), key=lambda item: len(item[1]), reverse=True):
             text = text.replace(k, f"[key of {n}]")
-        return text
+        return _redact_addresses(text)
 
     @staticmethod
     def display_text(text: str, *, indent: str | None = None, width: int | None = 200,
