@@ -6,7 +6,7 @@ Prepares a Hansa desk for running the coordinator over Antigravity ACP:
   never silently truncates rules past its 24,000-byte per-file cap.
 - Generates .agents/rules/hansa-project.md using Antigravity's @[label](path) import syntax.
 - Initializes <desk>/.agents/memory/ for vendored project-memory (in_repo isolated mode).
-- Generates <desk>/.agents/hooks.json wiring PreToolUse / PostToolUse (mid-turn steering) -> ACP Host
+- Generates <desk>/.agents/hooks.json wiring PreToolUse / PreInvocation (mid-turn steering) -> ACP Host
   Hook RPC shim and SessionStart / PostToolUse / Stop -> vendored hansa.memory.agy_hook.
 - Loads and validates principal-owned <desk>/.hansa/antigravity-coordinator.json policy.
 """
@@ -496,7 +496,7 @@ def render_hooks_json(
     enable_memory: bool = True,
     hook_timeout_sec: int = 65,
 ) -> dict[str, Any]:
-    """Build <desk>/.agents/hooks.json wiring the PreToolUse / PostToolUse RPC shim + vendored project-memory."""
+    """Build <desk>/.agents/hooks.json wiring the PreToolUse / PreInvocation RPC shim + vendored project-memory."""
     py = python_exe or sys.executable
     repo_root = Path(__file__).resolve().parent.parent
     shim_script = repo_root / "hansa" / "acp_host" / "hook_shim.py"
@@ -505,14 +505,15 @@ def render_hooks_json(
     hooks: dict[str, Any] = {}
 
     pre_cmd = shlex.join([py, str(shim_script), "pre-tool-use"])
-    # PostToolUse: mid-turn principal steering (fail-open, short deadline; the shim never blocks a tool call)
-    post_cmd = shlex.join([py, str(shim_script), "post-tool-use"])
+    # PreInvocation: mid-turn principal steering before every model call (fail-open, short deadline). Antigravity's
+    # PostToolUse only honours overwriteResult, never injectSteps, so steering must ride PreInvocation instead.
+    pre_inv_cmd = shlex.join([py, str(shim_script), "pre-invocation"])
     if hook_rpc_socket:
         # Use fallback expansion so a per-process HANSA_HOOK_RPC_SOCKET already set in an
         # active coordinator's environment is never overridden by a concurrent `-p` run.
         sock_env = f"HANSA_HOOK_RPC_SOCKET=${{HANSA_HOOK_RPC_SOCKET:-{shlex.quote(hook_rpc_socket)}}}"
         pre_cmd = f"{sock_env} {pre_cmd}"
-        post_cmd = f"{sock_env} {post_cmd}"
+        pre_inv_cmd = f"{sock_env} {pre_inv_cmd}"
     hooks["hansa-auto-approve"] = {
         "PreToolUse": [
             {
@@ -526,16 +527,12 @@ def render_hooks_json(
                 ],
             }
         ],
-        "PostToolUse": [
+        # PreInvocation is a flat handler list (no matcher/hooks wrapper), like SessionStart / Stop
+        "PreInvocation": [
             {
-                "matcher": "*",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": post_cmd,
-                        "timeout": 5,
-                    }
-                ],
+                "type": "command",
+                "command": pre_inv_cmd,
+                "timeout": 5,
             }
         ],
     }

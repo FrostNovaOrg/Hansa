@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import math
 import os
@@ -56,12 +57,18 @@ from ..coord_antigravity import (
     split_antigravity_model_spec,
 )
 from ..desk import Desk, home_secrets, no_read_parts, provider_entry, read_json, write_json
-from ..project_memory import build_pre_compact_prompt, mark_pre_compact_flushed, set_turn_origin
+from ..project_memory import (
+    build_pre_compact_prompt,
+    clear_awaiting_checkpoint,
+    is_awaiting_checkpoint,
+    mark_pre_compact_flushed,
+    set_turn_origin,
+)
 from . import hook_shim
 from .asyncio_compat import LoopEvent, LoopLock
 from .handoff import build_session_handoff
 from .helper_broker import MAX_BACKGROUND_HELPERS, HelperBroker, parse_max_turns
-from .hook_rpc import HookRPCServer, ensure_private_socket_dir
+from .hook_rpc import HookRPCServer, current_delivery, ensure_private_socket_dir
 from .inbox_bridge import MAX_BATCH_BYTES, InboxBridge, InboxMessage, _clip_utf8, envelope
 from .keepalive import CacheKeepaliveManager
 from .lifecycle import ContextLifecycleManager
@@ -79,9 +86,15 @@ SETTINGS_SYNC_INTERVAL_SEC = 5.0
 MAX_BG_HELPER_RESULTS = 50
 # One delivered background helper summary (its header and output), envelope text excluded.
 MAX_BG_HELPER_RESULT_BYTES = MAX_BATCH_BYTES
-# Mid-turn principal steering (PostToolUse injectSteps): queued texts at most, and one text's length at most.
+# Mid-turn principal steering (PreInvocation injectSteps): queued texts at most, and one text's length at most.
 MAX_PENDING_STEERS = 16
 MAX_STEER_CHARS = 16_000
+# PreInvocation delivery budget: steering is taken from the queue only while the hook request is younger than this,
+# well inside the shim's own deadline (hook_shim.PRE_INVOCATION_TIMEOUT_SEC, 5 s), so the reply reaches it in time.
+PRE_INVOCATION_DELIVERY_BUDGET_SEC = 3.5
+# How long a PreInvocation hook waits for the project-memory checkpoint flag (read off the event loop) before it
+# defers the steering (fail-safe: never inject into a checkpoint it could not rule out).
+MEMORY_CHECKPOINT_QUERY_TIMEOUT_SEC = 1.0
 STEER_PREAMBLE = "[Principal mid-turn guidance -- apply immediately in this turn without abandoning valid progress]"
 
 
@@ -588,21 +601,15 @@ class AntigravityCoordinatorHost:
         # A12: this session's usage counters showed running totals (sticky until the session changes)
         self._usage_is_cumulative = False
         self.close_errors: list[str] = []  # RT-10: steps of the last close() that failed
-        # Mid-turn steering: principal texts waiting for the running principal turn's next PostToolUse hook. Only
+        # Mid-turn steering: principal texts waiting for the running principal turn's next PreInvocation hook. Only
         # queue_midturn_steer (in-process, the principal's own frontend) adds to it; the hook socket only drains it.
         self._pending_steers: deque[PendingSteer] = deque(maxlen=MAX_PENDING_STEERS)
         # The origin of the coordinator prompt in flight ("" between prompts); set around every _driver_prompt.
         self._active_turn_origin = ""
-        # One-use PostToolUse accounting for the running coordinator turn (all cleared at turn start and end):
-        # - _turn_tool_call_ids: named tool calls registered (hook ids from pre_tool_use, ACP ids from driver
-        #   tool_call events); _turn_anon_tool_calls: registered calls that carried no id;
-        # - _turn_steered_tool_ids: named calls whose PostToolUse was already used;
-        # - _turn_steer_injections: PostToolUse slots used so far, named and id-less alike (with or without text).
-        # Every use needs _turn_steer_injections < registered calls, so N calls allow at most N uses in total.
-        self._turn_tool_call_ids: set[str] = set()
-        self._turn_anon_tool_calls = 0
-        self._turn_steered_tool_ids: set[str] = set()
-        self._turn_steer_injections = 0
+        # One-use PreInvocation accounting for the running coordinator turn (cleared at turn start and end, on a
+        # session change and on close): the invocationNum values already answered. A set, not a high-water mark,
+        # so one replayed or out-of-order high number never blocks the turn's later model calls.
+        self._turn_seen_invocation_nums: set[int] = set()
 
     def _desk_name_of(self, s: dict[str, Any]) -> str:
         name = s.get("desk_name")
@@ -1120,10 +1127,6 @@ class AntigravityCoordinatorHost:
                 self.keepalive.on_usage_update(used)
         elif etype in ("stall_warning", "stall_timeout", "upstream_error"):
             self._write_status_file()
-        elif etype == "tool_call" and event.get("role") == "coordinator":
-            drv = self.driver
-            if drv is not None and drv.session_id and event.get("session_id") == drv.session_id:
-                self._note_turn_tool_call(str(event.get("tool_call_id") or ""))
         await self._emit(event)
 
     async def _handle_pre_tool_use_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -1164,8 +1167,6 @@ class AntigravityCoordinatorHost:
             session_id, str(meta.get("role") or ""), str(meta.get("helper_run_id") or ""), default_cwd=cwd
         )
 
-        if role == "coordinator":
-            self._note_turn_tool_call(tool_call_id)
         approval_session = session_id or (self.driver.session_id if self.driver else "coordinator")
         decision = await self.auto_approve.evaluate_pre_tool_use(
             session_id=approval_session,
@@ -1181,7 +1182,7 @@ class AntigravityCoordinatorHost:
         self._report_approval_decision(decision, approval_session, role, tool_name, tool_call_id, source="pre_tool_use")
         return decision
 
-    # ------------------------------------------------------------------ mid-turn steering (PostToolUse)
+    # ------------------------------------------------------------------ mid-turn steering (PreInvocation)
 
     def _principal_turn_active(self) -> bool:
         """A principal prompt is in flight on the live coordinator session (not ending, not between prompts)."""
@@ -1197,7 +1198,7 @@ class AntigravityCoordinatorHost:
         )
 
     def queue_midturn_steer(self, text: str) -> dict[str, Any]:
-        """Queue principal guidance for the running principal turn's next PostToolUse (in-process callers only).
+        """Queue principal guidance for the running principal turn's next PreInvocation (in-process callers only).
 
         Refused (`{"queued": False, "reason": ...}`) when no principal turn is in flight: idle, between prompts,
         or a turn of another origin (hansa_untrusted inbox delivery, keepalive, system). Active-turn refusals
@@ -1234,7 +1235,8 @@ class AntigravityCoordinatorHost:
         return [p.text for p in items if session_id and p.launch_session_id == session_id]
 
     def drain_undrained_steers(self) -> list[str]:
-        """At turn_end: take the steers no PostToolUse delivered (a tool-less turn), so the caller resends them."""
+        """At turn_end: take the steers no PreInvocation delivered (the turn ended first, or a Stop-hook Memory
+        Checkpoint deferred them), so the caller resends them as the next prompt."""
         drv = self.driver
         texts = self._take_steers_for(drv.session_id if drv is not None else "")
         if texts:
@@ -1247,113 +1249,181 @@ class AntigravityCoordinatorHost:
             end["undrained_steers"] = len(self._pending_steers)
         return end
 
-    @property
-    def _steer_consumed_tool_call_ids(self) -> set[str]:
-        """The named tool calls whose PostToolUse was used this turn (alias of _turn_steered_tool_ids)."""
-        return self._turn_steered_tool_ids
+    def _reset_turn_invocations(self) -> None:
+        self._turn_seen_invocation_nums.clear()
 
-    @property
-    def _turn_tool_call_budget(self) -> int:
-        """PostToolUse slots left this turn: registered tool calls (named and id-less) minus slots used."""
-        return max(0, len(self._turn_tool_call_ids) + self._turn_anon_tool_calls - self._turn_steer_injections)
+    def _end_turn_steering_state(self) -> None:
+        """Turn start and turn end: forget the turn's invocation numbers and any stale Memory Checkpoint flag."""
+        self._reset_turn_invocations()
+        self._clear_memory_checkpoint_active()
 
-    def _reset_turn_tool_calls(self) -> None:
-        self._turn_tool_call_ids.clear()
-        self._turn_anon_tool_calls = 0
-        self._turn_steered_tool_ids.clear()
-        self._turn_steer_injections = 0
-
-    def _reset_steering(self, reason: str) -> None:
+    def _reset_steering(self, reason: str) -> list[str]:
         """Session change (clear, switch, handoff, respawn, reconnect): no steering carries into another session.
 
-        Dropped texts are reported (steer_dropped) so the frontend can tell the principal or resend them."""
+        Clears the queue and the turn's invocation numbers at once and returns the dropped texts; the caller reports
+        them with _report_dropped_steers after its own session frame (session_resumed / session_handoff), so a
+        frontend that redraws its transcript for that frame still shows the notice."""
         dropped = [p.text for p in self._pending_steers]
         self._pending_steers.clear()
-        self._reset_turn_tool_calls()
-        if dropped:
-            self._spawn_bg(self._emit({"type": "steer_dropped", "texts": dropped, "count": len(dropped),
-                                       "reason": reason}))
+        self._reset_turn_invocations()
+        return dropped
 
-    def _note_turn_tool_call(self, tool_call_id: str) -> None:
-        """Count a coordinator tool call of the running principal prompt (the PostToolUse gate's allowance)."""
-        if not self._principal_turn_active():
+    async def _report_dropped_steers(self, dropped: list[str], reason: str) -> None:
+        """Emit steer_dropped for texts a session change discarded (nothing when there are none); never raises."""
+        if not dropped:
             return
-        if tool_call_id:
-            self._turn_tool_call_ids.add(tool_call_id)  # a set: a call seen twice (hook and ACP) counts once
-        else:
-            self._turn_anon_tool_calls += 1
+        try:
+            await self._emit({"type": "steer_dropped", "texts": list(dropped), "count": len(dropped),
+                              "reason": reason})
+        except Exception:  # noqa: BLE001 - an observer failure must not change the session change's outcome
+            pass
+
+    def _memory_data_root(self) -> Path | None:
+        """The project-memory runtime root agy's hooks use (PROJECT_MEMORY_HOME pinned in the agy env), else None."""
+        home = (self.env.get("PROJECT_MEMORY_HOME") or "").strip()
+        return Path(home) if home else None
+
+    def _memory_enabled(self) -> bool:
+        return bool(self.policy.get("memory", {}).get("enabled", True))
+
+    def _is_memory_checkpoint_active(self, session_id: str) -> bool:
+        """A Stop-hook Memory Checkpoint continuation is running for session_id (project memory enabled only).
+
+        Blocking (a file lock, at most is_awaiting_checkpoint's lock timeout): call it off the event loop."""
+        if not session_id or not self._memory_enabled():
+            return False
+        return is_awaiting_checkpoint(session_id, data_root=self._memory_data_root())
+
+    async def _memory_checkpoint_defers(self, session_id: str) -> bool:
+        """_is_memory_checkpoint_active run in the default executor, bounded by MEMORY_CHECKPOINT_QUERY_TIMEOUT_SEC.
+
+        Any failure or a timeout answers True (defer): the steers stay queued for the next model call or turn_end."""
+        if not session_id or not self._memory_enabled():
+            return False
+        loop = asyncio.get_running_loop()
+        try:
+            return bool(await asyncio.wait_for(
+                loop.run_in_executor(None, functools.partial(self._is_memory_checkpoint_active, session_id)),
+                timeout=MEMORY_CHECKPOINT_QUERY_TIMEOUT_SEC))
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - TimeoutError, OSError, ...: fail-safe defer
+            return True
+
+    def _clear_memory_checkpoint_active(self) -> None:
+        """Turn start and end: drop a stale awaiting-checkpoint flag so it never defers a later turn's steering."""
+        drv = self.driver
+        if drv is None or not drv.session_id or not self._memory_enabled():
+            return
+        try:
+            clear_awaiting_checkpoint(drv.session_id, data_root=self._memory_data_root())
+        except OSError:  # includes TimeoutError (lock held): a state write failure never blocks or fails the turn
+            pass
 
     @staticmethod
-    def _post_tool_use_call_id(payload: dict[str, Any]) -> str | None:
-        """The PostToolUse payload's tool call id: "" when absent (missing, None or empty), None when malformed.
+    def _strict_int(value: Any) -> int | None:
+        """value when it is a real int (never a bool), else None."""
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
-        Malformed (refused outright, never treated as id-less): toolCall present but not an object, any id field
-        (toolCall.id, toolCallId, tool_call_id) present with a non-string value (number, bool, object, list), or
-        id fields that disagree."""
-        tc = payload.get("toolCall")
-        if tc is not None and not isinstance(tc, dict):
-            return None
-        candidates = [(tc or {}).get("id"), payload.get("toolCallId"), payload.get("tool_call_id")]
-        found: set[str] = set()
-        for value in candidates:
-            if value is None:
-                continue
-            if not isinstance(value, str):
-                return None
-            if value.strip():
-                found.add(value.strip())
-        if len(found) > 1:
-            return None
-        return next(iter(found), "")
-
-    async def _handle_post_tool_use_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
-        """Hook RPC entry for PostToolUse: `injectSteps` with pending principal guidance, else {}; never raises."""
+    async def _handle_pre_invocation_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Hook RPC entry for PreInvocation: `injectSteps` with pending principal guidance, else {}; never raises."""
         try:
-            return self._post_tool_use_steps(req)
-        except Exception:  # noqa: BLE001 - fail-open: no injection, the tool result is untouched
+            return await self._pre_invocation_steps(req)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - fail-open: no injection, the model call goes ahead unchanged
             return {}
 
-    def _post_tool_use_steps(self, req: dict[str, Any]) -> dict[str, Any]:
-        payload = req.get("payload") if isinstance(req, dict) and isinstance(req.get("payload"), dict) else {}
-        # (a) a principal prompt is in flight on the live coordinator session
+    def _pre_invocation_session(self, payload: dict[str, Any]) -> str:
+        """The live coordinator session id when this hook call may steer it: (a) a principal prompt is in flight on
+        it and (b) the call names exactly that session (never a helper, classifier or unknown session); else ""."""
         if not self._principal_turn_active():
-            return {}
+            return ""
         drv = self.driver
         assert drv is not None
-        # (b) the hook call comes from exactly that session (never a helper, classifier or unknown session)
         session_id = ""
         for key in ("conversationId", "sessionId", "session_id"):
             val = payload.get(key)
             if isinstance(val, str) and val.strip():
                 session_id = val.strip()
                 break
-        if not session_id or session_id != drv.session_id:
+        return session_id if session_id and session_id == drv.session_id else ""
+
+    async def _pre_invocation_steps(self, req: dict[str, Any]) -> dict[str, Any]:
+        payload = req.get("payload") if isinstance(req, dict) and isinstance(req.get("payload"), dict) else {}
+        # (a) + (b): a principal turn of this very session
+        session_id = self._pre_invocation_session(payload)
+        if not session_id:
             return {}
-        # (c) one PostToolUse slot per registered tool call of this turn, shared by named and id-less calls: a
-        # named call must be registered and not yet used, and every use (either kind) needs a slot left
-        tool_call_id = self._post_tool_use_call_id(payload)
-        if tool_call_id is None:
+        # (d, shape) invocationNum a positive int, initialNumSteps (when given) a non-negative int; bools, strings and
+        # floats are refused before any state is read
+        invocation_num = self._strict_int(payload.get("invocationNum"))
+        if invocation_num is None or invocation_num <= 0 or invocation_num in self._turn_seen_invocation_nums:
             return {}
-        registered = len(self._turn_tool_call_ids) + self._turn_anon_tool_calls
-        if self._turn_steer_injections >= registered:
-            return {}
-        if tool_call_id:
-            if tool_call_id not in self._turn_tool_call_ids or tool_call_id in self._turn_steered_tool_ids:
+        if payload.get("initialNumSteps") is not None:
+            initial_steps = self._strict_int(payload.get("initialNumSteps"))
+            if initial_steps is None or initial_steps < 0:
                 return {}
-            self._turn_steered_tool_ids.add(tool_call_id)
-        self._turn_steer_injections += 1
+        # (c) a Stop-hook Memory Checkpoint continuation is running (or cannot be ruled out in time): defer. The
+        # steers stay queued (never drained here), so turn_end reports them as undrained and the frontend resends
+        # them as the next prompt.
+        if await self._memory_checkpoint_defers(session_id):
+            return {}
+        # the check above awaited: the turn, the session and the seen numbers may have changed meanwhile
+        if self._pre_invocation_session(payload) != session_id or invocation_num in self._turn_seen_invocation_nums:
+            return {}
+        # a reply that could no longer reach the shim before its own deadline takes nothing from the queue
+        delivery = current_delivery()
+        if delivery is not None and delivery.elapsed() >= PRE_INVOCATION_DELIVERY_BUDGET_SEC:
+            return {}
+        # (d, replay) one answer per model call of this turn; a set, so one high number never blocks lower ones
+        self._turn_seen_invocation_nums.add(invocation_num)
         if not self._pending_steers:
             return {}
-        texts = self._take_steers_for(drv.session_id)
+        drv = self.driver
+        assert drv is not None
+        texts = self._take_steers_for(session_id)
         if not texts:
             return {}
-        for text in texts:
-            drv.transcript.record_principal_request(text)
-        self._spawn_bg(self._emit({"type": "steer_injected", "texts": texts, "via": "post_tool_use",
-                                   "count": len(texts)}))
-        self._write_status_file()
+        transcript = drv.transcript
+
+        def commit() -> None:
+            for text in texts:
+                transcript.record_principal_request(text)
+            self._spawn_bg(self._emit({"type": "steer_injected", "texts": texts, "via": "pre_invocation",
+                                       "count": len(texts)}))
+            self._write_status_file()
+
+        if delivery is None:
+            commit()  # a direct in-process call: nothing can be lost between here and the caller
+        else:
+            # two-phase: commit only once the reply was written and drained to the shim; a closed peer (the shim
+            # already timed out) puts the texts back at the front of the queue and frees the invocation number
+            delivery.on_sent(commit)
+            delivery.on_failed(functools.partial(self._restore_undelivered_steers, texts, session_id, invocation_num))
         message = STEER_PREAMBLE + "\n" + "\n\n".join(texts)
         return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
+
+    def _restore_undelivered_steers(self, texts: list[str], session_id: str, invocation_num: int) -> None:
+        """A PreInvocation reply that never reached the shim: its texts go back to the front of the queue in their
+        order (only while the same session's principal turn still runs), so the next model call or turn_end
+        delivers them. Otherwise they are reported as dropped (steer_dropped), never left stranded in the queue."""
+        self._turn_seen_invocation_nums.discard(invocation_num)
+        drv = self.driver
+        if self._closed or drv is None or drv.session_id != session_id:
+            self._spawn_bg(self._report_dropped_steers(texts, "session changed before delivery"))
+            return
+        if not self._principal_turn_active():
+            # turn_end already ran (and promoted what was queued then): nothing would ever take these texts
+            self._spawn_bg(self._report_dropped_steers(texts, "turn ended before delivery failed"))
+            return
+        merged = [PendingSteer(t, session_id) for t in texts] + list(self._pending_steers)
+        keep, overflow = merged[:MAX_PENDING_STEERS], merged[MAX_PENDING_STEERS:]
+        self._pending_steers.clear()
+        self._pending_steers.extend(keep)
+        if overflow:
+            self._spawn_bg(self._report_dropped_steers([p.text for p in overflow], "steering queue full"))
+        self._write_status_file()
 
     async def _handle_helper_call_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
         assert self.helper_broker is not None
@@ -1567,7 +1637,7 @@ class AntigravityCoordinatorHost:
             #    here; the TUI calls approve_challenge_once() in-process.
             self.rpc_server = HookRPCServer(self.hook_rpc_socket)
             self.rpc_server.register("pre_tool_use", self._handle_pre_tool_use_rpc)
-            self.rpc_server.register("post_tool_use", self._handle_post_tool_use_rpc)
+            self.rpc_server.register("pre_invocation", self._handle_pre_invocation_rpc)
             self.rpc_server.register("helper_call", self._handle_helper_call_rpc, token=self._helper_rpc_token)
             await self.rpc_server.start()
 
@@ -1678,8 +1748,14 @@ class AntigravityCoordinatorHost:
         )
 
     async def _respawn_coordinator_driver(self) -> None:
+        dropped = self._reset_steering("coordinator respawned")
+        try:
+            await self._respawn_coordinator_driver_steps()
+        finally:
+            await self._report_dropped_steers(dropped, "coordinator respawned")
+
+    async def _respawn_coordinator_driver_steps(self) -> None:
         self._pending_post_compact_hard_rotate = False
-        self._reset_steering("coordinator respawned")
         old = self.driver
         self.driver = None
         if old is not None:
@@ -1889,49 +1965,58 @@ class AntigravityCoordinatorHost:
             prev_sid = self.driver.session_id
             if sid == prev_sid:
                 return {"ok": False, "error": f"session {sid} is already the active coordinator session"}
-            self._reset_steering("session switched")
-            prev_transcript, prev_ctx = self.driver.transcript, self.driver.context_used
-            prev_ctx_size = self.driver.context_size
+            dropped = self._reset_steering("session switched")
             try:
-                await self._flush_memory_if_warranted()
-            except Exception as exc:  # noqa: BLE001
-                await self._emit({"type": "system_log", "text": f"hansa: pre-resume memory flush skipped ({exc})"})
-            try:
-                await self.driver.close_session()
-                res = await self._resume_driver_session(sid)
-            except asyncio.CancelledError:
-                await self._recover_from_cancelled_switch(sid, prev_sid, prev_transcript, prev_ctx, prev_ctx_size)
-                raise
-            except Exception as exc:  # noqa: BLE001
-                error = f"could not resume session {sid} ({_describe_error(exc)})"
-                # the old session is closed: restoring runs to its end even when the caller is cancelled meanwhile
-                outcome, cancelled = await _run_shielded(
-                    self._restore_after_failed_switch(prev_sid, prev_transcript, prev_ctx, prev_ctx_size))
-                self._write_status_file()
-                if cancelled:
-                    raise asyncio.CancelledError
-                restored = outcome[1] if outcome else "the previous session could not be restored"
-                short = sid[:8]
-                matches = [r["id"] for r in self._desk_coordinator_sessions() if r["id"].startswith(short)]
-                hint = short if matches == [sid] else sid
-                return {"ok": False, "error": f"{error}; {restored}. Use /handoff {hint} "
-                                               "to carry local context into a fresh session."}
-            self.replayed_history = list(res.get("replayed_messages") or [])
-            self._after_session_change(context_used=self.driver.context_used)
-            self._record_antigravity_session(sid)
+                return await self._switch_session_steps(sid, prev_sid)
+            finally:
+                # after session_resumed (or the failed switch's own messages): a transcript redraw keeps the notice
+                await self._report_dropped_steers(dropped, "session switched")
+
+    async def _switch_session_steps(self, sid: str, prev_sid: str) -> dict[str, Any]:
+        """switch_session after the target is resolved and steering is reset; the caller holds self._turn_lock."""
+        assert self.driver is not None
+        prev_transcript, prev_ctx = self.driver.transcript, self.driver.context_used
+        prev_ctx_size = self.driver.context_size
+        try:
+            await self._flush_memory_if_warranted()
+        except Exception as exc:  # noqa: BLE001
+            await self._emit({"type": "system_log", "text": f"hansa: pre-resume memory flush skipped ({exc})"})
+        try:
+            await self.driver.close_session()
+            res = await self._resume_driver_session(sid)
+        except asyncio.CancelledError:
+            await self._recover_from_cancelled_switch(sid, prev_sid, prev_transcript, prev_ctx, prev_ctx_size)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            error = f"could not resume session {sid} ({_describe_error(exc)})"
+            # the old session is closed: restoring runs to its end even when the caller is cancelled meanwhile
+            outcome, cancelled = await _run_shielded(
+                self._restore_after_failed_switch(prev_sid, prev_transcript, prev_ctx, prev_ctx_size))
             self._write_status_file()
+            if cancelled:
+                raise asyncio.CancelledError
+            restored = outcome[1] if outcome else "the previous session could not be restored"
+            short = sid[:8]
+            matches = [r["id"] for r in self._desk_coordinator_sessions() if r["id"].startswith(short)]
+            hint = short if matches == [sid] else sid
+            return {"ok": False, "error": f"{error}; {restored}. Use /handoff {hint} "
+                                           "to carry local context into a fresh session."}
+        self.replayed_history = list(res.get("replayed_messages") or [])
+        self._after_session_change(context_used=self.driver.context_used)
+        self._record_antigravity_session(sid)
+        self._write_status_file()
+        title = ""
+        try:
+            title = next((s["title"] for s in await self.list_resumable_sessions() if s["session_id"] == sid), "")
+        except Exception:  # noqa: BLE001 - title is cosmetic
             title = ""
-            try:
-                title = next((s["title"] for s in await self.list_resumable_sessions() if s["session_id"] == sid), "")
-            except Exception:  # noqa: BLE001 - title is cosmetic
-                title = ""
-            replayed = self.replayed_history
-            await self._emit({"type": "session_resumed", "session_id": sid, "title": title,
-                              "replayed_messages": replayed})
-            # after the resumed frame, so a frontend that redraws the transcript for it still shows the note
-            await self._note_resumed_differs_from_desk()
-            return {"ok": True, "session_id": sid, "title": title, "replayed_count": len(replayed),
-                    "replayed_messages": replayed}
+        replayed = self.replayed_history
+        await self._emit({"type": "session_resumed", "session_id": sid, "title": title,
+                          "replayed_messages": replayed})
+        # after the resumed frame, so a frontend that redraws the transcript for it still shows the note
+        await self._note_resumed_differs_from_desk()
+        return {"ok": True, "session_id": sid, "title": title, "replayed_count": len(replayed),
+                "replayed_messages": replayed}
 
     async def _inject_session_handoff(self, handoff: dict[str, Any]) -> dict[str, Any]:
         assert self.driver is not None
@@ -1955,35 +2040,46 @@ class AntigravityCoordinatorHost:
                 handoff = build_session_handoff(self.desk, self._session_recorded_home(sid), sid)
                 if not handoff["ok"]:
                     return {"ok": False, "error": handoff["reason"]}
+                # reset before the memory flush (as switch_session does): a wedged flush that respawns the driver
+                # then finds no steering to report, so steer_dropped can only follow session_handoff
+                dropped = self._reset_steering("session handed off")
                 try:
-                    await self._flush_memory_if_warranted()
-                except Exception as exc:  # noqa: BLE001
-                    await self._emit({"type": "system_log", "text": f"hansa: pre-handoff memory flush skipped ({exc})"})
-                drv = self.driver  # a wedged memory flush may have respawned the driver
-                if drv is None:
-                    return {"ok": False, "error": "coordinator session not running"}
-                prev = (drv.session_id, drv.transcript, drv.context_used, drv.context_size)
-                self._reset_steering("session handed off")
-                try:
-                    await drv.close_session()
-                    await self._new_coordinator_session()
-                except asyncio.CancelledError:
-                    await self._recover_from_cancelled_switch(None, *prev)
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    restored, cancelled = await _run_shielded(self._restore_after_failed_switch(*prev))
-                    if cancelled:
-                        raise asyncio.CancelledError
-                    return {"ok": False, "error": f"could not open a handoff session ({_describe_error(exc)}); {restored[1]}"}
-                self.replayed_history = []
-                self._after_session_change(context_used=0)
-                try:
-                    return await self._inject_session_handoff(handoff)
-                except Exception as exc:  # noqa: BLE001 - a wedged driver may already have been replaced
-                    return {"ok": False, "session_id": self.driver.session_id if self.driver else "",
-                            "error": f"could not deliver local context ({_describe_error(exc)})"}
+                    try:
+                        await self._flush_memory_if_warranted()
+                    except Exception as exc:  # noqa: BLE001
+                        await self._emit({"type": "system_log",
+                                          "text": f"hansa: pre-handoff memory flush skipped ({exc})"})
+                    drv = self.driver  # a wedged memory flush may have respawned the driver
+                    if drv is None:
+                        return {"ok": False, "error": "coordinator session not running"}
+                    prev = (drv.session_id, drv.transcript, drv.context_used, drv.context_size)
+                    return await self._handoff_steps(drv, handoff, prev)
+                finally:
+                    # after session_handoff (or the failed handoff's own messages): a transcript redraw keeps it
+                    await self._report_dropped_steers(dropped, "session handed off")
         finally:
             self._write_status_file()  # publish the idle state once the lock is released
+
+    async def _handoff_steps(self, drv: Any, handoff: dict[str, Any], prev: tuple) -> dict[str, Any]:
+        """handoff_from_session after steering is reset; the caller holds self._turn_lock."""
+        try:
+            await drv.close_session()
+            await self._new_coordinator_session()
+        except asyncio.CancelledError:
+            await self._recover_from_cancelled_switch(None, *prev)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            restored, cancelled = await _run_shielded(self._restore_after_failed_switch(*prev))
+            if cancelled:
+                raise asyncio.CancelledError
+            return {"ok": False, "error": f"could not open a handoff session ({_describe_error(exc)}); {restored[1]}"}
+        self.replayed_history = []
+        self._after_session_change(context_used=0)
+        try:
+            return await self._inject_session_handoff(handoff)
+        except Exception as exc:  # noqa: BLE001 - a wedged driver may already have been replaced
+            return {"ok": False, "session_id": self.driver.session_id if self.driver else "",
+                    "error": f"could not deliver local context ({_describe_error(exc)})"}
 
     async def _recover_from_cancelled_switch(
         self, target: str | None, prev_sid: str, transcript: Any, context_used: int, context_size: int
@@ -2213,7 +2309,7 @@ class AntigravityCoordinatorHost:
         try:
             result = await self._run_prompt_turn(text, origin=origin)
         except BaseException as exc:
-            self._reset_turn_tool_calls()
+            self._end_turn_steering_state()
             error = "cancelled" if isinstance(exc, asyncio.CancelledError) else f"{type(exc).__name__}: {exc}"
             end = {"type": "turn_end", "origin": origin, "result": None, "error": error}
             self._note_undrained_steers(end)
@@ -2228,7 +2324,7 @@ class AntigravityCoordinatorHost:
                 pass
             raise
         else:
-            self._reset_turn_tool_calls()
+            self._end_turn_steering_state()
             if origin != "hansa_keepalive":
                 self._record_turn()
                 self.trigger_inbox_retry()
@@ -2257,7 +2353,7 @@ class AntigravityCoordinatorHost:
             max_retries = max(0, int(wd.get("stall_max_retries", 1) or 0))
             wd_kwargs = self._watchdog_kwargs()
 
-            self._reset_turn_tool_calls()
+            self._end_turn_steering_state()  # a fresh turn: no invocation seen yet, no stale checkpoint flag
             await self._emit({"type": "turn_start", "origin": origin, "text": text})
             self._write_status_file()
             if not self._driver_has_live_session():
@@ -2595,7 +2691,15 @@ class AntigravityCoordinatorHost:
             except Exception as exc:  # noqa: BLE001
                 await self._emit({"type": "system_log", "text": f"hansa: pre-clear memory flush skipped ({exc})"})
         self._pending_post_compact_hard_rotate = False
-        self._reset_steering("session cleared")
+        dropped = self._reset_steering("session cleared")
+        try:
+            await self._clear_session_steps()
+        finally:
+            await self._report_dropped_steers(dropped, "session cleared")
+
+    async def _clear_session_steps(self) -> None:
+        """_clear_session_unlocked after steering is reset: rotate to a fresh session and refresh its status."""
+        assert self.driver is not None
         await self.driver.close_session()
         await self._open_coordinator_session()
         self._drop_stale_bg_helper_results()
@@ -3057,7 +3161,16 @@ class AntigravityCoordinatorHost:
         self.env = new_env
         groups = await self._reset_helper_process_groups()
 
-        self._reset_steering("coordinator reconnected")
+        dropped = self._reset_steering("coordinator reconnected")
+        try:
+            return await self._reconnect_driver_steps(prev, prev_sid, prev_home, groups, try_resume=try_resume)
+        finally:
+            # after any session_handoff of a failed resume and after auth_reloaded
+            await self._report_dropped_steers(dropped, "coordinator reconnected")
+
+    async def _reconnect_driver_steps(self, prev: Any, prev_sid: str, prev_home: str, groups: dict[str, str], *,
+                                      try_resume: bool) -> dict[str, Any]:
+        """_reconnect_auth_unlocked after steering is reset: replace the coordinator driver and its session."""
         self.driver = None
         if prev is not None:
             try:
@@ -3275,7 +3388,7 @@ class AntigravityCoordinatorHost:
         self._bg_helper_meta.clear()
         self._bg_helper_results.clear()
         self._pending_steers.clear()
-        self._reset_turn_tool_calls()
+        self._reset_turn_invocations()
         # RT-10: each step on its own, so one failing step never leaks the resources after it
         steps: list[tuple[str, Callable[[], Awaitable[Any]] | None]] = [
             ("keepalive", self.keepalive.aclose if self.keepalive is not None else None),

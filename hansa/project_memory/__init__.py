@@ -10,8 +10,10 @@ from .prompts import build_checkpoint_reason, build_session_start_context
 from .store import apply_checkpoint, index_stats, read_index, rebuild_search_index, redact_text, search_memory
 from .trigger import (
     build_pre_compact_prompt,
+    clear_awaiting_checkpoint,
     evaluate_stop,
     get_active_conversation,
+    is_awaiting_checkpoint,
     load_runtime_state,
     mark_pre_compact_flushed,
     prune_stale_runtime,
@@ -27,10 +29,12 @@ __all__ = [
     "build_checkpoint_reason",
     "build_pre_compact_prompt",
     "build_session_start_context",
+    "clear_awaiting_checkpoint",
     "evaluate_stop",
     "get_active_conversation",
     "get_data_root",
     "index_stats",
+    "is_awaiting_checkpoint",
     "load_config",
     "load_runtime_state",
     "mark_pre_compact_flushed",

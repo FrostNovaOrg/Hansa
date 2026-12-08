@@ -215,6 +215,146 @@ class VendoredMemoryTest(unittest.TestCase):
         should, why, _ = evaluate_stop(proj, conversation_id="conv-arg", turn_origin="system", data_root=self.data_root)
         self.assertEqual((should, why), (False, "non_principal_turn"))
 
+    def test_awaiting_checkpoint_follows_the_stop_hook_and_clears_on_request(self) -> None:
+        """g22: the ACP Host defers mid-turn steering while a Stop-hook Memory Checkpoint continuation runs
+        (is_awaiting_checkpoint) and drops a stale flag at turn start / end (clear_awaiting_checkpoint)."""
+        import hansa.project_memory as pm
+        from hansa.project_memory import clear_awaiting_checkpoint, is_awaiting_checkpoint, load_runtime_state
+        from hansa.project_memory.trigger import _state_path
+
+        self.assertIn("is_awaiting_checkpoint", pm.__all__)
+        self.assertIn("clear_awaiting_checkpoint", pm.__all__)
+        proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        conv = "conv-g22"
+        # no state yet: not awaiting, and clearing creates no state file
+        self.assertFalse(is_awaiting_checkpoint(conv, data_root=self.data_root))
+        clear_awaiting_checkpoint(conv, data_root=self.data_root)
+        self.assertFalse(_state_path(conv, self.data_root).exists())
+        self.assertFalse(is_awaiting_checkpoint("", data_root=self.data_root))
+        clear_awaiting_checkpoint("", data_root=self.data_root)
+
+        for _ in range(6):
+            record_tool_use(conv, "write_file", {"Path": "notes/g22.md"}, data_root=self.data_root)
+        set_turn_origin(conv, "principal", data_root=self.data_root)
+        self.assertFalse(is_awaiting_checkpoint(conv, data_root=self.data_root))
+        should, why, _ = evaluate_stop(proj, conversation_id=conv, data_root=self.data_root)
+        self.assertTrue(should, why)  # the Stop hook asked for a checkpoint continuation
+        self.assertTrue(is_awaiting_checkpoint(conv, data_root=self.data_root))
+        # another conversation and another memory home see nothing
+        self.assertFalse(is_awaiting_checkpoint("conv-other", data_root=self.data_root))
+        self.assertFalse(is_awaiting_checkpoint(conv, data_root=self.tmp / "elsewhere"))
+
+        before = load_runtime_state(conv, self.data_root)
+        clear_awaiting_checkpoint(conv, data_root=self.data_root)
+        after = load_runtime_state(conv, self.data_root)
+        self.assertFalse(is_awaiting_checkpoint(conv, data_root=self.data_root))
+        # only the flag changes: score, counters and checkpoint bookkeeping stay as the Stop hook left them
+        for key in ("score", "turns_since_checkpoint", "checkpoints_count", "last_checkpoint_ts", "turn_origin"):
+            self.assertEqual(after.get(key), before.get(key), key)
+        # the checkpoint's own Stop then evaluates normally (no safety-valve clear is left to consume)
+        _, why, _ = evaluate_stop(proj, conversation_id=conv, data_root=self.data_root)
+        self.assertNotEqual(why, "safety_valve_clear")
+
+        # the pre-compact flush prompt sets it too, and mark_pre_compact_flushed clears it
+        record_tool_use("conv-g22b", "write_file", {"Path": "a.py"}, data_root=self.data_root)
+        self.assertIsNotNone(build_pre_compact_prompt(str(self.desk_dir), "conv-g22b", min_score=1.0,
+                                                      data_root=self.data_root))
+        self.assertTrue(is_awaiting_checkpoint("conv-g22b", data_root=self.data_root))
+
+        # a hand-edited, non-bool flag is never read as "awaiting"
+        _state_path("conv-g22c", self.data_root).write_text(
+            json.dumps({"conversation_id": "conv-g22c", "awaiting_checkpoint_reply": "yes"}), encoding="utf-8")
+        self.assertFalse(is_awaiting_checkpoint("conv-g22c", data_root=self.data_root))
+        _state_path("conv-g22d", self.data_root).write_text("not json", encoding="utf-8")
+        self.assertFalse(is_awaiting_checkpoint("conv-g22d", data_root=self.data_root))
+        clear_awaiting_checkpoint("conv-g22d", data_root=self.data_root)
+
+    def _hold_lock(self, name: str):
+        """Hold the runtime lock for name through a second open file, as another process would."""
+        import fcntl
+
+        from hansa.project_memory.trigger import _state_dir
+
+        fh = open(_state_dir(self.data_root) / f".{name}.lock", "a", encoding="utf-8")
+        self.addCleanup(fh.close)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        return fh
+
+    def test_runtime_lock_timeout_raises_and_default_still_blocks(self) -> None:
+        """t0221: _runtime_lock(timeout=...) gives up with TimeoutError on contention; timeout=None waits."""
+        import threading
+        import time
+
+        from hansa.project_memory.trigger import _runtime_lock
+
+        holder = self._hold_lock("conv-lock")
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            with _runtime_lock("conv-lock", self.data_root, timeout=0.2):
+                self.fail("the lock is held elsewhere")
+        waited = time.monotonic() - t0
+        self.assertGreaterEqual(waited, 0.15)
+        self.assertLess(waited, 2.0)
+        self.assertTrue(issubclass(TimeoutError, OSError))
+        with self.assertRaises(TimeoutError):
+            with _runtime_lock("conv-lock", self.data_root, timeout=0):
+                pass
+
+        release = threading.Timer(0.3, holder.close)
+        release.start()
+        self.addCleanup(release.cancel)
+        t0 = time.monotonic()
+        with _runtime_lock("conv-lock", self.data_root):  # the default blocks until the holder lets go
+            got = time.monotonic() - t0
+        self.assertGreaterEqual(got, 0.2)
+        with _runtime_lock("conv-lock", self.data_root, timeout=0.2):  # free now: taken at once
+            pass
+
+    def test_awaiting_checkpoint_fails_safe_while_the_lock_is_held(self) -> None:
+        """t0221: a held lock answers True (defer steering) within lock_timeout; clearing raises TimeoutError and
+        changes nothing; both work again once the lock is released."""
+        import time
+
+        from hansa.project_memory import clear_awaiting_checkpoint, is_awaiting_checkpoint, load_runtime_state
+        from hansa.project_memory.trigger import save_runtime_state
+
+        st = load_runtime_state("conv-held", self.data_root)
+        st["awaiting_checkpoint_reply"] = True
+        save_runtime_state(st, self.data_root)
+        self.assertTrue(is_awaiting_checkpoint("conv-held", data_root=self.data_root))
+        clear_awaiting_checkpoint("conv-held", data_root=self.data_root)
+        self.assertFalse(is_awaiting_checkpoint("conv-held", data_root=self.data_root))
+
+        holder = self._hold_lock("conv-held")
+        t0 = time.monotonic()
+        self.assertTrue(is_awaiting_checkpoint("conv-held", data_root=self.data_root))  # unknown: defer
+        self.assertTrue(is_awaiting_checkpoint("conv-held", data_root=self.data_root, lock_timeout=0.05))
+        self.assertLess(time.monotonic() - t0, 2.0)
+        st = load_runtime_state("conv-held", self.data_root)
+        st["awaiting_checkpoint_reply"] = True
+        save_runtime_state(st, self.data_root)
+        with self.assertRaises(TimeoutError):
+            clear_awaiting_checkpoint("conv-held", data_root=self.data_root, lock_timeout=0.05)
+        self.assertTrue(load_runtime_state("conv-held", self.data_root)["awaiting_checkpoint_reply"])
+        # a different conversation's lock is not this one's
+        self.assertFalse(is_awaiting_checkpoint("conv-free", data_root=self.data_root))
+        holder.close()
+        self.assertTrue(is_awaiting_checkpoint("conv-held", data_root=self.data_root))
+        clear_awaiting_checkpoint("conv-held", data_root=self.data_root)
+        self.assertFalse(is_awaiting_checkpoint("conv-held", data_root=self.data_root))
+
+    def test_clear_awaiting_checkpoint_is_a_no_op_in_readonly_mode(self) -> None:
+        from hansa.project_memory import clear_awaiting_checkpoint, is_awaiting_checkpoint, load_runtime_state
+        from hansa.project_memory.trigger import save_runtime_state
+
+        st = load_runtime_state("conv-ro-g22", self.data_root)
+        st["awaiting_checkpoint_reply"] = True
+        save_runtime_state(st, self.data_root)
+        with mock.patch.dict(os.environ, {"PROJECT_MEMORY_MODE": "readonly"}):
+            clear_awaiting_checkpoint("conv-ro-g22", data_root=self.data_root)
+            self.assertTrue(is_awaiting_checkpoint("conv-ro-g22", data_root=self.data_root))
+        self.assertTrue(is_awaiting_checkpoint("conv-ro-g22", data_root=self.data_root))
+
     # --- hardening (F-06, PM-2..PM-19) -------------------------------------------------------
 
     def run_mcp(self, lines: list[str], env_extra: dict[str, str] | None = None) -> list[dict]:
@@ -1540,7 +1680,9 @@ class VendoredMemoryTest(unittest.TestCase):
         """Every public writer under PROJECT_MEMORY_MODE=readonly leaves the disk untouched, on an
         existing memory home and on a brand-new one."""
         from hansa.project_memory import (
+            clear_awaiting_checkpoint,
             get_active_conversation,
+            is_awaiting_checkpoint,
             load_runtime_state,
             mark_pre_compact_flushed,
             prune_stale_runtime,
@@ -1580,6 +1722,10 @@ class VendoredMemoryTest(unittest.TestCase):
                 record_active_conversation(proj.key, "conv-ro")
                 set_turn_origin("conv-ro", "hansa_untrusted")
                 mark_pre_compact_flushed("conv-seed")
+                clear_awaiting_checkpoint("conv-seed")
+                clear_awaiting_checkpoint("conv-ro")
+                is_awaiting_checkpoint("conv-seed")
+                is_awaiting_checkpoint("conv-ro")
                 self.assertEqual(prune_stale_runtime(max_age_days=0), 0)
                 self.assertEqual(evaluate_stop(proj, conversation_id="conv-seed")[:2], (False, "readonly_mode"))
                 self.assertIsNone(build_pre_compact_prompt(str(self.desk_dir), "conv-seed", min_score=0.0))

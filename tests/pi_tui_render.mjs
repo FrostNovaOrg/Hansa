@@ -1627,7 +1627,7 @@ async function checkMidturnSteering(realComponents) {
   app.reply("tool_call_update", { role: "coordinator", tool_call_id: "t1", status: "completed" });
   app.reply("text_chunk", { role: "coordinator", text: "检查前的回复" });
   const before = app.transcript.children.at(-1);
-  app.reply("steer_injected", { texts: ["请检查第一项\n  保留缩进", "再查第二项"], count: 2, via: "post_tool_use" });
+  app.reply("steer_injected", { texts: ["请检查第一项\n  保留缩进", "再查第二项"], count: 2, via: "pre_invocation" });
   const injected = app.transcript.children.at(-1);
   assert(injected instanceof app.mod.NoticeBlock);
   app.reply("status", { snapshot: { ...snapshot, pending_steers: 0 } });
@@ -1641,7 +1641,9 @@ async function checkMidturnSteering(realComponents) {
   for (let width = 20; width <= 120; width++) {
     const pendingLines = pending.render(width);
     widthsOk("pending steering", pendingLines, width);
-    assert.match(pendingLines.map(plain).join("").replace(/\s/g, ""), /工具调用完成.*\/steer--cancel/);
+    const pendingFlat = pendingLines.map(plain).join("").replace(/\s/g, "");
+    assert.match(pendingFlat, /下一轮模型调用前送达.*本轮结束.*下一轮执行.*\/steer--cancel/);
+    assert.doesNotMatch(pendingFlat, /工具调用完成/);
 
     const injectedLines = injected.render(width);
     widthsOk("injected steering", injectedLines, width);
@@ -1653,6 +1655,55 @@ async function checkMidturnSteering(realComponents) {
     assert(withBadge[2].includes(`${ESC}[33m引导:2`));
     assert(footer.render(width).every((line) => !line.includes("引导:")));
     if (realComponents) widthsOk("real steering transcript", app.transcript.render(width), width);
+  }
+
+  // A session change drops undelivered steering: the principal sees it, with the texts, at every width
+  app.reply("steer_dropped", { texts: ["改用方案乙\n  保留缩进", "\u001b[31m别跑全量测试"], count: 2, reason: "session cleared" });
+  const dropped = app.transcript.children.at(-1);
+  assert(dropped instanceof app.mod.NoticeBlock);
+  app.reply("steer_dropped", { count: 1 });
+  const droppedBare = app.transcript.children.at(-1);
+  assert(droppedBare instanceof app.mod.NoticeBlock);
+  assert.notEqual(droppedBare, dropped);
+  for (let width = 20; width <= 120; width++) {
+    const lines = dropped.render(width);
+    widthsOk("dropped steering", lines, width);
+    const flat = lines.map(plain).join("").replace(/\s/g, "");
+    assert.match(flat, /引导已丢弃.*2条引导未送达已丢弃.*sessioncleared.*重新发送.*改用方案乙.*保留缩进.*别跑全量测试/);
+    assert(lines.every((line) => !line.includes(`${ESC}[31m`)), "steering text never carries its own escape codes");
+    const bare = droppedBare.render(width);
+    widthsOk("dropped steering without texts", bare, width);
+    assert.match(bare.map(plain).join("").replace(/\s/g, ""), /引导已丢弃.*1条引导未送达已丢弃.*会话已更换/);
+    if (realComponents) widthsOk("real steering transcript", app.transcript.render(width), width);
+  }
+
+  // t0221: the host reports dropped steering after session_resumed / session_handoff, whose transcript redraw
+  // clears everything before it; the notice that follows the frame stays visible
+  for (const [frame, fields, reason, banner] of [
+    ["session_resumed", { session_id: "coord-22", title: "旧会话", replayed_messages: [{ role: "user", text: "之前的问题" }] },
+      "session switched", /已恢复会话/],
+    ["session_handoff", { from_session_id: "coord-23", to_session_id: "coord-24", message_count: 1,
+      replayed_messages: [{ role: "user", text: "之前的问题" }] }, "session handed off", /上下文交接/],
+  ]) {
+    app.reply("steer_pending", { count: 1, preview: "旧提示" });
+    const before = app.transcript.children.at(-1);
+    app.reply(frame, fields);
+    assert(!app.transcript.children.includes(before), `${frame} redraws the transcript`);
+    app.reply("steer_dropped", { texts: ["改用方案丙"], count: 1, reason });
+    const kept = app.transcript.children.at(-1);
+    assert(kept instanceof app.mod.NoticeBlock);
+    assert(app.transcript.children.includes(kept));
+    for (let width = 20; width <= 120; width++) {
+      const lines = kept.render(width);
+      widthsOk(`dropped steering after ${frame}`, lines, width);
+      const flat = lines.map(plain).join("").replace(/\s/g, "");
+      assert.match(flat, /引导已丢弃.*1条引导未送达已丢弃.*重新发送.*改用方案丙/);
+      assert(flat.includes(reason.replace(/\s/g, "")));
+      const whole = app.transcript.children.flatMap((child) => child.render(width)).map(plain).join("").replace(/\s/g, "");
+      assert.match(whole, banner);
+      assert(whole.indexOf("引导已丢弃") > whole.search(banner), `${frame}: the notice follows the session banner`);
+      if (realComponents) widthsOk("real steering transcript", app.transcript.render(width), width);
+    }
   }
 }
 

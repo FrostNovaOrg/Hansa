@@ -2095,7 +2095,17 @@ function main() {
     }
 
     if (t === "steer_pending") {
-      addNotice(cYellow("[引导已排队]"), "将在下一次工具调用完成后送达。立即中断请用 /steer --cancel。");
+      addNotice(cYellow("[引导已排队]"), "将在下一轮模型调用前送达，若本轮结束则自动作为下一轮执行。立即中断请用 /steer --cancel。");
+      return;
+    }
+
+    if (t === "steer_dropped") {
+      // A session change (clear, switch, handoff, respawn, reconnect) discarded steering that was never delivered.
+      const texts = Array.isArray(msg.texts) ? msg.texts.map((x) => sanitizeTerminalText(String(x ?? ""))) : [];
+      const count = Number(msg.count || texts.length || 0);
+      const reason = msg.reason ? sanitizeTerminalText(String(msg.reason)) : "会话已更换";
+      const head = `${count} 条引导未送达已丢弃（${reason}），如仍需要请重新发送。`;
+      addNotice(cBoldYellow("[引导已丢弃]"), texts.length ? `${head}\n\n${texts.join("\n\n")}` : head, cYellow);
       return;
     }
 
