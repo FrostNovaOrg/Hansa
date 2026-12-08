@@ -1993,7 +1993,7 @@ def cmd_goal(a):
 
 def cmd_decide(a):
     desk = Desk.find(a.desk)
-    did = goals.decide(desk, a.text, a.why, gid=a.goal, by=a.by, task=a.task or "", replaces=a.replaces or "")
+    did = goals.decide(desk, a.text, a.why, gid=a.goal, by=a.by, task=a.task or "", replaces=a.replaces or ())
     print(goals.decided_text(desk, goals.records(desk)[1][did]))
 
 
@@ -4794,14 +4794,18 @@ def main(argv=None):
     q.add_argument("id", metavar="G")
     q.add_argument("items", nargs="+", metavar="ID", help="a task id (t...) or a to-do number (#N or N)")
     p = add("decide", cmd_decide, "record a product decision with its reason and who took it; prints its new dN id first, then what was recorded")
-    p.description += ". Decisions are never edited or deleted: --replaces D appends a new decision replacing a current one. Hansa records the time and session; known keys are refused, with no release word scan."
+    p.description += (". Use --replaces D to replace current decisions with one new decision. Their original text "
+                      "stays on record. Hansa records the time and session and refuses known keys without a release word scan.")
     p.add_argument("text", help="the product decision, as said")
     p.add_argument("--why", required=True, help="the reason for the decision")
     p.add_argument("--goal", type=_record_reference, metavar="G", help="an open goal this decision belongs to")
     p.add_argument("--by", choices=("principal", "coordinator", "assumption"), default="coordinator",
                    help="who took it; assumption: still to be confirmed (default: coordinator)")
     p.add_argument("--task", type=_record_reference, metavar="T", help="an existing task this decision concerns")
-    p.add_argument("--replaces", type=_record_reference, metavar="D", help="a current decision this one replaces; its original text stays on record. Without --goal, the new one keeps its goal")
+    p.add_argument("--replaces", action="append", type=_record_reference, metavar="D",
+                   help="a current decision this one replaces. Repeat for several decisions. Without --goal, "
+                   "the new decision keeps their shared goal or stays untied if all are untied. "
+                   "Give --goal G if their goals differ")
     p.epilog = see_more("intent-records")
     p = add("decisions", cmd_decisions, "current decisions, newest first, with their reasons, who, time and task")
     p.add_argument("--goal", type=_record_reference, metavar="G", help="only decisions for this goal (including an ended goal)")

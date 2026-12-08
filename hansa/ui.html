@@ -4168,12 +4168,13 @@ function goalCost(c) {
     + (c.unpriced_tokens ? ` · ${T.unpricedTokens}: ${fmt(c.unpriced_tokens)}` : "");
 }
 function goalDecision(d) {
+  const replaces = Array.isArray(d.replaces) ? d.replaces.join(", ") : d.replaces;
   return h("div", {class:"lane"}, h("strong", {}, d.id), h("pre", {}, d.text),
     h("div", {class:"facts"}, h("span", {class:"muted"}, T.goalReason), h("pre", {}, d.why),
       h("span", {class:"muted"}, T.goalBy), T.goalRoles[d.by] || d.by,
       h("span", {class:"muted"}, T.goalAt), when(d.created),
       h("span", {class:"muted"}, T.task), d.task || T.goalNone),
-    d.replaces ? h("p", {class:"muted"}, T.goalReplaces, " ", d.replaces) : null,
+    replaces ? h("p", {class:"muted"}, T.goalReplaces, " ", replaces) : null,
     d.replaced_by ? h("p", {class:"muted"}, T.goalReplacedBy, " ", d.replaced_by) : null);
 }
 function goalDetail(g) {

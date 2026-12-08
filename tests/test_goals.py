@@ -301,12 +301,15 @@ class GoalTest(DeskCase):
         for expected in (text, "why: the principal asked", "by: principal", local, "task: t0001"):
             self.assertIn(expected, shown)
         files = {p: p.read_bytes() for p in (self.desk.state_dir / "intent").glob("*.json")}
-        self.assertEqual(self.hansa("decide", "Include the refund column", "--why", "Show refunds",
-                                    "--goal", "g1", "--replaces", "d1").split()[0], "d2")
+        confirmation = self.hansa("decide", "Include the refund column", "--why", "Show refunds",
+                                  "--goal", "g1", "--replaces", "d1")
+        self.assertEqual(confirmation.split()[0], "d2")
+        self.assertTrue(confirmation.rstrip().endswith(" · replaces d1"))
         for p, original in files.items():
             self.assertEqual(p.read_bytes(), original)
         d1, d2 = goals.records(self.desk)[1].values()
         self.assertEqual((d1["text"], d1["replaced_by"], d1["session"]), (text, "d2", session))
+        self.assertEqual(d2["replaces"], "d1")
         self.assertEqual(d2["by"], "coordinator")
         shown = self.hansa("goal", "show", "g1")
         current, replaced = shown.split("replaced decisions:\n")
@@ -324,6 +327,95 @@ class GoalTest(DeskCase):
             self.hansa("decide", "Change again", "--why", "A reason", "--replaces", "d1")
         self.assertIn("d2", str(e.exception))
         self.assertEqual(goals.entries(self.desk), before)
+
+    def test_decide_replaces_several_current_decisions_with_one_entry(self):
+        self.hansa("goal", "add", "Export reports")
+        self.hansa("decide", "Use CSV", "--why", "Original format", "--goal", "g1")
+        self.hansa("decide", "Export orders only", "--why", "Original scope", "--goal", "g1")
+        self.hansa("decide", "Keep dates", "--why", "For sorting", "--goal", "g1")
+        intent = self.desk.state_dir / "intent"
+        before = {p: p.read_bytes() for p in intent.glob("*.json")}
+        confirmation = self.hansa("decide", "Export orders and refunds as JSON", "--why", "Include nested totals",
+                                  "--replaces", "d1", "--replaces", "d2")
+        self.assertEqual(confirmation.split()[0], "d4")
+        self.assertTrue(confirmation.rstrip().endswith(" · replaces d1, d2"))
+        self.assertEqual(len(list(intent.glob("*.json"))), len(before) + 1)
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+        shown = self.hansa("goal", "show", "g1")
+        current, replaced = shown.split("replaced decisions:\n")
+        listed = self.hansa("decisions")
+        all_decisions = self.hansa("decisions", "--all")
+        for view in (current, listed, all_decisions):
+            self.assertIn("d4 Export orders and refunds as JSON", view)
+            self.assertIn(" · replaces d1, d2\n", view)
+            self.assertLess(view.index("d4 Export"), view.index("d3 Keep dates"))
+        for did, original in (("d1", "Use CSV"), ("d2", "Export orders only")):
+            self.assertNotIn(original, current)
+            self.assertNotIn(original, listed)
+            self.assertIn(f"{did} {original} · replaced by d4", replaced)
+            self.assertRegex(all_decisions, rf"{did} {original}\n[^\n]*\n[^\n]* · replaced by d4\n")
+        decisions = json.loads(self.hansa("goal", "show", "g1", "--json"))["decisions"]
+        self.assertEqual(decisions[0]["replaces"], ["d1", "d2"])
+
+    def test_decide_counts_duplicate_replacement_ids_once(self):
+        from hansa import goals
+        self.hansa("decide", "Old format", "--why", "Requested")
+        self.hansa("decide", "Old scope", "--why", "Requested")
+        confirmation = self.hansa("decide", "New format and scope", "--why", "New request",
+                                  "--replaces", "d2", "--replaces", "d1", "--replaces", "d2")
+        self.assertTrue(confirmation.rstrip().endswith(" · replaces d2, d1"))
+        d1, d2, d3 = goals.records(self.desk)[1].values()
+        self.assertEqual(d3["replaces"], ["d2", "d1"])
+        self.assertEqual((d1["replaced_by"], d2["replaced_by"]), ("d3", "d3"))
+
+    def test_decide_refuses_unknown_or_replaced_id_without_replacing_any(self):
+        from hansa import goals
+        self.hansa("decide", "Old format", "--why", "Requested")
+        self.hansa("decide", "Old scope", "--why", "Requested")
+        self.hansa("decide", "New scope", "--why", "New request", "--replaces", "d2")
+        before = goals.entries(self.desk)
+        for did, reason in (("d99", "no decision d99"), ("d2", "d2 was already replaced by d3")):
+            with self.subTest(did=did):
+                with self.assertRaisesRegex(SystemExit, reason):
+                    self.hansa("decide", "New format", "--why", "New request", "--replaces", "d1", "--replaces", did)
+                self.assertEqual(goals.entries(self.desk), before)
+                self.assertIn("d1 Old format", self.hansa("decisions"))
+
+    def test_decide_inherits_replaced_decisions_shared_goal_or_no_goal(self):
+        from hansa import goals
+        self.hansa("goal", "add", "Export reports")
+        for goal, (first, second, new) in (("g1", ("d1", "d2", "d3")), ("", ("d4", "d5", "d6"))):
+            with self.subTest(goal=goal):
+                flag = ("--goal", goal) if goal else ()
+                self.hansa("decide", "Use CSV", "--why", "Original format", *flag)
+                self.hansa("decide", "Export orders only", "--why", "Original scope", *flag)
+                if goal:
+                    self.hansa("goal", "done", goal, "Reports delivered")
+                output = self.hansa("decide", "Export orders and refunds as JSON", "--why", "Include nested totals",
+                                    "--replaces", first, "--replaces", second)
+                self.assertIn("tied to goal g1" if goal else "tied to no goal", output)
+                self.assertEqual(goals.records(self.desk)[1][new]["goal"], goal)
+
+    def test_decide_rejects_mixed_goals_and_uses_an_explicit_goal(self):
+        from hansa import goals
+        for title in ("Export reports", "Invoices", "Accounting"):
+            self.hansa("goal", "add", title)
+        self.hansa("decide", "Use CSV", "--why", "Original format", "--goal", "g1")
+        self.hansa("decide", "Export orders only", "--why", "Original scope", "--goal", "g2")
+        self.hansa("decide", "Keep dates", "--why", "For sorting")
+        before = goals.entries(self.desk)
+        args = ("decide", "Unify export rules", "--why", "One format", "--replaces", "d1", "--replaces")
+        for other in ("d2", "d3"):
+            with self.subTest(other=other):
+                with self.assertRaisesRegex(SystemExit, "give --goal G"):
+                    self.hansa(*args, other)
+                self.assertEqual(goals.entries(self.desk), before)
+        output = self.hansa(*args, "d2", "--replaces", "d3", "--goal", "g3")
+        self.assertIn("tied to goal g3", output)
+        decisions = goals.records(self.desk)[1]
+        self.assertEqual(decisions["d4"]["goal"], "g3")
+        self.assertEqual([decisions[did]["replaced_by"] for did in ("d1", "d2", "d3")], ["d4"] * 3)
 
     def test_goal_show_says_a_check_has_not_run_yet_and_none_only_for_a_lane_without_one(self):
         self.hansa("goal", "add", "Export")
@@ -661,6 +753,12 @@ class GoalTest(DeskCase):
         topic = self.hansa("help", "intent-records")
         self.assertIn("hansa goal reopen", topic)
         self.assertIn("hansa goal tie", topic)
+
+    def test_decide_help_explains_repeating_replacements(self):
+        self.assertIn("Repeat for several decisions.", " ".join(self.hansa("help", "decide").split()))
+        topic = self.hansa("help", "intent-records")
+        self.assertIn("--replaces d5 --replaces d7", topic)
+        self.assertIn("Give `--goal G` if their goals differ", topic)
 
     def test_goal_automatic_verification_inherits_goal(self):
         self.hansa("goal", "add", "Export")

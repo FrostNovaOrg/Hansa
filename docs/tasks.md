@@ -38,7 +38,7 @@ with the same counts, decisions, evidence and lifetime cost.
 | `hansa goal drop G "<why>"` | ends an open goal as dropped, keeping the reason; lists open work the same way |
 | `hansa goal reopen G "<why>"` | opens a done or dropped goal again; the earlier outcome stays on record, and `goal show` lists the end and the reopening, with its reason, under `history:` |
 | `hansa goal tie G ID [ID ...]` | ties existing tasks (`t0001`) and to-dos (`#1` or `1`) to an open goal, whatever state they are in, moving them from another goal if they had one; a task moves with its retry chain, follow-ups and verifications. One new entry records what moved and from where, and `goal show` lists it under `history:` in both goals. Ids already tied to G are left as they are; an unknown id refuses the whole tie |
-| `hansa decide "<decision>" --why "<reason>" [--goal G] [--by principal\|coordinator\|assumption] [--task T] [--replaces D]` | a decision; prints its id (`d1`, `d2`, …) as the first word, then the decision, who took it and the goal it is tied to, or that it is tied to none; `--by` defaults to `coordinator`; `assumption` means still to be confirmed |
+| `hansa decide "<decision>" --why "<reason>" [--goal G] [--by principal\|coordinator\|assumption] [--task T] [--replaces D]...` | a decision; prints its id (`d1`, `d2`, …) as the first word, then the decision, who took it, its goal or that it is tied to none, and any decisions it replaces; `--by` defaults to `coordinator`; `assumption` means still to be confirmed |
 | `hansa decisions [--goal G] [--grep TEXT] [--all]` | current decisions newest first; `--all` includes replaced ones; `--grep` matches decision or reason, ignoring case |
 | `hansa add "<task>" --goal G` | queues a task tied to the goal; `hansa retry` and `hansa verify`, including automatic verification, keep its goal |
 | `hansa ask "<what>" --goal G` | ties a new principal to-do to the goal; closing it removes it from the goal's open to-dos |
@@ -96,7 +96,8 @@ window, including coordinator and helper usage in `(no goal)`; a desk without go
 only that row.
 
 `goal show --json` returns the goal record plus `decisions`, `chains`, `verifications`,
-`todos`, `cost` and `rounds`. Each chain carries its latest task's id, title, state, lane,
+`todos`, `cost` and `rounds`. A decision's `replaces` is an empty string, one decision id,
+or an array of ids when it replaces several. Each chain carries its latest task's id, title, state, lane,
 rounds, check, verification and verification task id, merge description and commit, merge
 marks, releases (id, lane, target, state, commit and times), and `missing`: `null` before
 merging, an empty list when nothing is missing, otherwise a list of the same notes printed
@@ -106,10 +107,12 @@ as text. `goal list --json` returns an array of goal records with `counts`: `act
 An explicit `--goal G` on `hansa add`, `hansa ask` or `hansa decide` requires an open goal.
 Retries and verifications, including automatic verification, keep their task's goal even when
 the goal is done or dropped. `--task` requires an existing task.
-`--replaces D` requires a current decision; if it was already replaced,
-the refusal names its replacement. A decision is never edited or deleted: record a change of mind
-as a new decision with `--replaces D`. The new decision keeps the goal of the one it replaces, also
-when that goal has ended; `--goal G` ties it to another open goal instead.
+Repeat `--replaces D` to replace several current decisions with one new decision, for example
+`--replaces d5 --replaces d7`. Each id counts once and the original decisions stay on record.
+An unknown or already replaced id refuses the whole request and the message names the id and why.
+Without `--goal`, the new decision keeps their shared goal, even if it has ended, or stays untied
+if all the replaced decisions were untied. Give `--goal G` if their goals differ or only some have a goal.
+An explicit `--goal G` always ties the new decision to that open goal.
 These reference checks prevent recording new work under a missing or ended goal or overwriting a change
 of mind; they remain needed while these commands accept references.
 
