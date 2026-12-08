@@ -15,8 +15,8 @@ Security invariants:
   mode never falls back to an interactive manual-approval prompt (`force_ask`).
 - The hook socket serves policy decisions only (`pre_tool_use`); the shim never carries the helper RPC
   token, and principal-only controls are not reachable over this socket at all.
-- The socket timeout (RPC_TIMEOUT_SEC, 25s) stays strictly above the Auto-Approval service's
-  total per-call deadline (`timeout_ms`, 15s by default), so the service always answers first.
+- The socket timeout (RPC_TIMEOUT_SEC, 55s) stays strictly above the Auto-Approval service's
+  total per-call deadline (`timeout_ms`, 45s by default), so the service always answers first.
 
 PostToolUse (`post-tool-use`, mid-turn principal steering):
 - Fail-open and never blocking: a classifier session, a missing socket, a connect/timeout/JSON/RPC error,
@@ -36,7 +36,7 @@ import time
 from typing import Any
 
 
-RPC_TIMEOUT_SEC = 25.0
+RPC_TIMEOUT_SEC = 55.0
 VALID_DECISIONS = ("auto_approve", "deny")
 # PostToolUse steering RPC: total deadline (the hooks.json entry's own timeout is 5s too); fail-open on expiry
 POST_TOOL_USE_TIMEOUT_SEC = 5.0

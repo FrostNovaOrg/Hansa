@@ -292,6 +292,47 @@ for line in sys.stdin:
 
         asyncio.run(run())
 
+    def test_reset_and_close_reap_classifier_processes_during_warm_initialize(self) -> None:
+        from hansa.auto_approve.backends import AgyACPClassifierBackend
+
+        # Each child reports its PID once initialize arrives, then waits without replying.
+        script = self.tmp / "slow_init.py"
+        script.write_text(
+            'import json, os, pathlib, sys\n'
+            'for line in sys.stdin:\n'
+            '    if json.loads(line).get("method") == "initialize":\n'
+            '        pathlib.Path(str(os.getpid()) + ".starting").touch()\n'
+        )
+
+        async def new_pids(seen):
+            while True:
+                pids = {int(p.stem) for p in self.tmp.glob("*.starting")} - seen
+                if len(pids) >= 2:
+                    return pids
+                await asyncio.sleep(0.01)
+
+        async def run():
+            backend = AgyACPClassifierBackend(agy_bin="unused", cwd=self.tmp, env=dict(os.environ),
+                                              command_override=[sys.executable, str(script)], warm_up=True)
+            seen = set()
+            try:
+                for stop in (backend.reset, backend.close):
+                    backend.schedule_warm_up()
+                    pids = await asyncio.wait_for(new_pids(seen), 10)
+                    self.assertEqual(backend.warm_status(), {"fast": "warming", "full": "warming"})
+                    tasks = list(backend._warm_tasks.values())
+                    await asyncio.wait_for(stop(), 10)
+                    self.assertTrue(all(t.done() for t in tasks))
+                    self.assertEqual(backend.warm_status(), {"fast": "cold", "full": "cold"})
+                    for pid in pids:
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(pid, 0)
+                    seen.update(pids)
+            finally:
+                await backend.close()
+
+        asyncio.run(run())
+
     def test_f11_session_reuse_cap_and_context_cap_rotate_sessions(self) -> None:
         mock_cls = self.tmp / "mock_ctx_acp.py"
         used_file = self.tmp / "ctx_used.txt"

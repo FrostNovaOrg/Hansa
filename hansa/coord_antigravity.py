@@ -48,7 +48,8 @@ DEFAULT_POLICY: dict[str, Any] = {
             "fast_model": "gemini-2.5-flash-lite",
             "full_model": "gemini-2.5-flash",
         },
-        "timeout_ms": 15_000,
+        "timeout_ms": 45_000,
+        "warm_up": True,
         "max_context_chars": 60_000,
         "max_usd_per_day": 0.50,
         "cache_ttl_sec": 900,
@@ -184,6 +185,8 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
     else:
         if aa.get("backend", "agy_acp") not in ("agy_acp", "http"):
             problems.append("auto_approve.backend must be 'agy_acp' or 'http'")
+        if not isinstance(aa.get("warm_up", True), bool):
+            problems.append("auto_approve.warm_up must be a boolean")
         for field in ("timeout_ms", "max_context_chars", "cache_ttl_sec",
                       "consecutive_denials_stop", "window_denials_stop", "window_size"):
             val = aa.get(field)
@@ -491,7 +494,7 @@ def render_hooks_json(
     hook_rpc_socket: str = "",
     python_exe: str | None = None,
     enable_memory: bool = True,
-    hook_timeout_sec: int = 25,
+    hook_timeout_sec: int = 65,
 ) -> dict[str, Any]:
     """Build <desk>/.agents/hooks.json wiring the PreToolUse / PostToolUse RPC shim + vendored project-memory."""
     py = python_exe or sys.executable
@@ -589,7 +592,7 @@ def prepare_antigravity_desk(
     hook_rpc_socket: str = "",
     python_exe: str | None = None,
     enable_memory: bool = True,
-    hook_timeout_sec: int = 25,
+    hook_timeout_sec: int = 65,
 ) -> dict[str, Any]:
     """Prepare <desk>/.agents/{rules,memory,hooks.json} for an Antigravity ACP coordinator run."""
     assert_not_cross_account_root(desk)

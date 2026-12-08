@@ -8,9 +8,9 @@ Directly called by the ACP Host's `HookRPCServer` on every `PreToolUse` event an
 and never an interactive manual-approval request (`force_ask`).
 
 Guarantees:
-- One shared per-call total deadline (`timeout_ms`, default 15s) covers BOTH waiting for the
+- One shared per-call total deadline (`timeout_ms`, default 45s) covers BOTH waiting for the
   Tier-2 evaluation lock and running the classifier; a catch-all turns any internal error into
-  a fail-closed `deny`, so the hook shim (25s socket timeout) always gets an answer first.
+  a fail-closed `deny`, so the hook shim (55s socket timeout) always gets an answer first.
 - Classifier disabled / no backend / daily USD budget exceeded -> Tier-0-only fallback: calls
   that need review are denied with guidance; one alert per kind per day is tracked.
 - The daily USD budget counts only the `HTTPClassifierBackend` (the warm `agy acp` backend
@@ -50,6 +50,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -62,6 +63,8 @@ from .audit import AuditError, write_audit_record
 from .backends import ClassifierBackend, HTTPClassifierBackend
 from .challenges import ChallengeRegistry, DenialChallenge, OneTimeGrant
 from .classifier import (
+    ReviewPhase,
+    ReviewStage,
     ReviewVerdict,
     classify_approval,
     counts_toward_circuit_breaker,
@@ -72,7 +75,7 @@ from .policy import evaluate_tier0
 
 
 INFRA_FAILURE_COOLDOWN_SEC = 30.0
-DEFAULT_TIMEOUT_MS = 15_000
+DEFAULT_TIMEOUT_MS = 45_000
 DEFAULT_LEDGER_TTL_SEC = 60.0
 LOCKDOWN_CANCEL_AFTER = 5
 FINAL_DECISIONS = ("auto_approve", "deny")
@@ -104,6 +107,11 @@ FALLBACK_GUIDANCE = (
 
 class _DeadlineExceeded(Exception):
     """The shared per-call deadline ran out while waiting for the lock or the classifier."""
+
+    def __init__(self, stage: ReviewPhase, timeout_ms: int) -> None:
+        super().__init__(f"Review timed out during {stage} (budget {timeout_ms} ms).")
+        self.stage = stage
+        self.timeout_ms = timeout_ms
 
 
 class _ClassifierFallback(Exception):
@@ -223,6 +231,7 @@ class AutoApprovalService:
         self._day_usd: float = 0.0
         self._mode_revision: int = 0
         self._eval_lock = LoopLock()
+        self._last_timeout_stage = ""
 
     # ------------------------------------------------------------------ state helpers
 
@@ -281,8 +290,15 @@ class AutoApprovalService:
         ]
         fallback = self._fallback_kind()
         bills_usd = self._backend_bills_usd()
+        retry_after = max((st.infra_retry_after for sid, st in self._sessions.items() if sid in session_ids),
+                          default=0.0)
+        warm_status = getattr(self.backend, "warm_status", None)
         return {
             **self.metrics.to_dict(),
+            "timeout_ms": self._timeout_ms(),
+            "cooldown_remaining_sec": max(0, math.ceil(retry_after - self._clock())),
+            "last_timeout_stage": self._last_timeout_stage,
+            "classifier_warm": warm_status() if callable(warm_status) else {},
             "mode": "lockdown" if locked else "tier0_only" if fallback else "autonomous",
             "fallback_reason": FALLBACK_MESSAGES.get(fallback, ""),
             "lockdown": {"count": len(locked), "sessions": locked},
@@ -319,12 +335,11 @@ class AutoApprovalService:
     def _today(self) -> str:
         return time.strftime("%Y-%m-%d", time.localtime(self._clock()))
 
-    def _timeout_sec(self) -> float:
+    def _timeout_ms(self) -> int:
         try:
-            raw = float(self.config.get("timeout_ms", DEFAULT_TIMEOUT_MS) or DEFAULT_TIMEOUT_MS)
-        except (TypeError, ValueError):
-            raw = float(DEFAULT_TIMEOUT_MS)
-        return max(0.05, raw / 1000.0)
+            return max(50, int(self.config.get("timeout_ms") or DEFAULT_TIMEOUT_MS))
+        except (TypeError, ValueError, OverflowError):
+            return DEFAULT_TIMEOUT_MS
 
     def _backend_bills_usd(self) -> bool:
         """Only the opt-in HTTP backend spends money; the warm `agy acp` backend reports $0."""
@@ -692,7 +707,7 @@ class AutoApprovalService:
         loop = asyncio.get_running_loop()
         remaining = deadline - loop.time()
         if remaining <= 0:
-            raise _DeadlineExceeded()
+            raise asyncio.TimeoutError()
         acq = asyncio.ensure_future(self._eval_lock.acquire())
         try:
             done, _ = await asyncio.wait({acq}, timeout=remaining)
@@ -711,25 +726,33 @@ class AutoApprovalService:
             got = False
         if got:
             self._eval_lock.release()
-        raise _DeadlineExceeded()
+        raise asyncio.TimeoutError()
 
     async def _run_classifier(self, run_stage: Callable[[str], Any], two_stage: bool) -> ReviewVerdict:
         """Run the classifier under ONE shared deadline covering lock wait + classification."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._timeout_sec()
-        await self._acquire_eval_lock(deadline)
+        timeout_ms = self._timeout_ms()
+        deadline = loop.time() + timeout_ms / 1000.0
+        stage: ReviewPhase = "lock_wait"  # local to this call, including while another holds the lock
+
+        async def tracked_stage(next_stage: ReviewStage) -> tuple[str, str, float]:
+            nonlocal stage
+            stage = next_stage
+            return await run_stage(next_stage)
+
         try:
-            if kind := self._fallback_kind():
-                raise _ClassifierFallback(kind)
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise _DeadlineExceeded()
+            await self._acquire_eval_lock(deadline)
             try:
-                return await asyncio.wait_for(classify_approval(run_stage, two_stage=two_stage), timeout=remaining)
-            except asyncio.TimeoutError as exc:
-                raise _DeadlineExceeded() from exc
-        finally:
-            self._eval_lock.release()
+                if kind := self._fallback_kind():
+                    raise _ClassifierFallback(kind)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                return await asyncio.wait_for(classify_approval(tracked_stage, two_stage=two_stage), timeout=remaining)
+            finally:
+                self._eval_lock.release()
+        except asyncio.TimeoutError as exc:
+            raise _DeadlineExceeded(stage, timeout_ms) from exc
 
     def _fallback_deny(self, kind: str, ctx: dict[str, Any] | None = None) -> dict[str, str]:
         why = FALLBACK_MESSAGES[kind]
@@ -884,6 +907,7 @@ class AutoApprovalService:
 
         # ---- Tier 2: Build reasoning-blind evidence & run two-stage classifier ----
         verdict: ReviewVerdict
+        timeout_details = {}
         try:
             evidence_json = build_review_evidence(
                 user_requests=list(transcript.principal_requests),
@@ -924,8 +948,10 @@ class AutoApprovalService:
                 self._record_cost(verdict.cost_usd)
             except _ClassifierFallback as exc:
                 return self._fallback_deny(str(exc), ctx)
-            except _DeadlineExceeded:
+            except _DeadlineExceeded as exc:
                 self.metrics.deadline_timeouts += 1
+                self._last_timeout_stage = exc.stage
+                timeout_details["timeout_ms"] = exc.timeout_ms
                 st.infra_failures += 1
                 if st.infra_failures >= 2:
                     st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
@@ -933,8 +959,9 @@ class AutoApprovalService:
                     decision="deny",
                     risk="high",
                     authorization="unknown",
-                    reason="Review timed out; action denied without a safety verdict.",
+                    reason=f"{exc} Action denied without a safety verdict.",
                     source="timeout",
+                    stage_reached=exc.stage,
                 )
             except Exception as exc:  # noqa: BLE001
                 st.infra_failures += 1
@@ -981,6 +1008,7 @@ class AutoApprovalService:
             "authorization": verdict.authorization,
             "source": verdict.source,
             "stage": verdict.stage_reached,
+            **timeout_details,
             "model": verdict.model,
             "cost_usd": round(verdict.cost_usd, 6),
             "override_used": False,

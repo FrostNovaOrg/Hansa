@@ -42,6 +42,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 from .. import notify, plugin, up
 from ..auto_approve import AutoApprovalService, DenialChallenge
 from ..auto_approve.backends import AgyACPClassifierBackend, ClassifierBackend, HTTPClassifierBackend
+from ..auto_approve.service import DEFAULT_TIMEOUT_MS
 from ..coord_antigravity import (
     BUSY_SUBMIT_MODES,
     assert_not_cross_account_root,
@@ -727,7 +728,7 @@ class AntigravityCoordinatorHost:
                 full_model=str(http_cfg.get("full_model") or "gemini-2.5-flash"),
                 base_url=str(http_cfg.get("base_url") or ""),
                 api_key_env=str(http_cfg.get("api_key_env") or ""),
-                timeout_sec=max(2.0, float(aa.get("timeout_ms", 15_000)) / 1000.0),
+                timeout_sec=max(2.0, float(aa.get("timeout_ms", DEFAULT_TIMEOUT_MS)) / 1000.0),
             )
         # Default: Zero-Key warm agy acp classifier (no extra API key required)
         return AgyACPClassifierBackend(
@@ -738,6 +739,7 @@ class AntigravityCoordinatorHost:
             fast_thought_level=str(aa.get("fast_thought_level") or "low"),
             full_model=str(aa.get("full_model") or "gemini-4-neon"),
             full_thought_level=str(aa.get("full_thought_level") or "medium"),
+            warm_up=bool(aa.get("warm_up", True)),
         )
 
     def _record_antigravity_session(self, session_id: str) -> None:
@@ -1529,13 +1531,13 @@ class AntigravityCoordinatorHost:
             self.agy_bin = self._agy_command_override[0]
 
         aa_cfg = self.policy.get("auto_approve") if isinstance(self.policy.get("auto_approve"), dict) else {}
-        aa_timeout_sec = max(1.0, float(aa_cfg.get("timeout_ms", 15_000) or 15_000) / 1000.0)
+        aa_timeout_sec = max(1.0, float(aa_cfg.get("timeout_ms") or DEFAULT_TIMEOUT_MS) / 1000.0)
         self.env = coordinator_antigravity_env(self.desk, self.provider)
         self.env["HANSA_HOOK_RPC_SOCKET"] = str(self.hook_rpc_socket)
         # the helper RPC token is never in the agents' environment, even one inherited from the caller's
         self.env.pop(HELPER_TOKEN_ENV, None)
-        # Timeouts nest strictly: service total deadline (timeout_ms, default 15s) < hook shim socket
-        # timeout (>= 25s) < Antigravity hook process timeout, so the service always answers first
+        # Timeouts nest strictly: service total deadline (timeout_ms, default 45s) < hook shim socket
+        # timeout (>= 55s) < Antigravity hook process timeout, so the service always answers first
         # and a slow classifier resolves to a fail-closed `deny`, never a hook timeout.
         shim_timeout_sec = max(hook_shim.RPC_TIMEOUT_SEC, aa_timeout_sec + 10.0)
         self.env["HANSA_HOOK_RPC_TIMEOUT"] = str(shim_timeout_sec)
@@ -1571,6 +1573,8 @@ class AntigravityCoordinatorHost:
 
             # 2. Start Auto-Approval Engine
             self.classifier_backend = self._build_classifier_backend()
+            if isinstance(self.classifier_backend, AgyACPClassifierBackend):
+                self.classifier_backend.schedule_warm_up()
             self.auto_approve = AutoApprovalService(
                 desk_root=self.desk.root,
                 authorized_repos=self.repos,
@@ -2997,6 +3001,8 @@ class AntigravityCoordinatorHost:
         if callable(reset):
             try:
                 await reset(env=self.env)
+                if isinstance(backend, AgyACPClassifierBackend):
+                    backend.schedule_warm_up()
                 groups["classifier"] = "reloaded"
             except asyncio.CancelledError:
                 raise

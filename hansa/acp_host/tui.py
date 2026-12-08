@@ -147,6 +147,12 @@ def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
         emit_fn(f"  {aa['fallback_reason']}")
     emit_fn(f"  {_approval_tier_counts(aa)}")
     emit_fn(f"  Fallback denials: {aa['fallback_denials']} · Lockdown denials: {aa['lockdown_denials']}")
+    emit_fn(f"  Timeouts: {aa['deadline_timeouts']} · Internal errors: {aa['internal_errors']} · Budget: {aa['timeout_ms']} ms")
+    emit_fn(f"  Last timeout stage: {aa['last_timeout_stage'] or 'none'}")
+    if aa["cooldown_remaining_sec"]:
+        emit_fn(f"  Cooldown: {aa['cooldown_remaining_sec']}s remaining")
+    warm = ", ".join(f"{stage} {state}" for stage, state in aa["classifier_warm"].items())
+    emit_fn(f"  Warm: {warm or 'n/a'}")
     budget = aa["http_budget"]
     limit = budget["limit_usd"]
     limit_text = f"${limit:.6f} limit" if limit is not None and limit > 0 else "no cap" if budget["active"] else "inactive"

@@ -156,6 +156,7 @@ Both `PreToolUse` and ACP permission requests resolve automatically to allow onc
 
 - **Tier 0** applies deterministic rules at no model cost. Its safe `hansa` command list is shared with [`up.py`](../hansa/up.py), so both coordinator launch paths recognize the same built-in operations. Tier 1 reuses a valid cached approval, and Tier 2 runs an independent classifier when review is needed.
 - **Tier-0-only fallback** keeps deterministic operations available when the classifier is disabled, unavailable, or has reached its optional HTTP daily USD limit. Actions that need review are denied. Use `hansa ask` to record what is needed. The default warm `agy acp` backend has no HTTP budget.
+- **Review timing.** The classifier has 45 seconds to wait for its turn and complete the review. The hook shim waits 55 seconds and the outer hook allows 65 seconds by default. The host initializes the fast and full classifier processes in the background. Each review still opens a fresh session. Set `auto_approve.warm_up` to `false` for on-demand startup. Use `/autoreview` to see process readiness, the last timeout stage and any active retry cooldown.
 - **Lockdown** starts for a session after repeated safety denials. Tier 0 stays available and the host records one `hansa ask` for the session. Further denials can cancel the active turn. The banner shows any active challenge IDs. Inspect the attempt with `/approval`, then use `/autoreview unlock` if review should resume. A passive `/approve <id>` grant is not used during lockdown, including one for the denial that started it. It applies to the identical retry after the session is unlocked.
 
 #### Hard floor and challengeable denials
@@ -198,7 +199,8 @@ Owned by the principal (`0600`) under `<desk>/.hansa/antigravity-coordinator.jso
       "fast_model": "gemini-2.5-flash-lite",
       "full_model": "gemini-2.5-flash"
     },
-    "timeout_ms": 15000,
+    "timeout_ms": 45000,
+    "warm_up": true,
     "max_context_chars": 60000,
     "cache_ttl_sec": 900,
     "max_usd_per_day": 0.50,

@@ -5,7 +5,7 @@ Two built-in backends:
    Runs warm, strictly tool-less `agy acp` session(s) under the user's existing Antigravity
    subscription (`HANSA_CLASSIFIER_BYPASS=1`, `PROJECT_MEMORY_MODE=off`, `mcp_servers=[]`):
    - Stage 1 (`fast`): `gemini-4-hydrogen` + `thought_level="low"`
-   - Stage 2 (`full`): `gemini-4-neon` + `thought_level="medium"` (lazy-started only when Stage 1 flags)
+   - Stage 2 (`full`): `gemini-4-neon` + `thought_level="medium"`
    Stateless reviews: the `agy acp` PROCESS stays warm, but every review runs in a FRESH ACP session
    (`max_reviews_per_session=1` by default: the previous session is closed and `session/new` opens a
    clean one), so evidence from one review (possibly injected by an untrusted tool result) never carries
@@ -32,6 +32,9 @@ from ..acp_host.asyncio_compat import LoopLock
 from ..acp_host.session_driver import ACPProcessDriver
 from .classifier import ReviewStage, build_stage_prompt
 from .evidence import redact_evidence_json
+
+MIN_WARM_INTERVAL_SEC = 2.0
+WARM_UP_TIMEOUT_SEC = 20.0
 
 
 class ClassifierBackend(Protocol):
@@ -61,6 +64,8 @@ class AgyACPClassifierBackend:
         command_override: list[str] | None = None,
         max_reviews_per_session: int = 1,
         max_calls_per_process: int = 20,
+        warm_up: bool = False,
+        warm_up_timeout_sec: float = WARM_UP_TIMEOUT_SEC,
     ) -> None:
         self.agy_bin = agy_bin
         self.cwd = Path(cwd)
@@ -81,6 +86,12 @@ class AgyACPClassifierBackend:
         self._call_counts: dict[ReviewStage, int] = {"fast": 0, "full": 0}  # reviews on the current process
         self._session_counts: dict[ReviewStage, int] = {"fast": 0, "full": 0}  # reviews on the current session
         self._locks: dict[ReviewStage, LoopLock] = {"fast": LoopLock(), "full": LoopLock()}
+        self._warm_enabled = warm_up
+        self.warm_up_timeout_sec = warm_up_timeout_sec
+        self._warm_tasks: dict[ReviewStage, asyncio.Task] = {}
+        self._last_warm_start: dict[ReviewStage, float] = {}
+        self._reset_lock = LoopLock()
+        self._closed = False
 
     def _stage_spec(self, stage: ReviewStage) -> tuple[str, str]:
         if stage == "fast":
@@ -99,39 +110,19 @@ class AgyACPClassifierBackend:
         )
         self._session_counts[stage] = 0
 
-    async def _ensure_driver(self, stage: ReviewStage, system_prompt: str) -> ACPProcessDriver:
-        """A running driver with a session that holds no earlier review (by default a brand-new session)."""
+    async def _ensure_process(self, stage: ReviewStage) -> ACPProcessDriver:
+        """Return an initialized process under the caller's stage lock. Startup opens no session."""
         drv = self._drivers.get(stage)
-        if (
-            drv is not None
-            and drv.is_running
-            and self._call_counts[stage] < self.max_calls_per_process
-        ):
-            if (
-                drv.session_id
-                and self._session_counts[stage] < self.max_reviews_per_session
-                and drv.context_used < self.max_context_tokens
-            ):
-                return drv
-            # Stateless review: drop the previous review's session and open a clean one on the warm process.
-            try:
-                await drv.close_session()
-                await self._open_session(drv, stage, system_prompt)
-                return drv
-            except BaseException:
-                if self._drivers.get(stage) is drv:
-                    self._drivers.pop(stage, None)
-                    self._call_counts[stage] = 0
-                try:
-                    await drv.close(terminate_timeout=1.0, skip_close_session=True)
-                except BaseException:
-                    pass
-                raise
-
         if drv is not None:
+            if drv.is_running and self._call_counts[stage] < self.max_calls_per_process:
+                return drv
             self._drivers.pop(stage, None)
-            self._call_counts[stage] = 0
-            await drv.close(terminate_timeout=1.5)
+            self._call_counts[stage] = self._session_counts[stage] = 0
+            try:
+                await drv.close(terminate_timeout=1.5)
+            except BaseException:
+                await self._close_evicted(drv)
+                raise
 
         env = dict(self.base_env)
         # Hard-lock: hook_shim denies EVERY tool call when HANSA_CLASSIFIER_BYPASS=1
@@ -151,36 +142,100 @@ class AgyACPClassifierBackend:
         )
         try:
             await drv.start()
-            await self._open_session(drv, stage, system_prompt)
         except BaseException:
-            try:
-                await drv.close(terminate_timeout=1.0, skip_close_session=True)
-            except BaseException:
-                pass
+            await self._close_evicted(drv)
             raise
         self._drivers[stage] = drv
         self._call_counts[stage] = 0
+        self._session_counts[stage] = 0
         return drv
+
+    async def _ensure_driver(self, stage: ReviewStage, system_prompt: str) -> ACPProcessDriver:
+        drv = await self._ensure_process(stage)
+        if drv.session_id:
+            if self._session_counts[stage] < self.max_reviews_per_session and drv.context_used < self.max_context_tokens:
+                return drv
+            await drv.close_session()
+        await self._open_session(drv, stage, system_prompt)
+        return drv
+
+    def warm_status(self) -> dict[str, str]:
+        status = {}
+        for stage in self._locks:
+            drv = self._drivers.get(stage)
+            task = self._warm_tasks.get(stage)
+            if drv is not None and drv.is_running:
+                status[stage] = "ready"
+            elif task is not None and not task.done():
+                status[stage] = "warming"
+            else:
+                status[stage] = "cold"
+        return status
+
+    def schedule_warm_up(self) -> None:
+        for stage in self._locks:
+            self._schedule_stage(stage)
+
+    def _schedule_stage(self, stage: ReviewStage) -> None:
+        if not self._warm_enabled or self._closed or self._reset_lock.locked():
+            return
+        task = self._warm_tasks.get(stage)
+        drv = self._drivers.get(stage)
+        if (task is None or task.done()) and (drv is None or not drv.is_running):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._warm_tasks[stage] = loop.create_task(self._warm_stage(stage))
+
+    async def _warm_stage(self, stage: ReviewStage) -> None:
+        loop = asyncio.get_running_loop()
+        if stage in self._last_warm_start:
+            delay = self._last_warm_start[stage] + MIN_WARM_INTERVAL_SEC - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)  # a foreground review can still take the stage lock
+        async with self._locks[stage]:
+            drv = self._drivers.get(stage)
+            if drv is None or not drv.is_running:
+                self._last_warm_start[stage] = loop.time()
+                try:
+                    await asyncio.wait_for(self._ensure_process(stage), timeout=self.warm_up_timeout_sec)
+                except Exception:
+                    pass  # best effort: the next review retries on demand
 
     async def _always_deny_permission(self, _ev: Any) -> str | None:
         return None
 
+    @staticmethod
+    async def _close_evicted(drv: ACPProcessDriver) -> None:
+        # A reset or deadline can cancel the caller while a failed driver is already being reaped.
+        closing = asyncio.create_task(drv.close(terminate_timeout=1.0, skip_close_session=True))
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            await asyncio.gather(closing, return_exceptions=True)
+            raise
+        except Exception:
+            pass
+
     async def evaluate(self, stage: ReviewStage, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
         system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy)
         async with self._locks[stage]:
-            drv = await self._ensure_driver(stage, system_prompt)
+            if self._closed:
+                raise RuntimeError("Classifier backend is closed")
             try:
+                drv = await self._ensure_driver(stage, system_prompt)
                 res = await drv.prompt(user_prompt, origin="system", max_tool_calls=0)
             except BaseException:
                 # Timeout/cancellation/EOF can leave `agy acp` wedged mid-prompt.
                 # Evict synchronously before teardown so the next call gets a clean process.
-                if self._drivers.get(stage) is drv:
-                    self._drivers.pop(stage, None)
-                    self._call_counts[stage] = 0
+                drv = self._drivers.pop(stage, None)
+                self._call_counts[stage] = self._session_counts[stage] = 0
                 try:
-                    await drv.close(terminate_timeout=1.0, skip_close_session=True)
-                except BaseException:
-                    pass
+                    if drv is not None:
+                        await self._close_evicted(drv)
+                finally:
+                    self._schedule_stage(stage)
                 raise
             self._call_counts[stage] += 1
             self._session_counts[stage] += 1
@@ -193,31 +248,28 @@ class AgyACPClassifierBackend:
 
         Each stage is reset under its own lock, so a review in flight finishes on its old process first; a
         failing close never stops the reset."""
-        if env is not None:
-            self.base_env = dict(env)
-        for stage in ("fast", "full"):
-            async with self._locks[stage]:
-                drv = self._drivers.pop(stage, None)
-                self._call_counts[stage] = 0
-                self._session_counts[stage] = 0
-                if drv is not None:
-                    try:
-                        await drv.close(terminate_timeout=1.5)
-                    except Exception:  # noqa: BLE001 - a failing close never stops the reset
-                        pass
+        async with self._reset_lock:
+            if env is not None:
+                self.base_env = dict(env)
+            tasks = [task for task in self._warm_tasks.values() if not task.done()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._warm_tasks.clear()
+            self._last_warm_start.clear()
+            for stage in self._locks:
+                async with self._locks[stage]:
+                    drv = self._drivers.pop(stage, None)
+                    self._call_counts[stage] = self._session_counts[stage] = 0
+                    if drv is not None:
+                        try:
+                            await drv.close(terminate_timeout=1.5)
+                        except Exception:  # noqa: BLE001 - a failing close never stops the reset
+                            pass
 
     async def close(self) -> None:
-        for stage in ("fast", "full"):
-            async with self._locks[stage]:
-                drv = self._drivers.pop(stage, None)
-                self._call_counts[stage] = 0
-                self._session_counts[stage] = 0
-                if drv is not None:
-                    try:
-                        await drv.close()
-                    except BaseException:
-                        pass
-        self._drivers.clear()
+        self._closed = True
+        await self.reset()
 
 
 # Approximate list prices (USD per 1M tokens) for HTTP budget guardrails
