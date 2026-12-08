@@ -619,6 +619,62 @@ class ReleaseTest(DeskCase):
             self.assertIn(f"outside file {script.resolve()} changed", text)
         self.assertIn("It waits for the principal's yes", self.hansa("release", "a", "pub"))
 
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
+    def test_the_settings_page_shows_a_lapsed_tick_half_ticked_in_its_row(self):
+        from hansa import release
+        from hansa.desk import listed_key, public_settings
+        self.with_targets(pub="true", other="true")
+        self.tick_targets("pub", "other")
+        harness = self.tmp / "page.js"
+        harness.write_text(self.PAGE_HARNESS)
+        page = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
+
+        def ticks(language="en"):
+            r = subprocess.run(["node", str(harness), str(page), "ticks", language],
+                               input=json.dumps({"/api/settings": public_settings(self.desk)}),
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            return {x["target"]: x for x in out["ticks"]}, out["after"]
+
+        # the command of a ticked target changes: its tick lapses, and a release of it waits for the yes
+        self.hansa("lane", "target", "a", "pub", "echo changed")
+        stale = next(x for x in self.desk.settings()["releases_without_asking"] if x["target"] == "pub")
+        for language, why in (("en", "its release command changed since the list was saved"),
+                              ("zh", "保存清单之后它的发布命令变了")):
+            rows, after = ticks(language)
+            with self.subTest(language=language):
+                self.assertEqual((rows["pub"]["ticked"], rows["pub"]["mixed"]), (False, True))
+                self.assertIn(why, rows["pub"]["text"])
+                self.assertIn("Tick it again and Save" if language == "en" else "重新勾上再保存", rows["pub"]["text"])
+                self.assertEqual((rows["other"]["ticked"], rows["other"]["mixed"]), (True, False))
+                self.assertNotIn(why, rows["other"]["text"])
+                # nothing changes until the principal acts: a click on it ticks it again, as it is now
+                self.assertEqual(after[-1], {"lane": "a", "target": "pub"})
+                self.assertNotIn(stale, after)
+        self.assertIn("waits for the principal's yes", self.hansa("release", "a", "pub"))
+        self.assertEqual(release.get(self.desk, 1)["state"], "waiting")
+        self.assertIn(stale, self.desk.settings()["releases_without_asking"])  # kept until the principal acts
+        # a stale entry and one that matches the target as it is: the tick counts, and no lapse is shown
+        self.tick_targets("pub", "other")
+        s = self.desk.settings()
+        s["releases_without_asking"].insert(0, stale)
+        self.desk.settings_path.write_text(json.dumps(s))
+        self.assertTrue(release.lane_listed(self.desk.settings(), "a", "pub"))
+        self.assertEqual(public_settings(self.desk)["release_unmatched"], [])
+        for language in ("en", "zh"):
+            rows, _ = ticks(language)
+            with self.subTest(language=language, both=True):
+                self.assertEqual((rows["pub"]["ticked"], rows["pub"]["mixed"]), (True, False))
+                self.assertNotIn("lapsed" if language == "en" else "已失效", rows["pub"]["text"])
+        self.hansa("release", "a", "pub")
+        self.assertEqual(release.get(self.desk, 2)["state"], "approved")
+        # unticked (the harness clicks the first row, pub) and saved: no entry for it is left
+        _, after = ticks()
+        self.assertEqual([listed_key(x) for x in after], [("a", "other")])
+        self.assertEqual(self.page_save(lambda s: s.update(releases_without_asking=after)), {"ok": True, "problems": []})
+        self.assertEqual([listed_key(x) for x in self.desk.settings()["releases_without_asking"]], [("a", "other")])
+
     def test_release_posted_line_already_omits_commit_subjects(self):
         # The posted completion line already gives no commit subjects; leave that path unchanged.
         from hansa import release
@@ -3748,10 +3804,41 @@ class ReleaseTest(DeskCase):
         self.tick_targets("web")
         self.hansa("release", "a", "web")
         self.assertEqual(release.get(self.desk, 1)["state"], "approved")
+        [row] = views.status(self.desk)["releases"]
+        self.assertIn("released without asking", row["what"])
+        self.assertFalse(row["tick_lapsed"])
+        # the tick lapses (its command changed) before the dispatcher looks: it is not said to go out without asking
+        self.hansa("lane", "target", "a", "web", "echo changed")
+        self.assertEqual(release.get(self.desk, 1)["state"], "approved")
+        [row] = views.status(self.desk)["releases"]
+        self.assertTrue(row["tick_lapsed"])
+        for said, words in ((row["what"], ("will be looked at again before it goes out", "release command changed",
+                                           "waits for the principal's yes")),
+                            (row["what_zh"], ("发出之前会重新检查这次批准", "发布命令变了", "等你点头")),
+                            (self.hansa("status"), ("will be looked at again before it goes out",))):
+            for word in words:
+                self.assertIn(word, said)
+            self.assertNotIn("released without asking", said)
+            self.assertNotIn("不用问你就发布（", said)
+        harness = self.tmp / "status-page.js"
+        harness.write_text(self.PAGE_HARNESS)
+        for language in ("en", "zh"):
+            shown = subprocess.run(["node", str(harness), str(Path(cli.__file__).with_name("ui.html")), "status", language],
+                                   input=json.dumps({"/api/status": views.status(self.desk)}),
+                                   capture_output=True, text=True, timeout=60)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            text = json.loads(shown.stdout)
+            with self.subTest(language=language, before_round=True):
+                self.assertIn("will be looked at again" if language == "en" else "重新检查这次批准", text)
+                self.assertNotIn("this target is ticked in Settings" if language == "en" else "设置里勾了这个发布目标", text)
         self.tick_targets()
         Dispatcher(self.desk).tick()
         r = release.get(self.desk, 1)
         self.assertEqual((r["state"], r.get("without_asking")), ("waiting", None))
+        [row] = views.status(self.desk)["releases"]
+        self.assertNotIn("looked at again", row["what"])
+        self.assertIn("release command changed since it was asked", row["what"])  # back with the principal
+        self.assertNotIn("looked at again", self.hansa("status"))
         [event] = self.events("release_waits")
         self.assertIn("no longer on the principal's list", event["why"])
         for language in ("en", "zh"):
@@ -3932,6 +4019,8 @@ class ReleaseTest(DeskCase):
         out = json.loads(r.stdout)
         self.assertEqual([(x["lane"], x["target"], x["ticked"]) for x in out["ticks"]],
                          [("a", "default", False), ("a", "prod", False), ("a", "", True)])
+        # an old unnamed entry is not a lapsed tick of default: no row is half-ticked
+        self.assertEqual([x["mixed"] for x in out["ticks"]], [False, False, False])
         self.assertIn("no lane has this release target now", out["ticks"][-1]["text"])
         self.assertIn("its command then: true", out["ticks"][-1]["text"])
         # The harness clicks default: only this explicit new tick lets it go out without asking.

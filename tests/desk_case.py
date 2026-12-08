@@ -4476,7 +4476,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
     PAGE_HARNESS = r"""
 // Runs the page's script with just enough of a DOM to build its tabs from the replies given on standard input (by
 // path: /api/settings, /api/status, /api/events), then prints what argv[3] asks for: "ticks", each release tick of
-// the Settings tab as the page built it; "nulls", the text nodes of the Status and Settings tabs that read "null".
+// the Settings tab as the page built it (mixed: neither checked nor empty, a lapsed tick), then the list after a click
+// on the first; "nulls", the text nodes of the Status and Settings tabs that read "null".
 // No layout, no browser.
 const fs = require("fs"), vm = require("vm");
 const [page, given, ask] = [fs.readFileSync(process.argv[2], "utf8"), JSON.parse(fs.readFileSync(0, "utf8")), process.argv[3]];
@@ -8278,6 +8279,7 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
       walk(info, child => { if (child.className.split(" ").includes("release-tick-command"))
         commands.push({text:child.textContent, title:child.attrs.title, tag:child.tag}); });
       rows.push({lane:el.attrs["data-lane"], target:el.attrs["data-target"], ticked:el.kids[0].checked,
+        mixed:!!el.kids[0].indeterminate,
         text:el.textContent, lines:info.kids.map(child => child.textContent), commands});
     });
     await vm.runInContext("loadStatus()", ctx);
@@ -8286,7 +8288,7 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
   }
   const ticks = [];
   walk(ids["#tab-settings"], el => { if (el.className === "tick") ticks.push({lane: el.attrs["data-lane"], target: el.attrs["data-target"],
-    ticked: el.kids[0].checked, text: el.textContent}); });
+    ticked: el.kids[0].checked, mixed: !!el.kids[0].indeterminate, text: el.textContent}); });
   let input = null; walk(ids["#tab-settings"], el => { if (!input && el.className === "tick") input = el.kids[0]; });
   input.checked = !input.checked; input.on.change({target: input});  // a click on the first tick
   console.log(JSON.stringify({ticks, after: vm.runInContext("S.releases_without_asking", ctx)}));

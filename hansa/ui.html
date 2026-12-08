@@ -818,7 +818,8 @@ const T = ZH ? {
     return `不在任何远程跟踪分支上的 ${n} 个提交` + (r.previous_release ? "" : "（这条工作线还没发布过）");
   },
   releaseChecked:(n, shown) => `已检查全部 ${n} 个待发布提交是否含有禁词` + (shown < n ? `（这里只列出前 ${shown} 个）` : ""),
-  releaseUnmatched:"清单上这些工作线已和保存清单时不一样，它们的发布要等你点头（直接保存会保留旧的记录：用下面的按钮，或取消勾选再勾上，然后保存，才会按当前设置重新纳入）：",
+  releaseUnmatched:"上面半勾（既不是勾上也不是空着）的发布目标，勾选已失效，它们的发布要等你点头。直接保存会保留旧的记录；用下面的按钮，或在那一行重新勾上，然后保存，才会按当前设置重新纳入：",
+  releaseTickLapsed:why => `勾选已失效，发布要等你点头：${why}。重新勾上再保存，就按现在的设置生效；取消勾选再保存，就从清单上去掉`,
   releaseTakeBack:"按当前设置重新纳入（之后点保存）",
   releaseFiles:n => `改动了 ${n} 个文件`, releaseNamed:"（命令里点名了这个文件：它会被运行）", releaseYes:"发布", releaseNo:"拒绝",
   releaseReason:"拒绝原因（可不填）", releaseMoved:"内容已与申请发布时不同，点击“发布”也不会执行：", releaseHits:"查到的禁词", releaseUnchecked:"这一行无法检查",
@@ -1062,7 +1063,8 @@ const T = ZH ? {
     return `${n} commit(s) on no remote-tracking branch` + (r.previous_release ? "" : " (no release of this lane went out before)");
   },
   releaseChecked:(n, shown) => `all ${n} outgoing commit(s) checked for forbidden words` + (shown < n ? ` (the first ${shown} shown here)` : ""),
-  releaseUnmatched:"These lanes on the list are no longer what they were when the list was saved, so their releases wait for your yes (a plain Save keeps them as they were: take them back in with the button below, or untick and tick them again, then Save):",
+  releaseUnmatched:"The half-ticked targets above (neither checked nor empty) are no longer what they were when the list was saved, so their releases wait for your yes. A plain Save keeps them as they were: take them back in with the button below, or tick them again in their row, then Save:",
+  releaseTickLapsed:why => `the tick lapsed, so releases wait for your yes: ${why}. Tick it again and Save to let it count as it is now; untick it and Save to take it off the list`,
   releaseTakeBack:"Take them back in as they are now (then Save)",
   releaseFiles:n => `${n} file(s) changed`, releaseNamed:" (named by the command: it runs)", releaseYes:"Release", releaseNo:"Refuse",
   releaseReason:"reason for refusing (optional)", releaseMoved:"No longer what was asked, so Release would not run it: ", releaseHits:"Words found that must not go out", releaseUnchecked:"The line could not be checked",
@@ -2748,7 +2750,7 @@ function releasesSection(rel, scheduled = []) {
       h("span", {class: ["starting", "running"].includes(r.watch_run?.state) ? "muted" : r.state === "done" ? "ok" : ["failed", "void", "forbidden", "refused", "stopped"].includes(r.state) ? "bad" : "muted"},
         ["starting", "running"].includes(r.watch_run?.state) ? T.releaseWatching
           : r.state === "forbidden" ? ((ZH && r.what_zh) || r.what || "").split("\n")[0] : (ZH && r.what_zh) || r.what,
-        r.without_asking && r.state === "approved" ? " · " + T.releaseListed : "",
+        r.without_asking && r.state === "approved" && !r.tick_lapsed ? " · " + T.releaseListed : "",
         releaseHits(r.hits),
         (r.tail || []).length && ["failed", "stopped"].includes(r.state) ? h("pre", {class:"mono muted"}, r.tail.slice(-5).join("\n")) : null,
         stopFirst ? null : releaseStop(r))]))] : null);
@@ -3698,8 +3700,9 @@ const targetGone = (lane, t) => !laneTargets(S.lanes[lane]).includes(t);
 /* a target's last release that ran to an end, in a few words, from what the settings reply carries */
 const lastRelease = (lane, t) => { const r = RELEASE_LAST[`${lane}/${t}`];
   return r ? T.releaseLast(when(r.ended), T.goalReleaseStates[r.state] || r.state) : T.releaseNever; };
+let LAPSED_TICKS = [];  // [checkbox, its note] of each tick releaseTicks shows as lapsed
 function releaseTicks() {
-  const rows = [];
+  const rows = []; LAPSED_TICKS = [];
   for (const [lane, l] of Object.entries(S.lanes)) laneTargets(l).forEach(t => rows.push([lane, t]));
   (S.releases_without_asking || []).map(listedKey).forEach(([lane, t]) => {
     if (!rows.some(([a, b]) => a === lane && b === t)) rows.push([lane, t]); });
@@ -3709,11 +3712,20 @@ function releaseTicks() {
     const target = S.lanes[lane]?.targets?.[t] || {command:S.lanes[lane]?.release || ""};
     const was = targetGone(lane, t) ? (S.releases_without_asking || []).filter(same(lane, t))
       .map(x => typeof x === "object" ? x.command ?? x.release ?? "" : "").find(x => x) ?? "" : null;
-    return h("label", {class:"tick", "data-lane":lane, "data-target":t},
-      h("input", {type:"checkbox", checked:(S.releases_without_asking || []).some(same(lane, t)), onchange: e => {
+    /* a current target whose saved entries are all stale (and not ticked again on this page): neither checked nor
+       empty, with why beside it; a click ticks it again (it then counts as it is now), a second one unticks it */
+    const saved = (S.releases_without_asking || []).filter(same(lane, t));
+    const fresh = x => typeof x === "object" && Object.keys(x).every(k => k === "lane" || k === "target");
+    const lapse = was == null && saved.length && !saved.some(fresh)
+      ? RELEASE_UNMATCHED.find(u => !u.gone && u.lane === lane && u.target === t) : null;
+    const note = lapse ? h("div", {class:"warn release-tick-lapsed"}, T.releaseTickLapsed((ZH && lapse.why_zh) || lapse.why)) : null;
+    const box = h("input", {type:"checkbox", checked:saved.length > 0 && !lapse, onchange: e => {
         S.releases_without_asking = (S.releases_without_asking || []).filter(x => !same(lane, t)(x));
-        if (e.target.checked) S.releases_without_asking.push({lane, target:t}); refreshSettingsState(); }}),
-      h("span", {class:"release-tick-info"}, t ? `${t} · ${lane}` : lane,
+        e.target.indeterminate = false; if (note) note.hidden = true;
+        if (e.target.checked) S.releases_without_asking.push({lane, target:t}); refreshSettingsState(); }});
+    if (lapse) { box.indeterminate = true; box.setAttribute("aria-checked", "mixed"); LAPSED_TICKS.push([box, note]); }
+    return h("label", {class:"tick", "data-lane":lane, "data-target":t}, box,
+      h("span", {class:"release-tick-info"}, t ? `${t} · ${lane}` : lane, note,
         was == null ? h("div", {class:target.about ? "" : "muted"}, target.about || T.releaseNoAbout(
           h("span", {class:"release-about-command"}, `hansa lane target ${lane} ${t} --about`))) : null,
         was == null ? h("div", {class:"muted release-tick-last"}, lastRelease(lane, t)) : null,
@@ -4050,9 +4062,9 @@ function renderSettings(problems = settingsProblems) {
       ...(DENY_SKIPPED.length ? [h("p", {class:"warn"}, T.workersMayNotReadSkipped), h("ul", {}, DENY_SKIPPED.map(p => h("li", {class:"bad"}, p)))] : []))],
     releases: [section(T.releaseApproval, fields(
       field(T.autoRelease, releaseTicks(), T.autoReleaseHint, T.releasesWithoutAsking, true),
-      ...(RELEASE_UNMATCHED.some(u => !u.gone) ? [field(T.releaseUnmatched, h("div", {},
-        h("ul", {}, RELEASE_UNMATCHED.filter(u => !u.gone).map(u => h("li", {class:"bad"}, `${u.lane}${u.target ? ` · ${T.releaseTarget} ${u.target}` : ""}: ${(ZH && u.why_zh) || u.why}`))),
+      ...(LAPSED_TICKS.length ? [field(T.releaseUnmatched, h("div", {},
         h("button", {onclick:e => { S.releases_without_asking = (S.releases_without_asking || []).map(listedKey).map(([lane, target]) => ({lane, target}));
+          for (const [box, note] of LAPSED_TICKS) { box.indeterminate = false; box.checked = true; box.removeAttribute("aria-checked"); note.hidden = true; }
           e.target.disabled = true; refreshSettingsState(); }}, T.releaseTakeBack)), "", "", true)] : []),
       field(T.directPolicy, pick(S, "release_direct", ["record", "hold"], [T.releaseDirectRecord, T.releaseDirectHold]), "", T.releaseDirect, true))),
       section(T.contentRules, fields(

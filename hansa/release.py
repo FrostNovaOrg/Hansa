@@ -2264,6 +2264,19 @@ def state_text(desk: Desk, r: dict, s: dict | None = None, zh: bool = False, mov
         return "waiting for the principal's yes on the page" + (
             f", or the one-time code of their alert said in the conversation ({code})" if code_live(r) else
             f" ({code})" if code else "")
+    if st == "approved" and r.get("without_asking") and not lane_listed(s := s or desk.settings(), r.get("lane"),
+                                                                         r.get("target") or ""):
+        # the tick that let it go out lapsed since: hansa serve's next look (_not_ready) returns it to waiting, or
+        # voids an after-merge one; until then it is not said to go out without asking
+        lapsed = tick_lapsed(s, r.get("lane"), r.get("target") or "", zh=zh)
+        if zh:
+            return (f"原本不用问你就发布，但{lapsed or '这个发布目标已不在你的清单上'}；发出之前会重新检查这次批准"
+                    + ("（到时勾选仍无效就作废）" if r.get("after_merge") else "（到时勾选仍无效就等你点头）"))
+        lapsed = lapsed or "the target is no longer on the principal's list"
+        return (f"was to go out without asking, but {lapsed}; "
+                "the approval will be looked at again before it goes out"
+                + (": voided if the tick still does not count then" if r.get("after_merge")
+                   else ": if the tick still does not count then, it waits for the principal's yes"))
     if st == "approved":
         if zh:
             how = ("不用问你就发布（这个发布目标在你的清单上）" if r.get("without_asking")
@@ -2527,10 +2540,12 @@ def after_merge_text(s: dict, lane: str, target: str) -> str:
     return f"after merges: {delay} min; {gate}"
 
 
-def tick_lapsed(s: dict, name: str, target: str) -> str:
-    """Why a saved tick no longer counts, for the ask and target views."""
-    why = next((listed_mismatch(s, x) for x in s.get("releases_without_asking") or []
+def tick_lapsed(s: dict, name: str, target: str, zh: bool = False) -> str:
+    """Why a saved tick no longer counts, for the ask and target views and a release's state (zh: in Chinese)."""
+    why = next((listed_mismatch(s, x, zh) for x in s.get("releases_without_asking") or []
                 if listed_key(x) == (name, target)), "")
+    if zh:
+        return f"你的勾选已失效：{why}" if why else ""
     return f"the principal's tick lapsed: {why}" if why else ""
 
 
@@ -2604,6 +2619,9 @@ def page_rows(desk: Desk, s: dict, tasks=None) -> list:
         row["checked"] = r.get("checked", r.get("count"))
         moved = stale_both(desk, s, r) if waits else None  # once per waiting release
         row["what"], row["what_zh"] = state_text(desk, r, s, moved=moved), state_text(desk, r, s, zh=True, moved=moved)
+        # approved by a tick that lapsed since: the page then says nothing of the tick (state_text says why)
+        row["tick_lapsed"] = (r.get("state") == "approved" and bool(r.get("without_asking"))
+                              and not lane_listed(s, r.get("lane"), r.get("target") or ""))
         row["tail"] = (r.get("tail") or [])[-TAIL:]
         row["picture_tasks"], row["picture_tasks_count"] = picture_tasks(r, tasks, records)
         if waits:
