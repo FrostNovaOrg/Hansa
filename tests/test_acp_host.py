@@ -9016,8 +9016,9 @@ class MidTurnSteeringTest(DeskCase):
         from hansa.acp_host.runtime import MAX_PENDING_STEERS, PendingSteer
 
         host, events = self._host()
+        out: dict = {}
 
-        async def run():
+        async def scenario():
             host._turn_seen_invocation_nums.add(4)
             host._restore_undelivered_steers(["lost in the switch"], "coord-0", 4)  # the live session is coord-1
             self.assertEqual(host.pending_steers(), [])
@@ -9027,9 +9028,12 @@ class MidTurnSteeringTest(DeskCase):
             host._restore_undelivered_steers(["r1", "r2"], "coord-1", 5)
             await asyncio.sleep(0)
             await asyncio.sleep(0)
+            out["pending"] = host.pending_steers()
+            host._pending_steers.clear()  # keep turn_end out of the picture
+            return {"text": "ok", "usage": {}}
 
-        asyncio.run(run())
-        pending = host.pending_steers()
+        asyncio.run(self._turn(host, scenario))
+        pending = out["pending"]
         self.assertEqual(pending[:3], ["r1", "r2", "q0"])
         self.assertEqual(len(pending), MAX_PENDING_STEERS)
         dropped = [(e["reason"], e["texts"]) for e in events if e.get("type") == "steer_dropped"]
@@ -9175,11 +9179,18 @@ class MidTurnSteeringTest(DeskCase):
 
         host, events = self._host()
         host._pending_steers.append(PendingSteer("stale guidance", "coord-1"))
-        host.driver.close_session = mock.AsyncMock()
+
+        async def close_session():
+            await asyncio.sleep(0)  # a real close awaits the agent: background tasks get to run here
+            await asyncio.sleep(0)
 
         async def resume(sid, **_kw):
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
             host.driver.session_id = sid
             return {"replayed_messages": [{"role": "user", "text": "earlier"}]}
+
+        host.driver.close_session = close_session
 
         host._resolve_switch_target = mock.AsyncMock(return_value=("coord-2", "", []))
         host._flush_memory_if_warranted = mock.AsyncMock(return_value=False)
@@ -9202,12 +9213,19 @@ class MidTurnSteeringTest(DeskCase):
         host, events = self._host()
         host._pending_steers.append(PendingSteer("stale guidance", "coord-1"))
         host._turn_seen_invocation_nums.add(2)
-        host.driver.close_session = mock.AsyncMock()
         seen: dict = {}
 
+        async def close_session():
+            await asyncio.sleep(0)  # a real close awaits the agent: background tasks get to run here
+            await asyncio.sleep(0)
+
         async def new_session():
+            await asyncio.sleep(0)
             seen["cleared_before_new_session"] = (host.pending_steers(), set(host._turn_seen_invocation_nums))
+            await asyncio.sleep(0)
             host.driver.session_id = "coord-5"
+
+        host.driver.close_session = close_session
 
         host._resolve_switch_target = mock.AsyncMock(return_value=("coord-4", "", []))
         host._flush_memory_if_warranted = mock.AsyncMock(return_value=False)
@@ -9235,6 +9253,233 @@ class MidTurnSteeringTest(DeskCase):
         res = asyncio.run(host.switch_session("coord-9"))
         self.assertFalse(res["ok"])
         self.assertEqual([e["reason"] for e in events if e["type"] == "steer_dropped"], ["session switched"])
+
+    # ------------------------------------------------------------------ t0223: EOF, late rollback, wedged flush
+
+    def test_hook_rpc_closes_the_client_before_settle_callbacks_run(self) -> None:
+        order: list = []
+
+        class RecordingWriter(_FakeWriter):
+            def close(self):
+                order.append("close")
+
+            async def wait_closed(self):
+                order.append("wait_closed")
+
+        async def handler(_req):
+            d = hook_rpc.current_delivery()
+            d.on_sent(lambda: order.append("on_sent"))
+            d.on_failed(lambda: order.append("on_failed"))
+            return {}
+
+        class FailingWriter(RecordingWriter):
+            async def drain(self):
+                raise ConnectionResetError("peer gone")
+
+        async def run(writer):
+            srv = hook_rpc.HookRPCServer(self.tmp / "unused.sock")
+            srv.register("probe", handler)
+            reader = asyncio.StreamReader()
+            reader.feed_data(b'{"event": "probe"}\n')
+            reader.feed_eof()
+            await srv._handle_client(reader, writer)
+
+        asyncio.run(run(RecordingWriter()))
+        self.assertEqual(order, ["close", "wait_closed", "on_sent"])
+        order.clear()
+        asyncio.run(run(FailingWriter()))
+        self.assertEqual(order, ["close", "wait_closed", "on_failed"])
+
+    def test_shim_stops_reading_at_the_reply_newline(self) -> None:
+        from unittest import mock
+
+        reply = json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": "now"}}]}).encode() + b"\n"
+        recvs: list = []
+
+        class NoEofSock:
+            """Sends the reply line, then would block until the deadline: EOF never comes."""
+
+            def __init__(self, *_a):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def settimeout(self, _t):
+                return None
+
+            def connect(self, _p):
+                return None
+
+            def sendall(self, _d):
+                return None
+
+            def shutdown(self, _h):
+                return None
+
+            def recv(self, _n):
+                recvs.append(1)
+                if len(recvs) == 1:
+                    return reply[:10]
+                if len(recvs) == 2:
+                    return reply[10:]
+                raise socket.timeout("would block until the deadline")
+
+        env = {"HANSA_HOOK_RPC_SOCKET": "/fake/hansa.sock"}
+        with mock.patch.object(hook_shim.socket, "socket", NoEofSock):
+            res = hook_shim.handle_pre_invocation({"conversationId": "c", "invocationNum": 1}, env=env)
+        self.assertEqual(res, {"injectSteps": [{"systemMessage": {"systemMessage": "now"}}]})
+        self.assertEqual(len(recvs), 2)  # done at the newline, never waiting for EOF
+
+    def test_a_late_rollback_after_turn_end_reports_the_texts_as_dropped(self) -> None:
+        host, events, promoted = self._promoting_host()
+        srv = self._served(host)
+        out: dict = {}
+
+        class LatePeerWriter(_FakeWriter):
+            async def drain(self):
+                await out["gone"].wait()  # the write fails only after the turn has ended
+                raise ConnectionResetError("the shim timed out and closed its socket")
+
+        async def run():
+            out["gone"] = asyncio.Event()
+
+            async def scenario():
+                host.queue_midturn_steer("late one")
+                reader = asyncio.StreamReader()
+                reader.feed_data((json.dumps(self._inv_req(1)) + "\n").encode())
+                reader.feed_eof()
+                out["serve"] = asyncio.ensure_future(srv._handle_client(reader, LatePeerWriter()))
+                deadline = asyncio.get_running_loop().time() + 10
+                while host.pending_steers() and asyncio.get_running_loop().time() < deadline:
+                    await asyncio.sleep(0.01)  # the handler checks the checkpoint flag in an executor thread
+                out["taken"] = host.pending_steers()
+                return {"text": "ok", "usage": {}}
+
+            await self._turn(host, scenario)
+            out["gone"].set()
+            await out["serve"]
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+        asyncio.run(run())
+        self.assertEqual(out["taken"], [])  # the reply had taken the text from the queue
+        self.assertEqual(promoted, [])  # turn_end had nothing left to promote
+        self.assertEqual(host.pending_steers(), [])  # never stranded in a queue no turn will drain
+        dropped = [(e["reason"], e["texts"]) for e in events if e.get("type") == "steer_dropped"]
+        self.assertEqual(dropped, [("turn ended before delivery failed", ["late one"])])
+        self.assertEqual([e for e in events if e.get("type") == "steer_injected"], [])
+        self.assertEqual(host.driver.transcript.principal_requests, [])
+
+    def test_a_wedged_pre_handoff_flush_still_reports_dropped_steers_after_session_handoff(self) -> None:
+        from unittest import mock
+
+        from hansa.acp_host import runtime
+        from hansa.acp_host.runtime import PendingSteer
+
+        host, events = self._host()
+        host._pending_steers.append(PendingSteer("stale guidance", "coord-1"))
+        replacement = _SteerDriver(session_id="coord-r")
+
+        async def wedged_flush():
+            await asyncio.sleep(0)
+            # the flush prompt wedged: _guard_wedged respawns the coordinator driver
+            host._create_coordinator_driver = lambda: replacement
+            await host._respawn_coordinator_driver()
+            await asyncio.sleep(0)
+
+        async def new_session():
+            await asyncio.sleep(0)
+            host.driver.session_id = "coord-5"
+
+        host._open_coordinator_session = mock.AsyncMock()
+        host._resolve_switch_target = mock.AsyncMock(return_value=("coord-4", "", []))
+        host._flush_memory_if_warranted = wedged_flush
+        host._new_coordinator_session = mock.AsyncMock(side_effect=new_session)
+        with mock.patch.object(runtime, "build_session_handoff",
+                               return_value={"ok": True, "session_id": "coord-4", "prompt": "recap",
+                                             "recap_messages": [{"role": "user", "text": "earlier"}]}):
+            res = asyncio.run(host.handoff_from_session("coord-4"))
+        self.assertTrue(res["ok"], res)
+        self.assertIs(host.driver, replacement)
+        frames = [(e["type"], e.get("reason")) for e in events if e["type"] in ("session_handoff", "steer_dropped")]
+        self.assertEqual(frames, [("session_handoff", None), ("steer_dropped", "session handed off")])
+        dropped, = [e for e in events if e["type"] == "steer_dropped"]
+        self.assertEqual(dropped["texts"], ["stale guidance"])
+
+    def test_real_socket_slow_settle_never_delays_the_shim(self) -> None:
+        import time
+        from unittest import mock
+
+        skip_unless_unix_sockets(self)
+        host, events = self._host()
+        path = str(self.tmp / "slow.sock")
+        env = {"HANSA_HOOK_RPC_SOCKET": path}
+        state = {"slow": False}
+        real_write = host._write_status_file
+
+        def slow_status_write():
+            if state["slow"]:
+                state["slow"] = False
+                time.sleep(2.0)  # a stuck status-file write inside on_sent: blocks the event loop
+            real_write()
+
+        def eof_client() -> tuple:
+            """A raw client that reads until EOF (an older shim): how long the host keeps the socket open."""
+            t0 = time.monotonic()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(10)
+                sock.connect(path)
+                sock.sendall((json.dumps(self._inv_req(2)) + "\n").encode())
+                sock.shutdown(socket.SHUT_WR)
+                data = b""
+                while True:
+                    buf = sock.recv(65536)
+                    if not buf:
+                        break
+                    data += buf
+            return time.monotonic() - t0, json.loads(data.decode())
+
+        async def run() -> dict:
+            srv = self._start_server(host, "slow.sock")
+            await srv.start()
+            out: dict = {}
+
+            async def scenario():
+                loop = asyncio.get_running_loop()
+                host.queue_midturn_steer("via the shim")
+                state["slow"] = True
+                def timed_shim():
+                    # timed in its own thread: the event loop itself is blocked by the slow settle meanwhile
+                    t0 = time.monotonic()
+                    res = hook_shim.handle_pre_invocation(
+                        {"conversationId": "coord-1", "invocationNum": 1, "initialNumSteps": 0}, env=env)
+                    return time.monotonic() - t0, res
+
+                out["shim_elapsed"], out["shim"] = await loop.run_in_executor(None, timed_shim)
+                host.queue_midturn_steer("via a reader of EOF")
+                state["slow"] = True
+                out["eof_elapsed"], out["eof_reply"] = await loop.run_in_executor(None, eof_client)
+                await asyncio.sleep(2.5)  # let both slow settles finish
+                return {"text": "ok", "usage": {}}
+
+            try:
+                with mock.patch.object(host, "_write_status_file", side_effect=slow_status_write):
+                    await self._turn(host, scenario)
+            finally:
+                await srv.close()
+            return out
+
+        out = asyncio.run(run())
+        self.assertEqual(out["shim"], self._expected("via the shim"))
+        self.assertEqual(out["eof_reply"], self._expected("via a reader of EOF"))
+        self.assertLess(out["shim_elapsed"], 1.5)  # the 2 s settle ran after the shim had its reply
+        self.assertLess(out["eof_elapsed"], 1.5)  # the socket was closed before the slow settle
+        self.assertEqual([e["texts"] for e in events if e.get("type") == "steer_injected"],
+                         [["via the shim"], ["via a reader of EOF"]])
 
 
 if __name__ == "__main__":

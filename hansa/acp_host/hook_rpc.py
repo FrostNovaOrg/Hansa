@@ -202,14 +202,16 @@ class HookRPCServer:
         except Exception:
             pass
         finally:
+            # close first: the shim sees EOF as soon as the reply is out, so no settle callback (a status-file write,
+            # say) can hold the shim past its own deadline
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
             # two-phase delivery: on_sent only once the reply was written and drained; otherwise (the peer timed
             # out and closed, the handler failed, or this task was cancelled) on_failed
             if sent and handler_ok:
                 delivery.settle_sent()
             else:
                 delivery.settle_failed()
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass

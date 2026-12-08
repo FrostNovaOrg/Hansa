@@ -1406,11 +1406,16 @@ class AntigravityCoordinatorHost:
 
     def _restore_undelivered_steers(self, texts: list[str], session_id: str, invocation_num: int) -> None:
         """A PreInvocation reply that never reached the shim: its texts go back to the front of the queue in their
-        order (only while the same session is live), so the next model call or turn_end delivers them."""
+        order (only while the same session's principal turn still runs), so the next model call or turn_end
+        delivers them. Otherwise they are reported as dropped (steer_dropped), never left stranded in the queue."""
         self._turn_seen_invocation_nums.discard(invocation_num)
         drv = self.driver
         if self._closed or drv is None or drv.session_id != session_id:
             self._spawn_bg(self._report_dropped_steers(texts, "session changed before delivery"))
+            return
+        if not self._principal_turn_active():
+            # turn_end already ran (and promoted what was queued then): nothing would ever take these texts
+            self._spawn_bg(self._report_dropped_steers(texts, "turn ended before delivery failed"))
             return
         merged = [PendingSteer(t, session_id) for t in texts] + list(self._pending_steers)
         keep, overflow = merged[:MAX_PENDING_STEERS], merged[MAX_PENDING_STEERS:]
@@ -2035,16 +2040,19 @@ class AntigravityCoordinatorHost:
                 handoff = build_session_handoff(self.desk, self._session_recorded_home(sid), sid)
                 if not handoff["ok"]:
                     return {"ok": False, "error": handoff["reason"]}
-                try:
-                    await self._flush_memory_if_warranted()
-                except Exception as exc:  # noqa: BLE001
-                    await self._emit({"type": "system_log", "text": f"hansa: pre-handoff memory flush skipped ({exc})"})
-                drv = self.driver  # a wedged memory flush may have respawned the driver
-                if drv is None:
-                    return {"ok": False, "error": "coordinator session not running"}
-                prev = (drv.session_id, drv.transcript, drv.context_used, drv.context_size)
+                # reset before the memory flush (as switch_session does): a wedged flush that respawns the driver
+                # then finds no steering to report, so steer_dropped can only follow session_handoff
                 dropped = self._reset_steering("session handed off")
                 try:
+                    try:
+                        await self._flush_memory_if_warranted()
+                    except Exception as exc:  # noqa: BLE001
+                        await self._emit({"type": "system_log",
+                                          "text": f"hansa: pre-handoff memory flush skipped ({exc})"})
+                    drv = self.driver  # a wedged memory flush may have respawned the driver
+                    if drv is None:
+                        return {"ok": False, "error": "coordinator session not running"}
+                    prev = (drv.session_id, drv.transcript, drv.context_used, drv.context_size)
                     return await self._handoff_steps(drv, handoff, prev)
                 finally:
                     # after session_handoff (or the failed handoff's own messages): a transcript redraw keeps it

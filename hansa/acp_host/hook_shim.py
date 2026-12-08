@@ -79,6 +79,7 @@ def _roundtrip(sock_path: str, request: dict[str, Any], *, timeout_sec: float, e
 
     timeout_sec bounds the whole round trip (one monotonic deadline set before connect), not each socket call:
     every connect, send and read gets only the time still left, so a chunked or slow reply cannot outlast it.
+    Reading stops at the reply's newline (or at EOF), so a host that is slow to close never holds the hook.
     errors="strict" makes a reply that is not valid UTF-8 raise UnicodeDecodeError instead of being patched."""
     deadline = time.monotonic() + timeout_sec
     raw = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -99,6 +100,8 @@ def _roundtrip(sock_path: str, request: dict[str, Any], *, timeout_sec: float, e
             if total > MAX_REPLY_BYTES:
                 raise ValueError("Hansa hook RPC reply is too large")
             chunks.append(buf)
+            if b"\n" in buf:
+                break  # the reply is one JSON line: done at its newline, without waiting for the host's EOF
     return b"".join(chunks).decode("utf-8", errors=errors).strip()
 
 
