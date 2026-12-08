@@ -45,30 +45,39 @@ def lane_matches(s: dict, m: dict, lane: str) -> bool:
     return not target or merge_target(s, lane) == (target["repo"], target["base"])
 
 
-def pending(m: dict, tasks: list) -> list:
-    """Resolve each original id through retries, including retries of closed/cancelled tasks and a retry
-    saved just before its parent's replaced_by pointer. Verification children do not replace work."""
-    if not m.get("after"):
-        return []
+def latest_retries(ids, tasks: list, *, follow_restored=False) -> dict:
+    """Resolve ids through work retries, even before the parent's replaced_by pointer is saved.
+    A merge hold placed directly on a retry also follows it back to a restored parent."""
     by_id = {t["id"]: t for t in tasks}
     children = {}
     for t in sorted(tasks, key=lambda t: (t.get("created", 0), len(t["id"]), t["id"])):
         if t.get("parent") and t.get("kind") != "verify" and not t.get("restored_parent"):
             children[t["parent"]] = t["id"]
-    out = []
-    for tid in m["after"]:
+    out = {}
+    for tid in ids:
         latest, seen = tid, set()
         while latest not in seen:
             seen.add(latest)
             t = by_id.get(latest, {})
             if t.get("state") == "merged":
                 break  # later work cannot undo a prerequisite's merge
-            successor = t.get("replaced_by") or children.get(latest)
+            successor = ((t.get("restored_parent") if follow_restored else None)
+                         or t.get("replaced_by") or children.get(latest))
             if not successor:
                 break
             latest = successor
         else:
-            t = {}  # malformed chain: hold rather than start without the prerequisite
+            t = {}  # malformed chain
+        out[tid] = latest, t
+    return out
+
+
+def pending(m: dict, tasks: list) -> list:
+    """Look up each prerequisite on the repository and base the dependent was queued for."""
+    if not m.get("after"):
+        return []
+    out = []
+    for tid, (latest, t) in latest_retries(m["after"], tasks).items():
         state = t.get("state", "missing")
         if state == "merged":
             target = m.get("after_target") or {}

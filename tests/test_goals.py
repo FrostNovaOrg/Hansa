@@ -756,6 +756,68 @@ class GoalTest(DeskCase):
         self.assertIn("0 open to-dos", self.hansa("goal", "list"))
         self.assertEqual(self.desk.asks()[0]["goal"], "g1")
 
+    def test_linked_todo_records_and_lists_the_task(self):
+        self.hansa("goal", "add", "Export")
+        tid = self.desk.new_task("Export reports", lane="a")
+        out = self.hansa("ask", "Review the sample", "--holds", "--task", tid, "--why", "Choose the fields",
+                         "--goal", "g1")
+        self.assertIn("#1", out)
+        self.assertIn(f"holds the merge of {tid}", out)
+        [a] = self.desk.asks()
+        self.assertEqual((a["holds_task"], a["holds"], a["why"], a["goal"]), (tid, True, "Choose the fields", "g1"))
+        self.assertNotIn("task", a)
+        self.assertIn(f"holds the merge of {tid}", self.hansa("ask").splitlines()[1])
+        status = self.hansa("status").splitlines()
+        self.assertTrue(any(tid in line and "merge held by #1" in line for line in status))
+        self.assertTrue(any("#1" in line and f"holds the merge of {tid}" in line for line in status))
+        self.hansa("ask", "--close", "1", "Sample approved")
+        closed = self.hansa("ask", "--closed")
+        self.assertIn(f"held the merge of {tid}", closed.splitlines()[1])
+        self.assertIn("outcome: Sample approved", closed)
+
+    def test_linked_todo_requires_holds_and_a_valid_work_task(self):
+        tid = self.desk.new_task("Export reports", lane="a", state="done")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            self.hansa("ask", "Approve", "--task", tid)
+        self.assertIn("--task goes with --holds", err.getvalue())
+        for args in (("--task", ""), ("--task", tid, "--close", "1"), ("--task", tid, "--closed")):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.hansa("ask", "Approve", "--holds", *args)
+        vid = self.desk.new_task("Verify reports", kind="verify", parent=tid)
+        merged = self.desk.new_task("Already landed", state="merged")
+        self.hansa("close", tid)
+        for target, why in ((tid, "closed without merging"), (vid, "verification"), (merged, "already merged"),
+                            ("t9999", "no task")):
+            with self.subTest(target=target):
+                out = self.refused("ask", "Approve", "--holds", "--task", target)
+                self.assertIn(target, out)
+                self.assertIn(why, out)
+        self.assertEqual(self.desk.asks(), [])
+        retry = self.hansa("retry", tid, "--fresh").split()[0]
+        self.hansa("ask", "Approve", "--holds", "--task", tid)
+        self.assertIn(f"holds the merge of {retry}", self.hansa("ask"))
+
+    def test_adding_a_todo_preserves_an_unreadable_record(self):
+        self.desk.asks_path.write_text("[")
+        self.assertIn("could not be read", self.refused("ask", "Another question"))
+        self.assertEqual(self.desk.asks_path.read_text(), "[")
+
+    def test_closing_a_linked_todo_needs_only_the_principals_answer(self):
+        tid = self.desk.new_task("Export reports", lane="a")
+        self.hansa("ask", "Approve reports", "--holds", "--task", tid)
+        with unittest.mock.patch.object(Desk, "tasks", side_effect=PermissionError):
+            self.hansa("ask", "--close", "1", "Reviewed")
+        self.assertIn(f"held the merge of {tid}", self.hansa("ask", "--closed"))
+
+    def test_task_close_and_cancel_leave_linked_todos_open(self):
+        for n, (state, command) in enumerate((("done", "close"), ("queued", "cancel")), 1):
+            tid = self.desk.new_task("Export reports", lane="a", state=state)
+            self.hansa("ask", "Approve reports", "--holds", "--task", tid)
+            self.hansa(command, tid)
+            self.assertEqual(self.desk.meta(tid)["state"], "cancelled")
+            self.assertIsNone(self.desk.asks()[n - 1]["closed"])
+
     def test_goal_counts_states_and_status_limit(self):
         from hansa import goals
         for n in range(1, 8):

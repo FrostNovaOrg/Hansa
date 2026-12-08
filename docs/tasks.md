@@ -702,6 +702,8 @@ offers plain `hansa merge ID`. The suggested retry explicitly includes `--verify
 keeps the verification request's lane and effort options when given; a bare
 `hansa retry` still inherits no verification request. A finished verification's
 next step does not offer `hansa close VID`: merging its task closes it too.
+When an open principal to-do holds the task's merge, the completion post gives
+the command to close that to-do with the principal's answer.
 
 It says "does not hold" when ordinary use misses something the task asked for
 or breaks something that worked before; in any state, when the change merges
@@ -745,7 +747,10 @@ refusal names that verification and the round it judged, and the ways on are
 earlier round held, the merge goes on with a note, as before. That is decided
 at `hansa merge`; a merge already waiting its turn is not judged again. That
 flag skips the merge check even when the base moved; it never overrides
-release files or a key.
+release files, a key, or an open principal to-do linked with `hansa ask --holds --task ID`.
+When a merge command names several task IDs, each goes through its own gates in
+the order given. A held task goes back to review if its merge was already queued
+or being checked. A batch checks and lands its remaining members separately.
 
 The last definite verdict (`holds`, `holds, with notes`, or `does not hold`)
 stands until a later verification gives another definite verdict. A cancelled

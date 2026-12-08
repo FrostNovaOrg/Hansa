@@ -1234,6 +1234,8 @@ def desks_text(st: dict) -> str:
 def status(desk: Desk) -> dict:
     s = desk.settings()
     tasks = desk.tasks()
+    asks = [a for a in desk.asks() if not a.get("closed")]
+    targets = desk.ask_merge_targets(asks, tasks)
     pst = desk.provider_state()
     ready = ready_now(desk, s)
     running = [m for m in tasks if m["state"] == "running"]
@@ -1395,7 +1397,8 @@ def status(desk: Desk) -> dict:
                      "reason": (m.get("blocked") or {}).get("reason", "safety"),
                      "action": (m.get("blocked") or {}).get("action", "human_review"),
                      "todo": (m.get("blocked") or {}).get("todo")} for m in held_blocked],
-        "asks": [{**a, "note": ask_note(a, ready)} for a in desk.asks() if not a.get("closed")],
+        "asks": [{**a, "note": ask_note(a, ready), **({"held_task": targets[a["id"]]} if a.get("id") in targets else {})}
+                 for a in asks],
         # the open releases (hansa release) and the latest that ended: the page asks the principal about each waiting one
         "releases": release.page_rows(desk, s, tasks),
         "after_merge_waiting": release.after_merge_rows(desk, s, tasks),
@@ -1423,7 +1426,7 @@ def todo_list(desk: Desk, page: int = 1, state: str = "") -> dict:
 ASKS_PAGE = 20  # closed to-dos hansa ask --closed shows at a time
 
 
-def _ask_block(a: dict, goal_titles: dict) -> list:
+def _ask_block(a: dict, goal_titles: dict, held_task=None) -> list:
     """One to-do in full, for hansa ask: its head line, its text and why, each line indented."""
     when = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "?"
     head = [f"#{a['id']}"]
@@ -1432,6 +1435,9 @@ def _ask_block(a: dict, goal_titles: dict) -> list:
         head.append(f"closed {when(a['closed'])}" + (" by the coordinator" if a.get("closed_by") == "coordinator" else ""))
     else:
         head.append("work waits on it" if a.get("holds") else "work goes on")
+    if held_task:
+        head.append(f"{'held' if a.get('closed') else 'holds'} the merge of {held_task}"
+                    + (f" (linked to {a['holds_task']})" if held_task != a["holds_task"] else ""))
     head.append(f"opened by hansa {when(a.get('created'))} for {a['task']} (its provider's safety check stopped it)"
                 if a.get("task") else f"asked {when(a.get('created'))}" + (f" by {a['by']}" if a.get("by") else ""))
     if a.get("goal"):
@@ -1462,8 +1468,9 @@ def asks_text(desk: Desk, closed: bool = False, page: int = 1) -> str:
         if not rows:
             return "no open to-dos for the principal (hansa ask --closed lists the closed ones)"
         out = [f"open to-dos for the principal ({len(rows)}), oldest first:"]
+        targets = desk.ask_merge_targets(rows)
         for a in rows:
-            out += _ask_block(a, goal_titles)
+            out += _ask_block(a, goal_titles, targets.get(a["id"]))
         out.append('close one with its outcome: hansa ask --close N "<outcome>"')
         return "\n".join(out)
     rows = sorted((a for a in asks if a.get("closed")), key=lambda a: (a.get("closed") or 0, a["id"]), reverse=True)
@@ -1476,11 +1483,20 @@ def asks_text(desk: Desk, closed: bool = False, page: int = 1) -> str:
     out = [f"closed to-dos, newest first: page {page} of {pages}, {len(rows)} in all"
            + (f" (next: hansa ask --closed --page {page + 1})" if page < pages else "") + ":"]
     for a in rows[(page - 1) * ASKS_PAGE:page * ASKS_PAGE]:
-        out += _ask_block(a, goal_titles)
+        out += _ask_block(a, goal_titles, a.get("held_task") or a.get("holds_task"))
     return "\n".join(out)
 
 
 def status_text(st: dict) -> str:
+    held_by = {}
+    for a in st["asks"]:
+        if a.get("held_task"):
+            held_by.setdefault(a["held_task"], []).append(f"#{a['id']}")
+
+    def merge_hold(m):
+        ids = held_by.get(m["id"])
+        return " · merge held by " + ", ".join(ids) if ids else ""
+
     out = [f"desk {st['desk_name']} ({st['desk']})",
            ("PAUSED: " + st["paused"]) if st["paused"] else f"dispatch on, {st['concurrency']} at a time",
            server_text(st.get("server") or {"state": "up" if st["server_up"] else "gone"})]
@@ -1572,18 +1588,18 @@ def status_text(st: dict) -> str:
                                                + (f", {m['effort_said']}" if m.get("effort_said") else "") + ")")
                 + (" with a browser" if m.get("browser") else "")
                 + (f" ({m['minutes']} min in all)" if m["checking"] else f", {m['minutes']} min") + f": {m['title']}"
-                + (" · cancel requested" if m.get("cancel") else "")
+                + merge_hold(m) + (" · cancel requested" if m.get("cancel") else "")
                 + (f"\n      so far: {_progress_line(m['progress'])}" if m.get("progress") else "")
                 for m in st["running"]]
     if st["queued"]:
         out.append("queued:")
-        out += [f"  {m['id']} lane {m['lane']}: {m['title']}\n      waiting: {m['waiting']}"
+        out += [f"  {m['id']} lane {m['lane']}: {m['title']}{merge_hold(m)}\n      waiting: {m['waiting']}"
                 + (f"\n      last run: {Desk.display_text(m['last_run'])}" if m.get("last_run") else "")
                 for m in st["queued"]]
     if st.get("merging"):
         out.append("merging (each merges by itself if its check passes on the base as it is now, or in its turn; "
                    + ("hansa tells this session when each ends):" if st.get("heard") else "hansa wait <id>):"))
-        out += [f"  {m['id']} {m['lane']}: {m['title']}\n      {m['where']}" for m in st["merging"]]
+        out += [f"  {m['id']} {m['lane']}: {m['title']}{merge_hold(m)}\n      {m['where']}" for m in st["merging"]]
     if st["review"]:
         out.append("waiting for review (hansa show <id>):")
         out += [f"  {m['id']} {m['lane']}: {m['title']} [{m['stat'] or 'no changes'}"
@@ -1597,19 +1613,20 @@ def status_text(st: dict) -> str:
                 + (f"; holds the key of {', '.join(m['leaked'])}: cannot be merged" if m.get("leaked") else "")
                 + (f"; holds conflict markers in {', '.join(map(Desk.display_text, m['markers']))}: cannot be merged"
                    if m.get("markers") else "")
-                + "]" for m in st["review"]]
+                + "]" + merge_hold(m) for m in st["review"]]
     if st.get("blocked"):  # run.block: the principal's; nothing of the run
         out.append("blocked, waiting for the principal (its provider's safety check stopped it):")
         out += [f"  {m['id']}" + (f", the verification of {m['parent']}," if m.get("parent") else "")
                 + f" {m['title']} · since " + (time.strftime("%Y-%m-%d %H:%M", time.localtime(m["since"]))
                                                if m.get("since") else "?")
-                + (f" · to-do #{m['todo']}" if m.get("todo") else " · to-do not opened yet") for m in st["blocked"]]
+                + (f" · to-do #{m['todo']}" if m.get("todo") else " · to-do not opened yet")
+                + merge_hold(m) for m in st["blocked"]]
     if st["failed"]:
         out.append("ended, waiting for you (latest):" if any(m.get("state") == "blocked" for m in st["failed"])
                    else "failed (latest):")
         out += [f"  {m['id']} {m['lane']}: "
                 + (m["error"] if m.get("state") == "blocked" else Desk.display_text(m.get("error") or ""))
-                + (f"; next: {m['next']}" if m.get("next") else "")
+                + merge_hold(m) + (f"; next: {m['next']}" if m.get("next") else "")
                 for m in st["failed"]]
         more = st.get("failed_count", 0) - len(st["failed"])
         if more > 0:
@@ -1656,6 +1673,7 @@ def status_text(st: dict) -> str:
     if st["asks"]:
         out.append("open to-dos for the principal (hansa ask reads them whole):")
         out += [f"  #{a['id']}{' (work waits on it)' if a.get('holds') else ''}: {' '.join(a['text'].splitlines())[:100]}"
+                + (f" · holds the merge of {a['held_task']}" if a.get("held_task") else "")
                 + (f" · {a['note']}" if a.get("note") else "") for a in st["asks"]]
     t = st["last_24h"]
     unpriced = t.get("worker_unpriced_tokens", 0)
@@ -1986,6 +2004,10 @@ def blocked_show_text(desk: Desk, m: dict, page_messages=None, *, next_step=None
         out.append(f"replaced by: {m['replaced_by']}")
     if m.get("closed"):
         out.append(m["closed"])
+    if m.get("kind") != "verify":
+        reason, _ = desk.merge_hold(tid)
+        if reason:
+            out.append(reason)
     nxt = blocked_next(desk, m)
     if nxt:
         out.append("next: " + nxt)
@@ -2106,6 +2128,9 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     if cancelling:
         meaning = "cancel requested; hansa serve will end it as cancelled within seconds"
     out = [head, f"title: {m['title']}", *task_text_lines(desk, m, full), f"meaning: {meaning}"]
+    hold = desk.merge_hold(m.get("parent", "") if verifying else tid)
+    if hold[0]:
+        out.append(hold[0])
     options = []
     if m.get("goal"):
         goal = goals.records(desk)[0].get(m["goal"], {})
@@ -2383,7 +2408,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
         out.append(f"usage {model}" + (f" ({len(runs)} runs, every try)" if len(runs) > 1 else "")
                    + f": in {u.get('in') or 0:,} · out {u.get('out') or 0:,} · cache read {u.get('cache_read') or 0:,}"
                    f" · cache write {u.get('cache_write') or 0:,}")
-    step = task_next_step(desk, m, heard=heard, v=v, verified_task=verified_task)
+    step = task_next_step(desk, m, heard=heard, v=v, verified_task=verified_task, hold=hold)
     if step is not None:
         out.append("next: " + step)
     if next_step is not None:
@@ -2393,7 +2418,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     return "\n".join(out)
 
 
-def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) -> str | None:
+def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None, hold=None) -> str | None:
     """The task's next step for show and posts. Reuse the verification records when show has already read them."""
     from .run import blocked_held, blocked_next, verification_due, worker_adapter
     if m.get("blocked"):
@@ -2405,6 +2430,9 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None) ->
     verifying = m.get("kind") == "verify"
     if verifying and m.get("closed"):
         return None
+    reason, step = hold if hold is not None else desk.merge_hold(m.get("parent") if verifying else tid)
+    if reason:
+        return step or reason
     at_ceiling = state == "failed" and str(m.get("error", "")).startswith("stopped at the ceiling")
     if at_ceiling:
         adapter = m.get("adapter_run")

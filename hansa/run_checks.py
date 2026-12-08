@@ -935,11 +935,18 @@ def landing_problem(desk: Desk, m: dict, repo, base: str, onto: str, commit: str
     return None
 
 
+def merge_hold_problem(desk: Desk, tid: str) -> str:
+    reason, step = desk.merge_hold(tid)
+    return f"{reason}. Record the principal's answer with {step}" if step else reason
+
+
 def merge_landing_problem(desk: Desk, m: dict, repo, name: str, onto: str, commit: str, *, message: str = "",
                           lane=None) -> str:
     """Each task's own landing checks, against only what its merge adds; "" when it may land. A merge not made
     yet gives its message and lane, so that message and the lane's identity are scanned for forbidden words too;
     a merge already made (commit is the merge commit) gives neither: the range up to it holds them."""
+    if held := merge_hold_problem(desk, m["id"]):
+        return held
     found = landing_problem(desk, m, repo, name, onto, commit, checks=LANDING_CHECKS, message=message, lane=lane)
     if not found:
         return ""

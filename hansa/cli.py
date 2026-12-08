@@ -37,7 +37,7 @@ from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO
                   MARKERS_ON_PURPOSE, beat, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, merge_needs_check, merge_target,
                   not_looking, own_merge_check, proc_start, provider_env, pulse,
                   quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_text, write_try,
-                  merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, landing_problem,
+                  merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, landing_problem, merge_hold_problem,
                   is_local, mac_loopback_listeners, worktree_git_settings)
 from .states import IN_PROGRESS, REPLACEABLE, UNFINISHED, awaiting_review, task_uses_lane
 
@@ -1049,6 +1049,17 @@ def cmd_git(a):
 
 def cmd_merge(a):
     desk = Desk.find(a.desk)
+    refusals = []
+    for tid in a.ids:
+        try:
+            _merge_one(desk, argparse.Namespace(**vars(a), id=tid))
+        except SystemExit as e:
+            refusals.append(str(e))
+    if refusals:
+        raise SystemExit("\n".join(refusals))
+
+
+def _merge_one(desk: Desk, a):
     # Nothing changes the task, its verification, the keys or another merge until this one is done.
     # hansa's git runs none of the repository's hooks (checkout_git_settings); a program its config names that git
     # still runs here (a merge or filter driver) and that would change the desk stops at once (HANSA_MERGING)
@@ -1244,6 +1255,8 @@ def _mergeable(desk: Desk, a):
     """Everything that must hold before a merge; says why not and exits when something does not."""
     m = desk.meta(a.id)
     _refuse_replaced(desk, m)
+    if m.get("kind") != "verify" and (problem := merge_hold_problem(desk, a.id)):
+        raise SystemExit(f"hansa: {problem}; nothing was merged")
     _refuse_blocked(desk, m, "merge")
     if m.get("kind") == "verify":
         raise SystemExit(f"hansa: {a.id} is a verification of {m.get('parent')}; it is never merged. "
@@ -1946,13 +1959,19 @@ def cmd_ask(a):
         print(f"to-do #{a.close} is closed; the principal's page shows it as closed by the coordinator, with the outcome")
         return
     n = Desk.find(a.desk).add_ask(" ".join(a.text), by=acting_role("cli"),
-                                  session=notify.session_here(), why=a.why, holds=a.holds, goal=a.goal or "")
-    print(f"to-do #{n} is on the principal's list; they answer in the conversation")
+                                  session=notify.session_here(), why=a.why, holds=a.holds, goal=a.goal or "",
+                                  holds_task=a.task or "")
+    print(f"to-do #{n} is on the principal's list; they answer in the conversation"
+          + (f". It holds the merge of {a.task} until closed" if a.task else ""))
 
 
 def _ask_arguments(ap, a) -> None:
     """Refuse a hansa ask that mixes reading with recording or closing, or records an empty to-do."""
     reading = a.closed or a.page is not None
+    if a.task is not None and not a.holds:
+        ap.error("ask --task goes with --holds; nothing was recorded")
+    if a.task is not None and (not a.task or a.close is not None):
+        ap.error("ask --holds --task needs a task id and a new to-do")
     if a.page is not None and not a.closed:
         ap.error("ask --page goes with --closed: hansa ask --closed --page N")
     if reading and (a.text or a.close is not None or a.why or a.holds or a.goal):
@@ -4584,8 +4603,8 @@ def main(argv=None):
     p.add_argument("--worktree", action="store_true", help="the lane's worktree instead of its repository")
     p.add_argument("lane")
     p.add_argument("args", nargs=argparse.REMAINDER, metavar="git-args")
-    p = add("merge", cmd_merge, "merge a finished task into the lane's base branch")
-    p.add_argument("id")
+    p = add("merge", cmd_merge, "merge finished tasks into their lanes' base branches")
+    p.add_argument("ids", nargs="+", metavar="id")
     p.add_argument("--despite-check", action="store_true", help="merge now with no merge check, despite a failed check "
                    "or a 'does not hold' verdict (recorded); never past release files or a key")
     p.add_argument("--recheck", action="store_true", help="run the merge check (the lane's merge_check when set) "
@@ -4810,7 +4829,7 @@ def main(argv=None):
     p.epilog = see_more("intent-records")
     p = add("ask", cmd_ask, "the principal's to-dos: list them (alone), record one, or close it with its outcome (--close)")
     p.description = ('Record what only the principal can do: hansa ask "<what>" [--why "<why only the principal '
-                     'can do it>"] [--holds]. Without --holds, work goes on. hansa ask alone lists the open to-dos '
+                     'can do it>"] [--holds [--task T]]. Without --holds, work goes on. hansa ask alone lists the open to-dos '
                      'in full; hansa ask --closed lists the closed ones with their outcomes, newest first, twenty at '
                      'a time (--page N for more). The page is read-only; the principal '
                      'answers in the conversation, and the coordinator closes the to-do: hansa ask --close N '
@@ -4820,6 +4839,7 @@ def main(argv=None):
     p.add_argument("--why", default="", help="why only the principal can do it")
     p.add_argument("--goal", type=_record_reference, metavar="G", help="tie a new to-do to an open goal (not with --close)")
     p.add_argument("--holds", action="store_true", help="work waits on this to-do (otherwise work goes on)")
+    p.add_argument("--task", metavar="T", help="with --holds, prevent T or its latest retry from merging until closed")
     p.add_argument("--close", type=int, metavar="N", help="close open to-do #N of this desk with its outcome")
     p.add_argument("--closed", action="store_true", help="list the closed to-dos with their outcomes, newest first, "
                    "twenty at a time")
@@ -5185,6 +5205,8 @@ def main(argv=None):
         a.note += extra
     elif extra and getattr(a, "cmd", "") == "diff" and not any(x.startswith("-") for x in extra):
         a.paths += extra  # hansa diff ID --stat PATH as well as hansa diff ID PATH --stat
+    elif extra and a.cmd == "merge" and not any(x.startswith("-") for x in extra):
+        a.ids += extra  # allow the flags between task ids too
     elif extra:
         ap.error(f"unrecognized arguments: {' '.join(extra)}")
     a.rest = rest

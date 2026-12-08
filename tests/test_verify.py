@@ -33,6 +33,22 @@ from tests.desk_case import DeskCase, probe_minutes  # noqa: E402
 
 
 class VerifyTest(DeskCase):
+    def test_linked_todo_replaces_merge_in_show_status_and_posts(self):
+        tid, vid, _ = self.verdict_message("holds")
+        self.hansa("ask", "Show the sample\nSecond line", "--holds", "--task", tid)
+        step = 'hansa ask --close 1 "<outcome>"'
+        show = self.hansa("show", tid)
+        self.assertIn('#1 "Show the sample"', show)
+        self.assertEqual(show.splitlines()[-1], "next: " + step)
+        status = self.hansa("status").splitlines()
+        self.assertTrue(any(tid in line and "merge held by #1" in line for line in status))
+        for task, event in ((tid, "task_finished"), (vid, "task_finished"), (tid, "merge_check_ended")):
+            with self.subTest(task=task, event=event):
+                [post] = notify.items_for(self.desk, [{"event": event, "task": task, "state": "done"}], {})
+                self.assertIn("next: " + step, post["line"])
+                self.assertIn("#1", post["line"])
+                self.assertNotIn("hansa merge", post["line"].partition(" · next: ")[2])
+
     def test_replaced_task_commands_name_the_follow_up_without_changes(self):
         tid = self.desk.new_task("First", lane="a")
         self.desk.update(tid, state="done")

@@ -2291,9 +2291,14 @@ for the cases, timing, recovery notices and rules for reposting.
 ### The principal's to-dos
 
 The coordinator records what only the principal can do with
-`hansa ask "<what>" [--why "<why only the principal can do it>"] [--holds]`.
-`--holds` says work waits on this item; without it, work goes on. It records that
-fact for the principal; it does not pause dispatch. The new-item alert is unchanged.
+`hansa ask "<what>" [--why "<why only the principal can do it>"] [--holds [--task T]]`.
+On its own, `--holds` records that work waits on the to-do. With `--task T`,
+it also prevents T from merging until the coordinator closes the to-do. Use this
+when the principal needs to see a change before it lands. No flag overrides the
+hold, even if a merge is queued or its check is running. The hold follows T's
+latest retry, including a fresh retry, and returns to a restored parent.
+Several to-dos can hold the same task. Close each one before requesting its
+merge again. Dispatch continues in every case.
 The principal answers in the conversation. The coordinator closes the item with
 `hansa ask --close N "<outcome>"`; an outcome is required. Workers and verifications
 cannot close to-dos. Releases still take the principal's yes or no on the page.
@@ -2305,8 +2310,9 @@ goal, its whole text and why only the principal can do it.
 `hansa ask --closed` lists the closed ones with their outcomes, newest closed
 first, twenty at a time; `--page N` shows the next twenty. `hansa status` keeps
 one line for each open to-do, cut at 100 characters, marked
-`(work waits on it)` when it was recorded with `--holds`, and names `hansa ask`
-as the way to read them whole.
+`(work waits on it)` when it was recorded with `--holds`. A linked to-do also
+names the task whose merge it holds. The task's row names the to-do number.
+`hansa ask` shows each item in full, including the task it holds or held.
 Requests answered on the page in an older version stay closed with their answers;
 those answers are not posted to the coordinator.
 

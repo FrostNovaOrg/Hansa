@@ -183,7 +183,10 @@ def _next_step(desk: Desk, tid: str) -> str:
     from .views import next_step
     try:
         m = desk.meta(tid)
-        nxt = next_step(desk, m, heard=True) or ""
+        hold = desk.merge_hold(m.get("parent") if m.get("kind") == "verify" else tid)
+        nxt = next_step(desk, m, heard=True, hold=hold) or ""
+        if hold[1] and nxt == hold[1]:
+            return f"{nxt} ({hold[0]})"
         if nxt and m.get("kind") == "verify" and m["state"] == "done":
             return nxt
     except (SystemExit, OSError, ValueError, KeyError):
