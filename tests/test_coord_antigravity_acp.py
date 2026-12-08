@@ -257,6 +257,32 @@ class AntigravityResumeTest(DeskCase):
         asyncio.run(drv._handle_session_update(SID_OLD, _chunk("agent_message_chunk", "live")))
         self.assertEqual([e["type"] for e in events], ["text_chunk"])
 
+    def test_new_session_skips_only_settings_confirmed_by_the_latest_response(self) -> None:
+        import asyncio
+
+        async def run():
+            drv = self._driver([])
+            drv._conn = conn = mock.AsyncMock()
+            config = [{"id": "mode", "currentValue": "default"}, {"id": "model", "currentValue": "m1"},
+                      {"id": "effort", "category": "thought_level", "currentValue": "low"}]
+            conn.new_session.return_value = {"sessionId": SID_NEW, "configOptions": config}
+            await drv.new_session(model="m1", thought_level="low")
+            conn.set_config_option.assert_not_awaited()
+
+            # A model change can reset effort. An empty response can't confirm the old value.
+            conn.set_config_option.return_value = {"configOptions": []}
+            await drv.new_session(model="m2", thought_level="low")
+            sets = [c.kwargs["config_id"] for c in conn.set_config_option.await_args_list]
+            self.assertEqual(sets, ["model", "effort"])
+
+            # A previous session advertising default mode can't vouch for a new one.
+            conn.set_config_option.reset_mock()
+            conn.new_session.return_value = {"sessionId": SID_OLD}
+            await drv.new_session()
+            self.assertEqual(conn.set_config_option.await_args.kwargs["config_id"], "mode")
+
+        asyncio.run(run())
+
     def test_driver_resume_applies_explicit_model_and_falls_back_from_unsupported_load(self) -> None:
         import asyncio
 

@@ -740,6 +740,38 @@ class AutoApproveDeterministicTest(DeskCase):
 
         asyncio.run(run())
 
+    def test_timeout_reports_lock_fast_or_full_in_denial_status_and_audit(self) -> None:
+        class Reviewer:
+            async def evaluate(self, stage, evidence_json, extra_policy=""):
+                if stage == "fast" and stall_at == "full":
+                    return '{"decision":"ask","risk":"medium","authorization":"low","reason":"check"}', "m", 0.0
+                await asyncio.Future()
+
+        async def run():
+            svc = self._svc(Reviewer(), two_stage=True, timeout_ms=100)
+            if stall_at == "lock_wait":
+                await svc._eval_lock.acquire()
+            try:
+                for n in range(2):
+                    reply = await self._ask(svc, "run_command", {"CommandLine": "make docs"}, call_id=str(n))
+                    self.assertEqual(reply["decision"], "deny")
+                    for detail in ("Review timed out", "100 ms", stall_at):
+                        self.assertIn(detail, reply["reason"])
+            finally:
+                if stall_at == "lock_wait":
+                    svc._eval_lock.release()
+            record = json.loads(svc.audit_path.read_text().splitlines()[-1])
+            self.assertEqual((record["source"], record["stage"], record["timeout_ms"]), ("timeout", stall_at, 100))
+            status = svc.status_dict({"s-p"})
+            self.assertEqual((status["timeout_ms"], status["last_timeout_stage"], status["deadline_timeouts"]),
+                             (100, stall_at, 2))
+            self.assertGreater(status["cooldown_remaining_sec"], 0)
+            self.assertEqual(svc.status_dict({"another"})["cooldown_remaining_sec"], 0)
+
+        for stall_at in ("lock_wait", "fast", "full"):
+            with self.subTest(stage=stall_at):
+                asyncio.run(run())
+
     def test_internal_error_is_caught_and_denied(self) -> None:
         from unittest import mock
 
@@ -4365,10 +4397,13 @@ class _FakeClassifierDriver:
     def __init__(self, *, command, cwd, env, role, client_name, on_permission):
         self.env = dict(env)
         self.role = role
+        self.on_permission = on_permission
         self.is_running = False
         self.session_id = ""
         self.context_used = 0
         self.closed = 0
+        self.sessions = []
+        self.closed_sessions = []
         self.fail_close = False
         self.gate: asyncio.Event | None = None
         self.prompting = asyncio.Event()
@@ -4378,9 +4413,11 @@ class _FakeClassifierDriver:
         self.is_running = True
 
     async def new_session(self, **kw):
-        self.session_id = f"cls-{len(_FakeClassifierDriver.made)}"
+        self.sessions.append(kw)
+        self.session_id = f"{self.role}-{len(self.sessions)}"
 
     async def close_session(self, **kw):
+        self.closed_sessions.append(self.session_id)
         self.session_id = ""
 
     async def prompt(self, text, **kw):
@@ -4399,11 +4436,120 @@ class _FakeClassifierDriver:
 class ClassifierBackendResetTest(DeskCase):
     """g4 Part 2: /login and /reconnect replace the classifier's warm agy acp processes with fresh ones."""
 
-    def _backend(self, env):
+    def _backend(self, env, **kwargs):
         from hansa.auto_approve import backends
 
         _FakeClassifierDriver.made = []
-        return backends, backends.AgyACPClassifierBackend(agy_bin="agy", cwd=self.tmp, env=env)
+        return backends, backends.AgyACPClassifierBackend(agy_bin="agy", cwd=self.tmp, env=env, **kwargs)
+
+    def test_host_warms_after_account_reset_and_honors_policy_opt_out(self) -> None:
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+        from hansa.auto_approve import backends
+
+        host = AntigravityCoordinatorHost(self.desk)
+        async def run():
+            for policy, expected in (({}, "ready"), ({"warm_up": False}, "cold")):
+                host.policy["auto_approve"] = policy
+                host.env = {"HOME": "/old/account"}
+                host.classifier_backend = backend = host._build_classifier_backend()
+                try:
+                    host.env = {"HOME": "/new/account"}
+                    groups = await host._reset_helper_process_groups()
+                    self.assertEqual(groups["classifier"], "reloaded")
+                    await asyncio.wait_for(asyncio.gather(*backend._warm_tasks.values()), 5)
+                    self.assertEqual(backend.warm_status(), {"fast": expected, "full": expected})
+                    for drv in backend._drivers.values():
+                        self.assertEqual(drv.env["HOME"], "/new/account")
+                        self.assertEqual(drv.session_id, "")
+                finally:
+                    await backend.close()
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", _FakeClassifierDriver):
+            asyncio.run(run())
+
+    def test_prewarm_and_concurrent_review_share_one_process_and_open_fresh_sessions(self) -> None:
+        backends, backend = self._backend({}, warm_up=True)
+
+        async def run():
+            started, release, reviewing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            class GatedDriver(_FakeClassifierDriver):
+                async def start(self):
+                    if self.role == "classifier:fast":
+                        started.set()
+                        await release.wait()
+                    await super().start()
+
+            async def review():
+                reviewing.set()
+                return await backend.evaluate("fast", "{}")
+
+            with unittest.mock.patch.object(backends, "ACPProcessDriver", GatedDriver):
+                try:
+                    backend.schedule_warm_up()
+                    backend.schedule_warm_up()
+                    await asyncio.wait_for(started.wait(), 5)
+                    await asyncio.wait_for(backend._warm_tasks["full"], 5)
+                    self.assertEqual(backend.warm_status(), {"fast": "warming", "full": "ready"})
+                    task = asyncio.create_task(review())
+                    await asyncio.wait_for(reviewing.wait(), 5)
+                    self.assertFalse(task.done())
+                    self.assertEqual(len(GatedDriver.made), 2)
+                    for drv in GatedDriver.made:
+                        self.assertEqual((drv.session_id, drv.sessions), ("", []))
+                        self.assertEqual(drv.env["HANSA_CLASSIFIER_BYPASS"], "1")
+                        self.assertEqual(drv.env["PROJECT_MEMORY_MODE"], "off")
+                        self.assertIsNone(await drv.on_permission(object()))
+                    release.set()
+                    await asyncio.wait_for(task, 5)
+                    fast = backend._drivers["fast"]
+                    self.assertEqual(fast.closed_sessions, [])
+                    first_session = fast.session_id
+                    await backend.evaluate("fast", "{}")
+                    self.assertEqual(fast.closed_sessions, [first_session])
+                    self.assertNotEqual(fast.session_id, first_session)
+                    self.assertEqual([s["mcp_servers"] for s in fast.sessions], [[], []])
+                    self.assertEqual(backend._drivers["full"].sessions, [])
+                    self.assertEqual(len(GatedDriver.made), 2)
+                finally:
+                    release.set()
+                    await backend.close()
+
+        asyncio.run(run())
+
+    def test_timeout_eviction_schedules_one_rate_limited_replacement(self) -> None:
+        backends, backend = self._backend({}, warm_up=True)
+
+        async def run():
+            try:
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                backend.schedule_warm_up()
+                await asyncio.wait_for(asyncio.gather(*backend._warm_tasks.values()), 5)
+                old, full = backend._drivers["fast"], backend._drivers["full"]
+                old.gate = asyncio.Event()
+                review = asyncio.create_task(backend.evaluate("fast", "{}"))
+                await asyncio.wait_for(old.prompting.wait(), 5)
+                review.cancel()  # the service deadline cancels the active review
+                with self.assertRaises(asyncio.CancelledError):
+                    await review
+                self.assertEqual(old.closed, 1)
+                self.assertEqual(backend.warm_status(), {"fast": "warming", "full": "ready"})
+                backend.schedule_warm_up()
+                await asyncio.wait_for(backend._warm_tasks["fast"], 8)
+                self.assertEqual(len(_FakeClassifierDriver.made), 3)
+                self.assertGreaterEqual(loop.time() - started, 1.99)
+                self.assertIs(backend._drivers["full"], full)
+                self.assertEqual(backend._drivers["fast"].session_id, "")
+                self.assertEqual(backend.warm_status(), {"fast": "ready", "full": "ready"})
+            finally:
+                await backend.close()
+            self.assertTrue(all(d.closed == 1 for d in _FakeClassifierDriver.made))
+            backend.schedule_warm_up()
+            self.assertEqual(backend.warm_status(), {"fast": "cold", "full": "cold"})
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", _FakeClassifierDriver):
+            asyncio.run(run())
 
     def test_reset_closes_both_stages_and_the_next_review_spawns_with_the_new_env(self) -> None:
         backends, b = self._backend({"HOME": "/old/home", "PATH": "/bin"})

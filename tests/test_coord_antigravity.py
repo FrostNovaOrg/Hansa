@@ -56,6 +56,13 @@ class CoordAntigravityTest(DeskCase):
         hooks = json.loads(Path(info["hooks_path"]).read_text(encoding="utf-8"))
         self.assertIn("hansa-auto-approve", hooks)
         self.assertIn("hansa-project-memory", hooks)
+        from hansa.acp_host.hook_shim import RPC_TIMEOUT_SEC
+        from hansa.auto_approve.service import DEFAULT_TIMEOUT_MS
+
+        service_ms = coord_antigravity.load_policy(self.desk)["auto_approve"]["timeout_ms"]
+        hook_sec = hooks["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["timeout"]
+        self.assertEqual(service_ms, DEFAULT_TIMEOUT_MS)
+        self.assertEqual((service_ms / 1000, RPC_TIMEOUT_SEC, hook_sec), (45, 55, 65))
         pre_cmd = hooks["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
         self.assertIn("/tmp/fake-rpc.sock", pre_cmd)
         # Fallback expansion must never override an existing HANSA_HOOK_RPC_SOCKET in the env (P0-4)
@@ -88,7 +95,7 @@ class CoordAntigravityTest(DeskCase):
         self.assertIn("${HANSA_HOOK_RPC_SOCKET:-'/tmp/fake rpc.sock'}", post["command"])
         pre = aa["PreToolUse"][0]["hooks"][0]
         self.assertTrue(pre["command"].endswith(" pre-tool-use"))
-        self.assertGreaterEqual(pre["timeout"], 15)
+        self.assertEqual(pre["timeout"], 65)
         # project-memory's own PostToolUse is untouched
         mem_post = hooks["hansa-project-memory"]["PostToolUse"]
         self.assertEqual(len(mem_post), 1)
@@ -346,6 +353,11 @@ class CoordAntigravityTest(DeskCase):
         self.assertIs(pol["use_provider_home"], False)
         self.assertEqual(pol["auto_approve"]["backend"], "agy_acp")
         self.assertTrue(pol["auto_approve"]["two_stage"])
+        self.assertIs(pol["auto_approve"]["warm_up"], True)
+        for value in (False, True):
+            self.assertEqual(coord_antigravity.validate_policy({"auto_approve": {"warm_up": value}}), [])
+        for value in (0, 1, None, "false"):
+            self.assertIn("warm_up", coord_antigravity.validate_policy({"auto_approve": {"warm_up": value}})[0])
         self.assertEqual(coord_antigravity.validate_policy(pol), [])
         pol["auto_approve"]["backend"] = "invalid"
         self.assertTrue(coord_antigravity.validate_policy(pol))

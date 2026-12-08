@@ -620,8 +620,7 @@ class ACPProcessDriver:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
-    async def start(self) -> dict[str, Any]:
-        """Spawn the `agy acp` subprocess and perform ACP `initialize` handshake."""
+    async def _spawn_process(self) -> None:
         self._proc = await asyncio.create_subprocess_exec(
             *self.command,
             stdin=asyncio.subprocess.PIPE,
@@ -640,8 +639,15 @@ class ACPProcessDriver:
                 self._proc_pgid = pgid
         except OSError:
             pass
-        assert self._proc.stdin is not None and self._proc.stdout is not None and self._proc.stderr is not None
+
+    async def start(self) -> dict[str, Any]:
+        """Spawn the `agy acp` subprocess and perform ACP `initialize` handshake."""
+        # Cancellation during pipe setup must leave close() the process handle and its group.
+        spawn = asyncio.create_task(self._spawn_process())
         try:
+            await asyncio.shield(spawn)
+            assert self._proc is not None
+            assert self._proc.stdin is not None and self._proc.stdout is not None and self._proc.stderr is not None
             self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
             client = _HansaACPClient(self)
             self._conn = connect_to_agent(client, self._proc.stdin, self._proc.stdout)
@@ -655,6 +661,7 @@ class ACPProcessDriver:
             )
             self.initialized = True
         except BaseException:
+            await asyncio.gather(spawn, return_exceptions=True)
             # never initialized (failed, cancelled or past a deadline): no session to close politely, and the
             # process may ignore SIGTERM, so it is ended quickly instead of after the default 5s grace
             await self.close(terminate_timeout=0.3, skip_close_session=True)
@@ -708,8 +715,8 @@ class ACPProcessDriver:
         self.context_used = 0
         self.context_size = DEFAULT_CONTEXT_SIZE  # a new session: never the previous one's capacity
         self._adopt_session(str(dumped.get("sessionId") or ""))
-        self._ingest_config_options(dumped.get("configOptions") or [])
-        await self._apply_session_config(lock_mode=lock_mode, model=model, thought_level=thought_level)
+        await self._apply_session_config(dumped.get("configOptions") or [],
+                                         lock_mode=lock_mode, model=model, thought_level=thought_level)
         return dumped
 
     @staticmethod
@@ -752,14 +759,20 @@ class ACPProcessDriver:
             else None
         )
 
-    async def _apply_session_config(self, *, lock_mode: str, model: str, thought_level: str) -> None:
-        # Always lock execution mode to `default` unless explicitly overridden.
-        if lock_mode:
-            await self.set_config_if_supported("mode", lock_mode)
-        if model:
-            await self.set_config_if_supported("model", model)
-        if thought_level:
-            await self.set_config_if_supported("thought_level", thought_level)
+    async def _apply_session_config(
+        self, advertised: list[dict[str, Any]], *, lock_mode: str, model: str, thought_level: str,
+    ) -> None:
+        self._ingest_config_options(advertised)
+        for key, value in (("mode", lock_mode), ("model", model), ("thought_level", thought_level)):
+            if not value:
+                continue
+            option = next((o for o in advertised if key in (o.get("id"), o.get("category"))), {})
+            if option.get("currentValue") == value:
+                continue
+            before = self.config_options
+            await self.set_config_if_supported(key, value)
+            # A model switch can change effort too. Only skip based on the latest RPC's advertised values.
+            advertised = self.config_options if self.config_options is not before else []
 
     async def list_sessions(
         self, cwd: Path | str | None = None, *, archived: str = "exclude", timeout: float = 15.0
@@ -891,8 +904,8 @@ class ACPProcessDriver:
         self._max_tool_calls_turn = None
         self._cancelled_for_max_turns = False
         self._adopt_session(sid)
-        self._ingest_config_options(dumped.get("configOptions") or [])
-        await self._apply_session_config(lock_mode=lock_mode, model=model, thought_level=thought_level)
+        await self._apply_session_config(dumped.get("configOptions") or [],
+                                         lock_mode=lock_mode, model=model, thought_level=thought_level)
         return {
             "session_id": sid,
             "configOptions": dumped.get("configOptions") or [],

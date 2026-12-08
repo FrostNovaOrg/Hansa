@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal
 
 ReviewStage = Literal["fast", "full"]
+ReviewPhase = Literal["lock_wait", "fast", "full"]
 DecisionKind = Literal["allow", "deny", "ask"]
 RiskLevel = Literal["low", "medium", "high", "critical"]
 AuthLevel = Literal["high", "medium", "low", "unknown"]
@@ -81,7 +82,7 @@ class ReviewVerdict:
     authorization: AuthLevel
     reason: str
     source: ReviewSource = "model"
-    stage_reached: ReviewStage = "fast"
+    stage_reached: ReviewPhase = "fast"
     model: str = ""
     cost_usd: float = 0.0
 

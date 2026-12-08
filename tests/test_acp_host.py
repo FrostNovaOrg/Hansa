@@ -567,11 +567,11 @@ class ACPHostCoreTest(DeskCase):
                 b'{"decision": "auto_approve", "reason": "ok"}\n', None, None)
             self.assertEqual(hook_shim.handle_pre_tool_use(payload, env=env),
                              {"decision": "auto_approve", "reason": "ok"})
-        # Shim socket timeout stays strictly above the service's 15s default total deadline
-        self.assertGreater(hook_shim.RPC_TIMEOUT_SEC, 15.0)
-        self.assertTrue(all(t > 15.0 for t in FakeSock.timeouts))
+        # The shim's default socket budget outlasts the service's total deadline.
+        self.assertGreater(hook_shim.RPC_TIMEOUT_SEC, 45.0)
+        self.assertTrue(all(t > 45.0 for t in FakeSock.timeouts))
         self.assertEqual(hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": "3"}), hook_shim.RPC_TIMEOUT_SEC)
-        self.assertEqual(hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": "40"}), 40.0)
+        self.assertEqual(hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": "70"}), 70.0)
 
     def test_hook_rpc_roundtrip(self) -> None:
         skip_unless_unix_sockets(self)
@@ -1585,6 +1585,33 @@ for line in sys.stdin:
             host.driver.cancel.assert_awaited_once()
             self.assertEqual(host._pending_permissions_count, 0)
             self.assertEqual(host.auto_approve.lockdown_sessions(), ["coord-1"])
+
+        asyncio.run(run())
+
+    def test_autoreview_displays_review_deadline_cooldown_and_warm_stages(self) -> None:
+        from hansa.acp_host.tui import _handle_slash_command
+
+        class Reviewer:
+            def warm_status(self):
+                return {"fast": "ready", "full": "warming"}
+
+            async def evaluate(self, stage, evidence_json, extra_policy=""):
+                await asyncio.Future()
+
+        async def run():
+            host, _ = self._autonomous_host(Reviewer(), timeout_ms=100)
+            lines = []
+            await _handle_slash_command(host, "/autoreview", lines.append)
+            self.assertNotIn("Cooldown", "\n".join(lines))
+            for n in range(2):
+                self.assertFalse(await host._handle_permission(self._perm("make docs", f"slow-{n}")))
+            lines.clear()
+            await _handle_slash_command(host, "/autoreview status", lines.append)
+            status = "\n".join(lines)
+            for detail in ("Timeouts: 2", "Internal errors: 0", "Budget: 100 ms", "Last timeout stage: full",
+                           "Cooldown:", "remaining", "Warm: fast ready, full warming", "Daily HTTP budget"):
+                self.assertIn(detail, status)
+            await self._drain_bg(host)
 
         asyncio.run(run())
 
@@ -3386,6 +3413,40 @@ class ACPHostHardeningTest(DeskCase):
         while not gone(child) and _time.monotonic() < end:
             _time.sleep(0.05)
         self.assertTrue(gone(child), "the agent's child survived driver.close()")
+
+    def test_driver_cancelled_during_spawn_reaps_the_child(self) -> None:
+        from unittest import mock
+
+        async def run():
+            spawn = asyncio.create_subprocess_exec
+            launched = asyncio.get_running_loop().create_future()
+            release = asyncio.Event()
+
+            async def gated_spawn(*args, **kwargs):
+                proc = await spawn(*args, **kwargs)
+                launched.set_result(proc)
+                await release.wait()  # child exists but create_subprocess_exec hasn't returned it yet
+                return proc
+
+            drv = session_driver.ACPProcessDriver(
+                command=[sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=self.tmp,
+            )
+            with mock.patch.object(asyncio, "create_subprocess_exec", gated_spawn):
+                start = asyncio.create_task(drv.start())
+                proc = await asyncio.wait_for(launched, 5)
+                try:
+                    start.cancel()
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(start, 10)
+                    self.assertIsNotNone(proc.returncode)
+                    self.assertIsNone(drv._proc_pgid)
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+
+        asyncio.run(run())
 
     def test_rt10_driver_starts_its_own_process_group_and_closes_a_gone_process(self) -> None:
         from unittest import mock
