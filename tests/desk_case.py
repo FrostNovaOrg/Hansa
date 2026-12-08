@@ -4205,8 +4205,10 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             else:
                 self.desk.new_task("Work " + state, goal="g1", lane="a", state=state)
         old = goals.decide(self.desk, "Use <b>CSV</b>", "Original reader", gid="g1", by="assumption")
+        middle = goals.decide(self.desk, "Use plain text", "Keep the files readable", gid="g1", replaces=old)
+        scope = goals.decide(self.desk, "Export orders only", "Original scope", gid="g1")
         goals.decide(self.desk, "Use <i>JSON</i>", "Include nested totals", gid="g1", by="principal",
-                     task=released, replaces=old)
+                     task=released, replaces=(middle, scope))
         self.hansa("ask", "Confirm <em>currency</em>", "--goal", "g1")
         settings = self.desk.settings()
         settings["prices"]["goal-model"] = {"in": 10, "out": 20}
@@ -5444,14 +5446,23 @@ else if (["goals", "goals-cost", "goals-releases"].includes(ask)) (async () => {
     "goalReplaces", "goalReplacedBy", "goalChains", "goalRounds", "goalCheck", "goalVerification", "goalMerge", "goalMissing", "estimatedCost", "totalTokens",
     "unpricedTokens", "goalTodos", "goalVerificationOf", "releases", "lane", "task"])
     check(detail.textContent.includes(run("T." + label)), "label missing: " + label);
-  const current = g.decisions.find(d => !d.replaced_by), old = g.decisions.find(d => d.replaced_by);
+  const current = g.decisions.find(d => !d.replaced_by), retired = g.decisions.filter(d => d.replaced_by);
   const fold = descendants(detail, "details")[0];
-  check(fold && !fold.open && fold.textContent.includes(old.text) && fold.textContent.includes(old.why), "replaced decision not folded");
+  check(fold && !fold.open, "replaced decisions not folded");
+  const replaces = run("T.goalReplaces"), replacedBy = run("T.goalReplacedBy");
+  const hasLine = (root, line) => descendants(root, "p").some(p => p.textContent === line);
+  check(hasLine(detail, `${replaces} ${current.replaces.join(", ")}`), "current decision's replacement ids missing");
+  for (const old of retired) {
+    const card = descendants(fold, "div").find(el => el.className === "lane" && el.kids[0]?.textContent === old.id);
+    check(card && card.textContent.includes(old.text) && card.textContent.includes(old.why), "original decision missing");
+    check(hasLine(card, `${replacedBy} ${old.replaced_by}`), "replacement id missing for " + old.id);
+    if (old.replaces) check(hasLine(card, `${replaces} ${old.replaces}`), "single replacement id missing");
+  }
   check(detail.textContent.includes(current.text) && detail.textContent.includes(current.why) &&
     detail.textContent.includes(run("T.goalRoles.principal")) && detail.textContent.includes(run(`when(${current.created})`)) &&
     detail.textContent.includes(current.task), "current decision attribution missing");
   check(fold.textContent.includes(run("T.goalRoles.assumption")), "assumption attribution untranslated");
-  for (const text of [g.why, current.text, current.why, old.text]) {
+  for (const text of [g.why, current.text, current.why, ...retired.map(d => d.text)]) {
     const pre = descendants(detail, "pre").find(el => el.textContent === text);
     check(pre?.kids[0] instanceof Text && !descendants(pre, "b").length && !descendants(pre, "i").length, "recorded markup interpreted");
   }
