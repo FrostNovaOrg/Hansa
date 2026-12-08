@@ -5663,6 +5663,11 @@ class CoordinatorUpTest(unittest.TestCase):
                    "hansa gaps --all --all", "hansa gaps show", "hansa gaps show t12.1 extra"):
             with self.subTest(command=no):
                 self.assertNotEqual(helper_bash.refusal(no), "", no)
+        # lane lists only alone: an empty first word must not hide a subcommand from the rule
+        self.assertEqual(helper_bash.refusal("hansa lane"), "", "hansa lane")
+        for no in ('hansa lane "" add x', 'hansa lane ""', "hansa lane add x --repo y"):
+            with self.subTest(command=no):
+                self.assertNotEqual(helper_bash.refusal(no), "", no)
         # the other hansa forms the rule passes stay as they were
         for ok in ("hansa goal list", "hansa goal show g1", "hansa lane", "hansa desks", "hansa desks --json",
                    "hansa show t1", "hansa diff t1 --stat", "hansa git a log -3", "hansa status",

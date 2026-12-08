@@ -62,7 +62,7 @@ def refusal(command: str) -> str:
         return ""
     if cmd == "goal" and after and after[0] in ("list", "show"):
         return ""
-    if cmd == "lane" and (not after or after[0] == ""):  # lane alone lists; every subcommand changes something
+    if cmd == "lane" and not after:  # lane alone lists; every subcommand changes something
         return ""
     if cmd == "gaps" and (not after or after == ["--all"] or (len(after) == 2 and after[0] == "show")):  # show ID
         return ""
