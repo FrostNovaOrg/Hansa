@@ -283,6 +283,26 @@ class AntigravityResumeTest(DeskCase):
 
         asyncio.run(run())
 
+    def test_new_session_falls_back_to_config_rpc_for_malformed_advertisements(self) -> None:
+        import asyncio
+
+        mode = {"id": "mode", "currentValue": "default"}
+        cases = [(mode, ["mode", "model"]), ("unavailable", ["mode", "model"]),
+                 ([None], ["mode", "model"]), ([None, mode], ["model"])]
+
+        async def run():
+            for advertised, expected_keys in cases:
+                with self.subTest(advertised=advertised):
+                    drv = self._driver([])
+                    drv._conn = conn = mock.AsyncMock()
+                    conn.new_session.return_value = {"sessionId": SID_NEW, "configOptions": advertised}
+                    conn.set_config_option.return_value = {"configOptions": [None]}
+                    await drv.new_session(model="m1")
+                    self.assertEqual([c.kwargs["config_id"] for c in conn.set_config_option.await_args_list],
+                                     expected_keys)
+
+        asyncio.run(run())
+
     def test_driver_resume_applies_explicit_model_and_falls_back_from_unsupported_load(self) -> None:
         import asyncio
 

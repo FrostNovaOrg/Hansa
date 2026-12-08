@@ -760,19 +760,19 @@ class ACPProcessDriver:
         )
 
     async def _apply_session_config(
-        self, advertised: list[dict[str, Any]], *, lock_mode: str, model: str, thought_level: str,
+        self, advertised: object, *, lock_mode: str, model: str, thought_level: str,
     ) -> None:
-        self._ingest_config_options(advertised)
+        options = self._ingest_config_options(advertised)
         for key, value in (("mode", lock_mode), ("model", model), ("thought_level", thought_level)):
             if not value:
                 continue
-            option = next((o for o in advertised if key in (o.get("id"), o.get("category"))), {})
+            option = next((o for o in options if key in (o.get("id"), o.get("category"))), {})
             if option.get("currentValue") == value:
                 continue
             before = self.config_options
             await self.set_config_if_supported(key, value)
             # A model switch can change effort too. Only skip based on the latest RPC's advertised values.
-            advertised = self.config_options if self.config_options is not before else []
+            options = self.config_options if self.config_options is not before else []
 
     async def list_sessions(
         self, cwd: Path | str | None = None, *, archived: str = "exclude", timeout: float = 15.0
@@ -994,10 +994,14 @@ class ACPProcessDriver:
             return
         # agent_thought_chunk, plans, session info: nothing to keep from history
 
-    def _ingest_config_options(self, options: list[dict[str, Any]]) -> None:
+    def _ingest_config_options(self, advertised: object) -> list[dict[str, Any]]:
+        """Cache valid options and return only those advertised by this response."""
+        if not isinstance(advertised, list):
+            return []
+        options = [opt for opt in advertised if isinstance(opt, dict)]
         if not options:
-            return
-        self.config_options = list(options)
+            return []
+        self.config_options = options
         for opt in options:
             oid = str(opt.get("id") or "")
             val = str(opt.get("currentValue") or "")
@@ -1007,6 +1011,7 @@ class ACPProcessDriver:
                 self.current_thought_level = val
             elif oid == "mode" and val:
                 self.current_mode = val
+        return options
 
     def _allowed_values(self, config_id: str) -> list[str]:
         for opt in self.config_options:

@@ -34,6 +34,7 @@ from .classifier import ReviewStage, build_stage_prompt
 from .evidence import redact_evidence_json
 
 MIN_WARM_INTERVAL_SEC = 2.0
+WARM_UP_TIMEOUT_SEC = 20.0
 
 
 class ClassifierBackend(Protocol):
@@ -64,6 +65,7 @@ class AgyACPClassifierBackend:
         max_reviews_per_session: int = 1,
         max_calls_per_process: int = 20,
         warm_up: bool = False,
+        warm_up_timeout_sec: float = WARM_UP_TIMEOUT_SEC,
     ) -> None:
         self.agy_bin = agy_bin
         self.cwd = Path(cwd)
@@ -85,6 +87,7 @@ class AgyACPClassifierBackend:
         self._session_counts: dict[ReviewStage, int] = {"fast": 0, "full": 0}  # reviews on the current session
         self._locks: dict[ReviewStage, LoopLock] = {"fast": LoopLock(), "full": LoopLock()}
         self._warm_enabled = warm_up
+        self.warm_up_timeout_sec = warm_up_timeout_sec
         self._warm_tasks: dict[ReviewStage, asyncio.Task] = {}
         self._last_warm_start: dict[ReviewStage, float] = {}
         self._reset_lock = LoopLock()
@@ -113,8 +116,13 @@ class AgyACPClassifierBackend:
         if drv is not None:
             if drv.is_running and self._call_counts[stage] < self.max_calls_per_process:
                 return drv
-            await drv.close(terminate_timeout=1.5)
-            del self._drivers[stage]
+            self._drivers.pop(stage, None)
+            self._call_counts[stage] = self._session_counts[stage] = 0
+            try:
+                await drv.close(terminate_timeout=1.5)
+            except BaseException:
+                await self._close_evicted(drv)
+                raise
 
         env = dict(self.base_env)
         # Hard-lock: hook_shim denies EVERY tool call when HANSA_CLASSIFIER_BYPASS=1
@@ -191,7 +199,7 @@ class AgyACPClassifierBackend:
             if drv is None or not drv.is_running:
                 self._last_warm_start[stage] = loop.time()
                 try:
-                    await self._ensure_process(stage)
+                    await asyncio.wait_for(self._ensure_process(stage), timeout=self.warm_up_timeout_sec)
                 except Exception:
                     pass  # best effort: the next review retries on demand
 

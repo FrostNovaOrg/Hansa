@@ -4442,6 +4442,74 @@ class ClassifierBackendResetTest(DeskCase):
         _FakeClassifierDriver.made = []
         return backends, backends.AgyACPClassifierBackend(agy_bin="agy", cwd=self.tmp, env=env, **kwargs)
 
+    def test_raw_backend_stays_cold_by_default(self) -> None:
+        backends, backend = self._backend({})
+        self.assertEqual(backend.warm_up_timeout_sec, 20.0)
+
+        async def run():
+            try:
+                backend.schedule_warm_up()
+                self.assertEqual(backend.warm_status(), {"fast": "cold", "full": "cold"})
+                self.assertFalse(backend._warm_tasks)
+                self.assertEqual(_FakeClassifierDriver.made, [])
+            finally:
+                await backend.close()
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", _FakeClassifierDriver):
+            asyncio.run(run())
+
+    def test_hung_warm_initialize_is_reaped_and_review_retries_on_demand(self) -> None:
+        backends, backend = self._backend({}, warm_up=True, warm_up_timeout_sec=0.1)
+        fast_starts = []
+
+        class HungFirstFastDriver(_FakeClassifierDriver):
+            async def start(self):
+                await super().start()
+                if self.role == "classifier:fast":
+                    fast_starts.append(self)
+                    if len(fast_starts) == 1:
+                        await asyncio.Future()  # initialize never replies
+
+        async def run():
+            try:
+                backend.schedule_warm_up()
+                await asyncio.wait_for(asyncio.gather(*backend._warm_tasks.values()), 5)
+                hung, = fast_starts
+                self.assertFalse(hung.is_running)
+                self.assertEqual(hung.closed, 1)
+                self.assertEqual(hung.sessions, [])
+                self.assertFalse(backend._locks["fast"].locked())
+                self.assertEqual(backend.warm_status(), {"fast": "cold", "full": "ready"})
+
+                raw, _, _ = await asyncio.wait_for(backend.evaluate("fast", "{}"), 5)
+                self.assertEqual(json.loads(raw)["decision"], "allow")
+                self.assertEqual(len(fast_starts), 2)
+                self.assertIs(backend._drivers["fast"], fast_starts[1])
+            finally:
+                await backend.close()
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", HungFirstFastDriver):
+            asyncio.run(run())
+
+    def test_failed_close_during_warm_replacement_drops_driver_and_counts(self) -> None:
+        backends, backend = self._backend({}, warm_up=True)
+
+        async def run():
+            try:
+                await backend.evaluate("fast", "{}")
+                old = backend._drivers["fast"]
+                old.is_running = False
+                old.fail_close = True
+                backend.schedule_warm_up()
+                await asyncio.wait_for(asyncio.gather(*backend._warm_tasks.values()), 5)
+                self.assertNotIn("fast", backend._drivers)
+                self.assertEqual((backend._call_counts["fast"], backend._session_counts["fast"]), (0, 0))
+            finally:
+                await backend.close()
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", _FakeClassifierDriver):
+            asyncio.run(run())
+
     def test_host_warms_after_account_reset_and_honors_policy_opt_out(self) -> None:
         from hansa.acp_host.runtime import AntigravityCoordinatorHost
         from hansa.auto_approve import backends
