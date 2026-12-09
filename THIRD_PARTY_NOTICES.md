@@ -1,6 +1,6 @@
 # Third-party notices
 
-Hansa is licensed under the [MIT License](LICENSE) and draws on the projects below.
+Hansa is licensed under the [MIT License](LICENSE) and draws on the projects below. Code from FrostNovaOrg/AutoKimi comes from the same authors under the same MIT license as Hansa.
 
 ## OpenAI Codex
 
@@ -24,9 +24,7 @@ The project informed the design of `hansa/acp_host/keepalive.py` for keeping a p
 
 Copyright (c) 2024 luongnv89
 
-The project, under the name used when `hansa/acp_host/keepalive.py` was written, informed the design for keeping a provider's prompt cache warm.
-
-Code from FrostNovaOrg/AutoKimi comes from the same authors under the same MIT license as Hansa.
+The project was named as a design reference for keeping a provider's prompt cache warm when `hansa/acp_host/keepalive.py` was written.
 
 ## MIT License
 
