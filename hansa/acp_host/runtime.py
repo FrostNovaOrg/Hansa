@@ -577,7 +577,8 @@ class AntigravityCoordinatorHost:
         # Older status readers still expect a pending_permissions counter.
         self._pending_permissions_count = 0
         self.recent_approval_denials: deque[dict[str, Any]] = deque(maxlen=10)
-        self._lockdown_asked: set[str] = set()
+        # the start time of the lockdown the banner and `hansa ask` went out for (once per lockdown, not per session)
+        self._lockdown_announced_at: float | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         # background=true helper runs: run_id -> task, and run_id -> {role, started_at} (reserved at launch, so the
         # cap holds for launches in flight); finished summaries wait in _bg_helper_results for an idle coordinator
@@ -883,7 +884,8 @@ class AntigravityCoordinatorHost:
             "inbox_retry_paused": self._inbox_retry_paused_reason,
             "pending_steers": len(self._pending_steers),
             "auto_approve": aa.status_dict(self._approval_session_ids()) if aa else {},
-            "approval_lockdown": aa.lockdown_sessions() if aa else [],
+            # the one lockdown of the coordinator and all helpers, in a list screens check the length of
+            "approval_lockdown": [aa.lockdown_status()] if aa and aa.is_locked_down() else [],
             "challenges": [c.to_public_dict() for c in (aa.challenges.list_challenges() if aa else [])],
             "keepalive": self.keepalive.status_dict() if self.keepalive else None,
             "clear_daily": self.clear_daily,
@@ -1052,23 +1054,34 @@ class AntigravityCoordinatorHost:
         task.add_done_callback(self._bg_tasks.discard)
 
     def _on_lockdown_event(self, event: dict[str, Any]) -> None:
-        """AutoApprovalService lockdown callback: banner, one deduped `hansa ask`, turn cancel."""
+        """AutoApprovalService lockdown callback: one banner and one `hansa ask` per lockdown, turn cancel.
+
+        The lockdown covers the coordinator and every helper, whichever session tripped it, so a second event for
+        the same lockdown (another session, a repeated call) shows and records nothing more."""
         sid = str(event.get("session_id") or "")
         role = str(event.get("role") or "coordinator")
-        reason = str(event.get("reason") or "")
+        reason = str(event.get("reason") or "").rstrip().rstrip(".")
         if event.get("type") == "cancel_turn":
             self._spawn_bg(self._cancel_lockdown_turn(sid, role, int(event.get("denials") or 0)))
             return
-        challenges = self.auto_approve.challenges.list_challenges(sid) if self.auto_approve else []
+        lock = self.auto_approve.lockdown_status() if self.auto_approve else {}
+        at = lock.get("at") if lock.get("active") else event.get("at")
+        if at is not None and at == self._lockdown_announced_at:
+            self._write_status_file()
+            return
+        self._lockdown_announced_at = at
+        challenges = self.auto_approve.challenges.list_challenges() if self.auto_approve else []
         self._spawn_bg(self._emit({"type": "approval_lockdown", "session_id": sid, "role": role, "reason": reason,
                                    "challenge_ids": [ch.tool_call_id for ch in challenges]}))
-        if sid not in self._lockdown_asked:
-            self._lockdown_asked.add(sid)
-            text = (
-                f"Auto-approval locked down the {role} session {sid[:12] or '?'} after repeated safety "
-                f"denials ({reason[:300]}). Look at what it tried and tell the coordinator how to proceed."
-            )
-            self._spawn_bg(self._record_lockdown_ask(text))
+        text = (
+            f"Auto-approval locked down the coordinator and all its helpers after repeated safety denials in the "
+            f"{role} session {sid[:12] or '?'} ({reason[:300]}). Look at what it tried, then tell the coordinator "
+            "how to proceed or run /autoreview unlock in its terminal."
+        )
+        self._spawn_bg(self._record_lockdown_ask(text))
+        if event.get("saved") is False:
+            self._spawn_bg(self._emit({"type": "system_log", "level": "warn", "text": (
+                "hansa: the auto-review lockdown could not be written under .hansa/; it holds until this host stops.")}))
         self._write_status_file()
 
     async def _record_lockdown_ask(self, text: str) -> None:
@@ -1657,6 +1670,13 @@ class AntigravityCoordinatorHost:
                 on_alert=self._on_alert_event,
                 agy_home=self.env.get("HOME") or os.path.expanduser("~"),
             )
+            if self.auto_approve.is_locked_down():
+                # a lockdown written before this start (its banner and `hansa ask` went out then): say so once here
+                lock = self.auto_approve.lockdown_status()
+                self._lockdown_announced_at = lock.get("at")
+                self._spawn_bg(self._emit({"type": "system_log", "level": "warn", "text": (
+                    f"hansa: auto-review is still in lockdown for the coordinator and all helpers ({lock.get('reason')}). "
+                    "Inspect with /approval, then run /autoreview unlock if review should resume.")}))
 
             # 3. Start Pseudo-Subagent Helper Broker + background warm pool
             self.helper_broker = HelperBroker(
@@ -3030,10 +3050,12 @@ class AntigravityCoordinatorHost:
         self._write_status_file()
         return grant is not None
 
-    def unlock_auto_review(self, session_id: str = "") -> bool:
-        sid = session_id or (self.driver.session_id if self.driver and self.driver.session_id else "coordinator")
-        if self.auto_approve is None or sid not in self._approval_session_ids() or not self.auto_approve.clear_lockdown(sid):
+    def unlock_auto_review(self) -> bool:
+        """The Principal's `/autoreview unlock` (terminal only: never served over the hook socket or taken from an
+        agent's words): lift the lockdown of the coordinator and all helpers and remove its file under .hansa/."""
+        if self.auto_approve is None or not self.auto_approve.clear_lockdown():
             return False
+        self._lockdown_announced_at = None
         self._write_status_file()
         return True
 

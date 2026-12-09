@@ -234,9 +234,24 @@ def _approval_notice(ev: dict[str, Any]) -> str:
     if event_type == "approval_lockdown":
         ids = ev.get("challenge_ids") or []
         challenges = f" Challenge IDs: {', '.join(ids)}." if ids else ""
-        return (f"[auto-review LOCKDOWN] {ev['role']} ({ev['session_id']}) — {ev['reason']}."
-                f"{challenges} Tier 0 remains active. See /approval, /autoreview or hansa ask.")
+        reason = str(ev["reason"]).rstrip().rstrip(".")
+        return (f"[auto-review LOCKDOWN] coordinator and all helpers, tripped by {ev['role']} ({ev['session_id']}) "
+                f"— {reason}.{challenges} Tier 0 remains active. See /approval, /autoreview or hansa ask.")
     return ""
+
+
+def _lockdown_lines(aa: dict[str, Any]) -> list[str]:
+    """The one lockdown (coordinator and all helpers) with its time, the role that tripped it and its reason."""
+    lock = aa.get("lockdown") or {}
+    if not lock.get("active"):
+        return ["Lockdown: inactive"]
+    try:
+        since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(lock.get("at") or 0)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        since = "unknown time"
+    by = f", tripped by {lock['role']}" if lock.get("role") else ""
+    return [f"Lockdown: active for the coordinator and all helpers since {since}{by}",
+            f"  Cause: {lock.get('reason') or 'unknown'}"]
 
 
 def _approval_tier_counts(aa: dict[str, Any]) -> str:
@@ -255,12 +270,8 @@ def _show_status(host: AntigravityCoordinatorHost, emit_fn: Callable[[str], None
     if aa:
         emit_fn(f"  {_approval_tier_counts(aa)}")
         emit_fn(f"  Fallback denials: {aa.get('fallback_denials', 0)} · Lockdown denials: {aa.get('lockdown_denials', 0)}")
-    locked = aa.get("lockdown") or {}
-    count = locked.get("count", 0)
-    lockdown = f"{count} active" if count else "inactive"
-    emit_fn(f"  Lockdown: {lockdown}")
-    for session in locked.get("sessions", []):
-        emit_fn(f"    {session['session_id']} — {session['reason']}")
+    for line in _lockdown_lines(aa):
+        emit_fn(f"  {line}")
     emit_fn(f"  Active challenges: {len(snap.get('challenges') or [])} · /approval")
     ka = snap.get("keepalive") or {}
     keepalive = ka.get("state") or "unavailable"
@@ -287,10 +298,9 @@ def _review_failures_line(aa: dict[str, Any]) -> str:
 def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
     snap = host.status_snapshot()
     aa = snap["auto_approve"]
-    locked = aa["lockdown"]
-    emit_fn(f"[autoreview] {aa['mode']} · lockdown {locked['count']} active, {aa['circuit_breaker_trips']} trips")
-    for session in locked["sessions"]:
-        emit_fn(f"  {session['session_id']} — {session['reason']}")
+    emit_fn(f"[autoreview] {aa['mode']} · {aa['circuit_breaker_trips']} trips")
+    for line in _lockdown_lines(aa):
+        emit_fn(f"  {line}")
     if aa["fallback_reason"]:
         emit_fn(f"  {aa['fallback_reason']}")
     emit_fn(f"  {_approval_tier_counts(aa)}")
@@ -572,15 +582,16 @@ async def _handle_slash_command(
         elif not sub or arg.lower() == "status":
             _show_autoreview(host, emit_fn)
         elif sub[0].lower() == "unlock":
-            sid = sub[1] if len(sub) == 2 else ""
-            label = sid or "coordinator"
-            if host.unlock_auto_review(sid):
-                emit_fn(f"[autoreview] Cleared lockdown for {label}.")
+            # one lockdown for the coordinator and all helpers: a session id after `unlock` is not needed
+            if host.unlock_auto_review():
+                emit_fn("[autoreview] Cleared the lockdown for the coordinator and all helpers.")
+            elif host.auto_approve.is_locked_down():
+                emit_fn(f"[autoreview] The lockdown stays: {host.auto_approve.lockdown_path} could not be removed.")
             else:
-                emit_fn(f"[autoreview] No active lockdown for {label}.")
+                emit_fn("[autoreview] No active lockdown.")
             _show_autoreview(host, emit_fn)
         else:
-            emit_fn("[autoreview] Usage: /autoreview [status|unlock [session-id]]")
+            emit_fn("[autoreview] Usage: /autoreview [status|unlock]")
         return False
     if cmd in ("/approval", "/approve"):
         aa = host.auto_approve
@@ -618,8 +629,8 @@ async def _handle_slash_command(
                 emit_fn(f"[approval] Granted one exact-fingerprint retry for {ch.tool_call_id}. "
                         "That identical retry is allowed once without another auto-review; "
                         "the hard safety floor still applies.")
-                if aa.is_locked_down(ch.session_id):
-                    emit_fn(f"[approval] Unlock {ch.session_id} with /autoreview unlock {ch.session_id} before retrying.")
+                if aa.is_locked_down():
+                    emit_fn("[approval] Auto-review is in lockdown: run /autoreview unlock before retrying.")
                 else:
                     emit_fn("[approval] Ask the coordinator to retry.")
             return False
@@ -671,7 +682,7 @@ async def _handle_slash_command(
         return False
     emit_fn(
         "[help] Commands: /approval [id], /approval dismiss <id|last>, /approve <id|last>, "
-        "/approve dismiss <id|last>, /autoreview [status|unlock [session-id]], "
+        "/approve dismiss <id|last>, /autoreview [status|unlock], "
         f"/keepalive {KEEPALIVE_ARGUMENT_HINT}, /compact, /clear, /resume [id|last], "
         "/handoff [last|<id>] (carry local context into a fresh session), "
         "/model [model-id], /effort [low|medium|high|xhigh], /paste-image, /status, /cancel, "

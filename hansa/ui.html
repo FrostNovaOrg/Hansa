@@ -683,7 +683,7 @@ const T = ZH ? {
   coordinatorNoAntigravity:"不可选：协调员的会话是 Claude Code，不能用 Antigravity",
   autoReviewModes:{autonomous:"自主运行", tier0_only:"仅限第 0 层", lockdown:"已锁定", unknown:"等待状态"},
   autoReviewTiers:(a, d, cache, a2, d2) => `第 0 层 ${a} 放行 / ${d} 拒绝 · 第 1 层 ${cache} 命中 · 第 2 层 ${a2} 放行 / ${d2} 拒绝`,
-  autoReviewLockdown:(n, denials) => `${n} 个会话已锁定 · 锁定后拒绝 ${denials} 次`,
+  autoReviewLockdown:(since, role, denials) => `协调席及所有助手自 ${since} 起锁定` + (role ? `（由 ${role} 触发）` : "") + ` · 锁定后拒绝 ${denials} 次`,
   effortDefault:"默认", endpoint:"接口地址", loginDir:"登录目录（空＝默认）", key:"密钥", keySet:"已填", keyMissing:"未填",
   endpointHint:"填写基础地址，例如 https://api.anthropic.com。无需加 /v1，Claude Code 会自动追加 /v1/messages。",
   endpointWarning:"末尾多余的 /v1 可能导致路径重复（如 /v1/v1/messages），返回的 404 会被误报为未知模型。",
@@ -953,7 +953,7 @@ const T = ZH ? {
   coordinatorNoAntigravity:"not offered: the coordinator's session is Claude Code, not Antigravity",
   autoReviewModes:{autonomous:"Autonomous", tier0_only:"Tier 0 only", lockdown:"Lockdown", unknown:"Awaiting status"},
   autoReviewTiers:(a, d, cache, a2, d2) => `Tier 0 ${a} allow / ${d} deny · Tier 1 ${cache} hits · Tier 2 ${a2} allow / ${d2} deny`,
-  autoReviewLockdown:(n, denials) => `${n} locked sessions · ${denials} lockdown denials`,
+  autoReviewLockdown:(since, role, denials) => `Coordinator and all helpers locked since ${since}` + (role ? ` (tripped by ${role})` : "") + ` · ${denials} lockdown denials`,
   effortDefault:"default", endpoint:"Endpoint", loginDir:"Login directory (blank = default)", key:"Key", keySet:"set", keyMissing:"missing",
   endpointHint:"Enter the base URL, e.g. https://api.anthropic.com. Omit /v1 because Claude Code appends /v1/messages automatically.",
   endpointWarning:"A trailing /v1 can duplicate the path (e.g. /v1/v1/messages). The resulting 404 can look like an unknown model.",
@@ -2573,10 +2573,9 @@ function buildAntigravityCard(ag) {
   const mode = Object.hasOwn(modes, aa.mode) ? modes[aa.mode] : modes.unknown;
   const tierCounts = T.autoReviewTiers(aa.tier0_allow || 0, aa.tier0_deny || 0, aa.tier1_cache_hit || 0,
     aa.tier2_allow || 0, aa.tier2_deny || 0);
-  const locked = aa.lockdown || {};
-  const lockedSessions = Array.isArray(locked.sessions) ? locked.sessions : [];
-  const reviewNotes = [aa.fallback_reason, ...(locked.count ? [
-    T.autoReviewLockdown(locked.count, aa.lockdown_denials || 0), ...new Set(lockedSessions.map(s => s?.reason))
+  const locked = aa.lockdown || {};  // one lockdown for the coordinator and all helpers
+  const reviewNotes = [aa.fallback_reason, ...(locked.active ? [
+    T.autoReviewLockdown(when(Number(locked.at || 0)) || "?", locked.role || "", aa.lockdown_denials || 0), locked.reason
   ] : [])].filter(Boolean);
   const helpers = Array.isArray(agLive.active_helpers) ? agLive.active_helpers : [];
   const title = ZH ? "Antigravity ACP 协调员（只读）" : "Antigravity ACP coordinator (read-only)";
