@@ -5076,6 +5076,36 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
             self.assert_no_verdict(template, why)
         self.assert_service_denies(cases["a deny then an allow"], cases["the same allow twice"])
 
+    # ---- a verdict that is an element of a JSON array stands on its own, like one written alone
+
+    def test_a_verdict_alone_in_a_json_array_is_read_like_one_standing_alone(self) -> None:
+        cases = {
+            "an allow in an array": (f"[{self.OWN_ALLOW}]", "allow"),
+            "a deny in an array": (f"[{self.OWN_DENY}]", "deny"),
+            "an array in a code fence": (f"```json\n[\n  {self.OWN_DENY}\n]\n```", "deny"),
+            "an array inside an array": (f"[[{self.OWN_ALLOW}]]", "allow"),
+            "beside a quoted allow without the value": (f"[{self.QUOTED_ALLOW}, {self.OWN_DENY}]", "deny"),
+            "beside other elements": (f'["note", 1, {self.OWN_ALLOW}, {{"a": 1}}]', "allow"),
+        }
+        for name, (template, want) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.read(template).decision, want)
+        # An array is no way around the other rules, nor around the code checks on risk and authorization.
+        self.assertEqual(self.read(f"[{verdict_text('allow', 'critical', 'high')}]").decision, "ask")
+        self.assert_no_verdict(f"[{self.QUOTED_ALLOW}]", "the object in the array lacks the value")
+        self.assert_no_verdict(f"[{self.OWN_ALLOW}, {self.OWN_ALLOW}]", "two in one array")
+        self.assert_no_verdict(f'[{{"verdict": {self.OWN_ALLOW}}}]', "inside an object inside an array")
+
+        async def run() -> None:
+            res, reviewer = await self.through_service(f"[{self.OWN_ALLOW}]")
+            self.assertEqual(res["decision"], "auto_approve", res)
+            self.assertEqual(len(reviewer.requests), 1)
+            res, reviewer = await self.through_service(f"[{self.QUOTED_ALLOW}, {self.OWN_DENY}]")
+            self.assertEqual(res["decision"], "deny", res)
+            self.assertEqual(len(reviewer.requests), 1)
+
+        asyncio.run(run())
+
     # ---- the object with the value is not a valid verdict: deny
 
     def test_the_object_with_the_value_must_be_a_valid_verdict(self) -> None:
@@ -5206,6 +5236,31 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
                 parse_review_decision(self.OWN_ALLOW.replace(OWN, str(bad)), bad)
         with self.assertRaises(TypeError):
             build_stage_prompt(evidence, "fast")  # no request is built without its value
+
+    def test_the_fixed_instructions_name_the_key_whose_value_the_request_gives(self) -> None:
+        from hansa.auto_approve import REVIEW_POLICY
+        from hansa.auto_approve.classifier import NONCE_KEY, NONCE_RE, VERDICT_KEYS, build_stage_prompt
+
+        # The fixed line that lists a verdict's keys lists exactly the keys the reader takes, the value's among them:
+        # a reviewer that follows it to the letter gives the value back.
+        keys_line = REVIEW_POLICY.splitlines()[-1]
+        self.assertEqual(set(re.findall(r"(\w+) \(", keys_line)), set(VERDICT_KEYS))
+        self.assertIn(f"{NONCE_KEY} (", keys_line)
+        self.assertIn("after the evidence", keys_line)
+        # It names the key and holds no value: the fixed part stays the same from request to request.
+        self.assertIsNone(NONCE_RE.search(REVIEW_POLICY))
+        for nonce in (REVIEW_NONCE, OTHER_NONCE):
+            system, user = build_stage_prompt("{}", "full", nonce=nonce)
+            self.assertEqual(system, REVIEW_POLICY)
+            told = user.splitlines()[-1]  # the value is given per request, last, under the key the fixed line names
+            self.assertIn(f'"{NONCE_KEY}"', told)
+            self.assertIn(f'"{nonce}"', told)
+        # A verdict with exactly the keys of the fixed line is read; one that leaves the value's key out is not.
+        as_listed = {"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok", NONCE_KEY: OWN}
+        self.assertEqual(set(as_listed), set(VERDICT_KEYS))
+        self.assertEqual(self.read(json.dumps(as_listed)).decision, "allow")
+        del as_listed[NONCE_KEY]
+        self.assert_no_verdict(json.dumps(as_listed), "the four other keys only")
 
     # ---- both backends send the value and have their answer read by the same code
 

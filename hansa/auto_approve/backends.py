@@ -47,7 +47,11 @@ class ClassifierBackend(Protocol):
     ) -> tuple[str, str, float]:
         """Send one review request that tells the reviewer `nonce`, the request's one-time value.
 
-        Return (raw_answer_text, model_name, estimated_cost_usd); the caller reads the verdict from the answer."""
+        Return (raw_answer_text, model_name, estimated_cost_usd); the caller reads the verdict from the answer.
+
+        A backend written outside this package must take the `nonce` keyword too and tell it to its reviewer
+        after the evidence (`build_stage_prompt(..., nonce=nonce)` does): the service passes it on every call,
+        and an answer whose verdict does not give it back is a deny."""
         ...
 
     async def close(self) -> None:
