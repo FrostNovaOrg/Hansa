@@ -12,8 +12,11 @@ immediately on compaction, clear, session reset, or mode switch).
 
 `DenialChallenge.to_public_dict()` feeds JSON status files and the web/TUI views: its `args` are a
 redacted, size-capped preview (secret-named keys masked, token/password/key-looking values replaced),
-never the raw arguments. Before a grant the Principal sees `principal_args_view()`: the same redaction,
-nothing cut.
+never the raw arguments. Before a grant the Principal sees `principal_args_view()`: the same redaction, nothing
+cut, with a RedactionReport of what was replaced, re-serialised or left out.
+
+A challenge is named by its own `challenge` ID; a tool call ID names one only when no challenge has that ID
+(`find_challenge`), since an agent's tool call IDs may repeat after `/clear` or look like another challenge's ID.
 """
 from __future__ import annotations
 
@@ -21,10 +24,11 @@ import json
 import time
 import unicodedata
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .evidence import redact_secrets_text, redact_value
+from .evidence import RedactionReport, redact_secrets_text, redact_value
 
 PUBLIC_ARG_STR_MAX = 600
 PUBLIC_ARGS_JSON_MAX = 4000
@@ -34,34 +38,58 @@ PUBLIC_ARGS_JSON_MAX = 4000
 _HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
-def strip_hidden_chars(text: str) -> tuple[str, int]:
-    """text without control, format (text-direction included) and separator characters; returns it and how many
-    characters were removed."""
+def _escape(ch: str) -> str:
+    cp = ord(ch)
+    return f"\\u{cp:04x}" if cp <= 0xFFFF else f"\\U{cp:08x}"
+
+
+def escape_hidden_chars(text: str) -> tuple[str, int]:
+    """text with each control, format (text-direction included), surrogate and line or paragraph separator
+    character shown as a visible \\uXXXX escape (\\UXXXXXXXX beyond the BMP), so two values that differ only by such
+    characters never look the same; returns it and how many characters were escaped."""
     text = str(text)
     if text.isprintable():  # nothing of those categories in it
         return text, 0
-    kept = [ch for ch in text if unicodedata.category(ch) not in _HIDDEN_CATEGORIES]
-    return "".join(kept), len(text) - len(kept)
+    out: list[str] = []
+    n = 0
+    for ch in text:
+        if unicodedata.category(ch) in _HIDDEN_CATEGORIES:
+            out.append(_escape(ch))
+            n += 1
+        else:
+            out.append(ch)
+    return "".join(out), n
 
 
-def principal_args_view(args: Any) -> tuple[list[tuple[str, str]], int]:
-    """Every argument of a challenge, in full, for the Principal to read before granting it: (name, value) pairs as
-    JSON text, and the number of characters removed. Secret-named keys and secret-looking values are replaced as in
-    public_args_preview, but nothing is cut. Newlines and other C0 controls appear as JSON escapes, so one argument is
-    one line; the remaining control, text-direction and separator characters are removed."""
-    red = redact_value(args if isinstance(args, dict) else {})
-    removed = 0
+def principal_args_view(args: Any) -> tuple[list[tuple[str, str]], RedactionReport, int]:
+    """Every argument of a challenge, for the Principal to read before granting it: (name, value) pairs as JSON text,
+    the RedactionReport of what redaction replaced, re-serialised or left out, and the number of characters escaped.
+    Secret-named keys and secret-looking values are replaced as in public_args_preview, but nothing is cut. Newlines
+    and other C0 controls appear as JSON escapes, so one argument is one line; the other control, text-direction and
+    separator characters appear as \\uXXXX escapes (escape_hidden_chars)."""
+    report = RedactionReport()
+    red = redact_value(args if isinstance(args, dict) else {}, report=report)
+    escaped = 0
     pairs: list[tuple[str, str]] = []
     for key, value in red.items():
-        name, n_key = strip_hidden_chars(json.dumps(str(key), ensure_ascii=False))
+        name, n_key = escape_hidden_chars(json.dumps(str(key), ensure_ascii=False))
         try:
             encoded = json.dumps(value, ensure_ascii=False)
         except (TypeError, ValueError):
             encoded = json.dumps(str(value), ensure_ascii=False)
-        text, n_value = strip_hidden_chars(encoded)
-        removed += n_key + n_value
+        text, n_value = escape_hidden_chars(encoded)
+        escaped += n_key + n_value
         pairs.append((name, text))
-    return pairs, removed
+    return pairs, report, escaped
+
+
+def find_challenge(challenges: Iterable[Any], identifier: str) -> Any | None:
+    """The challenge whose own challenge ID is identifier; failing that, the one with that tool call ID; else None."""
+    if not identifier:
+        return None
+    candidates = list(challenges)
+    return (next((c for c in candidates if c.challenge == identifier), None)
+            or next((c for c in candidates if c.tool_call_id == identifier), None))
 
 
 @dataclass
@@ -206,18 +234,21 @@ class ChallengeRegistry:
             vals = [c for c in vals if c.session_id == session_id]
         return vals
 
+    def find(self, identifier: str) -> DenialChallenge | None:
+        """The active challenge named by identifier: its challenge UUID first, then a tool_call_id (find_challenge)."""
+        return find_challenge(self._challenges.values(), identifier)
+
     def dismiss(self, identifier: str) -> DenialChallenge | None:
-        """Remove a challenge by tool_call_id or challenge UUID without granting a retry."""
-        rec = self._challenges.get(identifier)
-        if rec is None:
-            rec = next((c for c in self._challenges.values() if c.challenge == identifier), None)
+        """Remove a challenge by challenge UUID (or, when no challenge has that UUID, tool_call_id) without granting
+        a retry."""
+        rec = self.find(identifier)
         if rec is not None:
             del self._challenges[rec.tool_call_id]
             self.sequence += 1
         return rec
 
     def approve_once(self, identifier: str) -> OneTimeGrant | None:
-        """Mint a single-use grant by tool_call_id or challenge UUID; removes the challenge."""
+        """Mint a single-use grant for the challenge find() names; removes the challenge."""
         rec = self.dismiss(identifier)
         if rec is None:
             return None

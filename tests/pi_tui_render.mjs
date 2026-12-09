@@ -1351,10 +1351,18 @@ function checkApprovePicker(overlay, previewWord, cwd, reason = "") {
   assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approval dismiss uuid-later" });
   a.editor.onSubmit("/approve dismiss Last");
   assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve dismiss uuid-later" });
-  // without dates the newest is the last listed; without a challenge ID, its tool call ID
-  a.reply("status", { snapshot: { challenges: [{ tool_call_id: "x1" }, { tool_call_id: "x2" }] } });
+  // without dates the newest is the last listed; one without its own challenge ID is never named (a tool call ID can
+  // come back after /clear), so with only such challenges listed "last" is refused
+  a.reply("status", { snapshot: { challenges: [{ tool_call_id: "x1", challenge: "uuid-x1" }, { tool_call_id: "x2" }] } });
   a.editor.onSubmit("/approve last");
-  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve x2" });
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve uuid-x1" });
+  a.reply("status", { snapshot: { challenges: [{ tool_call_id: "x1" }, { tool_call_id: "x2", challenge: "" }] } });
+  const beforeIdless = a.sent.length;
+  a.editor.onSubmit("/approve last");
+  assert.equal(a.sent.length, beforeIdless, "no challenge ID listed: nothing sent");
+  assert.match(a.transcript.children.at(-1).text, /没有显示中的拒绝挑战/);
+  assert.equal(m.newestChallenge([{ tool_call_id: "x9", created_at: 9 }, { challenge: "uuid-1", created_at: 1 }]).challenge,
+    "uuid-1");
   a.editor.onSubmit("/approval last");  // not a grant: as typed
   assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approval last" });
   assert.equal(a.sent.filter((f) => f.type === "slash" && /^\/approv\w*(\s+dismiss)?\s+last$/i.test(f.line)
@@ -1390,7 +1398,7 @@ function readWholeConfirmation(app, width) {
     "[approval] call-long · coordinator · high · run_command",
     "  cwd: \"/desk/repo\"",
     "  why: needs a look",
-    "  args (2), in full:",
+    "  args (2):",
     `    "CommandLine": ${JSON.stringify(longCommand)}`,
     "    \"Cwd\": \"/desk/second-argument\"",
   ].join("\n");
@@ -1449,12 +1457,63 @@ function readWholeConfirmation(app, width) {
   a.reply("approval_detail", { id: "uuid-long", ok: true, text: hostText });  // too late: no confirmation open
   assert.equal(a.screen.overlay, null);
   assert.equal(a.sent.filter((f) => f.type === "slash").length, 0, "Esc grants nothing");
-  // control and text-direction characters never reach the screen
+  // control and text-direction characters never reach the screen: each shows as a visible escape, never removed, so
+  // two values that differ only by one never look the same
   const v = new m.ApprovalConfirmView();
-  v.setDetail(true, "a\u202eb\x1b[2Jc\u2066d\u200b\u2028e\x9bf\ng\th");
+  v.setDetail(true, "a\u202eb\x1b[2Jc\u2066d\u200b\u2028e\x9bf\ng\th\u{e0041}\ud800");
   const drawn = v.render(80).join("\n");
-  assert.doesNotMatch(drawn, /[\u202e\u2066\u200b\u2028\x1b\x9b\t]/u);
-  assert.equal(drawn, "ab[2Jcdef\ng    h");
+  assert.doesNotMatch(drawn.replace(/\n/g, ""), /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u);
+  assert.equal(drawn,
+    "a\\u202eb\\u001b[2Jc\\u2066d\\u200b\\u2028e\\u009bf\ng\\u0009h\\U000e0041\\ud800");
+  const plainView = new m.ApprovalConfirmView();
+  plainView.setDetail(true, "    \"Path\": \"/desk/ab\"");
+  const markedView = new m.ApprovalConfirmView();
+  markedView.setDetail(true, "    \"Path\": \"/desk/a\u200bb\"");
+  assert.notEqual(plain(markedView.render(80).join("\n")), plain(plainView.render(80).join("\n")));
+}
+
+// ── the confirmation refuses y while the host's text says some argument values were nested too deep to show ──
+{
+  const nestedText = [
+    "[approval] call-deep \u00b7 coordinator \u00b7 high \u00b7 run_command",
+    "  cwd: \"/desk\"",
+    "  why: deep",
+    "  args (1):",
+    "    \"Payload\": {\"a\": {\"b\": \"[nested value omitted]\"}}",
+    "  note: nesting cut: 1 value(s) nested deeper than 12 levels are not shown.",
+  ].join("\n");
+  const challenge = { tool_call_id: "call-deep", challenge: "uuid-deep", tool_name: "run_command", risk: "high",
+    role: "coordinator", args: { Payload: "{}" }, cwd: "/desk", created_at: 1 };
+  for (const rows of [undefined, 10]) {
+    const a = await launch({ terminalRows: rows });
+    a.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: [challenge] } });
+    a.editor.onSubmit("/approve");
+    a.press("enter");
+    a.reply("approval_detail", { id: "uuid-deep", ok: true, text: nestedText });
+    const view = a.screen.overlay.list;
+    assert.match(confirmRows(a.screen.overlay, 96).join(""), /\u5d4c\u5957\u8fc7\u6df1\uff0c\u672a\u663e\u793a/, "said at the top");
+    const footer = a.screen.overlay.render(96).map(plain).slice(-3).join("");
+    assert.match(footer, /\u4e0d\u80fd\u5728\u6b64\u653e\u884c/);
+    assert.doesNotMatch(footer, /y \u5141\u8bb8/, "the footer offers no y");
+    a.press("end");
+    confirmRows(a.screen.overlay, 96);
+    a.press("y");
+    assert.equal(a.sent.filter((f) => f.type === "slash").length, 0, `y refused (${rows} rows)`);
+    assert(a.screen.overlay, "the confirmation stays open");
+    assert(view.refused);
+    assert.match(confirmRows(a.screen.overlay, 96).join(""), /\u4e0d\u80fd\u653e\u884c\uff1a\u6709\u503c\u5d4c\u5957\u8fc7\u6df1\u672a\u663e\u793a/);
+    a.press("escape");
+    assert.equal(a.screen.overlay, null);
+    assert.equal(a.sent.filter((f) => f.type === "slash").length, 0);
+  }
+  // the words inside an argument value are not the host's note: y grants as usual
+  const lookalike = new m.ApprovalConfirmView();
+  lookalike.setDetail(true, "  args (1):\n    \"Note\": \"  note: nesting cut: not really\"");
+  lookalike.render(80);
+  let granted = 0;
+  lookalike.onConfirm = () => { granted += 1; };
+  lookalike.handleInput("y");
+  assert.equal(granted, 1);
 }
 
 // ── t0144: in a 120x24 terminal with many challenges the picker fits its maxHeight, the selected cwd included ──

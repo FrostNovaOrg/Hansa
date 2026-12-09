@@ -1698,9 +1698,15 @@ for line in sys.stdin:
                 self.assertRegex(refusal, r"No approval challenge has been shown here; nothing (approved|dismissed)")
         shown.note({"type": "auto_approve_decision", "tool_call_id": "denied-only"})  # a denial is no challenge
         self.assertEqual(shown.resolve("/approve last")[0], "")
+        # an announcement without the challenge's own ID is not kept: a tool call ID can come back after /clear
+        for idless in ({"type": "approval_challenge", "tool_call_id": "call-0"},
+                       {"type": "approval_challenge", "tool_call_id": "call-0", "challenge": ""},
+                       {"type": "approval_challenge", "tool_call_id": "call-0", "challenge": None}):
+            shown.note(idless)
+        self.assertEqual(shown.resolve("/approve last")[0], "", "only ID-less announcements: last is refused")
         shown.note({"type": "approval_challenge", "tool_call_id": "call-a", "challenge": "uuid-a"})
-        shown.note({"type": "approval_challenge", "tool_call_id": "call-b"})  # an older host: no challenge ID
-        self.assertEqual(shown.resolve("/approve last\n"), ("/approve call-b", ""))
+        shown.note({"type": "approval_challenge", "tool_call_id": "call-b"})  # no challenge ID: never named
+        self.assertEqual(shown.resolve("/approve last\n"), ("/approve uuid-a", ""))
         shown.note({"type": "approval_challenge", "tool_call_id": "call-c", "challenge": "uuid-c"})
         for line, expected in (("/approve LAST", "/approve uuid-c"),
                                ("/approval dismiss last", "/approval dismiss uuid-c"),
@@ -1916,12 +1922,146 @@ for line in sys.stdin:
         self.assertEqual(printed, by_call_id)
         self.assertEqual(printed, by_challenge_id)
         self.assertIsNone(missing)
-        for whole in ("--selector app=web " * 40, "FINAL-WORD evil", '"Cwd": "/desk/second-argument"', '"MODE"',
-                      "line1\\nline2\\u001b[2J", '"api_key": "<redacted>"', "args (4), in full"):
+        for whole in ("--selector app=web " * 40, "FINAL-WORD\\u202e evil", '"Cwd": "/desk/second-argument"',
+                      '"MODE"', "line1\\nline2\\u001b[2J", '"api_key": "<redacted>"', "args (4):"):
             self.assertIn(whole, printed)
         for hidden in (secret_token, "plain-key-value-77", "\u202e", "\x1b", "\n    \"Env\": {\"GITHUB_TOKEN\": \"ghp"):
             self.assertNotIn(hidden, printed)
-        self.assertIn("note: 1 control or text-direction character(s) are not shown", printed)
+        # three values replaced: the --token value, api_key's and GITHUB_TOKEN's (44 + 18 + 44 characters)
+        self.assertIn("note: 3 value(s) in the arguments are replaced by a placeholder", printed)
+        self.assertIn(f"hiding {2 * len(secret_token) + len('plain-key-value-77')} character(s)", printed)
+        self.assertIn("note: 1 control or text-direction character(s) are shown as \\uXXXX escapes", printed)
+        self.assertNotIn("re-serialised", printed)
+        self.assertNotIn("nesting cut", printed)
+
+    def test_approval_text_notes_what_it_shows_differently_from_what_is_granted(self) -> None:
+        """Each way the text differs from the granted arguments gets a note line: values replaced (with the
+        characters they hid), JSON text re-serialised, nesting cut; the nesting note is the line pi-tui refuses on."""
+        from types import SimpleNamespace
+
+        from hansa.acp_host.tui import NESTING_NOTE, approval_detail_text
+        from hansa.auto_approve.evidence import REDACT_MAX_DEPTH
+
+        key_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIBexampleexampleexample\n-----END RSA PRIVATE KEY-----"
+        secret = "hunter2-is-the-secret"
+        private = "<private>my note</private>"
+        deep: object = "leaf"
+        for _ in range(REDACT_MAX_DEPTH + 2):
+            deep = {"d": deep}
+        args = {"Payload": '{"a":1,"password":"' + secret + '"}',  # compact JSON text: re-serialised when shown
+                "Key": f"cat <<EOF\n{key_block}\nEOF", "Memo": f"keep {private} rest", "Deep": deep, "Plain": "ok"}
+
+        def text(arguments):
+            return approval_detail_text(SimpleNamespace(
+                tool_call_id="call-1", challenge="uuid-1", role="coordinator", risk="high", tool_name="run_command",
+                cwd="/desk", reason="review", args=arguments))
+
+        shown = text(args)
+        notes = [line for line in shown.splitlines() if line.startswith("  note:")]
+        self.assertEqual(notes, [
+            "  note: 3 value(s) in the arguments are replaced by a placeholder (secret-named keys and secret-looking "
+            f"text), hiding {len(secret) + len(key_block) + len(private)} character(s).",
+            "  note: 1 argument value(s) written as JSON text are shown re-serialised, not as written.",
+            f"{NESTING_NOTE} 1 value(s) nested deeper than {REDACT_MAX_DEPTH} levels are not shown.",
+        ])
+        for word in (secret, "MIIBexample", "my note"):
+            self.assertNotIn(word, shown)
+        self.assertIn('"Payload": "{\\"a\\": 1, \\"password\\": \\"<redacted>\\"}"', shown)
+        self.assertIn("[nested value omitted]", shown)
+        # JSON text written exactly as json.dumps would write it is shown as written: no note
+        self.assertNotIn("re-serialised", text({"Payload": '{"a": 1}'}))
+        self.assertEqual([line for line in text({"Plain": "ok", "N": [1, 2]}).splitlines() if "note:" in line], [])
+        # the confirmation in pi-tui looks for the nesting note by this very prefix
+        main_mjs = (REPO_ROOT / "hansa/acp_host/pi_tui/main.mjs").read_text(encoding="utf-8")
+        self.assertEqual(NESTING_NOTE, "  note: nesting cut:")
+        self.assertIn("const APPROVAL_NESTING_NOTE = /^ {2}note: nesting cut:/m;", main_mjs)
+
+    def test_approval_text_shows_control_and_direction_characters_as_visible_escapes(self) -> None:
+        """Two challenges whose arguments differ only by a control or text-direction character never read the same:
+        each such character is shown as a \\uXXXX escape, in arguments, keys, cwd, reason and header alike."""
+        from types import SimpleNamespace
+
+        from hansa.acp_host.tui import approval_detail_text
+
+        def text(path, *, key="Path", cwd="/desk", tool="write_file", reason="review"):
+            return approval_detail_text(SimpleNamespace(
+                tool_call_id="call-1", challenge="uuid-1", role="coordinator", risk="high", tool_name=tool,
+                cwd=cwd, reason=reason, args={key: path}))
+
+        plain = text("/desk/ab")
+        for marked, escape in ((text("/desk/a\u200bb"), "\\u200b"), (text("/desk/a\u202eb"), "\\u202e"),
+                               (text("/desk/a\u2066b"), "\\u2066"), (text("/desk/a\x7fb"), "\\u007f"),
+                               (text("/desk/a\x9bb"), "\\u009b"), (text("/desk/a\u2028b"), "\\u2028"),
+                               (text("/desk/a\U000e0041b"), "\\U000e0041"), (text("/desk/ab", key="Pa\u200dth"), "\\u200d"),
+                               (text("/desk/ab", cwd="/de\u202esk"), "\\u202e"),
+                               (text("/desk/ab", tool="write\u200b_file"), "\\u200b"),
+                               (text("/desk/ab", reason="re\u202eview"), "\\u202e")):
+            with self.subTest(escape=escape):
+                self.assertNotEqual(marked, plain)
+                self.assertIn(escape, marked)
+                self.assertIn("note: 1 control or text-direction character(s) are shown as \\uXXXX escapes", marked)
+                self.assertTrue(all(ch == "\n" or ch.isprintable() for ch in marked), marked)
+        self.assertNotIn("\\u", plain)
+        self.assertNotIn("note:", plain)
+
+    def test_host_announces_a_challenge_with_its_own_challenge_id(self) -> None:
+        """The approval_challenge event carries the record's challenge ID, the one `/approve last` names on the plain
+        terminal and Textual (a tool call ID can come back after /clear)."""
+
+        async def run():
+            host, events = self._autonomous_host(None, always_ask_patterns=[r"kubectl\s+apply"])
+            self.assertFalse(await host._handle_permission(self._perm("kubectl apply -f prod.yaml", "ask-id")))
+            await self._drain_bg(host)
+            return events, host.auto_approve.challenges.list_challenges()
+
+        events, active = asyncio.run(run())
+        record, = active
+        announced, = [e for e in events if e["type"] == "approval_challenge"]
+        self.assertEqual(announced["challenge"], record.challenge)
+        self.assertEqual(announced["tool_call_id"], record.tool_call_id)
+        self.assertNotEqual(record.challenge, record.tool_call_id)
+
+    def test_an_id_names_the_challenge_with_that_challenge_id_before_one_with_that_tool_call_id(self) -> None:
+        """When one challenge's tool call ID is another's challenge ID, /approval, the picker's text and /approve all
+        name the challenge whose own ID it is, whatever order they were recorded in."""
+        from types import SimpleNamespace
+
+        from hansa.acp_host.tui import _handle_slash_command, approval_detail
+        from hansa.auto_approve.challenges import ChallengeRegistry
+
+        for owner_first in (False, True):
+            with self.subTest(owner_first=owner_first):
+                registry = ChallengeRegistry()
+
+                def add(call_id):
+                    return registry.register(tool_call_id=call_id, fingerprint=f"fp-{call_id}", session_id="s1",
+                                             role="coordinator", prefix_revision=0, mode_revision=0,
+                                             tool_name="run_command", args={"CommandLine": f"make {call_id}"},
+                                             cwd="/desk", reason="review", risk="high")
+
+                if owner_first:
+                    owner = add("call-owner")
+                    other = add("shared-id")
+                else:
+                    other = add("shared-id")
+                    owner = add("call-owner")
+                owner.challenge = "shared-id"  # the other's tool call ID is this one's own ID
+                host = SimpleNamespace(
+                    auto_approve=SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False),
+                    approve_challenge_once=lambda ident: registry.approve_once(ident) is not None,
+                    _write_status_file=lambda: None)
+                self.assertIn("make call-owner", approval_detail(host, "shared-id"))
+                lines: list[str] = []
+                asyncio.run(_handle_slash_command(host, "/approval shared-id", lines.append))
+                self.assertIn("make call-owner", lines[-1])
+                lines.clear()
+                asyncio.run(_handle_slash_command(host, "/approve shared-id", lines.append))
+                self.assertIn("Granted one exact-fingerprint retry for call-owner", lines[0])
+                self.assertEqual(registry.list_challenges(), [other])
+                self.assertIsNotNone(registry.consume_grant(fingerprint="fp-call-owner", session_id="s1",
+                                                            role="coordinator", prefix_revision=0, mode_revision=0))
+                # with no challenge of that ID left, the tool call ID still names its own challenge
+                self.assertIn("make shared-id", approval_detail(host, "shared-id"))
 
     def test_always_ask_challenge_approve_allows_one_retry_and_hard_floor_offers_none(self) -> None:
         """g7: an always_ask match is denied at once with a passive challenge; `/approve` lets exactly one identical

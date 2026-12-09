@@ -33,8 +33,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import plugin
-from ..auto_approve.challenges import principal_args_view, strip_hidden_chars
-from ..auto_approve.evidence import redact_secrets_text
+from ..auto_approve.challenges import escape_hidden_chars, find_challenge, principal_args_view
+from ..auto_approve.evidence import REDACT_MAX_DEPTH, redact_secrets_text
 from ..desk import Desk, read_json
 from . import pi_tui_available, textual_available
 from .runtime import AntigravityCoordinatorHost, capture_clipboard_image_async
@@ -47,36 +47,57 @@ def _active_challenges(host: Any) -> list[Any]:
     return list(aa.challenges.list_challenges()) if aa else []
 
 
+# The note line saying some arguments were nested too deep to show. pi-tui's approve confirmation refuses its grant
+# key while the text carries it (main.mjs looks for this same prefix at the start of a line).
+NESTING_NOTE = "  note: nesting cut:"
+
+
 def approval_detail_text(ch: Any) -> str:
     """One challenge as the Principal reads it before a grant; `/approval <id>` and the pi-tui approve picker show this
-    same text. Every argument in full, one per line (principal_args_view: known keys replaced, nothing cut); control
-    and text-direction characters are removed from the other fields too, and a note counts what was removed."""
-    removed = 0
+    same text. Every argument, one per line, uncut (principal_args_view: known keys replaced). Control and
+    text-direction characters appear as visible \\uXXXX escapes, in every field. A note line says each other way the
+    text differs from what is granted: values replaced (and how many characters they hid), JSON text shown
+    re-serialised, nesting cut."""
+    escaped = 0
 
-    def field(value: Any, *, as_json: bool = False) -> str:
-        nonlocal removed
+    def field(value: Any, *, as_json: bool = False, prose: bool = False) -> str:
+        nonlocal escaped
         raw = str(value if value is not None else "")
-        text, n = strip_hidden_chars(json.dumps(raw, ensure_ascii=False) if as_json else re.sub(r"[\t\n\r\v\f]+", " ", raw))
-        removed += n
+        if as_json:
+            raw = json.dumps(raw, ensure_ascii=False)
+        elif prose:
+            raw = re.sub(r"[\t\n\r\v\f]+", " ", raw)  # the reviewer's reason reads as one line of prose
+        text, n = escape_hidden_chars(raw)
+        escaped += n
         return text
 
-    args, n_args = principal_args_view(ch.args)
-    removed += n_args
+    args, report, n_args = principal_args_view(ch.args)
+    escaped += n_args
     lines = [
         f"[approval] {field(ch.tool_call_id)} · {field(ch.role)} · {field(ch.risk)} · {field(ch.tool_name)}",
         f"  cwd: {field(ch.cwd, as_json=True)}",
-        f"  why: {field(redact_secrets_text(str(ch.reason or '')))}",
-        f"  args ({len(args)}), in full:" if args else "  args: none",
+        f"  why: {field(redact_secrets_text(str(ch.reason or '')), prose=True)}",
+        f"  args ({len(args)}):" if args else "  args: none",
         *(f"    {name}: {value}" for name, value in args),
     ]
-    if removed:
-        lines.append(f"  note: {removed} control or text-direction character(s) are not shown.")
+    if report.replaced:
+        lines.append(f"  note: {report.replaced} value(s) in the arguments are replaced by a placeholder "
+                     f"(secret-named keys and secret-looking text), hiding {report.hidden_chars} character(s).")
+    if report.reserialised:
+        lines.append(f"  note: {report.reserialised} argument value(s) written as JSON text are shown "
+                     "re-serialised, not as written.")
+    if report.nesting_cut:
+        lines.append(f"{NESTING_NOTE} {report.nesting_cut} value(s) nested deeper than {REDACT_MAX_DEPTH} levels "
+                     "are not shown.")
+    if escaped:
+        lines.append(f"  note: {escaped} control or text-direction character(s) are shown as \\uXXXX escapes.")
     return "\n".join(lines)
 
 
 def approval_detail(host: Any, identifier: str) -> str | None:
-    """approval_detail_text of the active challenge with this tool call ID or challenge ID; None when there is none."""
-    ch = next((c for c in _active_challenges(host) if identifier and identifier in (c.tool_call_id, c.challenge)), None)
+    """approval_detail_text of the active challenge find_challenge names (its challenge ID first, then a tool call
+    ID); None when there is none."""
+    ch = find_challenge(_active_challenges(host), identifier)
     return None if ch is None else approval_detail_text(ch)
 
 
@@ -89,10 +110,11 @@ class ShownChallenges:
         self._shown: deque[str] = deque(maxlen=limit)
 
     def note(self, ev: dict[str, Any]) -> None:
-        if ev.get("type") == "approval_challenge":
-            ident = str(ev.get("challenge") or ev.get("tool_call_id") or "")
-            if ident:
-                self._shown.append(ident)
+        # only the challenge's own ID: a tool call ID can come back after /clear, so an announcement without one
+        # is not kept (and `last` is refused while nothing else was shown)
+        ident = ev.get("challenge") if ev.get("type") == "approval_challenge" else None
+        if isinstance(ident, str) and ident:
+            self._shown.append(ident)
 
     def resolve(self, line: str) -> tuple[str, str]:
         """(line, "") with a `last` argument replaced by the newest announced challenge's ID (any other line as
@@ -534,12 +556,12 @@ async def _handle_slash_command(
                 emit_fn(f"[approval] Dismissed challenge {dismissed.tool_call_id}.")
             return False
         if arg:
-            ch = next((c for c in challenges if arg in (c.tool_call_id, c.challenge)), None)
+            ch = find_challenge(challenges, arg)
             if ch is None:
                 emit_fn(f"[approval] No active challenge found for {arg!r}.")
             elif cmd == "/approval":
                 emit_fn(approval_detail_text(ch))
-            elif host.approve_challenge_once(arg):
+            elif host.approve_challenge_once(ch.challenge):  # the record shown and checked here, by its own ID
                 emit_fn(f"[approval] Granted one exact-fingerprint retry for {ch.tool_call_id}. "
                         "That identical retry is allowed once without another auto-review; "
                         "the hard safety floor still applies.")

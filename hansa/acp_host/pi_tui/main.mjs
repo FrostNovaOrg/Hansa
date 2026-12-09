@@ -183,17 +183,28 @@ function sanitizeTerminalText(str) {
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
 }
 
-// The approval confirmation shows the host's text as it is, less what a terminal would not draw as text: controls
-// (newlines aside), format characters (text-direction marks, embeddings, overrides and isolates; zero-width
-// characters), lone surrogates and line or paragraph separators. The host removed them already; this is the second
-// line of defence.
+// The approval confirmation shows the host's text as it is, with what a terminal would not draw as text shown as a
+// visible \uXXXX escape (\UXXXXXXXX beyond the BMP), as the host does: controls (newlines aside), format characters
+// (text-direction marks, embeddings, overrides and isolates; zero-width characters), lone surrogates and line or
+// paragraph separators. The host escaped them already; this is the second line of defence, and it never removes one,
+// so two values that differ only by such characters never look the same.
 function sanitizeApprovalText(str) {
-  return sanitizeTerminalText(str).replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, (ch) => (ch === "\n" ? ch : ""));
+  return String(str ?? "").replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, (ch) => {
+    if (ch === "\n") return ch;
+    const cp = ch.codePointAt(0);
+    return cp > 0xffff ? `\\U${cp.toString(16).padStart(8, "0")}` : `\\u${cp.toString(16).padStart(4, "0")}`;
+  });
 }
 
-// the challenge the frontend shows as the newest: the latest created_at (when every one has it), else the last listed
+// The host's note line saying some argument values were nested too deep to show (tui.py NESTING_NOTE): the
+// confirmation refuses its grant key while the text carries it.
+const APPROVAL_NESTING_NOTE = /^ {2}note: nesting cut:/m;
+
+// the challenge the frontend shows as the newest: the latest created_at (when every one has it), else the last listed.
+// Only a challenge with its own challenge ID counts: a tool call ID can come back after /clear.
 function newestChallenge(challenges) {
-  const list = (Array.isArray(challenges) ? challenges : []).filter((c) => c && (c.challenge || c.tool_call_id));
+  const list = (Array.isArray(challenges) ? challenges : [])
+    .filter((c) => c && typeof c.challenge === "string" && c.challenge);
   if (list.length === 0) return null;
   if (list.every((c) => c.created_at != null && Number.isFinite(Number(c.created_at)))) {
     return list.reduce((best, c) => (Number(c.created_at) >= Number(best.created_at) ? c : best));
@@ -976,9 +987,10 @@ class ChallengeSelectList extends SelectList {
 }
 
 // The approve picker's second step: the chosen challenge as `/approval <id>` prints it (the host's text: every
-// argument in full, known keys replaced), wrapped and never cut, scrolled with ↑↓ PgUp/PgDn Home/End. y grants once
-// the text has arrived and its last row has been on screen; Enter does nothing here, so a double Enter never grants;
-// Esc closes without granting.
+// argument, known keys replaced, notes on what differs from what is granted), wrapped and never cut, scrolled with ↑↓
+// PgUp/PgDn Home/End. y grants once the text has arrived and its last row has been on screen, unless the text says
+// some values were nested too deep to show (then y is refused); Enter does nothing here, so a double Enter never
+// grants; Esc closes without granting.
 class ApprovalConfirmView {
   constructor(rowBudget = () => Infinity) {
     this.rowBudget = rowBudget;
@@ -989,19 +1001,25 @@ class ApprovalConfirmView {
     this.maxOffset = 0;
     this.seenEnd = false;
     this.needsEnd = false;  // y was pressed before the end was seen
+    this.incomplete = false;  // the text says some values are not shown: y never grants
+    this.refused = false;  // y was pressed on such a text
   }
   setDetail(ok, text) {
     this.status = ok ? "ready" : "gone";
     this.text = ok ? sanitizeApprovalText(text) : "";
+    this.incomplete = ok && APPROVAL_NESTING_NOTE.test(this.text);
     this.offset = 0;
     this.seenEnd = false;
     this.needsEnd = false;
+    this.refused = false;
   }
   invalidate() {}
   rows(width) {
     if (this.status === "loading") return [cDim("正在读取完整参数…（读取完成前不能放行）")];
     if (this.status === "gone") return [cYellow("该挑战已不在待处理列表中，无法放行。")];
-    const out = [];
+    const out = this.incomplete
+      ? wrapTextWithAnsi("有参数值嵌套过深，未显示（见末尾说明）：此处不能放行。", width).map((row) => cYellow(row))
+      : [];
     for (const line of this.text.split("\n")) {
       for (const row of wrapTextWithAnsi(line, width)) {
         if (visibleWidth(row) <= width) {
@@ -1027,22 +1045,23 @@ class ApprovalConfirmView {
     const all = this.rows(w);
     const rawBudget = Math.floor(Number(this.rowBudget()) - extraFrameRows);
     const budget = Number.isFinite(rawBudget) ? Math.max(2, rawBudget) : Infinity;
-    if (all.length <= budget) {
+    const refusal = "不能放行：有值嵌套过深未显示";
+    if (all.length + (this.refused ? 1 : 0) <= budget) {
       this.offset = 0;
       this.maxOffset = 0;
       this.page = all.length;
       if (this.status === "ready") this.seenEnd = true;
-      return clampLines(all, w);
+      return clampLines(this.refused ? [...all, cYellow(refusal)] : all, w);
     }
     this.page = Math.max(1, budget - 1);  // one row says where in the text this is
     this.maxOffset = all.length - this.page;
     this.offset = Math.min(Math.max(0, this.offset), this.maxOffset);
     if (this.status === "ready" && this.offset >= this.maxOffset) this.seenEnd = true;
     const where = `第 ${this.offset + 1}–${this.offset + this.page} 行 / 共 ${all.length} 行`;
-    // y before the end was seen: the hint leads the row, so a narrow pane still shows it
-    const status = this.needsEnd && !this.seenEnd
-      ? cYellow(`先滚到末尾（End）再按 y · ${where}`)
-      : cGray(`(${where} · ${this.seenEnd ? "↑↓ 滚动" : "↓ PgDn End 看完全部"})`);
+    // y refused, or y before the end was seen: the message leads the row, so a narrow pane still shows it
+    let status = cGray(`(${where} · ${this.seenEnd ? "↑↓ 滚动" : "↓ PgDn End 看完全部"})`);
+    if (this.refused) status = cYellow(`${refusal} · ${where}`);
+    else if (this.needsEnd && !this.seenEnd) status = cYellow(`先滚到末尾（End）再按 y · ${where}`);
     return clampLines([...all.slice(this.offset, this.offset + this.page), status], w);
   }
   handleInput(data) {
@@ -1051,8 +1070,10 @@ class ApprovalConfirmView {
       return;
     }
     if (keyIs(data, "y")) {
-      if (this.status === "ready" && this.seenEnd) this.onConfirm?.();
-      else if (this.status === "ready") this.needsEnd = true;
+      if (this.status !== "ready") return;
+      if (this.incomplete) this.refused = true;
+      else if (this.seenEnd) this.onConfirm?.();
+      else this.needsEnd = true;
       return;
     }
     let offset = this.offset;
@@ -1681,7 +1702,7 @@ function main() {
       minWidth: 48,
       maxHeight: `${APPROVE_PICKER_MAX_HEIGHT_PCT}%`,
     });
-    pendingApprovalDetail = { id, view };
+    pendingApprovalDetail = { id, view, overlay };
     sendJson({ type: "approval_detail", id });
   }
 
@@ -2088,7 +2109,7 @@ function main() {
             : "当前没有显示中的拒绝挑战，未放行任何调用（用法：/approve <id>）");
           return;
         }
-        sendJson({ type: "slash", line: `${cmd} ${dismiss ? "dismiss " : ""}${String(newest.challenge || newest.tool_call_id)}` });
+        sendJson({ type: "slash", line: `${cmd} ${dismiss ? "dismiss " : ""}${newest.challenge}` });
         return;
       }
       if (cmd === "/steer") {
@@ -2431,6 +2452,8 @@ function main() {
       // only the confirmation still open for this very challenge takes the text
       if (pendingApprovalDetail && msg.id === pendingApprovalDetail.id) {
         pendingApprovalDetail.view.setDetail(msg.ok === true, String(msg.text ?? ""));
+        // a text this view refuses to grant from: the footer offers no y
+        if (pendingApprovalDetail.view.incomplete) pendingApprovalDetail.overlay.footerHint = "↑↓ PgUp/PgDn Home/End 滚动 · 不能在此放行 · Esc 关闭";
         tui.requestRender();
       }
       return;
