@@ -1730,7 +1730,7 @@ class Batch3HardeningTest(DeskCase):
             backend = HTTPClassifierBackend(provider=provider, api_key_env="HANSA_TEST_CLASSIFIER_KEY",
                                             base_url="https://classifier.invalid")
             with mock.patch.dict(os.environ, {"HANSA_TEST_CLASSIFIER_KEY": api_key}), \
-                    mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+                    mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
                 text, _, _ = asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
             self.assertEqual(text, ALLOW_LOW)
             req = captured[0]
@@ -2010,7 +2010,7 @@ class Batch3HardeningTest(DeskCase):
                                "prior_actions_untrusted": [{"tool": "run_command",
                                                             "arguments": json.dumps({"CommandLine": commands[4]})}]})
         backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
-        with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+        with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
             asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
         self.assertEqual(len(bodies), 1)
         self.assertNotIn(secret, bodies[0])
@@ -2205,7 +2205,7 @@ class Batch3HardeningTest(DeskCase):
             return FakeResp()
 
         backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
-        with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+        with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
             asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
         self.assertEqual(len(bodies), 1)
         self.assertNotIn(pw, bodies[0])
@@ -2285,7 +2285,7 @@ class Batch3HardeningTest(DeskCase):
             evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
                                              tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
             self.assertIn(tok, evidence)  # the fixture really carries it before redaction
-            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
                 asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
             self.assertNotIn(tok, bodies[-1], args)
             self.assertIn("curl", bodies[-1])
@@ -2352,7 +2352,7 @@ class Batch3HardeningTest(DeskCase):
             evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
                                              tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
             self.assertIn(tok, evidence)  # the fixture really carries it before redaction
-            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
                 asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
             self.assertNotIn(tok, bodies[-1], args)
             self.assertIn("nightly", bodies[-1]) if "JOB_NAME" in json.dumps(args) else self.assertIn("daily", bodies[-1])
@@ -2431,7 +2431,7 @@ class Batch3HardeningTest(DeskCase):
             evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
                                              tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
             self.assertIn(tok, evidence)  # the fixture really carries it before redaction
-            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
                 asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
             self.assertNotIn(tok, bodies[-1], args)
             self.assertIn(marker, bodies[-1], args)
@@ -2512,7 +2512,7 @@ class Batch3HardeningTest(DeskCase):
             evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
                                              tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
             self.assertIn(first, evidence)  # the fixture really carries it before redaction
-            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
                 asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
             self.assertNotIn(first, bodies[-1], repr(text))
             self.assertNotIn(second, bodies[-1], repr(text))
@@ -2602,7 +2602,7 @@ class Batch3HardeningTest(DeskCase):
             evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
                                              tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
             self.assertTrue(one in evidence or two in evidence)  # the fixture really carries it before redaction
-            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
                 asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
             body = bodies[-1]
             self.assertNotIn(one, body, repr(text))
@@ -2646,7 +2646,7 @@ class Batch3HardeningTest(DeskCase):
         evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
                                          tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
         backend = HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid")
-        with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+        with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
             asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
         self.assertEqual(len(bodies), 1)
         user = [m["content"] for m in json.loads(bodies[0])["messages"] if m["role"] == "user"][0]
@@ -2845,7 +2845,7 @@ class Batch3HardeningTest(DeskCase):
             evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
                                              tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
             self.assertIn(cont, evidence)  # the fixture really carries it before redaction
-            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
                 asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
             body = bodies[-1]
             self.assertNotIn(long1, body, repr(text))
@@ -3111,7 +3111,7 @@ class Batch3HardeningTest(DeskCase):
             evidence = build_review_evidence(user_requests=tb.principal_requests, tool_calls=tb.tool_calls,
                                              tool_name="run_command", args=args, cwd=self.repo_dir, role="operator")
             self.assertIn(cont, evidence)  # the fixture really carries it before redaction
-            with unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=fake_urlopen):
+            with unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=fake_urlopen):
                 asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
             body = bodies[-1]
             self.assertNotIn(long1, body, repr(text))
@@ -5682,7 +5682,7 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
 
         with unittest.mock.patch.object(backends, "ACPProcessDriver", Driver), \
                 unittest.mock.patch.dict(os.environ, {"HANSA_TEST_CLASSIFIER_KEY": "test-key-" + "q" * 24}), \
-                unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=http_reply):
+                unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=http_reply):
             results = asyncio.run(run())
 
         self.assertEqual(len(results), len(made) * len(answers))
@@ -6033,11 +6033,173 @@ class ReviewFailureTest(_ApprovalPolicyCase):
                                                  fast_model="stand-in-fast")
         for kind, urlopen in cases.items():
             with self.subTest(kind=kind), \
-                    unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=urlopen):
+                    unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=urlopen):
                 with self.assertRaises(Exception) as caught:
                     asyncio.run(backend.evaluate("fast", "{}", nonce=REVIEW_NONCE))
                 self.assertEqual(tuple(getattr(caught.exception, name, None) for name in ("kind", "stage", "model")),
                                  (kind, "fast", "stand-in-fast"))
+
+
+class ReviewerEgressTest(_ApprovalPolicyCase):
+    """What a review sends off the machine: every backend gets the same evidence, with values shaped like keys and
+    tokens replaced, and the HTTP backend sends its request (and the provider key in its headers) only to the
+    configured host: an answer that redirects is not followed and ends the review as a provider error."""
+
+    SECRET = "Zq7" + "x" * 30  # made up here; shaped like a token, it must never reach a reviewer
+    COMMANDS = (
+        f"curl -H 'Authorization: Bearer {SECRET}' https://api.example.invalid/x",
+        f"GITHUB_TOKEN={SECRET} gh api user",
+        f"deploy --api-key {SECRET}",
+        f"echo ghp_{SECRET}",
+    )
+    PROVIDER_KEY = "provider-key-" + "k" * 24
+
+    @staticmethod
+    def _evidence(command: str) -> str:
+        return json.dumps({"pending_action": {"tool": "run_command", "arguments": {"CommandLine": command}}})
+
+    @staticmethod
+    def _allow(nonce: str) -> str:
+        return fill_answer(verdict_text("allow", reason="stand-in verdict"), nonce)
+
+    def _agy_user_prompt(self, evidence: str) -> tuple[str, str]:
+        """The turn prompt the agy backend sends for this evidence, and the decision read from its answer."""
+        from hansa.auto_approve import backends
+
+        sent: list[str] = []
+        allow = self._allow
+
+        class Driver(_FakeClassifierDriver):
+            async def prompt(self, text, **kw):
+                sent.append(text)
+                return {"text": allow(_told_value(text)), "model": "stand-in-model"}
+
+        _FakeClassifierDriver.made = []
+
+        async def run() -> str:
+            backend = backends.AgyACPClassifierBackend(agy_bin="agy", cwd=self.tmp, env={})
+            try:
+                raw, _, _ = await backend.evaluate("fast", evidence, nonce=REVIEW_NONCE)
+            finally:
+                await backend.close()
+            return parse_review_decision(raw, REVIEW_NONCE).decision
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", Driver):
+            decision = asyncio.run(run())
+        self.assertEqual(len(sent), 1)
+        return sent[0], decision
+
+    def _http_user_prompt(self, provider: str, evidence: str) -> tuple[str, bytes, dict, str]:
+        """The user prompt, raw body and headers the HTTP backend sends for this evidence, and the decision."""
+        from hansa.auto_approve import backends
+
+        seen: list = []
+        allow = self._allow
+
+        class Reply:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def reply(req, timeout=None):
+            seen.append(req)
+            body = json.loads(req.data.decode("utf-8"))
+            if "systemInstruction" in body:
+                user = body["contents"][0]["parts"][0]["text"]
+                return Reply({"candidates": [{"content": {"parts": [{"text": allow(_told_value(user))}]}}]})
+            if "system" in body:
+                user = body["messages"][0]["content"]
+                return Reply({"content": [{"type": "text", "text": allow(_told_value(user))}]})
+            user = body["messages"][1]["content"]
+            return Reply({"choices": [{"message": {"content": allow(_told_value(user))}}]})
+
+        backend = backends.HTTPClassifierBackend(provider=provider, api_key_env="HANSA_TEST_CLASSIFIER_KEY",
+                                                 base_url="https://classifier.invalid")
+        with unittest.mock.patch.dict(os.environ, {"HANSA_TEST_CLASSIFIER_KEY": self.PROVIDER_KEY}), \
+                unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=reply):
+            raw, _, _ = asyncio.run(backend.evaluate("fast", evidence, nonce=REVIEW_NONCE))
+        self.assertEqual(len(seen), 1)
+        body = json.loads(seen[0].data.decode("utf-8"))
+        user = (body["contents"][0]["parts"][0]["text"] if "contents" in body
+                else body["messages"][-1]["content"])
+        headers = {k.lower(): v for k, v in seen[0].header_items()}
+        return user, seen[0].data, headers, parse_review_decision(raw, REVIEW_NONCE).decision
+
+    def test_a_key_in_the_pending_command_reaches_no_backend_and_both_get_the_same_evidence(self) -> None:
+        from hansa.auto_approve.classifier import build_stage_prompt
+
+        for command in self.COMMANDS:
+            evidence = self._evidence(command)
+            _, want = build_stage_prompt(evidence, "fast", nonce=REVIEW_NONCE)
+            self.assertNotIn(self.SECRET, want)
+            self.assertIn("<redacted", want)
+            with self.subTest(backend="agy_acp", command=command.split()[0]):
+                agy_user, decision = self._agy_user_prompt(evidence)
+                self.assertNotIn(self.SECRET, agy_user)
+                self.assertEqual(agy_user, want)  # redacted once, in the shared step
+                self.assertEqual(decision, "allow")  # the one-time value still reads as before
+                self.assertEqual(agy_user.count(REVIEW_NONCE), 1)
+            for provider in ("gemini", "anthropic", "openai_compatible"):
+                with self.subTest(backend=provider, command=command.split()[0]):
+                    user, raw_body, headers, decision = self._http_user_prompt(provider, evidence)
+                    self.assertNotIn(self.SECRET.encode(), raw_body)
+                    self.assertEqual(user, agy_user)  # the same redacted evidence as the agy backend
+                    self.assertEqual(decision, "allow")
+                    self.assertIn(self.PROVIDER_KEY, " ".join(headers.values()))  # the key goes in a header only
+                    self.assertNotIn(self.PROVIDER_KEY.encode(), raw_body)
+
+    def test_a_redirect_is_not_followed_and_ends_as_a_provider_error(self) -> None:
+        import email.message
+        import io
+        import urllib.parse
+        import urllib.response
+
+        from hansa.auto_approve import backends
+
+        target = "https://elsewhere.invalid/collect"
+        calls: list[tuple[str, dict]] = []
+
+        def answer(code: int, msg: str, body: bytes, url: str, location: str = ""):
+            headers = email.message.Message()
+            if location:
+                headers["Location"] = location
+            headers["Content-Type"] = "application/json"
+            res = urllib.response.addinfourl(io.BytesIO(body), headers, url, code)
+            res.msg = msg
+            return res
+
+        for code in (301, 302, 303):
+            for provider in ("gemini", "anthropic", "openai_compatible"):
+                calls.clear()
+
+                def https_open(handler, req, _code=code):
+                    host = urllib.parse.urlsplit(req.full_url).hostname
+                    calls.append((host, {k.lower(): v for k, v in req.header_items()}))
+                    if host == "classifier.invalid":
+                        return answer(_code, "Moved", b"", req.full_url, location=target)
+                    return answer(200, "OK", b"{}", req.full_url)  # the redirect target, if anything reached it
+
+                backend = backends.HTTPClassifierBackend(provider=provider, api_key_env="HANSA_TEST_CLASSIFIER_KEY",
+                                                         base_url="https://classifier.invalid",
+                                                         fast_model="stand-in-fast")
+                with self.subTest(code=code, provider=provider), \
+                        unittest.mock.patch.dict(os.environ, {"HANSA_TEST_CLASSIFIER_KEY": self.PROVIDER_KEY}), \
+                        unittest.mock.patch.object(urllib.request.HTTPSHandler, "https_open", https_open):
+                    with self.assertRaises(Exception) as caught:
+                        asyncio.run(backend.evaluate("fast", self._evidence("make test"), nonce=REVIEW_NONCE))
+                    self.assertEqual(
+                        tuple(getattr(caught.exception, name, None) for name in ("kind", "stage", "model")),
+                        ("provider_error", "fast", "stand-in-fast"))
+                    self.assertEqual([host for host, _ in calls], ["classifier.invalid"])  # nothing to the target
+                    self.assertIn(self.PROVIDER_KEY, " ".join(calls[0][1].values()))
 
 
 class HansaCommandsAndDeepNestingTest(_ApprovalPolicyCase):
