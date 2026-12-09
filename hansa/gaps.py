@@ -1,10 +1,12 @@
-"""Verification notes, kept and marked in the verification's task record."""
+"""Verification notes and their fixed, later, wontfix or queued marks."""
 from __future__ import annotations
 
 import re
+import sys
 import time
 
-from .desk import Desk, now
+from . import after
+from .desk import Desk, lane_place, now, work_lane_problem
 
 
 def outside_fences(lines: list[str]) -> list[bool]:
@@ -114,7 +116,7 @@ def page_list(desk: Desk) -> list[dict]:
     for n in all_notes(desk):
         row = {k: desk.redact(n[k]) for k in ("id", "task", "title", "text")}
         row["mark"] = {k: desk.redact(v) if isinstance(v, str) else v
-                       for k, v in (n.get("mark") or {}).items() if k in ("kind", "why", "by", "at")}
+                       for k, v in (n.get("mark") or {}).items() if k in ("kind", "why", "by", "at", "task")}
         rows.append(row)
     return rows
 
@@ -128,9 +130,9 @@ def _verification(desk: Desk, nid: str) -> dict:
     raise SystemExit(f"hansa: no verification note {nid}; nothing was changed")
 
 
-def _mark_command(nid: str) -> str:
-    """The command that marks this note, for the reader to copy."""
-    return f'next: hansa gaps mark {nid} fixed|later|wontfix "why"'
+def mark_usage(nid: str = "ID", *, prefix: str = "hansa gaps ") -> str:
+    command = f"{prefix}mark {nid}"
+    return f'{command} fixed|later|wontfix "why" or {command} queued T ["why"]'
 
 
 def show(desk: Desk, nid: str) -> str:
@@ -140,10 +142,17 @@ def show(desk: Desk, nid: str) -> str:
     stamp = lambda at: time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(at))
     note = Desk.display_text(n["text"], indent="  ", width=None)
     why = Desk.display_text(mark.get("why", ""), width=None) if mark else "—"
+    fix = ""
+    if mark.get("kind") == "queued":
+        task = mark["task"]
+        latest, _ = after.latest_retries([task], desk.tasks())[task]
+        fix = f"fix task: {task}\n"
+        if latest != task:
+            fix += f"latest retry: {latest}\n"
     return (f"{nid} · task {n['task']}: {n['title']}\nkept: {stamp(n['kept'])}\n"
-            + f"mark: {mark.get('kind', 'not marked')}\nwhy: {why}\n"
+            + f"mark: {mark.get('kind', 'not marked')}\n" + fix + f"why: {why}\n"
             + (f"by: {mark['by']}\nmarked: {stamp(mark['at'])}\n" if mark else "")
-            + f"\nnote:\n{note}" + ("" if mark else "\n" + _mark_command(nid)))
+            + f"\nnote:\n{note}" + ("" if mark else "\nnext: " + mark_usage(nid)))
 
 
 def list_text(desk: Desk, include_marked=False) -> str:
@@ -154,23 +163,110 @@ def list_text(desk: Desk, include_marked=False) -> str:
             continue
         line = f"{n['id']}  {n['task']}  {Desk.display_text(n['text'].splitlines()[0], width=160)}"
         if include_marked:
-            line += f"  [{mark.get('kind', 'not marked')}]" + (
-                f" {Desk.display_text(mark.get('why', ''), width=None)}" if mark else "")
+            kind = mark.get("kind", "not marked")
+            label = f"{kind} {mark['task']}" if kind == "queued" else kind
+            line += f"  [{label}]"
+            if mark.get("why"):
+                line += " " + Desk.display_text(mark["why"], width=None)
         lines.append(line)
         if not mark:
-            lines.append(_mark_command(n["id"]))
+            lines.append("next: " + mark_usage(n["id"]))
     return "\n".join(lines) if lines else "no verification notes" + ("" if include_marked else " not marked")
 
 
-def mark(desk: Desk, nid: str, kind: str, why: str, by: str, session=None) -> None:
-    if kind not in ("fixed", "later", "wontfix"):
-        raise SystemExit("hansa: mark must be fixed, later or wontfix; nothing was changed")
-    if not why.strip():
+def _task_target(settings: dict, task: dict) -> tuple | None:
+    if task.get("merge_repo") and task.get("merge_base"):
+        return task["merge_repo"], task["merge_base"]
+    if task.get("after_target"):
+        return task["after_target"]["repo"], task["after_target"]["base"]
+    lanes = settings["lanes"]
+    if task.get("lane"):
+        target = lane_place(lanes.get(task["lane"]))
+        if target:
+            return task.get("repo") or target[0], target[1]
+        return None
+    targets = {lane_place(lanes[name]) for name in lanes if not work_lane_problem(settings, name)}
+    return next(iter(targets)) if len(targets) == 1 else None
+
+
+def _settled_mark(mark: dict, latest: str, task: dict) -> dict | None:
+    if task.get("state") == "merged":
+        return {"kind": "fixed", "why": f"{latest} merged", "by": "hansa", "at": now()}
+    if task.get("state") == "cancelled" or (task.get("state") == "blocked" and task.get("closed")):
+        return None
+    return mark
+
+
+def _with_mark(note: dict, mark: dict | None) -> dict:
+    note = dict(note)
+    if mark is None:
+        note.pop("mark", None)
+    else:
+        note["mark"] = mark
+    return note
+
+
+def _queued_updates(tasks: list):
+    queued = {mark["task"] for m in tasks for n in m.get("verification_notes", [])
+              if (mark := n.get("mark") or {}).get("kind") == "queued"}
+    if not queued:
+        return
+    retries = after.latest_retries(queued, tasks)
+    for m in tasks:
+        notes = m.get("verification_notes") or []
+        updated = []
+        for n in notes:
+            mark = n.get("mark") or {}
+            if mark.get("kind") == "queued":
+                settled = _settled_mark(mark, *retries[mark["task"]])
+                if settled is not mark:
+                    n = _with_mark(n, settled)
+            updated.append(n)
+        if updated != notes:
+            yield m["id"], updated
+
+
+def settle_queued(desk: Desk, tasks: list | None = None) -> None:
+    """Use saved task ends so interrupted writes can be retried and a new mark always wins.
+
+    The dispatcher's snapshot can rule out work. Re-read under the lock before changing any notes.
+    """
+    if tasks is not None and next(_queued_updates(tasks), None) is None:
+        return
+    try:
+        with desk.lock():
+            for vid, notes in _queued_updates(desk.tasks()):
+                desk.update(vid, verification_notes=notes)
+    except OSError as e:
+        print(f"hansa: could not settle queued verification notes ({desk.redact(str(e))})", file=sys.stderr)
+
+
+def mark(desk: Desk, nid: str, kind: str, why: str, by: str, session=None, *, task: str | None = None) -> None:
+    if kind not in ("fixed", "later", "wontfix", "queued"):
+        raise SystemExit("hansa: mark must be fixed, later, wontfix or queued; nothing was changed")
+    if kind == "queued" and not task:
+        raise SystemExit("hansa: queued needs the task id; nothing was changed")
+    if kind != "queued" and not why.strip():
         raise SystemExit("hansa: why is required; nothing was changed")
     with desk.lock():
         m = _verification(desk, nid)
+        notes = m["verification_notes"]
         record = {"kind": kind, "why": desk.redact(why.strip()), "by": by, "at": now()}
         if session:
             record["session"] = session
-        desk.change(m["id"], lambda current: {"verification_notes": [
-            {**n, "mark": record} if n["id"] == nid else n for n in current["verification_notes"]]})
+        if kind == "queued":
+            fix = desk.meta(task)
+            if fix.get("kind") == "verify":
+                raise SystemExit(f"hansa: {task} is a verification; queued needs a work task; nothing was changed")
+            subject = next(n["task"] for n in notes if n["id"] == nid)
+            settings = desk.settings()
+            target = _task_target(settings, desk.meta(subject))
+            fix_target = _task_target(settings, fix)
+            if not target or not fix_target:
+                unknown = subject if not target else task
+                raise SystemExit(f"hansa: {unknown} has no known repository and base branch; nothing was changed")
+            if fix_target != target:
+                difference = "repository" if fix_target[0] != target[0] else "base branch"
+                raise SystemExit(f"hansa: {task} is on another {difference} than {subject}; nothing was changed")
+            record = _settled_mark({**record, "task": task}, *after.latest_retries([task], desk.tasks())[task])
+        desk.update(m["id"], verification_notes=[_with_mark(n, record) if n["id"] == nid else n for n in notes])

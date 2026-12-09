@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import account, after, build, installed, installed_text, pictures, project_files, session_vars, without_session
+from . import account, after, build, gaps, installed, installed_text, pictures, project_files, session_vars, without_session
 from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
                    DEFAULT_COOL_MINUTES, LANE_MERGE_BATCH,
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
@@ -852,6 +852,8 @@ class Dispatcher:
         token = SERVE_ERRORS.set(errors)
         try:
             self._tick()
+            with serve_step():  # recover interrupted note writes from the round's last task snapshot
+                gaps.settle_queued(self.desk, self.read[1])
         finally:
             SERVE_ERRORS.reset(token)
         if errors:

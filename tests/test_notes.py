@@ -30,6 +30,10 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class NotesTest(DeskCase):
+    @staticmethod
+    def gap_mark_hint(nid):
+        return f'next: hansa gaps mark {nid} fixed|later|wontfix "why" or hansa gaps mark {nid} queued T ["why"]'
+
     # -- the page's route to one kept picture (web.py, /api/picture; pictures.kept_bytes) --------------------------
     def test_a_run_stopped_at_the_time_ceiling_with_no_call_has_its_notes_alone(self):
         from hansa import run
@@ -527,16 +531,16 @@ class NotesTest(DeskCase):
         tid, vid = self.gaps_verification("## Notes\n- Restart during cleanup.\n- Old settings.\n- Failed write.")
         self.assertEqual(self.hansa("gaps").splitlines(), [
             f"{vid}.1  {tid}  - Restart during cleanup.",
-            f'next: hansa gaps mark {vid}.1 fixed|later|wontfix "why"',
+            self.gap_mark_hint(f"{vid}.1"),
             f"{vid}.2  {tid}  - Old settings.",
-            f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"',
+            self.gap_mark_hint(f"{vid}.2"),
             f"{vid}.3  {tid}  - Failed write.",
-            f'next: hansa gaps mark {vid}.3 fixed|later|wontfix "why"'])
+            self.gap_mark_hint(f"{vid}.3")])
         shown = self.hansa("gaps", "show", f"{vid}.1")
         for word in (f"{vid}.1", tid, "Add hello.txt", "not marked", "why: —", "kept:", "- Restart during cleanup."):
             self.assertIn(word, shown)
         self.assertEqual(shown.splitlines()[-1],
-                         f'next: hansa gaps mark {vid}.1 fixed|later|wontfix "why"')
+                         self.gap_mark_hint(f"{vid}.1"))
         notes = self.desk.meta(vid)["verification_notes"]
         self.assertEqual([(n["id"], n["task"], n["title"]) for n in notes],
                          [(f"{vid}.{i}", tid, "Add hello.txt") for i in (1, 2, 3)])
@@ -548,15 +552,15 @@ class NotesTest(DeskCase):
         tid, vid = self.gaps_verification("## Notes\n- First gap.\n- Second gap.")
         self.assertEqual(self.hansa("gaps").splitlines(), [
             f"{vid}.1  {tid}  - First gap.",
-            f'next: hansa gaps mark {vid}.1 fixed|later|wontfix "why"',
+            self.gap_mark_hint(f"{vid}.1"),
             f"{vid}.2  {tid}  - Second gap.",
-            f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"'])
+            self.gap_mark_hint(f"{vid}.2")])
         shown = self.hansa("gaps", "show", f"{vid}.2")
         self.assertEqual(shown.splitlines()[-1],
-                         f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"')
+                         self.gap_mark_hint(f"{vid}.2"))
 
     def test_verification_gaps_show_indents_note_lines_under_a_note_label(self):
-        copied = 'next: hansa gaps mark t9999.1 fixed|later|wontfix "why"'
+        copied = self.gap_mark_hint("t9999.1")
         _, vid = self.gaps_verification("## Notes\n- A gap.\n" + copied)
         nid = f"{vid}.1"
         self.assertEqual(self.desk.meta(vid)["verification_notes"][0]["text"], "- A gap.\n" + copied)
@@ -564,8 +568,8 @@ class NotesTest(DeskCase):
         label = lines.index("note:")
         self.assertEqual(lines[label + 1:label + 3], ["  - A gap.", "  " + copied])
         self.assertEqual([x for x in lines if x.startswith("next:")],
-                         [f'next: hansa gaps mark {nid} fixed|later|wontfix "why"'])
-        self.assertEqual(lines[-1], f'next: hansa gaps mark {nid} fixed|later|wontfix "why"')
+                         [self.gap_mark_hint(nid)])
+        self.assertEqual(lines[-1], self.gap_mark_hint(nid))
 
     def test_verification_gaps_show_and_list_write_escapes_as_text(self):
         tid, vid = self.gaps_verification("## Notes\n- Seen \x1b[31mred\x1b[0m twice.")
@@ -668,9 +672,9 @@ class NotesTest(DeskCase):
             "- " + "x" * 180 + "\n# After\n- Not a note.")
         self.assertEqual(self.hansa("gaps").splitlines(),
                          [f"{vid}.1  {tid}  - Restart.",
-                          f'next: hansa gaps mark {vid}.1 fixed|later|wontfix "why"',
+                          self.gap_mark_hint(f"{vid}.1"),
                           f"{vid}.2  {tid}  - " + "x" * 157 + "…",
-                          f'next: hansa gaps mark {vid}.2 fixed|later|wontfix "why"'])
+                          self.gap_mark_hint(f"{vid}.2")])
         shown = self.hansa("gaps", "show", f"{vid}.1")
         self.assertIn("  - Restart.\n    Continued evidence.\n    - A sub-item.\n      1. More evidence.", shown)
         for word in ("Superseded", "Quoted", "Not a note", "VERDICT:"):
@@ -707,9 +711,9 @@ class NotesTest(DeskCase):
         _, second = self.gaps_verification("Notes\n=====\n* Second gap.", tid=tid)
         self.assertEqual(self.hansa("gaps").splitlines(),
                          [f"{first}.1  {tid}  1. First gap.",
-                          f'next: hansa gaps mark {first}.1 fixed|later|wontfix "why"',
+                          self.gap_mark_hint(f"{first}.1"),
                           f"{second}.1  {tid}  * Second gap.",
-                          f'next: hansa gaps mark {second}.1 fixed|later|wontfix "why"'])
+                          self.gap_mark_hint(f"{second}.1")])
         self.assertIn("verification notes: 2 not marked (hansa gaps)", self.hansa("status"))
 
     def test_verification_gaps_marks_replace_and_survive_a_server_restart(self):
@@ -740,13 +744,177 @@ class NotesTest(DeskCase):
         before = (self.desk.tasks_dir / vid / "meta.json").read_bytes()
         for args, words in (((nid, "later"), "why is required"),
                             ((nid, "later", "   "), "why is required"),
-                            ((nid, "unknown", "a reason"), "mark must be fixed, later or wontfix"),
+                            ((nid, "unknown", "a reason"), "mark must be fixed, later, wontfix or queued"),
                             ((f"{vid}.99", "later", "a reason"), f"no verification note {vid}.99"),
                             (("../../bad.1", "fixed", "a reason"), "no verification note")):
             with self.subTest(args=args):
                 self.assertIn(words, self.refused("gaps", "mark", *args))
                 self.assertEqual((self.desk.tasks_dir / vid / "meta.json").read_bytes(), before)
         self.assertIn("no verification note", self.refused("gaps", "show", "t9999.1"))
+
+    def queued_gap_note(self):
+        subject = self.desk.new_task("The work under review", lane="a", state="done")
+        vid = self.record_gap_notes(subject, "## Notes\n- A gap.")
+        return subject, vid, f"{vid}.1"
+
+    def test_queued_gap_names_its_task_and_latest_retry_and_leaves_status(self):
+        _, vid, nid = self.queued_gap_note()
+        task = self.desk.new_task("Fix the gap")
+        out = self.hansa("gaps", "mark", nid, "queued", task)
+        self.assertIn("mark: queued", out)
+        self.assertIn(f"fix task: {task}", out)
+        self.assertNotIn("latest retry", out)
+        mark = self.desk.meta(vid)["verification_notes"][0]["mark"]
+        self.assertEqual((mark["kind"], mark["task"], mark["why"]), ("queued", task, ""))
+        self.assertNotIn(nid, self.hansa("gaps"))
+        self.assertNotIn("verification notes:", self.hansa("status"))
+        self.assertTrue(self.hansa("gaps", "--all").rstrip().endswith(f"[queued {task}]"))
+        self.hansa("gaps", "mark", nid, "queued", task, "Handle the old records")
+        self.assertIn(f"[queued {task}] Handle the old records", self.hansa("gaps", "--all"))
+        self.desk.update(task, state="failed")
+        retry = self.hansa("retry", task, "--fresh").split()[0]
+        shown = self.hansa("gaps", "show", nid)
+        self.assertIn(f"fix task: {task}", shown)
+        self.assertIn(f"latest retry: {retry}", shown)
+
+    def test_queued_gap_refuses_unknown_verification_and_different_targets(self):
+        subject, vid, nid = self.queued_gap_note()
+        self.git_out("branch", "maintenance")
+        separate = self.tmp / "separate"
+        self.git_out("clone", "-q", str(self.repo), str(separate))
+        self.hansa("lane", "add", "other", "--repo", str(separate))
+        self.hansa("lane", "add", "backport", "--like", "a", "--base", "maintenance")
+        other = self.desk.new_task("Work elsewhere", lane="other")
+        backport = self.desk.new_task("Work on maintenance", lane="backport")
+        unassigned = self.desk.new_task("Work on any lane")
+        review = self.desk.new_task("Attempt to verify the fix", kind="verify", parent=subject)
+        self.hansa("gaps", "mark", nid, "later", "Original decision")
+        path = self.desk.tasks_dir / vid / "meta.json"
+        before = path.read_bytes()
+        for args, expected in (((), ("queued", "task id")),
+                               (("t9999",), ("t9999", "no task")),
+                               ((vid,), (vid, "verification", "work task")),
+                               ((review,), (review, "verification", "work task")),
+                               ((other,), (other, subject, "another repository")),
+                               ((backport,), (backport, subject, "another base branch")),
+                               ((unassigned,), (unassigned, "no known repository and base branch")),
+                               ((other, "why", "extra"), ('queued T ["why"]',))):
+            with self.subTest(args=args):
+                out = self.refused("gaps", "mark", nid, "queued", *args)
+                for words in expected:
+                    self.assertIn(words, out)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_queued_gap_is_fixed_immediately_by_a_merged_task_or_retry(self):
+        _, vid, nid = self.queued_gap_note()
+        first = self.desk.new_task("Attempt the fix", lane="a", state="failed")
+        merged = self.desk.new_task("Finish the fix", lane="a", state="merged", parent=first,
+                                    merge_repo=str(self.repo.resolve()), merge_base="main")
+        # The retry record is already written even if its parent's replaced_by never reached disk.
+        for task in (merged, first):
+            with self.subTest(task=task):
+                out = self.hansa("gaps", "mark", nid, "queued", task, "Handle the old records")
+                self.assertIn("mark: fixed", out)
+                self.assertIn(f"why: {merged} merged", out)
+                mark = self.desk.meta(vid)["verification_notes"][0]["mark"]
+                self.assertEqual(set(mark), {"kind", "why", "by", "at"})
+                self.assertEqual((mark["kind"], mark["why"], mark["by"]), ("fixed", f"{merged} merged", "hansa"))
+
+    def test_queued_gap_reopens_when_the_work_is_closed_or_cancelled(self):
+        _, vid, nid = self.queued_gap_note()
+        for state, command in (("done", "close"), ("failed", "close"), ("blocked", "close"), ("queued", "cancel")):
+            with self.subTest(state=state, command=command):
+                task = self.desk.new_task("Fix the gap", lane="a", state=state)
+                self.hansa("gaps", "mark", nid, "queued", task)
+                self.hansa(command, task)
+                self.assertNotIn("mark", self.desk.meta(vid)["verification_notes"][0])
+                self.assertIn(nid, self.hansa("gaps"))
+                self.assertIn("verification notes: 1 not marked", self.hansa("status"))
+
+    def test_queued_gap_follows_open_retries_and_waits_if_the_failed_parent_is_restored(self):
+        _, vid, nid = self.queued_gap_note()
+        task = self.desk.new_task("Fix the gap", lane="a", state="failed")
+        self.hansa("gaps", "mark", nid, "queued", task)
+        self.desk.pause("Keep the retry queued")
+        Dispatcher(self.desk).tick()
+        self.assertIn(f"[queued {task}]", self.hansa("gaps", "--all"))
+        retry = self.hansa("retry", task, "--fresh").split()[0]
+        self.assertIn(f"{task} restored to failed", self.hansa("cancel", retry))
+        self.assertEqual(self.desk.meta(vid)["verification_notes"][0]["mark"]["task"], task)
+        self.assertNotIn("latest retry", self.hansa("gaps", "show", nid))
+        retry = self.hansa("retry", task, "--fresh").split()[0]
+        self.desk.update(retry, state="done")
+        self.hansa("close", retry)
+        self.assertIn(nid, self.hansa("gaps"))
+
+    def test_queued_gap_reopens_when_a_running_fix_finishes_cancelled(self):
+        from hansa import run
+        _, vid, nid = self.queued_gap_note()
+        task = self.desk.new_task("Fix the gap", lane="a")
+        self.hansa("gaps", "mark", nid, "queued", task)
+        proc = run.start(self.desk, task, "a", "claude")
+        proc.wait(timeout=60)
+        self.hansa("cancel", task)
+        self.assertIn(f"[queued {task}]", self.hansa("gaps", "--all"))
+        self.assertEqual(run.finish(self.desk, task, proc.returncode)["state"], "cancelled")
+        self.assertNotIn("mark", self.desk.meta(vid)["verification_notes"][0])
+
+    def test_replacing_a_queued_gap_leaves_only_the_new_mark_in_force(self):
+        _, vid, nid = self.queued_gap_note()
+        new_task = self.desk.new_task("New fix", lane="a", state="done")
+        for kind, args in (("fixed", ("New reason",)), ("later", ("New reason",)), ("wontfix", ("New reason",)),
+                           ("queued", (new_task, "New reason"))):
+            with self.subTest(kind=kind):
+                old = self.desk.new_task("Old fix", lane="a", state="done")
+                self.hansa("gaps", "mark", nid, "queued", old, "Old reason")
+                self.hansa("gaps", "mark", nid, kind, *args)
+                self.hansa("close", old)
+                mark = self.desk.meta(vid)["verification_notes"][0]["mark"]
+                self.assertEqual((mark["kind"], mark["why"], mark.get("task")),
+                                 (kind, "New reason", new_task if kind == "queued" else None))
+        self.hansa("close", new_task)
+        self.assertIn(nid, self.hansa("gaps"))
+
+    def test_queued_gaps_recover_at_startup_and_on_the_next_merge_or_close(self):
+        _, vid, nid = self.queued_gap_note()
+        for repair in ("serve", "merge", "close"):
+            with self.subTest(repair=repair):
+                fix = self.desk.new_task("Fix the gap", lane="a", state="done")
+                self.hansa("gaps", "mark", nid, "queued", fix)
+                # Save the task's end without its note, as when the process stopped between writes.
+                self.desk.update(fix, state="merged" if repair != "close" else "cancelled")
+                self.assertIn(f"[queued {fix}]", self.hansa("gaps", "--all"))
+                if repair == "serve":
+                    Dispatcher(Desk(self.desk.root)).tick()
+                elif repair == "merge":
+                    _, other, _ = self.two_lanes(names=("repair-a.txt", "repair-b.txt"))
+                    self.assertIn("merged into main", self.hansa("merge", other))
+                else:
+                    other = self.desk.new_task("Finished unrelated work", lane="a", state="done")
+                    self.hansa("close", other)
+                record = self.desk.meta(vid)["verification_notes"][0]
+                if repair == "close":
+                    self.assertNotIn("mark", record)
+                else:
+                    self.assertEqual(record["mark"]["why"], f"{fix} merged")
+
+    def test_a_failed_gap_write_keeps_the_task_end_and_is_retried(self):
+        _, vid, nid = self.queued_gap_note()
+        task = self.desk.new_task("Finish the fix", lane="a", state="done")
+        self.hansa("gaps", "mark", nid, "queued", task)
+        update = Desk.update
+
+        def fail_note_write(desk, tid, **fields):
+            if tid == vid and "verification_notes" in fields:
+                raise OSError("the note could not be saved")
+            return update(desk, tid, **fields)
+
+        with unittest.mock.patch.object(Desk, "update", fail_note_write), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn("closed without merging", self.hansa("close", task))
+        self.assertIn("could not settle queued verification notes", err.getvalue())
+        self.assertIn(f"[queued {task}]", self.hansa("gaps", "--all"))
+        Dispatcher(Desk(self.desk.root)).tick()
+        self.assertIn(nid, self.hansa("gaps"))
 
     def test_verification_gaps_empty_desk_has_no_status_line(self):
         self.assertEqual(self.hansa("gaps").strip(), "no verification notes not marked")
@@ -887,11 +1055,17 @@ class NotesTest(DeskCase):
     @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
     def test_web_gaps_page_filters_translates_plain_text_and_opens_closed_task_details(self):
         from hansa import web
-        tid, _ = self.known_gap_records()
+        tid, vid = self.known_gap_records()
+        fix = self.desk.new_task("Fix the gap")
+        self.desk.change(vid, lambda m: {"verification_notes": [*m["verification_notes"],
+                         {"id": f"{vid}.4", "task": tid, "title": m["title"], "kept": now(), "text": "- A queued gap."}]})
+        self.hansa("gaps", "mark", f"{vid}.4", "queued", fix, "Use the saved settings")
         headers = {"Authorization": "Bearer " + self.desk.web_token()}
         replies = {"/api/gaps": self.web_request("/api/gaps", headers=headers)[1],
                    "/api/task?id=" + tid: self.web_request("/api/task?id=" + tid, headers=headers)[1],
+                   "/api/task?id=" + fix: self.web_request("/api/task?id=" + fix, headers=headers)[1],
                    "pagePreferences": {"session": {"hansa.token": "example-page-key"}}}
+        self.assertEqual(replies["/api/gaps"][3]["mark"]["task"], fix)
         harness = self.tmp / "gaps-page.js"
         harness.write_text(self.PAGE_HARNESS)
         for language in ("en", "zh"):

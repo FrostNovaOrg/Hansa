@@ -1568,6 +1568,8 @@ def cmd_cancel(a):
                                                     if m["state"] == "failed" and not m.get("closed") else ""))
         if m["state"] != "merging":
             close_verification(desk, m, f"closed: {a.id} was cancelled", by)
+        if m["state"] == "queued" and m.get("kind") != "verify":
+            gaps.settle_queued(desk)
     if m["state"] == "running":
         stop(m.get("pid"), m.get("pid_start", ""))
     if m["state"] == "merging":
@@ -1610,6 +1612,7 @@ def cmd_close(a):
             desk.update(a.id, state="cancelled", error="closed without merging", cancel_by=by,
                         **({"failed_error": m.get("error") or ""} if m["state"] == "failed" else {}))
         close_verification(desk, m, f"closed: {a.id} was cancelled", by)
+        gaps.settle_queued(desk)
         waiting = []
         if m.get("kind") != "verify":
             tasks = desk.tasks()
@@ -4264,18 +4267,20 @@ def cmd_memory_floor(a):
 
 def cmd_gaps(a):
     desk = Desk.find(a.desk)
-    if a.words and a.words[0] == "mark" and len(a.words) in (3, 4) and not a.all:
-        _, nid, kind, *why = a.words
-        gaps.mark(desk, nid, kind, why[0] if why else "", acting_role(getpass.getuser()),
-                  notify.session_here())
-        print(gaps.show(desk, nid))
-    elif len(a.words) == 2 and a.words[0] == "show" and not a.all:
+    if a.words[:1] == ["mark"] and len(a.words) >= 3 and not a.all:
+        _, nid, kind, *args = a.words
+        if len(args) <= (2 if kind == "queued" else 1):
+            task = args.pop(0) if kind == "queued" and args else None
+            gaps.mark(desk, nid, kind, args[0] if args else "", acting_role(getpass.getuser()),
+                      notify.session_here(), task=task)
+            print(gaps.show(desk, nid))
+            return
+    if len(a.words) == 2 and a.words[0] == "show" and not a.all:
         print(gaps.show(desk, a.words[1]))
     elif not a.words:
         print(gaps.list_text(desk, a.all))
     else:
-        raise SystemExit('hansa: use hansa gaps [--all], hansa gaps show ID, or hansa gaps mark ID '
-                         'fixed|later|wontfix "why"; nothing was changed')
+        raise SystemExit(f"hansa: use hansa gaps [--all], hansa gaps show ID, or {gaps.mark_usage()}; nothing was changed")
 
 
 def cmd_notes(a):
@@ -5051,15 +5056,17 @@ def main(argv=None):
     q.epilog = see_more("linux-sandbox")
     p = add("gaps", cmd_gaps, "verification notes: list those not marked, oldest first; --all includes marks and why")
     p.description += ('. hansa gaps show ID prints a whole note, its task and title, when it was kept, and its mark, '
-                      'why, who and when. hansa gaps mark ID fixed|later|wontfix "why" replaces its mark; why is '
-                      'required. Every unmarked note, in the list and in show, ends with the mark command to copy. '
+                      f'why, who and when. Use {gaps.mark_usage()} to replace its mark. Only queued allows a missing '
+                      'reason. T is a work task on the same repository and base branch. Show names T and any '
+                      'latest retry. A merge of T or its retry marks the note fixed. A close or cancellation '
+                      'with no active retry clears its mark. Every unmarked note ends with the mark commands to copy. '
                       'New "holds, with notes" verifications collect each top-level list item (including '
                       'sub-items) under the last Notes heading of any level; a plain Notes: line, bold too, starts '
                       'the notes when no Notes heading follows it, and its list ends at the next heading or non-list '
                       'line at the left margin, such as VERDICT. An absent or empty list keeps one '
                       'note pointing to the report. Other verdicts and old verifications add nothing. Notes and '
                       'marks stay in tasks/VID/meta.json across server restarts. List previews stop at 160 characters.')
-    p.add_argument("words", nargs="*", metavar='show ID | mark ID fixed|later|wontfix "why"')
+    p.add_argument("words", nargs="*", metavar=f'show ID | {gaps.mark_usage(prefix="")}')
     p.add_argument("--all", action="store_true", help="include marked notes, with their marks and why")
     p = add("notes", cmd_notes, "the coordinator's notes: list the files under notes/ with their headings, or move "
             "a finished section out of one: hansa notes archive FILE HEADING [--to OTHER]")

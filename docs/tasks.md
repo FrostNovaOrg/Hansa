@@ -733,12 +733,24 @@ After a Notes section starts, a `Not looked at:` line at the left margin
 outside a code fence ends it, even when the label is bold. Missing or unlisted
 Notes keeps one report pointer. Other verdicts and past verifications add
 nothing. `hansa gaps` lists unmarked notes oldest first (160-character
-previews); `--all` includes marks and reasons. `hansa gaps show ID` prints one
-whole. Each unmarked note, in the list and in show, ends with
-`next: hansa gaps mark ID fixed|later|wontfix "why"` to copy.
-`hansa gaps mark ID fixed|later|wontfix "why"` requires a reason; marking
-again replaces it, recording who and when. Records persist in
-`tasks/VID/meta.json`. Posts give the count; status counts unmarked notes.
+previews). Each unmarked note ends with the commands to mark it.
+`hansa gaps mark ID fixed|later|wontfix "why"` requires a reason.
+`hansa gaps mark ID queued T ["why"]` names a work task on the same repository
+and base branch, with an optional reason. Marking again replaces the whole
+mark and records who marked it and when.
+
+`hansa gaps --all` includes marks and reasons, with `[queued T]` for a fix
+in progress. `hansa gaps show ID` prints the whole note and, for a queued
+fix, names the task and any latest retry. Status counts only unmarked notes.
+
+Hansa follows retries as `--after` does. When the fix merges, hansa marks
+the note fixed and names the task that merged, including when it already
+merged before the note was marked. Closing or cancelling the fix without
+a retry to carry it on clears the mark so the note shows up again.
+A failed fix stays queued while it waits for a retry or a close.
+Records persist in `tasks/VID/meta.json`. Posts give the count of kept notes.
+If settlement was interrupted,
+it runs again when `hansa serve` starts or another task merges or closes.
 
 `hansa merge ID` merges a task's branch into its lane's base branch. A failed
 check blocks it unless the coordinator says `--despite-check` (recorded), and

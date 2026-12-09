@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import pictures, without_session
+from . import gaps, pictures, without_session
 from .desk import (
     LANE_MAX_TURNS, LANE_TIMEOUT_MIN, event_log_lock, event_record, Desk, provider_entry, now,
     message_fallback, read_json, task_message, write_bytes, write_json, write_text,
@@ -1087,8 +1087,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
                 "why": f"stopped: the sandbox could not start ({meta['sandbox_failed']}); the task was held"}]}
         if meta.get("kind") == "verify" and final != "queued" and fields.get("verdict") == "holds, with notes" \
                 and "verification_notes" not in now_meta:
-            from .gaps import collect
-            kept["verification_notes"] = collect(desk, now_meta, report, fields["finished"])
+            kept["verification_notes"] = gaps.collect(desk, now_meta, report, fields["finished"])
         return {"state": "running" if checking else final, "phase": "checking" if checking else "",
                 "error": desk.redact(message), "attempts": tries, "pid_start": "", **fields, **kept, **again}
     meta = desk.change(tid, decide)
@@ -1110,6 +1109,8 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
     if meta.get("phase") != "checking":  # else after its check, which carries the same id
         sweep(desk, tid)
         meta = desk.meta(tid)
+    if meta["state"] == "cancelled" and meta.get("kind") != "verify":
+        gaps.settle_queued(desk)
     return meta
 
 

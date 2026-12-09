@@ -7,7 +7,7 @@ The desk's records beside the tasks themselves. `hansa/goals.py`: goals and prod
 ## Where to enter
 
 - `hansa/goals.py::add`, `hansa/goals.py::decide` and `hansa/goals.py::show`: goals and decisions.
-- `hansa/gaps.py::collect` and `hansa/gaps.py::mark`: findings, and their outcome.
+- `hansa/gaps.py::collect` and `hansa/gaps.py::mark` keep findings and their marks. `hansa/gaps.py::settle_queued` follows fix tasks through retries and settles marks at merge, close, cancellation and server recovery.
 - `hansa/notes.py::archive`: moving a section out of a note.
 - `hansa/cost.py::report`, `hansa/cost.py::task_runs`, `hansa/cost.py::scan` and `hansa/cost.py::price_for`: what `hansa cost` and the page's cost add up.
 - `hansa/after.py::validate` and `hansa/after.py::pending`: dependencies at `hansa add`, and what a task still waits for. `hansa/after.py::retry_roots` walks readable parent records for a merge hold.
@@ -19,7 +19,7 @@ The desk's records beside the tasks themselves. `hansa/goals.py`: goals and prod
 
 ## Dependencies
 
-`gaps`, `notes` and `after` import only `desk` at load (`after` reaches `run` inside a function); `rests` imports `desk`, and `up` inside a function. `goals` imports `cost`, `notify`, `release`, `states` and `desk`; `cost` imports `run`, `release`, `notify`, `up` and `account`. So `run` and `release` cannot import `goals` or `cost` at load.
+`gaps` imports `desk` and uses `after` to follow retries. `notes` and `after` import only `desk` at load (`after` reaches `run` inside a function). `rests` imports `desk`, and `up` inside a function. `goals` imports `cost`, `notify`, `release`, `states` and `desk`. `cost` imports `run`, `release`, `notify`, `up` and `account`, so `run` and `release` cannot import `goals` or `cost` at load.
 
 ## Traps
 
