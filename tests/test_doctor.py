@@ -739,6 +739,20 @@ with open({str(self.calls)!r}, 'a') as out:
         workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/tests.yml").read_text()
         self.assertEqual(re.findall(r"@anthropic-ai/sandbox-runtime@(\S+)", workflow), [doctor.SRT_VERSION])
 
+    def test_srt_install_references_match_doctor_recommendation(self):
+        root = Path(__file__).resolve().parent.parent
+        install_hint = r"npm install -g @anthropic-ai/sandbox-runtime@([^`]+)`"
+        readme_version = r"\bsrt ([^\s;；]+)"
+        baseline_version = r"(?m)^\| srt \(`@anthropic-ai/sandbox-runtime`\) \| ([^|]+?) \|"
+        for path, pattern in (("hansa/run_sandbox.py", install_hint),
+                              ("hansa/views.py", install_hint),
+                              ("README.md", readme_version),
+                              ("README.zh-CN.md", readme_version),
+                              ("docs/sandbox.md", baseline_version)):
+            with self.subTest(path=path):
+                versions = re.findall(pattern, (root / path).read_text(encoding="utf-8"))
+                self.assertEqual(versions, [doctor.SRT_VERSION])
+
     def test_guide_table_matches_doctor_versions_and_stays_short(self):
         guide = (Path(__file__).resolve().parent.parent / "docs/getting-started.md").read_text()
         table = dict(re.findall(r"^\| (.+?) \| (.+?) \|$", guide, re.M))

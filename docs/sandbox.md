@@ -261,20 +261,26 @@ Measured 2026-10-23, srt 0.0.77, as lane checks (`hansa lane try`):
   Unix socket. A local server needs [`localhost`](#a-lanes-network-list), opening
   the machine's loopback; srt cannot open one port.
 
-Measured 2026-12-09 on Ubuntu 26.04 (ordinary user). Direct side-by-side
-`srt --settings FILE -- COMMAND` runs had no network hosts and one writable folder.
-chrome-headless-shell (Chrome for Testing 156) started with or without
-`--no-sandbox` on 0.0.77. On 0.0.83, that flag enabled `file://` loading,
-script-driven title change and screenshots. Otherwise startup failed
-(“No usable sandbox!”).
+Measured 2026-12-09 on Linux (Ubuntu 26.04, an ordinary user), srt 0.0.77 and
+0.0.83 side by side, as direct `srt --settings FILE -- COMMAND` runs with no host
+on the network list and one writable folder:
 
-Since 0.0.80, srt blocks Chrome's required user namespaces (`unshare -U true`
-passed on 0.0.77, failed on 0.0.83). Linux lanes need `--no-sandbox`, disabling
-Chrome's sandbox while srt stays active. Server/browser pairing and macOS
-browsers went untested on 0.0.83.
+- Under srt 0.0.77, chrome-headless-shell (Chrome for Testing 156) opened a
+  `file://` page, ran its script and took a screenshot, with and without
+  `--no-sandbox`.
+- Under srt 0.0.83 it did the same with `--no-sandbox`. Without the flag it did
+  not start (`No usable sandbox!`).
+- Since srt 0.0.80, a process inside the sandbox cannot create a user namespace
+  (`unshare -U true` succeeded inside 0.0.77 and was refused inside 0.0.83), and
+  the browser's own sandbox needs one. On Linux, start a browser in a lane with
+  `--no-sandbox`: that turns off the browser's own layer, and srt's stays around
+  it.
+- Not measured on 0.0.83: a lane's local server together with the browser (the
+  2026-10-23 Linux line above), and browsers on macOS.
 
-Browser tests needing a local server can run on Linux lanes, or workers on a Mac
-can hand them in to the optional [Linux VM bench](bench.md) when enabled.
+Browser tests needing a local server can run on Linux lanes (measured on srt
+0.0.77; from srt 0.0.80, start the browser with `--no-sandbox`), or workers on a
+Mac can hand them in to the optional [Linux VM bench](bench.md) when enabled.
 Without the bench, macOS lanes can test built pages as files.
 
 ## Git's folders
