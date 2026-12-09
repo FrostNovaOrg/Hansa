@@ -1220,6 +1220,59 @@ class AntigravityResumeFixesTest(DeskCase):
         self.assertEqual(rec["words"], ["--model", "gemini-4-hydrogen"])
         self.assertNotIn("--continue", rec["words"])
 
+    def _desk_files(self) -> dict:
+        return {str(p.relative_to(self.desk.root)): p.read_bytes()
+                for p in sorted(self.desk.root.rglob("*")) if p.is_file()}
+
+    def test_a_start_the_policy_check_refuses_leaves_the_earlier_start_record(self) -> None:
+        from hansa import cli, coord_antigravity, up
+        from hansa.acp_host import tui
+
+        self._configure_ag()
+        self.assertEqual(up.record_coordinator(self.desk, "", ["--model", "gemini-4-hydrogen"],
+                                               coordinator_kind="antigravity"), "")
+        earlier = up.read_coordinator(self.desk)
+        self.assertEqual(earlier["words"], ["--model", "gemini-4-hydrogen"])
+        launched: list = []
+        for text in ("{not json", "[]", json.dumps({"auto_approve": {"enabled": "yes"}})):
+            with self.subTest(text=text):
+                coord_antigravity.policy_path(self.desk).write_text(text, encoding="utf-8")
+                before = self._desk_files()
+                with mock.patch.object(tui, "launch_tui", lambda desk, **kw: launched.append(kw) or 0), \
+                        self.assertRaises(SystemExit) as ctx:
+                    cli.main(["--desk", str(self.desk.root), "coordinator", "--plain"])
+                said = str(ctx.exception.code)
+                self.assertIn("did not start", said)
+                self.assertIn(str(coord_antigravity.policy_path(self.desk)), said)
+                self.assertEqual(up.read_coordinator(self.desk), earlier)
+                self.assertEqual(self._desk_files(), before)
+        self.assertEqual(launched, [])
+
+    def test_a_start_with_a_valid_or_missing_policy_file_is_recorded(self) -> None:
+        from hansa import cli, coord_antigravity, up
+        from hansa.acp_host import tui
+
+        self._configure_ag()
+        self.assertEqual(up.record_coordinator(self.desk, "", ["--model", "gemini-4-hydrogen"],
+                                               coordinator_kind="antigravity"), "")
+        path = coord_antigravity.policy_path(self.desk)
+        launched: list = []
+        for text in (json.dumps({"auto_approve": {"enabled": True}}), None):
+            with self.subTest(text=text):
+                if text is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_text(text, encoding="utf-8")
+                with mock.patch.object(tui, "launch_tui", lambda desk, **kw: launched.append(kw) or 0), \
+                        self.assertRaises(SystemExit) as ctx:
+                    cli.main(["--desk", str(self.desk.root), "coordinator", "--plain"])
+                self.assertEqual(ctx.exception.code, 0)
+                rec = up.read_coordinator(self.desk)
+                self.assertEqual(rec["coordinator_kind"], "antigravity")
+                self.assertEqual(rec["words"], ["--plain"])
+                up.record_coordinator(self.desk, "", ["--model", "gemini-4-hydrogen"], coordinator_kind="antigravity")
+        self.assertEqual(len(launched), 2)
+
     def test_cli_refuses_a_one_off_prompt_inside_a_coordinators_session_before_preparing_the_desk(self) -> None:
         import hansa
         from hansa import cli

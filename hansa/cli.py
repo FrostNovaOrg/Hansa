@@ -2987,7 +2987,8 @@ def _ag_option_value(rest: list[str], i: int, flag: str) -> str:
 
 def _antigravity_preflight(desk: Desk, rest: list[str]) -> dict:
     """The Antigravity coordinator's checks that change nothing: its words (a refused one ends here), --help and
-    --version, root on another account's desk, and the ACP package. The parsed words, when it may start."""
+    --version, root on another account's desk, the ACP package and the policy file. The parsed words, when it
+    may start."""
     opts = _parse_antigravity_coordinator_args(rest)
     if opts["help"]:
         print(ANTIGRAVITY_COORDINATOR_HELP)
@@ -3007,6 +3008,10 @@ def _antigravity_preflight(desk: Desk, rest: list[str]) -> dict:
             "hansa: Antigravity coordinator requires the `agent-client-protocol` Python package "
             "(create a Python 3.10-3.15 .venv and run: .venv/bin/pip install -r requirements-antigravity.txt)"
         )
+    # the principal's policy file, read by the host's own checked loader: a file the host would refuse ends the
+    # start here, before the desk is prepared or the start recorded, so hansa up has no refused start to replay
+    from .acp_host.runtime import checked_coordinator_policy
+    checked_coordinator_policy(desk)
     return opts
 
 
