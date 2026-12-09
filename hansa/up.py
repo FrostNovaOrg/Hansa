@@ -21,7 +21,10 @@ from .desk import Desk, _desks_entries, coordinator_adapter_kind, desks_file, de
 from .run import _state, alive, proc_args, proc_cwd, proc_start, process_table, server_holder, server_state
 
 DEFAULTS = {"host": "127.0.0.1", "port": 8765, "every": 3.0}
-START_ENV = ("PATH", "LANG", "HANSA_CLAUDE", "HANSA_TMUX", "HANSA_PYTHON", "HANSA_ANTIGRAVITY_BIN",
+# Not HANSA_ANTIGRAVITY_BIN: an Antigravity coordinator and its workers run the provider's antigravity_path, which
+# saving requires and checks, so a start replays no agy of its own. HANSA_PYTHON is replayed only when it names the
+# Python this shell runs hansa with (python_problem)
+START_ENV = ("PATH", "LANG", "HANSA_CLAUDE", "HANSA_TMUX", "HANSA_PYTHON",
              "HANSA_ANTIGRAVITY_UI", "CLAUDE_CONFIG_DIR", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "TMUX_TMPDIR")
 LOG_LIMIT = 20 * 1024 * 1024
 START_WAIT = 8.0
@@ -2060,6 +2063,57 @@ def claude_problem(desk: Desk, saved_env) -> str:
             f"meant, set PATH or HANSA_CLAUDE in the shell that runs hansa up so that it finds that claude")
 
 
+def python_named(value: str, path) -> str:
+    """The interpreter bin/hansa runs for a HANSA_PYTHON of value, with this PATH: a full path as it is, a bare name
+    as the shell's exec finds it on the PATH; '' for a name not found, or a path relative to the folder the start
+    runs in."""
+    if value.startswith("/"):
+        return value
+    if "/" in value:
+        return ""
+    return shutil.which(value, path=path if isinstance(path, str) else os.defpath) or ""
+
+
+def accepted_pythons() -> list:
+    """The interpreters a desk's record may have bin/hansa run hansa with (python_problem): the one bin/hansa picks
+    in this hansa's own environment (HANSA_PYTHON, else this installation's .venv, else python3 on the PATH), and
+    the one this hansa runs on (bin/hansa ran that, a relative HANSA_PYTHON's among them)."""
+    given = os.environ.get("HANSA_PYTHON") or ""
+    if given:
+        mine = python_named(given, os.environ.get("PATH"))
+    else:
+        venv = Path(__file__).absolute().parent.parent / ".venv" / "bin"
+        mine = next((str(x) for x in (venv / "python3", venv / "python") if os.access(x, os.X_OK)), "") or \
+            shutil.which("python3", path=os.environ.get("PATH", os.defpath)) or ""
+    return [x for x in (mine, sys.executable) if x]
+
+
+def _same_python(a: str, b: str) -> bool:
+    """Whether two interpreter paths run the same Python: the same file, named in the same folder, below the same
+    folder. Python takes a virtual environment (its pyvenv.cfg, and the packages it imports) from the folder it is
+    named in or the one above, not from where a link leads, and a venv's python is a link to another's."""
+    up_a, up_b = os.path.dirname(a), os.path.dirname(b)
+    return _same_file(a, b) and _same_file(up_a, up_b) and _same_file(os.path.dirname(up_a), os.path.dirname(up_b))
+
+
+def python_problem(desk: Desk, saved_env) -> str:
+    """Why a desk's record of a start is not run for the interpreter bin/hansa would run hansa with: '' when its saved
+    environment names no HANSA_PYTHON (bin/hansa picks as for any start), or names one of accepted_pythons (the same
+    file in the same place, _same_python). Guards against a record that names another interpreter, or one that is
+    gone; it goes when such records are signed."""
+    kept = start_env(desk, saved_env if isinstance(saved_env, dict) else {})  # as clean_env's
+    given = kept.get("HANSA_PYTHON") or ""  # bin/hansa takes an empty one for none
+    if not given:
+        return ""
+    named, mine = python_named(given, kept.get("PATH")), accepted_pythons()
+    if named and any(_same_python(named, x) for x in mine):
+        return ""
+    return (f"its HANSA_PYTHON names {given}, which is not the Python this shell runs hansa with "
+            f"({mine[0] if mine else 'none'}): if it is the Python meant, set HANSA_PYTHON to it in the shell that "
+            f"runs hansa up; if not, start what it records once by hand, which records the Python of the shell it "
+            f"starts in")
+
+
 def env_inside_desk(desk: Desk, saved_env) -> str:
     """Why a record's saved variables are not used: one names a folder or file inside a desk (outer_desk; the desk's
     own folder too, where the server runs, which a relative PATH entry names), where a session or a worker may write
@@ -2076,9 +2130,10 @@ def env_inside_desk(desk: Desk, saved_env) -> str:
 
 def recorded_start_problem(desk: Desk) -> str:
     """Why hansa up starts nothing on this desk from its records: '' when the hansa each record names is a hansa
-    installation (installation_problem), its saved variables name nothing inside a desk (env_inside_desk) and the
+    installation (installation_problem), its saved variables name nothing inside a desk (env_inside_desk), the
     claude each would start is the claude program (claude_problem; for a session hansa notify on recorded, the
-    program its words name too, as notify-launch checks it), else one
+    program its words name too, as notify-launch checks it) and the Python each would run hansa with is this
+    shell's (python_problem), else one
     sentence. serve-start.json and coordinator-start.json lie in the desk's .hansa/, so this is what keeps a
     look-alike desk's records from running a program of their own."""
     serve = read_json(desk.state_dir / "serve-start.json", {}) or {}
@@ -2088,7 +2143,8 @@ def recorded_start_problem(desk: Desk) -> str:
     for name, rec in (("serve-start.json", serve), (COORDINATOR_START, coord)):
         env = rec["env"] if isinstance(rec.get("env"), dict) else None
         why = installation_problem(rec.get("hansa")) or (
-            env_inside_desk(desk, env) or claude_problem(desk, env) if env is not None else "")
+            env_inside_desk(desk, env) or claude_problem(desk, env) or python_problem(desk, env)
+            if env is not None else "")
         if not why and rec is coord and rec.get("kind") == "notify" and isinstance(rec.get("argv"), list) \
                 and rec["argv"] and isinstance(rec["argv"][0], str):
             from .cli import same_program
@@ -2107,7 +2163,7 @@ def recorded_start_problem(desk: Desk) -> str:
 
 def desk_up(desk: Desk, restart: bool = False) -> bool:
     """The desk's startup sequence: the server, then the coordinator's session. Nothing when a record names a
-    program that is not hansa's or claude (recorded_start_problem)."""
+    program that is not hansa's, claude or this shell's Python (recorded_start_problem)."""
     theirs = account.desk_account(desk.root)
     if theirs:
         command = shlex.join([hansa_command(), "--desk", str(desk.root), "up"] + (["--restart"] if restart else []))

@@ -3182,6 +3182,135 @@ class UpTest(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"PATH": f"{elsewhere.parent}:/usr/bin:/bin"}):  # as said: it starts
             self.assertEqual(self.up_with({"PATH": "/usr/bin", "HANSA_CLAUDE": str(elsewhere)}), "")
 
+    def assert_python_refused(self, cases: dict):
+        """hansa up and hansa up --restart on records naming these HANSA_PYTHON values (by case: the value and the
+        PATH saved beside it), in serve-start.json or in either kind of coordinator's coordinator-start.json: each
+        starts nothing, the server included, and says in one sentence which record names what."""
+        from hansa import up
+        os.environ.pop("HANSA_PYTHON", None)
+        coordinators = {"Claude Code": {"kind": "coordinator", "hansa": up.hansa_command(), "clear_daily": "",
+                                        "words": [], "folder": str(self.desk.root)},
+                        "Antigravity": {"kind": "coordinator", "coordinator_kind": "antigravity",
+                                        "hansa": up.hansa_command(), "clear_daily": "", "words": ["--plain"],
+                                        "folder": str(self.desk.root), "conversation": None}}
+        mine = {"PATH": os.environ["PATH"]}
+        for case, (value, path) in cases.items():
+            named = {"PATH": path, "HANSA_PYTHON": value}
+            records = {"serve-start.json": (named, None),
+                       **{up.COORDINATOR_START + f" ({kind})": (mine, {**rec, "env": named})
+                          for kind, rec in coordinators.items()}}
+            for where, (serve_env, coordinator) in records.items():
+                for words in (["up"], ["up", "--restart"]):
+                    with self.subTest(case=case, record=where, words=words), \
+                            unittest.mock.patch.object(up, "server_up", return_value=True) as served, \
+                            unittest.mock.patch.object(up, "coordinator_up", return_value=True) as coordinated, \
+                            unittest.mock.patch.object(up.os, "kill") as killed, \
+                            unittest.mock.patch.object(up.subprocess, "run") as ran, \
+                            unittest.mock.patch.object(up.subprocess, "Popen") as spawned:
+                        (self.desk.state_dir / up.COORDINATOR_START).unlink(missing_ok=True)
+                        self.record(env=serve_env)
+                        if coordinator:
+                            write_json(self.desk.state_dir / up.COORDINATOR_START, coordinator)
+                        err = io.StringIO()
+                        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                            self.say(*words)
+                        said = err.getvalue()
+                        self.assertIn("hansa up started nothing", said)
+                        self.assertIn(where.split(" ")[0], said)
+                        self.assertIn(f"its HANSA_PYTHON names {value}", said)
+                        self.assertEqual(said.strip().count("\n"), 0, "one sentence")
+                        for started in (served, coordinated, killed, ran, spawned):
+                            started.assert_not_called()
+                        self.assertFalse((self.tmp / "ran").exists())
+
+    def test_up_refuses_a_recorded_python_that_is_another_file_inside_a_desk_or_not(self):
+        elsewhere = self.runnable(self.tmp / "opt" / "bin" / "python3")
+        elsewhere.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(self.tmp / 'ran'))}\n")
+        # this very interpreter, named in a folder of its own, where Python reads a pyvenv.cfg (and its packages)
+        linked = self.tmp / "look-alike" / "bin" / "python3"
+        linked.parent.mkdir(parents=True)
+        linked.symlink_to(sys.executable)
+        (linked.parent.parent / "pyvenv.cfg").write_text(f"home = {os.path.dirname(os.path.realpath(sys.executable))}\n")
+        inside = self.runnable(self.desk.root / "notes" / "bin" / "python3")
+        path = os.environ["PATH"]
+        self.assert_python_refused({"another, outside a desk": (str(elsewhere), path),
+                                    "a link to this one in another folder": (str(linked), path),
+                                    "another, inside a desk": (str(inside), path),
+                                    "one relative to the folder the start runs in": ("notes/bin/python3", path),
+                                    "a name the saved PATH finds elsewhere": (
+                                        "python3", f"{elsewhere.parent}{os.pathsep}{path}")})
+
+    def test_up_refuses_a_recorded_python_that_is_gone(self):
+        self.assert_python_refused({"gone": (str(self.tmp / "gone" / "bin" / "python3"), os.environ["PATH"])})
+
+    def test_up_starts_a_recorded_python_that_is_this_shells_as_before(self):
+        from hansa import up
+        given = self.runnable(self.tmp / "py" / "bin" / "python3")  # the shell's own HANSA_PYTHON: never run here
+        (given.parent / "python").symlink_to("python3")
+        here = os.path.dirname(sys.executable)
+        for shell, value in ((None, sys.executable),  # the Python this hansa runs on
+                             (None, "python3"),  # found on the saved PATH, which this one's folder leads
+                             (None, ""),  # bin/hansa takes an empty one for none
+                             (str(given), str(given)), (str(given), str(given.parent / "python")),
+                             (str(given), "python3")):  # the shell's own, saved by name, found on the saved PATH
+            path = f"{given.parent}{os.pathsep}{here}" if shell and value == "python3" else f"{here}{os.pathsep}/bin"
+            with self.subTest(shell=shell, value=value), unittest.mock.patch.dict(os.environ):
+                os.environ.pop("HANSA_PYTHON", None)
+                if shell:
+                    os.environ["HANSA_PYTHON"] = shell
+                self.assertEqual(self.up_with({"PATH": path, "HANSA_PYTHON": value}), "")
+        # records this hansa wrote itself in a shell with HANSA_PYTHON (an installed copy without a .venv, say):
+        # hansa serve's, and an Antigravity coordinator's; the server starts with it, hansa up and --restart alike
+        os.environ["HANSA_PYTHON"] = str(given)
+        self.fake_serve(lambda desk, host, port: types.SimpleNamespace(server_address=(host, port)))
+        rec = json.loads((self.desk.state_dir / "serve-start.json").read_text())
+        self.assertEqual(rec["env"]["HANSA_PYTHON"], str(given))
+        self.assertEqual(up.record_coordinator(self.desk, "", ["--plain"], coordinator_kind="antigravity"), "")
+        self.assertEqual(up.read_coordinator(self.desk)["env"]["HANSA_PYTHON"], str(given))
+        (self.desk.state_dir / "web-port").write_text("9123")
+        for words in (["up"], ["up", "--restart"]):
+            with self.subTest(words=words), unittest.mock.patch.object(up, "program", return_value=""), \
+                    unittest.mock.patch.object(up, "coordinator_up", return_value=True) as coordinated, \
+                    unittest.mock.patch.object(up, "server_state", side_effect=[self.gone, self.running]), \
+                    unittest.mock.patch.object(up.subprocess, "Popen") as launched:
+                said = self.say(*words)
+            self.assertIn("server started", said)
+            self.assertEqual(launched.call_args.kwargs["env"]["HANSA_PYTHON"], str(given))
+            coordinated.assert_called_once()
+
+    def assert_agy_not_replayed(self, cases: dict):
+        """hansa up on serve records naming these HANSA_ANTIGRAVITY_BIN values (by case): the server starts as
+        before, with none in its environment (an Antigravity coordinator runs its provider's antigravity_path)."""
+        from hansa import up
+        (self.desk.state_dir / "web-port").write_text("9123")
+        for case, value in cases.items():
+            self.record(env={"PATH": os.environ["PATH"], "HANSA_ANTIGRAVITY_BIN": value})
+            err = io.StringIO()
+            with self.subTest(case=case), unittest.mock.patch.object(up, "program", return_value=""), \
+                    unittest.mock.patch.object(up, "server_state", side_effect=[self.gone, self.running]), \
+                    unittest.mock.patch.object(up.subprocess, "Popen") as launched, contextlib.redirect_stderr(err):
+                said = self.say("up")
+                self.assertEqual(err.getvalue(), "")
+                self.assertIn("server started", said)
+                self.assertNotIn("HANSA_ANTIGRAVITY_BIN", launched.call_args.kwargs["env"])
+
+    def test_up_replays_no_recorded_agy_that_is_another_file_inside_a_desk_or_not(self):
+        from hansa import up
+        own = self.runnable(self.tmp / "own-bin" / "agy")
+        os.environ["HANSA_ANTIGRAVITY_BIN"] = str(own)
+        self.assert_agy_not_replayed({
+            "another, outside a desk": str(self.runnable(self.tmp / "opt" / "agy")),
+            "another, inside a desk": str(self.runnable(self.desk.root / "notes" / "bin" / "agy")),
+            "the shell's own": str(own)})  # ignored too: nothing needs it replayed
+        # nor do the records this hansa writes keep it
+        self.fake_serve(lambda desk, host, port: types.SimpleNamespace(server_address=(host, port)))
+        self.assertNotIn("HANSA_ANTIGRAVITY_BIN", json.loads((self.desk.state_dir / "serve-start.json").read_text())["env"])
+        self.assertEqual(up.record_coordinator(self.desk, "", ["--plain"], coordinator_kind="antigravity"), "")
+        self.assertNotIn("HANSA_ANTIGRAVITY_BIN", up.read_coordinator(self.desk)["env"])
+
+    def test_up_replays_no_recorded_agy_that_is_gone(self):
+        self.assert_agy_not_replayed({"gone": str(self.tmp / "gone" / "agy")})
+
     def test_up_starts_a_recorded_codex_adapter_shipped_in_an_installation_and_no_copy(self):
         from hansa import up
         adapter_at = os.path.join("contrib", "codex", "bin", "claude-or-codex")  # in an installation
@@ -4413,7 +4542,39 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertEqual(up.attach_command("/tools/tmux", ["-L", "default"], "main", {}),
                          "/tools/tmux attach -t main")  # tmux's default server
 
-    AG_OLD = "11111111-aaaa-4aaa-8aaa-000000000001"
+    def test_up_gives_a_coordinators_session_no_recorded_agy(self):
+        from hansa import up
+        os.environ["HANSA_ANTIGRAVITY_BIN"] = str(UpTest.runnable(self, self.tmp / "own-bin" / "agy"))
+        elsewhere = UpTest.runnable(self, self.tmp / "opt" / "agy")
+        inside = UpTest.runnable(self, self.desk.root / "notes" / "bin" / "agy")
+        base = {"kind": "coordinator", "hansa": up.hansa_command(), "clear_daily": "", "folder": str(self.desk.root),
+                "tmux": {"server": ["-L", "work"], "session": "main"}}
+        kinds = {"antigravity": {**base, "coordinator_kind": "antigravity", "words": ["--plain"], "conversation": None},
+                 "claude": {**base, "words": ["--model", "opus"]}}
+        for kind, rec in kinds.items():
+            for value in (os.environ["HANSA_ANTIGRAVITY_BIN"], str(elsewhere), str(inside), str(self.tmp / "gone")):
+                write_json(self.desk.state_dir / up.COORDINATOR_START,
+                           {**rec, "env": {"PATH": "/saved/bin:/bin", "HANSA_ANTIGRAVITY_BIN": value}})
+                err = io.StringIO()
+                with self.subTest(kind=kind, value=value), \
+                        unittest.mock.patch.object(up, "server_up", return_value=True), \
+                        unittest.mock.patch.object(up, "desk_coordinator_kind", return_value=kind), \
+                        unittest.mock.patch.object(up, "program", return_value="/tools/tmux"), \
+                        unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
+                        unittest.mock.patch.object(notify, "names", return_value=[]), \
+                        unittest.mock.patch.object(up.subprocess, "run", side_effect=[
+                            subprocess.CompletedProcess([], rc, out, "") for rc, out in
+                            ((0, ""), (0, "%5\n"), (0, "0\n"))]) as ran, contextlib.redirect_stderr(err):
+                    said = self.say("up")
+                    self.assertEqual(err.getvalue(), "")
+                    self.assertIn("coordinator started in tmux", said)
+                    create = ran.call_args_list[1]
+                    self.assertEqual(self.pane_words(create)[:4],
+                                     [up.hansa_command(), "--desk", str(self.desk.root), "coordinator"])
+                    self.assertNotIn("HANSA_ANTIGRAVITY_BIN", create.kwargs["env"])
+                    self.assertNotIn("HANSA_ANTIGRAVITY_BIN", create.args[0][-1])  # nor in the pane's own env -i
+
+    AG_OLD ="11111111-aaaa-4aaa-8aaa-000000000001"
     AG_NEW = "22222222-bbbb-4bbb-8bbb-000000000002"
 
     def antigravity_up(self, conversation, *, opens, at_look, known=()):
