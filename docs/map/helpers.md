@@ -7,7 +7,7 @@ The coordinator's own helpers: the definitions of the scout and the reviewer (re
 ## Where to enter
 
 - `hansa/agents/scout.md`, `hansa/agents/reviewer.md`, `hansa/agents/operator.md`: each helper's tools, effort, limits and instructions.
-- `hansa/helper_bash.py::refusal`: what counts as a reading command.
+- `hansa/helper_bash.py::refusal`: what counts as a reading command, and which words the shell would expand before the command runs.
 - `hansa/helper_spawn.py::main`: the refused Agent call.
 - `hansa/cli.py::helper_text`, `hansa/cli.py::bring_helpers` and `hansa/cli.py::coordinator_desk`: where the definitions are copied and their hook command filled in; `hansa/cli.py::refresh_helpers` copies them again after a save that changes the helpers' model or effort.
 - `hansa/desk.py::HELPERS`: where hansa finds the definitions.

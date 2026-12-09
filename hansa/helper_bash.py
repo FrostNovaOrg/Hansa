@@ -1,7 +1,10 @@
 """The read-only helpers' (scout, reviewer) PreToolUse hook on Bash: a command that only reads goes on to Claude Code's
-usual permission check; any other is blocked (exit 2, with the reason on stderr). Claude Code runs it only while that
-helper is active (the hooks field of its definition, hansa/agents/*.md). Run as a file, with no hansa import, so it
-starts fast and reads nothing of the desk: python3 -I hansa/helper_bash.py, its input Claude Code's hook JSON."""
+usual permission check; any other is blocked (exit 2, with the reason on stderr). A word the shell rewrites before
+the program runs -- a pattern outside quotes in a find or hansa command, a brace expansion outside quotes anywhere --
+is refused too: the rule judges the words as they are written and cannot know what the program would get. Claude
+Code runs it only while that helper is active (the hooks field of its definition, hansa/agents/*.md). Run as a file,
+with no hansa import, so it starts fast and reads nothing of the desk: python3 -I hansa/helper_bash.py, its input
+Claude Code's hook JSON."""
 from __future__ import annotations
 
 import json
@@ -9,16 +12,56 @@ import shlex
 import sys
 
 # programs that only read, as a helper runs them (find without its actions that run or write, below)
-READERS = {"grep", "rg", "find", "ls", "cat", "head", "tail", "wc", "file", "stat", "pwd", "diff"}
+READERS = {"grep", "find", "ls", "cat", "head", "tail", "wc", "stat", "pwd"}
 FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
-# options of the reading commands that run a program or write a file: refused in any spelling (--opt=value too).
-# rg: --pre runs a program on each file, --pre-glob picks the files for it, -z/--search-zip runs decompressors,
-# --hostname-bin runs a program for its links; file: -C/--compile writes a compiled magic file. A long option given
-# by the start of its name (getopt takes those) counts as the option
-RUNS_OR_WRITES = {"rg": ("--pre", "--pre-glob", "--search-zip", "--hostname-bin"), "file": ("--compile",)}
-SHORT_RUNS_OR_WRITES = {"rg": "z", "file": "C"}
+# A shell rewrites a word that holds a pattern (`*?[`, and `#`/`^`, which zsh's extendedglob reads as patterns) or a
+# brace expansion before the program runs. These decide whether it would; quoting and a backslash stop it
+GLOB_CHARS = set("*?[#^")
 # hansa's commands that read: the words after hansa, each alone or with what may follow it
 HANSA_READERS = {"show", "diff", "git", "status", "explain", "help", "decisions", "changelog", "cost"}
+
+
+def _outside_quotes(command: str):
+    """The command's characters as bash and zsh read them outside quotes: (index, character), escapes left out."""
+    i, end, quote = 0, len(command), ""
+    while i < end:
+        c = command[i]
+        if quote == "'":  # a backslash is ordinary there, and only ' closes
+            if c == "'":
+                quote = ""
+            i += 1
+        elif quote == '"':  # only " closes, and a backslash escapes just " and \
+            if c == "\\" and i + 1 < end and command[i + 1] in '"\\':
+                i += 2
+            else:
+                if c == '"':
+                    quote = ""
+                i += 1
+        elif c == "\\":
+            i += 2
+        elif c in "'\"":
+            quote = c
+            i += 1
+        else:
+            yield i, c
+            i += 1
+
+
+def _shell_would_rewrite(program: str, command: str) -> str:
+    """Why the shell rewrites a word of this command before it runs, '' when it leaves every word as written."""
+    outside = list(_outside_quotes(command))
+    if program in ("find", "hansa") and any(c in GLOB_CHARS for _i, c in outside):
+        return "a pattern outside quotes is expanded by the shell; quote the pattern or name the files"
+    opens = []
+    for position, (_i, c) in enumerate(outside):
+        if c == "{":
+            opens.append(position)
+        elif c == "}" and opens:
+            start = opens.pop()
+            between = "".join(ch for _j, ch in outside[start + 1:position])
+            if "," in between or ".." in between:  # {a,b} and {1..3} expand; {} and {a} do not
+                return "a brace expansion outside quotes is expanded by the shell; quote it or escape the braces"
+    return ""
 
 
 def refusal(command: str) -> str:
@@ -44,32 +87,21 @@ def refusal(command: str) -> str:
     if first in READERS:
         if first == "find" and FIND_ACTIONS & set(rest):
             return "find runs or writes there"
-        for w in rest:
-            if w == "--":
-                break
-            name = w.partition("=")[0]
-            if w.startswith("--") and len(name) > 3 and any(r.startswith(name) for r in RUNS_OR_WRITES.get(first, ())):
-                return f"{first} {name} runs a program or writes a file"
-            if w.startswith("-") and not w.startswith("--") and set(w[1:]) & set(SHORT_RUNS_OR_WRITES.get(first, "")):
-                return f"{first} {w} runs a program or writes a file"
-        return ""
+        return _shell_would_rewrite(first, command)
     if first != "hansa":
         return f"{first} is not one of the reading commands"
     if not rest or rest[0].startswith("-"):
         return "hansa's options go after its command"
     cmd, after = rest[0], rest[1:]
-    if cmd in HANSA_READERS or cmd == "desks" and after in ([], ["--json"]):  # desks lists; --forget changes
-        return ""
-    if cmd == "goal" and after and after[0] in ("list", "show"):
-        return ""
-    if cmd == "lane" and not after:  # lane alone lists; every subcommand changes something
-        return ""
-    if cmd == "gaps" and (not after or after == ["--all"] or (len(after) == 2 and after[0] == "show")):  # show ID
-        return ""
-    # notes lists; archive moves a section and --to picks its other file, wherever the word stands (also after --)
-    if cmd == "notes" and not any(w.startswith("-") or w == "archive" for w in after):
-        return ""
-    return f"hansa {cmd} {' '.join(after[:1])}".strip() + " changes something or is not a reading command"
+    reading = (cmd in HANSA_READERS or cmd == "desks" and after in ([], ["--json"])  # desks lists; --forget changes
+               or cmd == "goal" and after and after[0] in ("list", "show")
+               or cmd == "lane" and not after  # lane alone lists; every subcommand changes something
+               or cmd == "gaps" and (not after or after == ["--all"] or (len(after) == 2 and after[0] == "show"))
+               # notes lists; archive moves a section and --to picks its other file, wherever the word stands (also after --)
+               or cmd == "notes" and not any(w.startswith("-") or w == "archive" for w in after))
+    if not reading:
+        return f"hansa {cmd} {' '.join(after[:1])}".strip() + " changes something or is not a reading command"
+    return _shell_would_rewrite("hansa", command)
 
 
 def main() -> int:
