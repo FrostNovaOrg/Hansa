@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from hansa import session_value
 from hansa.project_memory.project import get_data_root, load_config, prompt_cwd_for, resolve_project
 from hansa.project_memory.prompts import build_checkpoint_reason, build_session_start_context
 from hansa.project_memory.store import index_stats, read_index
@@ -76,7 +77,8 @@ def _extract_conv_id(payload: Dict[str, Any]) -> str:
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
-    return os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "default")
+    # hansa takes agy's session variables out of os.environ as it is imported (hansa/__init__.py) and keeps them
+    return session_value("ANTIGRAVITY_CONVERSATION_ID") or "default"
 
 
 def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:

@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import account, without_session
+from . import AGY_SESSION_MARK, account, without_session
 from .desk import EFFORTS, Desk, model_name_ok, program, read_json, write_json
 
 MAX_RULE_BYTES = 22_000  # Safety margin under Antigravity's 24,000-byte per-file rule cap
@@ -676,6 +676,10 @@ def coordinator_antigravity_env(
     }
     env["PATH"] = str(Path(__file__).resolve().parent.parent / "bin") + os.pathsep + env.get("PATH", "")
     env["HANSA_ROLE"] = "coordinator"
+    # hansa's own mark of this session, set whatever the launch's options (no follower, a reconnect, a helper's or
+    # the reviewing model's agy, which start from this environment): a hansa command run from their shells counts
+    # as inside a session without relying on agy's own variables (hansa/__init__.py)
+    env[AGY_SESSION_MARK] = "1"
     env["HANSA_DESK"] = str(desk.root)
     host_home = Path(src.get("HOME") or os.path.expanduser("~"))
     # Pin PROJECT_MEMORY_HOME before any HOME override so Host (set_turn_origin / pre-compact)

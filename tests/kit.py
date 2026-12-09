@@ -228,6 +228,22 @@ def until(test, what, timeout=120, *, every=0.1, tick=None, desks=(), failure=No
     test.fail(failure() if failure else f"not within {timeout} s: {what()!r}")
 
 
+# A one-time value (nonce) of the shape the auto-approval reviewer is given, for a test that calls a reviewer
+# backend itself. A review that goes through classify_approval gets a fresh random one instead.
+REVIEW_NONCE = "0123456789abcdef0123456789abcdef"
+
+
+def reviewer_answer(raw: str, nonce: str) -> str:
+    """What a stand-in for the auto-approval reviewer answers to one request: its scripted answer and, when that
+    is one JSON object, that object with the request's one-time value (nonce) in it, as a real reviewer is told
+    to give it back. Any other scripted answer (empty, prose, broken JSON) is returned as it is."""
+    try:
+        verdict = json.loads(raw)
+    except ValueError:
+        return raw
+    return json.dumps({**verdict, "nonce": nonce}) if isinstance(verdict, dict) else raw
+
+
 def patch_for_this_thread(target, name, action):
     """Patch target.name for the calling thread only, as DeskCase.patch_sleeps does for the time module's sleep: this
     thread's calls go to action and are recorded (their arguments), while another thread of this process — a
@@ -343,6 +359,8 @@ def safety_stop(at, sid):
     open("committed.txt", "w").write("committed " + mark + "\n")
     subprocess.run(["git", "add", "committed.txt"], check=True)
     subprocess.run(["git", "commit", "-q", "-m", "commit " + mark], check=True)
+    # Publish the task branch as a repack can while it still points at the run's commit.
+    subprocess.run(["git", "update-server-info"], check=True)
     if said.get("git"):  # "git": a stash, a note, a branch and a tag on its commit, and a message left in git's folder
         open("stashed.txt", "w").write("stashed " + mark + "\n")
         subprocess.run(["git", "stash", "push", "-q", "-u", "-m", "stash " + mark], check=True)

@@ -728,17 +728,17 @@ class AutoApprovalService:
             self._eval_lock.release()
         raise asyncio.TimeoutError()
 
-    async def _run_classifier(self, run_stage: Callable[[str], Any], two_stage: bool) -> ReviewVerdict:
+    async def _run_classifier(self, run_stage: Callable[[str, str], Any], two_stage: bool) -> ReviewVerdict:
         """Run the classifier under ONE shared deadline covering lock wait + classification."""
         loop = asyncio.get_running_loop()
         timeout_ms = self._timeout_ms()
         deadline = loop.time() + timeout_ms / 1000.0
         stage: ReviewPhase = "lock_wait"  # local to this call, including while another holds the lock
 
-        async def tracked_stage(next_stage: ReviewStage) -> tuple[str, str, float]:
+        async def tracked_stage(next_stage: ReviewStage, nonce: str) -> tuple[str, str, float]:
             nonlocal stage
             stage = next_stage
-            return await run_stage(next_stage)
+            return await run_stage(next_stage, nonce)
 
         try:
             await self._acquire_eval_lock(deadline)
@@ -938,8 +938,11 @@ class AutoApprovalService:
             two_stage = bool(self.config.get("two_stage", True))
             backend = self.backend
 
-            async def run_stage(stage: str) -> tuple[str, str, float]:
-                return await backend.evaluate(stage, evidence_json, extra_policy)  # type: ignore[arg-type,union-attr]
+            async def run_stage(stage: str, nonce: str) -> tuple[str, str, float]:
+                # `nonce` is this one request's value, made by classify_approval now that the evidence is fixed.
+                return await backend.evaluate(  # type: ignore[union-attr]
+                    stage, evidence_json, extra_policy, nonce=nonce,  # type: ignore[arg-type]
+                )
 
             try:
                 verdict = await self._run_classifier(run_stage, two_stage)

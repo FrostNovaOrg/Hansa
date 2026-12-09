@@ -22,20 +22,116 @@ import codecs
 import contextlib
 import json
 import os
+import re
 import shlex
 import signal
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
 from .. import plugin
+from ..auto_approve.challenges import escape_hidden_chars, find_challenge, principal_args_view
+from ..auto_approve.evidence import REDACT_MAX_DEPTH, redact_secrets_text
 from ..desk import Desk, read_json
 from . import pi_tui_available, textual_available
 from .runtime import AntigravityCoordinatorHost, capture_clipboard_image_async
 
 KEEPALIVE_ARGUMENT_HINT = "[on|off|status|30m|1h|2h|now]"
+
+
+def _active_challenges(host: Any) -> list[Any]:
+    aa = getattr(host, "auto_approve", None)
+    return list(aa.challenges.list_challenges()) if aa else []
+
+
+# The note line saying some arguments were nested too deep to show. pi-tui's approve confirmation refuses its grant
+# key while the text carries it (main.mjs looks for this same prefix at the start of a line).
+NESTING_NOTE = "  note: nesting cut:"
+
+
+def approval_detail_text(ch: Any) -> str:
+    """One challenge as the Principal reads it before a grant; `/approval <id>` and the pi-tui approve picker show this
+    same text. Every argument, one per line, uncut (principal_args_view: known keys replaced). Control and
+    text-direction characters appear as visible \\uXXXX escapes, in every field. A note line says each other way the
+    text differs from what is granted: values replaced (and how many characters they hid), JSON text shown
+    re-serialised, nesting cut."""
+    escaped = 0
+
+    def field(value: Any, *, as_json: bool = False, prose: bool = False) -> str:
+        nonlocal escaped
+        raw = str(value if value is not None else "")
+        if as_json:
+            raw = json.dumps(raw, ensure_ascii=False)
+        elif prose:
+            raw = re.sub(r"[\t\n\r\v\f]+", " ", raw)  # the reviewer's reason reads as one line of prose
+        text, n = escape_hidden_chars(raw)
+        escaped += n
+        return text
+
+    args, report, n_args = principal_args_view(ch.args)
+    escaped += n_args
+    lines = [
+        f"[approval] {field(ch.tool_call_id)} · {field(ch.role)} · {field(ch.risk)} · {field(ch.tool_name)}",
+        f"  cwd: {field(ch.cwd, as_json=True)}",
+        f"  why: {field(redact_secrets_text(str(ch.reason or '')), prose=True)}",
+        f"  args ({len(args)}):" if args else "  args: none",
+        *(f"    {name}: {value}" for name, value in args),
+    ]
+    if report.replaced:
+        lines.append(f"  note: {report.replaced} value(s) in the arguments are replaced by a placeholder "
+                     f"(secret-named keys and secret-looking text), hiding {report.hidden_chars} character(s).")
+    if report.reserialised:
+        lines.append(f"  note: {report.reserialised} argument value(s) written as JSON text are shown "
+                     "re-serialised, not as written.")
+    if report.nesting_cut:
+        lines.append(f"{NESTING_NOTE} {report.nesting_cut} value(s) nested deeper than {REDACT_MAX_DEPTH} levels "
+                     "are not shown.")
+    if escaped:
+        lines.append(f"  note: {escaped} control or text-direction character(s) are shown as \\uXXXX escapes.")
+    return "\n".join(lines)
+
+
+def approval_detail(host: Any, identifier: str) -> str | None:
+    """approval_detail_text of the active challenge find_challenge names (its challenge ID first, then a tool call
+    ID); None when there is none."""
+    ch = find_challenge(_active_challenges(host), identifier)
+    return None if ch is None else approval_detail_text(ch)
+
+
+class ShownChallenges:
+    """The approval challenges this screen has announced, oldest first. `/approve last` and `/approval dismiss last`
+    name the newest of them, resolved when the line is read (resolve()), so a challenge that arrives while the
+    command waits behind others is never the one it approves."""
+
+    def __init__(self, limit: int = 64) -> None:
+        self._shown: deque[str] = deque(maxlen=limit)
+
+    def note(self, ev: dict[str, Any]) -> None:
+        # only the challenge's own ID: a tool call ID can come back after /clear, so an announcement without one
+        # is not kept (and `last` is refused while nothing else was shown)
+        ident = ev.get("challenge") if ev.get("type") == "approval_challenge" else None
+        if isinstance(ident, str) and ident:
+            self._shown.append(ident)
+
+    def resolve(self, line: str) -> tuple[str, str]:
+        """(line, "") with a `last` argument replaced by the newest announced challenge's ID (any other line as
+        given), or ("", refusal) when the line names `last` and this screen has announced no challenge."""
+        parts = line.strip().split(None, 1)
+        cmd = parts[0].lower() if parts else ""
+        if cmd not in ("/approve", "/approval") or len(parts) < 2:
+            return line, ""
+        sub = parts[1].split(None, 1)
+        dismiss = sub[0].lower() == "dismiss"
+        target = (sub[1].strip() if len(sub) > 1 else "") if dismiss else parts[1].strip()
+        if target.lower() != "last" or not (dismiss or cmd == "/approve"):
+            return line, ""
+        if not self._shown:
+            label, done = ("approval", "dismissed") if dismiss else ("approve", "approved")
+            return "", f"[{label}] No approval challenge has been shown here; nothing {done}. Use {cmd} {'dismiss ' if dismiss else ''}<id>."
+        return f"{cmd} {'dismiss ' if dismiss else ''}{self._shown[-1]}", ""
 
 
 def _format_status_line(desk: Desk, snap: dict[str, Any]) -> str:
@@ -442,16 +538,15 @@ async def _handle_slash_command(
             if len(sub) < 2:
                 emit_fn("[approval] Usage: /approval dismiss <id|last>")
                 return False
-            arg = sub[1]
+            arg = sub[1].strip()
         if (dismiss or cmd == "/approve") and arg.lower() == "last":
-            if not challenges:
-                label = "approval" if dismiss else "approve"
-                emit_fn(f"[{label}] No active approval challenge pending.")
-                return False
-            newest = challenges[-1]
-            if all(getattr(c, "created_at", None) is not None for c in challenges):
-                newest = max(reversed(challenges), key=lambda c: c.created_at)
-            arg = newest.tool_call_id
+            # `last` is the newest challenge the principal's screen showed when the line was read: each frontend
+            # turns it into that challenge's ID before the command waits behind others (ShownChallenges, pi-tui).
+            # Resolved here, when the command runs, it could name a challenge that arrived in between.
+            label, done = ("approval", "dismissed") if dismiss else ("approve", "approved")
+            emit_fn(f"[{label}] No approval challenge was shown for `last` to name; nothing {done}. "
+                    f"Use {cmd} {'dismiss ' if dismiss else ''}<id>.")
+            return False
         if dismiss:
             dismissed = aa.challenges.dismiss(arg) if aa else None
             if dismissed is None:
@@ -461,13 +556,12 @@ async def _handle_slash_command(
                 emit_fn(f"[approval] Dismissed challenge {dismissed.tool_call_id}.")
             return False
         if arg:
-            ch = next((c for c in challenges if arg in (c.tool_call_id, c.challenge)), None)
+            ch = find_challenge(challenges, arg)
             if ch is None:
                 emit_fn(f"[approval] No active challenge found for {arg!r}.")
             elif cmd == "/approval":
-                emit_fn(f"[approval] {ch.tool_call_id} · {ch.role} · {ch.risk} · {ch.tool_name}\n"
-                        f"  cwd={ch.cwd}\n  args={json.dumps(ch.args, ensure_ascii=False)}\n  why: {ch.reason}")
-            elif host.approve_challenge_once(arg):
+                emit_fn(approval_detail_text(ch))
+            elif host.approve_challenge_once(ch.challenge):  # the record shown and checked here, by its own ID
                 emit_fn(f"[approval] Granted one exact-fingerprint retry for {ch.tool_call_id}. "
                         "That identical retry is allowed once without another auto-review; "
                         "the hard safety floor still applies.")
@@ -666,10 +760,13 @@ async def run_plain_cli(
         sys.stdout.write(msg + "\n")
         sys.stdout.flush()
 
+    shown = ShownChallenges()
+
     async def on_event(ev: dict[str, Any]) -> None:
         etype = ev.get("type")
         if notice := _approval_notice(ev):
             write_line(notice)
+            shown.note(ev)
         elif etype == "text_chunk":
             if ev.get("role") == "coordinator":
                 sys.stdout.write(str(ev.get("text") or ""))
@@ -719,8 +816,18 @@ async def run_plain_cli(
     write_line("Type a prompt or /help for commands. Ctrl-D or /quit to exit.")
 
     line_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    def put_line(item: str | None) -> None:
+        # `/approve last` names the newest challenge printed by the time the line is read, not one that arrives
+        # while it waits behind a running command or turn
+        if item is not None:
+            item, refusal = shown.resolve(item)
+            if refusal:
+                write_line(refusal)  # an empty line follows: nothing runs, the prompt is shown again
+        line_queue.put_nowait(item)
+
     # A03: no executor thread blocked in readline(): /quit ends the CLI at once even while stdin stays open
-    stop_reading = start_stdin_reader(loop, line_queue.put_nowait)
+    stop_reading = start_stdin_reader(loop, put_line)
     active_turn: asyncio.Task[None] | None = None
     queued_prompts: list[str] = []
     eof_seen = False
@@ -758,7 +865,7 @@ async def run_plain_cli(
                 except Exception as exc:  # noqa: BLE001
                     write_line(f"[login] Could not run the login ({exc}); the current session is unchanged.")
                 finally:
-                    stop_reading = start_stdin_reader(loop, line_queue.put_nowait)
+                    stop_reading = start_stdin_reader(loop, put_line)
                 if code == 0:
                     # still holding turns: nothing queued meanwhile runs on the old account before the reload
                     write_line("[login] Signed in; reloading the agy acp processes …")
@@ -917,6 +1024,11 @@ def run_textual_tui(
             super().__init__()
             self.host: AntigravityCoordinatorHost | None = None
             self._stream_buf: str = ""
+            self._shown = ShownChallenges()
+            # slash commands run one at a time off the message loop, so the next line is read (its `last` resolved)
+            # at once rather than after the command it waits behind; a prompt waits for the commands typed before it
+            self._command_lock: asyncio.Lock | None = None
+            self._tasks: set[asyncio.Task[Any]] = set()
 
         def compose(self) -> ComposeResult:
             yield Static("Starting Hansa Antigravity ACP Host...", id="status_bar")
@@ -967,6 +1079,7 @@ def run_textual_tui(
                 badge_end = notice.index("]") + 1
                 color = "bold red" if etype in ("approval_lockdown", "auto_approve_decision") else "bold yellow"
                 self._log(Text.assemble((notice[:badge_end], color), notice[badge_end:]))
+                self._shown.note(ev)
                 self._refresh_status()
             elif etype == "text_chunk" and ev.get("role") == "coordinator":
                 self._stream_buf += str(ev.get("text") or "")
@@ -1013,20 +1126,38 @@ def run_textual_tui(
             if not text or self.host is None:
                 return
             if text.startswith("/"):
+                text, refusal = self._shown.resolve(text)
+                if refusal:
+                    self._log(refusal)
+                    return
+                self._spawn(self._run_command(text))
+                return
+            self._log(f"\nyou> {text}")
+            self._spawn(self._run_prompt(text))
+
+        def _spawn(self, coro: Any) -> None:
+            if self._command_lock is None:
+                self._command_lock = asyncio.Lock()
+            task = asyncio.create_task(coro)
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+        async def _run_command(self, text: str) -> None:
+            assert self.host is not None and self._command_lock is not None
+            async with self._command_lock:
                 try:
                     should_exit = await _handle_slash_command(self.host, text, self._log)
                 except Exception as exc:  # noqa: BLE001
                     self._log(f"[error] {exc}")
                     should_exit = False
                 self._refresh_status()
-                if should_exit:
-                    self.exit(0)
-                return
-            self._log(f"\nyou> {text}")
-            asyncio.create_task(self._run_prompt(text))
+            if should_exit:
+                self.exit(0)
 
         async def _run_prompt(self, text: str) -> None:
-            assert self.host is not None
+            assert self.host is not None and self._command_lock is not None
+            async with self._command_lock:
+                pass  # after the commands typed before this prompt
             try:
                 await self.host.send_prompt(text, origin="principal")
             except Exception as exc:  # noqa: BLE001

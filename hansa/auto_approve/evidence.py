@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -382,19 +383,61 @@ def redact_secrets_text(text: str) -> str:
     return redact_text(out)
 
 
-def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> Any:
+REDACT_MAX_DEPTH = 12
+NESTED_OMITTED = "[nested value omitted]"
+# every placeholder redaction puts in place of what it hides (here and in project memory's redact_text)
+_PLACEHOLDER_RE = re.compile(r"<redacted(?::[a-z_]+)?>|\[private-redacted\]")
+
+
+@dataclass
+class RedactionReport:
+    """What redact_value changed, for a view that must say so (the text the Principal reads before a grant).
+
+    replaced: values or spans put in place by a placeholder (a secret-named key's whole value, an argv secret, or a
+    span of text: a private block, a private-key block, a value after a secret-looking variable or option, ...);
+    hidden_chars: the characters of the original those placeholders stand for; reserialised: JSON text shown
+    re-serialised, not as it was written; nesting_cut: values deeper than REDACT_MAX_DEPTH levels, left out."""
+
+    replaced: int = 0
+    hidden_chars: int = 0
+    reserialised: int = 0
+    nesting_cut: int = 0
+
+    def note_value(self, original: Any) -> None:
+        self.replaced += 1
+        self.hidden_chars += len(original) if isinstance(original, str) else len(
+            json.dumps(original, ensure_ascii=False, default=str))
+
+    def note_text(self, original: str, red: str) -> None:
+        if red == original:
+            return
+        added = _PLACEHOLDER_RE.findall(red)
+        before = _PLACEHOLDER_RE.findall(original)
+        # each placeholder added stands for one span; what is left of the text outside them was kept
+        self.replaced += max(1, len(added) - len(before))
+        placeholder_chars = sum(map(len, added)) - sum(map(len, before))
+        self.hidden_chars += max(0, len(original) - (len(red) - placeholder_chars))
+
+
+def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0,
+                 report: RedactionReport | None = None) -> Any:
     """A copy of a JSON-like value with secret-named keys masked and every string passed through
-    `redact_secrets_text` (optionally capped at `max_str` characters)."""
-    if _depth > 12:
-        return "[nested value omitted]"
+    `redact_secrets_text` (optionally capped at `max_str` characters). With a report, records what was replaced,
+    re-serialised or left out (the returned value is the same either way)."""
+    if _depth > REDACT_MAX_DEPTH:
+        if report is not None:
+            report.nesting_cut += 1
+        return NESTED_OMITTED
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for k, v in value.items():
             key = str(k)
             if SECRET_KEY_RE.search(key) and v not in (None, "", [], {}) and not isinstance(v, bool):
                 out[key] = REDACTED
+                if report is not None:
+                    report.note_value(v)
             else:
-                out[key] = redact_value(v, max_str=max_str, _depth=_depth + 1)
+                out[key] = redact_value(v, max_str=max_str, _depth=_depth + 1, report=report)
         return out
     if isinstance(value, (list, tuple)):
         # An argv list (["curl", "-u", "user:secret", ...]): the element after an auth option or a secret flag.
@@ -406,8 +449,10 @@ def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> 
                 or _SECRET_FLAG_WORD_RE.match(prev)
             ):
                 items.append(REDACTED)
+                if report is not None:
+                    report.note_value(v)
             else:
-                items.append(redact_value(v, max_str=max_str, _depth=_depth + 1))
+                items.append(redact_value(v, max_str=max_str, _depth=_depth + 1, report=report))
             prev = v
         return items
     if isinstance(value, str):
@@ -419,11 +464,15 @@ def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> 
             except ValueError:
                 parsed = None
             if isinstance(parsed, (dict, list)):
-                red = json.dumps(redact_value(parsed, _depth=_depth + 1), ensure_ascii=False)
+                if report is not None and json.dumps(parsed, ensure_ascii=False) != value:
+                    report.reserialised += 1
+                red = json.dumps(redact_value(parsed, _depth=_depth + 1, report=report), ensure_ascii=False)
                 if max_str is not None and len(red) > max_str:
                     red = red[: max(0, max_str - 1)] + "…"
                 return red
         red = redact_secrets_text(value)
+        if report is not None:
+            report.note_text(value, red)
         if max_str is not None and len(red) > max_str:
             red = red[: max(0, max_str - 1)] + "…"
         return red

@@ -183,6 +183,45 @@ function sanitizeTerminalText(str) {
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
 }
 
+// The approval confirmation shows the host's text as it is, with what a terminal would not draw as text shown as a
+// visible \uXXXX escape (\UXXXXXXXX beyond the BMP), as the host does: controls (newlines aside), format characters
+// (text-direction marks, embeddings, overrides and isolates; zero-width characters), lone surrogates and line or
+// paragraph separators. The host escaped them already; this is the second line of defence, and it never removes one,
+// so two values that differ only by such characters never look the same.
+function sanitizeApprovalText(str) {
+  return String(str ?? "").replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, (ch) => {
+    if (ch === "\n") return ch;
+    const cp = ch.codePointAt(0);
+    return cp > 0xffff ? `\\U${cp.toString(16).padStart(8, "0")}` : `\\u${cp.toString(16).padStart(4, "0")}`;
+  });
+}
+
+// The host's note line saying some argument values were nested too deep to show (tui.py NESTING_NOTE): the
+// confirmation refuses its grant key while the text carries it.
+const APPROVAL_NESTING_NOTE = /^ {2}note: nesting cut:/m;
+
+// the challenge the frontend shows as the newest: the latest created_at (when every one has it), else the last listed.
+// Only a challenge with its own challenge ID counts: a tool call ID can come back after /clear.
+function newestChallenge(challenges) {
+  const list = (Array.isArray(challenges) ? challenges : [])
+    .filter((c) => c && typeof c.challenge === "string" && c.challenge);
+  if (list.length === 0) return null;
+  if (list.every((c) => c.created_at != null && Number.isFinite(Number(c.created_at)))) {
+    return list.reduce((best, c) => (Number(c.created_at) >= Number(best.created_at) ? c : best));
+  }
+  return list.at(-1);
+}
+
+// a key by pi-tui's name, or by one of the terminal's own byte sequences for it
+function keyIs(data, name, ...raw) {
+  if (raw.includes(data)) return true;
+  try {
+    return Boolean(matchesKey(data, name));
+  } catch {
+    return false;
+  }
+}
+
 // Unified-diff output (git diff, apply_patch results) gets light colouring in the expanded tool view.
 function looksLikeDiff(text) {
   const s = String(text || "");
@@ -947,6 +986,107 @@ class ChallengeSelectList extends SelectList {
   }
 }
 
+// The approve picker's second step: the chosen challenge as `/approval <id>` prints it (the host's text: every
+// argument, known keys replaced, notes on what differs from what is granted), wrapped and never cut, scrolled with ↑↓
+// PgUp/PgDn Home/End. y grants once the text has arrived and its last row has been on screen, unless the text says
+// some values were nested too deep to show (then y is refused); Enter does nothing here, so a double Enter never
+// grants; Esc closes without granting.
+class ApprovalConfirmView {
+  constructor(rowBudget = () => Infinity) {
+    this.rowBudget = rowBudget;
+    this.status = "loading";  // "loading" until the host's text arrives, then "ready", or "gone" (no such challenge)
+    this.text = "";
+    this.offset = 0;
+    this.page = 1;
+    this.maxOffset = 0;
+    this.seenEnd = false;
+    this.needsEnd = false;  // y was pressed before the end was seen
+    this.incomplete = false;  // the text says some values are not shown: y never grants
+    this.refused = false;  // y was pressed on such a text
+  }
+  setDetail(ok, text) {
+    this.status = ok ? "ready" : "gone";
+    this.text = ok ? sanitizeApprovalText(text) : "";
+    this.incomplete = ok && APPROVAL_NESTING_NOTE.test(this.text);
+    this.offset = 0;
+    this.seenEnd = false;
+    this.needsEnd = false;
+    this.refused = false;
+  }
+  invalidate() {}
+  rows(width) {
+    if (this.status === "loading") return [cDim("正在读取完整参数…（读取完成前不能放行）")];
+    if (this.status === "gone") return [cYellow("该挑战已不在待处理列表中，无法放行。")];
+    const out = this.incomplete
+      ? wrapTextWithAnsi("有参数值嵌套过深，未显示（见末尾说明）：此处不能放行。", width).map((row) => cYellow(row))
+      : [];
+    for (const line of this.text.split("\n")) {
+      for (const row of wrapTextWithAnsi(line, width)) {
+        if (visibleWidth(row) <= width) {
+          out.push(row);
+          continue;
+        }
+        // a row the wrap could not break (one long word): split it by characters, so nothing is ever cut
+        let cur = "";
+        for (const ch of row) {
+          if (cur && visibleWidth(cur + ch) > width) {
+            out.push(cur);
+            cur = "";
+          }
+          cur += ch;
+        }
+        out.push(cur);
+      }
+    }
+    return out;
+  }
+  render(width, extraFrameRows = 0) {
+    const w = Math.max(1, Math.floor(width));
+    const all = this.rows(w);
+    const rawBudget = Math.floor(Number(this.rowBudget()) - extraFrameRows);
+    const budget = Number.isFinite(rawBudget) ? Math.max(2, rawBudget) : Infinity;
+    const refusal = "不能放行：有值嵌套过深未显示";
+    if (all.length + (this.refused ? 1 : 0) <= budget) {
+      this.offset = 0;
+      this.maxOffset = 0;
+      this.page = all.length;
+      if (this.status === "ready") this.seenEnd = true;
+      return clampLines(this.refused ? [...all, cYellow(refusal)] : all, w);
+    }
+    this.page = Math.max(1, budget - 1);  // one row says where in the text this is
+    this.maxOffset = all.length - this.page;
+    this.offset = Math.min(Math.max(0, this.offset), this.maxOffset);
+    if (this.status === "ready" && this.offset >= this.maxOffset) this.seenEnd = true;
+    const where = `第 ${this.offset + 1}–${this.offset + this.page} 行 / 共 ${all.length} 行`;
+    // y refused, or y before the end was seen: the message leads the row, so a narrow pane still shows it
+    let status = cGray(`(${where} · ${this.seenEnd ? "↑↓ 滚动" : "↓ PgDn End 看完全部"})`);
+    if (this.refused) status = cYellow(`${refusal} · ${where}`);
+    else if (this.needsEnd && !this.seenEnd) status = cYellow(`先滚到末尾（End）再按 y · ${where}`);
+    return clampLines([...all.slice(this.offset, this.offset + this.page), status], w);
+  }
+  handleInput(data) {
+    if (keyIs(data, "escape")) {
+      this.onCancel?.();
+      return;
+    }
+    if (keyIs(data, "y")) {
+      if (this.status !== "ready") return;
+      if (this.incomplete) this.refused = true;
+      else if (this.seenEnd) this.onConfirm?.();
+      else this.needsEnd = true;
+      return;
+    }
+    let offset = this.offset;
+    if (keyIs(data, "up")) offset -= 1;
+    else if (keyIs(data, "down")) offset += 1;
+    else if (keyIs(data, "pageUp", "\x1b[5~")) offset -= this.page;
+    else if (keyIs(data, "pageDown", "\x1b[6~") || keyIs(data, "space", " ")) offset += this.page;
+    else if (keyIs(data, "home", "\x1b[H", "\x1bOH", "\x1b[1~")) offset = 0;
+    else if (keyIs(data, "end", "\x1b[F", "\x1bOF", "\x1b[4~")) offset = this.maxOffset;
+    this.offset = Math.min(Math.max(0, offset), this.maxOffset);
+  }
+}
+
 class QueueSelectList extends SelectList {
   constructor(items, terminal) {
     super(items, items.length, SELECT_LIST_THEME);
@@ -1061,6 +1201,7 @@ function main() {
   // Slash-command pickers
   let activeOverlayHandle = null;
   let pendingResume = false;
+  let pendingApprovalDetail = null;  // the approve confirmation waiting for, or showing, the host's text: { id, view }
 
   // the account notice (quota / sign-in / billing) is shown once per turn, whichever of turn_end and the host's
   // auth_notice brings it first
@@ -1145,7 +1286,7 @@ function main() {
       additionalArgumentHints: ["dismiss <id|last>"],
       getArgumentCompletions: (prefix) => {
         const chs = Array.isArray(state.snapshot?.challenges) ? state.snapshot.challenges : [];
-        const items = [{ value: "last", label: "last", description: "最近一次被拒绝的调用" }];
+        const items = [{ value: "last", label: "last", description: "按 Enter 时列表中最新的挑战" }];
         for (const c of chs) {
           const id = String(c?.tool_call_id || "");
           if (!id) continue;
@@ -1413,6 +1554,7 @@ function main() {
   }
 
   function closeOverlay() {
+    pendingApprovalDetail = null;
     if (activeOverlayHandle) {
       activeOverlayHandle.hide();
       activeOverlayHandle = null;
@@ -1528,7 +1670,44 @@ function main() {
     });
   }
 
-  // bare /approve: pick one of the pending challenges (the host's redacted previews), Enter sends /approve <id>
+  // the rows the approve picker and its confirmation may use: the overlay's maxHeight share of the terminal, less the
+  // frame around them
+  function approveRowBudget() {
+    const rows = Number(terminal.rows);
+    if (!Number.isFinite(rows) || rows <= 0) return Infinity;
+    return Math.floor((rows * APPROVE_PICKER_MAX_HEIGHT_PCT) / 100) - FRAME_CHROME_ROWS;
+  }
+
+  // the picker's second step: every argument of the chosen challenge, as /approval <id> prints it, before y grants
+  function openApproveConfirm(item) {
+    closeOverlay();
+    const id = String(item.challengeId || item.value);
+    const view = new ApprovalConfirmView(approveRowBudget);
+    view.onConfirm = () => {
+      closeOverlay();
+      sendJson({ type: "slash", line: `/approve ${id}` });
+    };
+    view.onCancel = () => closeOverlay();
+    const overlay = new FramedOverlay({
+      title: "确认放行：完整参数",
+      subtitle: `${challengeRiskBadge(item.details?.risk)} ${oneLine(item.value, 60)} · 只放行以下参数完全相同的一次重试`,
+      list: view,
+      borderColorFn: cYellow,
+      footerHint: "↑↓ PgUp/PgDn Home/End 滚动 · y 允许重试一次 · Esc 取消",
+      wrapFooter: true,
+    });
+    activeOverlayHandle = tui.showOverlay(overlay, {
+      anchor: "center",
+      width: "80%",
+      minWidth: 48,
+      maxHeight: `${APPROVE_PICKER_MAX_HEIGHT_PCT}%`,
+    });
+    pendingApprovalDetail = { id, view, overlay };
+    sendJson({ type: "approval_detail", id });
+  }
+
+  // bare /approve: pick one of the pending challenges (the host's redacted previews); Enter shows that challenge's
+  // arguments in full (openApproveConfirm), where y sends /approve <id>
   function openApprovePicker() {
     const challenges = Array.isArray(state.snapshot?.challenges) ? state.snapshot.challenges : [];
     const items = [];
@@ -1538,6 +1717,7 @@ function main() {
       const risk = oneLine(c.risk, 16) || "unknown";
       items.push({
         value: id,
+        challengeId: String(c.challenge || id),
         label: `[${risk}] ${id.slice(0, 10)} ${oneLine(c.tool_name, 32) || "tool"}`,
         // the host already redacted args (public_args_preview); shown on the selected challenge's detail rows
         details: {
@@ -1556,17 +1736,8 @@ function main() {
     closeOverlay();
     // newest first: the challenge just reported is usually the one to allow
     items.reverse();
-    // the rows the list may use: the overlay's maxHeight share of the terminal, less the frame around the list
-    const rowBudget = () => {
-      const rows = Number(terminal.rows);
-      if (!Number.isFinite(rows) || rows <= 0) return Infinity;
-      return Math.floor((rows * APPROVE_PICKER_MAX_HEIGHT_PCT) / 100) - FRAME_CHROME_ROWS;
-    };
-    const list = new ChallengeSelectList(items, Math.min(8, items.length), SELECT_LIST_THEME, {}, rowBudget);
-    list.onSelect = (item) => {
-      closeOverlay();
-      sendJson({ type: "slash", line: `/approve ${item.value}` });
-    };
+    const list = new ChallengeSelectList(items, Math.min(8, items.length), SELECT_LIST_THEME, {}, approveRowBudget);
+    list.onSelect = (item) => openApproveConfirm(item);
     list.onDismiss = (item) => {
       closeOverlay();
       sendJson({ type: "slash", line: `/approval dismiss ${item.value}` });
@@ -1578,7 +1749,7 @@ function main() {
       subtitle: `${items.length} 个待处理挑战 · 最新 ${oneLine(newest.tool_name, 32)} ${challengeRiskBadge(oneLine(newest.risk, 16))}`,
       list,
       borderColorFn: cYellow,
-      footerHint: "↑↓ 选择 · Enter 允许重试一次 · d 忽略 · Esc 取消",
+      footerHint: "↑↓ 选择 · Enter 查看完整参数 · d 忽略 · Esc 取消",
       wrapFooter: true,
     });
     activeOverlayHandle = tui.showOverlay(overlay, {
@@ -1926,6 +2097,21 @@ function main() {
         openApprovePicker();
         return;
       }
+      // "/approve last" and "/approval dismiss last" name the challenge shown as the newest now, as Enter is
+      // pressed: its ID is sent, never the word, so one that arrives while the command waits is not the one granted
+      const last = /^(?:(dismiss)\s+)?last$/i.exec(arg);
+      if (last && (cmd === "/approve" || (cmd === "/approval" && last[1]))) {
+        const dismiss = Boolean(last[1]);
+        const newest = newestChallenge(state.snapshot?.challenges);
+        if (!newest) {
+          addNotice(cCyan(dismiss ? "[approval]" : "[approve]"), dismiss
+            ? `当前没有显示中的拒绝挑战，未忽略任何挑战（用法：${cmd} dismiss <id>）`
+            : "当前没有显示中的拒绝挑战，未放行任何调用（用法：/approve <id>）");
+          return;
+        }
+        sendJson({ type: "slash", line: `${cmd} ${dismiss ? "dismiss " : ""}${newest.challenge}` });
+        return;
+      }
       if (cmd === "/steer") {
         steerSlash(raw);
         return;
@@ -2262,6 +2448,17 @@ function main() {
       return;
     }
 
+    if (t === "approval_detail") {
+      // only the confirmation still open for this very challenge takes the text
+      if (pendingApprovalDetail && msg.id === pendingApprovalDetail.id) {
+        pendingApprovalDetail.view.setDetail(msg.ok === true, String(msg.text ?? ""));
+        // a text this view refuses to grant from: the footer offers no y
+        if (pendingApprovalDetail.view.incomplete) pendingApprovalDetail.overlay.footerHint = "↑↓ PgUp/PgDn Home/End 滚动 · 不能在此放行 · Esc 关闭";
+        tui.requestRender();
+      }
+      return;
+    }
+
     let approvalNotice;
     if (t === "auto_approve_decision" && msg.decision === "deny") {
       approvalNotice = new NoticeBlock(
@@ -2435,6 +2632,7 @@ export {
   APPROVE_PICKER_MAX_HEIGHT_PCT,
   AUTH_ERROR_WHAT,
   FRAME_CHROME_ROWS,
+  ApprovalConfirmView,
   ArgumentAwareAutocompleteProvider,
   ChallengeSelectList,
   FooterBar,
@@ -2457,6 +2655,8 @@ export {
   formatHelperProgress,
   helperToolRole,
   looksLikeDiff,
+  newestChallenge,
+  sanitizeApprovalText,
   sanitizeTerminalText,
   toolBlockKey,
 };
