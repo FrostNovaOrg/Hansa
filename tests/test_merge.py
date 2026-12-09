@@ -31,6 +31,306 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class MergeTest(DeskCase):
+    def finished_for_hold(self, tid=None):
+        tid = tid or self.desk.new_task("Prepare a sample", lane="a")
+        base = self.git_out("rev-parse", "main")
+        branch, name = f"task/{tid}", f"{tid}.txt"
+        self.git_out("checkout", "-qb", branch, base)
+        head = self.commit_in_repo(name, "sample\n")
+        self.git_out("checkout", "-q", "main")
+        self.desk.update(tid, state="done", commits=1, files=[name], stat=self.git_out("diff", "--shortstat", base, head),
+                         base=base, branch=branch, head=head)
+        return tid
+
+    def record_hold(self, tid, text="Show the sample\nSecond line"):
+        # Exercise the merge independently of whether the ask command knows how to create a link.
+        n = self.desk.add_ask(text, holds=True)
+        asks = self.desk.asks()
+        asks[-1]["holds_task"] = tid
+        write_json(self.desk.asks_path, asks)
+        return n
+
+    def assert_hold_refusal(self, message, n=1, first="Show the sample"):
+        for part in (f"#{n}", first, "no flag overrides", "principal's answer", f'hansa ask --close {n} "<outcome>"'):
+            self.assertIn(part, message)
+        self.assertNotIn("Second line", message)
+
+    def test_unreadable_merge_candidate_names_its_own_record(self):
+        tid = self.finished_for_hold()
+        self.record_hold(tid)
+        for content in (b"{", b"\xff", b"{}"):
+            with self.subTest(content=content):
+                (self.desk.tasks_dir / tid / "meta.json").write_bytes(content)
+                reason = self.refused("merge", tid)
+                self.assertIn(str(self.desk.tasks_dir / tid / "meta.json"), reason)
+                self.assertIn("could not be read", reason)
+                self.assertNotIn("to-dos", reason)
+                self.assertFalse((self.repo / f"{tid}.txt").exists())
+
+    def test_held_merge_refuses_all_flags(self):
+        held = self.finished_for_hold()
+        self.record_hold(held)
+        before = self.git_out("rev-parse", "main")
+        for flags in ((), ("--despite-check",), ("--recheck",)):
+            with self.subTest(flags=flags):
+                self.assert_hold_refusal(self.refused("merge", held, *flags))
+                self.assertEqual(self.git_out("rev-parse", "main"), before)
+
+    def test_merge_parser_accepts_one_id(self):
+        tid = self.finished_for_hold()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.refused("merge", tid, "--despite-check", tid), "2")
+        self.assertIn("unrecognized arguments", err.getvalue())
+        help_text = " ".join(self.hansa("help", "merge").split())
+        self.assertIn("No flag overrides a to-do holding the merge", help_text)
+        self.assertEqual(self.desk.meta(tid)["state"], "done")
+
+    def test_every_linked_todo_must_close_before_the_usual_merge_gates(self):
+        tid = self.finished_for_hold()
+        self.record_hold(tid)
+        self.record_hold(tid, "Review the fields")
+        said = self.refused("merge", tid)
+        self.assert_hold_refusal(said)
+        self.assert_hold_refusal(said, 2, "Review the fields")
+        self.hansa("ask", "--close", "1", "Sample approved")
+        said = self.refused("merge", tid)
+        self.assertNotIn("#1", said)
+        self.assert_hold_refusal(said, 2, "Review the fields")
+        self.hansa("ask", "--close", "2", "Fields approved")
+        self.desk.update(tid, check={"ok": False, "exit": 1, "note": "failed"})
+        self.assertIn("failed the lane's check", self.refused("merge", tid))
+        self.assertIn(f"{tid} merged", self.hansa("merge", tid, "--despite-check"))
+
+    def test_unlinked_safety_and_legacy_todos_allow_merge(self):
+        tid = self.finished_for_hold()
+        self.hansa("ask", "Waiting on access", "--holds")
+        self.desk.add_ask("Provider safety review", task=tid, holds=True, by="hansa")
+        asks = self.desk.asks()
+        asks.append({"id": 3, "text": "Older desk request", "created": 1, "closed": None})
+        write_json(self.desk.asks_path, asks)
+        self.assertIn("work waits on it", self.hansa("ask"))
+        self.assertIn("its provider's safety check stopped it", self.hansa("ask"))
+        self.assertIn(f"{tid} merged", self.hansa("merge", tid))
+        self.assertEqual(self.desk.asks(), asks)
+
+    def test_merge_hold_follows_retries_and_restored_parent(self):
+        tid = self.finished_for_hold()
+        self.record_hold(tid)
+        retry = self.hansa("retry", tid, "Review the fields").split()[0]
+        self.finished_for_hold(retry)
+        self.assert_hold_refusal(self.refused("merge", retry))
+        said = self.refused("merge", tid)
+        self.assertIn(f"{tid} was replaced by {retry}", said)
+        self.assertNotIn("held by", said)
+        fresh = self.hansa("retry", retry, "--fresh").split()[0]
+        self.record_hold(fresh, "Review the fields")
+        self.hansa("cancel", fresh)
+        said = self.refused("merge", retry)
+        self.assert_hold_refusal(said)
+        self.assert_hold_refusal(said, 2, "Review the fields")
+        fresh = self.hansa("retry", retry, "--fresh").split()[0]
+        self.finished_for_hold(fresh)
+        self.assert_hold_refusal(self.refused("merge", fresh, "--despite-check"))
+        self.assertIn(f"holds the merge of {tid} and its retries", self.hansa("ask"))
+        self.hansa("ask", "--close", "1", "Reviewed")
+        self.assertIn(f"held the merge of {tid} and its retries", self.hansa("ask", "--closed"))
+        self.assert_hold_refusal(self.refused("merge", fresh), 2, "Review the fields")
+
+    def test_todos_opened_during_check_and_in_queue_stop_both_landings(self):
+        d, checked, plain = self.waiting_behind_a_merge_check()
+        tip = self.git_out("rev-parse", "main")
+        for tid in (checked, plain):
+            self.record_hold(tid)
+        for n, tid in enumerate((checked, plain), 1):
+            m = self.settle_merge(d, tid)
+            self.assertEqual(m["state"], "done")
+            self.assert_hold_refusal(m["merge_check_result"]["note"], n)
+        self.assertEqual(self.git_out("rev-parse", "main"), tip)
+        shown = self.hansa("show", checked)
+        self.assertIn("passed the check", shown)
+        self.assertIn("held by #1", shown)
+        self.assertNotIn("FAILED", shown)
+
+    def test_held_parent_cannot_land_if_saving_its_replacement_was_interrupted(self):
+        original = self.finished_for_hold()
+        self.record_hold(original)
+        parent = self.hansa("retry", original, "--fresh").split()[0]
+        self.finished_for_hold(parent)
+        # retry saved the child, then stopped before marking the parent replaced.
+        child = self.desk.new_task("Retry the sample", parent=parent, lane="a", fresh=True)
+        self.finished_for_hold(child)
+        tip = self.git_out("rev-parse", "main")
+        for tid in (parent, child):
+            self.assert_hold_refusal(self.refused("merge", tid, "--despite-check"))
+            self.assertEqual(self.git_out("rev-parse", "main"), tip)
+        self.assertIn(f"holds the merge of {original} and its retries", self.hansa("ask"))
+        self.hansa("ask", "--close", "1", "Reviewed")
+        self.assertIn(f"held the merge of {original} and its retries", self.hansa("ask", "--closed"))
+
+    def test_todo_opened_during_batch_lands_only_unheld_members(self):
+        d, tasks, gates, _, _ = self.batch_queue()
+        self.assertEqual(self.desk.meta(tasks[0])["merge_check"]["members"], tasks)
+        self.record_hold(tasks[1])
+        landed = self.batch_finish(d, tasks, gates)
+        self.assertEqual([m["state"] for m in landed], ["merged", "done", "merged"])
+        self.assert_hold_refusal(landed[1]["merge_check_result"]["note"])
+        self.assertFalse((self.repo / landed[1]["files"][0]).exists())
+        shown = self.hansa("show", tasks[1])
+        self.assertIn("passed", shown)
+        self.assertIn("held by #1", shown)
+        self.assertNotIn("FAILED", shown)
+        self.assertNotIn("FAILED", self.hansa("show", tasks[1], "--check"))
+
+    def test_unreadable_todos_warn_and_allow_merge_on_request(self):
+        for content in (b"[", b"{}", b"[null]", b"\xff"):
+            with self.subTest(content=content):
+                tid = self.finished_for_hold()
+                self.desk.asks_path.write_bytes(content)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    out = self.hansa("merge", tid, "--despite-check")
+                self.assertEqual(self.desk.meta(tid)["state"], "merged")
+                warnings = [line for line in (out + err.getvalue()).splitlines() if "could not be read" in line]
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(str(self.desk.asks_path), warnings[0])
+                self.assertIn("no to-do holds this merge", warnings[0])
+                self.assertEqual(self.desk.asks_path.read_bytes(), content)
+
+    def test_dangling_todo_record_warns_without_being_replaced(self):
+        tid = self.finished_for_hold()
+        self.desk.asks_path.symlink_to(self.tmp / "unavailable-todos")
+        self.assertEqual(self.desk.asks(), [])
+        self.assertIn("could not be read", self.refused("ask", "Review the sample"))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn(f"{tid} merged", self.hansa("merge", tid))
+        self.assertIn(str(self.desk.asks_path), err.getvalue())
+        self.assertIn("no to-do holds this merge", err.getvalue())
+        self.assertTrue(self.desk.asks_path.is_symlink())
+
+    def test_missing_todos_never_reads_the_event_log(self):
+        tid = self.finished_for_hold()
+        self.record_hold(tid)
+        self.desk.asks_path.unlink()
+        # A previous ask event is irrelevant, even when the log cannot be opened.
+        original = Path.open
+
+        def only_asks(path, *args, **kwargs):
+            self.assertEqual(path, self.desk.asks_path)
+            return original(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "open", only_asks):
+            self.assertEqual(self.desk.merge_hold(tid), ("", ""))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIn(f"{tid} merged", self.hansa("merge", tid))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_hold_compares_only_the_readable_ancestry_of_each_branch(self):
+        root = self.finished_for_hold()
+        siblings = [self.desk.new_task("Another attempt", lane="a", parent=root) for _ in range(2)]
+        candidate, linked = map(self.finished_for_hold, siblings)
+        self.record_hold(linked)
+        self.finished_for_hold()  # unrelated to either branch
+        opened = []
+        original = Path.open
+
+        def traced(path, *args, **kwargs):
+            if path.name == "meta.json":
+                opened.append(path.parent.name)
+            return original(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "open", traced):
+            reason, _ = self.desk.merge_hold(candidate)
+        self.assertIn("#1", reason)
+        self.assertCountEqual(opened, [candidate, linked, root])
+        self.assert_hold_refusal(self.refused("merge", candidate))
+        self.assert_hold_refusal(self.refused("merge", root))
+        status = self.hansa("status").splitlines()
+        for member in (root, candidate, linked):
+            self.assertTrue(any(member in line and "merge held by #1" in line for line in status))
+
+    def test_unreadable_ancestor_ends_the_walk_but_keeps_a_readable_link(self):
+        missing, link, child, independent = [self.finished_for_hold() for _ in range(4)]
+        self.desk.update(link, parent=missing)
+        self.desk.update(child, parent=link)
+        self.record_hold(link)
+        self.desk.update(independent, parent=missing)
+        path = self.desk.tasks_dir / missing / "meta.json"
+        path.write_text("{")  # a gap both the ordinary task listing and the hold walk can pass
+        self.assertIn(str(path), self.hansa("show", child))
+        for tid in (child, independent):
+            with self.subTest(tid=tid), contextlib.redirect_stderr(io.StringIO()) as err:
+                if tid == child:
+                    self.assert_hold_refusal(self.refused("merge", child))
+                else:
+                    self.assertIn(f"{tid} merged", self.hansa("merge", tid))
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+                self.assertIn(str(path), err.getvalue())
+                self.assertIn("could not be read", err.getvalue())
+
+    def test_unreadable_task_stops_task_listings(self):
+        free = self.finished_for_hold()
+        running = self.desk.new_task("In the worktree", lane="a", state="running")
+        path = self.desk.tasks_dir / running / "meta.json"
+        write_json(path, {"id": running})
+        self.assertIn({"id": running}, self.desk.tasks())
+        path.write_bytes(b"\xff")
+        for read in (self.desk.tasks, Dispatcher(self.desk).tasks,
+                     lambda: self.hansa("status"), lambda: self.hansa("merge", free)):
+            with self.subTest(read=read), self.assertRaises(UnicodeDecodeError):
+                read()
+        self.assertEqual(self.desk.meta(free)["state"], "done")
+        self.assertFalse((self.repo / f"{free}.txt").exists())
+
+    def test_hold_refuses_retry_with_unreadable_task_outside_its_chains(self):
+        held = self.finished_for_hold()
+        self.record_hold(held)
+        retry = self.hansa("retry", held, "--fresh").split()[0]
+        self.finished_for_hold(retry)
+        other = self.desk.new_task("Unrelated", lane="a")
+        (self.desk.tasks_dir / other / "meta.json").write_bytes(b"\xff")
+        with unittest.mock.patch.object(Desk, "tasks", side_effect=AssertionError("listed all tasks")), \
+                unittest.mock.patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as reads:
+            self.assert_hold_refusal(self.refused("merge", retry))
+        task_paths = {call.args[0] for call in reads.call_args_list if call.args[0].name == "meta.json"}
+        self.assertEqual(task_paths, {self.desk.tasks_dir / tid / "meta.json" for tid in (held, retry)})
+
+    def test_unreadable_todos_allow_merge_at_landing(self):
+        tid = self.finished_for_hold()
+        self.hansa("lane", "set", "a", "merge_check", "true")
+        self.hansa("merge", tid)
+        d = Dispatcher(self.desk)
+        d.tick()
+        self.desk.asks_path.write_text("{")
+        m = self.settle_merge(d, tid)
+        self.assertEqual(m["state"], "merged")
+        self.assertTrue((self.repo / f"{tid}.txt").exists())
+
+    def test_hold_after_queueing_prevents_starting_the_merge_check(self):
+        tid = self.finished_for_hold()
+        self.hansa("lane", "set", "a", "merge_check", "true")
+        self.hansa("merge", tid)
+        self.record_hold(tid)
+        d = Dispatcher(self.desk)
+        self.assertEqual(self.settle_merge(d, tid)["state"], "done")
+        self.assertFalse(self.events("merge_check_started"))
+        self.assertFalse((self.desk.raw_dir(tid) / "merge-check.err").exists())
+        shown = self.hansa("show", tid)
+        self.assertIn("merge check did not start", shown)
+        self.assertNotIn("FAILED", shown)
+        self.assert_hold_refusal(self.desk.meta(tid)["merge_check_result"]["note"])
+
+    def test_queued_batch_skips_a_held_member_before_checking(self):
+        d, tasks, gates, _, first = self.batch_queue(start=False)
+        held = tasks[1]
+        self.record_hold(held)
+        (gates / first).touch()
+        self.assertEqual(self.settle_merge(d, first)["state"], "merged")
+        self.assertEqual(self.desk.meta(tasks[0])["merge_check"]["members"], [tasks[0], tasks[2]])
+        self.assert_hold_refusal(self.desk.meta(held)["merge_check_result"]["note"])
+        self.assertEqual([m["state"] for m in self.batch_finish(d, tasks, gates)], ["merged", "done", "merged"])
+
     def test_task_ids_merge_keeps_the_id_in_the_commit_and_event(self):
         tid = self.desk.new_task("Add hello.txt", lane="a")
         self.settle(Dispatcher(self.desk), tid)
@@ -3054,8 +3354,15 @@ class MergeTest(DeskCase):
         v3 = judged(t3, "does not hold")
         t4 = retried(t3)
         t5 = retried(t4)
+        # A sparse middle round still connects the follow-up to the older verdict.
+        path = self.desk.tasks_dir / t4 / "meta.json"
+        record = self.desk.meta(t4)
+        write_json(path, {"id": t4, "parent": t3})
+        from hansa.run import rounds_of
+        self.assertEqual([r["id"] for r in rounds_of(self.desk, self.desk.meta(t5))], [t3, t4, t5])
         self.assertIn(f"{v3}, the latest verification of an earlier round of this change, found that {t3}, an "
                       f"earlier task of this change, does not hold", refused(t5))
+        write_json(path, record)
         out = self.hansa("merge", t5, "--despite-check")  # past it, as past the task's own "does not hold"
         self.assertIn(f"{t5} merged into main", out)
         self.assertIn(f"note: {t5} changed b.py, and no verification of {t5} held; {v3} verified {t3}", out)

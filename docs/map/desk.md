@@ -6,7 +6,7 @@ Settings, keys, tasks, to-dos, events, locking and path rules. `hansa/states.py`
 
 ## Where to enter
 
-- One `hansa/desk.py::Desk` has `find`, `settings`, `save_settings`, `change`, `transition`, `new_task`, `event`, `lock` and key methods.
+- `hansa/desk.py::Desk`: `find`, `settings`, `save_settings`, `change`, `transition`, `new_task`, `event`, `lock` and key methods.
 - `hansa/desk.py::SETTING_SPECS` defines all settings, defaults and owners (principal, coordinator, either, coordinator_adds, hansa).
 - `hansa/desk.py::LANE_FIELD_SPECS`, `hansa/desk.py::TARGET_FIELD_SPECS`: a lane's and a release target's fields.
 - `hansa/desk.py::validate` checks settings. `Desk.save_settings` adds desk checks (owners, tasks, keys).
@@ -17,7 +17,7 @@ Settings, keys, tasks, to-dos, events, locking and path rules. `hansa/states.py`
 
 ## Dependencies
 
-It loads only `states`, `outside` and the package, so any module may import it. Keep other imports in functions.
+Loads only `states`, `outside` and the package. Other imports stay in functions.
 
 ## Traps
 
@@ -29,7 +29,7 @@ It loads only `states`, `outside` and the package, so any module may import it. 
 ## Parts of the file
 
 - `NAME` to `TARGET_FIELDS`: names, limits, provider kinds, home secrets, env rules, settings, lane and target fields.
-- `now` to `read_desk_record`: file I/O, event locks and appends, strict reads (`DeskRecordError`).
+- `now` to `read_task_record`: file I/O, event locks and appends, strict reads (`DeskRecordError`).
 - `_is_int` to `is_host`: `validate` and its checks.
 - `_folds` to `_builtin_above`: filesystem aliases and how the disk sees a path.
 - `_AdapterFences` to `antigravity_problems`: where an adapter's program and home may be.
@@ -64,7 +64,8 @@ It loads only `states`, `outside` and the package, so any module may import it. 
 - which desk a command finds: `hansa/desk.py::Desk.find`, `hansa/desk.py::refuse_inner_desk`
 - the account's list of desks: `hansa/desk.py::listed_desks`, `hansa/cli.py::cmd_desks`
 - the account's page key and state paths denied to the coordinator: `hansa/desk.py::account_web_token`, `hansa/cli.py::account_state_paths`
-- pausing, the to-dos or the page's token: `hansa/desk.py::Desk.pause`, `hansa/desk.py::Desk.add_ask`, `hansa/desk.py::Desk.web_token`
+- to-dos: `hansa/desk.py::Desk.add_ask`, `Desk.merge_hold` at a merge, `Desk.ask_merge_targets` for the status listing
+- pause or page token: `Desk.pause`, `Desk.web_token`
 - the settings history: `hansa/history.py::record`, `hansa/history.py::text`
 - what the page gets with the settings: `hansa/desk.py::public_settings`
 - which outside files a command is held to: `hansa/outside.py::inspect`, `hansa/desk.py::alert_files`

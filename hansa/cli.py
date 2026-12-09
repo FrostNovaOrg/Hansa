@@ -37,7 +37,7 @@ from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO
                   MARKERS_ON_PURPOSE, beat, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, merge_needs_check, merge_target,
                   not_looking, own_merge_check, proc_start, provider_env, pulse,
                   quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_text, write_try,
-                  merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, landing_problem,
+                  merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, landing_problem, merge_hold_problem,
                   is_local, mac_loopback_listeners, worktree_git_settings)
 from .states import IN_PROGRESS, REPLACEABLE, UNFINISHED, awaiting_review, task_uses_lane
 
@@ -1103,16 +1103,17 @@ def cmd_merge(a):
         s = desk.settings()
         at = merge_target(s, m["lane"])
         releasing = release.running_on(desk, repo)  # nor while a release runs there: it sends out what it saw
+        tasks = desk.tasks()
         if releasing or any(x["state"] == "merging" and x["id"] != a.id and merge_target(s, x.get("lane")) == at
-                            for x in desk.tasks()):
+                            for x in tasks):
             despite = bool((chk and not chk["ok"]) or (v and v["verdict"] == "does not hold") or unchecked
                            or (m.get("merge_check_result") or {}).get("ok") is False or earlier_not_held(desk, m))
             m = desk.update(a.id, state="merging",
                             merge_check_result=m.get("merge_check_result") if a.despite_check else None, **sess, merge_check={
                 "phase": "queued", "queued": now(), "moves": 0, "plain": True,
                 **({"despite": True, "despite_check": despite} if a.despite_check else {})})
-            ahead = views.merge_check_waits_for(desk, m)
-            desk.event("merge_queued", task=a.id, onto=tip, behind=(merge_check_ahead(s, m, desk.tasks()) or {}).get("id"))
+            ahead = views.merge_check_waits_for(desk, m, tasks)
+            desk.event("merge_queued", task=a.id, onto=tip, behind=(merge_check_ahead(s, m, tasks) or {}).get("id"))
             then = ("without a check, as --despite-check asks" if a.despite_check else
                     f"without a check if {base} has still not moved" + (
                         f"; if it has, it merges {a.id} onto {base} as it is then in lane {check_name}'s worktree, runs "
@@ -1120,7 +1121,7 @@ def cmd_merge(a):
                         if merge_command(check_lane) else ""))
             note = unverified_note(desk, m)
             checks = any(x["state"] == "merging" and x["id"] != a.id and merge_target(s, x.get("lane")) == at
-                         and not (x.get("merge_check") or {}).get("plain") for x in desk.tasks())
+                         and not (x.get("merge_check") or {}).get("plain") for x in tasks)
             there = ("while a merge check runs or waits there" if checks else
                      "while other merges wait there (none of them needs a check)" if not releasing else
                      f"and not while a release runs on {repo}")
@@ -1242,8 +1243,10 @@ def _refuse_verification_held(desk: Desk, m: dict, doing: str) -> None:
 
 def _mergeable(desk: Desk, a):
     """Everything that must hold before a merge; says why not and exits when something does not."""
-    m = desk.meta(a.id)
+    m = desk.merge_task(a.id)
     _refuse_replaced(desk, m)
+    if m.get("kind") != "verify" and (problem := merge_hold_problem(desk, a.id)):
+        raise SystemExit(f"hansa: {problem}; nothing was merged")
     _refuse_blocked(desk, m, "merge")
     if m.get("kind") == "verify":
         raise SystemExit(f"hansa: {a.id} is a verification of {m.get('parent')}; it is never merged. "
@@ -1946,13 +1949,19 @@ def cmd_ask(a):
         print(f"to-do #{a.close} is closed; the principal's page shows it as closed by the coordinator, with the outcome")
         return
     n = Desk.find(a.desk).add_ask(" ".join(a.text), by=acting_role("cli"),
-                                  session=notify.session_here(), why=a.why, holds=a.holds, goal=a.goal or "")
-    print(f"to-do #{n} is on the principal's list; they answer in the conversation")
+                                  session=notify.session_here(), why=a.why, holds=a.holds, goal=a.goal or "",
+                                  holds_task=a.task or "")
+    print(f"to-do #{n} is on the principal's list; they answer in the conversation"
+          + (f". It holds the merge of {a.task} until closed" if a.task else ""))
 
 
 def _ask_arguments(ap, a) -> None:
     """Refuse a hansa ask that mixes reading with recording or closing, or records an empty to-do."""
     reading = a.closed or a.page is not None
+    if a.task is not None and not a.holds:
+        ap.error("ask --task goes with --holds; nothing was recorded")
+    if a.task is not None and (not a.task or a.close is not None):
+        ap.error("ask --holds --task needs a task id and a new to-do")
     if a.page is not None and not a.closed:
         ap.error("ask --page goes with --closed: hansa ask --closed --page N")
     if reading and (a.text or a.close is not None or a.why or a.holds or a.goal):
@@ -4587,7 +4596,8 @@ def main(argv=None):
     p = add("merge", cmd_merge, "merge a finished task into the lane's base branch")
     p.add_argument("id")
     p.add_argument("--despite-check", action="store_true", help="merge now with no merge check, despite a failed check "
-                   "or a 'does not hold' verdict (recorded); never past release files or a key")
+                   "or a 'does not hold' verdict (recorded); never past release files or a key. "
+                   "No flag overrides a to-do holding the merge")
     p.add_argument("--recheck", action="store_true", help="run the merge check (the lane's merge_check when set) "
                    "and, if the task's check failed or could not run, its lane's check too (same command: once), "
                    "on the task merged onto the base "
@@ -4814,7 +4824,7 @@ def main(argv=None):
     p.epilog = see_more("intent-records")
     p = add("ask", cmd_ask, "the principal's to-dos: list them (alone), record one, or close it with its outcome (--close)")
     p.description = ('Record what only the principal can do: hansa ask "<what>" [--why "<why only the principal '
-                     'can do it>"] [--holds]. Without --holds, work goes on. hansa ask alone lists the open to-dos '
+                     'can do it>"] [--holds [--task T]]. Without --holds, work goes on. hansa ask alone lists the open to-dos '
                      'in full; hansa ask --closed lists the closed ones with their outcomes, newest first, twenty at '
                      'a time (--page N for more). The page is read-only; the principal '
                      'answers in the conversation, and the coordinator closes the to-do: hansa ask --close N '
@@ -4824,6 +4834,7 @@ def main(argv=None):
     p.add_argument("--why", default="", help="why only the principal can do it")
     p.add_argument("--goal", type=_record_reference, metavar="G", help="tie a new to-do to an open goal (not with --close)")
     p.add_argument("--holds", action="store_true", help="work waits on this to-do (otherwise work goes on)")
+    p.add_argument("--task", metavar="T", help="with --holds, prevent T and its retry chain from merging until closed")
     p.add_argument("--close", type=int, metavar="N", help="close open to-do #N of this desk with its outcome")
     p.add_argument("--closed", action="store_true", help="list the closed to-dos with their outcomes, newest first, "
                    "twenty at a time")

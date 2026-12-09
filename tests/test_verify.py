@@ -33,6 +33,48 @@ from tests.desk_case import DeskCase, probe_minutes  # noqa: E402
 
 
 class VerifyTest(DeskCase):
+    def test_linked_todo_replaces_merge_in_show_status_and_posts(self):
+        tid, vid, _ = self.verdict_message("holds")
+        self.hansa("ask", "Show the sample\nSecond line", "--holds", "--task", tid)
+        step = 'hansa ask --close 1 "<outcome>"'
+        show = self.hansa("show", tid)
+        self.assertIn('#1 "Show the sample"', show)
+        self.assertEqual(show.splitlines()[-1], "next: " + step)
+        status = self.hansa("status").splitlines()
+        self.assertTrue(any(tid in line and "merge held by #1" in line for line in status))
+        for task, event in ((tid, "task_finished"), (vid, "task_finished"), (tid, "merge_check_ended")):
+            with self.subTest(task=task, event=event):
+                [post] = notify.items_for(self.desk, [{"event": event, "task": task, "state": "done"}], {})
+                self.assertIn("Record the principal's answer with " + step, post["line"])
+                self.assertIn("#1", post["line"])
+                self.assertNotIn("hansa merge", post["line"].partition(" · next: ")[2])
+
+    def test_held_task_keeps_its_nonmerge_next_steps(self):
+        tid, vid, _ = self.verdict_message("does not hold")
+        self.hansa("ask", "Review the sample", "--holds", "--task", tid)
+        for task in (tid, vid):
+            step = self.hansa("show", task).splitlines()[-1]
+            self.assertIn(f"hansa retry {tid}", step)
+            self.assertIn(f"hansa show {vid} --report", step)
+            self.assertNotIn("hansa merge", step)
+            self.assertIn(f"hansa retry {tid}", notify._next_step(self.desk, task))
+        for state, advice in (("failed", "hansa retry"), ("queued", "hansa status"), ("running", "hansa cancel")):
+            with self.subTest(state=state):
+                m = self.desk.update(tid, state=state)
+                usual = views.next_step(self.desk, m, hold=("", ""))
+                self.assertIn(advice, usual)
+                self.assertEqual(views.next_step(self.desk, m), usual)
+                self.assertNotIn("ask --close", notify._next_step(self.desk, tid))
+
+    def test_unreadable_todos_keep_the_usual_next_step_on_show_and_in_posts(self):
+        tid, vid, _ = self.verdict_message("holds")
+        def steps():
+            return [(self.hansa("show", task).splitlines()[-1], notify._next_step(self.desk, task))
+                    for task in (tid, vid)]
+        usual = steps()
+        self.desk.asks_path.write_text("{")
+        self.assertEqual(steps(), usual)
+
     def test_replaced_task_commands_name_the_follow_up_without_changes(self):
         tid = self.desk.new_task("First", lane="a")
         self.desk.update(tid, state="done")

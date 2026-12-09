@@ -2706,6 +2706,9 @@ class ReleaseTest(DeskCase):
         plain = done("src/App.java", "holds")  # touches none of them: merged as before
         self.assertIn(f"{plain} merged into main", self.hansa("merge", plain))
         tid = done("core/sub/pom.xml", "does not hold")
+        self.hansa("ask", "Review the release change", "--holds", "--task", tid)
+        self.assertIn('#1 "Review the release change"', self.refused("merge", tid, "--despite-check"))
+        self.hansa("ask", "--close", "1", "Reviewed the release change")
         for extra in ([], ["--despite-check"]):
             said = self.refused("merge", tid, *extra)
             self.assertIn("core/sub/pom.xml", said)

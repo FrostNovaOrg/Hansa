@@ -45,30 +45,66 @@ def lane_matches(s: dict, m: dict, lane: str) -> bool:
     return not target or merge_target(s, lane) == (target["repo"], target["base"])
 
 
-def pending(m: dict, tasks: list) -> list:
-    """Resolve each original id through retries, including retries of closed/cancelled tasks and a retry
-    saved just before its parent's replaced_by pointer. Verification children do not replace work."""
-    if not m.get("after"):
-        return []
-    by_id = {t["id"]: t for t in tasks}
+def latest_retry(tid, read, children=None, *, follow_restored=False):
+    """Follow the saved successors. A listing can also see a child saved before its parent's pointer."""
+    seen = set()
+    while tid not in seen:
+        seen.add(tid)
+        task = read(tid) or {}
+        successor = ((task.get("restored_parent") if follow_restored else None)
+                     or task.get("replaced_by") or (children or {}).get(tid))
+        if task.get("state") == "merged" or task.get("kind") == "verify" or not successor:
+            return tid, task
+        tid = successor
+    return tid, {}  # malformed chain
+
+
+def retry_children(tasks: list) -> dict:
+    """Include a child saved before the parent recorded its replacement."""
+    def order(task):
+        created = task.get("created")
+        return created if isinstance(created, (int, float)) else 0, len(task["id"]), task["id"]
+
     children = {}
-    for t in sorted(tasks, key=lambda t: (t.get("created", 0), len(t["id"]), t["id"])):
+    for t in sorted(tasks, key=order):
         if t.get("parent") and t.get("kind") != "verify" and not t.get("restored_parent"):
             children[t["parent"]] = t["id"]
-    out = []
-    for tid in m["after"]:
-        latest, seen = tid, set()
-        while latest not in seen:
-            seen.add(latest)
-            t = by_id.get(latest, {})
-            if t.get("state") == "merged":
-                break  # later work cannot undo a prerequisite's merge
-            successor = t.get("replaced_by") or children.get(latest)
-            if not successor:
+    return children
+
+
+def latest_retries(ids, tasks: list, *, follow_restored=False) -> dict:
+    """Resolve prerequisites and the current retry shown in the to-do list from a task listing."""
+    by_id = {t["id"]: t for t in tasks}
+    children = retry_children(tasks)
+    return {tid: latest_retry(tid, by_id.get, children, follow_restored=follow_restored) for tid in ids}
+
+
+def retry_roots(ids, read) -> dict:
+    """The first readable work task on each parent chain. Read shared ancestors just once."""
+    roots = {}
+    for tid in ids:
+        path = {}
+        at = tid
+        while at and at not in roots and at not in path:
+            task = read(at)
+            if not task or task.get("kind") == "verify":
+                roots[at] = None
                 break
-            latest = successor
-        else:
-            t = {}  # malformed chain: hold rather than start without the prerequisite
+            path[at] = None
+            at = task.get("parent")
+        if path:
+            # At a gap (or cycle), share the last readable task with every branch that reaches it.
+            root = roots.get(at) or next(reversed(path))
+            roots.update(dict.fromkeys(path, root))
+    return roots
+
+
+def pending(m: dict, tasks: list) -> list:
+    """Look up each prerequisite on the repository and base the dependent was queued for."""
+    if not m.get("after"):
+        return []
+    out = []
+    for tid, (latest, t) in latest_retries(m["after"], tasks).items():
         state = t.get("state", "missing")
         if state == "merged":
             target = m.get("after_target") or {}

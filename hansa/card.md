@@ -106,7 +106,7 @@ they show what is merged, missing evidence and released; `show` also gives the g
 | `hansa disk-floor [GB]` | the free space under which nothing new starts |
 | `hansa memory-floor [GB]` | available memory under which nothing new starts |
 | `hansa cost [--days N \| --since HH:MM] [--by seat\|lane\|task\|...]` | tokens and their worth at the principal's prices |
-| `hansa ask "<what>" [--why "<why only the principal can do it>"] [--goal G] [--holds]` / `--close N "<outcome>"` | record a principal to-do / close #N with its outcome; alone: open to-dos in full; `--closed [--page N]`: closed ones, with outcomes |
+| `hansa ask "<what>" [--why "<why only the principal can do it>"] [--goal G] [--holds [--task T]]` / `--close N "<outcome>"` | record a principal to-do / close #N with its outcome; alone: open to-dos in full; `--closed [--page N]`: closed ones, with outcomes |
 | `hansa release [L [TARGET] ["<note>"]]`, `--show ID`, `--stop ID`, `yes\|no ID CODE` | ask for or list releases; `--show`: its kept output; `--stop`: call it off, and stop a running watch; answer one |
 | `hansa changelog L [TARGET]` | list workers' changelog lines for the next release |
 | `hansa notes [PATH]` / `notes archive FILE HEADING` | notes/ with headings / move a section out |

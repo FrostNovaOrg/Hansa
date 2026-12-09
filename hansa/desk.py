@@ -846,6 +846,16 @@ def read_desk_record(path: Path, shape: type, default=None):
     return record
 
 
+def read_task_record(path: Path):
+    """Read a task in a merge hold's chain, distinguishing missing from damaged records."""
+    m = read_desk_record(path, dict)
+    if m is not None and (m.get("id") != path.parent.name or not isinstance(m.get("state"), str)
+                          or any(not isinstance(m.get(field) or "", str)
+                                 for field in ("parent", "replaced_by", "restored_parent"))):
+        raise DeskRecordError(path)
+    return m
+
+
 def _is_int(v, lo: int, hi: int) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
 
@@ -2665,6 +2675,10 @@ def bad_messages(s: dict) -> list:
     """message_fallback of each lane's message forms, for hansa status while the setting is bad."""
     lanes = s.get("lanes") if isinstance(s.get("lanes"), dict) else {}
     return [x for n, ln in sorted(lanes.items()) for f in MESSAGE_FIELDS if (x := message_fallback(ln, n, f))]
+
+
+def merge_hold_message(reason: str, commands: str) -> str:
+    return f"{reason}. Record the principal's answer with {commands}" if commands else ""
 
 
 def task_message(ln, lane: str, tid: str, title: str) -> str:
@@ -4645,12 +4659,26 @@ class Desk:
         self.event("task_added", task=tid, lane=meta["lane"])
         return tid
 
-    def meta(self, tid: str) -> dict:
+    def _meta_path(self, tid: str) -> Path:
         # Check before joining the path: aliases can read another folder (or keep a different case in a merge).
         if not re.fullmatch(r"t[0-9]+", tid):
             self._no_task(tid)
-        m = read_json(self.tasks_dir / tid / "meta.json")
+        return self.tasks_dir / tid / "meta.json"
+
+    def meta(self, tid: str) -> dict:
+        m = read_json(self._meta_path(tid))
         if not isinstance(m, dict):
+            self._no_task(tid)
+        return m
+
+    def merge_task(self, tid: str) -> dict:
+        """A named task must be readable to merge it or link a to-do to it."""
+        path = self._meta_path(tid)
+        try:
+            m = read_task_record(path)
+        except (OSError, ValueError):
+            raise SystemExit(f"hansa: task {tid}'s record could not be read ({path})") from None
+        if m is None:
             self._no_task(tid)
         return m
 
@@ -4710,8 +4738,73 @@ class Desk:
             self.state_dir.mkdir(mode=0o700, exist_ok=True)
             write_json(self.state_dir / "providers.json", st)
 
-    def asks(self) -> list:
-        return read_json(self.asks_path, []) or []
+    def asks(self, *, strict=False) -> list:
+        if not strict:
+            return read_json(self.asks_path, []) or []
+        rows = read_desk_record(self.asks_path, list)
+        if rows is None:
+            if self.asks_path.is_symlink():
+                raise DeskRecordError(self.asks_path)
+            return []
+        for a in rows:
+            if (not isinstance(a.get("id"), int) or not isinstance(a.get("text"), str)
+                    or not a["text"].strip() or not isinstance(a.get("holds_task") or "", str)):
+                raise DeskRecordError(self.asks_path)
+        return rows
+
+    def ask_merge_targets(self, asks: list, tasks: list) -> tuple:
+        """From a listing, find the retry to name in each to-do and the to-do numbers to show on each task."""
+        from .after import latest_retries, retry_roots
+        links = [a for a in asks if a.get("holds_task") and not a.get("closed")]
+        if not links:
+            return {}, {}
+        by_id = {m["id"]: m for m in tasks}
+        linked = {a["holds_task"] for a in links}
+        roots = retry_roots([*by_id, *linked], by_id.get)
+        by_root = {}
+        for a in links:
+            if root := roots[a["holds_task"]]:
+                by_root.setdefault(root, []).append(a["id"])
+        holds = {tid: by_root[root] for tid, root in roots.items() if root in by_root}
+        targets = {}
+        for tid, (latest, _) in latest_retries(linked, tasks, follow_restored=True).items():
+            if roots[tid]:
+                targets[tid] = latest if roots.get(latest) == roots[tid] else tid
+        return targets, holds
+
+    def merge_hold(self, tid: str, *, warn=None) -> tuple:
+        """Read only open links and their shared ancestry with the candidate. At landing the desk is locked."""
+        from .after import retry_roots
+        try:
+            asks = self.asks(strict=True)
+        except (OSError, ValueError):
+            if warn:
+                warn(f"the to-dos' record could not be read ({self.asks_path}), so no to-do holds this merge")
+            return "", ""
+        links = [a for a in asks if a.get("holds_task") and not a.get("closed")]
+        if not links:
+            return "", ""
+
+        def read(task):
+            try:
+                record = read_task_record(self._meta_path(task))
+                if record is not None:
+                    return record
+            except (SystemExit, OSError, ValueError):
+                pass
+            if warn:
+                path = self.display_text(str(self.tasks_dir / task / "meta.json"), width=None)
+                warn(f"task {self.display_text(task)}'s record could not be read ({path}). Its retry chain ends there")
+            return None
+
+        roots = retry_roots([tid, *(a["holds_task"] for a in links)], read)
+        held = [a for a in links if roots.get(tid) and roots[a["holds_task"]] == roots[tid]]
+        if not held:
+            return "", ""
+        labels = [f"#{a['id']} {self.display_text(a['text'].splitlines()[0], width=None, quote=True)}" for a in held]
+        reason = f"{tid}'s merge is held by " + ", ".join(labels) + "; no flag overrides this"
+        commands = " · ".join(f'hansa ask --close {a["id"]} "<outcome>"' for a in held)
+        return reason, commands
 
     def ready_news(self) -> None:
         """Tell the open to-dos' askers of the providers they name that became ready (views.ready_news)."""
@@ -4719,24 +4812,48 @@ class Desk:
         ready_news(self)
 
     def add_ask(self, text: str, by: str = "", session: dict | None = None,
-                why: str = "", holds: bool = False, goal: str = "", task: str = "") -> int:
+                why: str = "", holds: bool = False, goal: str = "", task: str = "", holds_task: str = "") -> int:
         """session: the Claude Code session that asked, which hears provider readiness news (hansa/notify.py).
         It records the providers ready then; any other name (one not set up yet too) was not, and a to-do
         naming it may be done once it is (views.ask_note). task: the blocked task or verification hansa opened it
-        for (run.open_blocked_todo)."""
+        for (run.open_blocked_todo). holds_task: the work task whose merge waits for the principal."""
         from .views import ready_now
         if not text.strip():
             raise SystemExit("hansa: a to-do needs what the principal must do; an empty one was not recorded")
+        children = {}
+        if holds_task:
+            from .after import latest_retry, retry_children
+            if not holds:
+                raise SystemExit("hansa: --task goes with --holds; nothing was recorded")
+            _, task_record = latest_retry(holds_task, self.merge_task, follow_restored=True)
+            if task_record.get("closed") or task_record.get("error") == "closed without merging":
+                # Retry saves its child first. A closed parent may still lack the pointer to that child.
+                # Only admission needs this listing, outside the lock. Re-read the live attempt before writing.
+                children = retry_children(self.tasks())
         ready_then = ready_now(self)
         with self.lock():
             if goal:
                 from .goals import goal as find_goal
                 find_goal(self, goal, open_only=True)
-            asks = self.asks()
+            if holds_task:
+                latest, m = latest_retry(holds_task, self.merge_task, children, follow_restored=True)
+                if m.get("kind") == "verify":
+                    raise SystemExit(f"hansa: {holds_task} is a verification and cannot be merged; nothing was recorded")
+                problem = ("already merged" if m.get("state") == "merged" else
+                           "closed without merging" if m.get("error") == "closed without merging" or m.get("closed")
+                           else "missing its task record" if not m else "")
+                if problem:
+                    raise SystemExit(f"hansa: {latest} is {problem}; nothing was recorded")
+            try:
+                asks = self.asks(strict=True)
+            except (OSError, ValueError):
+                raise SystemExit(f"hansa: the to-dos' record could not be read ({self.asks_path}); "
+                                 "nothing was recorded") from None
             n = max((a["id"] for a in asks), default=0) + 1
             asks.append({"id": n, "text": self.redact(text.strip()), "by": by, "created": now(), "closed": None,
                          "answer": "", "why": self.redact(why.strip()), "holds": holds, "ready_then": ready_then,
                          **({"goal": goal} if goal else {}), **({"task": task} if task else {}),
+                         **({"holds_task": holds_task} if holds_task else {}),
                          **({"session": session} if session else {})})
             write_json(self.asks_path, asks)
         self.event("ask", id=n, by=by)

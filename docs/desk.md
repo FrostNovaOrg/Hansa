@@ -2294,9 +2294,23 @@ for the cases, timing, recovery notices and rules for reposting.
 ### The principal's to-dos
 
 The coordinator records what only the principal can do with
-`hansa ask "<what>" [--why "<why only the principal can do it>"] [--holds]`.
-`--holds` says work waits on this item; without it, work goes on. It records that
-fact for the principal; it does not pause dispatch. The new-item alert is unchanged.
+`hansa ask "<what>" [--why "<why only the principal can do it>"] [--holds [--task T]]`.
+On its own, `--holds` records that work waits on the to-do. With `--task T`,
+it also prevents T from merging until the coordinator closes the to-do. Use this
+when the principal needs to see a change before it lands. No flag overrides the
+hold. It covers T, its earlier attempts and every retry in the same chain,
+including fresh retries and restored parents. Hansa checks for a hold before
+starting a queued merge check and again before landing the change.
+Closing or cancelling a task leaves its to-do open. Several to-dos can hold
+the same task. Close each one before requesting its merge again. Dispatch
+continues whether or not the to-do names a task.
+
+A missing to-do record means there are no to-dos. If the file exists but
+cannot be read, `hansa merge` and `hansa status` name the file. Its to-dos
+hold nothing, and `hansa ask "<what>"` names the file and leaves it alone.
+If the hold check cannot read a task record in a retry chain, it names the
+file and stops following that chain there. Links through the readable part
+of the chain still hold the merge.
 The principal answers in the conversation. The coordinator closes the item with
 `hansa ask --close N "<outcome>"`; an outcome is required. Workers and verifications
 cannot close to-dos. Releases still take the principal's yes or no on the page.
@@ -2304,12 +2318,14 @@ An empty to-do is refused.
 
 `hansa ask` with nothing after it lists the open to-dos in full, oldest first:
 each one's number, whether work waits on it, when it was asked and by whom, its
-goal, its whole text and why only the principal can do it.
+goal, its whole text and why only the principal can do it. A linked to-do
+names the task it was recorded for and says it holds that task and its retries.
 `hansa ask --closed` lists the closed ones with their outcomes, newest closed
 first, twenty at a time; `--page N` shows the next twenty. `hansa status` keeps
 one line for each open to-do, cut at 100 characters, marked
-`(work waits on it)` when it was recorded with `--holds`, and names `hansa ask`
-as the way to read them whole.
+`(work waits on it)` when it was recorded with `--holds`. A linked to-do also
+names the task whose merge it holds. The task's row names the to-do number.
+`hansa ask` shows each item in full, including the task it holds or held.
 Requests answered on the page in an older version stay closed with their answers;
 those answers are not posted to the coordinator.
 

@@ -14,6 +14,7 @@ Run task checks and lane tries, decide which checks and verifications a merge ne
 
 - `hansa/run_checks.py::merge_result_lane` through `hansa/run_checks.py::land_merge` cover queued checks, batching and landing. `hansa/run_checks.py::start_merge_check` prepares the merged tree and runs the check. `hansa/run_checks.py::landing_problem` checks the branch, checkout, keys and forbidden words.
 - `hansa/run_checks.py::land_merge_batch` journals the checked commits before moving the base. `hansa/run_checks.py::recover_merge_batches` reads the journal after a restart. `hansa/run_checks.py::split_merge_batch` returns members to their places for individual checks.
+- Immediate and queued landings use `hansa/run_checks.py::merge_hold_problem` under the desk lock. The same gate runs before a queued check starts and for each batch member before the base moves.
 - `hansa/run_checks.py::TRY_STEPS` through `hansa/run_checks.py::keep_try_log` cover lane occupancy, try records and redacted logs. `hansa/run_checks.py::start_try` launches the lane commands. `hansa/run_checks.py::finish_try` restores the checkout and saves each step's result.
 
 ## Dependencies

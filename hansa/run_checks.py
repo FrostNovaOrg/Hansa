@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 
 from . import account
 from .desk import (
-    Desk, LANE_MERGE_BATCH, LANE_TIMEOUT_MIN, merge_message, message_fallback, now, provider_entry,
+    Desk, LANE_MERGE_BATCH, LANE_TIMEOUT_MIN, merge_hold_message, merge_message, message_fallback, now, provider_entry,
     read_json, release_files_by_lane, release_files_in, write_bytes, write_json,
 )
 from .run_processes import (
@@ -633,25 +634,35 @@ def plain_merge(desk: Desk, tid: str, lane: dict) -> str | None:
     return None
 
 
+def _held_before_merge_check(desk: Desk, tid: str) -> bool:
+    if problem := merge_hold_problem(desk, tid):
+        end_merge_check(desk, tid, {"ok": False, "held_before_check": True, "at": now(),
+                                    "note": f"{problem}; nothing was merged"})
+        return True
+    return False
+
+
 @git_folders_kept
 def start_merge_check(desk: Desk, tid: str, lane_name: str, lane: dict):
     """Merge a task onto the base's current tip in the lane's worktree, then run the lane's setup (if it has
     one) and merge check command (merge_command) there, in srt, as the check after a task. Returns the process;
     None when it did not start (cancelled meanwhile), or ended at once (a conflict; or no command any more, and
     so merged)."""
-    raw = desk.raw_dir(tid)
-    for f in ("merge-check.exit", "merge-step-0.exit", "merge-step-1.exit", "merge-setup.log.done", *MERGE_FILES):
-        (raw / f).unlink(missing_ok=True)
-    (raw / "merge-check.err").touch()  # publish an empty error over the previous run's setup failure
     token = f"hansa-merge-{tid}-{uuid.uuid4().hex[:8]}"  # on its command line, for a restarted server
     with desk.lock():  # a cancel lands before this (no check) or after it (the check is stopped)
         m = desk.meta(tid)
         mc = m.get("merge_check") or {}
         if m["state"] != "merging" or mc.get("phase") != "queued":
             return None
+        if _held_before_merge_check(desk, tid):
+            return None
         s = desk.settings()
         if merge_lane(s, m["lane"]) != lane_name:  # settings changed since this round chose a free lane
             return None
+        raw = desk.raw_dir(tid)
+        for f in ("merge-check.exit", "merge-step-0.exit", "merge-step-1.exit", "merge-setup.log.done", *MERGE_FILES):
+            (raw / f).unlink(missing_ok=True)
+        (raw / "merge-check.err").touch()  # publish an empty error over the previous run's setup failure
         task_lane = lane if lane_name == m["lane"] else s["lanes"][m["lane"]]
         if lane_name != m["lane"]:
             lane = s["lanes"][lane_name]
@@ -703,6 +714,8 @@ def start_merge_check(desk: Desk, tid: str, lane_name: str, lane: dict):
                 other_lane = s["lanes"][other["lane"]]
                 if omc.get("recheck") and other.get("check") and not other["check"].get("ok"):
                     break  # keep this task's repeated check and its results on its own merged tree
+                if _held_before_merge_check(desk, other["id"]):
+                    continue
                 before = entries[-1]["commit"]
                 try:
                     wgit(desk, wt, "merge", "--no-ff", "--no-verify", "-m",
@@ -935,11 +948,17 @@ def landing_problem(desk: Desk, m: dict, repo, base: str, onto: str, commit: str
     return None
 
 
+def merge_hold_problem(desk: Desk, tid: str) -> str:
+    return merge_hold_message(*desk.merge_hold(tid, warn=lambda line: print(line, file=sys.stderr)))
+
+
 def merge_landing_problem(desk: Desk, m: dict, repo, name: str, onto: str, commit: str, *, message: str = "",
                           lane=None) -> str:
     """Each task's own landing checks, against only what its merge adds; "" when it may land. A merge not made
     yet gives its message and lane, so that message and the lane's identity are scanned for forbidden words too;
     a merge already made (commit is the merge commit) gives neither: the range up to it holds them."""
+    if held := merge_hold_problem(desk, m["id"]):
+        return held
     found = landing_problem(desk, m, repo, name, onto, commit, checks=LANDING_CHECKS, message=message, lane=lane)
     if not found:
         return ""
