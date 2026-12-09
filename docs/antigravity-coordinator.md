@@ -56,6 +56,19 @@ In the desk's `settings.json` (or via Settings in `hansa web`), configure an `an
 
 > Worker lanes can simultaneously use `subscription` (Claude Code), `compatible` (DeepSeek / Kimi / Qwen / GLM / MiniMax / LiteLLM via `claude -p`), `codex`, or `antigravity`.
 
+### Switch an existing desk between Claude Code and Antigravity
+
+1. For Antigravity, prepare Hansa's `.venv` with `requirements-antigravity.txt`, install Node and pi-tui for the
+   terminal UI, and sign in. [Prerequisites & Installation](#1-prerequisites--installation)
+   To switch back, make sure Claude Code is installed and signed in, or that its configured API endpoint and key are ready.
+2. Configure the target provider if needed, then choose it under **Settings → Coordinator** on the desk's page and save.
+   With the same Antigravity provider, model and effort changes apply when idle or after the current turn.
+   Changing providers or clearing effort takes effect at the next coordinator start. [Live web settings sync](#live-web-settings-sync)
+3. From a terminal outside the coordinator, run `hansa up --restart` in the desk folder and use the printed
+   `attach:` command. Switching kinds starts a fresh conversation and drops the old coordinator's launch arguments
+   except for any recorded `--clear-daily` schedule. Hansa keeps the same desk and its work, reuses the recorded launch
+   environment after filtering it, and reuses the recorded tmux server and session when present.
+
 ## 3. Launch & Interactive Commands
 
 ```bash

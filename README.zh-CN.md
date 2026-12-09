@@ -119,7 +119,8 @@ Hansa 运行的是你自己安装的 Claude Code，用你自己的账号或密�
 ## 安全靠什么
 
 - **工作智能体跑在操作系统的沙箱里。** 只能写工作线允许的位置，只能连工作线列出的主机，读不到工作台的密钥；你在工作线上允许的网页工具不受这份主机名单限制。[工作智能体与沙箱（英文）](docs/sandbox.md)
-- **协调员不在沙箱里。** 尚未获准的命令，Claude Code 都会先问你；另有规则禁止它读取密钥、直接改代码。禁止推送的规则只拦得住写明的那些写法，其余写法靠 Claude Code 先问你。[谁改什么（英文）](docs/who-changes-what.md)
+- **Claude Code 协调员不在沙箱里。** 尚未获准的命令，Claude Code 都会先问你；另有规则禁止它读取密钥、直接改代码。禁止推送的规则只拦得住写明的那些写法，其余写法靠 Claude Code 先问你。[谁改什么（英文）](docs/who-changes-what.md)
+  Antigravity 协调员通过自己的自动审查决定是否放行。[Antigravity 协调员指南（英文）](docs/antigravity-coordinator.md)
 - **发布要等你**，或者用你事先批准的发布目标。发布在沙箱外运行，用的是工作台所在账号的登录信息。[发布与提醒（英文）](docs/releases.md)
 - **密钥不外露。** 密钥放在 `secrets/` 里，Hansa 所用的账号读得到，只发给对应的服务商。Hansa 会把它认识的密钥在可能显示的地方隐去，含这类密钥的改动一律不合并，但看不到压缩文件里面的内容。密钥保存之前已经记入事件日志的文字会原样保留。[工作台（英文）](docs/desk.md#where-a-desks-files-are)
 - **网页默认不对外。** 它只监听本机，要用 `hansa web` 打印的地址里的令牌才能访问。`hansa serve --host outside:ADDRESS` 可以特意开放给更大的范围，那时网页只能看。[令牌（英文）](docs/who-changes-what.md#a-claude-code-sessions-identity-and-the-pages-token)
