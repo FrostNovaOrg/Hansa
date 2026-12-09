@@ -25,7 +25,8 @@ FIELDS = ("failures", "errors", "skipped", "expectedFailures", "unexpectedSucces
 # subject files split out of it, tests/test_<subject>.py), its push services', its documentation links, the coordinator's mod (claude plugin validate and test, tests/test_mod.py),
 # then the optional Codex and Antigravity adapters' and project map kit's tests.
 SUITES = ("tests.test_hansa", "tests.test_push_services", "tests.test_docs", "tests.test_mod", "contrib.codex.tests",
-          "contrib.antigravity.tests", "contrib.projectmap.tests")
+          "contrib.antigravity.tests", "contrib.projectmap.tests", "tests.test_acp_host", "tests.test_helper_broker",
+          "tests.test_antigravity_e2e", "tests.test_coord_antigravity_acp")
 
 
 def load_tests(names):

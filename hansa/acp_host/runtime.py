@@ -1033,8 +1033,9 @@ class AntigravityCoordinatorHost:
         self._write_status_file()
 
     def _on_denial_challenge(self, ch: DenialChallenge) -> None:
+        # challenge: the record's own ID, so a screen's `/approve last` names exactly the challenge it announced
         self._spawn_bg(self._emit({"type": "approval_challenge", "tool_call_id": ch.tool_call_id,
-                                   "tool_name": ch.tool_name, "risk": ch.risk}))
+                                   "challenge": ch.challenge, "tool_name": ch.tool_name, "risk": ch.risk}))
         if self._on_challenge is not None:
             self._on_challenge(ch)
 

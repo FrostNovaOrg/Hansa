@@ -17,10 +17,21 @@ Two built-in backends:
    local Ollama/vLLM) with exact token/USD estimation. API keys travel only in request headers
    (`x-goog-api-key`, `x-api-key`, `Authorization`), never in the URL, and the evidence is passed
    through secret redaction before it leaves the machine.
+
+Both backends build their prompt with `classifier.build_stage_prompt`, which tells the reviewer the request's
+one-time value (`nonce`) after the evidence, and both hand the raw answer back to `classifier.classify_approval`,
+which reads the verdict against that value. Neither backend reads a verdict itself.
+
+Both name what went wrong with a `classifier.ReviewFailure` of a fixed kind, never with the provider's or the
+model's words: no answer (an empty one, a tool call that was cancelled, a turn stopped at a limit) and the
+backend's own failures (a timeout, an error from the provider, the process that died). After no answer or a
+failure, the `agy acp` backend puts its stage's process away before it raises, and starts warming a new one, so the
+classifier's next request meets a new process.
 """
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import os
 import urllib.error
@@ -30,16 +41,78 @@ from typing import Any, Protocol
 
 from ..acp_host.asyncio_compat import LoopLock
 from ..acp_host.session_driver import ACPProcessDriver
-from .classifier import ReviewStage, build_stage_prompt
+from .classifier import ReviewFailure, ReviewStage, build_stage_prompt
 from .evidence import redact_evidence_json
+
+try:
+    from acp import RequestError as _ACPRequestError
+except Exception:  # noqa: BLE001 - without the ACP package the agy backend cannot start anyway
+    _ACPRequestError = None
 
 MIN_WARM_INTERVAL_SEC = 2.0
 WARM_UP_TIMEOUT_SEC = 20.0
+# ACP stop reasons of a turn that stopped at a limit before it ended.
+LIMIT_STOP_REASONS = frozenset({"max_tokens", "max_turn_requests"})
+
+
+def no_answer_kind(res: dict[str, Any]) -> str:
+    """The no-answer kind of one `agy acp` review turn (ACPProcessDriver.prompt's result), or '' if it answered.
+
+    A turn in which the reviewer tried to call a tool is cut short there (`max_tool_calls=0`), so whatever text it
+    holds is not an answer. A turn stopped at a limit or cancelled is not one either; nor is empty text."""
+    if res.get("hit_max_turns") or int(res.get("tool_calls_count") or 0) > 0:
+        return "tool_call_cancelled"
+    stop_reason = str(res.get("stop_reason") or "")
+    if stop_reason in LIMIT_STOP_REASONS:
+        return "turn_limit"
+    if stop_reason == "cancelled":
+        return "turn_cancelled"
+    if not str(res.get("text") or "").strip():
+        return "empty_answer"
+    return ""
+
+
+def _agy_failure_kind(exc: BaseException, drv: ACPProcessDriver | None) -> str:
+    if isinstance(exc, ReviewFailure):
+        return exc.kind
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return "backend_timeout"
+    if isinstance(exc, (ConnectionError, EOFError, ProcessLookupError, asyncio.IncompleteReadError)):
+        return "process_died"
+    if _ACPRequestError is not None and isinstance(exc, _ACPRequestError):
+        return "provider_error"  # agy answered the request with an error
+    if drv is not None and not drv.is_running:
+        return "process_died"
+    return "backend_error"
+
+
+def _http_failure_kind(exc: BaseException) -> str:
+    if isinstance(exc, ReviewFailure):
+        return exc.kind
+    if isinstance(exc, urllib.error.HTTPError):  # before URLError: an HTTPError is one
+        return "provider_error"
+    if isinstance(exc, urllib.error.URLError):
+        return "backend_timeout" if isinstance(exc.reason, TimeoutError) else "provider_unreachable"
+    if isinstance(exc, TimeoutError):
+        return "backend_timeout"
+    if isinstance(exc, (http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError)):
+        return "provider_error"  # the reply is not what the provider sends
+    if isinstance(exc, OSError):  # ConnectionError among them (a dropped connection)
+        return "provider_unreachable"
+    return "backend_error"
 
 
 class ClassifierBackend(Protocol):
-    async def evaluate(self, stage: ReviewStage, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
-        """Return (raw_json_text, model_name, estimated_cost_usd)."""
+    async def evaluate(
+        self, stage: ReviewStage, evidence_json: str, extra_policy: str = "", *, nonce: str
+    ) -> tuple[str, str, float]:
+        """Send one review request that tells the reviewer `nonce`, the request's one-time value.
+
+        Return (raw_answer_text, model_name, estimated_cost_usd); the caller reads the verdict from the answer.
+
+        A backend written outside this package must take the `nonce` keyword too and tell it to its reviewer
+        after the evidence (`build_stage_prompt(..., nonce=nonce)` does): the service passes it on every call,
+        and an answer whose verdict does not give it back is a deny."""
         ...
 
     async def close(self) -> None:
@@ -97,6 +170,10 @@ class AgyACPClassifierBackend:
         if stage == "fast":
             return self.fast_model, self.fast_thought_level
         return self.full_model, self.full_thought_level
+
+    def stage_model(self, stage: ReviewStage) -> str:
+        """The model a stage is configured to review with (named in a failure of that stage)."""
+        return self._stage_spec(stage)[0]
 
     async def _open_session(self, drv: ACPProcessDriver, stage: ReviewStage, system_prompt: str) -> None:
         model, thought = self._stage_spec(stage)
@@ -218,29 +295,40 @@ class AgyACPClassifierBackend:
         except Exception:
             pass
 
-    async def evaluate(self, stage: ReviewStage, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
-        system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy)
+    async def evaluate(
+        self, stage: ReviewStage, evidence_json: str, extra_policy: str = "", *, nonce: str
+    ) -> tuple[str, str, float]:
+        # The nonce goes in the turn's prompt, never in the session's system prompt: that one stays fixed.
+        system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy, nonce=nonce)
         async with self._locks[stage]:
             if self._closed:
                 raise RuntimeError("Classifier backend is closed")
+            drv: ACPProcessDriver | None = None
             try:
                 drv = await self._ensure_driver(stage, system_prompt)
                 res = await drv.prompt(user_prompt, origin="system", max_tool_calls=0)
-            except BaseException:
-                # Timeout/cancellation/EOF can leave `agy acp` wedged mid-prompt.
+                model_name = str(res.get("model") or self.stage_model(stage))
+                if kind := no_answer_kind(res):
+                    # No answer: the process may be stuck in the same state (a tool call it keeps trying, an empty
+                    # reply), so it is put away below like a failed one and the next request meets a new process.
+                    raise ReviewFailure(kind, stage=stage, model=model_name)
+            except BaseException as exc:
+                # Timeout/cancellation/EOF/no answer can leave `agy acp` wedged mid-prompt.
                 # Evict synchronously before teardown so the next call gets a clean process.
-                drv = self._drivers.pop(stage, None)
+                kind = _agy_failure_kind(exc, drv)
+                evicted = self._drivers.pop(stage, None)
                 self._call_counts[stage] = self._session_counts[stage] = 0
                 try:
-                    if drv is not None:
-                        await self._close_evicted(drv)
+                    if evicted is not None:
+                        await self._close_evicted(evicted)
                 finally:
                     self._schedule_stage(stage)
+                if isinstance(exc, Exception) and not isinstance(exc, ReviewFailure):
+                    raise ReviewFailure(kind, stage=stage, model=self.stage_model(stage)) from exc
                 raise
             self._call_counts[stage] += 1
             self._session_counts[stage] += 1
-            model_name = res.get("model") or self._stage_spec(stage)[0]
-            return str(res.get("text") or ""), str(model_name), 0.0
+            return str(res.get("text") or ""), model_name, 0.0
 
     async def reset(self, *, env: dict[str, str] | None = None) -> None:
         """Drop both stages' warm `agy acp` processes (after an account switch), so the next review of each
@@ -310,6 +398,10 @@ class HTTPClassifierBackend:
         self.api_key_env = api_key_env
         self.timeout_sec = timeout_sec
 
+    def stage_model(self, stage: ReviewStage) -> str:
+        """The model a stage is configured to review with (named in a failure of that stage)."""
+        return self.fast_model if stage == "fast" else self.full_model
+
     def _api_key(self) -> str:
         if self.api_key_env:
             return os.environ.get(self.api_key_env, "")
@@ -320,9 +412,12 @@ class HTTPClassifierBackend:
         }
         return os.environ.get(defaults.get(self.provider, ""), "")
 
-    def _call_sync(self, stage: ReviewStage, evidence_json: str, extra_policy: str) -> tuple[str, str, float]:
+    def _call_sync(self, stage: ReviewStage, evidence_json: str, extra_policy: str, nonce: str) -> tuple[str, str, float]:
         # Evidence leaves the machine here: redact secret-looking values first (structure is kept).
-        system_prompt, user_prompt = build_stage_prompt(redact_evidence_json(evidence_json), stage, extra_policy)
+        # The nonce is added after the redaction, in the user prompt; the system prompt stays fixed (and cached).
+        system_prompt, user_prompt = build_stage_prompt(
+            redact_evidence_json(evidence_json), stage, extra_policy, nonce=nonce
+        )
         model = self.fast_model if stage == "fast" else self.full_model
         key = self._api_key()
         max_tokens = 256 if stage == "fast" else 512
@@ -349,7 +444,10 @@ class HTTPClassifierBackend:
             )
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+            candidate = (data.get("candidates") or [{}])[0]
+            if candidate.get("finishReason") == "MAX_TOKENS":
+                raise ReviewFailure("turn_limit", stage=stage, model=model)
+            parts = (candidate.get("content") or {}).get("parts") or []
             text = "".join(str(p.get("text") or "") for p in parts)
             usage = data.get("usageMetadata") or {}
             cost = _estimate_http_cost(
@@ -383,6 +481,8 @@ class HTTPClassifierBackend:
             )
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            if data.get("stop_reason") == "max_tokens":
+                raise ReviewFailure("turn_limit", stage=stage, model=model)
             blocks = data.get("content") or []
             text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
             usage = data.get("usage") or {}
@@ -411,7 +511,10 @@ class HTTPClassifierBackend:
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        text = str((((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
+        choice = (data.get("choices") or [{}])[0]
+        if choice.get("finish_reason") == "length":
+            raise ReviewFailure("turn_limit", stage=stage, model=model)
+        text = str((choice.get("message") or {}).get("content") or "")
         usage = data.get("usage") or {}
         cost = _estimate_http_cost(
             model,
@@ -420,9 +523,16 @@ class HTTPClassifierBackend:
         )
         return text, model, cost
 
-    async def evaluate(self, stage: ReviewStage, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
+    async def evaluate(
+        self, stage: ReviewStage, evidence_json: str, extra_policy: str = "", *, nonce: str
+    ) -> tuple[str, str, float]:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._call_sync, stage, evidence_json, extra_policy)
+        try:
+            return await loop.run_in_executor(None, self._call_sync, stage, evidence_json, extra_policy, nonce)
+        except ReviewFailure:
+            raise
+        except Exception as exc:  # noqa: BLE001 - named by kind; the provider's own words stay out of it
+            raise ReviewFailure(_http_failure_kind(exc), stage=stage, model=self.stage_model(stage)) from exc
 
     async def close(self) -> None:
         return None

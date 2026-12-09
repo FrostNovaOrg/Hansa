@@ -568,16 +568,28 @@ class CostTest(DeskCase):
                          {"in": 4, "out": 20, "cache_read": 0.2, "cache_write": 21})
         self.assertAlmostEqual(cost.value("claude-opus-5-5", usage, prices), 45.2)
 
-    def test_price_for_exact_date_and_effort_fallback_order(self):
+    def test_price_for_prefers_exact_model_then_date_fallback(self):
         prices = {name: {"in": rate, "out": 2} for rate, name in enumerate(
             ("neon-high", "neon", "neon-20261201", "neon-high-20261201"))}
         for model, rate in (("neon-high", 0), ("neon-high-20261201", 3), ("neon-high-20261202", 0),
-                            ("neon-xhigh", 1), ("neon-20261201-high", 2), ("neon-20261202-high", 1)):
+                            ("neon-20261201", 2), ("neon-20261202", 1)):
             with self.subTest(model=model):
                 self.assertEqual(cost.price_for(model, prices)["in"], rate)
         for model in ("-high", "high", "?", "classifier"):
             with self.subTest(model=model):
                 self.assertIsNone(cost.price_for(model, {"": {"in": 1, "out": 2}}))
+
+    def test_codex_and_claude_worker_effort_models_require_their_own_price(self):
+        for kind, base in (("codex", "gpt-5-codex"), ("subscription", "claude-opus-5")):
+            with self.subTest(kind=kind):
+                model = base + "-high"
+                settings = {"providers": {"worker": {"kind": kind}},
+                            "prices": {base: {"in": 2.25, "out": 9}, "priced-high": {"in": 3, "out": 12}}}
+                task = {"id": "t1", "provider": "worker",
+                        "usage": {model: {"in": 1_000_000}, "priced-high": {"in": 1_000_000}}}
+                rows = cost.worker_rows(self.desk, 0, settings, [task])
+                self.assertEqual([(r["model"], r["usd"], r["priced_by"]) for r in rows],
+                                 [(model, None, "no price"), ("priced-high", 3, "price table")])
 
     def test_worker_effort_normalization_uses_each_runs_provider(self):
         base = "gemini-4-neon"
@@ -585,11 +597,12 @@ class CostTest(DeskCase):
                                   "other": {"kind": "codex"}}, "prices": {base: {"in": 2, "out": 10}}}
         task = {"id": "t1", "provider": "other", "usage": {base + "-high": {"in": 7}},
                 "attempts": [{"provider": "worker-ag", "turns": 3,
-                              "usage": {base + "-high": {"in": 1_000_000}, base + "-xhigh": {"in": 2_000_000}}}]}
+                              "usage": {base + "-high": {"in": 1_000_000}, base + "-xhigh": {"in": 2_000_000},
+                                        "unknown-high": {"in": 7}}}]}
         rows = cost.worker_rows(self.desk, 0, settings, [task])
-        self.assertEqual([(r["model"], r["usd"], r["runs"], r["turns"]) for r in rows[:2]],
-                         [(base, 2, 1, 3), (base, 4, 0, 0)])
-        self.assertEqual(rows[2]["model"], base + "-high")
+        self.assertEqual([(r["model"], r["usd"], r["runs"], r["turns"]) for r in rows[:3]],
+                         [(base, 2, 1, 3), (base, 4, 0, 0), ("unknown", None, 0, 0)])
+        self.assertEqual(rows[3]["model"], base + "-high")
 
     def test_cost_unsplit_cache_writes_keep_using_one_hour_price(self):
         for model, entry, expected in (

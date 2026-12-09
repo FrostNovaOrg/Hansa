@@ -35,6 +35,7 @@ import json
 import os
 import re
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -334,10 +335,11 @@ def _secret_value_end(text: str, start: int) -> int:
     return m.end() if m else start
 
 
-def _sub_secret_values(rx: re.Pattern[str], text: str, replace: Any) -> str:
-    """Like `rx.sub`, for a key-only regex: each match is extended by its value (`_secret_value_end`) and the key
-    match plus value are replaced by `replace(match, value)`. Matches never overlap a replaced value."""
-    out: list[str] = []
+def _secret_value_edits(rx: re.Pattern[str], text: str, replace: Any) -> list[tuple[int, int, int, str, int]]:
+    """The substitutions of a key-only regex, as `_Redaction.apply` takes them: each match is extended by its value
+    (`_secret_value_end`), and `replace(match, value)` gives (characters kept at the start, placeholder), or None to
+    keep the key and value as written. Matches never overlap a replaced value."""
+    edits: list[tuple[int, int, int, str, int]] = []
     pos = 0
     while True:
         m = rx.search(text, pos)
@@ -346,28 +348,87 @@ def _sub_secret_values(rx: re.Pattern[str], text: str, replace: Any) -> str:
         vstart = m.end()
         vend = _secret_value_end(text, vstart)
         if vend <= vstart:  # no value after all: keep the text and look further on
-            out.append(text[pos:vstart + 1])
             pos = vstart + 1
             continue
-        out.append(text[pos:m.start()])
-        out.append(replace(m, text[vstart:vend]))
+        rule = replace(m, text[vstart:vend])
+        if rule is not None:
+            edits.append((m.start(), vend, rule[0], rule[1], 0))
         pos = vend
-    out.append(text[pos:])
-    return "".join(out)
+    return edits
 
 
-def _redact_cli_auth_in(text: str) -> str:
-    def sub(m: re.Match[str], value: str) -> str:
-        if _auth_value_is_secret(m.group(1), value, _segment_program(text, m.start())):
-            return f"{m.group(1)}{m.group(2)}{REDACTED}"
-        return m.group(0) + value
+class _Redaction:
+    """Text under redaction, with a mark for each character saying whether it is the original's, so that each
+    substitution counts the original characters it hides (a placeholder an earlier pass put in, swallowed by a later
+    one, hides nothing more; a placeholder-shaped string that was in the original counts like any other text)."""
 
-    return _sub_secret_values(_CLI_AUTH_RE, text, sub)
+    __slots__ = ("text", "original", "spans", "hidden")
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.original = bytearray(b"\x01") * len(text)
+        self.spans = 0  # substitutions that hid at least one original character
+        self.hidden = 0  # the original characters they hid
+
+    def apply(self, edits: list[tuple[int, int, int, str, int]]) -> None:
+        """Make the substitutions (start, end, head, placeholder, tail), in order and not overlapping: the head
+        characters at the start of text[start:end] and the tail characters at its end are kept, the rest is replaced
+        by the placeholder."""
+        if not edits:
+            return
+        out: list[str] = []
+        marks = bytearray()
+        pos = 0
+        for start, end, head, placeholder, tail in edits:
+            cut_from, cut_to = start + head, end - tail
+            out.append(self.text[pos:cut_from])
+            marks += self.original[pos:cut_from]
+            out.append(placeholder)
+            marks += bytes(len(placeholder))
+            hidden = self.original[cut_from:cut_to].count(1)
+            if hidden:
+                self.spans += 1
+                self.hidden += hidden
+            pos = cut_to
+        out.append(self.text[pos:])
+        marks += self.original[pos:]
+        self.text = "".join(out)
+        self.original = marks
+
+    def sub(self, rx: re.Pattern[str], rule: Any) -> None:
+        """Like rx.sub, with rule(match) giving (characters kept at the start, placeholder[, characters kept at the
+        end]), or None to keep the match as written."""
+        edits = []
+        for m in rx.finditer(self.text):
+            r = rule(m)
+            if r is not None:
+                edits.append((m.start(), m.end(), r[0], r[1], r[2] if len(r) > 2 else 0))
+        self.apply(edits)
 
 
-def _redact_auth_header(m: re.Match[str]) -> str:
-    scheme = f"{m.group(2)} " if m.group(2) else ""
-    return f"{m.group(1)}{scheme}{REDACTED}"
+def _auth_header_rule(m: re.Match[str]) -> tuple[int, str]:
+    if m.group(2):  # the scheme is kept, with one space after it
+        return m.end(2) - m.start(), f" {REDACTED}"
+    return m.end(1) - m.start(), REDACTED
+
+
+def _redact_secrets(text: str) -> _Redaction:
+    from ..project_memory.store import PRIVATE_BLOCK_RE, REDACTION_PASSES
+
+    r = _Redaction(text)
+    r.sub(PRIVATE_BLOCK_RE, lambda _m: (0, "[private-redacted]"))
+    r.sub(_URL_USERINFO_RE, lambda m: (m.end(2) - m.start() + 1, REDACTED, 1))  # scheme://user: kept, then @
+    r.sub(_AUTH_HEADER_RE, _auth_header_rule)
+    cli_text = r.text
+    r.apply(_secret_value_edits(
+        _CLI_AUTH_RE, cli_text,
+        lambda m, value: (len(m.group(0)), REDACTED)
+        if _auth_value_is_secret(m.group(1), value, _segment_program(cli_text, m.start())) else None))
+    r.apply(_secret_value_edits(_ENV_SECRET_RE, r.text, lambda m, _v: (len(m.group(0)), REDACTED)))
+    r.apply(_secret_value_edits(_FLAG_SECRET_RE, r.text, lambda m, _v: (len(m.group(0)), REDACTED)))
+    for pattern, rule in REDACTION_PASSES:  # project memory's redact_text, pass by pass
+        r.sub(pattern, rule)
+    return r
 
 
 def redact_secrets_text(text: str) -> str:
@@ -380,30 +441,57 @@ def redact_secrets_text(text: str) -> str:
     their closing tag."""
     if not text:
         return ""
-    from ..project_memory.store import PRIVATE_BLOCK_RE, redact_text
-
-    out = PRIVATE_BLOCK_RE.sub("[private-redacted]", str(text))
-    out = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", out)
-    out = _AUTH_HEADER_RE.sub(_redact_auth_header, out)
-    out = _redact_cli_auth_in(out)
-    out = _sub_secret_values(_ENV_SECRET_RE, out, lambda m, _v: f"{m.group(1)}{m.group(2)}{REDACTED}")
-    out = _sub_secret_values(_FLAG_SECRET_RE, out, lambda m, _v: f"{m.group(1)}{m.group(2)}{REDACTED}")
-    return redact_text(out)
+    return _redact_secrets(str(text)).text
 
 
-def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> Any:
+REDACT_MAX_DEPTH = 12
+NESTED_OMITTED = "[nested value omitted]"
+
+
+@dataclass
+class RedactionReport:
+    """What redact_value changed, for a view that must say so (the text the Principal reads before a grant).
+
+    replaced: values or spans put in place by a placeholder (a secret-named key's whole value, an argv secret, or a
+    span of text: a private block, a private-key block, a value after a secret-looking variable or option, ...);
+    hidden_chars: the characters of the original those placeholders stand for; reserialised: JSON text shown
+    re-serialised, not as it was written; nesting_cut: values deeper than REDACT_MAX_DEPTH levels, left out."""
+
+    replaced: int = 0
+    hidden_chars: int = 0
+    reserialised: int = 0
+    nesting_cut: int = 0
+
+    def note_value(self, original: Any) -> None:
+        self.replaced += 1
+        self.hidden_chars += len(original) if isinstance(original, str) else len(
+            json.dumps(original, ensure_ascii=False, default=str))
+
+    def note_text(self, redaction: _Redaction) -> None:
+        # counted inside each substitution, never from the text's length or the placeholders it holds
+        self.replaced += redaction.spans
+        self.hidden_chars += redaction.hidden
+
+
+def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0,
+                 report: RedactionReport | None = None) -> Any:
     """A copy of a JSON-like value with secret-named keys masked and every string passed through
-    `redact_secrets_text` (optionally capped at `max_str` characters)."""
-    if _depth > 12:
-        return "[nested value omitted]"
+    `redact_secrets_text` (optionally capped at `max_str` characters). With a report, records what was replaced,
+    re-serialised or left out (the returned value is the same either way)."""
+    if _depth > REDACT_MAX_DEPTH:
+        if report is not None:
+            report.nesting_cut += 1
+        return NESTED_OMITTED
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for k, v in value.items():
             key = str(k)
             if SECRET_KEY_RE.search(key) and v not in (None, "", [], {}) and not isinstance(v, bool):
                 out[key] = REDACTED
+                if report is not None:
+                    report.note_value(v)
             else:
-                out[key] = redact_value(v, max_str=max_str, _depth=_depth + 1)
+                out[key] = redact_value(v, max_str=max_str, _depth=_depth + 1, report=report)
         return out
     if isinstance(value, (list, tuple)):
         # An argv list (["curl", "-u", "user:secret", ...]): the element after an auth option or a secret flag.
@@ -415,8 +503,10 @@ def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> 
                 or _SECRET_FLAG_WORD_RE.match(prev)
             ):
                 items.append(REDACTED)
+                if report is not None:
+                    report.note_value(v)
             else:
-                items.append(redact_value(v, max_str=max_str, _depth=_depth + 1))
+                items.append(redact_value(v, max_str=max_str, _depth=_depth + 1, report=report))
             prev = v
         return items
     if isinstance(value, str):
@@ -428,11 +518,16 @@ def redact_value(value: Any, *, max_str: int | None = None, _depth: int = 0) -> 
             except ValueError:
                 parsed = None
             if isinstance(parsed, (dict, list)):
-                red = json.dumps(redact_value(parsed, _depth=_depth + 1), ensure_ascii=False)
+                if report is not None and json.dumps(parsed, ensure_ascii=False) != value:
+                    report.reserialised += 1
+                red = json.dumps(redact_value(parsed, _depth=_depth + 1, report=report), ensure_ascii=False)
                 if max_str is not None and len(red) > max_str:
                     red = red[: max(0, max_str - 1)] + "…"
                 return red
-        red = redact_secrets_text(value)
+        redaction = _redact_secrets(value)
+        red = redaction.text
+        if report is not None:
+            report.note_text(redaction)
         if max_str is not None and len(red) > max_str:
             red = red[: max(0, max_str - 1)] + "…"
         return red

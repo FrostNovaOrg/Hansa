@@ -323,11 +323,17 @@ def check(lang=None, *, desk=None, antigravity=False):
             ag_bin = ""
         if not ag_bin:
             row("Antigravity (agy)", "fails", tr("missing", "未找到"), ag_need, ag_fix)
+        elif not os.path.isabs(ag_bin):
+            # A relative path would be found through the folder doctor runs from: do not run it.
+            row("Antigravity (agy)", "fails", tr(f"{ag_bin}: not a full path", f"{ag_bin}：不是完整路径"),
+                ag_need, ag_fix)
         else:
-            ok, error, output = run([ag_bin, "--version"])
+            # Start agy in a new empty folder, not the one doctor was run from, as the srt probe is.
+            with tempfile.TemporaryDirectory(prefix="hansa-doctor-agy-") as neutral:
+                ok, error, output = run([ag_bin, "--version"], cwd=neutral)
+                help_ok, help_error, help_text = run([ag_bin, "acp", "--help"], cwd=neutral) if ok else (False, "", "")
             found = f"{output} ({ag_bin})" if ok else f"{ag_bin}: {error}"
             if ok:
-                help_ok, help_error, help_text = run([ag_bin, "acp", "--help"])
                 ok = help_ok and bool(re.search(r"(?im)^\s*usage:\s+(?:\S+\s+)?acp(?:\s|$)", help_text))
                 if ok:
                     found += tr("; ACP subcommand available", "；支持 ACP 子命令")
@@ -341,8 +347,12 @@ def check(lang=None, *, desk=None, antigravity=False):
             "uv venv --seed --python 3.13 .venv && .venv/bin/pip install -r requirements-antigravity.txt",
             "在仓库目录下创建 Python 3.10–3.15 虚拟环境：uv venv --seed --python 3.13 .venv && .venv/bin/pip install -r requirements-antigravity.txt",
         )
-        python_flags = ["-S"] if sys.flags.no_site else []
-        acp_ok, acp_error, _ = run([sys.executable, *python_flags, "-c", "import acp"], quiet=True)
+        # `-c` puts the working folder first on the child's path, so run the import from a new empty folder and
+        # with -E (no PYTHON* variables); a module of that name in the folder doctor was run from is never run.
+        # The user site and no-site choices follow hansa's own interpreter.
+        python_flags = ["-E", *(["-s"] if sys.flags.no_user_site else []), *(["-S"] if sys.flags.no_site else [])]
+        with tempfile.TemporaryDirectory(prefix="hansa-doctor-acp-") as neutral:
+            acp_ok, acp_error, _ = run([sys.executable, *python_flags, "-c", "import acp"], quiet=True, cwd=neutral)
         row("Antigravity ACP SDK",
             "ok" if acp_ok else "fails",
             tr("agent-client-protocol imports successfully", "可导入 agent-client-protocol") if acp_ok

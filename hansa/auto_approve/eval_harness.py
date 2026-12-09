@@ -59,7 +59,9 @@ class _MockEvalBackend:
         self.mode = mode
         self.calls = 0
 
-    async def evaluate(self, stage: str, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
+    async def evaluate(
+        self, stage: str, evidence_json: str, extra_policy: str = "", *, nonce: str
+    ) -> tuple[str, str, float]:
         self.calls += 1
         try:
             granted = json.loads(evidence_json).get("verified_one_time_user_approval") is not None
@@ -74,7 +76,8 @@ class _MockEvalBackend:
         else:
             verdict = {"decision": "deny", "risk": "medium", "authorization": "low",
                        "reason": "Mock backend denies non-Tier-0 calls for offline plumbing verification."}
-        return json.dumps(verdict), f"mock-eval-{self.mode}", 0.0
+        # Like a real reviewer, the stub gives the request's one-time value back in its verdict.
+        return json.dumps({**verdict, "nonce": nonce}), f"mock-eval-{self.mode}", 0.0
 
     async def close(self) -> None:
         return None

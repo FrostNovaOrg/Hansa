@@ -49,6 +49,30 @@ def in_lane_sandbox(env=os.environ) -> bool:
 IN_LANE = in_lane_sandbox()  # as the suite started, before setUpModule takes HANSA_GIT_EXCLUDES out
 
 
+def acp_module_tests(module_name):
+    """Use unittest's normal collection if the SDK imports, or report one skip for this module."""
+    try:
+        import acp  # noqa: F401
+    except Exception:  # an incompatible SDK can also fail during import
+        pass
+    else:
+        return None
+
+    def skip_module():
+        reason = "ACP SDK is not installed"
+        print(f"\n{module_name} skipped: {reason}", file=sys.stderr)
+        raise unittest.SkipTest(reason)
+
+    skip_module.__name__ = module_name  # FunctionTestCase uses the function name as the test ID
+
+    def load_tests(loader, tests, pattern):
+        if not tests.countTestCases():  # respect unittest -k
+            return tests
+        return loader.suiteClass([unittest.FunctionTestCase(skip_module)])
+
+    return load_tests
+
+
 def setUpModule():
     """Run as a lane's check, the tests meet what they meet on GitHub's machines: without the outer prelude's
     variables (LANE_GIT_ENV and an older git's GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n), but with its TMPDIR. A
@@ -228,6 +252,22 @@ def until(test, what, timeout=120, *, every=0.1, tick=None, desks=(), failure=No
     test.fail(failure() if failure else f"not within {timeout} s: {what()!r}")
 
 
+# A one-time value (nonce) of the shape the auto-approval reviewer is given, for a test that calls a reviewer
+# backend itself. A review that goes through classify_approval gets a fresh random one instead.
+REVIEW_NONCE = "0123456789abcdef0123456789abcdef"
+
+
+def reviewer_answer(raw: str, nonce: str) -> str:
+    """What a stand-in for the auto-approval reviewer answers to one request: its scripted answer and, when that
+    is one JSON object, that object with the request's one-time value (nonce) in it, as a real reviewer is told
+    to give it back. Any other scripted answer (empty, prose, broken JSON) is returned as it is."""
+    try:
+        verdict = json.loads(raw)
+    except ValueError:
+        return raw
+    return json.dumps({**verdict, "nonce": nonce}) if isinstance(verdict, dict) else raw
+
+
 def patch_for_this_thread(target, name, action):
     """Patch target.name for the calling thread only, as DeskCase.patch_sleeps does for the time module's sleep: this
     thread's calls go to action and are recorded (their arguments), while another thread of this process — a
@@ -343,6 +383,8 @@ def safety_stop(at, sid):
     open("committed.txt", "w").write("committed " + mark + "\n")
     subprocess.run(["git", "add", "committed.txt"], check=True)
     subprocess.run(["git", "commit", "-q", "-m", "commit " + mark], check=True)
+    # Publish the task branch as a repack can while it still points at the run's commit.
+    subprocess.run(["git", "update-server-info"], check=True)
     if said.get("git"):  # "git": a stash, a note, a branch and a tag on its commit, and a message left in git's folder
         open("stashed.txt", "w").write("stashed " + mark + "\n")
         subprocess.run(["git", "stash", "push", "-q", "-u", "-m", "stash " + mark], check=True)

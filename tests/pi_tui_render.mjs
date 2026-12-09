@@ -717,8 +717,8 @@ await checkStatusFooter();
   failedPlain.update({ status: "failed", output_preview: "-bash: nope: command not found\n+ trace line" });
   assert(failedPlain.render(80).filter((l) => plain(l).includes("┆")).every((l) => l.includes(`${ESC}[31m`)));
   assert.equal(m.diffLineColor("index abc"), null);
-  // control sequences in tool output are dropped, tabs become spaces
-  assert.equal(m.sanitizeTerminalText(`a${ESC}[2Jb\tc\u0007\r\nd`), "a[2Jb    c\nd");
+  // control sequences in tool output are dropped whole, tabs become spaces
+  assert.equal(m.sanitizeTerminalText(`a${ESC}[2Jb\tc\u0007\r\nd`), "ab    c\nd");
   const noisy = new m.ToolCallBlock({ tool_call_id: "d5", name: "run_command", args: {} }, () => true);
   noisy.update({ status: "completed", output_preview: `ok${ESC}]0;title\u0007 done` });
   assert(!noisy.render(80).some((l) => l.includes(`${ESC}]`) || l.includes("\u0007")));
@@ -743,7 +743,7 @@ await checkStatusFooter();
   const one = new m.PendingQueueBlock({ queuedItems: [{ id: 1, preview: `line one\nline two${ESC}[31m` }] });
   const oneLines = one.render(80);
   assert.equal(oneLines.length, 3);
-  assert.match(plain(oneLines[1]), /1\. line one line two\[31m$/);
+  assert.match(plain(oneLines[1]), /1\. line one line two$/);
 }
 
 // ── g6 (1): messages enter the transcript on their own principal turn_start, in execution order ──
@@ -1293,8 +1293,15 @@ function checkApprovePicker(overlay, previewWord, cwd, reason = "") {
   // an ordinary long test command at 120 columns never pushes the cwd out of view
   overlay.list.setSelectedIndex(1);
   checkApprovePicker(overlay, "python3 -m unittest", "/Users/someone/work/a/really/deep/desk/root/path/repo");
+  // Enter asks the host for the challenge's full text; y grants it once read, by the challenge's own ID
+  let sentBefore = a.sent.length;
   overlay.list.onSelect(items[2]);
-  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve call-older-0001" });
+  assert.deepEqual(a.sent.slice(sentBefore), [{ type: "approval_detail", id: "c1" }]);
+  assert(a.screen.overlay instanceof a.mod.FramedOverlay && a.screen.overlay.list instanceof a.mod.ApprovalConfirmView);
+  a.reply("approval_detail", { id: "c1", ok: true, text: "[approval] call-older-0001 · coordinator · medium · run_command" });
+  a.screen.overlay.render(120);
+  a.press("y");
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve c1" });
   assert.equal(a.screen.overlay, null);
   // Esc closes it without sending
   a.editor.onSubmit("/approve");
@@ -1306,18 +1313,214 @@ function checkApprovePicker(overlay, previewWord, cwd, reason = "") {
   a.screen.overlay.list.setSelectedIndex(1);
   a.press("d");
   assert.equal(a.screen.overlay, null);
-  assert.deepEqual(a.sent.slice(before), [{ type: "slash", line: "/approval dismiss call-python-03" }]);
-  // with an id or "last" it goes straight to the host
-  for (const line of ["/approve last", "/approve call-older-0001"]) {
-    a.editor.onSubmit(line);
-    assert.deepEqual(a.sent.at(-1), { type: "slash", line });
-  }
+  assert.deepEqual(a.sent.slice(before), [{ type: "slash", line: "/approval dismiss c3" }]);
+  // with an id it goes straight to the host; "last" goes as the ID of the challenge shown as the newest
+  a.editor.onSubmit("/approve call-older-0001");
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve call-older-0001" });
+  a.editor.onSubmit("/approve last");
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve c2" });
   // tab completion offers "last" ahead of the pending ids
   const approve = a.editor.autocomplete.commands.find((c) => c.name === "approve");
   assert.deepEqual(Array.from(approve.getArgumentCompletions(""), (i) => i.value),
     ["last", "call-older-0001", "call-python-03", "call-newer-0002"]);
   assert.deepEqual(Array.from(approve.getArgumentCompletions("l"), (i) => i.value), ["last"]);
   assert.deepEqual(Array.from(approve.getArgumentCompletions("call-n"), (i) => i.value), ["call-newer-0002"]);
+  // the picker grants and dismisses by the challenge's own ID: one listed without it is not offered
+  a.reply("status", { snapshot: { session_id: "s1", busy: false, challenges: [{ tool_call_id: "call-bare", risk: "high" }] } });
+  const sentBare = a.sent.length;
+  a.editor.onSubmit("/approve");
+  assert.equal(a.screen.overlay, null);
+  assert.match(a.transcript.children.at(-1).text, /当前没有待处理的拒绝挑战/);
+  assert.equal(a.sent.length, sentBare);
+}
+
+// ── "/approve last" sends the ID of the challenge shown as the newest when Enter is pressed, never the word ──
+{
+  const a = await launch();
+  a.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: [] } });
+  const before = a.sent.length;
+  for (const line of ["/approve last", "/approve LAST", "/approval dismiss last", "/approve dismiss last"]) {
+    a.editor.onSubmit(line);
+    assert.match(a.transcript.children.at(-1).text, /没有显示中的拒绝挑战/, line);
+  }
+  assert.equal(a.sent.length, before, "nothing is sent while no challenge is shown");
+  const shown = { tool_call_id: "call-shown", challenge: "uuid-shown", tool_name: "run_command", risk: "high", created_at: 5 };
+  const helper = { tool_call_id: "call-helper", challenge: "uuid-helper", tool_name: "write_file", risk: "low", created_at: 4 };
+  a.reply("status", { snapshot: { session_id: "s1", busy: true, challenges: [shown, helper] } });
+  a.editor.onSubmit("/approve last");
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve uuid-shown" });
+  // one that arrives after Enter is not named by the frame already sent; the next "last" names it
+  const later = { tool_call_id: "call-later", challenge: "uuid-later", tool_name: "run_command", risk: "high", created_at: 6 };
+  a.reply("approval_challenge", later);
+  a.reply("status", { snapshot: { session_id: "s1", busy: true, challenges: [shown, helper, later] } });
+  assert.equal(a.sent.filter((f) => f.type === "slash" && f.line.includes("uuid-later")).length, 0);
+  a.editor.onSubmit("/approval dismiss last");
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approval dismiss uuid-later" });
+  a.editor.onSubmit("/approve dismiss Last");
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve dismiss uuid-later" });
+  // without dates the newest is the last listed; one without its own challenge ID is never named (a tool call ID can
+  // come back after /clear), so with only such challenges listed "last" is refused
+  a.reply("status", { snapshot: { challenges: [{ tool_call_id: "x1", challenge: "uuid-x1" }, { tool_call_id: "x2" }] } });
+  a.editor.onSubmit("/approve last");
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve uuid-x1" });
+  a.reply("status", { snapshot: { challenges: [{ tool_call_id: "x1" }, { tool_call_id: "x2", challenge: "" }] } });
+  const beforeIdless = a.sent.length;
+  a.editor.onSubmit("/approve last");
+  assert.equal(a.sent.length, beforeIdless, "no challenge ID listed: nothing sent");
+  assert.match(a.transcript.children.at(-1).text, /没有显示中的拒绝挑战/);
+  assert.equal(m.newestChallenge([{ tool_call_id: "x9", created_at: 9 }, { challenge: "uuid-1", created_at: 1 }]).challenge,
+    "uuid-1");
+  a.editor.onSubmit("/approval last");  // not a grant: as typed
+  assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approval last" });
+  assert.equal(a.sent.filter((f) => f.type === "slash" && /^\/approv\w*(\s+dismiss)?\s+last$/i.test(f.line)
+    && !/^\/approval last$/.test(f.line)).length, 0, "the word last never reaches the host as a grant");
+  assert.equal(m.newestChallenge([]), null);
+}
+
+// ── the approve picker shows the chosen challenge's arguments in full, and grants only on a second, explicit y ──
+// the rows inside the frame of the confirmation (between the subtitle and the footer rule)
+function confirmRows(overlay, width) {
+  const rows = overlay.render(width).map(plain);
+  widthsOk("approve confirmation", rows, width);
+  const ruleAt = rows.findIndex((r) => r.startsWith("├"));
+  return rows.slice(2, ruleAt).map((r) => r.replace(/^│ /, "").replace(/ ?│$/, ""));
+}
+// every row of the confirmation's text, scrolling with PgDn until its end
+function readWholeConfirmation(app, width) {
+  const view = app.screen.overlay.list;
+  const seen = [];
+  for (let guard = 0; guard < 500; guard += 1) {
+    const rows = confirmRows(app.screen.overlay, width);
+    const content = view.maxOffset > 0 ? rows.slice(0, view.page) : rows;  // less the row saying where this is
+    content.forEach((r, i) => { seen[view.offset + i] = r; });
+    if (view.offset >= view.maxOffset) break;
+    app.press("pageDown");
+  }
+  return seen;
+}
+{
+  const longCommand = `python3 -m unittest ${"tests.test_module_with_a_long_name ".repeat(8)}-v && echo TAIL-OF-THE-COMMAND`;
+  assert(longCommand.length > 140);
+  const hostText = [
+    "[approval] call-long · coordinator · high · run_command",
+    "  cwd: \"/desk/repo\"",
+    "  why: needs a look",
+    "  args (2):",
+    `    "CommandLine": ${JSON.stringify(longCommand)}`,
+    "    \"Cwd\": \"/desk/second-argument\"",
+  ].join("\n");
+  const challenge = { tool_call_id: "call-long", challenge: "uuid-long", tool_name: "run_command", risk: "high",
+    role: "coordinator", args: { CommandLine: longCommand, Cwd: "/desk/second-argument" }, cwd: "/desk/repo",
+    reason: "needs a look", created_at: 1 };
+  for (const [rows, width] of [[undefined, 100], [24, 96], [12, 64], [12, 20]]) {
+    const a = await launch({ terminalRows: rows });
+    a.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: [challenge] } });
+    a.editor.onSubmit("/approve");
+    const slashes = () => a.sent.filter((f) => f.type === "slash");
+    a.press("enter");
+    assert.deepEqual(a.sent.at(-1), { type: "approval_detail", id: "uuid-long" });
+    const view = a.screen.overlay.list;
+    assert(view instanceof a.mod.ApprovalConfirmView, "Enter opens the confirmation, it grants nothing");
+    assert.match(confirmRows(a.screen.overlay, width).join(""), /正在读取完整参数/);
+    a.press("y");  // nothing to grant before the text arrives
+    a.reply("approval_detail", { id: "uuid-other", ok: true, text: "[approval] someone else's challenge" });
+    assert.equal(view.status, "loading", "a reply for another challenge is ignored");
+    a.reply("approval_detail", { id: "uuid-long", ok: true, text: hostText });
+    a.press("enter");  // a second Enter never grants
+    if (rows === 12) {
+      confirmRows(a.screen.overlay, width);
+      a.press("y");  // its end not yet on screen
+      assert.match(confirmRows(a.screen.overlay, width).join(""), /先滚到末尾/);
+      a.press("pageDown");
+      a.press("up");
+      a.press("home");
+      assert.equal(view.offset, 0);
+    }
+    assert.equal(slashes().length, 0, `nothing granted before the confirmation at ${rows}x${width}`);
+    const whole = readWholeConfirmation(a, width);
+    // every argument in full, the long one's tail and the second one included, in the host's own words
+    assert.equal(whole.join("").replace(/\s+/g, ""), hostText.replace(/\s+/g, ""), `${rows}x${width}`);
+    if (rows === 12) assert(view.maxOffset > 0, `the text scrolls at ${rows}x${width}`);
+    a.press("y");
+    assert.deepEqual(slashes(), [{ type: "slash", line: "/approve uuid-long" }]);
+    assert.equal(a.screen.overlay, null);
+  }
+  // Esc grants nothing, before or after the text; a challenge gone meanwhile cannot be granted
+  const a = await launch({ terminalRows: 24 });
+  a.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: [challenge] } });
+  for (const reply of [null, { ok: true, text: hostText }, { ok: false, text: "" }]) {
+    a.editor.onSubmit("/approve");
+    a.press("enter");
+    if (reply) a.reply("approval_detail", { id: "uuid-long", ...reply });
+    confirmRows(a.screen.overlay, 96);
+    if (reply && !reply.ok) {
+      assert.match(confirmRows(a.screen.overlay, 96).join(""), /已不在待处理列表中/);
+      a.press("y");
+      assert(a.screen.overlay, "y does nothing for a challenge that is gone");
+    }
+    a.press("escape");
+    assert.equal(a.screen.overlay, null);
+  }
+  a.reply("approval_detail", { id: "uuid-long", ok: true, text: hostText });  // too late: no confirmation open
+  assert.equal(a.screen.overlay, null);
+  assert.equal(a.sent.filter((f) => f.type === "slash").length, 0, "Esc grants nothing");
+  // control and text-direction characters never reach the screen: each shows as a visible escape, never removed, so
+  // two values that differ only by one never look the same
+  const v = new m.ApprovalConfirmView();
+  v.setDetail(true, "a\u202eb\x1b[2Jc\u2066d\u200b\u2028e\x9bf\ng\th\u{e0041}\ud800");
+  const drawn = v.render(80).join("\n");
+  assert.doesNotMatch(drawn.replace(/\n/g, ""), /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u);
+  assert.equal(drawn,
+    "a\\u202eb\\u001b[2Jc\\u2066d\\u200b\\u2028e\\u009bf\ng\\u0009h\\U000e0041\\ud800");
+  const plainView = new m.ApprovalConfirmView();
+  plainView.setDetail(true, "    \"Path\": \"/desk/ab\"");
+  const markedView = new m.ApprovalConfirmView();
+  markedView.setDetail(true, "    \"Path\": \"/desk/a\u200bb\"");
+  assert.notEqual(plain(markedView.render(80).join("\n")), plain(plainView.render(80).join("\n")));
+}
+
+// ── the confirmation refuses y while the host's text says some argument values were nested too deep to show ──
+{
+  const nestedText = [
+    "[approval] call-deep \u00b7 coordinator \u00b7 high \u00b7 run_command",
+    "  cwd: \"/desk\"",
+    "  why: deep",
+    "  args (1):",
+    "    \"Payload\": {\"a\": {\"b\": \"[nested value omitted]\"}}",
+    "  note: nesting cut: 1 value(s) nested deeper than 12 levels are not shown.",
+  ].join("\n");
+  const challenge = { tool_call_id: "call-deep", challenge: "uuid-deep", tool_name: "run_command", risk: "high",
+    role: "coordinator", args: { Payload: "{}" }, cwd: "/desk", created_at: 1 };
+  for (const rows of [undefined, 10]) {
+    const a = await launch({ terminalRows: rows });
+    a.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: [challenge] } });
+    a.editor.onSubmit("/approve");
+    a.press("enter");
+    a.reply("approval_detail", { id: "uuid-deep", ok: true, text: nestedText });
+    const view = a.screen.overlay.list;
+    assert.match(confirmRows(a.screen.overlay, 96).join(""), /\u5d4c\u5957\u8fc7\u6df1\uff0c\u672a\u663e\u793a/, "said at the top");
+    const footer = a.screen.overlay.render(96).map(plain).slice(-3).join("");
+    assert.match(footer, /\u4e0d\u80fd\u5728\u6b64\u653e\u884c/);
+    assert.doesNotMatch(footer, /y \u5141\u8bb8/, "the footer offers no y");
+    a.press("end");
+    confirmRows(a.screen.overlay, 96);
+    a.press("y");
+    assert.equal(a.sent.filter((f) => f.type === "slash").length, 0, `y refused (${rows} rows)`);
+    assert(a.screen.overlay, "the confirmation stays open");
+    assert(view.refused);
+    assert.match(confirmRows(a.screen.overlay, 96).join(""), /\u4e0d\u80fd\u653e\u884c\uff1a\u6709\u503c\u5d4c\u5957\u8fc7\u6df1\u672a\u663e\u793a/);
+    a.press("escape");
+    assert.equal(a.screen.overlay, null);
+    assert.equal(a.sent.filter((f) => f.type === "slash").length, 0);
+  }
+  // the words inside an argument value are not the host's note: y grants as usual
+  const lookalike = new m.ApprovalConfirmView();
+  lookalike.setDetail(true, "  args (1):\n    \"Note\": \"  note: nesting cut: not really\"");
+  lookalike.render(80);
+  let granted = 0;
+  lookalike.onConfirm = () => { granted += 1; };
+  lookalike.handleInput("y");
+  assert.equal(granted, 1);
 }
 
 // ── t0144: in a 120x24 terminal with many challenges the picker fits its maxHeight, the selected cwd included ──
@@ -1582,7 +1785,7 @@ async function checkToolDetails(realComponents) {
   assert.match(notice.text, /^newest\n/);
   const [argsText, outputText] = notice.text.split("参数：\n")[1].split("\n输出：\n");
   assert.deepEqual(JSON.parse(argsText), args);
-  assert.equal(outputText, [...output.slice(0, -1), "tail    [31mplain"].join("\n"));
+  assert.equal(outputText, [...output.slice(0, -1), "tail    plain"].join("\n"));
   assert.match(mode(120), /工具详情:最近\/失败/);
   for (let width = 20; width <= 120; width++) {
     const lines = notice.render(width);
@@ -1711,6 +1914,84 @@ await checkQueuePicker(false);
 await checkToolDetails(false);
 await checkMidturnSteering(false);
 
+// ── every string from the host is cleaned where it arrives: no block draws an escape sequence, a control character or
+// a text-direction mark; ordinary, Chinese and emoji text (U+200D included) is drawn as sent ──
+{
+  const app = await launch();
+  app.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: [] } });
+  // escape sequences (cursor, screen, OSC title and clipboard, DCS, 8-bit CSI), controls and invisible format characters
+  const noise = `${ESC}[2J${ESC}[H${ESC}]0;title\u0007${ESC}]52;c;eA==${ESC}\\${ESC}P1$q${ESC}\\\u009b2K${ESC}7\u0008\u000b`;
+  const marks = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200b\u200c\u200e\u200f\u2028\u2029\ufeff";
+  const dirty = (word) => `${word}${noise}${marks}-end`;
+  const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200b\u200c\u200e\u200f\u2028\u2029\ufeff]/u;
+  const LEFTOVER = /\[2J|\[H|\]0;|\]52;|\$q|2K/;
+  const drawn = (block) => {
+    const text = typeof block.render === "function" ? block.render(80).join("\n") : String(block.text);
+    // pi-tui's own styling (SGR) is the only escape left once the drawing's own colours are taken off
+    return plain(text);
+  };
+  const checkClean = (label, block, word) => {
+    assert(block, `${label}: a block was drawn`);
+    const shown = drawn(block);
+    assert(!shown.includes(ESC), `${label}: no escape sequence reaches the drawing: ${JSON.stringify(shown)}`);
+    assert(!HIDDEN.test(shown), `${label}: no control or format character is drawn: ${JSON.stringify(shown)}`);
+    assert(!LEFTOVER.test(shown), `${label}: an escape sequence is removed whole: ${JSON.stringify(shown)}`);
+    assert(shown.includes(`${word}-end`), `${label}: the text itself is drawn: ${JSON.stringify(shown)}`);
+  };
+  const last = () => app.transcript.children.at(-1);
+
+  app.reply("inbox_received", { text: `[hansa] ${dirty("post")}` });
+  assert(last() instanceof app.mod.InboxMessageBlock);
+  checkClean("inbox post", last(), "post");
+  app.reply("inbox_received", { text: `[hansa] worker report from lane a\n${dirty("report")}` });
+  checkClean("worker report", last(), "report");
+  app.reply("system_log", { level: "warn", text: dirty("log") });
+  checkClean("system_log", last(), "log");
+  app.reply("command_result", { text: dirty("result") });
+  checkClean("command_result", last(), "result");
+  app.reply("approval_challenge", { tool_call_id: dirty("call"), challenge: "uuid-n", tool_name: dirty("tool"), risk: "high" });
+  checkClean("approval notice", last(), "tool");
+  app.reply("approval_lockdown", { role: "coordinator", session_id: "s1", reason: dirty("lockdown"), challenge_ids: [dirty("id")] });
+  checkClean("lockdown notice", last(), "lockdown");
+  app.reply("auto_approve_decision", { decision: "deny", tool_name: dirty("denied"), role: "coordinator", reason: "r" });
+  checkClean("auto-review notice", last(), "denied");
+  app.reply("tool_call", { tool_call_id: "tc-dirty", role: "coordinator", name: dirty("toolname"), args: {} });
+  assert(last() instanceof app.mod.ToolCallBlock);
+  checkClean("tool name", last(), "toolname");
+  assert.equal(last().name, "toolname-end");
+  app.reply("text_chunk", { role: "coordinator", text: dirty("words") });
+  app.reply("text_chunk", { role: "coordinator", text: ` and ${dirty("more")}` });
+  const markdown = last();
+  assert.equal(markdown.constructor.name, "Markdown");
+  checkClean("coordinator text", markdown, "more");
+  assert.equal(markdown.text, "words-end and more-end");
+  app.reply("session_resumed", { session_id: "s2", title: dirty("title"),
+    replayed_messages: [{ role: "user", text: `[hansa] ${dirty("replayed")}` }, { role: "assistant", text: dirty("answer") }] });
+  checkClean("replayed inbox post", app.transcript.children.find((b) => b instanceof app.mod.InboxMessageBlock), "replayed");
+  checkClean("replayed coordinator text", last(), "answer");
+  checkClean("resume banner", app.transcript.children[0], "title");
+
+  // ordinary text is drawn as sent: Chinese, Markdown, an emoji ZWJ sequence, a subdivision flag, tabs and newlines
+  const ordinary = "协调席：**完成** 👩\u200d💻 \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}\n- `a\tb`";
+  app.reply("inbox_received", { text: `[hansa] ${ordinary}` });
+  assert.equal(last().text, `[hansa] ${ordinary}`);
+  app.reply("text_chunk", { role: "coordinator", text: ordinary });
+  assert.equal(last().text, ordinary);
+  app.reply("system_log", { text: ordinary });
+  assert.equal(last().text, ordinary);
+  assert.equal(app.mod.cleanHostText(ordinary), ordinary);
+  // line endings become newlines; an unterminated OSC loses its introducer, its words stay as text
+  assert.equal(app.mod.cleanHostText(`a\r\nb\rc${ESC}]0;open`), "a\nb\nc0;open");
+  // the approval confirmation keeps its text: it shows such characters as \uXXXX escapes, never removes them
+  const detail = app.mod.cleanHostMessage({ type: "approval_detail", id: `c${ESC}[0m1`, text: "x\u202ey" });
+  assert.deepEqual([detail.id, detail.text], ["c1", "x\u202ey"]);
+  assert.equal(app.mod.sanitizeApprovalText(detail.text), "x\\u202ey");
+  // keys are cleaned too, and a "__proto__" key stays an ordinary property
+  const odd = app.mod.cleanHostMessage(JSON.parse('{"type":"x","__proto__":{"polluted":1},"k\\u202e":"v"}'));
+  assert.equal(odd.polluted, undefined);
+  assert.deepEqual(Object.keys(odd), ["type", "__proto__", "k"]);
+}
+
 // ── g6 with pi-tui's own Editor, autocomplete and SelectList, driven by terminal byte sequences ──
 let realChecks = "skipped (no pi-tui dist path given)";
 if (real) {
@@ -1761,8 +2042,14 @@ if (real) {
   r.press(KEY.down);
   checkApprovePicker(r.screen.overlay, "python3 -m unittest", "/Users/someone/work/a/really/deep/desk/root/path/repo", "测试命令需要确认");
   r.press(KEY.enter);
+  assert.deepEqual(r.sent.at(-1), { type: "approval_detail", id: "c1" });
+  r.reply("approval_detail", { id: "c1", ok: true, text: "[approval] toolu_01older · coordinator · medium · run_command" });
+  r.screen.overlay.render(120);
+  r.press(KEY.enter);  // Enter does not grant here
+  assert.deepEqual(r.sent.at(-1), { type: "approval_detail", id: "c1" });
+  r.press("y");
   assert.equal(r.screen.overlay, null);
-  assert.deepEqual(r.sent.at(-1), { type: "slash", line: "/approve toolu_01older" });
+  assert.deepEqual(r.sent.at(-1), { type: "slash", line: "/approve c1" });
   const beforeDismiss = r.sent.length;
   assert.equal(r.press(KEY.ctrlG)?.consume, true);
   assert(r.screen.overlay, "Ctrl+G opens the approval picker");
@@ -1771,7 +2058,7 @@ if (real) {
   assert.equal(r.sent.length, beforeDismiss);
   r.press("d");
   assert.equal(r.screen.overlay, null);
-  assert.deepEqual(r.sent.slice(beforeDismiss), [{ type: "slash", line: "/approval dismiss toolu_01older" }]);
+  assert.deepEqual(r.sent.slice(beforeDismiss), [{ type: "slash", line: "/approval dismiss c1" }]);
 
   // a multi-line /steer typed with Ctrl+J newlines reaches the host as written
   type("/steer repair this");

@@ -339,6 +339,18 @@ class DocsTest(unittest.TestCase):
         approve = next(line for key, line in lines.items() if key.startswith("- `/approve <id>`"))
         self.assertIn("`/approve last`", approve)
         self.assertIn("Both forms work in pi-tui and in the plain CLI", approve)
+        # what the pre-grant text may leave out or reshape is said, not promised away
+        approval = next(line for key, line in lines.items() if key.startswith("- `/approval`"))
+        for term in ("a note line under the arguments", "how many values were replaced", "how many characters they hid",
+                     "shown re-serialised", "nested more than 12 levels deep are left out", "refuses to grant",
+                     "`\\uXXXX` escapes", "challenge's own ID"):
+            with self.subTest(term=term):
+                self.assertIn(term, approval)
+        for promise in ("every argument in full", "nothing is cut", "are removed"):
+            with self.subTest(promise=promise):
+                self.assertNotIn(promise, approval)
+        self.assertIn("never a tool call ID", approve)
+        self.assertIn("unless the text notes that nesting was cut", approve)
 
     def test_coordinator_guide_covers_concurrent_and_background_helpers(self):
         guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")

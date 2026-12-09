@@ -44,6 +44,35 @@ class VendoredMemoryTest(unittest.TestCase):
         self._env.start()
         self.addCleanup(self._env.stop)
 
+    def test_the_hook_reads_agys_conversation_id_that_hansa_took_out_of_its_environment(self) -> None:
+        import hansa
+        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        with mock.patch.dict(hansa.SESSION, {"ANTIGRAVITY_CONVERSATION_ID": "conv-kept"}):
+            self.assertEqual(agy_hook._extract_conv_id({}), "conv-kept")
+            self.assertEqual(agy_hook._extract_conv_id({"conversationId": "given"}), "given")
+        with mock.patch.dict(hansa.SESSION, {}, clear=True):
+            self.assertEqual(agy_hook._extract_conv_id({}), "default")
+
+    def test_the_memory_server_saves_under_agys_conversation_id_that_hansa_took_out_of_its_environment(self) -> None:
+        import hansa
+        from hansa.project_memory import mcp_server
+        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        seen = []
+
+        def save(project, **kw):
+            seen.append(kw["conversation_id"])
+            return {"ok": True}
+
+        args = {"cwd": str(self.desk_dir), "skip": True}
+        with mock.patch.object(mcp_server, "apply_checkpoint", save), \
+                mock.patch.object(mcp_server, "get_active_conversation", lambda _key: None):
+            with mock.patch.dict(hansa.SESSION, {"ANTIGRAVITY_CONVERSATION_ID": "conv-kept"}):
+                self.assertFalse(mcp_server._handle_tool_call("memory_save", args)["isError"])
+                mcp_server._handle_tool_call("memory_save", {**args, "conversation_id": "given"})
+            with mock.patch.dict(hansa.SESSION, {}, clear=True):
+                mcp_server._handle_tool_call("memory_save", args)
+        self.assertEqual(seen, ["conv-kept", "given", ""])
+
     def test_in_repo_memory_save_search_and_redact(self) -> None:
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
         self.assertEqual(proj.storage_mode, "in_repo")
