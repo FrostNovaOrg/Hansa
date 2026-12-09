@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -129,17 +130,18 @@ def _runtime_lock(name: str, data_root: Optional[Path] = None, timeout: Optional
     if readonly_mode():
         yield  # nothing is written in readonly mode, so there is nothing to serialize
         return
-    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", name or "default")[:96]
-    lock_path = _state_dir(data_root) / f".{safe}.lock"
-    fh = open(lock_path, "a", encoding="utf-8")
-    try:
-        _acquire_flock(fh.fileno(), timeout)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    finally:
-        fh.close()
+    lock_path = _state_dir(data_root) / f".{_safe_conv_id(name)}.lock"
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        with lock_path.open("a") as fh:
+            _acquire_flock(fh.fileno(), None if deadline is None else deadline - time.monotonic())
+            # A pruner may have unlinked this inode while we waited for its flock.
+            if os.fstat(fh.fileno()).st_nlink:
+                os.utime(fh.fileno(), None)
+                yield
+                return
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("project-memory runtime lock timed out during cleanup")
 
 
 def record_active_conversation(
@@ -241,15 +243,31 @@ def save_runtime_state(state: Dict[str, Any], data_root: Optional[Path] = None) 
 def prune_stale_runtime(max_age_days: int = 7, data_root: Optional[Path] = None) -> int:
     if readonly_mode():
         return 0
-    cutoff = time.time() - max_age_days * 86400
+    now = time.time()
+    cutoff = now - max_age_days * 86400
     removed = 0
-    for p in _state_dir(data_root).glob("*.json"):
+    runtime = _state_dir(data_root)
+    for p in runtime.glob("*.json"):
         try:
             if p.stat().st_mtime < cutoff:
                 p.unlink()
                 removed += 1
         except OSError:
             pass
+    lock_cutoff = now - 86400
+    for path in runtime.glob(".*.lock"):
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_mtime >= lock_cutoff:
+                continue
+            with path.open("rb") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = os.fstat(fh.fileno())
+                if locked.st_mtime < lock_cutoff and os.path.samestat(locked, path.lstat()):
+                    path.unlink()
+                    removed += 1
+        except OSError:
+            pass  # Held or already removed by another hook.
     return removed
 
 

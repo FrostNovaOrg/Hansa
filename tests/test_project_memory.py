@@ -495,7 +495,7 @@ class VendoredMemoryTest(unittest.TestCase):
 
         # The hook applies the configured cap (bytes, validated) end to end.
         cfg = json.loads((self.data_root / "config.json").read_text())
-        cfg.update({"max_session_start_bytes": 3000, "max_item_chars": 220})
+        cfg.update({"max_session_start_bytes": 3000, "max_index_bytes": 16384, "max_item_chars": 220})
         (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         apply_checkpoint(
             proj,
@@ -583,6 +583,197 @@ class VendoredMemoryTest(unittest.TestCase):
             for p in sorted(proj.memory_dir.rglob("*"))
             if p.is_file() and not p.name.startswith("search.sqlite") and p.name != ".lock"
         }
+
+    def test_save_enforces_final_index_limits_before_writing(self) -> None:
+        proj = resolve_project(str(self.desk_dir))
+        add = {"action": "add", "section": "decisions", "text": "保留"}
+        first = apply_checkpoint(proj, ops=[add])
+        size = first["stats"]["byte_size"]
+        before = self._memory_files(proj)
+        update = {**add, "action": "update", "id": "D-01", "text": "保留a"}
+        for cap, value, op in (("max_index_items", 1, {**add, "text": "another"}),
+                               ("max_index_bytes", size, update)):
+            with self.subTest(cap=cap):
+                res = apply_checkpoint(proj, ops=[op], episode_summary="rejected", config={cap: value})
+                self.assertIn(cap, res["error"])
+                self.assertIn(str(value), res["error"])
+                self.assertIn("merge or remove", res["error"].lower())
+                self.assertEqual(self._memory_files(proj), before)
+                self.assertFalse(search_memory(proj, "rejected")["episodes"])
+        # Check the final batch, including when an addition precedes a deletion.
+        res = apply_checkpoint(proj, ops=[{**add, "text": "取代"},
+                                         {"action": "delete", "section": "decisions", "id": "D-01"}],
+                               config={"max_index_items": 1, "max_index_bytes": size})
+        self.assertEqual(res["status"], "saved")
+        self.assertEqual(res["stats"]["byte_size"], size)
+        self.assertEqual(res["applied"][0]["id"], "D-02")
+
+    def test_mcp_save_bounds_episode_fields(self) -> None:
+        args = {"cwd": str(self.desk_dir), "episode_summary": "é" * 2048, "files": ["file"] * 256}
+        requests = [args, {**args, "episode_summary": args["episode_summary"] + "x"},
+                    {**args, "files": args["files"] + ["extra"]}]
+        ok, summary, files = self.run_mcp([self.tool_call(i, "memory_save", req)
+                                           for i, req in enumerate(requests, 1)])
+        self.assertFalse(ok["result"]["isError"])
+        for reply, field, limit in ((summary, "episode_summary", 4096), (files, "files", 256)):
+            self.assertTrue(reply["result"]["isError"])
+            self.assertIn(field, reply["result"]["content"][0]["text"])
+            self.assertIn(str(limit), reply["result"]["content"][0]["text"])
+        self.assertEqual(len(search_memory(resolve_project(str(self.desk_dir)), "*")["episodes"]), 1)
+
+    def test_mcp_drains_an_oversized_line_and_accepts_the_next_request(self) -> None:
+        ping = json.dumps({"jsonrpc": "2.0", "method": "ping", "id": 7})
+        at_limit = ping.ljust(1024 * 1024)
+        ok, refused, drained, after = self.run_mcp([at_limit, at_limit + " ", at_limit * 3, ping])
+        self.assertEqual(ok["id"], 7)
+        self.assertIn("1048576", refused["error"]["message"])
+        self.assertEqual(drained, refused)
+        self.assertEqual(after, ok)
+
+    def test_mcp_refuses_oversized_headers_in_content_length_frames(self) -> None:
+        ping = b'{"method":"ping","id":7}'
+        length = b"Content-Length: %d" % len(ping)
+        padding = b" " * 1048576
+        for headers, stop in ((length + padding, True), (length + b"\r\nX-Padding:" + padding, False)):
+            with self.subTest(first_header=stop):
+                proc = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "hansa/project_memory/mcp_server.py")],
+                    input=headers + b"\r\n\r\n" + ping + ping + b"\n", capture_output=True, check=True, timeout=30,
+                )
+                header, body = proc.stdout.split(b"\r\n\r\n", 1)
+                size = int(header.removeprefix(b"Content-Length: "))
+                self.assertIn("1048576", json.loads(body[:size])["error"]["message"])
+                if stop:
+                    self.assertEqual(body[size:], b"")
+                else:
+                    self.assertEqual(json.loads(body[size:])["id"], 7)
+
+    def test_session_start_and_save_give_the_same_index_recovery_advice(self) -> None:
+        proj, _ = self._legacy_index_only(retain=2)
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Newer."}])
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "gotchas", "text": "Last."}])
+        index = proj.memory_dir / "index.md"
+        index.write_bytes(b"\xff")
+        before = self._memory_files(proj)
+        message = self._session_start_text(self.desk_dir, {}, "conv")
+        self.assertNotIn("No saved memories", message)
+        result = self.run_mcp([self.tool_call(1, "memory_save", {"cwd": str(self.desk_dir),
+                                                                "episode_summary": "refused"})])[0]["result"]
+        self.assertTrue(result["isError"])
+        advice = json.loads(result["content"][0]["text"])["error"]
+        self.assertIn(advice, message)
+        latest = max((proj.memory_dir / "snapshots").glob("index-*.md"))
+        self.assertIn(latest.name, advice)
+        for word in ("could not read", "index.md", "copy", "snapshots/"):
+            self.assertIn(word, advice.lower())
+        self.assertEqual(self._memory_files(proj), before)
+        index.write_bytes(latest.read_bytes())
+        self.assertIn("Newer.", self._session_start_text(self.desk_dir, {}, "conv"))
+
+    def test_episode_retention_removes_months_from_both_search_tables(self) -> None:
+        import datetime as dt
+        import sqlite3
+        from contextlib import closing
+        from hansa.project_memory import rebuild_search_index, store
+
+        proj = resolve_project(str(self.desk_dir))
+        episodes = proj.memory_dir / "episodes"
+        episodes.mkdir()
+        today = dt.date.today()
+        for age in (11, 12):
+            year, month = divmod(today.year * 12 + today.month - 1 - age, 12)
+            stamp = f"{year:04d}-{month + 1:02d}"
+            path = episodes / f"{stamp}.jsonl"
+            path.write_text(json.dumps({"id": str(age), "ts": stamp, "episode_summary": f"age {age}"}))
+        # Build last month's complete index, then cross the retention boundary.
+        with mock.patch.object(store.dt, "date") as date:
+            date.today.return_value = today.replace(day=1) - dt.timedelta(days=1)
+            self.assertEqual(rebuild_search_index(proj), 2)
+        with closing(sqlite3.connect(proj.memory_dir / "search.sqlite")) as holder:
+            holder.execute("BEGIN IMMEDIATE")
+            with mock.patch.object(store, "_DB_TIMEOUT_SEC", 0):
+                delayed = apply_checkpoint(proj, episode_summary="while search is busy")
+            self.assertEqual(delayed["status"], "saved")
+            self.assertTrue(path.exists())
+            holder.rollback()
+        saved = apply_checkpoint(proj, episode_summary="current")
+        self.assertFalse(path.exists())
+        expected = {"11", delayed["episode_id"], saved["episode_id"]}
+        with closing(sqlite3.connect(proj.memory_dir / "search.sqlite")) as conn:
+            for table, col in (("episodes", "id"), ("episodes_fts", "episode_id")):
+                self.assertEqual({r[0] for r in conn.execute(f"SELECT {col} FROM {table}")}, expected)
+        for mode in ("full", "readonly"):
+            with mock.patch.dict(os.environ, {"PROJECT_MEMORY_MODE": mode}):
+                self.assertEqual({r["id"] for r in search_memory(proj, "*")["episodes"]}, expected)
+
+    def test_corrupt_database_retention_includes_sidecars(self) -> None:
+        proj = resolve_project(str(self.desk_dir))
+        db = proj.memory_dir / "search.sqlite"
+        for i in range(3):
+            db.write_bytes(b"damaged")
+            self.assertEqual(apply_checkpoint(proj, episode_summary=f"episode {i}")["status"], "saved")
+            newest = max(proj.memory_dir.glob("search.sqlite.corrupt-*Z"))
+            Path(str(newest) + "-wal").write_bytes(b"sidecar")
+            if i == 0:
+                oldest = newest
+        self.assertEqual(len(list(proj.memory_dir.glob("search.sqlite.corrupt-*Z"))), 2)
+        self.assertFalse(oldest.exists())
+        self.assertFalse(Path(str(oldest) + "-wal").exists())
+        self.assertTrue(Path(str(newest) + "-wal").exists())
+
+    def test_hook_and_mcp_rotate_logs_independently(self) -> None:
+        from hansa.project_memory import mcp_server
+
+        logs = self.data_root / "logs"
+        logs.mkdir()
+        for name, log in (("mcp.log", mcp_server._log),
+                          ("hook.log", lambda msg: agy_hook._log_error("stop", RuntimeError(msg)))):
+            with self.subTest(log=name):
+                path = logs / name
+                previous = logs / (name + ".1")
+                previous.write_text("older backup")
+                path.write_bytes(b"x" * 1048576)
+                log("new entry")
+                self.assertIn("new entry", path.read_text())
+                self.assertLess(path.stat().st_size, 1048576)
+                self.assertEqual(previous.read_bytes(), b"x" * 1048576)
+
+    def test_session_start_prunes_only_old_idle_runtime_locks(self) -> None:
+        import time
+        from hansa.project_memory import trigger
+
+        runtime = trigger._state_dir(self.data_root)
+        idle, recent, held = [runtime / f".{name}.lock" for name in ("idle", "recent", "held")]
+        idle.touch()
+        recent.touch()
+        with trigger._runtime_lock("held", self.data_root):
+            old = time.time() - 2 * 86400
+            for path in (idle, held):
+                os.utime(path, (old, old))
+            agy_hook.handle_session_start({"cwd": str(self.desk_dir)})
+            self.assertFalse(idle.exists())
+            self.assertTrue(recent.exists())
+            self.assertTrue(held.exists())
+
+    def test_runtime_lock_retries_when_pruned_after_open(self) -> None:
+        from hansa.project_memory import trigger
+
+        path = trigger._state_dir(self.data_root) / ".waiting.lock"
+        path.touch()
+        os.utime(path, (1, 1))
+        acquire = trigger._acquire_flock
+        opened = []
+
+        def prune_before_acquire(fd, timeout):
+            opened.append(os.fstat(fd))
+            if len(opened) == 1:
+                trigger.prune_stale_runtime(data_root=self.data_root)
+            acquire(fd, timeout)
+
+        with mock.patch.object(trigger, "_acquire_flock", prune_before_acquire):
+            with trigger._runtime_lock("waiting", self.data_root):
+                self.assertEqual(len(opened), 2)
+                self.assertTrue(os.path.samestat(path.stat(), opened[-1]))
 
     def test_persistent_enospc_on_episode_write_leaves_index_untouched(self) -> None:
         """Disk full from the episode write onward (rollback writes fail too): index.md, meta.json and
@@ -1304,6 +1495,7 @@ class VendoredMemoryTest(unittest.TestCase):
         (wt / ".agents" / "memory").mkdir(parents=True)
         cfg = json.loads((self.data_root / "config.json").read_text())
         cfg["max_session_start_bytes"] = 2048
+        cfg["max_index_items"] = 80
         (self.data_root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         apply_checkpoint(resolve_project(str(wt)), ops=[
             {"action": "add", "section": "decisions", "text": f"Worktree decision number {i} with detail."}

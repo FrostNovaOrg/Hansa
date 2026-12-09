@@ -244,6 +244,28 @@ Owned by the principal (`0600`) under `<desk>/.hansa/antigravity-coordinator.jso
 }
 ```
 
+### Project memory
+
+`memory_save` checks the completed batch of edits before writing it. The default limits for
+`index.md` are 60 items (`max_index_items`) and 6,144 UTF-8 bytes (`max_index_bytes`),
+including headings. Set either value in `$PROJECT_MEMORY_HOME/config.json` (the default home
+is `~/.agent-memory`). If an edit exceeds a limit, merge or remove items in the batch and retry.
+An `episode_summary` can contain up to 4,096 UTF-8 bytes and `files` can list up to 256 paths.
+The memory MCP server accepts request lines up to 1 MiB, excluding the line ending.
+Content-Length frames retain their 8 MiB body limit.
+
+| Stored data | Retention |
+|---|---|
+| Monthly `episodes/YYYY-MM.jsonl` and `search.sqlite` | Each episode save or search-index rebuild expires months older than the current local calendar month and its 11 predecessors. SQLite reclaims the space from expired records. If the database is busy, the next episode save retries cleanup. |
+| `search.sqlite.corrupt-*` | Keep the two newest set-aside databases and their matching journal files. |
+| `logs/mcp.log` and `logs/hook.log` | Each rotates before an append would exceed 1 MiB. Its previous log is kept as `.log.1`. |
+| Runtime `.<conversation>.lock` | A writable session start removes locks last acquired more than 24 hours ago when it can acquire them immediately. |
+| Index snapshots and runtime `*.json` | Keep the latest 10 snapshots by default (`snapshot_retain`). A writable session start removes runtime JSON files older than seven days. |
+
+If session start or a save reports that `index.md` could not be read, copy the newest
+`snapshots/index-*.md` over `index.md` in the memory directory named in the message.
+Snapshot names sort by UTC timestamp. If there is no snapshot, restore the index from backup.
+
 ### Key Safeguards
 - **Host-enforced context budgeting**: `agy acp` ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE`, so Hansa strips it and enforces `idle_compact_tokens` (60s idle), `working_compact_tokens` (immediate between-turn flush + `/compact`), and `hard_rotate_tokens` (fallback `/clear` session rotation only if `/compact` fails or fails to shrink below the threshold; set `0` to disable).
 - **Model-wait stall watchdog**: tracks silent gaps only while waiting for the model (pausing during tool execution and active `hansa_helper` runs), tails `transcript.jsonl` read-only for hidden `ERROR_MESSAGE` retries, and retries at most once strictly when `0` tool calls have started in the turn.

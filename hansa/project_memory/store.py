@@ -15,7 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .project import ProjectContext, load_config, readonly_mode
+from .project import DEFAULT_CONFIG, ProjectContext, get_data_root, load_config, readonly_mode
+
+MAX_EPISODE_SUMMARY_BYTES = 4096
+MAX_EPISODE_FILES = 256
+EPISODE_RETAIN_MONTHS = 12
+MAX_LOG_BYTES = 1024 * 1024
 
 SECTION_ORDER: Tuple[str, ...] = ("decisions", "gotchas", "preferences", "active_work")
 
@@ -125,6 +130,22 @@ def _project_lock(memory_dir: Path) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def append_log(name: str, message: str) -> None:
+    if _readonly_mode():
+        return
+    try:
+        path = get_data_root() / "logs" / name
+        entry, _ = truncate_utf8(f"[{_now_iso()}] {message}", MAX_LOG_BYTES - 1)
+        data = entry.encode("utf-8") + b"\n"
+        with _project_lock(path.parent):
+            if path.exists() and path.stat().st_size + len(data) > MAX_LOG_BYTES:
+                path.replace(path.with_name(name + ".1"))
+            with path.open("ab") as log:
+                log.write(data)
+    except (OSError, UnicodeError):
+        pass  # Logging is best effort.
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -305,24 +326,47 @@ def _meta_text(project: ProjectContext, meta: Dict[str, Any]) -> str:
 
 
 
-def read_index(project: ProjectContext) -> str:
+class IndexReadError(OSError):
+    """The live index needs recovery before another checkpoint can be saved."""
+
+
+def _read_index_if_present(project: ProjectContext) -> Optional[str]:
     index_path = project.memory_dir / "index.md"
-    if not index_path.is_file():
-        return ""
     try:
         return index_path.read_text(encoding="utf-8")
-    except Exception:
-        return ""
+    except (OSError, UnicodeError) as exc:
+        if isinstance(exc, FileNotFoundError) and not index_path.is_symlink():
+            return None
+        snapshots = project.memory_dir / "snapshots"
+        try:
+            latest = max((p.name for p in snapshots.glob("index-*.md") if p.is_file()), default=None)
+        except OSError:
+            latest = None
+        if latest:
+            restore = f"Copy snapshots/{latest} over index.md in {project.memory_dir}."
+        else:
+            restore = (f"Copy the newest snapshots/index-*.md over index.md in {project.memory_dir}, "
+                       "or restore index.md from backup if there is no snapshot.")
+        advice = f"Could not read index.md. {restore}"
+        raise IndexReadError(getattr(exc, "errno", None), advice) from exc
 
 
-def index_stats(project: ProjectContext, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def read_index(project: ProjectContext) -> str:
+    return _read_index_if_present(project) or ""
+
+
+def index_stats(project: ProjectContext, config: Optional[Dict[str, Any]] = None,
+                *, index_text: Optional[str] = None) -> Dict[str, Any]:
     cfg = config if config is not None else load_config()
-    text = read_index(project)
+    try:
+        text = read_index(project) if index_text is None else index_text
+    except IndexReadError as exc:
+        return {"error": exc.strerror}
     sections = _parse_index(text) if text else {k: [] for k in SECTION_ORDER}
     item_count = sum(len(v) for v in sections.values())
     byte_size = len(text.encode("utf-8"))
-    max_items = int(cfg.get("max_index_items", 60))
-    max_bytes = int(cfg.get("max_index_bytes", 6144))
+    max_items = int(cfg.get("max_index_items", DEFAULT_CONFIG["max_index_items"]))
+    max_bytes = int(cfg.get("max_index_bytes", DEFAULT_CONFIG["max_index_bytes"]))
     warn_ratio = float(cfg.get("compact_warn_ratio", 0.85))
     over_cap = item_count > max_items or byte_size > max_bytes
     approaching_cap = (
@@ -363,6 +407,15 @@ _DB_TIMEOUT_SEC = 5.0
 def _open_db(project: ProjectContext) -> sqlite3.Connection:
     db_path = project.memory_dir / "search.sqlite"
     conn = sqlite3.connect(str(db_path), timeout=_DB_TIMEOUT_SEC)
+    try:
+        _init_db(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _init_db(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL")
     # Bookkeeping for catch-up: the JSONL signature the index was last fully synced to.
     conn.execute("CREATE TABLE IF NOT EXISTS index_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -390,7 +443,6 @@ def _open_db(project: ProjectContext) -> sqlite3.Connection:
         )
         """
     )
-    return conn
 
 
 _SQLITE_CORRUPT_CODES = (11, 26)  # SQLITE_CORRUPT, SQLITE_NOTADB
@@ -424,23 +476,47 @@ def _quarantine_db(project: ProjectContext) -> Optional[Path]:
     return target
 
 
-def _iter_episode_records(project: ProjectContext, *, newest_first: bool = False) -> Iterator[Dict[str, Any]]:
-    """Yield episode records from the JSONL source of truth, skipping malformed lines."""
-    ep_dir = project.memory_dir / "episodes"
-    if not ep_dir.is_dir():
+def _prune_quarantined_dbs(project: ProjectContext) -> None:
+    # The UTC timestamp in each basename records when it was set aside. Its WAL,
+    # SHM and rollback journal belong to the same copy.
+    copies: Dict[str, List[Path]] = {}
+    for path in project.memory_dir.glob("search.sqlite.corrupt-*"):
+        base = re.sub(r"-(wal|shm|journal)$", "", path.name)
+        copies.setdefault(base, []).append(path)
+    for base in sorted(copies)[:-2]:
+        for path in copies[base]:
+            _unlink_quiet(path)
+
+
+def _expire_episode_months(conn: sqlite3.Connection, project: ProjectContext) -> None:
+    today = dt.date.today()
+    first = today.year * 12 + today.month - EPISODE_RETAIN_MONTHS
+    year, month = divmod(first, 12)
+    oldest = f"{year:04d}-{month + 1:02d}"
+    files = {p for p in (project.memory_dir / "episodes").glob("*.jsonl") if p.is_file()}
+    expired = {p for p in files if re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", p.stem) and p.stem < oldest}
+    if not expired:
         return
-    files = sorted(ep_dir.glob("*.jsonl"), reverse=newest_first)
-    for path in files:
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            continue
-        # Split on LF only: str.splitlines() also splits on U+2028/U+2029 (and \x1c-\x1e, \x85),
-        # which json.dumps(ensure_ascii=False) leaves raw inside a record's strings.
-        lines = raw.split(b"\n")
-        if newest_first:
-            lines.reverse()
-        for bline in lines:
+    # Use membership in the retained files, including legacy records whose UTC ts
+    # falls outside their local month. A read failure aborts before removing data.
+    conn.execute("CREATE TEMP TABLE retained_ids (id TEXT PRIMARY KEY)")
+    ids = ((rec["id"],) for path in files - expired for rec in _read_episode_file(path))
+    conn.executemany("INSERT OR IGNORE INTO retained_ids VALUES (?)", ids)
+    conn.execute("DELETE FROM episodes WHERE id NOT IN (SELECT id FROM retained_ids)")
+    conn.execute("DELETE FROM episodes_fts WHERE episode_id NOT IN (SELECT id FROM retained_ids)")
+    # Commit before unlinking so that an interruption leaves a complete JSONL
+    # log or an index that search knows to supplement from the remaining files.
+    conn.execute("DELETE FROM index_state WHERE key = 'jsonl_sig'")
+    conn.commit()
+    conn.execute("VACUUM")
+    for path in expired:
+        path.unlink()
+
+
+def _read_episode_file(path: Path, newest_first: bool = False) -> Iterator[Dict[str, Any]]:
+    # Split on LF only. Unicode line separators can occur inside a JSON string.
+    with path.open("rb") as fh:
+        for bline in reversed(fh.readlines()) if newest_first else fh:
             line = bline.decode("utf-8", errors="replace").strip(" \t\r")
             if not line:
                 continue
@@ -450,6 +526,16 @@ def _iter_episode_records(project: ProjectContext, *, newest_first: bool = False
                 continue
             if isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"]:
                 yield rec
+
+
+def _iter_episode_records(project: ProjectContext, *, newest_first: bool = False) -> Iterator[Dict[str, Any]]:
+    """Yield episode records from the JSONL source of truth, skipping malformed lines."""
+    ep_dir = project.memory_dir / "episodes"
+    for path in sorted(ep_dir.glob("*.jsonl"), reverse=newest_first):
+        try:
+            yield from _read_episode_file(path, newest_first)
+        except OSError:
+            continue
 
 
 def _episode_index_fields(rec: Dict[str, Any]) -> Tuple[str, str, str, str, str, str, str]:
@@ -533,8 +619,10 @@ def rebuild_search_index(project: ProjectContext) -> int:
     if _readonly_mode():
         return 0
     _quarantine_db(project)
+    _prune_quarantined_dbs(project)
     conn = _open_db(project)
     try:
+        _expire_episode_months(conn, project)
         count = _sync_missing_episodes(conn, project)
         _store_signature(conn, _jsonl_signature(project))
         conn.commit()
@@ -554,8 +642,10 @@ def _index_saved_episode(
     When the index was not in step with the JSONL log before this save (a previous save hit a
     locked database, a crash, an index from an older version), every missing episode is synced."""
     try:
+        _prune_quarantined_dbs(project)
         conn = _open_db(project)
         try:
+            _expire_episode_months(conn, project)
             caught_up = 0
             if _stored_signature(conn) != sig_before:
                 caught_up = _sync_missing_episodes(conn, project)  # includes `record`
@@ -580,6 +670,14 @@ def _index_saved_episode(
             )
     except OSError as exc:
         warnings.append(f"Search index update skipped ({exc}); episode kept in JSONL and indexed on the next save.")
+
+
+def _episode_limit_error(summary: str, files: List[str]) -> Optional[str]:
+    if len(summary.encode("utf-8")) > MAX_EPISODE_SUMMARY_BYTES:
+        return f"episode_summary exceeds {MAX_EPISODE_SUMMARY_BYTES} UTF-8 bytes."
+    if len(files) > MAX_EPISODE_FILES:
+        return f"files exceeds {MAX_EPISODE_FILES} entries."
+    return None
 
 
 def _new_episode_record(
@@ -653,6 +751,9 @@ def _append_episode(
     Returns "" without writing in readonly mode."""
     if _readonly_mode():
         return ""
+    error = _episode_limit_error(episode_summary, files)
+    if error:
+        raise ValueError(error)
     record = _new_episode_record(
         project,
         conversation_id=conversation_id,
@@ -660,9 +761,10 @@ def _append_episode(
         files=files,
         ops_applied=ops_applied,
     )
-    sig_before = _jsonl_signature(project)
-    _write_episode_jsonl(project, record)
-    _index_saved_episode(project, record, sig_before, warnings if warnings is not None else [])
+    with _project_lock(project.memory_dir):
+        sig_before = _jsonl_signature(project)
+        _write_episode_jsonl(project, record)
+        _index_saved_episode(project, record, sig_before, warnings if warnings is not None else [])
     return str(record["id"])
 
 
@@ -694,8 +796,14 @@ def apply_checkpoint(
     raw_ops = ops or []
     clean_files = files or []
 
+    error = _episode_limit_error(episode_summary, clean_files)
+    if error:
+        return {"status": "refused", "error": error}
+
     if skip and not raw_ops:
         stats = index_stats(project, cfg)
+        if "error" in stats:
+            return {"status": "refused", "error": stats["error"]}
         return {
             "status": "skipped",
             "project": project.name,
@@ -710,16 +818,9 @@ def apply_checkpoint(
 
     with _project_lock(project.memory_dir):
         meta = _load_meta(project)
-        # Read index.md directly: only a missing file means "no index yet". Any other read error
-        # (EIO, EACCES, undecodable bytes) propagates and aborts the save here, before anything
-        # is staged, so an existing index is never taken as empty and overwritten.
         index_path = project.memory_dir / "index.md"
-        try:
-            existing_text = index_path.read_text(encoding="utf-8")
-            index_had_file = True
-        except FileNotFoundError:
-            existing_text = ""
-            index_had_file = False
+        existing_text = _read_index_if_present(project)
+        index_had_file = existing_text is not None
         sections = _parse_index(existing_text) if existing_text else {k: [] for k in SECTION_ORDER}
         seq = _sync_next_seq(meta, sections)
 
@@ -805,14 +906,19 @@ def apply_checkpoint(
 
         meta_path = project.memory_dir / "meta.json"
         write_index = mutated_index or not index_had_file
-        rendered = ""
+        rendered = _render_index(project, sections) if write_index else existing_text or ""
+        stats = index_stats(project, cfg, index_text=rendered)
         if write_index:
-            # Validate before anything touches disk.
-            rendered = _render_index(project, sections)
-            expected = sum(len(sections[k]) for k in SECTION_ORDER)
-            reparsed = _parse_index(rendered)
-            if sum(len(v) for v in reparsed.values()) != expected:
+            if stats["item_count"] != sum(len(items) for items in sections.values()):
                 raise ValueError("rendered index.md failed validation; nothing was written")
+            if stats["over_cap"]:
+                exceeded = []
+                if stats["item_count"] > stats["max_items"]:
+                    exceeded.append(f"max_index_items ({stats['max_items']} items)")
+                if stats["byte_size"] > stats["max_bytes"]:
+                    exceeded.append(f"max_index_bytes ({stats['max_bytes']} UTF-8 bytes)")
+                error = f"index.md exceeds {' and '.join(exceeded)}. Merge or remove items first."
+                return {"status": "refused", "error": error}
 
         record: Optional[Dict[str, Any]] = None
         if applied or episode_summary.strip():
@@ -918,7 +1024,6 @@ def apply_checkpoint(
             episode_id = str(record["id"])
             _index_saved_episode(project, record, sig_before, warnings)
 
-    stats = index_stats(project, cfg)
     if stats.get("capacity_warning"):
         warnings.append(str(stats["capacity_warning"]))
     return {
@@ -955,7 +1060,14 @@ def search_memory(
         limit = 5
     q = str(query or "").strip()
 
-    index_text = read_index(project)
+    warnings: List[str] = []
+    try:
+        index_text = read_index(project)
+        stats = index_stats(project, index_text=index_text)
+    except IndexReadError as exc:
+        index_text = ""
+        stats = {"error": exc.strerror}
+        warnings.append(exc.strerror)
     sections = _parse_index(index_text) if index_text else {k: [] for k in SECTION_ORDER}
 
     index_matches: List[Dict[str, str]] = []
@@ -971,7 +1083,6 @@ def search_memory(
                 )
 
     episodes: List[Dict[str, Any]] = []
-    warnings: List[str] = []
     if _readonly_mode():
         # Readonly (helper) sessions never open SQLite: even a mode=ro open of a WAL database creates
         # -wal/-shm files, and immutable=1 ignores committed episodes still in the live WAL. The
@@ -1000,7 +1111,7 @@ def search_memory(
         "query": q,
         "index_matches": index_matches[:limit],
         "episodes": episodes[:limit],
-        "stats": index_stats(project),
+        "stats": stats,
     }
     if warnings:
         result["warnings"] = warnings
