@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shlex
@@ -193,7 +194,8 @@ def load_policy_checked(desk: Desk) -> tuple[dict[str, Any], list[str]]:
 
 
 def _is_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+    """A finite JSON number: not a boolean, and not NaN or infinity (1e400 is read as infinity)."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def _is_int(val: Any) -> bool:
@@ -341,10 +343,10 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
     else:
         for wfield in ("stall_warn_sec", "stall_abort_sec", "helper_stall_abort_sec"):
             val = wd.get(wfield)
-            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0):
+            if val is not None and not (_is_number(val) and val >= 0):
                 problems.append(f"watchdog.{wfield} must be a non-negative number")
         rep = wd.get("stall_repeat_sec")
-        if rep is not None and (isinstance(rep, bool) or not isinstance(rep, (int, float)) or rep <= 0):
+        if rep is not None and not (_is_number(rep) and rep > 0):
             problems.append("watchdog.stall_repeat_sec must be a positive number")
         ret = wd.get("stall_max_retries")
         if ret is not None and (isinstance(ret, bool) or not isinstance(ret, int) or ret < 0 or ret > 5):
@@ -361,7 +363,7 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
                 problems.append(f"keepalive.{bfield} must be a boolean (true or false)")
         for pfield in ("ttl_sec", "interval_sec", "max_idle_minutes"):
             val = ka.get(pfield)
-            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0):
+            if val is not None and not (_is_number(val) and val > 0):
                 problems.append(f"keepalive.{pfield} must be a positive number")
         ttl = ka.get("ttl_sec")
         itv = ka.get("interval_sec")

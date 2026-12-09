@@ -370,10 +370,8 @@ class CoordAntigravityTest(DeskCase):
                     self.assertEqual(env["HOME"], str(host_home))
                     self.assertEqual(env["PROJECT_MEMORY_HOME"], str((host_home / ".agent-memory").resolve()))
 
-    def test_doctor_fails_on_corrupt_policy_json_and_handles_null_thresholds(self) -> None:
-        """P2-7: Corrupt policy JSON must fail doctor; null context thresholds must not raise TypeError."""
-        from hansa import acp_host, doctor
-
+    def _antigravity_coordinator_for_doctor(self) -> None:
+        """Give the desk an Antigravity coordinator, so hansa doctor checks its policy file."""
         ag_bin = self.tmp / "fake-agy-p27"
         ag_bin.write_text("#!/bin/sh\necho 1.5.24\n", encoding="utf-8")
         ag_bin.chmod(0o755)
@@ -389,6 +387,12 @@ class CoordAntigravityTest(DeskCase):
         }
         s["coordinator"] = {"provider": "ag", "model": "gemini-4-neon", "effort": "high"}
         self.assertEqual(self.desk.save_settings(s), [])
+
+    def test_doctor_fails_on_corrupt_policy_json_and_handles_null_thresholds(self) -> None:
+        """P2-7: Corrupt policy JSON must fail doctor; null context thresholds must not raise TypeError."""
+        from hansa import acp_host, doctor
+
+        self._antigravity_coordinator_for_doctor()
 
         # Corrupt JSON must fail doctor
         coord_antigravity.policy_path(self.desk).write_text("{bad json", encoding="utf-8")
@@ -408,6 +412,48 @@ class CoordAntigravityTest(DeskCase):
         by_name2 = {r["name"]: r for r in res_null["rows"]}
         self.assertEqual(by_name2["Antigravity policy"]["state"], "ok")
         self.assertIn("上下文阈值=", by_name2["Antigravity policy"]["found"])
+
+    def test_doctor_reads_the_policy_as_the_host_does_and_refuses_infinite_numbers(self) -> None:
+        from hansa import acp_host, doctor
+        from hansa.acp_host import runtime
+
+        self._antigravity_coordinator_for_doctor()
+        target = coord_antigravity.policy_path(self.desk)
+        cases = (
+            ('{"auto_approve": {"ledger_ttl_sec": 1e400}}', "auto_approve.ledger_ttl_sec"),
+            ('{"auto_approve": {"max_usd_per_day": Infinity}}', "not valid JSON"),
+            ('{"memory": {"min_pre_compact_score": -Infinity}}', "not valid JSON"),
+        )
+        for text, words in cases:
+            with self.subTest(text=text):
+                target.write_text(text, encoding="utf-8")
+                with self.assertRaises(SystemExit) as caught:
+                    runtime.checked_coordinator_policy(self.desk)
+                host_lines = [ln.strip()[2:] for ln in str(caught.exception.code).splitlines()
+                              if ln.strip().startswith("- ")]
+                with mock.patch.object(acp_host, "acp_available", return_value=True):
+                    res = doctor.check("en", desk=self.desk)
+                row = {r["name"]: r for r in res["rows"]}["Antigravity policy"]
+                self.assertEqual(row["state"], "fails")
+                self.assertFalse(res["ok"])
+                self.assertIn(words, row["found"])
+                self.assertEqual(row["found"], "; ".join(host_lines))  # the host's own words
+
+    def test_validate_policy_requires_finite_numbers(self) -> None:
+        validate = coord_antigravity.validate_policy
+        fields = (("auto_approve", "max_usd_per_day"), ("auto_approve", "ledger_ttl_sec"),
+                  ("helpers", "max_wall_sec"), ("memory", "min_pre_compact_score"),
+                  ("watchdog", "stall_warn_sec"), ("watchdog", "stall_repeat_sec"),
+                  ("watchdog", "stall_abort_sec"), ("watchdog", "helper_stall_abort_sec"),
+                  ("keepalive", "max_idle_minutes"), ("keepalive", "interval_sec"),
+                  ("auto_approve", "cache_ttl_sec"), ("context", "warn_tokens"))
+        for section, field in fields:
+            for value in (float("inf"), float("nan"), json.loads("1e400")):
+                with self.subTest(field=field, value=value):
+                    problems = validate({section: {field: value}})
+                    self.assertTrue(any(p.startswith(f"{section}.{field} ") for p in problems), problems)
+        self.assertTrue(any(p.startswith("keepalive.ttl_sec ")
+                            for p in validate({"keepalive": {"ttl_sec": float("inf"), "interval_sec": 240}})))
 
     def test_sandbox_desk_fence_reallows_git_dir_under_tmp_hansa_prefix(self) -> None:
         """P2-9: A desk/repo under /tmp/hansa-* must re-allow its git common dir in allowRead."""
@@ -572,6 +618,7 @@ class CoordAntigravityTest(DeskCase):
             ('{"auto_approve": {"enabled": "false"}}', "auto_approve.enabled"),
             ('{"auto_approve": {"cache_ttl_sec": 900', "not valid JSON"),
             ('{"auto_approve": {"max_usd_per_day": NaN}}', "not valid JSON"),
+            ('{"auto_approve": {"ledger_ttl_sec": 1e400}}', "auto_approve.ledger_ttl_sec"),  # read as infinity
             ('["auto_approve"]', "JSON object"),
         )
         for text, words in cases:
