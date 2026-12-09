@@ -101,6 +101,12 @@ class ApprovalTuiTest(DeskCase):
             (["curl", "--password", "s3cret-value"], RedactionReport(replaced=1, hidden_chars=len("s3cret-value"))),
             ("export GITHUB_TOKEN=ghp_" + "a" * 36 + " && make", RedactionReport(replaced=1, hidden_chars=40)),
             ("<redacted> stays as written", RedactionReport()),
+            # a placeholder-shaped string in the source that a substitution swallows counts as hidden text
+            ("PASSWORD=<redacted>" + "x" * 12, RedactionReport(replaced=1, hidden_chars=len("<redacted>") + 12)),
+            ("note <redacted:aws_key> then token=" + "y" * 20,
+             RedactionReport(replaced=1, hidden_chars=20)),
+            # a later pass that swallows an earlier pass's placeholder hides nothing more
+            ("run --password=hunter2-long now", RedactionReport(replaced=1, hidden_chars=len("hunter2-long"))),
             ('{"a":1}', RedactionReport(reserialised=1)),
             ('{"a": 1}', RedactionReport()),
             ({"deep": deep}, RedactionReport(nesting_cut=1)),
