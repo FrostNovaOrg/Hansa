@@ -896,6 +896,7 @@ for line in sys.stdin:
                 cmd = hooks["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
                 self.assertNotIn("HANSA_HOOK_RPC_SOCKET=", cmd)
                 self.assertNotIn("HANSA_COORDINATOR_PID", one_off.env)
+                self.assertEqual(one_off.env.get("HANSA_AGY_SESSION"), "1")  # still marked as a session
                 # Live coordinator status file was NOT overwritten
                 self.assertEqual(json.loads(live_status.read_text(encoding="utf-8"))["pid"], 99999999)
                 res = await one_off.send_prompt("ping", origin="principal")

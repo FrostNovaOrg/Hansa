@@ -21,11 +21,12 @@ from tests.kit import setUpModule  # noqa: E402,F401
 
 class CoordAntigravityTest(DeskCase):
 
-    def test_antigravity_session_prefix_is_stripped(self) -> None:
-        # agy's three session variables, by name: not every ANTIGRAVITY_*
+    def test_agys_three_names_and_hansas_marks_are_session_variables_and_no_other_antigravity_name(self) -> None:
+        # agy's three session variables and hansa's own two marks, by name: not every ANTIGRAVITY_*
         for k in ("ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CONVERSATION_ID",
-                  "HANSA_COORDINATOR_PID"):
+                  "HANSA_COORDINATOR_PID", "HANSA_AGY_SESSION"):
             self.assertTrue(hansa.session_var(k), k)
+        self.assertEqual(hansa.AGY_SESSION_MARK, "HANSA_AGY_SESSION")
         for k in ("ANTIGRAVITY_EDITOR_HINT", "ANTIGRAVITY_", "ANTIGRAVITY_CSRF_TOKEN_OLD"):
             self.assertFalse(hansa.session_var(k), k)
         cleaned = hansa.without_session({
@@ -34,6 +35,7 @@ class CoordAntigravityTest(DeskCase):
             "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
             "ANTIGRAVITY_CONVERSATION_ID": "conv",
             "ANTIGRAVITY_EDITOR_HINT": "1",
+            "HANSA_AGY_SESSION": "1",
             "CLAUDE_CODE_SESSION_ID": "abc",
         })
         self.assertEqual(cleaned, {"PATH": "/usr/bin", "ANTIGRAVITY_EDITOR_HINT": "1"})
@@ -41,12 +43,72 @@ class CoordAntigravityTest(DeskCase):
     def test_antigravity_wording_follows_the_same_names(self) -> None:
         from hansa import run
         for names in (["ANTIGRAVITY_CSRF_TOKEN"], ["ANTIGRAVITY_CONVERSATION_ID", "HANSA_COORDINATOR_PID"],
-                      ["HANSA_COORDINATOR_PID"]):
+                      ["HANSA_COORDINATOR_PID"], ["HANSA_AGY_SESSION"]):
             self.assertTrue(hansa.antigravity_session(names), names)
             self.assertIn("inside an Antigravity session", run.serve_session_text(names))
         for names in ([], ["CLAUDECODE"], ["ANTIGRAVITY_CSRF_TOKEN", "CLAUDE_PID"], ["ANTIGRAVITY_EDITOR_HINT"]):
             self.assertFalse(hansa.antigravity_session(names), names)
         self.assertIn("inside a Claude Code session", run.serve_session_text(["ANTIGRAVITY_CSRF_TOKEN", "CLAUDE_PID"]))
+
+    def _plain_terminal_env(self) -> dict:
+        return {k: v for k, v in os.environ.items() if k not in ("HANSA_ROLE", "HANSA_TASK") and not hansa.session_var(k)}
+
+    def test_hansa_web_in_an_antigravity_session_prints_no_address_and_says_antigravity(self) -> None:
+        import subprocess
+        keys = (self.desk.web_token(),)
+        for given in ({"HANSA_AGY_SESSION": "1"}, {"ANTIGRAVITY_CSRF_TOKEN": "t"}, {"HANSA_COORDINATOR_PID": "1"},
+                      {"HANSA_AGY_SESSION": "1", "CLAUDECODE": "1"}):
+            with self.subTest(given=sorted(given)):
+                r = subprocess.run([str(REPO_ROOT / "bin" / "hansa"), "--desk", str(self.desk.root), "web"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   env={**self._plain_terminal_env(), **given}, timeout=60)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(r.stdout, "")
+                self.assertNotIn("#t=", r.stderr)
+                for key in keys:
+                    self.assertNotIn(key, r.stderr)
+                who = "a Claude Code session" if "CLAUDECODE" in given else "an Antigravity session"
+                self.assertIn(f"inside {who}", r.stderr)
+
+    def _follower_off_host(self):
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+        return AntigravityCoordinatorHost(self.desk, enable_notify_follower=False, enable_keepalive=False,
+                                          write_status_file=False)
+
+    def test_every_agy_the_coordinator_starts_carries_hansas_mark_without_a_follower(self) -> None:
+        """hansa coordinator -p starts with no follower, so with no HANSA_COORDINATOR_PID: the coordinator's agy,
+        the environment rebuilt after a reconnect, a helper's agy and the reviewing model's agy still carry hansa's
+        own mark of the session, whatever agy sets itself."""
+        from hansa.acp_host.helper_broker import HelperBroker
+        from hansa.auto_approve.backends import AgyACPClassifierBackend
+
+        def in_session(env):
+            return sorted(k for k in env if hansa.session_var(k))
+
+        built = coord_antigravity.coordinator_antigravity_env(self.desk, {}, base_env={"HOME": str(self.tmp),
+                                                                                        "PATH": "/usr/bin"})
+        host = self._follower_off_host()
+        host.env = {"HANSA_HOOK_RPC_SOCKET": "/run/h.sock", "HANSA_HOOK_RPC_TIMEOUT": "25.0"}
+        refreshed = host._refreshed_env()
+        self.assertNotIn("HANSA_COORDINATOR_PID", refreshed)  # no follower: notify must not take it for one
+        broker = HelperBroker(desk=self.desk, command_factory=lambda _r: [], base_env=refreshed, hook_rpc_socket="",
+                              authorized_repos=[], policy={}, coordinator_model="gemini-4-neon", warm_pool=False)
+        reviewer = AgyACPClassifierBackend(agy_bin="agy", cwd=self.desk.root, env=refreshed)
+        for name, env in (("start", built), ("reconnect", refreshed), ("helper", broker._helper_env("scout", "r1")),
+                          ("reviewing model", reviewer.base_env)):
+            with self.subTest(env=name):
+                self.assertEqual(env.get("HANSA_AGY_SESSION"), "1")
+                self.assertEqual(in_session(env), ["HANSA_AGY_SESSION"])
+                self.assertTrue(hansa.antigravity_session(in_session(env)))
+
+    def test_a_hidden_command_from_the_shell_of_a_coordinator_without_a_follower_is_refused(self) -> None:
+        import subprocess
+        env = self._follower_off_host()._refreshed_env()
+        r = subprocess.run([str(REPO_ROOT / "bin" / "hansa"), "--desk", str(self.desk.root), "notify-feed"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("notify-feed is a step of hansa's own", r.stderr)
+        self.assertIn("nothing was run", r.stderr)
 
     def test_another_antigravity_variable_is_no_session(self) -> None:
         """A terminal of the principal's own that holds some other ANTIGRAVITY_* variable: hansa web runs there,

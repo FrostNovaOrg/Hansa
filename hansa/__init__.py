@@ -24,11 +24,15 @@ _handed = os.environ.pop("HANSA_BUILD", "")  # root's answer to build(), read on
 # inbox `hansa notify on` gives its follower on the command line; the account's hansa is given CLAUDE_PID alone
 # (account.py). By name, and by rule: every CLAUDE_CODE_MESSAGING_*, CLAUDE_CODE_SESSION_* and CLAUDE_CODE_CHILD_*.
 # Not CLAUDE_ENV_FILE: hansa gives its workers one of its own, the lane's env (run_sandbox.py), through hansa's own process.
-# An Antigravity coordinator's session the same way, by name only: the pid hansa's ACP host gives the agy it starts
-# (acp_host/runtime.py) and the three variables agy itself sets. Not every ANTIGRAVITY_*: a terminal of the
-# principal's own may hold some other one, and is no session for that.
-ANTIGRAVITY_SESSION_NAMES = ("HANSA_COORDINATOR_PID", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS",
-                             "ANTIGRAVITY_CONVERSATION_ID")
+# An Antigravity coordinator's session the same way, by name only. hansa's own two: AGY_SESSION_MARK, which every
+# agy the Antigravity coordinator starts carries, whatever its options (coord_antigravity.coordinator_antigravity_env:
+# the coordinator's, its helpers' and the reviewing model's, also with no follower and after a reconnect), and
+# HANSA_COORDINATOR_PID, which only a coordinator with a follower carries (notify.py reads it as such a session). Then
+# the three ANTIGRAVITY_* names hansa knows agy to use; not measured on a real agy, so nothing relies on them alone.
+# Not every ANTIGRAVITY_*: a terminal of the principal's own may hold some other one, and is no session for that.
+AGY_SESSION_MARK = "HANSA_AGY_SESSION"
+ANTIGRAVITY_SESSION_NAMES = (AGY_SESSION_MARK, "HANSA_COORDINATOR_PID", "ANTIGRAVITY_CSRF_TOKEN",
+                             "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CONVERSATION_ID")
 SESSION_NAMES = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_EFFORT",
                  "CLAUDE_AGENT_SDK_VERSION", "AI_AGENT", *ANTIGRAVITY_SESSION_NAMES)
 SESSION_PREFIXES = ("CLAUDE_CODE_MESSAGING_", "CLAUDE_CODE_SESSION_", "CLAUDE_CODE_CHILD_")
@@ -45,7 +49,7 @@ def antigravity_session(names) -> bool:
 
 
 def without_session(env) -> dict:
-    """A copy of this environment without a Claude Code session's variables."""
+    """A copy of this environment without a Claude Code or Antigravity session's variables (session_var)."""
     return {k: v for k, v in env.items() if not session_var(k)}
 
 
