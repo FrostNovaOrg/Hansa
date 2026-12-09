@@ -4245,8 +4245,10 @@ class ReleaseTest(DeskCase):
         from hansa import release
         self.desk.write_key("demo", "sk-demo-release-show")
         os.environ["SHOW_KEY"] = "sk-demo-release-show"
+        signature = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        os.environ["SHOW_URL"] = f"GET https://store.invalid/a?X-Amz-Signature={signature}&X-Amz-Credential=DEMO"
         self.with_targets(push='echo principal-only; seq 1 20; echo "ERROR: disk full $SHOW_KEY"; '
-                               'seq 1 6 | sed "s/^/cleanup /"; exit 3')
+                               'seq 1 6 | sed "s/^/cleanup /"; echo "$SHOW_URL"; exit 3')
         self.tick_targets("push")
         self.hansa("release", "a", "push", "repair disk")
         r = self.settle_release(Dispatcher(self.desk), 1)
@@ -4258,6 +4260,26 @@ class ReleaseTest(DeskCase):
         self.assertNotIn("sk-demo-release-show", shown)
         self.assertIn("[key of demo]", shown)
         self.assertEqual(shown, self.hansa("release", "--show", "#1"))
+        # A signed address the command printed is replaced in the finished log, the saved last lines, the shown
+        # output and the post; a record kept before this change is replaced in the page's rows too.
+        replaced = "GET https://store.invalid/a?X-Amz-Signature=[redacted]&X-Amz-Credential=DEMO"
+        self.assertEqual(r["tail"][-1], replaced)
+        self.assertIn(replaced, (release.log_dir(self.desk) / "1.log").read_text())
+        self.assertIn(replaced, shown)
+        [heard] = notify.items_for(self.desk, self.events("release_ended"), {"key": "k", "session": None})
+        self.assertIn(replaced, heard["line"])
+        for text in (shown, heard["line"], (release.log_dir(self.desk) / "1.log").read_text()):
+            self.assertNotIn(signature, text)
+        release.change(self.desk, 1, lambda x: {"tail": [replaced.replace("[redacted]", signature)],
+                                                "watch": "echo watch", "watch_run": {
+                                                    "state": "failed", "exit": 1,
+                                                    "tail": [replaced.replace("[redacted]", signature)]}})
+        [row] = release.page_rows(self.desk, self.desk.settings())
+        self.assertEqual(row["tail"], [replaced])
+        self.assertEqual(row["watch_run"]["tail"], [replaced])
+        shown_old = self.hansa("release", "--show", "1")
+        self.assertIn(replaced, shown_old)
+        self.assertNotIn(signature, shown_old)
 
     def test_release_show_void_and_stopped_keep_details_and_output(self):
         from hansa import release
@@ -4520,20 +4542,29 @@ class ReleaseTest(DeskCase):
         key = "sk-demo-watch-123456"
         self.desk.write_key("demo", key)
         os.environ["WATCH_KEY"] = key
+        signature = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        os.environ["WATCH_URL"] = f"GET https://s.invalid/a?X-Amz-Signature={signature}&X-Amz-Credential=DEMO"
         self.hansa("lane", "target", "a", "push", "true", "--watch",
-                   'i=0; while [ "$i" -lt 30 ]; do echo line-$i; i=$((i+1)); done; echo "$WATCH_KEY"; exit 7')
+                   'i=0; while [ "$i" -lt 30 ]; do echo line-$i; i=$((i+1)); done; '
+                   'echo "$WATCH_KEY"; echo "$WATCH_URL"; exit 7')
         self.tick_targets("push")
         self.hansa("release", "a", "push")
         w = self.settle_watch(Dispatcher(self.desk), 1)
         self.assertEqual((w["state"], w["exit"], len(w["tail"])), ("failed", 7, release.TAIL))
-        self.assertEqual(w["tail"][-1], "[key of demo]")
+        replaced = "GET https://s.invalid/a?X-Amz-Signature=[redacted]&X-Amz-Credential=DEMO"
+        self.assertEqual(w["tail"][-2:], ["[key of demo]", replaced])
+        self.assertIn(replaced, (release.log_dir(self.desk) / "1.watch.log").read_text())
+        self.assertIn(replaced, self.hansa("release", "--show", "1"))
         [heard] = notify.items_for(self.desk, self.events("release_watch_ended"), {"key": "k", "session": None})
         [row] = views.status(self.desk)["releases"]
         log = (release.log_dir(self.desk) / "1.watch.log").read_text()
-        shown = heard["line"] + self.hansa("release") + json.dumps(row) + log
+        shown = heard["line"] + self.hansa("release") + self.hansa("release", "--show", "1") + json.dumps(row) + log
         self.assertNotIn(key, shown)
+        self.assertNotIn(signature, shown)
+        self.assertIn(replaced, heard["line"])
         self.assertIn("watch failed (exit 7)", heard["line"])
-        self.assertTrue(heard["line"].endswith(' · last lines "line-26" | "line-27" | "line-28" | "line-29" | "[key of demo]"'))
+        self.assertTrue(heard["line"].endswith(' · last lines "line-27" | "line-28" | "line-29" | "[key of demo]" | '
+                                               f'"{replaced}"'))
         self.assertNotIn("line-25", heard["line"])
         self.assertIn("[key of demo]", shown)
 

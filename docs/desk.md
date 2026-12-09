@@ -1222,9 +1222,12 @@ Only the principal's page save adds, changes or removes push addresses. Settings
 (`alert_push`) keep metadata; each address is a secret in a separate 0600 file
 under the desk's 0700 `secrets/` folder. Services needing an encryption key, signing secret
 or access token get the same protection. Hansa removes the keys it knows from
-new records and displayed text. Status and the page show a hidden address and
-each entry's last result. Saving a secret scrubs the task, request and try files
-covered by `Desk.scrub` and protects later merges. The append-only event log
+new records and displayed text, and replaces the signature value of a signed
+address it shows or records (an AWS, Azure, Google Cloud or GitHub asset
+address, or a long `token`, `signature` or `sig` parameter). Status and the
+page show a hidden address and each entry's last result. Saving a secret scrubs
+the task, request and try files covered by `Desk.scrub` and protects later
+merges. The append-only event log
 keeps text recorded before hansa knew the key; see the
 [redaction limits](releases.md#push-addresses-and-services).
 
