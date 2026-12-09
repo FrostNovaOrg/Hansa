@@ -6137,6 +6137,106 @@ class RecursiveReadUnsureWordsTest(_RecursiveReadCase):
             self.assert_approved(command, roles=self.ROLES)
 
 
+class RecursiveReadGenerousWordsTest(_RecursiveReadCase):
+    """A reading command is read generously: a recursion or link-following option counts wherever it could be read
+    as one, every word that names a file or folder on disk is checked whatever it was read as, a `~` form the shell
+    reads another folder for is not approved, diff given a folder is a read of that folder, and an empty operand is
+    not on disk."""
+
+    NARROWER = "narrower folder"
+
+    def setUp(self) -> None:
+        super().setUp()
+        # in the lane: work/ holds held/ (with a protected entry), clean/ and an empty folder
+        self.work = self.repo_dir / "work"
+        self.held = self.work / "held"
+        self.clean = self.work / "clean"
+        self.held.mkdir(parents=True)
+        (self.held / "settings.json").write_text("{}", encoding="utf-8")
+        self.clean.mkdir()
+        (self.clean / "a.md").write_text("token\n", encoding="utf-8")
+        (self.work / "empty").mkdir()
+
+    def assert_approved(self, command, *, cwd=None, roles=("coordinator", "scout")) -> None:
+        for role in roles:
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd)
+                self.assertEqual(v.decision, "auto_approve", v.reason)
+
+    def assert_never_approved(self, command, *words, cwd=None) -> None:
+        """Review for the coordinator and the operator, denied for the read-only helpers."""
+        for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
+                           ("reviewer", "deny")):
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd)
+                self.assertEqual(v.decision, want, v.reason)
+                for word in words:
+                    self.assertIn(word, v.reason)
+
+    def refused_from(self, cwd, *commands, words=("narrower folder",)) -> None:
+        for command in commands:
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, *words, cwd=cwd)
+
+    def test_a_recursion_letter_after_a_letter_that_takes_a_value_counts(self) -> None:
+        # ls -T, -w and -I take a value in GNU ls and not in BSD ls; -D the other way round
+        self.refused_from(self.work, "ls -TR held", "ls -wR held", "ls -DR held", "ls -IR held", "ls -lTR held",
+                          "ls -T -R held", "ls -w --recursive held", "ls -D --recur held")
+        self.assert_approved("ls -TR clean", cwd=self.work)
+        self.assert_approved("ls -lT clean", cwd=self.work)
+        # so does a link-following letter there: never approved
+        for command in ("ls -TRL clean", "ls -wRL clean", "ls -T -R -L clean"):
+            self.assert_never_approved(command, "follows symbolic links", cwd=self.work)
+
+    def test_every_word_that_names_a_file_is_checked_whatever_it_was_read_as(self) -> None:
+        # BSD grep takes --context's value only as --context=NUM: WORD is the pattern and settings.json a file read
+        self.refused_from(self.desk.root, "grep --context WORD settings.json", "grep -A settings.json x notes",
+                          "grep --label settings.json x notes/plan.md", "rg -g settings.json x notes",
+                          "find notes -name settings.json", "cat -n settings.json",
+                          "grep -F settings.json notes/plan.md", words=("protected path",))
+        self.refused_from(self.held, "grep --context WORD settings.json", "grep -e settings.json -- a",
+                          words=("protected path",))
+        # a word that is not on disk, or names a file nothing protects, is still only a pattern
+        self.assert_approved("grep --context WORD plan.md", cwd=self.desk.root / "notes")
+        self.assert_approved("grep -F settings.json plan.md", cwd=self.desk.root / "notes")
+        self.assert_approved("grep -rn settings.json clean", cwd=self.work)
+
+    def test_a_tilde_form_the_shell_reads_another_folder_for_is_never_approved(self) -> None:
+        from hansa.auto_approve.policy import TILDE_READ
+
+        for command in ("grep -r WORD ~-", "grep -r WORD ~+", "rg WORD ~2", "ls -R ~+1", "cat ~-1/a.md",
+                        "grep -r --exclude-from=~-/x WORD clean", "cat ~no-such-user-here/a.md"):
+            self.assert_never_approved(command, TILDE_READ, cwd=self.clean)
+        # `~`, `~/...` and `~USER` of a known user are worked out as before (a read outside the desk and lanes)
+        import getpass
+
+        for command in ("cat ~/a.md", f"cat ~{getpass.getuser()}/a.md"):
+            with self.subTest(command=command):
+                v = self.cmd(command, cwd=self.clean)
+                self.assertEqual(v.decision, "review", v.reason)
+                self.assertNotIn(TILDE_READ, v.reason)
+
+    def test_diff_given_a_folder_reads_it_even_without_recursion(self) -> None:
+        self.refused_from(self.work, "diff -N held empty", "diff held clean", "diff -q empty held",
+                          "diff --from-file=held clean", "diff -N --no-dereference held empty")
+        # it follows links in the folder unless told not to: never approved without --no-dereference
+        self.assert_never_approved("diff clean empty", "follows symbolic links", cwd=self.work)
+        self.assert_approved("diff -N --no-dereference clean empty", cwd=self.work)
+        self.assert_approved("diff clean/a.md clean/a.md", cwd=self.work)
+
+    def test_an_empty_operand_is_not_on_disk(self) -> None:
+        self.refused_from(self.desk.root, "grep -r WORD notes ''", "rg WORD notes ''", "ls -R notes ''",
+                          "find notes '' -name x", "grep -r WORD '' notes")
+        self.assert_approved("grep -r WORD notes")
+
+    def test_clean_searches_are_still_approved(self) -> None:
+        for command in ("rg x notes", "grep -r x notes", "find notes -name '*.md'", "grep -rn token notes",
+                        "ls -R notes", "rg -n token notes", "diff -r --no-dereference notes notes"):
+            self.assert_approved(command, roles=self.ROLES)
+        for command in ("grep -rn token clean", "rg --ignore token clean", "find -- clean -type f",
+                        "grep -r -X fgrep token clean", "ls -lR clean"):
+            self.assert_approved(command, cwd=self.work)
+
+
 class RecursiveReadWordsAndLinksTest(_RecursiveReadCase):
     """Which words of a recursive read are the folders it reads: option values, pattern files and the search pattern
     never are, so the working folder is looked at when nothing else is; long options are read by any unambiguous

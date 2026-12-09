@@ -19272,8 +19272,9 @@ from tests.test_auto_approve import (  # noqa: E402 - auto-review policy, classi
     ApprovalPolicyFifthRoundTest, ApprovalPolicyFollowUpTest, ApprovalPolicyFourthRoundTest, ApprovalPolicySixthRoundTest,
     ApprovalPolicyThirdRoundTest, ApprovalPolicyUpgradeTest, ApprovalTuiTest, AutoApproveDeterministicTest,
     Batch3HardeningTest, ClassifierBackendResetTest, HansaCommandsAndDeepNestingTest, PinnedVerdictTest,
-    PushPublishSharedRulesTest, RecursiveReadFloorTest, RecursiveReadUnsureWordsTest, RecursiveReadWordsAndLinksTest,
-    Tier0PolicyPhase2Test, UntrustedReleaseBoundaryTest, UntrustedReleaseQuotedWordsTest,
+    PushPublishSharedRulesTest, RecursiveReadFloorTest, RecursiveReadGenerousWordsTest, RecursiveReadUnsureWordsTest,
+    RecursiveReadWordsAndLinksTest, Tier0PolicyPhase2Test, UntrustedReleaseBoundaryTest,
+    UntrustedReleaseQuotedWordsTest,
 )
 from tests.test_keepalive import KeepaliveCompactionTest, KeepaliveTimerTest, LifecycleTimerTest  # noqa: E402 - session timers
 from tests.test_web_ux import (  # noqa: E402 - web page interactions and styles

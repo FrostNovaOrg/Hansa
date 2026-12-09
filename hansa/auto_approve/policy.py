@@ -26,12 +26,17 @@ that no LLM classifier may ever override:
   holding one; hidden entries count, for rg too). Its folders are its file operands, read with each program's own
   table of options (`_OPTION_TABLES`, `_read_find`; long options by any unambiguous start where the GNU tools take
   that, rg's by exact name): option values, pattern and ignore files and the search pattern never count as operands.
-  Where it cannot tell, it looks at more: the working folder too when there is no operand, an option is not in the
-  table, an operand is not on disk or the shell expands a word other than an operand; and every word that names a
-  folder, whatever it was read as (`_reader_scope`). An unquoted brace expansion is never approved. One that follows
-  links (grep -R, rg -L, find -L, ls -RL, diff -r without --no-dereference; grep or rg with GREP_OPTIONS or
-  RIPGREP_CONFIG_PATH set on the command, through env or in the agents' environment), or any reading command whose
-  paths cannot be worked out, is never Tier-0 approved: review (coordinator, operator), deny (scout, reviewer). The
+  Recursion and link following are read generously (`_generous_reading`): such a letter anywhere in a cluster of
+  short options, also after a letter that takes a value on some platform (ls -TR), and a long option word that
+  starts one of their names. Diff given a folder reads it, with or without -r. Where it cannot tell, it looks at
+  more: the working folder too when there is no operand, an option is not in the table, an operand is not on disk
+  (an empty one counts as not on disk) or the shell expands a word other than an operand; every word that names a
+  folder, and every word that names a file is checked as an operand is, whatever it was read as (`_reader_scope`).
+  An unquoted brace expansion, or a `~` form other than ~, ~/... and ~USER of a known user, is never approved. One
+  that follows links (grep -R, rg -L, find -L, ls -RL, diff of folders without --no-dereference; grep or rg with
+  GREP_OPTIONS or RIPGREP_CONFIG_PATH set on the command, through env or in the agents' environment), or any
+  reading command whose paths cannot be worked out, is never Tier-0 approved: review (coordinator, operator), deny
+  (scout, reviewer). The
   folder-search tools may follow links, so their look follows each link it meets and refuses one that leads into a
   protected place. A command holding a NUL byte is hard-denied.
 - Pushing and publishing are hard-denied for every role on every kind of turn, by the deny rules the Claude Code
@@ -357,6 +362,11 @@ _RECURSIVE_OPTIONS = {"grep": ("-r", "-R", "--recursive", "--dereference-recursi
                       "diff": ("-r", "--recursive")}
 _FOLLOW_OPTIONS = {"grep": ("-R", "-S", "--dereference-recursive"), "rg": ("-L", "--follow"),
                    "ls": ("-L", "--dereference")}
+# The same, judged generously (`_generous_reading`): each such letter anywhere in a cluster of short options (also
+# after a letter that takes a value on one platform: `ls -TR DIR` lists DIR recursively on macOS), in any word, and
+# each long option word that is a start of one of those names.
+_RECURSIVE_LETTERS = {p: "".join(o[1] for o in opts if len(o) == 2) for p, opts in _RECURSIVE_OPTIONS.items()}
+_FOLLOW_LETTERS = {p: "".join(o[1] for o in opts if len(o) == 2) for p, opts in _FOLLOW_OPTIONS.items()}
 _PATTERN_OPTIONS = ("-e", "--regexp")
 _PATTERN_FILE_OPTIONS = ("-f", "--file")
 _SKIP_FILE_OPTIONS = {"grep": ("--exclude-from",), "rg": ("--ignore-file",)}
@@ -846,6 +856,8 @@ _MAX_FOLDER_ENTRIES = 5000
 NARROWER_FOLDER = "search a narrower folder that holds none of them"
 # A reading command whose paths cannot all be worked out here: never approved by Tier 0.
 UNSCOPED_READ = "the paths it reads cannot be worked out"
+# `~-`, `~+`, `~N`, `~+N`, `~-N` (the shell's previous, current and stacked folders) and `~NAME` for no known user
+TILDE_READ = "a ~ form other than ~, ~/... or ~USER, whose folder cannot be worked out here"
 NUL_REASON = "command holds a NUL byte, which no shell command needs and which hides what the shell would run"
 
 
@@ -1097,8 +1109,9 @@ def _read_find(args: list[str]) -> tuple[list[int], list[str], list[tuple[str, i
     stuck: list[str] = []
     values: list[tuple[str, int]] = []
     unsure = False
-    # -L before the starting points or -follow anywhere (also -L after them, which find refuses: fail closed)
-    follows = any(w == "-follow" or (_FIND_GLOBAL_OPTIONS_RE.fullmatch(w) and "L" in w) for w in args)
+    # -L before the starting points or -follow anywhere, judged generously: an L in any word of single-dash letters
+    # (also after them, which find refuses, or in a value: fail closed; no primary of either find holds an L)
+    follows = any(w == "-follow" or re.fullmatch(r"-[A-Za-z]*L[A-Za-z]*", w) for w in args)
     i = 0
     while i < len(args):  # its options before the starting points
         w = args[i]
@@ -1144,7 +1157,10 @@ def _read_find(args: list[str]) -> tuple[list[int], list[str], list[tuple[str, i
 
 
 def _names_existing(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> bool:
-    """Whether a word names something on disk: itself, or (`glob`) any path its glob characters match."""
+    """Whether a word names something on disk: itself, or (`glob`) any path its glob characters match. An empty word
+    names nothing (every reading program refuses it), although it would resolve to the working folder."""
+    if not word:
+        return False
     for expanded in _expand_home(word, homes):
         full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
         if os.path.lexists(full):
@@ -1156,6 +1172,58 @@ def _names_existing(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> b
             except (OSError, ValueError, re.error):
                 return True
     return False
+
+
+def _generous_reading(prog: str, args: list[str]) -> tuple[bool, bool]:
+    """(whether the command may read recursively, whether it may follow links inside its folders), judged
+    generously: a recursion or link-following letter anywhere in a word that starts with one dash (wherever the
+    reading put that word: a cluster cut short by a letter that takes a value on one platform only, a word taken as
+    a value), and a long option word whose name is a start of one of those options' names, in any program's
+    spelling (rg's included, which takes exact names only)."""
+    rec_letters, follow_letters = _RECURSIVE_LETTERS.get(prog, ""), _FOLLOW_LETTERS.get(prog, "")
+    rec_long = [o for o in _RECURSIVE_OPTIONS.get(prog, ()) if o.startswith("--")]
+    follow_long = [o for o in _FOLLOW_OPTIONS.get(prog, ()) if o.startswith("--")]
+    recursive = follows = False
+    for w in args:
+        if w.startswith("--"):
+            name = w.partition("=")[0]
+            if len(name) > 2:
+                recursive = recursive or any(o.startswith(name) for o in rec_long)
+                follows = follows or any(o.startswith(name) for o in follow_long)
+        elif w.startswith("-") and len(w) > 1:
+            recursive = recursive or any(c in rec_letters for c in w[1:])
+            follows = follows or any(c in follow_letters for c in w[1:])
+    return recursive, follows
+
+
+def _unknown_tilde(word: str) -> bool:
+    """Whether a word starts with a `~` form other than `~`, `~/...` and `~USER[/...]` for a user this system knows
+    (`~-`, `~+`, `~2`, `~+1`, `~-1`, `~nobody-here`): the shell reads another folder for it, or none."""
+    if not word.startswith("~"):
+        return False
+    head = word[1:].partition("/")[0]
+    return bool(head) and os.path.expanduser("~" + head).startswith("~")
+
+
+def _existing_refusal(
+    word: str, cwd: Path, *, homes: list[Path], hard: list[tuple[str, str]], allowed: list[str],
+    no_read_roots: list[Path], scope: _PathScope,
+) -> None:
+    """Check a word that names something on disk as an operand is checked, whatever the reading made of it: its
+    protected names and roots (`scope.refusal`), and whether it lies outside the desk and the lane repositories
+    (`scope.outside`). The word is taken literally: glob characters in it are not expanded here."""
+    if scope.refusal or not word:
+        return
+    for expanded in _expand_home(word, homes):
+        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        if not os.path.lexists(full):
+            continue
+        why = _is_protected_path(full, cwd, no_read_roots, hard_roots=hard)
+        if why:
+            scope.refusal = why
+            return
+        if not any(_real_under(_real(full), r) for r in allowed):
+            scope.outside = True
 
 
 def _word_parts(word: str) -> list[str]:
@@ -1184,12 +1252,15 @@ def _reader_scope(
 
     grep, rg, ls, diff and find are read with their own tables of options (`_OPTION_TABLES`, `_read_find`): the
     operands (the files and folders it reads) apart from option values and grep's or rg's search pattern, which are
-    checked as paths when they look like one, or against the roots only. A recursive read (grep -r, rg, find, ls -R,
-    diff -r) goes down into each operand (`_folder_refusal`) and, whatever the reading made of it, into every word of
-    the command that names a folder (also after `=`, and the folders an unquoted glob matches). It goes down into the
-    working folder too when it has no operand, and whenever the reading is unsure: an option its table does not know,
-    an operand that does not exist, or a word other than an operand the shell expands (an unquoted glob that matches,
-    so the words after it move). Any unquoted brace expansion leaves its paths unknown (never approved)."""
+    checked as paths when they look like one, or against the roots only. Recursion and link following are read
+    generously (`_generous_reading`), and diff given a folder is a recursive read of it. A recursive read (grep -r,
+    rg, find, ls -R, diff of folders) goes down into each operand (`_folder_refusal`) and, whatever the reading made
+    of it, into every word of the command that names a folder (also after `=`, and the folders an unquoted glob
+    matches); every word that names a file on disk is checked as an operand is (`_existing_refusal`). It goes down
+    into the working folder too when it has no operand, and whenever the reading is unsure: an option its table does
+    not know, an operand that does not exist (or is empty), or a word other than an operand the shell expands (an
+    unquoted glob that matches, so the words after it move). Any unquoted brace expansion, and a `~` form whose
+    folder cannot be worked out here (`_unknown_tilde`), leaves its paths unknown (never approved)."""
     words = _plain_words(command)
     start = _reader_start(words) if words else None
     if start is None or words[start[0]] not in helper_bash.READERS:
@@ -1205,6 +1276,9 @@ def _reader_scope(
         return scope
     if any(brace for _glob, brace in marks):
         scope.unclear = scope.unclear or "brace expansion in an argument"
+    set_values = [p for s in sets for p in dict.fromkeys((s.partition("=")[2], s.rpartition("=")[2])) if p]
+    if any(_unknown_tilde(part) for w in args for part in _word_parts(w)) or any(map(_unknown_tilde, set_values)):
+        scope.unclear = scope.unclear or TILDE_READ
 
     operands: list[int] = []  # places in args of the files and folders it reads: gone down into when recursive
     extra: list[str] = []  # other words it reads as files or folders (diff --from-file=DIR, BSD find -fDIR)
@@ -1218,16 +1292,20 @@ def _reader_scope(
     env_follows = bool(env_name) and (env_name in os.environ or any(s.partition("=")[0] == env_name for s in sets))
 
     if prog in _OPTION_TABLES:
-        options, positional, unsure = _read_options(args, _OPTION_TABLES[prog])
-        recursive = prog == "rg"
+        table = _OPTION_TABLES[prog]
+        options, positional, unsure = _read_options(args, table)
+        recursive, follows = _generous_reading(prog, args)
+        recursive = recursive or prog == "rg"
         pattern_given = prog not in ("grep", "rg")
-        no_dereference = False
+        # --no-dereference counts only when no word could also be read as another option
+        no_dereference = prog == "diff" and any(n == "--no-dereference" for n, _v in options) and not any(
+            len(found) > 1 and any(o == "--no-dereference" for o, _k in found)
+            for found in (table.long(w.partition("=")[0]) for w in args if w.startswith("--")))
         for name, val in options:
             recursive = recursive or name in _RECURSIVE_OPTIONS.get(prog, ())
             if prog == "grep" and name in ("-d", "--directories") and val and "recurse".startswith(val.lower()):
                 recursive = True
             follows = follows or name in _FOLLOW_OPTIONS.get(prog, ())
-            no_dereference = no_dereference or (prog == "diff" and name == "--no-dereference")
             if val is None:
                 pattern_given = pattern_given or (prog == "rg" and name == "--files")
                 continue
@@ -1297,11 +1375,21 @@ def _reader_scope(
             unsure = True
     for p in operands:
         if not _names_existing(args[p], cwd, homes, glob=bool(marks[p][0])):
-            unsure = True  # an operand that is not there: the program may read something else, or nothing
+            unsure = True  # an operand that is not there (or empty): the program may read something else, or nothing
+    if prog == "diff" and (any(_names_folder(args[p], cwd, homes, glob=bool(marks[p][0])) for p in operands)
+                           or any(_names_folder(e, cwd, homes, glob=False) for e in extra if e)):
+        recursive = True  # diff given a folder reads the files in it, even without -r: looked at as a recursive read
     for words_of, how in (([args[p] for p in operands], dict(recursive=recursive)), (extra, dict(recursive=recursive)),
                           (files, {}), (loose, dict(check_names=False, count_outside=False))):
         for p in words_of:
             _scope_one(p, cwd, **kw, **how)
+            if scope.refusal:
+                return scope
+    # every word that names a file or folder on disk, whatever the reading made of it (a pattern, a pattern file, an
+    # option's value, a value in find's expression), is checked as an operand is
+    for w in args:
+        for part in _word_parts(w):
+            _existing_refusal(part, cwd, **kw)
             if scope.refusal:
                 return scope
     if recursive:
@@ -1312,12 +1400,11 @@ def _reader_scope(
                     _scope_one(part, cwd, **kw, recursive=True, check_names=False, count_outside=False)
                     if scope.refusal:
                         return scope
-        for s in sets:
-            for part in dict.fromkeys((s.partition("=")[2], s.rpartition("=")[2])):
-                if part and _names_folder(part, cwd, homes, glob=False):
-                    _scope_one(part, cwd, **kw, recursive=True, check_names=False, count_outside=False)
-                    if scope.refusal:
-                        return scope
+        for part in set_values:
+            if _names_folder(part, cwd, homes, glob=False):
+                _scope_one(part, cwd, **kw, recursive=True, check_names=False, count_outside=False)
+                if scope.refusal:
+                    return scope
     if recursive and (unsure or not [p for p in operands if args[p]]):
         _scope_one(str(cwd), cwd, **kw, recursive=True)
     if recursive and follows and not scope.refusal:
