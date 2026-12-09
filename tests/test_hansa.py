@@ -19563,6 +19563,7 @@ from tests.test_auto_approve import (  # noqa: E402 - auto-review policy, classi
     CoordinatorStartFloorTest,
     HansaCommandsAndDeepNestingTest,
     PinnedVerdictTest,
+    ProtectedPathFormsTest,
     PushPublishSharedRulesTest,
     RecursiveReadFloorTest,
     RecursiveReadGenerousWordsTest,
