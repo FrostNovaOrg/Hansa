@@ -1,14 +1,14 @@
 """Three-tier Auto-Approval & Two-Stage Reasoning-Blind LLM Safety Classifier for Hansa.
 
 Synthesizes:
-- FrostNovaOrg/AutoKimi (MIT): independent fast->full two-stage review, trusted vs untrusted
+- FrostNovaOrg/AutoKimi (MIT, same authors): independent fast->full two-stage review, trusted vs untrusted
   evidence isolation with transitive Read tracing, protectedAction self-modification floor,
   TOCTOU stillCurrent() verification, non-blocking one-time fingerprint challenges, and
   tamper-resistant O_NOFOLLOW audit logging.
-- Claude Code Auto Mode: $0 Tier 0 deterministic fast-path (read-only + safe workspace ops)
+- Claude Code Auto Mode (design reference, no code taken): $0 Tier 0 deterministic fast-path (read-only + safe workspace ops)
   and direct-deny-with-guidance + circuit breaker.
-- OpenAI Codex Guardian: code-enforced risk_level x user_authorization policy matrix and
-  evidence-based risk calibration.
+- OpenAI Codex's guardian approval reviewer (Apache-2.0). Hansa adapted and changed the policy
+  prompt and the code-enforced risk and authorization rules. See THIRD_PARTY_NOTICES.md.
 """
 from __future__ import annotations
 

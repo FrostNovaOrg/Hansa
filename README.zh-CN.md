@@ -163,3 +163,5 @@ Hansa 运行的是你自己安装的 Claude Code，用你自己的账号或密�
 想修改 Hansa，请先读 [CONTRIBUTING.md（英文）](CONTRIBUTING.md)。
 
 [MIT](LICENSE)。Copyright (c) 2026 FrostNovaOrg.
+
+第三方来源及其许可证见 [THIRD_PARTY_NOTICES.md（英文）](THIRD_PARTY_NOTICES.md)。

@@ -1,6 +1,9 @@
 """Two-stage independent approval classifier and code-enforced risk x authorization matrix.
 
-Directly adapts FrostNovaOrg/AutoKimi (`classifier.ts`) + OpenAI Codex Guardian (`policy_template.md`):
+Directly adapts FrostNovaOrg/AutoKimi (`classifier.ts`). The policy prompt and the risk and
+authorization rules are adapted from OpenAI Codex's guardian approval reviewer (Apache-2.0)
+and changed for Hansa. See THIRD_PARTY_NOTICES.md.
+
 - Static cache-friendly REVIEW_POLICY system prompt with strict untrusted-data framing.
 - Code-enforced risk x authorization invariants (`parse_review_decision`):
   - `critical` risk can NEVER be auto-approved (even if model says `allow`).
@@ -329,7 +332,9 @@ def parse_review_decision(raw_text: str, nonce: str) -> ReviewDecision:
     if not reason:
         raise VerdictError("invalid_reason")
 
-    # Code-enforced safety invariant (ported from AutoKimi + Codex Guardian):
+    # Code-enforced safety invariant ported from AutoKimi. The policy prompt and the risk and
+    # authorization rules are adapted from OpenAI Codex's guardian approval reviewer (Apache-2.0)
+    # and changed for Hansa. See THIRD_PARTY_NOTICES.md.
     # Never allow critical actions, high-risk without high authorization, or unknown authorization.
     if dec == "allow" and (
         risk == "critical"
