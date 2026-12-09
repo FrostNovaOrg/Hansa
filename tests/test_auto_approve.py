@@ -5976,7 +5976,8 @@ class CoordinatorStartFloorTest(_ApprovalPolicyCase):
             ("grep -rn 'hansa up' notes", "auto_approve"),
             ("hansa --desk up status", "review"),  # a desk folder named up, then the status command
             ("hansa serve", "review"),
-            ("hansa coordinator-desk --by 0", "review"),
+            ("hansa notify on", "review"),
+            ("hansa add lane-a 'run notify-launch and coordinator-desk later'", "auto_approve"),
         ):
             with self.subTest(command=command):
                 v = self.cmd(command)
@@ -5995,6 +5996,62 @@ class CoordinatorStartFloorTest(_ApprovalPolicyCase):
         with unittest.mock.patch.object(policy, "HANSA_SESSION_STARTS", frozenset({"coordinator", "up", "serve"})):
             self.assert_start_deny("sh -c 'hansa serve'")
         self.assertEqual(self.cmd("sh -c 'hansa serve'").decision, "review")
+
+    HIDDEN_FORMS = (
+        "hansa {h}",
+        "hansa {h} --by 0",
+        "hansa --desk {desk} {h}",
+        "hansa --desk /elsewhere {h} --by 0",
+        "hansa --desk=/elsewhere {h}",
+        "env -u HANSA_AGY_SESSION hansa {h}",
+        "env -u HANSA_AGY_SESSION -u HANSA_COORDINATOR_PID hansa --desk {desk} {h} --by 0",
+        "hansa status && hansa {h}",  # chained
+        "sh -c 'hansa {h}'",  # quoted
+        "'hansa' '{h}'",
+    )
+
+    def assert_hidden_deny(self, command: str, **kw) -> None:
+        from hansa.auto_approve.policy import HIDDEN_COMMAND_REASON
+
+        v = self.cmd(command, **kw)
+        self.assertEqual((v.decision, v.challengeable), ("deny", False), (command, kw, v.reason))
+        self.assertIn("hidden commands", v.reason)
+        self.assertIn(HIDDEN_COMMAND_REASON, v.reason, (command, kw))  # whole, within the reason's length cap
+
+    def test_notify_launch_and_coordinator_desk_are_refused_for_every_role_and_turn(self) -> None:
+        for hidden in ("notify-launch", "coordinator-desk"):
+            for form in self.HIDDEN_FORMS:
+                command = form.format(h=hidden, desk=self.desk.root)
+                for role in self.ROLES:
+                    for origin in self.TURNS:
+                        with self.subTest(command=command, role=role, origin=origin):
+                            self.assert_hidden_deny(command, role=role, origin=origin)
+            for untrusted in (False, True):
+                v = classify_hansa_command(f"hansa {hidden} --by 0", untrusted=untrusted, cwd=self.desk.root,
+                                           desk_root=self.desk.root)
+                self.assertEqual(v.decision, "deny", (hidden, untrusted))
+
+    def test_every_hidden_command_of_the_cli_is_refused_from_the_cli_list_itself(self) -> None:
+        from hansa import cli
+
+        self.assertIn("notify-launch", cli.HIDDEN_COMMANDS)
+        self.assertIn("coordinator-desk", cli.HIDDEN_COMMANDS)
+        for hidden in cli.HIDDEN_COMMANDS:
+            for role in ("coordinator", "operator"):
+                with self.subTest(hidden=hidden, role=role):
+                    self.assert_hidden_deny(f"env -u HANSA_AGY_SESSION hansa {hidden}", role=role,
+                                            origin="hansa_untrusted")
+        # one list: a name added to hansa/cli.py's is refused here too, with no copy in the policy
+        with unittest.mock.patch.dict(cli.HIDDEN_COMMANDS, {"serve": "a test's stand-in"}):
+            self.assert_hidden_deny("hansa serve")
+        self.assertEqual(self.cmd("hansa serve").decision, "review")
+
+    def test_a_command_whose_words_exist_only_when_it_runs_goes_to_review(self) -> None:
+        # the floor reads the words written in the command; these it cannot read, so the reviewing model judges them
+        for command in ("echo up | xargs hansa", "hansa $(echo up)", "X=notify-launch; hansa $X", "sh start.sh"):
+            with self.subTest(command=command):
+                v = self.cmd(command)
+                self.assertEqual(v.decision, "review", v.reason)
 
 
 if __name__ == "__main__":
