@@ -63,7 +63,9 @@ In the desk's `settings.json` (or via Settings in `hansa web`), configure an `an
    To switch back, make sure Claude Code is installed and signed in, or that its configured API endpoint and key are ready.
 2. Configure the target provider if needed, then choose it under **Settings → Coordinator** on the desk's page and save.
    With the same Antigravity provider, model and effort changes apply when idle or after the current turn.
-   Changing providers or clearing effort takes effect at the next coordinator start. [Live web settings sync](#live-web-settings-sync)
+   Changing providers takes effect at the next coordinator start. Clearing coordinator effort applies the provider’s
+   configured effort on the same schedule as other live changes. If neither has an effort set, the running session
+   keeps its effort until the next coordinator start. [Live web settings sync](#live-web-settings-sync)
 3. From a terminal outside the coordinator, run `hansa up --restart` in the desk folder and use the printed
    `attach:` command. Switching kinds starts a fresh conversation and drops the old coordinator's launch arguments
    except for any recorded `--clear-daily` schedule. Hansa keeps the same desk and its work, reuses the recorded launch

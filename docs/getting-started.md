@@ -124,9 +124,10 @@ The token grants page access, including release approval.
 Start the server and `hansa web` from a plain shell: `hansa web` refuses
 to expose the token in Claude Code sessions.
 
-In **Settings → Providers**, set endpoints, default models and effort. Use **Save settings** and **Save key** separately.
-Under **Coordinator**, same-provider Antigravity model and effort changes apply when idle or after the turn. Switching providers or
-clearing effort waits until restart. The TUI also has `/model` and `/effort`.
+Set endpoints, default models and effort under **Settings → Providers**. Save keys separately.
+Under **Coordinator**, Antigravity applies model and effort changes between turns. Provider switches require restart.
+Clearing coordinator effort applies the provider default live if set. Otherwise, current effort lasts until restart.
+The TUI has `/model` and `/effort`.
 Changing **Prices** (USD per million tokens) recalculates past costs. Test providers with `hansa ping` or the page’s check button.
 
 ## Finish the first task
