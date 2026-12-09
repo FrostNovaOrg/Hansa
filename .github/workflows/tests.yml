@@ -77,6 +77,6 @@ jobs:
         run: npm install -g @anthropic-ai/claude-code@2.1.307
       - name: Install srt, the sandbox runtime (macOS)
         if: runner.os == 'macOS'
-        run: npm install -g @anthropic-ai/sandbox-runtime@0.0.79
+        run: npm install -g @anthropic-ai/sandbox-runtime@0.0.83
       - name: Run the tests
         run: python3 tests/run_parallel.py --jobs 3 --slowest 15

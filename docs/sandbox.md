@@ -17,8 +17,8 @@ The CI baseline is explicit, so a fresh run selects the same direct tool release
 
 | Tool | Baseline | Requirement |
 |---|---|---|
-| Node | 24.22.0 in CI | srt 0.0.79 requires 22.12.0 or newer, on hansa serve's PATH |
-| srt (`@anthropic-ai/sandbox-runtime`) | 0.0.79 | Used for setups, checks and sandbox probes; real CI checks run on macOS on pushes to `main` and manually started workflows; pull requests use Ubuntu with stand-ins |
+| Node | 24.22.0 in CI | srt 0.0.83 requires 22.12.0 or newer, on hansa serve's PATH |
+| srt (`@anthropic-ai/sandbox-runtime`) | 0.0.83 | Used for setups, checks and sandbox probes; real CI checks run on macOS on pushes to `main` and manually started workflows; pull requests use Ubuntu with stand-ins |
 | Claude Code | 2.1.307 in CI | The coordinator plugin and its test kit require 2.1.306 or newer |
 | Codex CLI (optional adapter) | 0.160.0 installation example | Worker runs on macOS and Linux; the adapter's automated suite uses fakes |
 | Antigravity's `agy` (optional adapter) | 1.5.14, where the adapter was measured | Worker runs on macOS only; the adapter's automated suite uses fakes ([Antigravity](antigravity.md)) |
@@ -27,8 +27,7 @@ These are direct release selections, not a lock of the tools' transitive depende
 or proof that every tool combination has been exercised. Check the installed package
 version with `npm ls -g --depth=0` as well as `node --version` and `claude --version`;
 the srt CLI's own version string may differ from its package version.
-The observations under Headless browsers below used srt 0.0.77; a new CI baseline
-does not replace those observations with results from a newer runtime.
+See [Headless browsers](#headless-browsers) for dated results.
 
 Before a release, and when updating a tool, inspect its resolved dependency tree
 (`npm ls -g --all`) and upstream release notes. To audit an npm installation, install
@@ -262,8 +261,26 @@ Measured 2026-10-23, srt 0.0.77, as lane checks (`hansa lane try`):
   Unix socket. A local server needs [`localhost`](#a-lanes-network-list), opening
   the machine's loopback; srt cannot open one port.
 
-Browser tests needing a local server can run on Linux lanes, or workers on a Mac
-can hand them in to the optional [Linux VM bench](bench.md) when enabled.
+Measured 2026-12-09 on Linux (Ubuntu 26.04, an ordinary user), srt 0.0.77 and
+0.0.83 side by side, as direct `srt --settings FILE -- COMMAND` runs with no host
+on the network list and one writable folder:
+
+- Under srt 0.0.77, chrome-headless-shell (Chrome for Testing 156) opened a
+  `file://` page, ran its script and took a screenshot, with and without
+  `--no-sandbox`.
+- Under srt 0.0.83 it did the same with `--no-sandbox`. Without the flag it did
+  not start (`No usable sandbox!`).
+- Since srt 0.0.80, a process inside the sandbox cannot create a user namespace
+  (`unshare -U true` succeeded inside 0.0.77 and was refused inside 0.0.83), and
+  the browser's own sandbox needs one. On Linux, start a browser in a lane with
+  `--no-sandbox`: that turns off the browser's own layer, and srt's stays around
+  it.
+- Not measured on 0.0.83: a lane's local server together with the browser (the
+  2026-10-23 Linux line above), and browsers on macOS.
+
+Browser tests needing a local server can run on Linux lanes (measured on srt
+0.0.77; from srt 0.0.80, start the browser with `--no-sandbox`), or workers on a
+Mac can hand them in to the optional [Linux VM bench](bench.md) when enabled.
 Without the bench, macOS lanes can test built pages as files.
 
 ## Git's folders
