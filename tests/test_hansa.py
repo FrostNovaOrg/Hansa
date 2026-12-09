@@ -15491,7 +15491,14 @@ class WorkflowTest(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         selected = run_parallel.load_tests(list(run_parallel.SUITES))
         reached = {type(t) for t in selected}
-        module_results = {t.id() for t in selected if isinstance(t, unittest.FunctionTestCase)}
+        # Each ACP skip placeholder uses the module's fully qualified name as its test ID.
+        acp_skips = {t.id() for t in selected if isinstance(t, unittest.FunctionTestCase) and t.id() in self.ACP_SUITES}
+        try:
+            importlib.import_module("acp")
+        except Exception:  # An installed but incompatible SDK can also fail to import.
+            pass
+        else:
+            self.assertEqual(acp_skips, set(), "ACP imports, so the runner must collect the real test classes")
         files = (sorted(root.glob("tests/**/test_*.py")) + sorted(root.glob("contrib/codex/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/antigravity/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/projectmap/tests/**/test_*.py")))
@@ -15501,11 +15508,12 @@ class WorkflowTest(unittest.TestCase):
         missing = []
         for path in files:
             module = importlib.import_module(".".join(path.relative_to(root).with_suffix("").parts))
-            # A module collected as one skip supplies its fully qualified name as the test ID.
+            if module.__name__ in acp_skips:
+                continue
             for name, case in vars(module).items():
                 if (isinstance(case, type) and issubclass(case, unittest.TestCase) and case.__module__ ==
                         module.__name__ and unittest.TestLoader().getTestCaseNames(case) and
-                        case not in reached and module.__name__ not in module_results):
+                        case not in reached):
                     missing.append(f"{module.__name__}.{name}")
         self.assertEqual(missing, [])
 
