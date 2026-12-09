@@ -23,6 +23,8 @@ and changed for Hansa. See THIRD_PARTY_NOTICES.md.
   evidence, outside it. The verdict is the one JSON object in the answer that gives that value back; objects
   without it (quoted, fenced, part of a command) are neither verdicts nor errors. No such object, more than one,
   or one that is not a valid verdict, is a deny.
+- Redacted evidence (`build_stage_prompt`): every backend's prompt is built there, and the evidence is redacted
+  there, once, before any backend sends it.
 - Named failures (`ReviewFailure`, `FAILURE_KINDS`): a stage that ends without an accepted verdict raises a
   ReviewFailure that names one kind from a fixed set, the stage that failed and the model; never the command, its
   arguments or the reviewer's words. An answer without an acceptable verdict (`VERDICT_FAILURES`) ends the stage
@@ -37,6 +39,8 @@ import re
 import secrets
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal
+
+from .evidence import redact_evidence_json
 
 ReviewStage = Literal["fast", "full"]
 ReviewPhase = Literal["lock_wait", "fast", "full"]
@@ -407,8 +411,17 @@ def build_stage_prompt(
     The system prompt is the fixed part (REVIEW_POLICY and the operator's policy): it names the key the nonce goes
     under (NONCE_KEY) but never holds a nonce, so it is the same for every request and the reviewer's prompt cache
     keeps serving it. The nonce is told last in the user prompt, after the evidence and outside it; evidence that
-    already held it would make it worthless, so such a request is refused. A caller passes `nonce` by keyword."""
+    already held it would make it worthless, so such a request is refused. A caller passes `nonce` by keyword.
+
+    The evidence leaves the machine in this prompt, whichever backend sends it, so this is the one place it is
+    redacted (`evidence.redact_evidence_json`: values shaped like keys and tokens are replaced, the structure is
+    kept). A backend passes the evidence as the service gave it and never redacts it again."""
+    # The value is looked for in the evidence as given and again in the redacted text that goes into the prompt:
+    # redaction re-serialises JSON, so a value written in escaped form shows only there.
     if _require_nonce(nonce) in evidence_json:
+        raise ValueError("Review evidence already holds this request's one-time value")
+    evidence_json = redact_evidence_json(evidence_json)  # before the nonce is added: the marker is never redacted
+    if nonce in evidence_json:
         raise ValueError("Review evidence already holds this request's one-time value")
     system = REVIEW_POLICY
     if extra_policy.strip():
