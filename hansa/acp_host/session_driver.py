@@ -75,6 +75,9 @@ MEMORY_CHECKPOINT_PREFIXES = ("[Memory Checkpoint |", "Stop hook blocked termina
 MEMORY_CHECKPOINT_MARK = "[Memory Checkpoint | project="
 # the brief confirmations a checkpoint asks for: dropped from the recap with it (any other reply is kept)
 MEMORY_ACKS = frozenset({"已记录项目记忆", "无新增记忆", "已整理并记录项目记忆", "已更新项目记忆", "skipped", "skip"})
+# A driver's turn origin before any prompt of its session set one: not "principal", so the policy judges a tool
+# call then as untrusted.
+UNSET_TURN_ORIGIN = "unset"
 # JSON-RPC codes agy acp answers session/load & session/resume with.
 METHOD_NOT_FOUND = -32601
 SESSION_NOT_FOUND = -32002
@@ -136,12 +139,12 @@ def _filter_replayed_messages(raw: list[dict[str, str]]) -> list[dict[str, str]]
     return recap.messages
 
 
-def _is_principal_text(text: str) -> bool:
-    """A replayed user message the principal typed (not a keepalive ping, [hansa] post, memory checkpoint or
-    /compact)."""
-    t = (text or "").strip()
-    return (bool(t) and not t.startswith((KEEPALIVE_MARKER, HANSA_SYSTEM_PREFIX)) and t != "/compact"
-            and not _is_memory_checkpoint(t))
+def _is_host_prompt(text: str) -> bool:
+    """A user message hansa itself sent (a keepalive ping, a [hansa] post, recap or status, a memory checkpoint or
+    /compact), never one the principal typed. Each is a turn of its own, so in a replay it starts a new message."""
+    t = (text or "").lstrip()
+    return (t.startswith((KEEPALIVE_MARKER, HANSA_SYSTEM_PREFIX)) or t.strip() == "/compact"
+            or _is_memory_checkpoint(t))
 
 
 def _error_code(exc: BaseException) -> int | None:
@@ -620,7 +623,8 @@ class ACPProcessDriver:
         self.context_used_stale: bool = False
         self._in_compact = False
         self._compact_context_before = 0
-        self.turn_origin: str = "principal"
+        # the origin of the session's current or last prompt; untrusted until a prompt of this session sets it
+        self.turn_origin: str = UNSET_TURN_ORIGIN
         self.transcript = self._armed(TranscriptBuffer(), self.cwd)
 
         self._text_chunks: list[str] = []
@@ -648,6 +652,8 @@ class ACPProcessDriver:
         self._replay_open_text: str = ""
         # role of the message whose chunks are still arriving; "" once a turn boundary sealed it
         self._replay_open_role: str = ""
+        # ACP messageId of that message ("" when the agent gives none)
+        self._replay_open_id: str = ""
         self._replay_updates: int = 0
         self._replay_transcript: TranscriptBuffer = TranscriptBuffer()
         self._replay_context_size: int | None = None
@@ -790,8 +796,10 @@ class ACPProcessDriver:
         return mcp_objs, extra_meta
 
     def _adopt_session(self, session_id: str) -> None:
-        """Make session_id the active session: reset stall state and the hidden-error tailer."""
+        """Make session_id the active session: reset stall state, the turn origin (untrusted until this session's
+        first prompt sets it) and the hidden-error tailer."""
         self.session_id = session_id
+        self.turn_origin = UNSET_TURN_ORIGIN
         self.context_used_stale = False
         self.is_stalled = False
         self.stall_elapsed_sec = 0.0
@@ -886,9 +894,10 @@ class ACPProcessDriver:
         """Reattach to an existing agy acp session (session/load with replay, else session/resume).
 
         With replay_history, prior history streamed by session/load rebuilds the reasoning-blind
-        transcript and a short recap (replayed_messages) without emitting live UI events or touching
-        turn accounting. model / thought_level are applied only when non-empty so the resumed
-        session keeps its own (agy's prompt cache is keyed by session, model and thought level).
+        transcript's tool calls and a short recap (replayed_messages) without emitting live UI events or touching
+        turn accounting. A replayed user message is never a principal request: after a resume, authorization comes
+        only from prompts the principal sends after it. model / thought_level are applied only when non-empty so
+        the resumed session keeps its own (agy's prompt cache is keyed by session, model and thought level).
         Raises the agent's RequestError when the session cannot be reattached.
         """
         assert self._conn is not None
@@ -913,6 +922,7 @@ class ACPProcessDriver:
             self._replay_recap = _ReplayRecap()
             self._replay_open_text = ""
             self._replay_open_role = ""
+            self._replay_open_id = ""
             self._replay_context_size = None
             self._replay_updates = 0
             self._replay_transcript = replay_transcript
@@ -973,15 +983,24 @@ class ACPProcessDriver:
             seen = self._replay_updates
 
     def _seal_replay_message(self) -> None:
-        """Close the replayed message still receiving chunks; a closed principal request enters the transcript
-        right away, so it survives however much history follows (the recap buffer only keeps a tail)."""
+        """Close the replayed message still receiving chunks into the recap. It never enters the transcript's
+        principal requests: an old prompt is history, not the principal's current authorization."""
         role, self._replay_open_role = self._replay_open_role, ""
+        self._replay_open_id = ""
         text, self._replay_open_text = self._replay_open_text.strip(), ""
         if not role:
             return
-        if role == "user" and _is_principal_text(text):
-            self._replay_transcript.record_principal_request(text)
         self._replay_recap.add(role, text)
+
+    def _starts_replay_message(self, role: str, message_id: str, text: str) -> bool:
+        """Whether a replayed chunk begins a new message rather than continuing the open one: another role, another
+        ACP messageId, or (with no id) a user chunk that is one of hansa's own prompts, which always opens a turn of
+        its own. Back-to-back user messages (a prompt that got no reply, then a [hansa] post) so stay apart."""
+        if self._replay_open_role != role:
+            return True
+        if message_id != self._replay_open_id:
+            return True
+        return role == "user" and bool(self._replay_open_text.strip()) and _is_host_prompt(text)
 
     def _handle_replay_update(self, dumped: dict[str, Any], kind: str, update: Any) -> None:
         """One session/load history frame: recap + transcript only, never a live event."""
@@ -996,9 +1015,11 @@ class ACPProcessDriver:
             txt = str(content.get("text") or "") if isinstance(content, dict) else ""
             if not txt:
                 return
-            if self._replay_open_role != role:
+            message_id = str(dumped.get("messageId") or dumped.get("message_id") or "")
+            if self._starts_replay_message(role, message_id, txt):
                 self._seal_replay_message()
                 self._replay_open_role = role
+                self._replay_open_id = message_id
             if len(self._replay_open_text) < 4 * REPLAY_MAX_CHARS:  # bounded memory per message
                 self._replay_open_text = (self._replay_open_text + txt)[: 4 * REPLAY_MAX_CHARS]
             return
@@ -1152,7 +1173,7 @@ class ACPProcessDriver:
         self,
         text: str,
         *,
-        origin: str = "principal",
+        origin: str,
         max_tool_calls: int | None = None,
         stall_warn_sec: float = 0.0,
         stall_repeat_sec: float = 30.0,
@@ -1163,6 +1184,8 @@ class ACPProcessDriver:
     ) -> dict[str, Any]:
         """Send one prompt turn and collect streamed reply text + usage summary.
 
+        `origin` has no default: every caller names who the prompt is from, and only "principal" records the text
+        as a principal request.
         When `stall_warn_sec` / `stall_abort_sec` / `inspect_transcript_errors` are enabled,
         a background model-wait watchdog monitors silent gaps ONLY while waiting for the model
         (pausing during active tool calls, helper runs, or human permission prompts).

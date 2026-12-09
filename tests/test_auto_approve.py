@@ -1170,6 +1170,52 @@ class Tier0PolicyPhase2Test(DeskCase):
             self.assertNotEqual(self.tier0(spoof, {}, origin="hansa_untrusted").decision, "auto_approve", spoof)
             self.assertEqual(self.tier0(spoof, {}, role="scout").decision, "deny", spoof)
 
+    def test_memory_save_is_trusted_only_on_principal_and_memory_flush_turns(self) -> None:
+        """The "system" origin is no longer trusted for anything: memory_save is denied on it as on a recap, an
+        unset or any other non-principal turn, and allowed on a principal turn and the memory flush's own origin."""
+        from hansa.auto_approve import policy
+        from hansa.auto_approve.policy import MCP_MEMORY_SAVE, MCP_MEMORY_SEARCH
+
+        for origin in ("system", "SYSTEM", "hansa_recap", "unset", "hansa_untrusted", "hansa_keepalive",
+                       "coordinator_delegation", ""):
+            with self.subTest(origin=origin):
+                v = self.tier0(MCP_MEMORY_SAVE, {}, origin=origin)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                self.assertEqual(self.tier0(MCP_MEMORY_SEARCH, {}, origin=origin).decision, "auto_approve")
+        for origin in ("principal", " Principal ", "hansa_memory_flush"):
+            self.assertEqual(self.tier0(MCP_MEMORY_SAVE, {}, origin=origin).decision, "auto_approve", origin)
+        self.assertEqual(policy.MEMORY_SAVE_ORIGINS, {"principal", policy.MEMORY_FLUSH_ORIGIN})
+        self.assertEqual(policy.MEMORY_FLUSH_ORIGIN, "hansa_memory_flush")
+        # a helper still never saves, whatever the turn
+        self.assertEqual(self.tier0(MCP_MEMORY_SAVE, {}, role="operator", origin="hansa_memory_flush").decision,
+                         "deny")
+
+    def test_memory_flush_turn_allows_the_project_memory_tools_only(self) -> None:
+        """On the flush turn, memory_search and memory_save are the only tools: every other call, even one a
+        principal turn approves at Tier 0 or a pattern would only challenge, is a hard deny."""
+        from hansa.auto_approve.policy import MCP_HANSA_HELPER, MCP_MEMORY_SAVE, MCP_MEMORY_SEARCH
+
+        flush = "hansa_memory_flush"  # policy.MEMORY_FLUSH_ORIGIN
+        self.assertEqual(self.tier0(MCP_MEMORY_SAVE, {"ops": []}, origin=flush).decision, "auto_approve")
+        self.assertEqual(self.tier0(MCP_MEMORY_SEARCH, {"query": "x"}, origin=flush).decision, "auto_approve")
+        note = self.desk.root / "notes" / "plan.md"
+        note.write_text("- step\n", encoding="utf-8")
+        others = (
+            ("run_command", {"CommandLine": "ls"}),
+            ("run_command", {"CommandLine": "make docs"}),
+            ("view_file", {"AbsolutePath": str(note)}),
+            ("write_to_file", {"TargetFile": str(note), "CodeContent": "x"}),
+            (MCP_HANSA_HELPER, {"role": "scout"}),
+            ("read_url_content", {"Url": "https://example.com"}),
+        )
+        self.assertEqual(self.tier0("run_command", {"CommandLine": "ls"}).decision, "auto_approve")  # principal
+        for tool, args in others:
+            with self.subTest(tool=tool, args=args):
+                v = self.tier0(tool, args, origin=flush, allow_command_prefixes=["make docs"],
+                               always_ask_patterns=["notes"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                self.assertIn("project-memory", v.reason)
+
     # ------------------------------------------------------------------ Decision #6 carve-out
 
     def _agy_brain(self) -> tuple[Path, Path, Path]:

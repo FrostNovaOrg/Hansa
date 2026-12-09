@@ -345,7 +345,10 @@ class LocalHandoffTest(DeskCase):
                                    "replayed_messages": [{"role": "user", "text": message}]})
         self.assertNotEqual(host.driver.session_id, sid)
         self.assertEqual(host.replayed_history, handoff["replayed_messages"])
-        self.assertEqual(host.driver.turn_origin, "system")
+        # the recap quotes old posts and helper results: an untrusted origin of its own, never "system"
+        from hansa.acp_host.runtime import RECAP_ORIGIN
+
+        self.assertEqual(host.driver.turn_origin, RECAP_ORIGIN)
         self.assertEqual(host.driver.transcript.principal_requests, [])
         self.assertTrue(any("ECHO:[hansa] Context handoff" in e.get("text", "") and message in e["text"]
                             for e in events), events)
@@ -451,7 +454,7 @@ class LocalHandoffTest(DeskCase):
                 self.assertIn("unavailable", result["error"])
                 self.assertEqual(host.replayed_history, [])
                 self.assertFalse(any(e["type"] == "session_handoff" for e in events))
-                self.assertEqual((await host.driver.prompt("continue"))["text"], "ECHO:continue")
+                self.assertEqual((await host.driver.prompt("continue", origin="principal"))["text"], "ECHO:continue")
             finally:
                 await host.driver.close()
 
@@ -699,7 +702,7 @@ class ACPHostCoreTest(DeskCase):
             await drv.start()
             try:
                 await drv.new_session()
-                await drv.prompt("first")
+                await drv.prompt("first", origin="principal")
                 events.clear()
                 revision = drv.transcript.prefix_revision
 
@@ -714,7 +717,7 @@ class ACPHostCoreTest(DeskCase):
                                  [] if stale else [expected])
 
                 events.clear()
-                await drv.prompt("next")
+                await drv.prompt("next", origin="principal")
                 self.assertFalse(drv.context_used_stale)
                 self.assertEqual(drv.context_used, 4_200)
                 self.assertEqual([e["used"] for e in events if e["type"] == "usage_update"], [4_200])
@@ -789,8 +792,9 @@ class ACPHostCoreTest(DeskCase):
                 self.assertEqual(len(res["replayed_messages"]), session_driver.REPLAY_MAX_MESSAGES)
                 self.assertEqual(res["replayed_messages"][-1], {"role": "assistant", "text": "answer 29"})
                 self.assertFalse(any("keepalive" in m["text"] for m in res["replayed_messages"]))
-                self.assertEqual(drv.transcript.principal_requests[-1], "question 29")
-                self.assertNotIn('[hansa cache-keepalive] Reply "." only.', drv.transcript.principal_requests)
+                self.assertIn({"role": "user", "text": "question 29"}, res["replayed_messages"])
+                # replayed prompts are history: none of them is a principal request of the resumed session
+                self.assertEqual(drv.transcript.principal_requests, [])
                 self.assertEqual(len(drv.transcript.tool_calls), 30)
                 self.assertEqual(drv.context_used, 77_000)
                 self.assertEqual(drv.current_model, "gemini-4-hydrogen")  # kept: no model passed
@@ -800,6 +804,7 @@ class ACPHostCoreTest(DeskCase):
                 out = await drv.prompt("next", origin="principal")
                 self.assertEqual(out["text"], "ECHO:next")
                 self.assertEqual([e["type"] for e in events], ["usage_update", "text_chunk"])
+                self.assertEqual(drv.transcript.principal_requests, ["next"])
 
                 with self.assertRaises(RequestError) as missing_load:
                     await drv.resume_session("missing-1")
@@ -966,6 +971,7 @@ for line in sys.stdin:
                 # 1. Slow in-flight tool call MUST pause watchdog (no false stall_warning/timeout)
                 ok_res = await drv.prompt(
                     "SLOW_TOOL",
+                    origin="principal",
                     stall_warn_sec=0.15,
                     stall_abort_sec=0.30,
                     inspect_transcript_errors=True,
@@ -978,6 +984,7 @@ for line in sys.stdin:
                 with self.assertRaises(session_driver.ACPStallTimeoutError) as ctx:
                     await drv.prompt(
                         "HANG_MODEL",
+                        origin="principal",
                         stall_warn_sec=0.12,
                         stall_repeat_sec=0.1,
                         stall_abort_sec=0.30,
@@ -1071,6 +1078,7 @@ for line in sys.stdin:
             with self.assertRaises(session_driver.ACPStallTimeoutError) as ctx:
                 await drv.prompt(
                     "HANG",
+                    origin="principal",
                     stall_warn_sec=0.04,
                     stall_abort_sec=0.08,
                     cancel_grace_sec=0.5,
@@ -2842,9 +2850,11 @@ class ACPHostHardeningTest(DeskCase):
     def test_rt15_every_non_principal_origin_is_untrusted_for_approval(self) -> None:
         """A system turn (or any other non-principal one) is judged exactly like an untrusted [hansa] turn: a cold
         or warm operator's desk-note edit is not auto-approved (it goes to review, where the classifier sees an
-        untrusted origin) while a principal turn approves it; the coordinator's memory_save still auto-approves
-        under system (the pre-compact memory flush), and a hansa resume under system goes to review."""
+        untrusted origin) while a principal turn approves it; the coordinator's memory_save is denied under system
+        too (only the memory flush's own origin trusts it), and a hansa resume under system goes to review."""
         from hansa.acp_host.helper_broker import HelperSessionContext
+        from hansa.acp_host.runtime import RECAP_ORIGIN
+        from hansa.acp_host.session_driver import UNSET_TURN_ORIGIN
         from hansa.auto_approve import evaluate_tier0
         from hansa.auto_approve.evidence import EvidenceBudgetError, build_review_evidence
         from hansa.auto_approve.policy import MCP_MEMORY_SAVE, path_is_protected
@@ -2857,15 +2867,16 @@ class ACPHostHardeningTest(DeskCase):
                                   allow_command_prefixes=["make docs"]).decision
 
         (self.desk.root / "notes").mkdir(exist_ok=True)
-        for origin in ("system", "hansa_untrusted", "hansa_keepalive", "coordinator_delegation", " System "):
+        for origin in ("system", "hansa_untrusted", "hansa_keepalive", "coordinator_delegation", " System ",
+                       RECAP_ORIGIN, UNSET_TURN_ORIGIN):
             with self.subTest(tier0=origin):
                 self.assertEqual(tier0("write_to_file", note, "operator", origin), "review")
                 self.assertEqual(tier0("run_command", {"CommandLine": "make docs"}, "coordinator", origin), "review")
+                self.assertEqual(tier0(MCP_MEMORY_SAVE, {}, "coordinator", origin), "deny")
         self.assertEqual(tier0("write_to_file", note, "operator", "principal"), "auto_approve")
         self.assertEqual(tier0("run_command", {"CommandLine": "make docs"}, "coordinator", "principal"),
                          "auto_approve")
-        self.assertEqual(tier0(MCP_MEMORY_SAVE, {}, "coordinator", "system"), "auto_approve")
-        self.assertEqual(tier0(MCP_MEMORY_SAVE, {}, "coordinator", "hansa_untrusted"), "deny")
+        self.assertEqual(tier0(MCP_MEMORY_SAVE, {}, "coordinator", "principal"), "auto_approve")
         self.assertEqual(tier0("run_command", {"CommandLine": "hansa resume t1"}, "coordinator", "system"), "review")
         self.assertEqual(tier0("run_command", {"CommandLine": "hansa resume t1"}, "coordinator", "system"),
                          tier0("run_command", {"CommandLine": "hansa resume t1"}, "coordinator", "hansa_untrusted"))
@@ -2899,11 +2910,11 @@ class ACPHostHardeningTest(DeskCase):
                     self._hook_req(sid, "write_to_file", note, "standby" if warm else "operator", hint)))
                 results[(origin, warm)] = (seen_origin, res["decision"])
             helper_reviews = list(calls)
-            # the coordinator's own memory_save under system still auto-approves; hansa resume goes to review
+            # the coordinator's own memory_save under system is denied; hansa resume goes to review
             if origin == "system":
                 ms = asyncio.run(host._handle_pre_tool_use_rpc(self._hook_req("coord-1", MCP_MEMORY_SAVE, {},
                                                                               "coordinator", "")))
-                self.assertEqual(ms["decision"], "auto_approve", ms)
+                self.assertEqual(ms["decision"], "deny", ms)
                 before = len(calls)
                 rs = asyncio.run(host._handle_pre_tool_use_rpc(self._hook_req(
                     "coord-1", "run_command", {"CommandLine": "hansa resume t1"}, "coordinator", "")))
@@ -2919,6 +2930,53 @@ class ACPHostHardeningTest(DeskCase):
             for origin in ("system", "hansa_keepalive"):
                 self.assertEqual(results[(origin, warm)], results[("hansa_untrusted", warm)])
                 self.assertEqual(results[(origin, warm)], ("hansa_untrusted", "deny"))
+
+    def test_flush_and_recap_turns_are_judged_by_their_own_origins(self) -> None:
+        """Through the host and the production approval service: on the memory flush turn memory_save and
+        memory_search are approved and every other tool is denied at Tier 0, unreviewed; on the post-clear status
+        turn and the handoff recap turn, which quote posts, helper results and `hansa status` output, memory_save
+        is denied as on a [hansa] post."""
+        from unittest import mock
+
+        from hansa.acp_host import runtime
+        from hansa.auto_approve.policy import MCP_MEMORY_SAVE, MCP_MEMORY_SEARCH
+
+        flush_origin, recap_origin = "hansa_memory_flush", "hansa_recap"  # MEMORY_FLUSH_ORIGIN, RECAP_ORIGIN
+        host, _, calls = self._approval_host("principal")
+        drv = host.driver
+        drv.close_session = mock.AsyncMock()
+        host._open_coordinator_session = mock.AsyncMock()
+        host._hansa_status_snippet = mock.AsyncMock(return_value="desk status")
+        seen: dict = {}
+
+        def during(label):
+            async def reply():
+                drv.turn_origin = drv.prompts[-1][1]  # what the real driver does as its prompt starts
+                for tool, args in ((MCP_MEMORY_SAVE, {"ops": []}), (MCP_MEMORY_SEARCH, {"query": "plan"}),
+                                   ("run_command", {"CommandLine": "ls"})):
+                    res = await host._handle_pre_tool_use_rpc(self._hook_req("coord-1", tool, args, "coordinator",
+                                                                             ""))
+                    seen[(label, tool)] = res["decision"]
+                return {"text": "ok", "usage": {}}
+            return reply
+
+        drv.replies = [during("flush"), during("status"), during("handoff")]
+        with mock.patch.object(runtime, "set_turn_origin"), \
+                mock.patch.object(runtime, "build_pre_compact_prompt", return_value="[Memory Checkpoint] flush"), \
+                mock.patch.object(runtime, "mark_pre_compact_flushed"), \
+                mock.patch.object(runtime.plugin, "record_clear"):
+            asyncio.run(host.clear_session_with_memory_flush())
+            self.assertEqual(calls, [])  # nothing on the flush turn reached the classifier
+            asyncio.run(host._inject_session_handoff({"prompt": "[hansa] Context handoff from previous coordinator "
+                                                                "session", "recap_messages": [], "session_id": "x"}))
+        self.assertEqual(seen[("flush", MCP_MEMORY_SAVE)], "auto_approve")
+        self.assertEqual(seen[("flush", MCP_MEMORY_SEARCH)], "auto_approve")
+        self.assertEqual(seen[("flush", "run_command")], "deny")
+        for label in ("status", "handoff"):
+            self.assertEqual(seen[(label, MCP_MEMORY_SAVE)], "deny", label)
+            self.assertEqual(seen[(label, MCP_MEMORY_SEARCH)], "auto_approve", label)
+        self.assertEqual([o for _t, o in drv.prompts], [flush_origin, recap_origin, recap_origin])
+        self.assertEqual((runtime.MEMORY_FLUSH_ORIGIN, runtime.RECAP_ORIGIN), (flush_origin, recap_origin))
 
     def test_rt8_a_helper_stuck_in_initialize_ends_promptly_at_its_deadline(self) -> None:
         """A real agent process that never answers initialize and ignores SIGTERM: a 0.5s helper deadline returns
@@ -3017,7 +3075,7 @@ class ACPHostHardeningTest(DeskCase):
         async def run():
             driver = _HostDriver()
             host, events = self._host(driver, write_status_file=True)
-            await host.send_prompt("first")
+            await host.send_prompt("first", origin="principal")
             self.assertTrue(notify.turns_of(self.desk, os.getpid())["ok"])
 
             async def invalid_grant():
@@ -3035,11 +3093,11 @@ class ACPHostHardeningTest(DeskCase):
             with self.assertRaisesRegex(RuntimeError, "ping failed"):
                 await host.send_prompt("ping", origin="hansa_keepalive")
             with self.assertRaises(asyncio.CancelledError):
-                await host.send_prompt("interrupted")
+                await host.send_prompt("interrupted", origin="principal")
             self.assertEqual(notify.turns_of(self.desk, os.getpid()), failed)
             self.assertTrue(host._last_turn_failed)
             self.assertEqual(host._last_turn_error_kind, failed["error"])
-            await host.send_prompt("recovered")
+            await host.send_prompt("recovered", origin="principal")
             self.assertFalse(host._last_turn_failed)
             self.assertFalse(host._last_turn_error_kind)
             self.assertEqual(notify.turns_of(self.desk, os.getpid())["fails"], 0)
@@ -3047,19 +3105,19 @@ class ACPHostHardeningTest(DeskCase):
             lifecycle.on_turn_end.side_effect = RuntimeError("internal error during cleanup")
             with mock.patch.object(host, "lifecycle", lifecycle), mock.patch.object(host, "_write_status_file"):
                 with self.assertRaisesRegex(RuntimeError, "cleanup"):
-                    await host.send_prompt("finish the turn")
+                    await host.send_prompt("finish the turn", origin="principal")
             self.assertEqual(notify.turns_of(self.desk, os.getpid())["error"], "server_error")
             self.assertEqual((events[-1]["result"], events[-1]["error_kind"]), (None, "server_error"))
             with mock.patch.object(up, "record_turn", side_effect=OSError("cannot write")) as record:
-                self.assertEqual((await host.send_prompt("third"))["text"], "ok")
+                self.assertEqual((await host.send_prompt("third", origin="principal"))["text"], "ok")
                 driver.replies.append(RuntimeError("fourth failed"))
                 with self.assertRaisesRegex(RuntimeError, "fourth failed"):
-                    await host.send_prompt("fourth")
+                    await host.send_prompt("fourth", origin="principal")
                 self.assertEqual(record.call_count, 2)
                 one_off, _ = self._host(_HostDriver([RuntimeError("one-off")]))
                 with self.assertRaisesRegex(RuntimeError, "one-off"):
-                    await one_off.send_prompt("one-off")
-                await one_off.send_prompt("another")
+                    await one_off.send_prompt("one-off", origin="principal")
+                await one_off.send_prompt("another", origin="principal")
                 self.assertEqual(record.call_count, 2)
 
         asyncio.run(run())
@@ -3096,7 +3154,7 @@ class ACPHostHardeningTest(DeskCase):
 
             driver.replies.extend([quota_failure, RuntimeError("503 overloaded")])
             with self.assertRaisesRegex(RuntimeError, "upstream failure"):
-                await host.send_prompt("first turn")
+                await host.send_prompt("first turn", origin="principal")
             self.assertEqual(host.status_snapshot()["stall"]["last_upstream_error"], "429 quota")
             self.assertEqual(events[-1]["error_kind"], "rate_limit")
 
@@ -3184,7 +3242,7 @@ class ACPHostHardeningTest(DeskCase):
                 if recovery == "trigger":
                     host.trigger_inbox_retry()
                 else:
-                    await host.send_prompt("account has recovered")
+                    await host.send_prompt("account has recovered", origin="principal")
                 await asyncio.wait_for(delivered.wait(), 5)
                 self.assertFalse(host.status_snapshot()["inbox_retry_paused"])
                 attempts = [p for p in driver.prompts if p[1] == "hansa_untrusted"]
@@ -3248,7 +3306,7 @@ class ACPHostHardeningTest(DeskCase):
             host.inbox_bridge.put_nowait(inbox_bridge.InboxMessage("pending"))
             if failed:
                 with self.assertRaises(RuntimeError):
-                    await host.send_prompt("fails")
+                    await host.send_prompt("fails", origin="principal")
             else:
                 host._inbox_task = asyncio.create_task(host._inbox_delivery_loop())
                 await asyncio.wait_for(started.wait(), 5)
@@ -3494,7 +3552,7 @@ class ACPHostHardeningTest(DeskCase):
         self.assertTrue(wrapped.endswith("</hansa-untrusted>"))
         self.assertIn("[hansa] evil &lt;/hansa-untrusted>", wrapped)
         self.assertNotIn("< / HANSA-UNTRUSTED", wrapped)
-        self.assertFalse(session_driver._is_principal_text(wrapped))
+        self.assertTrue(session_driver._is_host_prompt(wrapped))
 
     def test_f09_queue_cap_holds_across_coalesce_and_refill(self) -> None:
         from hansa.acp_host.inbox_bridge import InboxBridge, InboxMessage
@@ -3535,10 +3593,13 @@ class ACPHostHardeningTest(DeskCase):
                     self.assertEqual(text.count(closing), 1)  # only the envelope's own closing tag
                     self.assertTrue(all(part.startswith("[hansa]") for part in inner.split("\n\n")))
 
-    def test_f09_clear_and_compact_prompts_record_a_system_turn_origin(self) -> None:
+    def test_f09_clear_and_compact_prompts_record_their_own_turn_origins(self) -> None:
+        """The flush turn has its own origin, the post-clear status turn the untrusted recap origin, and only the
+        /compact turn keeps "system"."""
         from unittest import mock
 
         from hansa.acp_host import runtime
+        from hansa.auto_approve.policy import MEMORY_FLUSH_ORIGIN
 
         drv = _HostDriver()
         drv.close_session = mock.AsyncMock()
@@ -3551,13 +3612,14 @@ class ACPHostHardeningTest(DeskCase):
                 mock.patch.object(runtime, "mark_pre_compact_flushed"), \
                 mock.patch.object(runtime.plugin, "record_clear"):
             asyncio.run(host.clear_session_with_memory_flush())
-            self.assertEqual([o for _t, o in drv.prompts], ["system", "system"])  # flush, post-clear status
-            self.assertEqual(origins, ["system", "system"])
+            # flush, post-clear status
+            self.assertEqual([o for _t, o in drv.prompts], [MEMORY_FLUSH_ORIGIN, runtime.RECAP_ORIGIN])
+            self.assertEqual(origins, [MEMORY_FLUSH_ORIGIN, runtime.RECAP_ORIGIN])
             origins.clear()
             asyncio.run(host.compact_with_memory_flush())  # flush, then /compact
-            self.assertEqual(origins, ["system", "system"])
+            self.assertEqual(origins, [MEMORY_FLUSH_ORIGIN, "system"])
             origins.clear()
-            asyncio.run(host.send_prompt("hello"))
+            asyncio.run(host.send_prompt("hello", origin="principal"))
             self.assertEqual(origins, ["principal"])
 
     def test_f09_memory_server_is_pinned_to_the_desk_and_lane_repos(self) -> None:
@@ -3870,7 +3932,71 @@ class ACPHostHardeningTest(DeskCase):
                 return {"stopReason": "end_turn"}
 
         drv._conn = Conn()
-        asyncio.run(drv.prompt("next turn"))
+        asyncio.run(drv.prompt("next turn", origin="principal"))
+        self.assertEqual(drv.turn_origin, "principal")
+
+    def test_driver_turn_origin_is_untrusted_until_a_prompt_of_its_session_sets_it(self) -> None:
+        """Before its session's first prompt a driver's turn origin is not "principal", so a coordinator tool call
+        then is judged as untrusted. A new or resumed session starts unset again (the last session's origin never
+        carries over), and a prompt sets the origin it names."""
+        from hansa.auto_approve import evaluate_tier0
+        from hansa.auto_approve.policy import MCP_MEMORY_SAVE
+
+        drv = self._driver()
+        self.assertNotEqual(drv.turn_origin.strip().lower(), "principal")
+        from hansa.acp_host.session_driver import UNSET_TURN_ORIGIN
+
+        self.assertEqual(drv.turn_origin, UNSET_TURN_ORIGIN)
+        for tool, args in ((MCP_MEMORY_SAVE, {}), ("run_command", {"CommandLine": "make docs"})):
+            v = evaluate_tier0(tool, args, role="coordinator", turn_origin=drv.turn_origin, cwd=self.desk.root,
+                               desk_root=self.desk.root, authorized_repos=[], allow_command_prefixes=["make docs"])
+            self.assertNotEqual(v.decision, "auto_approve", tool)
+        host, _ = self._host(drv)
+        drv.session_id = "s-0"
+        self.assertEqual(host._resolve_call_context("s-0", "coordinator", "", default_cwd=None)[2],
+                         UNSET_TURN_ORIGIN)
+
+        class Conn:
+            async def prompt(conn, **kwargs):
+                return {"stopReason": "end_turn"}
+
+        drv._conn = Conn()
+        asyncio.run(drv.prompt("go", origin="principal"))
+        self.assertEqual(drv.turn_origin, "principal")
+        drv._adopt_session("s-1")  # what session/new and a resume do
+        self.assertEqual(drv.turn_origin, UNSET_TURN_ORIGIN)
+        asyncio.run(drv.prompt("[hansa] post", origin="hansa_untrusted"))
+        self.assertEqual(drv.turn_origin, "hansa_untrusted")
+
+    def test_prompt_origin_has_no_default_on_the_driver_or_the_host(self) -> None:
+        """Every prompt names its origin: a caller that leaves it out is refused before anything is sent, never
+        given the principal's."""
+        import inspect
+
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        for fn in (session_driver.ACPProcessDriver.prompt, AntigravityCoordinatorHost.send_prompt,
+                   AntigravityCoordinatorHost._send_prompt_unlocked, AntigravityCoordinatorHost._driver_prompt):
+            with self.subTest(fn=fn.__qualname__):
+                param = inspect.signature(fn).parameters["origin"]
+                self.assertIs(param.default, inspect.Parameter.empty)
+                self.assertIs(param.kind, inspect.Parameter.KEYWORD_ONLY)
+        sent: list = []
+
+        class Conn:
+            async def prompt(conn, **kwargs):
+                sent.append(kwargs)
+                return {"stopReason": "end_turn"}
+
+        drv = self._driver()
+        drv.session_id = "s-1"
+        drv._conn = Conn()
+        host, _ = self._host(drv)
+        with self.assertRaises(TypeError):
+            drv.prompt("hello")
+        with self.assertRaises(TypeError):
+            host.send_prompt("hello")
+        self.assertEqual((sent, drv.transcript.principal_requests), ([], []))
 
     def test_rt4_an_abandoned_prompt_sends_session_cancel(self) -> None:
         class Conn:
@@ -3889,13 +4015,13 @@ class ACPHostHardeningTest(DeskCase):
             drv = self._driver()
             conn = Conn()
             drv._conn, drv.session_id = conn, "s-1"
-            task = asyncio.create_task(drv.prompt("hello"))
+            task = asyncio.create_task(drv.prompt("hello", origin="principal"))
             await asyncio.wait_for(conn.started.wait(), timeout=10)
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             # also a caller's deadline (as a helper's wall clock)
             with self.assertRaises(asyncio.TimeoutError):
-                await asyncio.wait_for(drv.prompt("again"), timeout=0.2)
+                await asyncio.wait_for(drv.prompt("again", origin="principal"), timeout=0.2)
             return conn.cancelled
 
         self.assertEqual(asyncio.run(run()), ["s-1", "s-1"])
@@ -4142,7 +4268,7 @@ class ACPHostHardeningTest(DeskCase):
                 policy={"enabled": False}, on_ping=host.run_keepalive_ping, clock=lambda: 1_000.0,
             )
             try:
-                await drv.prompt("setup")
+                await drv.prompt("setup", origin="principal")
                 lc.idle_since = 930.0  # past the idle-compaction delay
                 self.assertTrue(lc.idle_compact_pending())
                 events.clear()
@@ -4199,18 +4325,18 @@ class ACPHostHardeningTest(DeskCase):
             pending = hard_rotate > 0 and before >= hard_rotate
             try:
                 sid = host.driver.session_id
-                self.assertEqual((await host.send_prompt("first"))["text"], "ECHO:first")
+                self.assertEqual((await host.send_prompt("first", origin="principal"))["text"], "ECHO:first")
                 self.assertEqual(host.driver.session_id, sid)
                 self.assertEqual(host.driver.context_used, before)
                 self.assertTrue(host.driver.context_used_stale)
                 self.assertIs(host._pending_post_compact_hard_rotate, pending)
                 self.assertIs(any("hard_rotate" in e.get("text", "") and "next turn" in e["text"] for e in events), pending)
 
-                self.assertEqual((await host.send_prompt("no reading"))["text"], "ECHO:no reading")
+                self.assertEqual((await host.send_prompt("no reading", origin="principal"))["text"], "ECHO:no reading")
                 self.assertEqual(host.driver.session_id, sid)
                 self.assertIs(host._pending_post_compact_hard_rotate, pending)
 
-                result = await host.send_prompt("next")
+                result = await host.send_prompt("next", origin="principal")
                 self.assertEqual(result["text"], "ECHO:next")
                 self.assertEqual(result["session_id"], sid)
                 self.assertFalse(host._pending_post_compact_hard_rotate)
@@ -4239,7 +4365,7 @@ class ACPHostHardeningTest(DeskCase):
         async def run(action):
             host, _ = await self._start_compaction_host({"first": [(500_000, 1_048_576)], "/compact": []})
             try:
-                await host.send_prompt("first")
+                await host.send_prompt("first", origin="principal")
                 previous = host.driver
                 self.assertTrue(previous.context_used_stale)
                 self.assertTrue(host._pending_post_compact_hard_rotate)
@@ -4298,7 +4424,7 @@ class ACPHostHardeningTest(DeskCase):
         for what in ("keepalive ping", "/compact", "during turn", "memory flush", "post-clear status prompt"):
             self.assertTrue(any(what in line for line in wedged), what)
         self.assertEqual([o for _t, o in drv.prompts],
-                         ["hansa_keepalive", "system", "principal", "system", "system"])
+                         ["hansa_keepalive", "system", "principal", "hansa_memory_flush", runtime.RECAP_ORIGIN])
         self.assertFalse(host._turn_lock.locked())
 
     def test_pm1_a_memory_state_write_failure_never_leaves_the_turn_busy(self) -> None:
@@ -4311,7 +4437,7 @@ class ACPHostHardeningTest(DeskCase):
         host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=False))
         host.keepalive = mock.Mock()
         with mock.patch.object(runtime, "set_turn_origin", side_effect=OSError("state not writable")):
-            res = asyncio.run(host.send_prompt("hello"))
+            res = asyncio.run(host.send_prompt("hello", origin="principal"))
         self.assertEqual(res["text"], "ok")
         host.lifecycle.on_turn_end.assert_called_once()
         host.keepalive.on_real_turn_end.assert_called_once()
@@ -4361,7 +4487,7 @@ class ACPHostHardeningTest(DeskCase):
 
         async def run():
             try:
-                return await host.send_prompt("question")
+                return await host.send_prompt("question", origin="principal")
             except BaseException as exc:  # noqa: BLE001
                 return exc
 
@@ -4425,7 +4551,7 @@ class ACPHostHardeningTest(DeskCase):
 
                 async def run():
                     try:
-                        return await host.send_prompt("question")
+                        return await host.send_prompt("question", origin="principal")
                     except BaseException as exc:  # noqa: BLE001
                         return exc
 
@@ -4456,7 +4582,7 @@ class ACPHostHardeningTest(DeskCase):
 
         host._flush_memory_if_warranted = flush_wedged_and_lost_the_driver
         with self.assertRaises(RuntimeError):
-            asyncio.run(host.send_prompt("question"))
+            asyncio.run(host.send_prompt("question", origin="principal"))
         ends = [e for e in events if e.get("type") == "turn_end"]
         self.assertEqual(len(ends), 1)
         self.assertIsNone(ends[0]["result"])
@@ -4475,7 +4601,7 @@ class ACPHostHardeningTest(DeskCase):
 
                 async def run():
                     try:
-                        return await host.send_prompt("next question")
+                        return await host.send_prompt("next question", origin="principal")
                     except BaseException as exc:  # noqa: BLE001
                         return exc
 
@@ -4527,7 +4653,7 @@ class ACPHostHardeningTest(DeskCase):
 
         async def run():
             try:
-                return await host.send_prompt("question")
+                return await host.send_prompt("question", origin="principal")
             except BaseException as exc:  # noqa: BLE001
                 return exc
 
@@ -4595,10 +4721,10 @@ class ACPHostHardeningTest(DeskCase):
 
         async def run() -> None:
             with self.assertRaises(RuntimeError):
-                await host.send_prompt("first")
+                await host.send_prompt("first", origin="principal")
             with self.assertRaises(asyncio.CancelledError):
-                await host.send_prompt("second")
-            await host.send_prompt("third")
+                await host.send_prompt("second", origin="principal")
+            await host.send_prompt("third", origin="principal")
 
         asyncio.run(run())
         kinds = [e["type"] for e in events if e.get("type") in ("turn_start", "turn_end")]
@@ -4955,7 +5081,7 @@ class ACPHostHardeningTest(DeskCase):
                 flushed.assert_called_once_with(drv.session_id)
             self.assertTrue(lc.tried_compact)
             self.assertFalse(await host._run_pre_sleep_compact())
-            self.assertEqual(drv.prompts, [("flush memory", "system"), ("/compact", "system")])
+            self.assertEqual(drv.prompts, [("flush memory", "hansa_memory_flush"), ("/compact", "system")])
             self.assertEqual(ka.paused_reason, "idle_expired")
             await ka.aclose()
             await lc.aclose()
@@ -5010,7 +5136,7 @@ class ACPHostHardeningTest(DeskCase):
                 return {"text": "compacted"}
 
             drv.replies = [{"text": "answer"}, shrink]
-            self.assertEqual((await host.send_prompt("question"))["text"], "answer")
+            self.assertEqual((await host.send_prompt("question", origin="principal"))["text"], "answer")
             self.assertEqual(observed, [(True, 40_000, False), (False, 40_000, True)])
             self.assertEqual(lc.context_used, 40_000)
             await ka.aclose()
@@ -5044,7 +5170,7 @@ class ACPHostHardeningTest(DeskCase):
         async def run():
             ping = asyncio.create_task(host.run_keepalive_ping("ping"))
             await asyncio.wait_for(started.wait(), 5)
-            answer = await asyncio.wait_for(host.send_prompt("real question"), timeout=10)
+            answer = await asyncio.wait_for(host.send_prompt("real question", origin="principal"), timeout=10)
             return await ping, answer
 
         ping_res, answer = asyncio.run(run())
@@ -5205,7 +5331,7 @@ class ACPHostHardeningTest(DeskCase):
             await asyncio.wait_for(started.wait(), 5)
             first = asyncio.create_task(host.cancel_turn())
             await asyncio.wait_for(drv.cancelled.wait(), 5)
-            second = asyncio.create_task(host.send_prompt("question"))
+            second = asyncio.create_task(host.send_prompt("question", origin="principal"))
             await asyncio.wait_for(both_cancelled.wait(), 5)
             second.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -6995,7 +7121,7 @@ class UIBridgeHardeningTest(DeskCase):
                 host.driver.replies = [initial_turn]
                 await host.send_prompt(text, origin=origin)
             else:
-                await host.send_prompt(text)
+                await host.send_prompt(text, origin="principal")
                 if text == "ordinary prompt":
                     send(rec, {"type": "quit"})
 
@@ -7960,7 +8086,7 @@ class BackgroundHelperTest(DeskCase):
                 self.assertTrue(text.rstrip().endswith("</hansa-untrusted>"))
                 self.assertIn(res["run_id"], text)
                 self.assertIn("Found it", text)
-                self.assertFalse(session_driver._is_principal_text(text))
+                self.assertTrue(session_driver._is_host_prompt(text))
                 self.assertEqual(self.driver.transcript.principal_requests, ["Investigate the flaky test"])
                 received = [e for e in self._types("inbox_received") if e.get("source") == "background_helper"]
                 self.assertEqual([e["run_id"] for e in received], [res["run_id"]])
@@ -8775,7 +8901,7 @@ class MidTurnSteeringTest(DeskCase):
 
         host.driver.replies = [failing]
         with self.assertRaises(RuntimeError):
-            asyncio.run(host.send_prompt("again"))
+            asyncio.run(host.send_prompt("again", origin="principal"))
         self.assertFalse(is_awaiting_checkpoint("coord-1"))
         end = [e for e in events if e.get("type") == "turn_end"][-1]
         self.assertIn("error", end)
@@ -9059,7 +9185,7 @@ class MidTurnSteeringTest(DeskCase):
 
         host.driver.replies = [failing]
         with self.assertRaises(RuntimeError):
-            asyncio.run(host.send_prompt("again"))
+            asyncio.run(host.send_prompt("again", origin="principal"))
         self.assertEqual(host._turn_seen_invocation_nums, set())
         end = [e for e in events if e.get("type") == "turn_end"][-1]
         self.assertIn("error", end)
