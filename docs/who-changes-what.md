@@ -182,7 +182,10 @@ coordinator for every command run in a Claude Code session, whatever
 `HANSA_ROLE` says there. It has three helpers: `scout` and `reviewer` only
 read (their shell runs reading commands only: `grep`, `find`, `ls`, `cat`,
 `head`, `tail`, `wc`, `stat`, `pwd`, and hansa's `show`, `diff`, `git`,
-`status`, `explain`, one at a time; in a `find` or `hansa` command a pattern
+`status`, `explain`, `help`, `decisions`, `changelog`, `cost`, `desks` with
+or without `--json`, `goal list`, `goal show`, `lane` alone, `gaps` alone
+or as `gaps --all` or `gaps show ID`, and `notes` without options or the
+word `archive`, one at a time; in a `find` or `hansa` command a pattern
 or any unusual character goes inside single quotes, as in
 `find . -name '*.py'`: outside quotes only letters, digits and
 `_ @ % + = : , . / ~ -` pass there, and a backslash only inside single
