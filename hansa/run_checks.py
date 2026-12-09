@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import account
+from . import account, gaps
 from .desk import (
     Desk, LANE_MERGE_BATCH, LANE_TIMEOUT_MIN, merge_hold_message, merge_message, message_fallback, now, provider_entry,
     read_json, release_files_by_lane, release_files_in, write_bytes, write_json,
@@ -898,6 +898,7 @@ def record_merged(desk: Desk, tid: str, m: dict, *, commit: str, repo, base: str
                     merge_repo=str(Path(repo).expanduser().resolve()), merge_base=base, **fields,
                     unverified=note or None, merge_message_note=message_note or None)
     close_verification(desk, m, f"closed: {tid} was merged")
+    gaps.settle_queued(desk)
     return m
 
 
@@ -992,6 +993,7 @@ def record_batch_landing(desk: Desk, saved: dict, journal: Path) -> dict:
                    command=result["command"], members=result["batch"], check_task=tid,
                    **({"recheck": True, "by": mc.get("by", "")} if mc.get("recheck") else {}))
     journal.unlink(missing_ok=True)
+    gaps.settle_queued(desk)
     return desk.meta(tid)
 
 

@@ -110,7 +110,7 @@ they show what is merged, missing evidence and released; `show` also gives the g
 | `hansa release [L [TARGET] ["<note>"]]`, `--show ID`, `--stop ID`, `yes\|no ID CODE` | ask for or list releases; `--show`: its kept output; `--stop`: call it off, and stop a running watch; answer one |
 | `hansa changelog L [TARGET]` | list workers' changelog lines for the next release |
 | `hansa notes [PATH]` / `notes archive FILE HEADING` | notes/ with headings / move a section out |
-| `hansa gaps [--all]` / `gaps show ID` / `gaps mark ID fixed\|later\|wontfix "why"` | notes |
+| `hansa gaps [--all]` / `gaps show ID` / `gaps mark ID fixed\|later\|wontfix "why"\|queued T` | notes |
 | `hansa goal add\|list\|show\|done\|drop\|reopen\|tie` | goals and the work tied to them. More: `hansa help intent-records` |
 | `hansa decide "<text>" --why W` / `hansa decisions` | record a product decision / the current ones |
 | `hansa ping [NAME]` | one short answer from a provider (or all); a good one ends a usage-limit, lost-login or unknown-model rest; a credit rest waits for the principal |

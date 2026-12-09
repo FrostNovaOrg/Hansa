@@ -4217,13 +4217,16 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                                                                "unpriced-goal-model": {"in": 7}})
         return missing, released
 
-    def known_gap_records(self):
+    def record_gap_notes(self, tid, report):
         from hansa import gaps
-        tid = self.desk.new_task("Closed <b>task</b>", state="cancelled", closed="no further work")
         vid = self.desk.new_task("Verify the task", kind="verify", parent=tid, state="done", closed="reviewed")
-        records = gaps.collect(self.desk, self.desk.meta(vid),
-                               "## Notes\n- <b>x</b> & <script>text</script>\n- Deferred gap.\n- Accepted gap.", now())
+        records = gaps.collect(self.desk, self.desk.meta(vid), report, now())
         self.desk.update(vid, verification_notes=records)
+        return vid
+
+    def known_gap_records(self):
+        tid = self.desk.new_task("Closed <b>task</b>", state="cancelled", closed="no further work")
+        vid = self.record_gap_notes(tid, "## Notes\n- <b>x</b> & <script>text</script>\n- Deferred gap.\n- Accepted gap.")
         self.hansa("gaps", "mark", f"{vid}.2", "later", "When this code changes")
         self.hansa("gaps", "mark", f"{vid}.3", "wontfix", "<b>Outside scope</b>")
         return tid, vid
@@ -5584,8 +5587,8 @@ else if (ask === "gaps") (async () => {
     : ["Note ID", "Task", "Note", "Mark", "Why", "Marked by", "Marked at"]), "columns untranslated");
   const options = descendants(root, "option");
   check(JSON.stringify(options.map(el => el.textContent)) === JSON.stringify(zh
-    ? ["未标记或以后处理", "全部", "尚未标记", "以后处理", "不修复", "已修复"]
-    : ["Unmarked and later", "All", "None yet", "Later", "Won’t fix", "Fixed"]), "filters untranslated");
+    ? ["未标记或以后处理", "全部", "尚未标记", "以后处理", "不修复", "已修复", "已安排修复"]
+    : ["Unmarked and later", "All", "None yet", "Later", "Won’t fix", "Fixed", "Queued"]), "filters untranslated");
   check(options.find(el => el.value === "open").attrs.selected === "", "default filter not selected");
   sameIds([notes[0].id, notes[1].id]);
   check(rows()[0].kids[3].textContent === run("T.gapMarks.none"), "unmarked label missing");
@@ -5596,7 +5599,8 @@ else if (ask === "gaps") (async () => {
     if (n.mark.kind) {
       const why = descendants(row.kids[4], "pre")[0];
       check(why.textContent === n.mark.why && why.kids[0] instanceof Text, "reason not plain text");
-      check(row.kids[3].textContent === run(`T.gapMarks.${n.mark.kind}`), "mark not translated");
+      const label = run(`T.gapMarks.${n.mark.kind}`) + (n.mark.task ? " " + n.mark.task : "");
+      check(row.kids[3].textContent === label, "mark not translated or missing its task");
       check(row.kids[5].textContent === n.mark.by && row.kids[6].textContent === run(`when(${n.mark.at})`), "mark attribution missing");
     }
   }
@@ -5610,6 +5614,13 @@ else if (ask === "gaps") (async () => {
   await choose("none"); sameIds([notes[0].id]);
   await choose("later"); sameIds([notes[1].id]);
   await choose("wontfix"); sameIds([notes[2].id]);
+  await choose("queued"); sameIds([notes[3].id]);
+  const fix = descendants(rows()[0].kids[3], "button")[0];
+  check(fix.textContent === notes[3].mark.task && fix.attrs["data-task-link"] === notes[3].mark.task, "fix task not linked");
+  await fix.click();
+  await until(() => descendants(box, "pre").some(el => el.textContent.includes("Fix the gap")));
+  check(apiRequests.some(r => r.path === "/api/task?id=" + notes[3].mark.task), "fix task details not opened");
+  await choose("wontfix");
   // Returning to the tab reads the latest decision and preserves the selected filter.
   notes[2].mark = {kind:"fixed", why:"New reason", by:"coordinator", at:1700000000};
   await run('show("gaps")'); sameIds([]);

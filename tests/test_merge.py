@@ -1406,6 +1406,12 @@ class MergeTest(DeskCase):
 
         direct, plain, holder = finished(10), finished(11), finished(12)
         checks = {t: verified(t) for t in (checked, *members, direct, plain)}
+        earlier = self.desk.new_task("Earlier fix", lane="a", state="replaced", replaced_by=direct, ended_as="failed")
+        self.desk.update(direct, parent=earlier)
+        noted = (checked, *members, direct, plain)
+        gap_verification = self.record_gap_notes(holder, "## Notes\n" + "\n".join(f"- Follow-up for {t}" for t in noted))
+        for i, task in enumerate(noted, 1):
+            self.hansa("gaps", "mark", f"{gap_verification}.{i}", "queued", earlier if task == direct else task)
         (gates / checked).touch()
         self.assertEqual(self.settle_merge(d, checked)["state"], "merged")  # land_merge
         merged = self.batch_finish(d, members, gates)  # land_merge_batch, record_batch_landing
@@ -1435,6 +1441,9 @@ class MergeTest(DeskCase):
             self.git_out("merge-base", "--is-ancestor", m["merge_commit"], "main")
         for t, vid in checks.items():
             self.assertEqual(self.desk.meta(vid).get("closed"), f"closed: {t} was merged")
+        marks = [n["mark"] for n in self.desk.meta(gap_verification)["verification_notes"]]
+        self.assertEqual([(m["kind"], m["why"], m["by"]) for m in marks],
+                         [("fixed", f"{t} merged", "hansa") for t in noted])
 
     def test_a_merge_that_waited_is_checked_when_the_base_moved_meanwhile(self):
         d, t1, _ = self.two_lanes(check="sleep 1; test -f README.md")
