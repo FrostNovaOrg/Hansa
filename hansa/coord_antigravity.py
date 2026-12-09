@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import AGY_SESSION_MARK, account, without_session
+from . import AGY_SESSION_MARK, account, session_value, without_session
 from .desk import EFFORTS, Desk, model_name_ok, program, read_json, write_json
 
 MAX_RULE_BYTES = 22_000  # Safety margin under Antigravity's 24,000-byte per-file rule cap
@@ -656,6 +656,24 @@ def resolve_antigravity_bin(provider: dict[str, Any] | None = None, env: dict[st
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     raise RuntimeError("agy CLI not found; install Antigravity CLI or set provider antigravity_path / HANSA_ANTIGRAVITY_BIN")
+
+
+# What a shell inside an Antigravity coordinator's session holds: hansa's mark (every agy the coordinator starts: its
+# own, its helpers' and its reviewing model's), the coordinator's pid (one with a follower) and the policy hook's
+# socket (the coordinator's and its helpers' agy). `hansa coordinator -p TEXT` run from there would hand text an
+# agent chose to a new coordinator as the principal's prompt, so it is refused there (one_off_refusal).
+ONE_OFF_SESSION_NAMES = (AGY_SESSION_MARK, "HANSA_COORDINATOR_PID", "HANSA_HOOK_RPC_SOCKET")
+
+
+def one_off_refusal() -> str:
+    """Why `hansa coordinator -p` does not start here, in one line: '' from a plain shell; the reason when this
+    process runs inside a coordinator's session (ONE_OFF_SESSION_NAMES, as hansa was started with them)."""
+    held = [k for k in ONE_OFF_SESSION_NAMES if session_value(k)]
+    if not held:
+        return ""
+    return (f"hansa: hansa coordinator -p runs inside a coordinator's session here ({', '.join(held)} set), where "
+            "its prompt would count as the principal's; nothing was started. The principal runs it from a terminal "
+            "of their own.")
 
 
 def coordinator_antigravity_env(

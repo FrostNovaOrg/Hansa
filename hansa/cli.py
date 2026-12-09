@@ -2995,6 +2995,11 @@ def _antigravity_preflight(desk: Desk, rest: list[str]) -> dict:
     if opts["version"]:
         print(f"hansa {build()} (antigravity ACP coordinator)")
         raise SystemExit(0)
+    # -p from a shell inside a coordinator's session: the prompt would count as the principal's (run_one_off
+    # refuses it too); refused here before the desk is prepared
+    refused = coord_antigravity.one_off_refusal() if opts["print"] else ""
+    if refused:
+        raise SystemExit(refused)
     coord_antigravity.assert_not_cross_account_root(desk)
     from .acp_host import acp_available
     if not acp_available():

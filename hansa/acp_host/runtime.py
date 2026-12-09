@@ -50,6 +50,7 @@ from ..coord_antigravity import (
     coordinator_antigravity_env,
     load_policy,
     map_effort,
+    one_off_refusal,
     policy_path,
     prepare_antigravity_desk,
     resolve_antigravity_bin,
@@ -1659,20 +1660,7 @@ class AntigravityCoordinatorHost:
             )
 
             # 3. Start Pseudo-Subagent Helper Broker + background warm pool
-            self.helper_broker = HelperBroker(
-                desk=self.desk,
-                command_factory=lambda _role: self._build_acp_command(process_per_session=True),
-                base_env=self.env,
-                hook_rpc_socket=str(self.hook_rpc_socket),
-                authorized_repos=self.repos,
-                policy=self.policy,
-                coordinator_model=self.model,
-                on_event=self._handle_driver_event,
-                on_permission=self._handle_permission,
-                on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
-                warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
-                provider_name=self.provider_name,
-            )
+            self.helper_broker = self._create_helper_broker()
             self.helper_broker.schedule_warm_up()
 
             # 4. Start Context Lifecycle Manager & Prompt-Cache Keepalive Manager
@@ -1746,7 +1734,32 @@ class AntigravityCoordinatorHost:
             on_permission=self._handle_permission,
             transcript_home=home_dir,
             pause_watchdog_fn=self._should_pause_coordinator_watchdog,
+            arm_transcript=self._arm_transcript,
         )
+
+    def _create_helper_broker(self) -> HelperBroker:
+        return HelperBroker(
+            desk=self.desk,
+            command_factory=lambda _role: self._build_acp_command(process_per_session=True),
+            base_env=self.env,
+            hook_rpc_socket=str(self.hook_rpc_socket),
+            authorized_repos=self.repos,
+            policy=self.policy,
+            coordinator_model=self.model,
+            on_event=self._handle_driver_event,
+            on_permission=self._handle_permission,
+            on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
+            warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
+            provider_name=self.provider_name,
+            # each helper session's transcript gets read hashing as it is created, as the coordinator's does
+            arm_transcript=self._arm_transcript,
+        )
+
+    def _arm_transcript(self, transcript: Any, cwd: Path) -> None:
+        """Set up read hashing on a session transcript as soon as a driver creates it (the approval service's
+        `arm_transcript`), so even the first read of a session is hashed when it starts."""
+        if self.auto_approve is not None:
+            self.auto_approve.arm_transcript(transcript, cwd)
 
     async def _respawn_coordinator_driver(self) -> None:
         dropped = self._reset_steering("coordinator respawned")
@@ -3441,7 +3454,14 @@ async def run_one_off(
     resume_session_id: str = "",
     continue_last: bool = False,
 ) -> int:
-    """Execute a single headless coordinator prompt (`hansa coordinator -p ...`) over Antigravity ACP."""
+    """Execute a single headless coordinator prompt (`hansa coordinator -p ...`) over Antigravity ACP.
+
+    Started from a shell inside a coordinator's session (coord_antigravity.one_off_refusal) it starts nothing: it
+    says why in one line on stderr and returns 1, as the prompt would count as the principal's."""
+    refused = one_off_refusal()
+    if refused:
+        print(refused, file=sys.stderr, flush=True)
+        return 1
     host = AntigravityCoordinatorHost(
         desk,
         provider_name=provider_name,

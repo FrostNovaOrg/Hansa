@@ -162,6 +162,10 @@ class PermissionPromptEvent:
     created_at: float = field(default_factory=time.time)
 
 
+READ_TOOL_NAMES = ("read_file", "view_file", "read")
+MAX_TOOL_OUTPUT_CHARS = 16_000
+
+
 @dataclass
 class ToolCallRecord:
     tool_call_id: str
@@ -172,6 +176,11 @@ class ToolCallRecord:
     is_error: bool = False
     complete_read: bool = False
     timestamp: float = field(default_factory=time.time)
+    # For a read tool: SHA-256 of the named file's content, taken when the read's result was recorded. "" when it
+    # was not taken: no snapshot function, a file that may not or cannot be read again, or content that differed
+    # between the start of the read and its result. A review compares it with the file as it is then.
+    read_sha256: str = ""
+    read_sha256_before: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -186,6 +195,18 @@ class TranscriptBuffer:
     prefix_revision: int = 0
     max_requests: int = 32
     max_tool_calls: int = 64
+    # (a read tool's arguments) -> SHA-256 hex of the file they name, or "" when it may not or cannot be read.
+    # Installed by the approval service (which knows the protected paths); without it no read is ever vouched for.
+    read_snapshot: Optional[Callable[[dict[str, Any]], str]] = field(default=None, repr=False, compare=False)
+
+    def _snapshot_read(self, args: dict[str, Any]) -> str:
+        if self.read_snapshot is None:
+            return ""
+        try:
+            digest = self.read_snapshot(args)
+        except Exception:  # noqa: BLE001 - a failed snapshot only means the read is not vouched for
+            return ""
+        return digest if isinstance(digest, str) else ""
 
     def record_principal_request(self, text: str) -> None:
         cleaned = (text or "").strip()
@@ -204,7 +225,7 @@ class TranscriptBuffer:
             return
         low = (name or "").lower()
         complete_read = (
-            low in ("read_file", "view_file", "read")
+            low in READ_TOOL_NAMES
             and "StartLine" not in args
             and "EndLine" not in args
             and "start_line" not in args
@@ -217,6 +238,8 @@ class TranscriptBuffer:
             args=dict(args) if isinstance(args, dict) else {},
             complete_read=complete_read,
         )
+        if low in READ_TOOL_NAMES and self.read_snapshot is not None:
+            rec.read_sha256_before = self._snapshot_read(rec.args)
         self._by_id[tool_call_id] = rec
         self.tool_calls.append(rec)
         if len(self.tool_calls) > self.max_tool_calls:
@@ -237,9 +260,19 @@ class TranscriptBuffer:
         if status:
             rec.status = status
         if output_text:
-            rec.output_text = output_text[-16_000:]
+            rec.output_text = output_text[-MAX_TOOL_OUTPUT_CHARS:]
+            if len(output_text) > MAX_TOOL_OUTPUT_CHARS:
+                rec.complete_read = False  # only the tail is kept: never the whole file
+            if rec.name.lower() in READ_TOOL_NAMES:
+                # The file as it is now that its content has been returned; kept only when a hash was also taken
+                # before the read started and the two agree, so the hash is the hash of what was read. A read
+                # whose start was not hashed (recorded before hashing was set up) is never vouched for.
+                after = self._snapshot_read(rec.args)
+                before = rec.read_sha256_before
+                rec.read_sha256 = after if (before is not None and before == after) else ""
         if is_error or status == "failed":
             rec.is_error = True
+            rec.read_sha256 = ""
 
 
 def _extract_tool_output_text(raw_output: Any, content: Any) -> str:
@@ -546,6 +579,7 @@ class ACPProcessDriver:
         on_permission: PermissionHandler | None = None,
         transcript_home: Path | None = None,
         pause_watchdog_fn: Callable[[], bool] | None = None,
+        arm_transcript: Callable[[TranscriptBuffer, Path], None] | None = None,
     ) -> None:
         if _ACP_IMPORT_ERROR is not None:
             raise RuntimeError(
@@ -561,6 +595,9 @@ class ACPProcessDriver:
         self._on_permission = on_permission
         self._transcript_home = Path(transcript_home) if transcript_home is not None else None
         self._pause_watchdog_fn = pause_watchdog_fn
+        # (a live transcript, its session's working folder): sets up read hashing (the approval service's
+        # `arm_transcript`) as soon as the transcript exists, so the start of its first read is hashed too.
+        self._arm_transcript_fn = arm_transcript
 
         self._proc: asyncio.subprocess.Process | None = None
         # RT-10: the agent's own process group (it starts a new session), recorded at spawn
@@ -584,7 +621,7 @@ class ACPProcessDriver:
         self._in_compact = False
         self._compact_context_before = 0
         self.turn_origin: str = "principal"
-        self.transcript = TranscriptBuffer()
+        self.transcript = self._armed(TranscriptBuffer(), self.cwd)
 
         self._text_chunks: list[str] = []
         self._tool_calls_this_turn: int = 0
@@ -619,6 +656,15 @@ class ACPProcessDriver:
     @property
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
+
+    def _armed(self, transcript: TranscriptBuffer, cwd: Path) -> TranscriptBuffer:
+        """`transcript` with read hashing set up (when this driver was given the function for it)."""
+        if self._arm_transcript_fn is not None:
+            try:
+                self._arm_transcript_fn(transcript, Path(cwd))
+            except Exception:  # noqa: BLE001 - not set up: its reads are then not vouched for until a review arms it
+                pass
+        return transcript
 
     async def _spawn_process(self) -> None:
         self._proc = await asyncio.create_subprocess_exec(
@@ -711,7 +757,7 @@ class ACPProcessDriver:
             timeout=30.0,
         )
         dumped = _to_plain_dict(resp)
-        self.transcript = TranscriptBuffer()
+        self.transcript = self._armed(TranscriptBuffer(), Path(cwd or self.cwd))
         self.context_used = 0
         self.context_size = DEFAULT_CONTEXT_SIZE  # a new session: never the previous one's capacity
         self._adopt_session(str(dumped.get("sessionId") or ""))
@@ -894,7 +940,8 @@ class ACPProcessDriver:
             ctx = None
             ctx_size = None
         dumped = _to_plain_dict(resp)
-        self.transcript = replay_transcript
+        # armed only now: a read replayed from history was not hashed when it was made, so it is never vouched for
+        self.transcript = self._armed(replay_transcript, Path(cwd or self.cwd))
         self.context_used = int(ctx) if ctx is not None else (context_before if same_session else 0)
         if not same_session:
             # this session's capacity as its own usage reported it, else the default: never another session's

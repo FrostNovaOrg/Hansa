@@ -1751,6 +1751,11 @@ ALLOWED_WHOLE = ("status", "show", "diff", "git", "wait", "explain", "cost", "ch
 ALLOWED_EXACT = ("desks", "desks --json", "lane")  # only as written: the lists
 ALLOWED_SUB = ("lane set", "lane brief", "lane try")  # these subcommands, with any arguments
 WIDE_RULE = "Bash(hansa:*)"  # what an older hansa allowed: every hansa command, without a question
+# The hansa commands that start a coordinator's session, whose first prompt (`hansa coordinator -p TEXT`) or resumed
+# conversation counts as the principal's own: the principal's to run, from a terminal of their own. The Antigravity
+# coordinator's approval floor (auto_approve/policy.py) refuses them outright from every agent's shell, with any
+# options, chained, wrapped or quoted, and never asks its reviewing model about them.
+SESSION_STARTS = ("coordinator", "up")
 
 
 def allow_rules() -> list:
