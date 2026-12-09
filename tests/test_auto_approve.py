@@ -66,26 +66,31 @@ class ApprovalTuiTest(DeskCase):
             ))
 
     def test_approval_dismiss_id_last_and_alias(self):
-        from hansa.acp_host.tui import _handle_slash_command
+        from hansa.acp_host.tui import ShownChallenges, _handle_slash_command
 
         host = unittest.mock.Mock()
         registry = host.auto_approve.challenges = ChallengeRegistry()
         by_id = self.register_challenge(registry, "by-id")
         newest = self.register_challenge(registry, "newest")
         older = self.register_challenge(registry, "older")
-        newest.created_at, older.created_at = 20, 10
+        # `last` is the newest challenge the screen announced, resolved by the screen when the line is read
+        shown = ShownChallenges()
+        for challenge in (older, newest):
+            shown.note({"type": "approval_challenge", "tool_call_id": challenge.tool_call_id,
+                        "challenge": challenge.challenge})
 
         async def run():
             for command, selected in ((f"/approval dismiss {by_id.tool_call_id}", by_id),
-                                      ("/approval dismiss last", newest),
+                                      (shown.resolve("/approval dismiss last")[0], newest),
                                       (f"/approve dismiss {older.challenge}", older)):
                 lines = []
                 self.assertFalse(await _handle_slash_command(host, command, lines.append))
                 self.assertIn("Dismissed", lines[0])
                 self.assertIn(selected.tool_call_id, lines[0])
                 self.assertNotIn(selected, registry.list_challenges())
+            self.register_challenge(registry, "pending")
             for command, message in (("/approval dismiss missing", "No active challenge"),
-                                     ("/approval dismiss last", "No active approval challenge"),
+                                     ("/approval dismiss last", "nothing dismissed"),  # unresolved: never guessed
                                      ("/approval dismiss", "dismiss <id|last>")):
                 lines = []
                 self.assertFalse(await _handle_slash_command(host, command, lines.append))

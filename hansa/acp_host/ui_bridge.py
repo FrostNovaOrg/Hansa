@@ -491,6 +491,7 @@ async def _run_pi_tui_async(
         _handle_slash_command,
         _turns_held,
         after_turns_released,
+        approval_detail,
         auth_error_notice,
         login_command_text,
         reconnect_report_lines,
@@ -525,6 +526,7 @@ async def _run_pi_tui_async(
     slash_tasks: set[asyncio.Task[Any]] = set()
     control_tasks: set[asyncio.Task[Any]] = set()  # cancel and /cancel
     list_tasks: set[asyncio.Task[Any]] = set()  # list_sessions
+    detail_tasks: set[asyncio.Task[Any]] = set()  # approval_detail
     paste_tasks: set[asyncio.Task[Any]] = set()
     overflow_tasks: set[asyncio.Task[Any]] = set()  # at most one "too many session lists" answer in flight
     slash_overflow_tasks: set[asyncio.Task[Any]] = set()  # at most one "too many commands" answer in flight
@@ -703,6 +705,11 @@ async def _run_pi_tui_async(
             except Exception as exc:  # noqa: BLE001
                 await bridge.send({"type": "system_log", "level": "warn", "text": f"无法列出会话：{exc}"})
         await bridge.send({"type": "sessions_list", "sessions": sessions})
+
+    async def send_approval_detail(identifier: str) -> None:
+        # the approve picker's confirmation view: the text /approval <id> prints, or ok false when no such challenge
+        text = approval_detail(host, identifier) if host_ready.is_set() and host is not None else None
+        await bridge.send({"type": "approval_detail", "id": identifier, "ok": text is not None, "text": text or ""})
 
     def spawn_tracked(coro: Any, bucket: set[asyncio.Task[Any]], cap: int) -> asyncio.Task[Any] | None:
         # A02: cancel and list_sessions run off the NDJSON reader as tracked tasks, so a quit frame behind a slow
@@ -885,6 +892,13 @@ async def _run_pi_tui_async(
                 if task is None and overflow_tasks:
                     task = next(iter(overflow_tasks))
             return task
+        if mtype == "approval_detail":
+            identifier = msg.get("id")
+            if not isinstance(identifier, str) or not identifier:
+                return None
+            # off the reader, like the session list; with MAX_PENDING_LISTS in flight the request is dropped and the
+            # picker keeps waiting (it grants nothing without the text)
+            return spawn_tracked(send_approval_detail(identifier), detail_tasks, MAX_PENDING_LISTS)
         if mtype == "slash":
             raw_line = str(msg.get("line") or "")
             line = raw_line.strip()
@@ -1186,7 +1200,7 @@ async def _run_pi_tui_async(
     finally:
         request_quit()
         remove_token_file(token_path)
-        pending = [*tasks, *slash_tasks, *control_tasks, *list_tasks, *paste_tasks,
+        pending = [*tasks, *slash_tasks, *control_tasks, *list_tasks, *detail_tasks, *paste_tasks,
                    *overflow_tasks, *slash_overflow_tasks]
         for task in pending:
             task.cancel()

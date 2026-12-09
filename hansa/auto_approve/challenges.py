@@ -12,11 +12,14 @@ immediately on compaction, clear, session reset, or mode switch).
 
 `DenialChallenge.to_public_dict()` feeds JSON status files and the web/TUI views: its `args` are a
 redacted, size-capped preview (secret-named keys masked, token/password/key-looking values replaced),
-never the raw arguments.
+never the raw arguments. Before a grant the Principal sees `principal_args_view()`: the same redaction,
+nothing cut.
 """
 from __future__ import annotations
 
+import json
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,6 +28,40 @@ from .evidence import redact_secrets_text, redact_value
 
 PUBLIC_ARG_STR_MAX = 600
 PUBLIC_ARGS_JSON_MAX = 4000
+
+# never drawn as text: controls (C0, DEL, C1), format characters (text-direction marks, embeddings, overrides and
+# isolates; zero-width characters), lone surrogates, and line or paragraph separators
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def strip_hidden_chars(text: str) -> tuple[str, int]:
+    """text without control, format (text-direction included) and separator characters; returns it and how many
+    characters were removed."""
+    text = str(text)
+    if text.isprintable():  # nothing of those categories in it
+        return text, 0
+    kept = [ch for ch in text if unicodedata.category(ch) not in _HIDDEN_CATEGORIES]
+    return "".join(kept), len(text) - len(kept)
+
+
+def principal_args_view(args: Any) -> tuple[list[tuple[str, str]], int]:
+    """Every argument of a challenge, in full, for the Principal to read before granting it: (name, value) pairs as
+    JSON text, and the number of characters removed. Secret-named keys and secret-looking values are replaced as in
+    public_args_preview, but nothing is cut. Newlines and other C0 controls appear as JSON escapes, so one argument is
+    one line; the remaining control, text-direction and separator characters are removed."""
+    red = redact_value(args if isinstance(args, dict) else {})
+    removed = 0
+    pairs: list[tuple[str, str]] = []
+    for key, value in red.items():
+        name, n_key = strip_hidden_chars(json.dumps(str(key), ensure_ascii=False))
+        try:
+            encoded = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            encoded = json.dumps(str(value), ensure_ascii=False)
+        text, n_value = strip_hidden_chars(encoded)
+        removed += n_key + n_value
+        pairs.append((name, text))
+    return pairs, removed
 
 
 @dataclass
