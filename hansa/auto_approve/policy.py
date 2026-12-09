@@ -32,6 +32,10 @@ that no LLM classifier may ever override:
   as a push is read: behind a wrapper written out, in any command of a chain, in a command substitution's body and
   in quoted command text. The classifier is never asked about the forms read so; a command whose words exist only
   when it runs (a variable, a substitution's output, xargs input, a script file) is not read and goes to review.
+- Printing the environment (env running no program, printenv, export -p, declare/typeset -p or with no name, set
+  with no arguments, ps with its environment option, a read of /proc/<pid>/environ) is hard-denied for every role
+  on every kind of turn, read as a push is read (`_env_print_refusal`); the shell builtins among them where the shell
+  runs a command word. One variable used by name in a command (`echo "$HOME"`) is judged as before.
 - A command that nests quoted or substituted command text deeper than it is read (`_COMMAND_NESTING` levels) is
   hard-denied with a plain reason: never approved, never sent to the classifier. Command substitutions are
   scanned by a loop, so no depth of nesting reaches Python's recursion limit.
@@ -1305,6 +1309,223 @@ def _only_reads(command: str) -> bool:
     return bool(words) and words[0] in helper_bash.READERS and not helper_bash.refusal(command)
 
 
+# Printing the environment is hard-denied for every role on every kind of turn: a dump of the agent's environment,
+# or of another process's, would put what it holds into the transcript that goes to the model's provider. The
+# agents' environment keeps few names (coord_antigravity.AGENT_ENV_NAMES); this keeps the rest of a dump from the
+# transcript too. One variable used by name in a command (`echo "$HOME"`, `cd "$TMPDIR"`) is no dump.
+ENV_PRINT_REASON = (
+    "command prints the environment (env or printenv, export -p, declare -p or -x, set with no arguments, ps e, "
+    "/proc/<pid>/environ), whose keys and tokens would go into the transcript; use the one variable a command "
+    "needs inside that command instead"
+)
+# Programs that print the environment, read as a push is read: every word is tried as the program, by its base name
+# in any letter case (behind any wrapper: sudo, nice, timeout, xargs, find -exec, ...). printenv prints with or
+# without a name; env only when it runs no program; ps with its environment option (`_ps_shows_environment`).
+_PRINTENV_PROGRAMS = frozenset({"printenv", "gprintenv"})
+_ENV_PROGRAMS = frozenset({"env", "genv"})
+_ENV_VALUE_SHORT = "uCPa"  # env's short options that take a value (-u NAME, -C DIR, -P PATH, -a NAME)
+_ENV_VALUE_LONG = ("--unset", "--chdir", "--argv0")
+# ps's short options that take a value: with a dash (-o FORMAT, -p PIDS, -U USER, ...) and without one (BSD's o, p)
+_PS_VALUE_SHORT = "CDGgOopqstUu"
+_PS_VALUE_BSD = "OopktU"
+_PS_VALUE_LONG = frozenset({"--format", "--sort", "--pid", "--ppid", "--sid", "--tty", "--user", "--User",
+                            "--group", "--Group", "--cols", "--columns", "--width", "--rows", "--lines"})
+# Shell builtins that print the environment; a builtin runs only as a command's own word, never behind a program
+# (sudo or env cannot run one), so they are read where the shell runs a command (`_builtin_positions`).
+_PRINTING_BUILTINS = frozenset({"set", "export", "declare", "typeset"})
+# Words a command can follow and still be the command: shell keywords and the builtins that run the next word
+_COMMAND_PREFIX_WORDS = frozenset({"!", "{", "if", "then", "else", "elif", "while", "until", "do", "time",
+                                   "command", "builtin", "eval", "exec", "coproc"})
+_SHELL_PROGRAMS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "busybox"})
+
+
+def _env_prints(args: list[str]) -> bool:
+    """Whether `env` with these arguments prints the environment: it runs no program after its options and
+    NAME=value assignments. `-S` (`--split-string`) runs its text as the command, which is read as command text."""
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w.startswith("--"):
+            if w.startswith("--split-string"):
+                return False
+            i += 2 if w in _ENV_VALUE_LONG else 1
+            continue
+        if w.startswith("-") and len(w) > 1:
+            step = 1
+            for k, ch in enumerate(w[1:]):  # read as getopt reads a cluster: a value letter takes the rest
+                if ch == "S":
+                    return False
+                if ch in _ENV_VALUE_SHORT:
+                    step = 2 if k == len(w) - 2 else 1  # -u NAME; -uNAME has its value attached
+                    break
+            i += step
+            continue
+        if w == "-" or "=" in w:
+            i += 1
+            continue
+        return False  # a program to run
+    return True
+
+
+def _ps_shows_environment(args: list[str]) -> bool:
+    """Whether `ps` with these arguments shows processes' environments: `e` among BSD-style options written without
+    a dash (`ps e`, `ps eww`, `ps auxe`) or `-E` (macOS). An option's value (`-o user`, `axo etime`) is not read."""
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w.startswith("--"):
+            i += 2 if w in _PS_VALUE_LONG else 1
+            continue
+        if w.startswith("-") and len(w) > 1:
+            letters, value_letters, shown = w[1:], _PS_VALUE_SHORT, "E"
+        elif w[:1].isalpha():
+            letters, value_letters, shown = w, _PS_VALUE_BSD, "e"
+        else:
+            i += 1
+            continue
+        step = 1
+        for k, ch in enumerate(letters):
+            if ch == shown:
+                return True
+            if ch in value_letters:
+                step = 2 if k == len(letters) - 1 else 1  # the value is the next word, or the rest of this one
+                break
+        i += step
+    return False
+
+
+def _builtin_prints(name: str, args: list[str]) -> bool:
+    """Whether a printing builtin (`_PRINTING_BUILTINS`) prints variables with these arguments: `set` with none;
+    `export`, `declare` and `typeset` with `-p` (or zsh's `-m` pattern) among their options or with no name."""
+    if name == "set":
+        return not args
+    names = False
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w == "--":
+            names = names or i + 1 < len(args)
+            break
+        if w[:1] in "-+" and len(w) > 1:
+            if w[:1] == "-" and not w.startswith("--") and set(w[1:]) & {"p", "m"}:
+                return True
+        else:
+            names = True
+        i += 1
+    return not names
+
+
+def _builtin_positions(words: list[str]) -> list[int]:
+    """Where in one command's words the shell runs a command word: the first word after NAME=value assignments,
+    shell keywords and the builtins that run the next word (`command`, `builtin`, `eval`, ...; their own options
+    skipped), and the first word after a shell's `-c` (`bash -c set`, `sh -lc export`)."""
+    out: list[int] = []
+    k = 0
+    while k < len(words):
+        w = words[k]
+        if w in _COMMAND_PREFIX_WORDS or (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\+?=.*", w, re.DOTALL) is not None):
+            k += 1
+            continue
+        if k and words[k - 1] in ("command", "builtin", "exec", "time") and w.startswith("-"):
+            k += 1
+            continue
+        break
+    if k < len(words):
+        out.append(k)
+    for i, w in enumerate(words):
+        if os.path.basename(w).lower() not in _SHELL_PROGRAMS:
+            continue
+        j, runs_text = i + 1, False
+        while j < len(words):
+            x = words[j]
+            if x in ("-o", "+o", "-O", "+O"):
+                j += 2
+                continue
+            if x == "--":
+                j += 1
+                break
+            if x[:1] in "-+" and len(x) > 1:
+                runs_text = runs_text or (x[:1] == "-" and not x.startswith("--") and "c" in x[1:])
+                j += 1
+                continue
+            break
+        if runs_text and j < len(words):
+            out.append(j)
+    return out
+
+
+def _env_print_match(words: list[str]) -> bool:
+    """Whether one command's words print the environment (see ENV_PRINT_REASON): a printing program at any word,
+    with the words after it as its arguments (also with each `=` read as a word break, as for a push: `-c
+    core.pager=printenv`), or a printing builtin where the shell runs a command word."""
+    variants = [words]
+    if any("=" in w for w in words):
+        variants.append([part for w in words for part in w.split("=") if part])
+    for n, variant in enumerate(variants):
+        for i, word in enumerate(variant):
+            prog = os.path.basename(word).lower()
+            if prog in _PRINTENV_PROGRAMS:
+                return True
+            if n == 0 and prog in _ENV_PROGRAMS and _env_prints(variant[i + 1:]):
+                return True
+            if n == 0 and prog == "ps" and _ps_shows_environment(variant[i + 1:]):
+                return True
+    for i in _builtin_positions(words):
+        name = words[i].lower()
+        if name in _PRINTING_BUILTINS and _builtin_prints(name, words[i + 1:]):
+            return True
+    return False
+
+
+_PATH_PIECE_BREAK = re.compile(r"[\s'\"`()<>=,;:{}|&@]+")
+
+
+def _glob_names(part: str, name: str) -> bool:
+    """Whether one path component is `name`, or a glob pattern that matches it."""
+    part = part.lower()
+    return part == name or (any(c in part for c in "*?[") and fnmatch.fnmatchcase(name, part))
+
+
+def _proc_environ_read(words: list[str], cwd: Path) -> bool:
+    """Whether a command's words name a process's environment file (`/proc/<pid>/environ`, `/proc/self/environ`,
+    `/proc/*/environ`): a path through a `proc` folder (or a working folder under /proc) and a path part that is
+    or matches `environ`, in one word or two (`cd /proc/self && cat environ`)."""
+    in_proc = os.path.normpath(str(cwd)).split(os.sep)[1:2] == ["proc"]
+    environ = False
+    # each word, and each path-shaped piece of it (`open('/proc/self/environ')`, `--file=/proc/1/environ`)
+    pieces = [p for w in words for p in dict.fromkeys((w, *_PATH_PIECE_BREAK.split(w))) if p]
+    for w in pieces:
+        parts = [p for p in re.split(r"[/\\]+", w) if p not in ("", ".")]
+        if not parts:
+            continue
+        has_sep = "/" in w or "\\" in w
+        for k, part in enumerate(parts):
+            if has_sep and _glob_names(part, "proc"):
+                in_proc = True
+                if any(_glob_names(q, "environ") for q in parts[k + 1:]):
+                    return True
+        environ = environ or any(_glob_names(q, "environ") for q in parts)
+    return in_proc and environ
+
+
+def _env_print_refusal(command: str, cwd: Path) -> str:
+    """ENV_PRINT_REASON when a shell command prints the environment, '' otherwise; read the way `_publish_refusal`
+    reads a push: each command of a chain, pipe or list, the body of a command substitution and quoted command
+    text (`sh -c 'printenv'`), quotes and backslashes removed. A plain hansa command's words are hansa's own, and a
+    plain reading command's are patterns and file names (`grep printenv notes/`): those are not programs, though a
+    reading command's path to /proc/<pid>/environ still counts."""
+    if _hansa_rest(command) is not None:
+        return ""
+    reads_only = _only_reads(command)
+    all_words: list[str] = []
+    for text, tokens in _command_texts(command)[0]:
+        for seg in _text_segments(text, tokens):
+            all_words.extend(seg)
+            if not reads_only and _env_print_match(seg):
+                return ENV_PRINT_REASON
+    return ENV_PRINT_REASON if _proc_environ_read(all_words, cwd) else ""
+
+
 def _command_refusal(
     command: str,
     cwd: Path,
@@ -1361,6 +1582,10 @@ def _command_refusal(
     started = _session_start_refusal(command)
     if started:
         return started
+    # Printing the environment, for every command but a plain hansa command, read as a push is read.
+    printed = _env_print_refusal(command, cwd)
+    if printed:
+        return printed
 
     reader = _reader_scope(command, cwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=no_read_roots)
     if reader is not None:
