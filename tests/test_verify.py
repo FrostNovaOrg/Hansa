@@ -39,7 +39,8 @@ class VerifyTest(DeskCase):
         step = 'hansa ask --close 1 "<outcome>"'
         show = self.hansa("show", tid)
         self.assertIn('#1 "Show the sample"', show)
-        self.assertEqual(show.splitlines()[-1], "next: " + step)
+        self.assertEqual(show.splitlines()[-1], "next: record the principal's answer with " + step)
+        self.assertEqual(views.next_step(self.desk, self.desk.meta(tid)), "record the principal's answer with " + step)
         status = self.hansa("status").splitlines()
         self.assertTrue(any(tid in line and "merge held by #1" in line for line in status))
         for task, event in ((tid, "task_finished"), (vid, "task_finished"), (tid, "merge_check_ended")):
@@ -61,7 +62,7 @@ class VerifyTest(DeskCase):
         for state, advice in (("failed", "hansa retry"), ("queued", "hansa status"), ("running", "hansa cancel")):
             with self.subTest(state=state):
                 m = self.desk.update(tid, state=state)
-                usual = views.next_step(self.desk, m, hold=("", ""))
+                usual = views.next_step(self.desk, m, close_hold="")
                 self.assertIn(advice, usual)
                 self.assertEqual(views.next_step(self.desk, m), usual)
                 self.assertNotIn("ask --close", notify._next_step(self.desk, tid))

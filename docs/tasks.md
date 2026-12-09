@@ -705,8 +705,9 @@ offers plain `hansa merge ID`. The suggested retry explicitly includes `--verify
 keeps the verification request's lane and effort options when given; a bare
 `hansa retry` still inherits no verification request. A finished verification's
 next step does not offer `hansa close VID`: merging its task closes it too.
-When an open principal to-do holds the task's merge, the completion post gives
-the command to close that to-do with the principal's answer.
+When an open principal to-do holds the task's merge, the next step in
+`hansa show ID` and the completion post say to record the principal's answer
+with `hansa ask --close N "<outcome>"`.
 
 It says "does not hold" when ordinary use misses something the task asked for
 or breaks something that worked before; in any state, when the change merges
@@ -755,7 +756,9 @@ Each merge command takes one ID. A linked to-do holds every task in the same
 retry chain. A hold recorded after queueing returns the task to review before
 its check starts. If the check is already running, hansa checks for holds
 again before landing. A held landing splits a batch so its remaining members
-can be checked and landed separately.
+can be checked and landed separately. The saved note in `hansa show ID` and
+`hansa status` says which to-dos held that merge attempt. Once the coordinator
+records the principal's answer to each one, the usual next step returns.
 
 A missing to-do record is empty. If hansa cannot read the file, it reports
 the path and the merge continues through its usual gates. If it cannot read

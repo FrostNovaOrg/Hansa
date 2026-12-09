@@ -2303,13 +2303,14 @@ for the cases, timing, recovery notices and rules for reposting.
 The coordinator records what only the principal can do with
 `hansa ask "<what>" [--why "<why only the principal can do it>"] [--holds [--task T]]`.
 On its own, `--holds` records that work waits on the to-do. With `--task T`,
-it also prevents T from merging until the coordinator closes the to-do. Use this
-when the principal needs to see a change before it lands. No flag overrides the
+it also prevents T from merging until the principal has answered and the
+coordinator closes the to-do with their answer. Use this when the principal
+needs to see a change before it lands. No flag overrides the
 hold. It covers T, its earlier attempts and every retry in the same chain,
 including fresh retries and restored parents. Hansa checks for a hold before
 starting a queued merge check and again before landing the change.
 Closing or cancelling a task leaves its to-do open. Several to-dos can hold
-the same task. Close each one before requesting its merge again. Dispatch
+the same task. Record the principal's answer to each before requesting its merge again. Dispatch
 continues whether or not the to-do names a task.
 
 A missing to-do record means there are no to-dos. If the file exists but

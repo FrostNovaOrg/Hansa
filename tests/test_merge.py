@@ -55,6 +55,11 @@ class MergeTest(DeskCase):
             self.assertIn(part, message)
         self.assertNotIn("Second line", message)
 
+    def assert_hold_note(self, tid, n=1, *, passed=False):
+        note = self.desk.meta(tid)["merge_check_result"]["note"]
+        prefix = "its merge passed the check, but " if passed else ""
+        self.assertEqual(note, f"{prefix}{tid}'s merge was held by #{n} \"Show the sample\"; nothing was merged then")
+
     def test_unreadable_merge_candidate_names_its_own_record(self):
         tid = self.finished_for_hold()
         self.record_hold(tid)
@@ -145,7 +150,7 @@ class MergeTest(DeskCase):
         for n, tid in enumerate((checked, plain), 1):
             m = self.settle_merge(d, tid)
             self.assertEqual(m["state"], "done")
-            self.assert_hold_refusal(m["merge_check_result"]["note"], n)
+            self.assert_hold_note(tid, n, passed=tid == checked)
         self.assertEqual(self.git_out("rev-parse", "main"), tip)
         shown = self.hansa("show", checked)
         self.assertIn("passed the check", shown)
@@ -174,7 +179,7 @@ class MergeTest(DeskCase):
         self.record_hold(tasks[1])
         landed = self.batch_finish(d, tasks, gates)
         self.assertEqual([m["state"] for m in landed], ["merged", "done", "merged"])
-        self.assert_hold_refusal(landed[1]["merge_check_result"]["note"])
+        self.assert_hold_note(tasks[1], passed=True)
         self.assertFalse((self.repo / landed[1]["files"][0]).exists())
         shown = self.hansa("show", tasks[1])
         self.assertIn("passed", shown)
@@ -319,7 +324,91 @@ class MergeTest(DeskCase):
         shown = self.hansa("show", tid)
         self.assertIn("merge check did not start", shown)
         self.assertNotIn("FAILED", shown)
-        self.assert_hold_refusal(self.desk.meta(tid)["merge_check_result"]["note"])
+        self.assert_hold_note(tid)
+        self.assertIn(f"{tid}'s merge is held by #1", shown)
+        self.hansa("ask", "--close", "1", "Sample approved")
+        shown = self.hansa("show", tid)
+        self.assertIn("was held by #1", shown)
+        self.assertNotIn("ask --close", shown)
+        self.assertIn(f"hansa merge {tid} (text only)", shown.splitlines()[-1])
+        self.hansa("lane", "set", "a", "merge_check", "none")
+        self.hansa("merge", tid)
+        self.assertIn("nothing was merged then", self.hansa("show", tid))
+
+    def test_todo_recorded_before_landing_stops_a_passing_merge(self):
+        tid = self.finished_for_hold()
+        tip = self.git_out("rev-parse", "main")
+        self.hansa("lane", "set", "a", "merge_check", f"test -f {tid}.txt")
+        self.hansa("merge", tid)
+        d = Dispatcher(self.desk)
+        d.tick()
+        self.hansa("ask", "Show the sample", "--holds", "--task", tid)
+        m = self.settle_merge(d, tid)
+        self.assertEqual(self.git_out("rev-parse", "main"), tip)
+        self.assertEqual(m["state"], "done")
+        self.assertTrue(self.events("merge_checked")[-1]["ok"])
+        self.assert_hold_note(tid, passed=True)
+
+    def test_todo_stops_a_queued_plain_merge(self):
+        first, tid = self.finished_for_hold(), self.finished_for_hold()
+        tip = self.git_out("rev-parse", "main")
+        self.hansa("lane", "set", "a", "merge_check", "true")
+        self.hansa("merge", first)
+        self.hansa("lane", "set", "a", "merge_check", "none")
+        self.hansa("merge", tid)
+        self.assertTrue(self.desk.meta(tid)["merge_check"]["plain"])
+        self.hansa("ask", "Show the sample", "--holds", "--task", tid)
+        self.hansa("cancel", first)
+        m = self.settle_merge(Dispatcher(self.desk), tid)
+        self.assertEqual(self.git_out("rev-parse", "main"), tip)
+        self.assertEqual(m["state"], "done")
+        self.assertTrue(m["merge_check_result"]["waited"])
+        self.assertFalse(self.events("merge_check_started"))
+        self.assert_hold_note(tid)
+
+    def test_status_reports_a_hold_before_check_or_at_landing(self):
+        self.hansa("lane", "set", "a", "merge_check", "true")
+        for before in (True, False):
+            with self.subTest(before_check=before):
+                tid = self.finished_for_hold()
+                self.hansa("merge", tid)
+                d = Dispatcher(self.desk)
+                if not before:
+                    d.tick()
+                n = self.record_hold(tid)
+                self.assertEqual(self.settle_merge(d, tid)["state"], "done")
+                for closed in (False, True):
+                    if closed:
+                        self.hansa("ask", "--close", str(n), "Sample approved")
+                    row = next(line for line in self.hansa("status").splitlines() if f"{tid} a:" in line)
+                    self.assertIn(f"was held by #{n}", row)
+                    self.assertNotIn("FAILED", row)
+                    self.assertNotIn("ask --close", row)
+
+    def test_old_saved_hold_keeps_its_todo_text_without_the_close_instruction(self):
+        tid = self.finished_for_hold()
+        text = "Check the note; no flag overrides this. Record the principal's answer with the date"
+        self.record_hold(tid, text)
+        reason, commands = self.desk.merge_hold(tid)
+        self.hansa("ask", "--close", "1", "Reviewed")
+        for prefix, flags in (("", {"held_before_check": True}), ("its merge passed the check, but ", {}),
+                              ("", {"waited": True})):
+            old = f"{prefix}{reason}. Record the principal's answer with {commands}; nothing was merged"
+            self.desk.update(tid, merge_check_result={"ok": False, "note": old, **flags})
+            for command in (("show", tid), ("status",)):
+                with self.subTest(flags=flags, command=command):
+                    shown = self.hansa(*command)
+                    self.assertIn(f'was held by #1 "{text}"', shown)
+                    self.assertNotIn("ask --close", shown)
+                    self.assertNotIn("FAILED", shown)
+
+    def test_show_merged_task_with_a_held_retry(self):
+        tid = self.finished_for_hold()
+        self.hansa("merge", tid)
+        retry = self.desk.new_task("Revise the sample", lane="a", parent=tid)
+        self.hansa("ask", "Review the revision", "--holds", "--task", retry)
+        self.assertIn(f"{retry}'s merge is held by #1", self.hansa("show", retry))
+        self.assertNotIn("merge is held by", self.hansa("show", tid))
 
     def test_queued_batch_skips_a_held_member_before_checking(self):
         d, tasks, gates, _, first = self.batch_queue(start=False)
@@ -328,7 +417,7 @@ class MergeTest(DeskCase):
         (gates / first).touch()
         self.assertEqual(self.settle_merge(d, first)["state"], "merged")
         self.assertEqual(self.desk.meta(tasks[0])["merge_check"]["members"], [tasks[0], tasks[2]])
-        self.assert_hold_refusal(self.desk.meta(held)["merge_check_result"]["note"])
+        self.assert_hold_note(held)
         self.assertEqual([m["state"] for m in self.batch_finish(d, tasks, gates)], ["merged", "done", "merged"])
 
     def test_task_ids_merge_keeps_the_id_in_the_commit_and_event(self):

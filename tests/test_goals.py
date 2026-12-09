@@ -869,7 +869,10 @@ class GoalTest(DeskCase):
         out = self.hansa("ask", "Review the sample", "--holds", "--task", tid, "--why", "Choose the fields",
                          "--goal", "g1")
         self.assertIn("#1", out)
-        self.assertIn(f"holds the merge of {tid}", out)
+        until = "until the principal has answered and you close it with their answer"
+        self.assertIn(f"It holds the merge of {tid} {until}", out)
+        self.assertIn("prevent T and its retry chain from merging " + until,
+                      " ".join(self.hansa("help", "ask").split()))
         [a] = self.desk.asks()
         self.assertEqual((a["holds_task"], a["holds"], a["why"], a["goal"]), (tid, True, "Choose the fields", "g1"))
         self.assertNotIn("task", a)
