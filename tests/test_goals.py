@@ -798,10 +798,30 @@ class GoalTest(DeskCase):
         self.hansa("ask", "Approve", "--holds", "--task", tid)
         self.assertIn(f"holds the merge of {retry}", self.hansa("ask"))
 
+    def test_closed_parent_can_be_linked_after_an_interrupted_retry(self):
+        tid = self.desk.new_task("Review reports", lane="a", state="done")
+        self.hansa("close", tid)
+        retry = self.desk.new_task("Revise reports", lane="a", parent=tid, fresh=True)
+        self.desk.update(retry, created=None)  # its parent link identifies it even without a creation time
+        self.hansa("ask", "Approve the revision", "--holds", "--task", tid)
+        self.assertIn(f"holds the merge of {retry}", self.hansa("ask"))
+        self.assertIn("#1", self.desk.merge_hold(retry)[0])
+
     def test_adding_a_todo_preserves_an_unreadable_record(self):
         self.desk.asks_path.write_text("[")
         self.assertIn("could not be read", self.refused("ask", "Another question"))
         self.assertEqual(self.desk.asks_path.read_text(), "[")
+
+    def test_status_reports_unreadable_todos_with_the_path(self):
+        self.hansa("goal", "add", "Reports")
+        for content in (b"{}", b"[null]", b"\xff"):
+            with self.subTest(content=content):
+                self.desk.asks_path.write_bytes(content)
+                shown = self.hansa("status")
+                [warning] = [line for line in shown.splitlines() if str(self.desk.asks_path) in line]
+                for words in ("cannot be read", "to-dos are not shown", "hold nothing"):
+                    self.assertIn(words, warning)
+                self.assertIn("Reports", shown)
 
     def test_closing_a_linked_todo_needs_only_the_principals_answer(self):
         tid = self.desk.new_task("Export reports", lane="a")

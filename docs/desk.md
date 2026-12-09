@@ -2295,12 +2295,18 @@ The coordinator records what only the principal can do with
 On its own, `--holds` records that work waits on the to-do. With `--task T`,
 it also prevents T from merging until the coordinator closes the to-do. Use this
 when the principal needs to see a change before it lands. No flag overrides the
-hold, even if a merge is queued or its check is running. The hold follows T's
-latest retry, including a fresh retry, and returns to a restored parent.
+hold. It covers T, its earlier attempts and every retry in the same chain,
+including fresh retries and restored parents. Hansa checks for a hold before
+starting a queued merge check and again before landing the change.
 Closing or cancelling a task leaves its to-do open. Several to-dos can hold
-the same task. Close each one before requesting its merge again. If hansa
-cannot read the to-do record, it refuses the merge. Dispatch continues
-whether or not the to-do names a task.
+the same task. Close each one before requesting its merge again. Dispatch
+continues whether or not the to-do names a task.
+
+A missing to-do record means there are no to-dos. If the file exists but
+cannot be read, `hansa merge` and `hansa status` name the file. Its to-dos
+hold nothing, and `hansa ask "<what>"` leaves the file alone. If a task
+record in a retry chain cannot be read, the merge reports the task ID. Only
+links through the readable part of the chain hold the merge.
 The principal answers in the conversation. The coordinator closes the item with
 `hansa ask --close N "<outcome>"`; an outcome is required. Workers and verifications
 cannot close to-dos. Releases still take the principal's yes or no on the page.

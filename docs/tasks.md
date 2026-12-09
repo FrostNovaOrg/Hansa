@@ -748,9 +748,16 @@ earlier round held, the merge goes on with a note, as before. That is decided
 at `hansa merge`; a merge already waiting its turn is not judged again. That
 flag skips the merge check even when the base moved; it never overrides
 release files, a key, or an open principal to-do linked with `hansa ask --holds --task ID`.
-When a merge command names several task IDs, each goes through its own gates in
-the order given. A held task goes back to review if its merge was already queued
-or being checked. A batch checks and lands its remaining members separately.
+Each merge command takes one ID. A linked to-do holds every task in the same
+retry chain. A hold recorded after queueing returns the task to review before
+its check starts. If the check is already running, hansa checks for holds
+again before landing. A held landing splits a batch so its remaining members
+can be checked and landed separately.
+
+A missing to-do record is empty. If hansa cannot read the file, it reports
+the path and the merge continues through its usual gates. If it cannot read
+a task record while tracing a hold, it reports the task ID and follows the
+links it can read up to that point.
 
 The last definite verdict (`holds`, `holds, with notes`, or `does not hold`)
 stands until a later verification gives another definite verdict. A cancelled

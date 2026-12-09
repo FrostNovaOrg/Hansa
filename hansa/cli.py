@@ -1049,17 +1049,6 @@ def cmd_git(a):
 
 def cmd_merge(a):
     desk = Desk.find(a.desk)
-    refusals = []
-    for tid in a.ids:
-        try:
-            _merge_one(desk, argparse.Namespace(**vars(a), id=tid))
-        except SystemExit as e:
-            refusals.append(str(e))
-    if refusals:
-        raise SystemExit("\n".join(refusals))
-
-
-def _merge_one(desk: Desk, a):
     # Nothing changes the task, its verification, the keys or another merge until this one is done.
     # hansa's git runs none of the repository's hooks (checkout_git_settings); a program its config names that git
     # still runs here (a merge or filter driver) and that would change the desk stops at once (HANSA_MERGING)
@@ -1114,16 +1103,17 @@ def _merge_one(desk: Desk, a):
         s = desk.settings()
         at = merge_target(s, m["lane"])
         releasing = release.running_on(desk, repo)  # nor while a release runs there: it sends out what it saw
+        tasks = desk.tasks(with_state=True)
         if releasing or any(x["state"] == "merging" and x["id"] != a.id and merge_target(s, x.get("lane")) == at
-                            for x in desk.tasks()):
+                            for x in tasks):
             despite = bool((chk and not chk["ok"]) or (v and v["verdict"] == "does not hold") or unchecked
                            or (m.get("merge_check_result") or {}).get("ok") is False or earlier_not_held(desk, m))
             m = desk.update(a.id, state="merging",
                             merge_check_result=m.get("merge_check_result") if a.despite_check else None, **sess, merge_check={
                 "phase": "queued", "queued": now(), "moves": 0, "plain": True,
                 **({"despite": True, "despite_check": despite} if a.despite_check else {})})
-            ahead = views.merge_check_waits_for(desk, m)
-            desk.event("merge_queued", task=a.id, onto=tip, behind=(merge_check_ahead(s, m, desk.tasks()) or {}).get("id"))
+            ahead = views.merge_check_waits_for(desk, m, tasks)
+            desk.event("merge_queued", task=a.id, onto=tip, behind=(merge_check_ahead(s, m, tasks) or {}).get("id"))
             then = ("without a check, as --despite-check asks" if a.despite_check else
                     f"without a check if {base} has still not moved" + (
                         f"; if it has, it merges {a.id} onto {base} as it is then in lane {check_name}'s worktree, runs "
@@ -1131,7 +1121,7 @@ def _merge_one(desk: Desk, a):
                         if merge_command(check_lane) else ""))
             note = unverified_note(desk, m)
             checks = any(x["state"] == "merging" and x["id"] != a.id and merge_target(s, x.get("lane")) == at
-                         and not (x.get("merge_check") or {}).get("plain") for x in desk.tasks())
+                         and not (x.get("merge_check") or {}).get("plain") for x in tasks)
             there = ("while a merge check runs or waits there" if checks else
                      "while other merges wait there (none of them needs a check)" if not releasing else
                      f"and not while a release runs on {repo}")
@@ -1253,10 +1243,10 @@ def _refuse_verification_held(desk: Desk, m: dict, doing: str) -> None:
 
 def _mergeable(desk: Desk, a):
     """Everything that must hold before a merge; says why not and exits when something does not."""
-    m = desk.meta(a.id)
+    m = desk.merge_task(a.id)
+    _refuse_replaced(desk, m)
     if m.get("kind") != "verify" and (problem := merge_hold_problem(desk, a.id)):
         raise SystemExit(f"hansa: {problem}; nothing was merged")
-    _refuse_replaced(desk, m)
     _refuse_blocked(desk, m, "merge")
     if m.get("kind") == "verify":
         raise SystemExit(f"hansa: {a.id} is a verification of {m.get('parent')}; it is never merged. "
@@ -4603,10 +4593,11 @@ def main(argv=None):
     p.add_argument("--worktree", action="store_true", help="the lane's worktree instead of its repository")
     p.add_argument("lane")
     p.add_argument("args", nargs=argparse.REMAINDER, metavar="git-args")
-    p = add("merge", cmd_merge, "merge finished tasks into their lanes' base branches")
-    p.add_argument("ids", nargs="+", metavar="id")
+    p = add("merge", cmd_merge, "merge a finished task into the lane's base branch")
+    p.add_argument("id")
     p.add_argument("--despite-check", action="store_true", help="merge now with no merge check, despite a failed check "
-                   "or a 'does not hold' verdict (recorded); never past release files or a key")
+                   "or a 'does not hold' verdict (recorded); never past release files or a key. "
+                   "No flag overrides a to-do holding the merge")
     p.add_argument("--recheck", action="store_true", help="run the merge check (the lane's merge_check when set) "
                    "and, if the task's check failed or could not run, its lane's check too (same command: once), "
                    "on the task merged onto the base "
@@ -4839,7 +4830,7 @@ def main(argv=None):
     p.add_argument("--why", default="", help="why only the principal can do it")
     p.add_argument("--goal", type=_record_reference, metavar="G", help="tie a new to-do to an open goal (not with --close)")
     p.add_argument("--holds", action="store_true", help="work waits on this to-do (otherwise work goes on)")
-    p.add_argument("--task", metavar="T", help="with --holds, prevent T or its latest retry from merging until closed")
+    p.add_argument("--task", metavar="T", help="with --holds, prevent T and its retry chain from merging until closed")
     p.add_argument("--close", type=int, metavar="N", help="close open to-do #N of this desk with its outcome")
     p.add_argument("--closed", action="store_true", help="list the closed to-dos with their outcomes, newest first, "
                    "twenty at a time")
@@ -5205,8 +5196,6 @@ def main(argv=None):
         a.note += extra
     elif extra and getattr(a, "cmd", "") == "diff" and not any(x.startswith("-") for x in extra):
         a.paths += extra  # hansa diff ID --stat PATH as well as hansa diff ID PATH --stat
-    elif extra and a.cmd == "merge" and not any(x.startswith("-") for x in extra):
-        a.ids += extra  # allow the flags between task ids too
     elif extra:
         ap.error(f"unrecognized arguments: {' '.join(extra)}")
     a.rest = rest

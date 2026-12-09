@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Parsers, argument checks, who may run each subcommand, and each `cmd_*`. `init`, `merge`, `retry`, `verify`, `lane`, `git`, the server loop and coordinator start work here. Also the card, help topics and `hansa/no-signature`, a gpg stand-in skipping signature checks for `hansa git` (`hansa/cli.py::NO_SIGNATURE`). See [run](run.md) for runs, [run checks](run-checks.md) for queued merges, [release](release.md) for releases, [views](views.md) for status, show, diff and explain text, and [bringing up](bringing-up.md) for saved starts.
+Parsers, argument checks, who may run each subcommand, and each `cmd_*`. `init`, `merge`, `retry`, `verify`, `lane`, `git`, the server loop and coordinator start work here. Also the card, help topics and `hansa/no-signature`, a gpg stand-in skipping signature checks for `hansa git` (`hansa/cli.py::NO_SIGNATURE`). See [run](run.md), [queued merges](run-checks.md), [releases](release.md), [views](views.md) for status, show, diff and explain text, and [bringing up](bringing-up.md) for saved starts.
 
 ## Data
 
@@ -19,7 +19,7 @@ At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `
 - who a release, stop, pause, to-do or gap mark is recorded as: `hansa/cli.py::acting_role`
 - what `hansa init` makes or refuses: `hansa/cli.py::cmd_init`, `hansa/cli.py::init_desk`
 - what `hansa add` refuses or says when it queues: `hansa/cli.py::cmd_add`, `hansa/desk.py::Desk.new_task`
-- when `hansa merge` merges, refuses or queues a check: `hansa/cli.py::cmd_merge`, `hansa/run_checks.py::merge_needs_check`
+- one merge: `hansa/cli.py::_mergeable` checks holds; `hansa/cli.py::cmd_merge` lands or queues it (`hansa/run_checks.py::merge_needs_check`)
 - a follow-up, cancel or close: `hansa/cli.py::cmd_retry`, `hansa/cli.py::cmd_cancel`, `hansa/cli.py::cmd_close`
 - which lane verifies and what its worker is given: `hansa/cli.py::cmd_verify`, `hansa/cli.py::queue_verification`
 - a lane's fields, brief, removal or try: `hansa/cli.py::cmd_lane`, `hansa/desk.py::LANE_FIELD_SPECS`

@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-The desk's records beside the tasks themselves. `hansa/goals.py`: goals and product decisions, kept as entries that are only ever added (a goal ended, reopened or tied to work, a decision made or replaced), with the tasks, evidence, cost and releases linked to them. `hansa/gaps.py`: the findings of verifications, kept in the verification's record, and what became of each. `hansa/notes.py`: the coordinator's notes, and archiving a finished section. `hansa/cost.py`: tokens and their worth, from workers' usage and the coordinator's and helpers' transcripts, each run counted once. `hansa/after.py`: a task queued behind other tasks' merges, pinned to their repository and base, waiting without a lane. `hansa/rests.py`: provider rests shared between the account's desks, by hashed login. Deciding a rest and probing for its end is [run providers](run-providers.md)'s (a new key or a confirmed top-up on the page ends some too, through [desk](desk.md) and [page](page.md)); showing these records is [views](views.md)' and [page](page.md)'s.
+The desk's records beside the tasks themselves. `hansa/goals.py`: goals and product decisions, kept as entries that are only ever added (a goal ended, reopened or tied to work, a decision made or replaced), with the tasks, evidence, cost and releases linked to them. `hansa/gaps.py`: the findings of verifications, kept in the verification's record, and what became of each. `hansa/notes.py`: the coordinator's notes, and archiving a finished section. `hansa/cost.py`: tokens and their worth, from workers' usage and the coordinator's and helpers' transcripts, each run counted once. `hansa/after.py`: a task queued behind other tasks' merges, pinned to their repository and base, waiting without a lane. It also traces retry ancestry for principal to-do holds. `hansa/rests.py`: provider rests shared between the account's desks, by hashed login. Deciding a rest and probing for its end is [run providers](run-providers.md)'s (a new key or a confirmed top-up on the page ends some too, through [desk](desk.md) and [page](page.md)); showing these records is [views](views.md)' and [page](page.md)'s.
 
 ## Where to enter
 
@@ -10,7 +10,7 @@ The desk's records beside the tasks themselves. `hansa/goals.py`: goals and prod
 - `hansa/gaps.py::collect` and `hansa/gaps.py::mark`: findings, and their outcome.
 - `hansa/notes.py::archive`: moving a section out of a note.
 - `hansa/cost.py::report`, `hansa/cost.py::task_runs`, `hansa/cost.py::scan` and `hansa/cost.py::price_for`: what `hansa cost` and the page's cost add up.
-- `hansa/after.py::validate` and `hansa/after.py::pending`: dependencies at `hansa add`, and what a task still waits for.
+- `hansa/after.py::validate` and `hansa/after.py::pending`: dependencies at `hansa add`, and what a task still waits for. `hansa/after.py::retry_roots` walks readable parent records for a merge hold.
 - `hansa/rests.py::start_rest`, `hansa/rests.py::end_rest` and `hansa/rests.py::record`: a provider's rest, here and account-wide.
 
 ## Data
