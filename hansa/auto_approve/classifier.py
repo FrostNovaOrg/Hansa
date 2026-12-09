@@ -415,9 +415,13 @@ def build_stage_prompt(
     The evidence leaves the machine in this prompt, whichever backend sends it, so this is the one place it is
     redacted (`evidence.redact_evidence_json`: values shaped like keys and tokens are replaced, the structure is
     kept). A backend passes the evidence as the service gave it and never redacts it again."""
+    # The value is looked for in the evidence as given and again in the redacted text that goes into the prompt:
+    # redaction re-serialises JSON, so a value written in escaped form shows only there.
     if _require_nonce(nonce) in evidence_json:
         raise ValueError("Review evidence already holds this request's one-time value")
     evidence_json = redact_evidence_json(evidence_json)  # before the nonce is added: the marker is never redacted
+    if nonce in evidence_json:
+        raise ValueError("Review evidence already holds this request's one-time value")
     system = REVIEW_POLICY
     if extra_policy.strip():
         system = f"{REVIEW_POLICY}\nAdditional trusted operator policy:\n{extra_policy.strip()}"

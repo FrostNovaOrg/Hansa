@@ -5570,6 +5570,12 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
         # Evidence that already holds the value cannot be sent with it, and a request cannot go without a value.
         with self.assertRaises(ValueError):
             build_stage_prompt(json.dumps({"note": REVIEW_NONCE}), "fast", nonce=REVIEW_NONCE)
+        # Written in escaped form, the value shows only once the evidence is re-serialised: refused all the same.
+        escaped = '{"note": "' + "".join(f"\\u{ord(c):04x}" for c in REVIEW_NONCE) + '"}'
+        self.assertNotIn(REVIEW_NONCE, escaped)
+        self.assertEqual(json.loads(escaped)["note"], REVIEW_NONCE)
+        with self.assertRaises(ValueError):
+            build_stage_prompt(escaped, "fast", nonce=REVIEW_NONCE)
         for bad in ("", "nonce", REVIEW_NONCE[:-1], REVIEW_NONCE.upper(), None):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 build_stage_prompt(evidence, "fast", nonce=bad)
@@ -6176,7 +6182,7 @@ class ReviewerEgressTest(_ApprovalPolicyCase):
             res.msg = msg
             return res
 
-        for code in (301, 302, 303):
+        for code in (301, 302, 303, 307, 308):
             for provider in ("gemini", "anthropic", "openai_compatible"):
                 calls.clear()
 

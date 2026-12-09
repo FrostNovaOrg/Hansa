@@ -19,10 +19,8 @@ Two built-in backends:
    those headers and the evidence go to the configured host only: the review fails as a provider error.
 
 Both backends build their prompt with `classifier.build_stage_prompt`, which redacts the evidence (values shaped
-like keys and tokens) before either backend sends it; neither backend redacts it again.
-
-Both backends build their prompt with `classifier.build_stage_prompt`, which tells the reviewer the request's
-one-time value (`nonce`) after the evidence, and both hand the raw answer back to `classifier.classify_approval`,
+like keys and tokens; neither backend redacts it again) and tells the reviewer the request's one-time value
+(`nonce`) after the evidence, and both hand the raw answer back to `classifier.classify_approval`,
 which reads the verdict against that value. Neither backend reads a verdict itself.
 
 Both name what went wrong with a `classifier.ReviewFailure` of a fixed kind, never with the provider's or the
