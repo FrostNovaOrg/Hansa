@@ -815,6 +815,46 @@ class ACPHostCoreTest(DeskCase):
 
         asyncio.run(run())
 
+    def test_session_driver_sets_up_read_hashing_where_it_creates_a_transcript(self) -> None:
+        """Every transcript the driver makes live is given read hashing at once (so the start of its first read is
+        hashed); a transcript rebuilt from replayed history is given it only after the replay, so no replayed read
+        is hashed or vouched for."""
+        script = self.tmp / "mock_resume_acp.py"
+        script.write_text(MOCK_RESUME_AGENT, encoding="utf-8")
+        sid = "0a0a0a0a-1111-4222-8333-444455556666"
+        armed: list = []
+        hashed: list = []
+
+        def arm(tb, cwd):
+            armed.append((tb, Path(cwd)))
+            tb.read_snapshot = lambda args: hashed.append(dict(args)) or "a" * 64
+
+        async def run() -> None:
+            drv = session_driver.ACPProcessDriver(command=[sys.executable, str(script)], cwd=self.tmp,
+                                                  arm_transcript=arm)
+            self.assertEqual(armed, [(drv.transcript, self.tmp)])
+            await drv.start()
+            try:
+                await drv.new_session(cwd=self.tmp / "work")
+                self.assertIs(armed[-1][0], drv.transcript)
+                self.assertEqual(armed[-1][1], self.tmp / "work")
+                drv.transcript.record_tool_start("r1", "view_file", {"AbsolutePath": "/f"})
+                drv.transcript.record_tool_update("r1", status="completed", output_text="body")
+                self.assertEqual((drv.transcript.tool_calls[-1].read_sha256_before,
+                                  drv.transcript.tool_calls[-1].read_sha256), ("a" * 64, "a" * 64))
+
+                hashed.clear()
+                await drv.resume_session(sid)
+                self.assertIs(armed[-1][0], drv.transcript)
+                self.assertEqual(len(drv.transcript.tool_calls), 30)
+                self.assertEqual(hashed, [])
+                self.assertEqual({(r.read_sha256_before, r.read_sha256) for r in drv.transcript.tool_calls},
+                                 {(None, "")})
+            finally:
+                await drv.close()
+
+        asyncio.run(run())
+
     def test_lifecycle_antigravity_defaults_override_claude_400k(self) -> None:
         async def noop() -> None:
             return None
@@ -2239,6 +2279,43 @@ class ACPHostHardeningTest(DeskCase):
                     self._hook_req(sid, "write_to_file", note, "operator", run_id)))
                 self.assertEqual(res["decision"], "deny", res)
 
+    def test_coordinator_and_helper_drivers_hash_a_session_s_first_read(self) -> None:
+        """The host hands the approval service's read hashing to the coordinator's driver and to the helper broker,
+        so a read that starts before the service has reviewed any call of the session is still hashed at both
+        ends."""
+        import hashlib
+        from unittest import mock
+
+        from hansa.acp_host import helper_broker as hb
+        from hansa.auto_approve import AutoApprovalService
+
+        host, _ = self._host()
+        host.auto_approve = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[],
+                                                policy_config={"enabled": True})
+        note = self.desk.root / "notes" / "plan.md"
+        note.parent.mkdir(exist_ok=True)
+        note.write_text("plan v1\n")
+        drv = host._create_coordinator_driver()
+        drv.transcript.record_tool_start("r1", "view_file", {"AbsolutePath": str(note)})
+        drv.transcript.record_tool_update("r1", status="completed", output_text="plan v1\n")
+        self.assertEqual(drv.transcript.tool_calls[-1].read_sha256, hashlib.sha256(b"plan v1\n").hexdigest())
+
+        made: list = []
+
+        class FakeDriver:
+            def __init__(self, **kw):
+                made.append(kw)
+
+            async def start(self):
+                return {}
+
+        broker = hb.HelperBroker(desk=self.desk, command_factory=lambda _r: [], base_env={}, hook_rpc_socket="",
+                                 authorized_repos=[], policy={}, coordinator_model="gemini-4-neon", warm_pool=False,
+                                 arm_transcript=host._arm_transcript)
+        with mock.patch.object(hb, "ACPProcessDriver", FakeDriver):
+            asyncio.run(broker._spawn_driver("operator", "run-1", self.desk.root))
+        self.assertEqual(made[-1]["arm_transcript"], host._arm_transcript)
+
     def test_rt15_every_non_principal_origin_is_untrusted_for_approval(self) -> None:
         """A system turn (or any other non-principal one) is judged exactly like an untrusted [hansa] turn: a cold
         or warm operator's desk-note edit is not auto-approved (it goes to review, where the classifier sees an
@@ -2247,7 +2324,7 @@ class ACPHostHardeningTest(DeskCase):
         from hansa.acp_host.helper_broker import HelperSessionContext
         from hansa.auto_approve import evaluate_tier0
         from hansa.auto_approve.evidence import EvidenceBudgetError, build_review_evidence
-        from hansa.auto_approve.policy import MCP_MEMORY_SAVE
+        from hansa.auto_approve.policy import MCP_MEMORY_SAVE, path_is_protected
 
         note = {"TargetFile": str(self.desk.root / "notes" / "plan.md"), "CodeContent": "- step\n"}
 
@@ -2273,11 +2350,11 @@ class ACPHostHardeningTest(DeskCase):
         # evidence: only a Principal turn needs a verified request; any other turn is judged as untrusted
         with self.assertRaises(EvidenceBudgetError):
             build_review_evidence(user_requests=[], tool_calls=[], tool_name="run_command", args={}, cwd=self.desk.root,
-                                  role="coordinator", turn_origin="principal")
+                                  role="coordinator", turn_origin="principal", is_protected=path_is_protected)
         for origin in ("system", "hansa_untrusted", "hansa_keepalive"):
             self.assertIn(origin, build_review_evidence(user_requests=[], tool_calls=[], tool_name="run_command",
                                                         args={}, cwd=self.desk.root, role="coordinator",
-                                                        turn_origin=origin))
+                                                        turn_origin=origin, is_protected=path_is_protected))
 
         # through the host: cold and warm operators under each coordinator turn origin
         results: dict = {}

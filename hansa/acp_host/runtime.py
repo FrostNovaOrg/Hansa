@@ -1671,6 +1671,7 @@ class AntigravityCoordinatorHost:
                 on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
                 warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
                 provider_name=self.provider_name,
+                arm_transcript=self._arm_transcript,
             )
             self.helper_broker.schedule_warm_up()
 
@@ -1745,7 +1746,14 @@ class AntigravityCoordinatorHost:
             on_permission=self._handle_permission,
             transcript_home=home_dir,
             pause_watchdog_fn=self._should_pause_coordinator_watchdog,
+            arm_transcript=self._arm_transcript,
         )
+
+    def _arm_transcript(self, transcript: Any, cwd: Path) -> None:
+        """Set up read hashing on a session transcript as soon as a driver creates it (the approval service's
+        `arm_transcript`), so even the first read of a session is hashed when it starts."""
+        if self.auto_approve is not None:
+            self.auto_approve.arm_transcript(transcript, cwd)
 
     async def _respawn_coordinator_driver(self) -> None:
         dropped = self._reset_steering("coordinator respawned")

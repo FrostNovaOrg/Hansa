@@ -587,28 +587,26 @@ def _under_any(real: str, roots: list[str]) -> bool:
 
 # A file larger than this is not read again to compare its content: it counts as changed / not cacheable.
 MAX_FILE_CHECK_BYTES = 4 * 1024 * 1024
-# (path as given, working folder) -> True when the path is protected and must not be opened.
+# (path as given, working folder) -> True when the path is protected and must not be opened. Every function here
+# that may look at a file takes one as a required argument: the caller's guard knows the configured no-read roots.
 PathGuard = Callable[[str, Path], bool]
 
 
-def default_path_guard(raw_path: str, cwd: Path) -> bool:
-    """Tier 0's protected names and home credential folders (no configured no-read roots): the guard used when a
-    caller passes none."""
-    from .policy import path_is_protected
-
-    return path_is_protected(raw_path, cwd)
-
-
 def _is_guarded(guard: PathGuard | None, raw_path: str, cwd: Path) -> bool:
+    """Whether `guard` protects `raw_path`; True (protected) when there is no guard or it cannot answer."""
+    if guard is None:
+        return True
     try:
-        return bool((guard or default_path_guard)(raw_path, cwd))
+        return bool(guard(raw_path, cwd))
     except Exception:  # noqa: BLE001 - a guard that cannot answer protects the path
         return True
 
 
 def _path_kind(full: str) -> str:
-    """"file" (a regular file), "dir", "absent" (nothing there, and nothing can be: a name too long or holding a
-    NUL), or "unknown" (anything else, or a path that cannot be inspected). Metadata only: nothing is opened."""
+    """"file" (a regular file with one link), "dir", "absent" (nothing there, and nothing can be: a name too long
+    or holding a NUL), or "unknown" (anything else, or a path that cannot be inspected). A regular file with more
+    than one hard link is "unknown": another of its names may be a protected path the guard cannot see from this
+    one. Metadata only: nothing is opened."""
     try:
         st = os.stat(full)
     except (FileNotFoundError, NotADirectoryError):
@@ -618,14 +616,15 @@ def _path_kind(full: str) -> str:
     except OSError as exc:
         return "absent" if exc.errno == errno.ENAMETOOLONG else "unknown"
     if stat.S_ISREG(st.st_mode):
-        return "file"
+        return "file" if st.st_nlink == 1 else "unknown"
     return "dir" if stat.S_ISDIR(st.st_mode) else "unknown"
 
 
 def file_content_state(full: str | Path) -> tuple[str, str]:
-    """(kind, SHA-256 hex of the content) of the file at `full`: ("file", digest) for a regular file of at most
-    MAX_FILE_CHECK_BYTES that can be read; ("absent", ""), ("dir", "") or ("unknown", "") otherwise (too large,
-    not readable, not a regular file). The caller applies its path guard BEFORE calling this."""
+    """(kind, SHA-256 hex of the content) of the file at `full`: ("file", digest) for a regular file with one link
+    and at most MAX_FILE_CHECK_BYTES that can be read; ("absent", ""), ("dir", "") or ("unknown", "") otherwise
+    (too large, not readable, not a regular file, hard-linked). The caller applies its path guard BEFORE calling
+    this."""
     full = str(full)
     kind = _path_kind(full)
     if kind != "file":
@@ -639,7 +638,7 @@ def file_content_state(full: str | Path) -> tuple[str, str]:
     try:
         with os.fdopen(fd, "rb") as fh:
             st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_CHECK_BYTES:
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_FILE_CHECK_BYTES:
                 return "unknown", ""
             digest = hashlib.sha256()
             left = MAX_FILE_CHECK_BYTES + 1
@@ -654,7 +653,7 @@ def file_content_state(full: str | Path) -> tuple[str, str]:
         return "unknown", ""
 
 
-def _guarded_content_state(raw_path: str, cwd: Path, guard: PathGuard | None) -> tuple[str, str]:
+def _guarded_content_state(raw_path: str, cwd: Path, guard: PathGuard) -> tuple[str, str]:
     """`file_content_state` of a path as a file tool names it (relative to `cwd`), ("protected", "") without
     touching the file when the guard protects it."""
     if not raw_path or "\x00" in raw_path:
@@ -664,10 +663,11 @@ def _guarded_content_state(raw_path: str, cwd: Path, guard: PathGuard | None) ->
     return file_content_state(raw_path if os.path.isabs(raw_path) else os.path.join(str(cwd), raw_path))
 
 
-def read_snapshot(args: dict[str, Any], cwd: Path | str, guard: PathGuard | None = None) -> str:
+def read_snapshot(args: dict[str, Any], cwd: Path | str, guard: PathGuard) -> str:
     """SHA-256 hex of the file a read tool call names, as it is now; "" when it names none or the file is
-    protected, gone, too large, not readable or not a regular file. A transcript takes it when a read's result is
-    recorded (`TranscriptBuffer.read_snapshot`), and the evidence compares it with the file at review time."""
+    protected (by `guard`, asked first), gone, too large, not readable, hard-linked or not a regular file. A
+    transcript takes it when a read starts and when its result is recorded (`TranscriptBuffer.read_snapshot`), and
+    the evidence compares it with the file at review time."""
     raw = _extract_read_path(args if isinstance(args, dict) else {})
     if not raw:
         return ""
@@ -702,8 +702,9 @@ def _input_path_candidates(word: str) -> list[str] | None:
     """Every string of one shell word that may name a file the command reads: Tier 0's own candidates
     (`policy._word_path_candidates`: the word, an option's value after `=`, a value stuck to a short option, the
     path part of a clustered option), and of each of them the part after `@` (`@body.json`, `name=@file`,
-    `name@file`), after a leading `<` (`name=<file`) or `file://` / `fileb://`, before `;` (`@f;type=...`) and
-    between commas (`-f a.yaml,b.yaml`). None when one word yields too many to check."""
+    `name@file`), after a leading `<` (`name=<file`) or `file://` / `fileb://`, before `;` (`@f;type=...`),
+    between commas (`-f a.yaml,b.yaml`), between whitespace (a quoted `'.read migrate.sql'`) and between colons
+    (`-v a:b`, `KUBECONFIG=a:b`). None when one word yields too many to check."""
     from .policy import _word_path_candidates
 
     out: dict[str, None] = dict.fromkeys(_word_path_candidates(word))
@@ -711,6 +712,10 @@ def _input_path_candidates(word: str) -> list[str] | None:
     while queue:
         c = queue.pop()
         more: list[str] = []
+        if any(ch.isspace() for ch in c):
+            more += c.split()
+        if ":" in c:
+            more += c.split(":")
         if "@" in c:
             more += [c.partition("@")[2], c.rpartition("@")[2]]
         if c[:1] == "<":
@@ -722,10 +727,11 @@ def _input_path_candidates(word: str) -> list[str] | None:
             more.append(c.partition(";")[0])
         if "," in c:
             more += c.split(",")
-        for m in more:
-            if m and m not in out:
-                out[m] = None
-                queue.append(m)
+        for part in more:
+            for m in (_word_path_candidates(part) if part else []):
+                if m not in out:
+                    out[m] = None
+                    queue.append(m)
         if len(out) > MAX_INPUT_CANDIDATES_PER_WORD:
             return None
     return list(out)
@@ -751,26 +757,39 @@ def _glob_matches(full: str) -> bool | None:
     return False
 
 
-def _input_candidate_state(cand: str, cwd: Path, guard: PathGuard | None) -> tuple[str, str]:
+def _input_candidate_state(cand: str, cwd: Path, guard: PathGuard) -> tuple[str, str]:
     """(kind, digest) of one candidate as the shell would resolve it in `cwd` (`~` expanded): ("file", sha256),
     ("absent", ""), or ("dir" | "unknown", "") when the command's input cannot be pinned down (a folder, a glob
-    that matches or cannot be decided, a protected, oversized or unreadable file)."""
+    that matches or cannot be decided, a `~` form this code cannot expand, a protected, hard-linked, oversized or
+    unreadable file).
+
+    The guard is asked first, so a protected candidate is never stat'ed, listed or opened. A candidate with glob
+    characters is "absent" only when the glob matches nothing and no file has that literal name either (the shell
+    then hands the word over as written); otherwise it is "unknown", even when it also names an existing file."""
     if "\x00" in cand:
         return "absent", ""
-    path = os.path.expanduser(cand) if cand.startswith("~") else cand
-    full = path if os.path.isabs(path) else os.path.join(str(cwd), path)
-    kind = _path_kind(full)
-    if kind == "absent" and any(ch in path for ch in _GLOB_CHARS):
-        matched = _glob_matches(os.path.normpath(full))
-        return ("absent", "") if matched is False else ("unknown", "")
-    if kind != "file":
-        return kind, ""
     if _is_guarded(guard, cand, cwd):
         return "unknown", ""
+    path = cand
+    if cand.startswith("~"):
+        path = os.path.expanduser(cand)
+        if path.startswith("~"):
+            return "unknown", ""  # `~+`, `~-`, `~name` of no known user: the shell's expansion is not known here
+    full = path if os.path.isabs(path) else os.path.join(str(cwd), path)
+    if any(ch in path for ch in _GLOB_CHARS):
+        pattern = os.path.normpath(full)
+        if _is_guarded(guard, os.path.dirname(pattern) or os.sep, cwd):
+            return "unknown", ""  # the folder it would list is protected
+        if _glob_matches(pattern) is False and _path_kind(full) == "absent":
+            return "absent", ""
+        return "unknown", ""
+    kind = _path_kind(full)
+    if kind != "file":
+        return kind, ""
     return file_content_state(full)
 
 
-def _input_files_identity(text: str, cwd: Path, guard: PathGuard | None) -> list[list[str]] | None:
+def _input_files_identity(text: str, cwd: Path, guard: PathGuard) -> list[list[str]] | None:
     """The state of every file one shell command line may take its input from, for the Tier-1 cache key; None when
     that cannot be pinned down (the call is then not cached).
 
@@ -852,7 +871,7 @@ def tier1_cache_state(
     *,
     cwd: Path | str | None = None,
     roots: list[Path | str] | None = None,
-    is_protected: PathGuard | None = None,
+    is_protected: PathGuard,
 ) -> tuple[bool, str]:
     """(may a Tier-1 cache serve this call, identity of the programs it runs and the files it reads).
 
@@ -866,8 +885,8 @@ def tier1_cache_state(
     It also binds the content hash of every file the command may take its input from (`_input_files_identity`: a
     `<` redirection, an `@file` argument, any argument naming an existing file), each resolved in that command's
     own working folder, so the same command misses the cache once such a file's content changed. A command whose
-    input cannot be pinned down or read (see there) is not cacheable. `is_protected` is the guard asked before a
-    file is opened (Tier 0's protected paths; `default_path_guard` when None)."""
+    input cannot be pinned down or read (see there) is not cacheable. `is_protected` (required) is the guard asked
+    before a path is looked at: Tier 0's protected paths, with the configured no-read roots."""
     import shutil
 
     if (tool_name or "").lower() not in _CMD_TOOLS:
@@ -985,7 +1004,7 @@ def _relevant_read_results(
     pending: dict[str, Any],
     cwd: Path,
     package_command: bool,
-    guard: PathGuard | None = None,
+    guard: PathGuard,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """(earlier reads relevant to the pending call whose file still holds what was read, the stale block or None).
 
@@ -1132,15 +1151,15 @@ def build_review_evidence(
     question_answers: list[dict[str, Any]] | None = None,
     authorized_roots: list[str] | None = None,
     delegation_untrusted: list[str] | None = None,
-    is_protected: PathGuard | None = None,
+    is_protected: PathGuard,
 ) -> str:
     """Build strict JSON evidence payload for the two-stage LLM classifier.
 
     An earlier read is included (`prior_read_results_untrusted`) only while its file still holds what was read;
     one whose file changed, is gone or cannot be checked is named in `prior_reads_stale_untrusted` without its
-    content (see `_relevant_read_results`). `is_protected` is the guard asked before a file is opened for that
-    check (Tier 0's protected paths; `default_path_guard` when None). The stale block is kept as long as the
-    budget allows: it is dropped only after every other untrusted item.
+    content (see `_relevant_read_results`). `is_protected` (required) is the guard asked before a file is opened
+    for that check: Tier 0's protected paths, with the configured no-read roots. The stale block is kept as long
+    as the budget allows: it is dropped only after every other untrusted item.
 
     `delegation_untrusted` holds model-authored delegation context (e.g. a coordinator's helper brief). It is kept
     apart from `genuine_user_requests`, never counts as Principal authorization, and is dropped first (before any

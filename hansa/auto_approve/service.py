@@ -33,9 +33,11 @@ Guarantees:
   the resolved program files' (realpath, inode, mtime_ns, size) and the content hash of every file the
   command names as input (a `<` redirection, an `@file` argument, any argument that is an existing file);
   a command whose input cannot be pinned down or read is not cached (`tier1_cache_state`).
-- Earlier reads in the evidence: the service gives each transcript it reviews for a snapshot function
-  (`arm_transcript`), so a read's file is hashed when the read is recorded; the evidence shows a read only
-  while the file still has that hash and names the others as stale. Protected paths are never opened for it.
+- Earlier reads in the evidence: the session driver gives each transcript a snapshot function as it creates
+  it (`arm_transcript`; a replayed transcript only after the replay), and the service again at every review,
+  so a read's file is hashed when the read starts and when its result is recorded; the hash is kept only when
+  both agree. The evidence shows a read only while the file still has that hash and names the others as
+  stale. Protected paths are never opened for it, and a hard-linked file is never hashed.
 - A circuit-breaker trip is recorded in the one audit record of the decision that tripped it
   (`circuit_breaker_tripped`), never as a second record.
 - Tier-0 hard floor vs challengeable denies: a Tier-0 hard deny (protected paths, secrets, .hansa/, hooks,
@@ -795,8 +797,8 @@ class AutoApprovalService:
 
     def arm_transcript(self, transcript: TranscriptBuffer, cwd: Path) -> None:
         """Give `transcript` the function that hashes a read tool's file when the read is recorded (relative paths
-        against `cwd`; a protected path is never opened). Called at every evaluation, so every transcript this
-        service reviews for is armed before its next tool call runs. Without it no earlier read is shown as current."""
+        against `cwd`; a protected path is never opened). The session driver calls it as it creates a transcript,
+        and every evaluation calls it again. Without it no earlier read is shown as current."""
         base = Path(cwd)
         try:
             transcript.read_snapshot = lambda args: read_snapshot(args, base, self._path_protected)

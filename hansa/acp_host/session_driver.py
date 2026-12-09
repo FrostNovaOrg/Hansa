@@ -264,10 +264,12 @@ class TranscriptBuffer:
             if len(output_text) > MAX_TOOL_OUTPUT_CHARS:
                 rec.complete_read = False  # only the tail is kept: never the whole file
             if rec.name.lower() in READ_TOOL_NAMES:
-                # The file as it is now that its content has been returned; kept only when it is also what the
-                # file held before the read started (when that was taken), so the hash is the hash of what was read.
+                # The file as it is now that its content has been returned; kept only when a hash was also taken
+                # before the read started and the two agree, so the hash is the hash of what was read. A read
+                # whose start was not hashed (recorded before hashing was set up) is never vouched for.
                 after = self._snapshot_read(rec.args)
-                rec.read_sha256 = after if rec.read_sha256_before in (None, after) else ""
+                before = rec.read_sha256_before
+                rec.read_sha256 = after if (before is not None and before == after) else ""
         if is_error or status == "failed":
             rec.is_error = True
             rec.read_sha256 = ""
@@ -577,6 +579,7 @@ class ACPProcessDriver:
         on_permission: PermissionHandler | None = None,
         transcript_home: Path | None = None,
         pause_watchdog_fn: Callable[[], bool] | None = None,
+        arm_transcript: Callable[[TranscriptBuffer, Path], None] | None = None,
     ) -> None:
         if _ACP_IMPORT_ERROR is not None:
             raise RuntimeError(
@@ -592,6 +595,9 @@ class ACPProcessDriver:
         self._on_permission = on_permission
         self._transcript_home = Path(transcript_home) if transcript_home is not None else None
         self._pause_watchdog_fn = pause_watchdog_fn
+        # (a live transcript, its session's working folder): sets up read hashing (the approval service's
+        # `arm_transcript`) as soon as the transcript exists, so the start of its first read is hashed too.
+        self._arm_transcript_fn = arm_transcript
 
         self._proc: asyncio.subprocess.Process | None = None
         # RT-10: the agent's own process group (it starts a new session), recorded at spawn
@@ -615,7 +621,7 @@ class ACPProcessDriver:
         self._in_compact = False
         self._compact_context_before = 0
         self.turn_origin: str = "principal"
-        self.transcript = TranscriptBuffer()
+        self.transcript = self._armed(TranscriptBuffer(), self.cwd)
 
         self._text_chunks: list[str] = []
         self._tool_calls_this_turn: int = 0
@@ -650,6 +656,15 @@ class ACPProcessDriver:
     @property
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
+
+    def _armed(self, transcript: TranscriptBuffer, cwd: Path) -> TranscriptBuffer:
+        """`transcript` with read hashing set up (when this driver was given the function for it)."""
+        if self._arm_transcript_fn is not None:
+            try:
+                self._arm_transcript_fn(transcript, Path(cwd))
+            except Exception:  # noqa: BLE001 - not set up: its reads are then not vouched for until a review arms it
+                pass
+        return transcript
 
     async def _spawn_process(self) -> None:
         self._proc = await asyncio.create_subprocess_exec(
@@ -742,7 +757,7 @@ class ACPProcessDriver:
             timeout=30.0,
         )
         dumped = _to_plain_dict(resp)
-        self.transcript = TranscriptBuffer()
+        self.transcript = self._armed(TranscriptBuffer(), Path(cwd or self.cwd))
         self.context_used = 0
         self.context_size = DEFAULT_CONTEXT_SIZE  # a new session: never the previous one's capacity
         self._adopt_session(str(dumped.get("sessionId") or ""))
@@ -925,7 +940,8 @@ class ACPProcessDriver:
             ctx = None
             ctx_size = None
         dumped = _to_plain_dict(resp)
-        self.transcript = replay_transcript
+        # armed only now: a read replayed from history was not hashed when it was made, so it is never vouched for
+        self.transcript = self._armed(replay_transcript, Path(cwd or self.cwd))
         self.context_used = int(ctx) if ctx is not None else (context_before if same_session else 0)
         if not same_session:
             # this session's capacity as its own usage reported it, else the default: never another session's
