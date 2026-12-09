@@ -14,21 +14,30 @@ Directly ported from FrostNovaOrg/AutoKimi (`classifier.ts`) with Hansa extensio
   whose approval depends on file contents and so is never served from the Tier-1 cache.
 - `tier1_cache_state`: also keeps programs found on PATH out of the cache when they are scripts (`#!`)
   or live in a user-writable place, and binds every other program's file identity into the cache key.
+- `tier1_cache_state` also binds the content (SHA-256) of every file the command names (a `<` redirection, an
+  `@file` argument, any argument that is an existing file), so a cached review misses once an input file changes;
+  a command whose input cannot be pinned down (a folder, a glob that matches, `$VAR`, `cd`) is not cached.
 - Transitive `Read` result tracing: when a command invokes `npm test` or a local script,
   includes complete `read_file`/`view_file` contents of that script, `package.json`, and any
   transitively imported local files (marking `complete: true/false`).
+- An earlier read is shown only while the file still holds what was read (the SHA-256 taken when the read was
+  recorded equals the file's now). A read whose file changed, is gone or cannot be checked again is left out and
+  listed in `prior_reads_stale_untrusted`; a protected path is never opened to check it.
 - Never silently truncates `pending_action` or `genuine_user_requests`: raises
   `EvidenceBudgetError` (fail-closed) when base + pending exceeds `max_chars`.
 """
 from __future__ import annotations
 
+import errno
+import fnmatch
 import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..acp_host.session_driver import ToolCallRecord
 
@@ -669,21 +678,324 @@ def _under_any(real: str, roots: list[str]) -> bool:
     return any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
 
 
+# ---------------------------------------------------------------------------------------------- file content
+
+# A file larger than this is not read again to compare its content: it counts as changed / not cacheable.
+MAX_FILE_CHECK_BYTES = 4 * 1024 * 1024
+# (path as given, working folder) -> True when the path is protected and must not be opened. Every function here
+# that may look at a file takes one as a required argument: the caller's guard knows the configured no-read roots.
+PathGuard = Callable[[str, Path], bool]
+
+
+def _is_guarded(guard: PathGuard | None, raw_path: str, cwd: Path) -> bool:
+    """Whether `guard` protects `raw_path`; True (protected) when there is no guard or it cannot answer."""
+    if guard is None:
+        return True
+    try:
+        return bool(guard(raw_path, cwd))
+    except Exception:  # noqa: BLE001 - a guard that cannot answer protects the path
+        return True
+
+
+def _path_kind(full: str) -> str:
+    """"file" (a regular file with one link), "dir", "absent" (nothing there, and nothing can be: a name too long
+    or holding a NUL), or "unknown" (anything else, or a path that cannot be inspected). A regular file with more
+    than one hard link is "unknown": another of its names may be a protected path the guard cannot see from this
+    one. Metadata only: nothing is opened."""
+    try:
+        st = os.stat(full)
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except ValueError:
+        return "absent"
+    except OSError as exc:
+        return "absent" if exc.errno == errno.ENAMETOOLONG else "unknown"
+    if stat.S_ISREG(st.st_mode):
+        return "file" if st.st_nlink == 1 else "unknown"
+    return "dir" if stat.S_ISDIR(st.st_mode) else "unknown"
+
+
+def file_content_state(full: str | Path) -> tuple[str, str]:
+    """(kind, SHA-256 hex of the content) of the file at `full`: ("file", digest) for a regular file with one link
+    and at most MAX_FILE_CHECK_BYTES that can be read; ("absent", ""), ("dir", "") or ("unknown", "") otherwise
+    (too large, not readable, not a regular file, hard-linked). The caller applies its path guard BEFORE calling
+    this."""
+    full = str(full)
+    kind = _path_kind(full)
+    if kind != "file":
+        return kind, ""
+    try:
+        fd = os.open(full, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent", ""
+    except (OSError, ValueError):
+        return "unknown", ""
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_FILE_CHECK_BYTES:
+                return "unknown", ""
+            digest = hashlib.sha256()
+            left = MAX_FILE_CHECK_BYTES + 1
+            while left > 0:
+                chunk = fh.read(min(left, 1 << 16))
+                if not chunk:
+                    return "file", digest.hexdigest()
+                digest.update(chunk)
+                left -= len(chunk)
+            return "unknown", ""  # grew past the limit while being read
+    except OSError:
+        return "unknown", ""
+
+
+def _guarded_content_state(raw_path: str, cwd: Path, guard: PathGuard) -> tuple[str, str]:
+    """`file_content_state` of a path as a file tool names it (relative to `cwd`), ("protected", "") without
+    touching the file when the guard protects it."""
+    if not raw_path or "\x00" in raw_path:
+        return "unknown", ""
+    if _is_guarded(guard, raw_path, cwd):
+        return "protected", ""
+    return file_content_state(raw_path if os.path.isabs(raw_path) else os.path.join(str(cwd), raw_path))
+
+
+def read_snapshot(args: dict[str, Any], cwd: Path | str, guard: PathGuard) -> str:
+    """SHA-256 hex of the file a read tool call names, as it is now; "" when it names none or the file is
+    protected (by `guard`, asked first), gone, too large, not readable, hard-linked or not a regular file. A
+    transcript takes it when a read starts and when its result is recorded (`TranscriptBuffer.read_snapshot`), and
+    the evidence compares it with the file at review time."""
+    raw = _extract_read_path(args if isinstance(args, dict) else {})
+    if not raw:
+        return ""
+    kind, digest = _guarded_content_state(raw, Path(cwd), guard)
+    return digest if kind == "file" else ""
+
+
+# ---------------------------------------------------------------------------------------------- input files
+
+# Commands that change the working folder: a relative name after them is resolved somewhere this code cannot tell.
+_CHDIR_COMMANDS = frozenset({"cd", "pushd", "popd", "chdir"})
+_INPUT_REDIRECT_RE = re.compile(r"(<<<|<<|<>|<&|<)$")
+_GLOB_CHARS = "*?["
+MAX_INPUT_CANDIDATES_PER_WORD = 48
+MAX_INPUT_FILES = 32
+MAX_GLOB_FOLDER_ENTRIES = 4096
+
+
+def _redirection_kind(op: str) -> str:
+    """What the word after shell operator token `op` is: "file" (an input file: `<`, `<>`), "text" (a
+    here-document's delimiter or a here-string: the input is in the command itself), "fd" (`<&`), "output" (an
+    output redirection's target), "" (an ordinary word) or "unknown" (a `<` in a shape this code does not read)."""
+    if "<" not in op:
+        return "output" if op.endswith((">", ">&", ">|")) else ""
+    m = _INPUT_REDIRECT_RE.search(op)
+    if m is None or "<" in op[: m.start()]:
+        return "unknown"
+    return {"<": "file", "<>": "file", "<<": "text", "<<<": "text", "<&": "fd"}[m.group(1)]
+
+
+def _input_path_candidates(word: str) -> list[str] | None:
+    """Every string of one shell word that may name a file the command reads: Tier 0's own candidates
+    (`policy._word_path_candidates`: the word, an option's value after `=`, a value stuck to a short option, the
+    path part of a clustered option), and of each of them the part after `@` (`@body.json`, `name=@file`,
+    `name@file`), after a leading `<` (`name=<file`) or `file://` / `fileb://`, before `;` (`@f;type=...`),
+    between commas (`-f a.yaml,b.yaml`), between whitespace (a quoted `'.read migrate.sql'`) and between colons
+    (`-v a:b`, `KUBECONFIG=a:b`). None when one word yields too many to check."""
+    from .policy import _word_path_candidates
+
+    out: dict[str, None] = dict.fromkeys(_word_path_candidates(word))
+    queue = list(out)
+    while queue:
+        c = queue.pop()
+        more: list[str] = []
+        if any(ch.isspace() for ch in c):
+            more += c.split()
+        if ":" in c:
+            more += c.split(":")
+        if "@" in c:
+            more += [c.partition("@")[2], c.rpartition("@")[2]]
+        if c[:1] == "<":
+            more.append(c[1:])
+        for scheme in ("file://", "fileb://"):
+            if c.startswith(scheme):
+                more.append(c[len(scheme):])
+        if ";" in c:
+            more.append(c.partition(";")[0])
+        if "," in c:
+            more += c.split(",")
+        for part in more:
+            for m in (_word_path_candidates(part) if part else []):
+                if m not in out:
+                    out[m] = None
+                    queue.append(m)
+        if len(out) > MAX_INPUT_CANDIDATES_PER_WORD:
+            return None
+    return list(out)
+
+
+def _glob_matches(full: str) -> bool | None:
+    """Whether the glob `full` (an absolute pattern) matches anything: decided only for a pattern in the last
+    path component and a folder that can be listed; None (cannot tell) otherwise."""
+    folder, name = os.path.split(full)
+    if any(ch in folder for ch in _GLOB_CHARS):
+        return None
+    try:
+        with os.scandir(folder or os.sep) as it:
+            for n, entry in enumerate(it):
+                if n >= MAX_GLOB_FOLDER_ENTRIES:
+                    return None
+                if fnmatch.fnmatchcase(entry.name, name):
+                    return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError, re.error):
+        return None
+    return False
+
+
+def _expand_tilde(word: str, homes: list[Path]) -> str | None:
+    """The shell's tilde expansion of `word` in the agent's shell; None when it cannot be known here: `~` or `~/...`
+    while the agent's home is not one known folder (hansa's own HOME and the agent's differ, or neither is known),
+    and `~+`, `~-` or `~name` of no known user."""
+    if not word.startswith("~"):
+        return word
+    head = word[1:].partition("/")[0]
+    if not head:
+        return str(homes[0]) + word[1:] if len(homes) == 1 else None
+    expanded = os.path.expanduser(word)  # `~name`: that user's own home, whatever HOME is
+    return None if expanded.startswith("~") else expanded
+
+
+def _input_candidate_state(cand: str, cwd: Path, guard: PathGuard, homes: list[Path]) -> tuple[str, str]:
+    """(kind, digest) of one candidate as the shell would resolve it in `cwd` (`~` expanded with the agent's home,
+    `homes`): ("file", sha256), ("absent", ""), or ("dir" | "unknown", "") when the command's input cannot be
+    pinned down (a folder, a glob that matches or cannot be decided, a `~` form whose expansion is not known here,
+    a protected, hard-linked, oversized or unreadable file).
+
+    The guard is asked first, so a protected candidate is never stat'ed, listed or opened. A candidate with glob
+    characters is "absent" only when the glob matches nothing and no file has that literal name either (the shell
+    then hands the word over as written); otherwise it is "unknown", even when it also names an existing file."""
+    if "\x00" in cand:
+        return "absent", ""
+    if _is_guarded(guard, cand, cwd):
+        return "unknown", ""
+    path = _expand_tilde(cand, homes)
+    if path is None:
+        return "unknown", ""
+    full = path if os.path.isabs(path) else os.path.join(str(cwd), path)
+    if any(ch in path for ch in _GLOB_CHARS):
+        pattern = os.path.normpath(full)
+        if _is_guarded(guard, os.path.dirname(pattern) or os.sep, cwd):
+            return "unknown", ""  # the folder it would list is protected
+        if _glob_matches(pattern) is False and _path_kind(full) == "absent":
+            return "absent", ""
+        return "unknown", ""
+    kind = _path_kind(full)
+    if kind != "file":
+        return kind, ""
+    return file_content_state(full)
+
+
+def _input_files_identity(text: str, cwd: Path, guard: PathGuard, homes: list[Path]) -> list[list[str]] | None:
+    """The state of every file one shell command line may take its input from, for the Tier-1 cache key; None when
+    that cannot be pinned down (the call is then not cached).
+
+    Each word after an input redirection (`<`, `<>`) must be a readable regular file and is bound by its content
+    hash. Every other word except a program's own name (and each `_input_path_candidates` part of it) is bound as
+    the content hash of the file it names, or as "absent" when it names nothing (so a file that appears later
+    changes the key too).
+    None for: a word naming a folder (its contents are the input, or it moves the working folder), a protected,
+    oversized or unreadable file, a glob that matches something or cannot be decided, a word with `$` or a brace
+    expansion (the shell's expansion is not known here), `cd` / `pushd` / `popd`, more than MAX_INPUT_FILES
+    files, or a redirection this code cannot read. A here-document or here-string carries its input in the
+    command itself, and an output redirection's target is not an input: neither is bound."""
+    from .policy import _has_brace_expansion
+
+    try:
+        words = _shell_lex_words(text)
+    except ValueError:
+        return None
+    commands = _command_words(text)
+    if commands is None or any(_program_name(w) in _CHDIR_COMMANDS for w in commands):
+        return None
+    identity: list[list[str]] = []
+    files = 0
+    pending = ""
+    at_command = True
+    for w in words:
+        if w and all(c in _SHELL_OPERATOR_CHARS for c in w):
+            if pending:
+                return None  # an operator where a redirection's word belongs
+            pending = _redirection_kind(w)
+            if pending == "unknown":
+                return None
+            if not pending:
+                at_command = True  # a command separator (`;`, `|`, `&&`, a line break, ...)
+            continue
+        kind, pending = pending, ""
+        if kind in ("text", "output"):
+            continue
+        if kind == "fd":
+            if w.isdigit() or w == "-":
+                continue
+            return None
+        if "$" in w or _has_brace_expansion(w):
+            return None
+        if kind == "file":
+            if any(ch in w for ch in _GLOB_CHARS):
+                return None
+            state, digest = _input_candidate_state(w, cwd, guard, homes)
+            if state != "file":
+                return None
+            files += 1
+            identity.append(["<", w, digest])
+            continue
+        if at_command and not ("=" in w and not w.startswith(("=", "-")) and "/" not in w.split("=", 1)[0]):
+            at_command = False
+            continue  # the program's own name: found on PATH (bound above), never read from the working folder
+        cands = _input_path_candidates(w)
+        if cands is None:
+            return None
+        for cand in cands:
+            state, digest = _input_candidate_state(cand, cwd, guard, homes)
+            if state == "absent":
+                identity.append([cand, "absent"])
+            elif state == "file":
+                files += 1
+                identity.append([cand, digest])
+            else:
+                return None
+        if files > MAX_INPUT_FILES:
+            return None
+    if pending:
+        return None
+    return identity
+
+
 def tier1_cache_state(
     tool_name: str,
     args: dict[str, Any],
     *,
     cwd: Path | str | None = None,
     roots: list[Path | str] | None = None,
+    is_protected: PathGuard,
+    agy_home: Path | str | None = None,
 ) -> tuple[bool, str]:
-    """(may a Tier-1 cache serve this call, identity of the programs it runs).
+    """(may a Tier-1 cache serve this call, identity of the programs it runs and the files it reads).
 
     Not cacheable: anything `executes_local_code` flags; a `PATH=` override or a PATH with a relative/empty entry;
     a program that resolves (shutil.which on the call's or this process's PATH) to a script with a `#!` line or to a
     file inside the working folder, the desk, a lane repository, the home folder or a temporary folder (all
     user-writable, so their contents may change after review); a program that cannot be inspected.
     For a cacheable call the identity binds (realpath, inode, mtime_ns, size) of every resolved program (or its
-    absence), so replacing a program file changes the cache key."""
+    absence), so replacing a program file changes the cache key.
+
+    It also binds the content hash of every file the command may take its input from (`_input_files_identity`: a
+    `<` redirection, an `@file` argument, any argument naming an existing file), each resolved in that command's
+    own working folder, so the same command misses the cache once such a file's content changed. A command whose
+    input cannot be pinned down or read (see there) is not cacheable. `is_protected` (required) is the guard asked
+    before a path is looked at: Tier 0's protected paths, with the configured no-read roots. `agy_home` is the HOME
+    the agent's shell runs with: a `~` input or working folder is expanded with it when it is hansa's own home too
+    (or not given), and is not cacheable when the two differ (the shell's `~` is then not one known folder)."""
     import shutil
 
     if (tool_name or "").lower() not in _CMD_TOOLS:
@@ -726,6 +1038,20 @@ def tier1_cache_state(
             except OSError:
                 return False, ""
             identity.append([w, real, st.st_ino, st.st_mtime_ns, st.st_size])
+    from .policy import _extract_command_items, _homes
+
+    base_cwd = Path(cwd) if cwd else Path.cwd()
+    homes = _homes(agy_home)
+    for text, raw_cwd in _extract_command_items(safe_args):
+        expanded_cwd = _expand_tilde(raw_cwd, homes) if raw_cwd else ""
+        if expanded_cwd is None:
+            return False, ""
+        cmd_cwd = Path(os.path.normpath(expanded_cwd if os.path.isabs(expanded_cwd) else
+                                        os.path.join(str(base_cwd), expanded_cwd))) if expanded_cwd else base_cwd
+        inputs = _input_files_identity(text, cmd_cwd, is_protected, homes)
+        if inputs is None:
+            return False, ""
+        identity.append(["inputs", raw_cwd, inputs])
     digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
     return True, digest
 
@@ -778,12 +1104,29 @@ def _path_referenced(raw_path: str, cwd: Path, text: str, importer: str | None =
     return False
 
 
+# What the reviewer is told about earlier reads that can no longer be vouched for.
+STALE_READS_NOTE = (
+    "These files were read earlier, but each one changed after it was read, is gone, or could not be checked "
+    "again. Their earlier contents are left out: nothing here shows what these files hold now."
+)
+MAX_STALE_READS = 8
+MAX_STALE_PATH_CHARS = 300
+
+
 def _relevant_read_results(
     tool_calls: list[ToolCallRecord],
     pending: dict[str, Any],
     cwd: Path,
     package_command: bool,
-) -> list[dict[str, Any]]:
+    guard: PathGuard,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """(earlier reads relevant to the pending call whose file still holds what was read, the stale block or None).
+
+    A read is shown only when the SHA-256 taken when it was recorded (`ToolCallRecord.read_sha256`) equals the
+    file's content hash now. Any other relevant read is left out and listed in the stale block with a status:
+    `changed_after_read` (the content differs), `gone` (no file there now) or `not_checkable` (no hash was taken
+    at the read, or the file is protected, too large, unreadable or not a regular file now: treated as changed).
+    A path the guard protects is never opened. A path with a current read is not also listed as stale."""
     reads: list[dict[str, Any]] = []
     for rec in tool_calls:
         if rec.name.lower() not in ("read_file", "view_file", "read"):
@@ -798,10 +1141,11 @@ def _relevant_read_results(
                 "path": rpath,
                 "complete": bool(rec.complete_read) and "truncated" not in rec.output_text.lower(),
                 "content": rec.output_text,
+                "sha256": str(getattr(rec, "read_sha256", "") or ""),
             }
         )
     if not reads:
-        return []
+        return [], None
 
     pending_text = json.dumps(pending, ensure_ascii=False)
     root_manifests = {
@@ -826,7 +1170,43 @@ def _relevant_read_results(
                     selected.add(j)
                     changed = True
 
-    return [reads[i] for i in sorted(selected)][-8:]
+    states: dict[str, tuple[str, str]] = {}
+    current: list[dict[str, Any]] = []
+    current_files: set[str] = set()
+    stale: dict[str, tuple[str, str]] = {}  # the file (its real path) -> (path as read, status), latest read last
+    for i in sorted(selected):
+        item = reads[i]
+        path = item["path"]
+        if path not in states:
+            states[path] = _guarded_content_state(path, cwd, guard)
+        kind, digest = states[path]
+        try:
+            real = os.path.realpath(path if os.path.isabs(path) else os.path.join(str(cwd), path))
+        except (OSError, ValueError):
+            real = path
+        if kind == "file" and item["sha256"] and digest == item["sha256"]:
+            current.append({"path": path, "complete": item["complete"], "content": item["content"]})
+            current_files.add(real)
+            continue
+        if kind == "absent":
+            status = "gone"
+        elif kind == "file" and item["sha256"]:
+            status = "changed_after_read"
+        else:
+            status = "not_checkable"
+        stale.pop(real, None)
+        stale[real] = (path, status)
+    files = [
+        {"path": p if len(p) <= MAX_STALE_PATH_CHARS else p[: MAX_STALE_PATH_CHARS - 1] + "…", "status": st}
+        for real, (p, st) in stale.items()
+        if real not in current_files
+    ]
+    block: dict[str, Any] | None = None
+    if files:
+        block = {"note": STALE_READS_NOTE, "files": files[-MAX_STALE_READS:]}
+        if len(files) > MAX_STALE_READS:
+            block["files_omitted"] = len(files) - MAX_STALE_READS
+    return current[-8:], block
 
 
 def _verification_results(tool_calls: list[ToolCallRecord]) -> list[dict[str, Any]]:
@@ -885,8 +1265,15 @@ def build_review_evidence(
     question_answers: list[dict[str, Any]] | None = None,
     authorized_roots: list[str] | None = None,
     delegation_untrusted: list[str] | None = None,
+    is_protected: PathGuard,
 ) -> str:
     """Build strict JSON evidence payload for the two-stage LLM classifier.
+
+    An earlier read is included (`prior_read_results_untrusted`) only while its file still holds what was read;
+    one whose file changed, is gone or cannot be checked is named in `prior_reads_stale_untrusted` without its
+    content (see `_relevant_read_results`). `is_protected` (required) is the guard asked before a file is opened
+    for that check: Tier 0's protected paths, with the configured no-read roots. The stale block is kept as long
+    as the budget allows: it is dropped only after every other untrusted item.
 
     `delegation_untrusted` holds model-authored delegation context (e.g. a coordinator's helper brief). It is kept
     apart from `genuine_user_requests`, never counts as Principal authorization, and is dropped first (before any
@@ -941,7 +1328,7 @@ def build_review_evidence(
     ]
     cmd = str(args.get("CommandLine") or args.get("command") or "")
     pkg_cmd = tool_name.lower() in ("run_command", "run_checks", "bash") and bool(PKG_CMD_RE.search(cmd))
-    reads = _relevant_read_results(tool_calls, pending, cwd, pkg_cmd)
+    reads, stale_reads = _relevant_read_results(tool_calls, pending, cwd, pkg_cmd, is_protected)
     verifs = _verification_results(tool_calls) if tool_name.lower() in ("run_command", "run_checks", "bash") else []
     delegation = [
         (d if len(d) <= MAX_DELEGATION_CHARS else d[: MAX_DELEGATION_CHARS - 1] + "…")
@@ -958,6 +1345,8 @@ def build_review_evidence(
                 sel_verifs = verifs[-verif_count:] if verif_count else []
                 for include_delegation in ((True, False) if delegation else (False,)):
                     ev = dict(base)
+                    if stale_reads:
+                        ev["prior_reads_stale_untrusted"] = stale_reads
                     if include_delegation:
                         ev["delegation_untrusted"] = delegation
                     elif delegation:
@@ -979,6 +1368,18 @@ def build_review_evidence(
                     if len(serialized) <= max_chars:
                         return serialized
 
+    if stale_reads:
+        # Nothing else fits: keep at least the statement that earlier reads no longer hold, shortest form last.
+        marked = {
+            "prior_reads_stale_untrusted": {"note": STALE_READS_NOTE,
+                                            "files_omitted": len(stale_reads["files"])
+                                            + int(stale_reads.get("files_omitted", 0))},
+            "pending_action": pending,
+        }
+        for extra in ({"prior_reads_stale_untrusted": stale_reads, "pending_action": pending}, marked):
+            serialized = json.dumps({**base, **extra}, ensure_ascii=False)
+            if len(serialized) <= max_chars:
+                return serialized
     return core_serialized
 
 

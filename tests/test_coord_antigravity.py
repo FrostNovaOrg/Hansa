@@ -102,6 +102,56 @@ class CoordAntigravityTest(DeskCase):
                 self.assertEqual(in_session(env), ["HANSA_AGY_SESSION"])
                 self.assertTrue(hansa.antigravity_session(in_session(env)))
 
+    def _one_off(self, *, environ=None, session=None):
+        """runtime.run_one_off(desk, "hi") with the host's start mocked: (its answer, stderr, the host's calls)."""
+        import asyncio
+        import contextlib
+        import io
+
+        from hansa.acp_host import runtime
+
+        Host = runtime.AntigravityCoordinatorHost
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, environ or {}), mock.patch.dict(hansa.SESSION, session or {}), \
+                mock.patch.object(Host, "__init__", return_value=None) as init, \
+                mock.patch.object(Host, "start", mock.AsyncMock()) as start, \
+                mock.patch.object(Host, "send_prompt", mock.AsyncMock(return_value={"text": "ok"})) as send, \
+                mock.patch.object(Host, "close", mock.AsyncMock()), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = asyncio.run(runtime.run_one_off(self.desk, "hi"))
+        return code, err.getvalue(), (init, start, send)
+
+    def test_a_one_off_prompt_from_inside_a_coordinators_session_starts_nothing(self) -> None:
+        """hansa coordinator -p from the shell of the coordinator, a helper or the reviewing model: each of the
+        three names its environment holds stops run_one_off before it builds or starts anything, with one line."""
+        names = ("HANSA_AGY_SESSION", "HANSA_COORDINATOR_PID", "HANSA_HOOK_RPC_SOCKET")
+        for name in names:
+            # as set in the environment, and (for hansa's session names) as hansa took it out of it at import
+            given = [("environ", {name: "/run/x.sock" if name.endswith("SOCKET") else "1"})]
+            if hansa.session_var(name):
+                given.append(("session", {name: "1"}))
+            for where, value in given:
+                with self.subTest(name=name, where=where):
+                    code, err, (init, start, send) = self._one_off(**{where: value})
+                    self.assertEqual(code, 1)
+                    init.assert_not_called()
+                    start.assert_not_awaited()
+                    send.assert_not_awaited()
+                    self.assertEqual(err.count("\n"), 1, err)
+                    self.assertIn(name, err)
+                    self.assertIn("nothing was started", err)
+                    self.assertIn("principal", err)
+        self.assertEqual(coord_antigravity.ONE_OFF_SESSION_NAMES, names)
+
+    def test_a_one_off_prompt_from_a_plain_shell_still_starts(self) -> None:
+        for name in ("HANSA_AGY_SESSION", "HANSA_COORDINATOR_PID", "HANSA_HOOK_RPC_SOCKET"):
+            os.environ.pop(name, None)  # DeskCase emptied hansa.SESSION already
+        code, err, (init, start, send) = self._one_off()
+        self.assertEqual((code, err), (0, ""))
+        init.assert_called_once()
+        start.assert_awaited_once()
+        send.assert_awaited_once_with("hi", origin="principal")
+
     def test_a_hidden_command_from_the_shell_of_a_coordinator_without_a_follower_is_refused(self) -> None:
         import subprocess
         env = self._follower_off_host()._refreshed_env()
