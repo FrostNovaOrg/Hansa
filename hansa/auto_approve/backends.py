@@ -15,11 +15,12 @@ Two built-in backends:
    Stdlib `urllib.request` direct HTTP backend supporting Gemini API (`GEMINI_API_KEY`),
    Anthropic API (`ANTHROPIC_API_KEY`), and any OpenAI-compatible endpoint (DeepSeek, Qwen,
    local Ollama/vLLM) with exact token/USD estimation. API keys travel only in request headers
-   (`x-goog-api-key`, `x-api-key`, `Authorization`), never in the URL, and the evidence is passed
-   through secret redaction before it leaves the machine.
+   (`x-goog-api-key`, `x-api-key`, `Authorization`), never in the URL. A redirect answer is not followed, so
+   those headers and the evidence go to the configured host only: the review fails as a provider error.
 
-Both backends build their prompt with `classifier.build_stage_prompt`, which tells the reviewer the request's
-one-time value (`nonce`) after the evidence, and both hand the raw answer back to `classifier.classify_approval`,
+Both backends build their prompt with `classifier.build_stage_prompt`, which redacts the evidence (values shaped
+like keys and tokens; neither backend redacts it again) and tells the reviewer the request's one-time value
+(`nonce`) after the evidence, and both hand the raw answer back to `classifier.classify_approval`,
 which reads the verdict against that value. Neither backend reads a verdict itself.
 
 Both name what went wrong with a `classifier.ReviewFailure` of a fixed kind, never with the provider's or the
@@ -42,7 +43,6 @@ from typing import Any, Protocol
 from ..acp_host.asyncio_compat import LoopLock
 from ..acp_host.session_driver import ACPProcessDriver
 from .classifier import ReviewFailure, ReviewStage, build_stage_prompt
-from .evidence import redact_evidence_json
 
 try:
     from acp import RequestError as _ACPRequestError
@@ -100,6 +100,23 @@ def _http_failure_kind(exc: BaseException) -> str:
     if isinstance(exc, OSError):  # ConnectionError among them (a dropped connection)
         return "provider_unreachable"
     return "backend_error"
+
+
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """Answer a redirect with an HTTPError (a provider error) instead of following it: the request, with the
+    provider key in its headers and the evidence in its body, never goes to a host the provider's answer names."""
+
+    def _refuse(self, req, fp, code, msg, headers):  # noqa: ANN001 - urllib's handler signature
+        if fp is not None:
+            fp.close()
+        raise urllib.error.HTTPError(req.full_url, code, "redirect not followed", headers, None)
+
+    http_error_301 = http_error_302 = http_error_303 = http_error_307 = http_error_308 = _refuse
+
+
+def _urlopen(req: urllib.request.Request, *, timeout: float):
+    """Send one HTTP review request to the configured host only (no redirect is followed)."""
+    return urllib.request.build_opener(_RefuseRedirect).open(req, timeout=timeout)
 
 
 class ClassifierBackend(Protocol):
@@ -413,11 +430,9 @@ class HTTPClassifierBackend:
         return os.environ.get(defaults.get(self.provider, ""), "")
 
     def _call_sync(self, stage: ReviewStage, evidence_json: str, extra_policy: str, nonce: str) -> tuple[str, str, float]:
-        # Evidence leaves the machine here: redact secret-looking values first (structure is kept).
-        # The nonce is added after the redaction, in the user prompt; the system prompt stays fixed (and cached).
-        system_prompt, user_prompt = build_stage_prompt(
-            redact_evidence_json(evidence_json), stage, extra_policy, nonce=nonce
-        )
+        # build_stage_prompt redacts the evidence (for every backend) and adds the nonce after it, in the user
+        # prompt; the system prompt stays fixed (and cached).
+        system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy, nonce=nonce)
         model = self.fast_model if stage == "fast" else self.full_model
         key = self._api_key()
         max_tokens = 256 if stage == "fast" else 512
@@ -442,7 +457,7 @@ class HTTPClassifierBackend:
                 headers={"Content-Type": "application/json", "x-goog-api-key": key},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with _urlopen(req, timeout=self.timeout_sec) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             candidate = (data.get("candidates") or [{}])[0]
             if candidate.get("finishReason") == "MAX_TOKENS":
@@ -479,7 +494,7 @@ class HTTPClassifierBackend:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with _urlopen(req, timeout=self.timeout_sec) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if data.get("stop_reason") == "max_tokens":
                 raise ReviewFailure("turn_limit", stage=stage, model=model)
@@ -509,7 +524,7 @@ class HTTPClassifierBackend:
             ],
         }
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+        with _urlopen(req, timeout=self.timeout_sec) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         choice = (data.get("choices") or [{}])[0]
         if choice.get("finish_reason") == "length":
