@@ -20,6 +20,12 @@ that no LLM classifier may ever override:
   argument (and the working folder) is expanded and resolved: a protected path, a no-read root
   or a home credential folder is hard-denied for every role; a path outside the desk and the
   lane repositories goes to review (coordinator, operator) or is denied (scout, reviewer).
+- A recursive read (grep -r, rg, find, ls -R, diff -r) or a folder search (grep_search, find_by_name) is hard-denied
+  for every role when its folder holds, at any depth, an entry protected by name or by root, as found on disk within
+  a fixed number of entries (`_folder_refusal`; a folder that cannot be listed, or too many entries, counts as
+  holding one; hidden entries count, for rg too). One that follows links (grep -R, rg -L, find -L, ls -RL, diff -r
+  without --no-dereference), or any reading command whose paths cannot be worked out, is never Tier-0 approved:
+  review (coordinator, operator), deny (scout, reviewer). A command holding a NUL byte is hard-denied.
 - Pushing and publishing are hard-denied for every role on every kind of turn, by the deny rules the Claude Code
   coordinator's session gets (hansa/cli.py::no_publish_rules, made from NO_PUBLISH and BUILD_PUBLISH): Tier 0 reads
   those rules each time and keeps no list of its own. A program counts by its base name, behind any wrapper, in
@@ -112,6 +118,9 @@ WRITE_EDIT_TOOLS = frozenset({
 })
 
 COMMAND_TOOLS = frozenset({"run_command", "run_checks"})
+
+# File tools that search or list a whole folder: a folder holding a protected entry is refused (`_folder_refusal`).
+FOLDER_SEARCH_TOOLS = frozenset({"grep_search", "find_by_name"})
 
 # Hansa's built-in MCP tools, by their exact names as `agy acp` exposes them (verified live).
 MCP_HANSA_HELPER = "mcp_hansa_helper_hansa_helper"
@@ -221,6 +230,12 @@ _GREP_LONG_VALUE = (
     "--context-separator", "--field-match-separator", "--field-context-separator", "--engine", "--dfa-size-limit",
     "--regex-size-limit", "--pre", "--pre-glob", "--hostname-bin", "--hyperlink-format", "--group-separator",
 )
+# Options with which a recursive grep or rg follows symbolic links inside the folders it reads: (short letters,
+# long options). grep -R (GNU) and -S (BSD), rg -L. find follows them with -L (or -follow), ls -R with -L, and a
+# recursive diff unless given --no-dereference (`_reader_scope`).
+_LINK_FOLLOWING = {"grep": ("RS", ("--dereference-recursive",)), "rg": ("L", ("--follow",))}
+# find's options before its paths (GNU: -H -L -P; BSD: also -E -X -d -s -x, which may be bundled).
+_FIND_GLOBAL_OPTIONS_RE = re.compile(r"-[EHLPXdsx]+")
 _FIND_NAME_PREDICATES = {
     "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname",
     "-type", "-xtype", "-maxdepth", "-mindepth", "-size", "-perm", "-user", "-group", "-uid", "-gid", "-mtime",
@@ -661,9 +676,51 @@ def _has_brace_expansion(word: str) -> bool:
 
 @dataclass
 class _PathScope:
-    refusal: str = ""   # a protected / no-read / credential path: hard deny
+    refusal: str = ""   # a protected / no-read / credential path, or a recursive read over one: hard deny
     outside: bool = False  # a path outside the desk and the lane repositories
-    unclear: str = ""   # cannot be resolved here (brace expansion, too many glob matches, recursion over a restricted root)
+    unclear: str = ""   # cannot be resolved here (brace expansion, too many glob matches, a read following links)
+    looked: int = 0     # folder entries looked at so far for this command (`_folder_refusal`)
+
+
+# How many folder entries, for one command or one search tool call, are looked at on disk to decide whether a
+# recursive read or a folder search reaches a protected entry (`_folder_refusal`); reaching it refuses the read.
+_MAX_FOLDER_ENTRIES = 5000
+NARROWER_FOLDER = "search a narrower folder that holds none of them"
+# A reading command whose paths cannot all be worked out here: never approved by Tier 0.
+UNSCOPED_READ = "the paths it reads cannot be worked out"
+NUL_REASON = "command holds a NUL byte, which no shell command needs and which hides what the shell would run"
+
+
+def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope) -> str:
+    """Why a recursive read or a folder search of `folder` is refused, '' when it is not.
+
+    Refused when the folder holds, at any depth, a no-read root or home credential folder (`hard`), or an entry the
+    floor protects by name (PROTECTED_PATH_RE: `secrets/`, `.hansa/`, `.agents/`, a repository's `.git/config`,
+    ...), looked for on disk; also when a folder in it cannot be listed, or when more than _MAX_FOLDER_ENTRIES
+    entries (counted across the whole command in `scope.looked`) would have to be looked at. Hidden entries count
+    for every program, rg too: its ignore files and globs can bring them back in. Links in the folder are not
+    followed, as a recursive read that does not follow links reads them; one that follows links is never approved
+    (`_reader_scope`)."""
+    real = _real(folder)
+    for label, root in hard:
+        if _real_under(root, real):
+            return f"a folder holding {label}; {NARROWER_FOLDER}"
+    stack = [folder]
+    try:
+        while stack:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    scope.looked += 1
+                    if scope.looked > _MAX_FOLDER_ENTRIES:
+                        return (f"folders with more than {_MAX_FOLDER_ENTRIES} entries, too many to check for "
+                                f"protected paths; {NARROWER_FOLDER}")
+                    if PROTECTED_PATH_RE.search(entry.path):
+                        return f"a folder holding {PROTECTED_PATH_LABEL} at some depth; {NARROWER_FOLDER}"
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+    except (OSError, ValueError):
+        return f"a folder that cannot be listed in full, so it may hold a protected path; {NARROWER_FOLDER}"
+    return ""
 
 
 def _scope_one(
@@ -685,6 +742,7 @@ def _scope_one(
         scope.unclear = scope.unclear or "brace expansion in a path argument"
     for expanded in _expand_home(word, homes):
         targets = [expanded]
+        walked = [expanded]  # what a recursive read goes down into: the word, or a glob's matches
         if any(c in expanded for c in "*?["):
             base = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
             why = _glob_reaches(base, hard)
@@ -702,6 +760,7 @@ def _scope_one(
             static = re.split(r"[*?\[]", expanded, maxsplit=1)[0]
             static_dir = os.path.dirname(static) if not static.endswith("/") else static
             targets = [*matches, static_dir or "."]
+            walked = matches
         for t in targets:
             why = _is_protected_path(t, cwd, no_read_roots, hard_roots=hard, check_names=check_names)
             if why:
@@ -711,11 +770,11 @@ def _scope_one(
             real_t = _real(full)
             if count_outside and not any(_real_under(real_t, r) for r in allowed):
                 scope.outside = True
-            if recursive and os.path.isdir(full):
-                for label, root in hard:
-                    if root != real_t and _real_under(root, real_t):
-                        scope.unclear = scope.unclear or f"a recursive read reaches {label}"
-                        break
+            if recursive and t in walked and os.path.isdir(full):
+                why = _folder_refusal(full, hard, scope)
+                if why:
+                    scope.refusal = why
+                    return
 
 
 def _long_opt(name: str, opts: tuple[str, ...]) -> bool:
@@ -747,6 +806,7 @@ def _reader_scope(
     paths: list[str] = []
     loose: list[str] = []  # words that may be a path or a pattern: checked against the roots, not the names
     recursive = False
+    follows = False  # a recursive read that follows symbolic links inside its folders (_LINK_FOLLOWING)
 
     if prog in _GREP_LIKE:
         recursive = prog == "rg"
@@ -771,6 +831,8 @@ def _reader_scope(
                     continue
                 if _long_opt(name, ("--recursive", "--dereference-recursive")):
                     recursive = True
+                if _long_opt(name, _LINK_FOLLOWING[prog][1]):
+                    follows = True
                 if _long_opt(name, _GREP_LONG_FILE + _GREP_LONG_PATTERN + _GREP_LONG_VALUE):
                     if not eq:
                         val = args[i] if i < len(args) else ""
@@ -794,6 +856,8 @@ def _reader_scope(
             for k, ch in enumerate(letters):
                 if prog == "grep" and ch in "rR":
                     recursive = True
+                if ch in _LINK_FOLLOWING[prog][0]:
+                    follows = True
                 if ch in short_value:
                     val = letters[k + 1:]
                     if not val:
@@ -820,9 +884,12 @@ def _reader_scope(
     elif prog == "find":
         recursive = True
         i = 0
+        while i < len(args) and _FIND_GLOBAL_OPTIONS_RE.fullmatch(args[i]):  # -H -L -P ... come before the paths
+            i += 1
         while i < len(args) and not (args[i].startswith("-") or args[i] in ("(", "!", ")")):
             paths.append(args[i])
             i += 1
+        follows = any(w == "-follow" or (_FIND_GLOBAL_OPTIONS_RE.fullmatch(w) and "L" in w) for w in args)
         while i < len(args):
             w = args[i]
             i += 1
@@ -835,16 +902,25 @@ def _reader_scope(
                 loose.append(w)
     else:
         end_opts = False
+        no_dereference = False
         for w in args:
             if not end_opts and w == "--":
                 end_opts = True
                 continue
             if not end_opts and w.startswith("-") and w != "-":
                 name, eq, val = w.partition("=")
-                if prog == "ls" and (name == "--recursive" or (not w.startswith("--") and "R" in w[1:])):
+                short = "" if w.startswith("--") else w[1:]
+                if prog == "ls" and (name == "--recursive" or "R" in short):
                     recursive = True
-                if prog == "diff" and (name == "--recursive" or (not w.startswith("--") and "r" in w[1:])):
+                if prog == "ls" and (_long_opt(name, ("--dereference",)) or "L" in short):
+                    follows = True
+                if prog == "diff" and (name == "--recursive" or "r" in short):
                     recursive = True
+                if prog == "diff" and _long_opt(name, ("--no-dereference",)):
+                    no_dereference = True
+                if (prog == "wc" and _long_opt(name, ("--files0-from",))) or (
+                        prog == "file" and (_long_opt(name, ("--files-from",)) or "f" in short)):
+                    scope.unclear = scope.unclear or UNSCOPED_READ  # it reads the names of what it reads from a file
                 if eq:
                     paths.append(val)
                 elif not w.startswith("--") and ("/" in w or "~" in w):
@@ -854,6 +930,8 @@ def _reader_scope(
                     paths.append(w[first:])
                 continue
             paths.append(w)
+        # diff compares the files its links point to unless told not to
+        follows = follows or (prog == "diff" and not no_dereference)
 
     for p in paths:
         _scope_one(p, cwd, **kw, recursive=recursive)
@@ -865,6 +943,9 @@ def _reader_scope(
             return scope
     if recursive and not [p for p in paths if p]:
         _scope_one(str(cwd), cwd, **kw, recursive=True)
+    if recursive and follows and not scope.refusal:
+        # a link inside the folder may lead anywhere: never approved here (denied for the read-only helpers)
+        scope.unclear = scope.unclear or "a recursive read that follows symbolic links"
     return scope
 
 
@@ -1207,7 +1288,10 @@ def _command_refusal(
     Pushing and publishing are refused by the Claude Code coordinator's own deny rules (`_publish_refusal`), in
     every command but a plain hansa command on this desk, whose words are hansa's to read, not the shell's. Such
     a command (a plain hansa command on another desk included) that nests quoted or substituted command text
-    deeper than it is read is refused as well (`NESTING_REASON`)."""
+    deeper than it is read is refused as well (`NESTING_REASON`). A command, or its working folder, holding a NUL
+    byte is refused before anything else (`NUL_REASON`): no check here can read it as the shell would."""
+    if "\x00" in command or "\x00" in str(cwd):
+        return NUL_REASON
     rest = _hansa_rest(command)
     if rest is not None and any(w.startswith("--") and _desk_option(w)[0] for w in rest):
         pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
@@ -1482,6 +1566,17 @@ def protected_action(
             link_roots = [*(p for p in [desk_root] if p is not None), *(authorized_repos or [])]
             if _linked_folder_below_root(str(full), link_roots):
                 return "refusing automatic write through a symbolically linked folder"
+
+    if low in FOLDER_SEARCH_TOOLS:
+        # a search of a folder reads (or lists) everything below it, as a recursive shell read does
+        looked = _PathScope()
+        for raw in _path_args(tool_name, args)[0]:
+            for expanded in _expand_home(raw, homes):
+                full = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)
+                if os.path.isdir(full):
+                    why = _folder_refusal(full, hard, looked)
+                    if why:
+                        return f"cannot search {why}"
 
     if low in COMMAND_TOOLS:
         allowed = [_real(r) for r in [*(p for p in [desk_root] if p is not None), *(authorized_repos or [])]]
@@ -2414,14 +2509,21 @@ def _scope_commands(
     homes: list[Path],
     allowed_roots: list[Path],
 ) -> list[tuple[str, Path, _PathScope | None]]:
-    """(command, its working folder, its reading scope or None) for each command of a run_command / run_checks call."""
+    """(command, its working folder, its reading scope or None) for each command of a run_command / run_checks call.
+
+    A command whose first word is a reading program (hansa/helper_bash.READERS) but whose paths `_reader_scope`
+    cannot read gets an unclear scope (`UNSCOPED_READ`), so it is never approved here."""
     hard = _hard_roots(nr, homes)
     allowed = [_real(r) for r in allowed_roots]
     out: list[tuple[str, Path, _PathScope | None]] = []
     for command, raw_cwd in _extract_command_items(args):
         ccwd = _command_cwd(raw_cwd, cwd, homes)
-        out.append((command, ccwd,
-                    _reader_scope(command, ccwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=nr)))
+        scope = _reader_scope(command, ccwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=nr)
+        if scope is None:
+            words = _shell_words(command)
+            if words and words[0] in helper_bash.READERS:
+                scope = _PathScope(unclear=UNSCOPED_READ)
+        out.append((command, ccwd, scope))
     return out
 
 
@@ -2563,11 +2665,17 @@ def _evaluate_tier0(
                 if desk_pin_refusal(_c, cwd=_ccwd, desk_root=desk_root):
                     return Tier0Verdict("deny", f"Read-only helper ({norm_role}) works on this desk only. "
                                                 + DESK_MISMATCH_REASON)
-                if scope is not None and (scope.outside or scope.unclear):
+                if scope is not None and scope.unclear:
+                    return Tier0Verdict(
+                        "deny",
+                        f"Read-only helper ({norm_role}) runs only reading commands whose paths can be checked "
+                        f"({scope.unclear}).",
+                    )
+                if scope is not None and scope.outside:
                     return Tier0Verdict(
                         "deny",
                         f"Read-only helper ({norm_role}) may only read inside the desk or configured lane "
-                        f"repositories ({scope.unclear or 'a path outside them'}).",
+                        "repositories (a path outside them).",
                     )
             return Tier0Verdict("auto_approve", f"Read-only {norm_role} shell command verified by helper_bash.")
         return Tier0Verdict(
@@ -2676,10 +2784,14 @@ def _evaluate_tier0(
                 verdicts.append(hv if hv is not None else Tier0Verdict("review", DESK_MISMATCH_REASON))
                 continue
             if not helper_bash.refusal(c):
-                if scope is not None and (scope.outside or scope.unclear):
+                if scope is not None and scope.unclear:
+                    verdicts.append(Tier0Verdict(
+                        "review", f"Reading command whose paths Tier 0 cannot check ({scope.unclear}) requires review.",
+                    ))
+                elif scope is not None and scope.outside:
                     verdicts.append(Tier0Verdict(
                         "review",
-                        f"Reading command outside the desk and lane repositories ({scope.unclear or 'a path outside them'}) requires review.",
+                        "Reading command outside the desk and lane repositories (a path outside them) requires review.",
                     ))
                 else:
                     verdicts.append(Tier0Verdict("auto_approve", "Read-only command verified by helper_bash."))
