@@ -1666,7 +1666,9 @@ for line in sys.stdin:
 
         asyncio.run(run())
 
-    def test_approve_last_uses_newest_challenge_then_list_order_without_dates(self) -> None:
+    def test_approve_last_reaching_the_host_unresolved_approves_and_dismisses_nothing(self) -> None:
+        """`last` is resolved by the screen when the line is read; the host, running the command later, never
+        guesses it (a challenge that arrived in between would be the one granted)."""
         from types import SimpleNamespace
         from unittest import mock
         from hansa.acp_host.tui import _handle_slash_command
@@ -1674,22 +1676,393 @@ for line in sys.stdin:
         host = mock.Mock()
         one = SimpleNamespace(tool_call_id="one", challenge="c1", session_id="s", created_at=9)
         two = SimpleNamespace(tool_call_id="two", challenge="c2", session_id="s", created_at=3)
-        active = [one, two]
-        host.auto_approve.challenges.list_challenges.return_value = active
+        host.auto_approve.challenges.list_challenges.return_value = [one, two]
+        for line in ("/approve last", "/approve LAST", "/approval dismiss last", "/approve dismiss  Last"):
+            with self.subTest(line=line):
+                lines: list[str] = []
+                self.assertFalse(asyncio.run(_handle_slash_command(host, line, lines.append)))
+                self.assertRegex(lines[-1], r"nothing (approved|dismissed)")
+        host.approve_challenge_once.assert_not_called()
+        host.auto_approve.challenges.dismiss.assert_not_called()
         lines = []
+        asyncio.run(_handle_slash_command(host, "/approve c1", lines.append))
+        host.approve_challenge_once.assert_called_once_with("c1")  # a concrete ID works as before
 
-        def approve_last():
-            asyncio.run(_handle_slash_command(host, "/approve LAST", lines.append))
+    def test_shown_challenges_resolve_last_to_the_newest_announced_when_read(self) -> None:
+        from hansa.acp_host.tui import ShownChallenges
 
-        approve_last()
-        host.approve_challenge_once.assert_called_once_with("one")
-        del one.created_at, two.created_at
-        approve_last()
-        host.approve_challenge_once.assert_called_with("two")
-        active.clear()
-        approve_last()
-        self.assertEqual(host.approve_challenge_once.call_count, 2)
-        self.assertIn("No active approval challenge", lines[-1])
+        shown = ShownChallenges()
+        for line in ("/approve last", "/approval dismiss last", "/approve dismiss LAST"):
+            with self.subTest(nothing_shown=line):
+                resolved, refusal = shown.resolve(line)
+                self.assertEqual(resolved, "")
+                self.assertRegex(refusal, r"No approval challenge has been shown here; nothing (approved|dismissed)")
+        shown.note({"type": "auto_approve_decision", "tool_call_id": "denied-only"})  # a denial is no challenge
+        self.assertEqual(shown.resolve("/approve last")[0], "")
+        # an announcement without the challenge's own ID is not kept: a tool call ID can come back after /clear
+        for idless in ({"type": "approval_challenge", "tool_call_id": "call-0"},
+                       {"type": "approval_challenge", "tool_call_id": "call-0", "challenge": ""},
+                       {"type": "approval_challenge", "tool_call_id": "call-0", "challenge": None}):
+            shown.note(idless)
+        self.assertEqual(shown.resolve("/approve last")[0], "", "only ID-less announcements: last is refused")
+        shown.note({"type": "approval_challenge", "tool_call_id": "call-a", "challenge": "uuid-a"})
+        shown.note({"type": "approval_challenge", "tool_call_id": "call-b"})  # no challenge ID: never named
+        self.assertEqual(shown.resolve("/approve last\n"), ("/approve uuid-a", ""))
+        shown.note({"type": "approval_challenge", "tool_call_id": "call-c", "challenge": "uuid-c"})
+        for line, expected in (("/approve LAST", "/approve uuid-c"),
+                               ("/approval dismiss last", "/approval dismiss uuid-c"),
+                               ("/approve dismiss last", "/approve dismiss uuid-c"),
+                               ("/approve call-a", "/approve call-a"),
+                               ("/approval last", "/approval last"),  # inspecting "last" is no grant
+                               ("/approve", "/approve"), ("hello", "hello")):
+            with self.subTest(line=line):
+                self.assertEqual(shown.resolve(line), (expected, ""))
+
+    def _challenge_registry_host(self, *, compact_gate=None):
+        """A stand-in host with a real ChallengeRegistry for the terminal frontends (plain CLI, Textual). Returns
+        (host class, registry, made: {"host": the instance once built}, granted(call_id): a grant exists)."""
+        from types import SimpleNamespace
+
+        from hansa.auto_approve.challenges import ChallengeRegistry
+
+        registry = ChallengeRegistry()
+        made: dict = {}
+
+        class FakeHost:
+            model = "m"
+            thought_level = ""
+
+            def __init__(self, desk, **kw):
+                self.replayed_history = []
+                self.on_event = kw["on_event"]
+                self.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False)
+                self._turn_lock = asyncio.Lock()
+                made["host"] = self
+
+            async def start(self):
+                return {"session_id": "s1"}
+
+            def status_snapshot(self):
+                return {}
+
+            async def compact_with_memory_flush(self):
+                if compact_gate is not None:
+                    await compact_gate()
+
+            def approve_challenge_once(self, identifier):
+                return registry.approve_once(identifier) is not None
+
+            def _write_status_file(self):
+                return None
+
+            async def close(self):
+                return None
+
+            async def challenge(self, call_id, *, announce=True):
+                ch = registry.register(tool_call_id=call_id, fingerprint=f"fp-{call_id}", session_id="s1",
+                                       role="coordinator", prefix_revision=0, mode_revision=0, tool_name="run_command",
+                                       args={"CommandLine": f"make {call_id}"}, cwd="/desk", reason="review", risk="high")
+                if announce:
+                    await self.on_event({"type": "approval_challenge", "tool_call_id": ch.tool_call_id,
+                                         "challenge": ch.challenge, "tool_name": ch.tool_name, "risk": ch.risk})
+                return ch
+
+        def granted(call_id):
+            return registry.consume_grant(fingerprint=f"fp-{call_id}", session_id="s1", role="coordinator",
+                                          prefix_revision=0, mode_revision=0) is not None
+
+        return FakeHost, registry, made, granted
+
+    def _assert_only_the_shown_challenge_granted(self, registry, granted) -> None:
+        self.assertEqual(sorted(c.tool_call_id for c in registry.list_challenges()), ["call-later", "call-unseen"])
+        self.assertTrue(granted("call-shown"))
+        self.assertFalse(granted("call-later"))
+        self.assertFalse(granted("call-unseen"))
+
+    def test_plain_cli_approve_last_names_the_challenge_shown_when_the_line_was_read(self) -> None:
+        """`/approve last` waits behind a running /compact; a challenge announced meanwhile stays pending and the one
+        on screen when the line was read is granted. With none announced yet, nothing is granted."""
+        import contextlib
+        import io
+        from unittest import mock
+
+        from hansa.acp_host import tui
+
+        async def run():
+            compact_started, release_compact, reader_ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            reader: dict = {}
+
+            async def compact_gate():
+                compact_started.set()
+                await release_compact.wait()
+
+            FakeHost, registry, made, granted = self._challenge_registry_host(compact_gate=compact_gate)
+
+            def fake_reader(loop, put, stream=None):
+                reader["put"] = put
+                reader_ready.set()
+                return lambda: None
+
+            out = io.StringIO()
+            with mock.patch.object(tui, "AntigravityCoordinatorHost", FakeHost), \
+                    mock.patch.object(tui, "start_stdin_reader", fake_reader), contextlib.redirect_stdout(out):
+                cli = asyncio.create_task(tui.run_plain_cli(self.desk))
+                await asyncio.wait_for(reader_ready.wait(), timeout=10)
+                host, put = made["host"], reader["put"]
+                await host.challenge("call-unseen", announce=False)  # pending, but never shown on this screen
+                put("/approve last\n")
+                await host.challenge("call-shown")
+                put("/compact\n")
+                await asyncio.wait_for(compact_started.wait(), timeout=10)
+                put("/approve last\n")  # read now, run once /compact is done
+                await host.challenge("call-later")  # arrives while that command waits
+                release_compact.set()
+                put(None)
+                self.assertEqual(await asyncio.wait_for(cli, timeout=10), 0)
+            return out.getvalue(), registry, granted
+
+        out, registry, granted = asyncio.run(run())
+        self.assertIn("No approval challenge has been shown here; nothing approved", out)
+        self.assertIn("Granted one exact-fingerprint retry for call-shown", out)
+        self._assert_only_the_shown_challenge_granted(registry, granted)
+
+    def test_textual_approve_last_names_the_challenge_shown_when_the_line_was_submitted(self) -> None:
+        """Textual reads the next line while a slash command runs, and resolves its `last` at once: a challenge
+        announced while `/approve last` waits behind /compact stays pending."""
+        from unittest import mock
+
+        try:
+            from textual.app import App
+            from textual.widgets import Input
+        except ImportError:
+            self.skipTest("textual is not installed")
+        from hansa.acp_host import tui
+
+        compact_started, release_compact = asyncio.Event(), asyncio.Event()
+
+        async def compact_gate():
+            compact_started.set()
+            await release_compact.wait()
+
+        FakeHost, registry, made, granted = self._challenge_registry_host(compact_gate=compact_gate)
+        log: list[str] = []
+
+        async def until(predicate, what):
+            deadline = asyncio.get_running_loop().time() + 20
+            while not predicate():
+                if asyncio.get_running_loop().time() > deadline:
+                    self.fail(f"timed out waiting for {what}")
+                await asyncio.sleep(0.01)
+
+        async def scenario(app):
+            async with app.run_test() as pilot:
+                await until(lambda: "host" in made and app.host is made["host"], "the host")
+                host = made["host"]
+                field = app.query_one("#prompt_input", Input)
+
+                async def submit(line):
+                    field.value = line
+                    await asyncio.wait_for(pilot.press("enter"), timeout=20)
+
+                await host.challenge("call-unseen", announce=False)
+                await submit("/approve last")
+                await until(lambda: any("nothing approved" in line for line in log), "the refusal")
+                await host.challenge("call-shown")
+                await submit("/compact")
+                await asyncio.wait_for(compact_started.wait(), timeout=20)
+                await submit("/approve last")
+                await host.challenge("call-later")
+                release_compact.set()
+                await until(lambda: len(registry.list_challenges()) < 3, "the grant")
+                await pilot.pause()
+            return 0
+
+        original_log = None
+
+        def fake_run(app, *args, **kwargs):
+            nonlocal original_log
+            original_log = app._log
+
+            def recording_log(text):
+                log.append(str(text))
+                original_log(text)
+
+            app._log = recording_log
+            return asyncio.run(asyncio.wait_for(scenario(app), timeout=60))
+
+        with mock.patch.object(tui, "AntigravityCoordinatorHost", FakeHost), mock.patch.object(App, "run", fake_run):
+            self.assertEqual(tui.run_textual_tui(self.desk), 0)
+        self.assertTrue(any("Granted one exact-fingerprint retry for call-shown" in line for line in log), log)
+        self._assert_only_the_shown_challenge_granted(registry, granted)
+
+    def test_approval_text_shows_every_argument_in_full_with_known_keys_replaced(self) -> None:
+        """`/approval <id>` prints approval_detail_text, the text the pi-tui picker shows before a grant: every
+        argument whole (past the status file's preview cap), secrets replaced, hidden characters removed."""
+        from hansa.acp_host.tui import _handle_slash_command, approval_detail
+        from hansa.auto_approve.challenges import PUBLIC_ARG_STR_MAX
+
+        secret_token = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0" * 2
+        command = (f"kubectl apply -f prod.yaml {'--selector app=web ' * 40}"
+                   f"--token {secret_token} && echo FINAL-WORD\u202e evil")
+        self.assertGreater(len(command), PUBLIC_ARG_STR_MAX)
+
+        async def run():
+            host, _events = self._autonomous_host(None, always_ask_patterns=[r"kubectl\s+apply"])
+            event = self._perm(command, "ask-id")
+            event.args = {"CommandLine": command, "Cwd": "/desk/second-argument", "api_key": "plain-key-value-77",
+                          "Env": {"GITHUB_TOKEN": secret_token, "MODE": "line1\nline2\x1b[2J"}}
+            self.assertFalse(await host._handle_permission(event))
+            lines: list[str] = []
+            await _handle_slash_command(host, "/approval ask-id", lines.append)
+            ch = host.auto_approve.challenges.list_challenges()[0]
+            await self._drain_bg(host)
+            return "\n".join(lines), approval_detail(host, "ask-id"), approval_detail(host, ch.challenge), \
+                approval_detail(host, "no-such-id")
+
+        printed, by_call_id, by_challenge_id, missing = asyncio.run(run())
+        self.assertEqual(printed, by_call_id)
+        self.assertEqual(printed, by_challenge_id)
+        self.assertIsNone(missing)
+        for whole in ("--selector app=web " * 40, "FINAL-WORD\\u202e evil", '"Cwd": "/desk/second-argument"',
+                      '"MODE"', "line1\\nline2\\u001b[2J", '"api_key": "<redacted>"', "args (4):"):
+            self.assertIn(whole, printed)
+        for hidden in (secret_token, "plain-key-value-77", "\u202e", "\x1b", "\n    \"Env\": {\"GITHUB_TOKEN\": \"ghp"):
+            self.assertNotIn(hidden, printed)
+        # three values replaced: the --token value, api_key's and GITHUB_TOKEN's (44 + 18 + 44 characters)
+        self.assertIn("note: 3 value(s) in the arguments are replaced by a placeholder", printed)
+        self.assertIn(f"hiding {2 * len(secret_token) + len('plain-key-value-77')} character(s)", printed)
+        self.assertIn("note: 1 control or text-direction character(s) are shown as \\uXXXX escapes", printed)
+        self.assertNotIn("re-serialised", printed)
+        self.assertNotIn("nesting cut", printed)
+
+    def test_approval_text_notes_what_it_shows_differently_from_what_is_granted(self) -> None:
+        """Each way the text differs from the granted arguments gets a note line: values replaced (with the
+        characters they hid), JSON text re-serialised, nesting cut; the nesting note is the line pi-tui refuses on."""
+        from types import SimpleNamespace
+
+        from hansa.acp_host.tui import NESTING_NOTE, approval_detail_text
+        from hansa.auto_approve.evidence import REDACT_MAX_DEPTH
+
+        key_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIBexampleexampleexample\n-----END RSA PRIVATE KEY-----"
+        secret = "hunter2-is-the-secret"
+        private = "<private>my note</private>"
+        deep: object = "leaf"
+        for _ in range(REDACT_MAX_DEPTH + 2):
+            deep = {"d": deep}
+        args = {"Payload": '{"a":1,"password":"' + secret + '"}',  # compact JSON text: re-serialised when shown
+                "Key": f"cat <<EOF\n{key_block}\nEOF", "Memo": f"keep {private} rest", "Deep": deep, "Plain": "ok"}
+
+        def text(arguments):
+            return approval_detail_text(SimpleNamespace(
+                tool_call_id="call-1", challenge="uuid-1", role="coordinator", risk="high", tool_name="run_command",
+                cwd="/desk", reason="review", args=arguments))
+
+        shown = text(args)
+        notes = [line for line in shown.splitlines() if line.startswith("  note:")]
+        self.assertEqual(notes, [
+            "  note: 3 value(s) in the arguments are replaced by a placeholder (secret-named keys and secret-looking "
+            f"text), hiding {len(secret) + len(key_block) + len(private)} character(s).",
+            "  note: 1 argument value(s) written as JSON text are shown re-serialised, not as written.",
+            f"{NESTING_NOTE} 1 value(s) nested deeper than {REDACT_MAX_DEPTH} levels are not shown.",
+        ])
+        for word in (secret, "MIIBexample", "my note"):
+            self.assertNotIn(word, shown)
+        self.assertIn('"Payload": "{\\"a\\": 1, \\"password\\": \\"<redacted>\\"}"', shown)
+        self.assertIn("[nested value omitted]", shown)
+        # JSON text written exactly as json.dumps would write it is shown as written: no note
+        self.assertNotIn("re-serialised", text({"Payload": '{"a": 1}'}))
+        self.assertEqual([line for line in text({"Plain": "ok", "N": [1, 2]}).splitlines() if "note:" in line], [])
+        # the confirmation in pi-tui looks for the nesting note by this very prefix
+        main_mjs = (REPO_ROOT / "hansa/acp_host/pi_tui/main.mjs").read_text(encoding="utf-8")
+        self.assertEqual(NESTING_NOTE, "  note: nesting cut:")
+        self.assertIn("const APPROVAL_NESTING_NOTE = /^ {2}note: nesting cut:/m;", main_mjs)
+
+    def test_approval_text_shows_control_and_direction_characters_as_visible_escapes(self) -> None:
+        """Two challenges whose arguments differ only by a control or text-direction character never read the same:
+        each such character is shown as a \\uXXXX escape, in arguments, keys, cwd, reason and header alike."""
+        from types import SimpleNamespace
+
+        from hansa.acp_host.tui import approval_detail_text
+
+        def text(path, *, key="Path", cwd="/desk", tool="write_file", reason="review"):
+            return approval_detail_text(SimpleNamespace(
+                tool_call_id="call-1", challenge="uuid-1", role="coordinator", risk="high", tool_name=tool,
+                cwd=cwd, reason=reason, args={key: path}))
+
+        plain = text("/desk/ab")
+        for marked, escape in ((text("/desk/a\u200bb"), "\\u200b"), (text("/desk/a\u202eb"), "\\u202e"),
+                               (text("/desk/a\u2066b"), "\\u2066"), (text("/desk/a\x7fb"), "\\u007f"),
+                               (text("/desk/a\x9bb"), "\\u009b"), (text("/desk/a\u2028b"), "\\u2028"),
+                               (text("/desk/a\U000e0041b"), "\\U000e0041"), (text("/desk/ab", key="Pa\u200dth"), "\\u200d"),
+                               (text("/desk/ab", cwd="/de\u202esk"), "\\u202e"),
+                               (text("/desk/ab", tool="write\u200b_file"), "\\u200b"),
+                               (text("/desk/ab", reason="re\u202eview"), "\\u202e")):
+            with self.subTest(escape=escape):
+                self.assertNotEqual(marked, plain)
+                self.assertIn(escape, marked)
+                self.assertIn("note: 1 control or text-direction character(s) are shown as \\uXXXX escapes", marked)
+                self.assertTrue(all(ch == "\n" or ch.isprintable() for ch in marked), marked)
+        self.assertNotIn("\\u", plain)
+        self.assertNotIn("note:", plain)
+
+    def test_host_announces_a_challenge_with_its_own_challenge_id(self) -> None:
+        """The approval_challenge event carries the record's challenge ID, the one `/approve last` names on the plain
+        terminal and Textual (a tool call ID can come back after /clear)."""
+
+        async def run():
+            host, events = self._autonomous_host(None, always_ask_patterns=[r"kubectl\s+apply"])
+            self.assertFalse(await host._handle_permission(self._perm("kubectl apply -f prod.yaml", "ask-id")))
+            await self._drain_bg(host)
+            return events, host.auto_approve.challenges.list_challenges()
+
+        events, active = asyncio.run(run())
+        record, = active
+        announced, = [e for e in events if e["type"] == "approval_challenge"]
+        self.assertEqual(announced["challenge"], record.challenge)
+        self.assertEqual(announced["tool_call_id"], record.tool_call_id)
+        self.assertNotEqual(record.challenge, record.tool_call_id)
+
+    def test_an_id_names_the_challenge_with_that_challenge_id_before_one_with_that_tool_call_id(self) -> None:
+        """When one challenge's tool call ID is another's challenge ID, /approval, the picker's text and /approve all
+        name the challenge whose own ID it is, whatever order they were recorded in."""
+        from types import SimpleNamespace
+
+        from hansa.acp_host.tui import _handle_slash_command, approval_detail
+        from hansa.auto_approve.challenges import ChallengeRegistry
+
+        for owner_first in (False, True):
+            with self.subTest(owner_first=owner_first):
+                registry = ChallengeRegistry()
+
+                def add(call_id):
+                    return registry.register(tool_call_id=call_id, fingerprint=f"fp-{call_id}", session_id="s1",
+                                             role="coordinator", prefix_revision=0, mode_revision=0,
+                                             tool_name="run_command", args={"CommandLine": f"make {call_id}"},
+                                             cwd="/desk", reason="review", risk="high")
+
+                if owner_first:
+                    owner = add("call-owner")
+                    other = add("shared-id")
+                else:
+                    other = add("shared-id")
+                    owner = add("call-owner")
+                owner.challenge = "shared-id"  # the other's tool call ID is this one's own ID
+                host = SimpleNamespace(
+                    auto_approve=SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False),
+                    approve_challenge_once=lambda ident: registry.approve_once(ident) is not None,
+                    _write_status_file=lambda: None)
+                self.assertIn("make call-owner", approval_detail(host, "shared-id"))
+                lines: list[str] = []
+                asyncio.run(_handle_slash_command(host, "/approval shared-id", lines.append))
+                self.assertIn("make call-owner", lines[-1])
+                lines.clear()
+                asyncio.run(_handle_slash_command(host, "/approve shared-id", lines.append))
+                self.assertIn("Granted one exact-fingerprint retry for call-owner", lines[0])
+                self.assertEqual(registry.list_challenges(), [other])
+                self.assertIsNotNone(registry.consume_grant(fingerprint="fp-call-owner", session_id="s1",
+                                                            role="coordinator", prefix_revision=0, mode_revision=0))
+                # with no challenge of that ID left, the tool call ID still names its own challenge
+                self.assertIn("make shared-id", approval_detail(host, "shared-id"))
 
     def test_always_ask_challenge_approve_allows_one_retry_and_hard_floor_offers_none(self) -> None:
         """g7: an always_ask match is denied at once with a passive challenge; `/approve` lets exactly one identical
@@ -5638,6 +6011,47 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertEqual(frames[frames.index(event) + 1]["type"], "status")
         init, = [f for f in frames if f["type"] == "init"]
         self.assertEqual(init["replayed_messages"], [])
+
+    def test_bridge_answers_approval_detail_with_the_text_approval_prints(self):
+        """The pi-tui approve picker asks for the chosen challenge's text with an approval_detail frame (by challenge
+        ID or tool call ID); the bridge answers with exactly what `/approval <id>` prints: every argument in full, a
+        secret-named key replaced. No socket is bound: the launcher's server is a stand-in."""
+        from types import SimpleNamespace
+
+        from hansa.acp_host.tui import _handle_slash_command
+        from hansa.auto_approve.challenges import ChallengeRegistry
+
+        registry = ChallengeRegistry()
+        command = "python3 -m unittest " + "tests.test_module_with_a_long_name " * 10 + "TAIL-OF-THE-COMMAND"
+        ch = registry.register(tool_call_id="call-1", fingerprint="fp-1", session_id="s1", role="helper:operator",
+                               prefix_revision=0, mode_revision=0, tool_name="run_command",
+                               args={"CommandLine": command, "password": "hunter2-secret", "Cwd": "/desk/second"},
+                               cwd="/desk", reason="review", risk="high")
+
+        async def host_start(host):
+            host.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False)
+            return host.status_snapshot()
+
+        requests = [{"type": "approval_detail", "id": ch.challenge}, {"type": "approval_detail", "id": "call-1"},
+                    {"type": "approval_detail", "id": 7}, {"type": "approval_detail", "id": "gone"}]
+        result, rec = self._launch(
+            host_start=host_start, frames_after_init=requests,
+            quit_when=lambda frames: sum(f.get("type") == "approval_detail" for f in frames) >= 3)
+        self.assertEqual(result, 0, rec)
+        replies = {f["id"]: f for f in rec["frames"] if f.get("type") == "approval_detail"}
+        self.assertEqual(set(replies), {ch.challenge, "call-1", "gone"})  # an ID that is not a string: no answer
+        lines: list[str] = []
+        asyncio.run(_handle_slash_command(rec["host"], f"/approval {ch.challenge}", lines.append))
+        printed = "\n".join(lines)
+        self.assertEqual(replies[ch.challenge], {"type": "approval_detail", "id": ch.challenge, "ok": True,
+                                                 "text": printed})
+        self.assertEqual(replies["call-1"]["text"], printed)
+        self.assertEqual(replies["gone"], {"type": "approval_detail", "id": "gone", "ok": False, "text": ""})
+        self.assertGreater(len(command), 140)
+        for whole in (command, '"Cwd": "/desk/second"', '"password": "<redacted>"'):
+            self.assertIn(whole, printed)
+        self.assertNotIn("hunter2-secret", printed)
+        self.assertEqual(registry.list_challenges(), [ch])  # reading it grants nothing
 
     def test_bridge_sends_current_status_after_each_helper_lifecycle_event(self):
         helper = {"role": "scout", "run_id": "scout-1", "background": True}

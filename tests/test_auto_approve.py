@@ -66,27 +66,77 @@ class ApprovalTuiTest(DeskCase):
                 prefix_revision=challenge.prefix_revision, mode_revision=challenge.mode_revision,
             ))
 
+    def test_an_id_names_the_challenge_with_that_challenge_id_before_a_tool_call_id(self):
+        """find, dismiss and approve_once take a challenge's own ID first; a tool call ID names a challenge only when
+        no challenge has that ID, whichever was recorded first."""
+        for owner_first in (False, True):
+            with self.subTest(owner_first=owner_first):
+                registry = ChallengeRegistry()
+                if owner_first:
+                    owner = self.register_challenge(registry, "owner")
+                    other = self.register_challenge(registry, "shared")
+                else:
+                    other = self.register_challenge(registry, "shared")
+                    owner = self.register_challenge(registry, "owner")
+                owner.challenge = "shared"  # the other's tool call ID is this one's own ID
+                self.assertIs(registry.find("shared"), owner)
+                self.assertIs(registry.find("owner"), owner)
+                self.assertIsNone(registry.find(""))
+                grant = registry.approve_once("shared")
+                self.assertEqual((grant.tool_call_id, grant.fingerprint), ("owner", "owner"))
+                self.assertEqual(registry.list_challenges(), [other])
+                self.assertIs(registry.dismiss("shared"), other)  # now only a tool call ID has it
+                self.assertEqual(registry.list_challenges(), [])
+
+    def test_redaction_report_counts_what_redact_value_changed_without_changing_it(self):
+        from hansa.auto_approve.evidence import REDACT_MAX_DEPTH, RedactionReport, redact_value
+
+        deep: object = "leaf"
+        for _ in range(REDACT_MAX_DEPTH + 3):
+            deep = [deep]
+        cases = [
+            ({"plain": "ls -la", "n": 3, "flag": True}, RedactionReport()),
+            ({"api_key": "abcdef", "nested": {"client_secret": {"x": 1}}},
+             RedactionReport(replaced=2, hidden_chars=len("abcdef") + len('{"x": 1}'))),
+            (["curl", "--password", "s3cret-value"], RedactionReport(replaced=1, hidden_chars=len("s3cret-value"))),
+            ("export GITHUB_TOKEN=ghp_" + "a" * 36 + " && make", RedactionReport(replaced=1, hidden_chars=40)),
+            ("<redacted> stays as written", RedactionReport()),
+            ('{"a":1}', RedactionReport(reserialised=1)),
+            ('{"a": 1}', RedactionReport()),
+            ({"deep": deep}, RedactionReport(nesting_cut=1)),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=str(value)[:40]):
+                report = RedactionReport()
+                self.assertEqual(redact_value(value, report=report), redact_value(value))
+                self.assertEqual(report, expected)
+
     def test_approval_dismiss_id_last_and_alias(self):
-        from hansa.acp_host.tui import _handle_slash_command
+        from hansa.acp_host.tui import ShownChallenges, _handle_slash_command
 
         host = unittest.mock.Mock()
         registry = host.auto_approve.challenges = ChallengeRegistry()
         by_id = self.register_challenge(registry, "by-id")
         newest = self.register_challenge(registry, "newest")
         older = self.register_challenge(registry, "older")
-        newest.created_at, older.created_at = 20, 10
+        # `last` is the newest challenge the screen announced, resolved by the screen when the line is read
+        shown = ShownChallenges()
+        for challenge in (older, newest):
+            shown.note({"type": "approval_challenge", "tool_call_id": challenge.tool_call_id,
+                        "challenge": challenge.challenge})
 
         async def run():
             for command, selected in ((f"/approval dismiss {by_id.tool_call_id}", by_id),
-                                      ("/approval dismiss last", newest),
+                                      (shown.resolve("/approval dismiss last")[0], newest),
                                       (f"/approve dismiss {older.challenge}", older)):
                 lines = []
                 self.assertFalse(await _handle_slash_command(host, command, lines.append))
                 self.assertIn("Dismissed", lines[0])
                 self.assertIn(selected.tool_call_id, lines[0])
                 self.assertNotIn(selected, registry.list_challenges())
+            self.register_challenge(registry, "pending")
             for command, message in (("/approval dismiss missing", "No active challenge"),
-                                     ("/approval dismiss last", "No active approval challenge"),
+                                     ("/approval dismiss last", "nothing dismissed"),  # unresolved: never guessed
                                      ("/approval dismiss", "dismiss <id|last>")):
                 lines = []
                 self.assertFalse(await _handle_slash_command(host, command, lines.append))
