@@ -469,7 +469,8 @@ class CoordAntigravityTest(DeskCase):
     def test_no_key_of_the_callers_reaches_the_coordinator_a_helper_or_the_reviewing_model(self) -> None:
         """The agents' environment is built from names, not from the caller's whole environment: a key or token the
         caller holds reaches neither the coordinator's agy (at the start and after a login), nor a helper's, nor the
-        reviewing model's process; PATH, HOME, the locale and the proxy and certificate variables still do."""
+        reviewing model's process; PATH, HOME, the locale, the proxy and certificate variables and the names hansa's
+        own commands read still do."""
         import asyncio
 
         from hansa.acp_host.helper_broker import HelperBroker
@@ -477,7 +478,13 @@ class CoordAntigravityTest(DeskCase):
 
         home = self.tmp / "caller-home"
         home.mkdir()
-        kept = {**self.CALLER_KEPT, "HOME": str(home), "TMPDIR": str(self.tmp)}
+        # what hansa's own commands, run from an agent's shell, read: its socket and state folders, its Python, and
+        # the paths hansa doctor, ping and cost read (none of them a secret)
+        hansas = {name: str(self.tmp / "kept" / name.lower()) for name in (
+            "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "HANSA_CLAUDE", "CLAUDE_CONFIG_DIR", "HANSA_ANTIGRAVITY_BIN",
+            "TMUX_TMPDIR")}
+        hansas["HANSA_PYTHON"] = sys.executable
+        kept = {**self.CALLER_KEPT, **hansas, "HOME": str(home), "TMPDIR": str(self.tmp)}
         with mock.patch.dict(os.environ, {**self.CALLER_KEYS, **kept}):
             host = self._start_host()
             at_start = self._env_at_start(host)
@@ -509,6 +516,9 @@ class CoordAntigravityTest(DeskCase):
                         self.assertTrue(env["PATH"].endswith(os.pathsep + value), env["PATH"])
                     else:
                         self.assertEqual(env.get(key), value, key)
+                for key in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "HANSA_PYTHON", "HANSA_CLAUDE", "CLAUDE_CONFIG_DIR",
+                            "HANSA_ANTIGRAVITY_BIN", "TMUX_TMPDIR"):
+                    self.assertEqual(env.get(key), hansas[key], key)
 
     def test_the_http_reviewer_reads_its_key_in_hansas_own_process(self) -> None:
         """The http reviewer finds its key (the provider's default name or the configured one) in hansa's own

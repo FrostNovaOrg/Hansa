@@ -782,10 +782,13 @@ def one_off_refusal() -> str:
 
 
 # What the agents' environment keeps of the caller's, by name: the coordinator's agy, its helpers' and its reviewing
-# model's start from coordinator_antigravity_env, and every command they run inherits it. Any other name (a key or
-# token such as GITHUB_TOKEN, OPENAI_API_KEY, AWS_SECRET_ACCESS_KEY, the http reviewer's own key) reaches no agent and
-# so no transcript; the http reviewer reads its key in hansa's own process (auto_approve/backends.py). hansa then sets
-# its own names on top (PATH's first folder, HOME, HANSA_ROLE, HANSA_DESK, PROJECT_MEMORY_HOME, the hook socket, ...).
+# model's start from coordinator_antigravity_env, and every command they run inherits it. hansa passes on no other
+# name of its own environment (a key or token such as GITHUB_TOKEN, OPENAI_API_KEY, AWS_SECRET_ACCESS_KEY, the http
+# reviewer's own key, which that reviewer reads in hansa's own process: auto_approve/backends.py). Two ways around
+# this list are not hansa's to close: a proxy variable is passed on as it is, credentials written into its URL
+# included, and an agent's shell reads its own startup file (~/.zshenv, say) and has what that file exports. hansa
+# then sets its own names on top (PATH's first folder, HOME, HANSA_ROLE, HANSA_DESK, PROJECT_MEMORY_HOME, the hook
+# socket, ...).
 # Left out on purpose: what changes how a reading command behaves (RIPGREP_CONFIG_PATH, GREP_OPTIONS) or what a
 # program loads as it starts (PYTHONPATH, NODE_OPTIONS, BASH_ENV, LD_PRELOAD, DYLD_*): Tier 0 approves reads on
 # what the command says, so nothing outside it may change what it does.
@@ -798,6 +801,10 @@ AGENT_ENV_NAMES = frozenset({
     # hansa's own commands run from the agents' shells: where hansa keeps its private sockets
     # (notify.private_socket_dir) and its state (the desks list), and the Python bin/hansa runs them with
     "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "HANSA_PYTHON",
+    # paths, not secrets, hansa reads when an agent runs hansa doctor, hansa ping or hansa cost: the claude program
+    # (HANSA_CLAUDE) and its login folder (CLAUDE_CONFIG_DIR), the agy program (HANSA_ANTIGRAVITY_BIN) and the folder
+    # of tmux's socket (TMUX_TMPDIR)
+    "HANSA_CLAUDE", "CLAUDE_CONFIG_DIR", "HANSA_ANTIGRAVITY_BIN", "TMUX_TMPDIR",
 })
 AGENT_ENV_PREFIXES = ("LC_",)  # the locale's parts, as LANG
 
