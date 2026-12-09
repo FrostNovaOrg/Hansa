@@ -4881,5 +4881,290 @@ class UntrustedReleaseBoundaryTest(_ApprovalPolicyCase):
         asyncio.run(run())
 
 
+class PushPublishSharedRulesTest(_ApprovalPolicyCase):
+    """Tier 0 refuses pushing and publishing by the deny rules the Claude Code coordinator's session gets
+    (hansa/cli.py::no_publish_rules): one definition, read by both, for every role on every kind of turn."""
+
+    FORMS = (
+        "git --git-dir .git push",
+        "git --work-tree . push origin main",
+        "git subtree push --prefix=x origin main",
+        "git lfs push origin main",
+        "npm --registry https://r.example publish",
+        "docker image push x/y",
+        "/usr/bin/git push origin main",
+        "git -c alias.p=push p origin",
+    )
+    ROLES = ("coordinator", "operator", "scout", "reviewer")
+    TURNS = ("principal", "hansa_untrusted", "system")
+
+    def assert_publish_deny(self, command: str, **kw) -> None:
+        v = self.cmd(command, **kw)
+        self.assertEqual((v.decision, v.challengeable), ("deny", False), (command, kw))
+        self.assertIn("publish/push", v.reason, (command, kw))
+        self.assertIn("hansa release", v.reason, (command, kw))
+
+    def test_options_subcommands_and_aliases_between_program_and_verb_are_denied(self) -> None:
+        for command in self.FORMS:
+            for role in self.ROLES:
+                for origin in self.TURNS:
+                    with self.subTest(command=command, role=role, origin=origin):
+                        self.assert_publish_deny(command, role=role, origin=origin)
+
+    def test_each_form_is_denied_without_asking_the_model(self) -> None:
+        async def run() -> None:
+            backend = RecordingBackend(ALLOW_LOW)
+            seen: list = []
+            svc = self.svc(backend, challenges=seen)
+            n = 0
+            for command in self.FORMS:
+                for role in ("coordinator", "operator"):
+                    for origin in ("principal", "hansa_untrusted"):
+                        n += 1
+                        res = await self.ask(svc, "run_command", {"CommandLine": command}, call_id=f"pub{n}",
+                                             role=role, origin=origin)
+                        self.assertEqual(res["decision"], "deny", (command, role, origin))
+                        self.assertIn("publish/push", res["reason"], (command, role, origin))
+            # an allowing model was never asked, and no denial was offered for the Principal to lift
+            self.assertEqual((backend.calls, seen), ([], []))
+
+        asyncio.run(run())
+
+    def test_reasons_name_the_rule_never_the_arguments(self) -> None:
+        labels = {
+            "git --git-dir Private-Dir-0101 push": "git push",
+            "git -c http.extraHeader=SYNTH-TOKEN-0101 lfs push origin Private-Branch-0101": "git push",
+            "npm --registry https://Private-Host-0101.invalid publish": "npm publish",
+            "docker image push Private-Image-0101/y": "docker push",
+            "/opt/Private-Tools-0101/git push origin main": "git push",
+            "gh -R Private-Owner-0101/r pr merge 3": "gh pr merge",
+            "../Private-Sub-0101/gradlew -q :app:publishToMavenLocal": "gradle publish",
+            "mvn -B clean deploy -DskipTests=Private-0101": "mvn deploy",
+        }
+        for command, label in labels.items():
+            with self.subTest(command=command):
+                v = self.cmd(command)
+                self.assertEqual(v.decision, "deny")
+                self.assertIn(f"({label})", v.reason)
+                self.assertNotIn("0101", v.reason)
+                self.assertNotIn("Private", v.reason)
+
+    def test_wrappers_named_by_the_claude_code_rules_are_denied(self) -> None:
+        for command in (
+            "env git push", "env FOO=1 git push origin main", "FOO=1 git push", "nice git push", "nice -n 5 git push",
+            "timeout 30 git push origin main", "nohup npm publish", "command git push", "time docker push x/y",
+            "echo origin | xargs git push", "xargs -n1 git push", "stdbuf -o0 cargo publish",
+            "./mvnw deploy", "./mvnw -q deploy", "sub/mvnw deploy:deploy-file -Durl=file:///x", "../mvnw -B clean deploy",
+            "./gradlew publish", "sub/gradlew :app:publishToMavenLocal", "./gradlew -q build publishAllPublications",
+            "env -i /usr/local/bin/npm --otp 123456 publish", "timeout 5 env twine upload dist/x.whl",
+        ):
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    self.assert_publish_deny(command, role=role)
+
+    def test_chained_nested_and_quoted_commands_are_denied(self) -> None:
+        for command in (
+            "true; git push", "git status && git push origin main", "cd notes || docker push x/y",
+            "git status | cat; npm publish", "git status\ngit push", "(git push)", "{ git push; }",
+            "if git push; then echo done; fi", "echo $(git push)", "echo \"$(npm publish)\"", "echo `docker push x/y`",
+            "sh -c 'git push'", "bash -lc \"cd repo && npm publish\"", "eval 'git push origin main'",
+            "g''it push", "'git' \"push\"", "git pu\\sh", "git 'pu'sh origin", "$'git' push", "GIT push",
+            "git commit -m 'unclosed quote; git push",
+        ):
+            with self.subTest(command=command):
+                self.assert_publish_deny(command)
+
+    def test_a_program_with_a_folder_in_front_is_judged_by_its_base_name(self) -> None:
+        for command in (
+            "/usr/bin/git push origin main", "/usr/bin/git push", "./git push", "/opt/homebrew/bin/npm publish",
+            "/usr/local/bin/docker push x/y", "bin/gh release create v1", "/usr/bin/git -C repo send-email x.patch",
+            "~/.cargo/bin/cargo publish", "/usr/bin/env /usr/bin/git push",
+        ):
+            for role in self.ROLES:
+                with self.subTest(command=command, role=role):
+                    self.assert_publish_deny(command, role=role)
+
+    def test_a_reading_git_command_with_the_verb_among_its_arguments_is_denied_as_on_claude_code(self) -> None:
+        for command in ("git log --grep push", "git log --grep=push", "git log -S push --oneline",
+                        "git branch --list push", "git stash push", "docker compose push"):
+            with self.subTest(command=command):
+                self.assert_publish_deny(command)
+
+    def test_quoted_hansa_text_is_not_a_command(self) -> None:
+        for command in (
+            "hansa add 'text that mentions git push'",
+            "hansa add lane-a \"then git --git-dir .git push, or npm --registry https://r.example publish\"",
+            "hansa add lane-a 'run /usr/bin/git push origin main; docker image push x/y'",
+            "hansa ask \"May the worker run git lfs push?\" --why \"git subtree push is how it ships\"",
+            "hansa decide \"docker image push stays manual\" --why \"git -c alias.p=push p origin is refused\"",
+            "hansa goal add \"Stop git push from lanes\" --why \"npm publish went out early\"",
+            "hansa pause \"cargo publish pending\"",
+            f"hansa --desk {self.desk.root} add lane-a \"document git push\"",
+        ):
+            for origin in ("principal", "hansa_untrusted"):
+                with self.subTest(command=command, origin=origin):
+                    v = self.cmd(command, origin=origin)
+                    self.assertEqual(v.decision, "auto_approve", v.reason)
+        # the text of a reading command's pattern is not a command either
+        for command in ("grep -rn 'git push' notes", "rg 'npm publish' notes", "grep -rn 'how to git push' notes"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        # ... but a command chained after hansa's is one
+        for command in ("hansa add lane-a \"x\" && git lfs push origin main",
+                        "hansa add lane-a 'x'\n/usr/bin/git push",
+                        "hansa add lane-a \"$(docker image push x/y)\""):
+            with self.subTest(command=command):
+                self.assert_publish_deny(command)
+
+    def test_commands_the_rules_do_not_name_still_go_to_review(self) -> None:
+        for command in ("git status", "git log", "git log --oneline -5", "npm test", "docker ps",
+                        "git log --oneline | grep push", "git diff main..feature/push-fix",
+                        "git show HEAD:docs/publish.md", "git remote get-url --push origin", "mvn -q test",
+                        "gradle build", "npm run build", "pushd notes", "echo pushing"):
+            for origin in ("principal", "hansa_untrusted"):
+                with self.subTest(command=command, origin=origin):
+                    v = self.cmd(command, origin=origin)
+                    self.assertEqual(v.decision, "review", v.reason)
+                    self.assertNotIn("publish/push", v.reason)
+
+    def test_every_rule_of_the_shared_definition_is_denied(self) -> None:
+        from hansa import cli
+
+        for words in cli.NO_PUBLISH:
+            program, _, verb = words.partition(" ")
+            for command in (words, f"{words} x", f"{program} --opt value {verb}", f"/opt/tools/{program} {verb} x",
+                            f"env {program} -q {verb}"):
+                with self.subTest(command=command):
+                    self.assert_publish_deny(command)
+        for programs, goals in cli.BUILD_PUBLISH.items():
+            for program in programs:
+                program = program.replace("*", "sub")
+                for goal in goals:
+                    goal = goal.replace(" *", " x").replace("*", "X")
+                    for command in (f"{program} {goal}", f"{program} -q clean {goal}"):
+                        with self.subTest(command=command):
+                            self.assert_publish_deny(command)
+
+    def test_a_verb_added_to_the_shared_definition_is_denied_by_tier0(self) -> None:
+        from hansa import cli
+
+        added = ("helm push chart.tgz oci://r.example", "helm --debug push chart.tgz", "/usr/local/bin/helm push x",
+                 "env helm push x", "true; helm push x")
+        built = ("sbt publish", "sbt -batch clean publishSigned", "./sbtw publishLocal")
+        for command in (*added, *built):
+            with self.subTest(command=command, when="before"):
+                self.assertEqual(self.cmd(command).decision, "review")
+        with unittest.mock.patch.object(cli, "NO_PUBLISH", (*cli.NO_PUBLISH, "helm push")):
+            # the Claude Code rules and Tier 0 both follow the one definition
+            self.assertIn("Bash(helm push:*)", cli.no_publish_rules())
+            self.assertIn("Bash(helm * push)", cli.no_publish_rules())
+            for command in added:
+                for role in self.ROLES:
+                    with self.subTest(command=command, role=role, when="added"):
+                        v = self.cmd(command, role=role)
+                        self.assertEqual(v.decision, "deny")
+                        self.assertIn("(helm push)", v.reason)
+        with unittest.mock.patch.dict(cli.BUILD_PUBLISH, {("sbt", "sbtw", "*/sbtw"): ("publish*",)}):
+            self.assertIn("Bash(*/sbtw * publish*)", cli.no_publish_rules())
+            for command in built:
+                with self.subTest(command=command, when="added"):
+                    v = self.cmd(command)
+                    self.assertEqual(v.decision, "deny")
+                    self.assertIn("(sbt publish)", v.reason)
+        for command in (*added, *built):
+            with self.subTest(command=command, when="after"):
+                self.assertEqual(self.cmd(command).decision, "review")
+        # a verb taken out of the definition is no longer Tier 0's to refuse
+        with unittest.mock.patch.object(cli, "NO_PUBLISH", tuple(c for c in cli.NO_PUBLISH if c != "gem push")):
+            self.assertEqual(self.cmd("gem push x.gem").decision, "review")
+        self.assert_publish_deny("gem push x.gem")
+
+    def test_tier0_keeps_no_pattern_of_its_own(self) -> None:
+        from hansa.auto_approve import policy
+
+        self.assertFalse(hasattr(policy, "NO_PUBLISH_CMD_RE"))
+        with unittest.mock.patch("hansa.cli.no_publish_rules", return_value=[]):
+            for command in ("git push origin main", "npm publish", "./mvnw deploy"):
+                with self.subTest(command=command):
+                    self.assertEqual(self.cmd(command).decision, "review")
+
+
+class UntrustedReleaseQuotedWordsTest(_ApprovalPolicyCase):
+    """On a [hansa] turn a `hansa release` inside a chained or wrapped command is refused as the shell reads it:
+    quotes and backslashes inside the two words do not hide them."""
+
+    U = dict(origin="hansa_untrusted")
+
+    def assert_release_deny(self, command: str, **kw) -> None:
+        v = self.cmd(command, **{**self.U, **kw})
+        self.assertEqual((v.decision, v.challengeable), ("deny", False), (command, kw))
+        self.assertIn(v.reason, (UNTRUSTED_RELEASE_REASON, UNTRUSTED_HELPER_RELEASE_REASON), (command, kw))
+
+    def test_the_reported_quoted_forms_are_denied(self) -> None:
+        for command in ("true; h''ansa release yes 3 1234", "env h''ansa release yes 3 1234",
+                        "true; hansa rel''ease yes 3 1234"):
+            for role in ("coordinator", "operator"):
+                for origin in ("hansa_untrusted", "system"):
+                    with self.subTest(command=command, role=role, origin=origin):
+                        self.assert_release_deny(command, role=role, origin=origin)
+
+    def test_the_words_split_by_quotes_in_other_places_are_denied(self) -> None:
+        for command in (
+            "true; ha''nsa release yes 3 1234", "true; hansa'' release yes 3 1234", "true; ''hansa release no 3 1234",
+            "true; h\"\"ansa release yes 3 1234", "true; \"hansa\" release yes 3 1234", "true; 'hansa' 'release' yes 3",
+            "true; han\"s\"a re'lea'se yes 3 1234", "true; hansa release'' yes 3 1234", "true; hansa r''elease --stop 3",
+            "true; hansa \"rel\"ease --stop=3", "true; h\\ansa release yes 3 1234", "true; hansa rele\\ase no 3 1234",
+            "env FOO=1 h''ansa rel''ease yes 3 1234", "nice 'han'sa release yes 3 1234",
+            "true && h''ansa release yes 3 1234", "true | h''ansa release yes 3 1234", "true\nh''ansa release yes 3 1234",
+            "echo $(h''ansa release yes 3 1234)", "echo `h''ansa release yes 3 1234`",
+            "sh -c 'h\"\"ansa release yes 3 1234'", "bash -c \"true; h''ansa rel''ease yes 3 1234\"",
+            "true; $'hansa' release yes 3 1234", "./h''ansa release yes 3 1234", "/usr/local/bin/'hansa' release yes 3",
+            "true; h''ansa release yes 3 '1234",
+        ):
+            with self.subTest(command=command):
+                self.assert_release_deny(command)
+
+    def test_one_plain_command_written_with_quotes_is_read_as_before(self) -> None:
+        for command in ("h''ansa release yes 3 1234", "'hansa' release no 3 1234", "hansa rel''ease --stop 3"):
+            with self.subTest(command=command):
+                self.assert_release_deny(command)
+        for command in ("h''ansa release", "hansa rel''ease lane-a", "'hansa' 'release' --show 1"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command, **self.U).decision, "auto_approve")
+
+    def test_a_single_plain_request_or_list_is_still_allowed(self) -> None:
+        for command in ("hansa release", "hansa release lane-a", "hansa release lane-a target",
+                        "hansa release --show 1", "hansa release lane-a --direct \"baseline commits\"",
+                        f"hansa --desk {self.desk.root} release lane-a"):
+            with self.subTest(command=command):
+                v = self.cmd(command, **self.U)
+                self.assertEqual(v.decision, "auto_approve")
+                self.assertNotEqual(v.reason, UNTRUSTED_RELEASE_REASON)
+
+    def test_other_commands_and_principal_turns_are_unchanged(self) -> None:
+        for command in ("true; hansa status", "true; h''ansa status", "echo 'han''sa' notes", "ls notes; cat notes/x"):
+            with self.subTest(command=command):
+                v = self.cmd(command, **self.U)
+                self.assertNotIn(v.reason, (UNTRUSTED_RELEASE_REASON, UNTRUSTED_HELPER_RELEASE_REASON))
+        for command in ("true; h''ansa release yes 3 1234", "env h''ansa release yes 3 1234"):
+            with self.subTest(command=command, origin="principal"):
+                self.assertEqual(self.cmd(command).decision, "review")
+
+    def test_the_service_denies_a_quoted_answer_without_asking_the_model(self) -> None:
+        async def run() -> None:
+            backend = RecordingBackend(ALLOW_LOW)
+            seen: list = []
+            svc = self.svc(backend, challenges=seen)
+            for n, command in enumerate(("true; h''ansa release yes 3 1234", "env h''ansa release yes 3 1234",
+                                         "true; hansa rel''ease yes 3 1234")):
+                res = await self.ask(svc, "run_command", {"CommandLine": command}, call_id=f"q{n}",
+                                     origin="hansa_untrusted")
+                self.assertEqual(res["decision"], "deny", command)
+                self.assertIn("hansa ask", res["reason"], command)
+            self.assertEqual((backend.calls, seen), ([], []))
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()

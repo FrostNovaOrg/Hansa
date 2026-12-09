@@ -20,6 +20,11 @@ that no LLM classifier may ever override:
   argument (and the working folder) is expanded and resolved: a protected path, a no-read root
   or a home credential folder is hard-denied for every role; a path outside the desk and the
   lane repositories goes to review (coordinator, operator) or is denied (scout, reviewer).
+- Pushing and publishing are hard-denied for every role on every kind of turn, by the deny rules the Claude Code
+  coordinator's session gets (hansa/cli.py::no_publish_rules, made from NO_PUBLISH and BUILD_PUBLISH): Tier 0 reads
+  those rules each time and keeps no list of its own. A program counts by its base name, behind any wrapper, in
+  any command of a chain, in a command substitution and in quoted command text; the classifier is asked only
+  about what those rules do not cover.
 - Native Antigravity subagent tools (invoke_subagent, define_subagent, swarm, run_workflow,
   manage_subagents) hard-denied so all helpers route through Hansa's Helper Broker.
 - Hansa's own MCP tools match by exact name only (never by substring).
@@ -28,6 +33,8 @@ that no LLM classifier may ever override:
   on untrusted [hansa] turns the coordinator may ask for, list and show releases (`hansa release [L [TARGET]
   [note]]`, `--show`, `--direct`) as Claude Code's coordinator may, never answer one (`hansa release yes|no ...`)
   or stop one (`--stop`); a helper (the operator) never runs `hansa release` there; state-changing forms go to review.
+  A `hansa ... release` in anything but one plain command is refused there, read as the shell reads it (quotes and
+  backslashes inside the two words removed).
 - Strict read-only enforcement for scout and reviewer helpers via hansa/helper_bash.py::refusal().
 - Hansa coordinator invariants: coordinator edits desk notes/ (never lane repos directly);
   untrusted [hansa] turns never answer or stop a release, nor auto-approve out-of-desk writes.
@@ -152,21 +159,11 @@ DESTRUCTIVE_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Hansa's NO_PUBLISH / BUILD_PUBLISH shell boundary (matching hansa/cli.py::NO_PUBLISH and card.md):
-# Pushing and publishing are hard-denied at Tier 0 so releases only go through `hansa release`.
-NO_PUBLISH_CMD_RE = re.compile(
-    r"(?:^|[\s;&|`(\n])(?:"
-    r"git(?:\s+(?:-[A-Za-z](?:\s+\S+)?|--[A-Za-z0-9-]+(?:=\S+)?))*\s+(?:push|send-email|svn\s+dcommit)\b|"
-    r"gh(?:\s+-[^\s]+)*\s+(?:release|pr\s+merge|repo)\b|"
-    r"(?:npm|pnpm|uv|poetry|cargo)(?:\s+-[^\s]+)*\s+publish\b|"
-    r"yarn(?:\s+-[^\s]+)*\s+(?:npm\s+)?publish\b|"
-    r"twine(?:\s+-[^\s]+)*\s+upload\b|"
-    r"(?:gem|docker|podman)(?:\s+-[^\s]+)*\s+push\b|"
-    r"(?:\S*/)?mvnw?(?:\s+-[^\s]+)*\s+deploy(?::\S*)?\b|"
-    r"(?:\S*/)?gradlew?(?:\s+-[^\s]+)*\s+(?:\S*:)?publish\S*\b"
-    r")",
-    re.IGNORECASE,
-)
+# Pushing and publishing are hard-denied at Tier 0 so releases only go through `hansa release`. What counts as
+# pushing or publishing is not written here: it is read from hansa/cli.py::no_publish_rules(), the deny rules the
+# Claude Code coordinator's session gets (made from cli.NO_PUBLISH and cli.BUILD_PUBLISH); see `_publish_rules`.
+# How deep quoted command text (sh -c '...', eval "...") and command substitutions are followed.
+_PUBLISH_NESTING = 6
 
 # The coordinator's hansa commands that run without a question, shared with hansa/up.py so they cannot drift:
 # a whole subcommand with any arguments, an exact command line, or a two-word subcommand with any arguments.
@@ -987,31 +984,180 @@ def _is_prose_form(rest: list[str]) -> bool:
     return bool(rest) and any(tuple(rest[: len(f)]) == f for f in PROSE_HANSA_FORMS)
 
 
-# Fixed `<program> <verb>` labels of the publish/push commands NO_PUBLISH_CMD_RE matches.
-_PUBLISH_LABELS = {
-    "npm": "npm publish", "pnpm": "pnpm publish", "uv": "uv publish", "poetry": "poetry publish",
-    "cargo": "cargo publish", "yarn": "yarn publish", "twine": "twine upload", "gem": "gem push",
-    "docker": "docker push", "podman": "podman push", "mvn": "mvn deploy", "mvnw": "mvn deploy",
-    "gradle": "gradle publish", "gradlew": "gradle publish",
-}
-_GIT_PUBLISH_LABELS = {"send-email": "git send-email", "dcommit": "git svn dcommit"}
-_GH_PUBLISH_LABELS = {"merge": "gh pr merge", "repo": "gh repo"}
+@dataclass(frozen=True)
+class _PublishRules:
+    """Claude Code's no-publish deny rules, ready to match: for a program's base name (or a pattern of one), the
+    patterns of what follows it (the words after the program joined by single spaces), each with its fixed label."""
+    by_program: dict
+    by_pattern: tuple
 
 
-def _publish_kind(matched: str) -> str:
-    """The fixed canonical `<program> <verb>` label of a matched publish command (`git push`, `npm publish`,
-    `mvn deploy`, `gradle publish`, ...). Never built from the matched text: options, their values (which may hold
-    credentials such as `git -c http.extraHeader=...`), goals, task names and paths are not echoed."""
-    words = matched.strip().lstrip(";&|`(\n").split()
+_PUBLISH_RULES_CACHE: dict = {}
+_BASH_RULE_RE = re.compile(r"^Bash\((.*)\)$", re.DOTALL)
+
+
+def _publish_label(body: str, families: dict) -> str:
+    """The fixed `<program> <verb>` label of one rule (`git push`, `gh pr merge`, `mvn deploy`, `gradle publish`):
+    the rule's own words without its `*`, a build wrapper named as its tool. Never built from a command's text."""
+    words = [w for w in body.removesuffix(":*").split(" ") if w and w != "*"]
     if not words:
         return "publish"
-    prog = os.path.basename(words[0]).lower()
-    last = words[-1].lower()
-    if prog == "git":
-        return _GIT_PUBLISH_LABELS.get(last, "git push")
-    if prog == "gh":
-        return _GH_PUBLISH_LABELS.get(last, "gh release")
-    return _PUBLISH_LABELS.get(prog, "publish")
+    head = words[0].rsplit("/", 1)[-1]
+    verbs = [re.split(r"[*:]", w.lstrip("*:"), maxsplit=1)[0] for w in words[1:]]
+    return " ".join([families.get(head, head), *(v for v in verbs if v)])
+
+
+def _publish_rules() -> _PublishRules:
+    """The coordinator's Claude Code deny rules for pushing and publishing (hansa/cli.py::no_publish_rules, made
+    from cli.NO_PUBLISH and cli.BUILD_PUBLISH), read each time and compiled once per set of rules: there is no
+    second list here, so a verb added there is refused here as well.
+
+    Claude Code's grammar: `Bash(git push:*)` is a command that starts with those words; in any other rule a `*`
+    is any text and the whole command is matched, a lone trailing ` *` matching nothing too. Here the program is
+    matched by its base name (so `/usr/bin/git` and `sub/mvnw` are `git` and `mvnw`, which the rules' own
+    `*/mvnw` says), any letter case, and the rest against the words after it."""
+    from .. import cli  # at call time: hansa/cli.py is large and imports this package's users
+
+    rules = tuple(cli.no_publish_rules())
+    families = {p.rsplit("/", 1)[-1]: ps[0] for ps in cli.BUILD_PUBLISH for p in ps}
+    key = (rules, tuple(sorted(families.items())))
+    cached = _PUBLISH_RULES_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    def glob(text: str) -> str:
+        return ".*".join(re.escape(part) for part in text.split("*"))
+
+    by_program: dict = {}
+    by_pattern: list = []
+    for rule in rules:
+        m = _BASH_RULE_RE.match(rule)
+        if not m:
+            continue
+        body = m.group(1)
+        if body.endswith(":*"):
+            head, _, rest = body[:-2].partition(" ")
+            pattern = re.escape(rest) + r"(?:\s.*)?" if rest else r".*"
+        else:
+            head, _, rest = body.partition(" ")
+            if rest == "*":
+                pattern = r".*"
+            elif rest.endswith(" *"):
+                pattern = glob(rest[:-2]) + r"(?:\s.*)?"
+            else:
+                pattern = glob(rest)
+        head = head.rsplit("/", 1)[-1].lower()
+        if not head:
+            continue
+        entry = (re.compile(pattern, re.IGNORECASE | re.DOTALL), _publish_label(body, families))
+        if any(c in head for c in "*?["):
+            by_pattern.append((head, *entry))
+        else:
+            by_program.setdefault(head, []).append(entry)
+    made = _PublishRules({k: tuple(v) for k, v in by_program.items()}, tuple(by_pattern))
+    _PUBLISH_RULES_CACHE.clear()
+    _PUBLISH_RULES_CACHE[key] = made
+    return made
+
+
+def _publish_match(words: list[str], rules: _PublishRules) -> str:
+    """The label of the no-publish rule the words of one command segment match, '' if none.
+
+    Every word is tried as the program, by its base name, with the words after it as its arguments: so the rules
+    hold behind any wrapper (env, nice, timeout, xargs with or without options, sudo, find -exec), an assignment
+    or a shell keyword, as well as at the segment's start. The words are tried a second time with each `=` read
+    as a word break, so a verb given as an option's or a setting's value (`-c alias.p=push`, `--grep=push`)
+    counts as the verb given as a word of its own does.
+
+    A pattern that starts with `*` (any text, then the verb) is tried only at a program's first place: where it
+    fails there it fails at every later one, so a long command costs one pass for each such pattern."""
+    variants = [words]
+    if any("=" in w for w in words):
+        variants.append([part for w in words for part in w.split("=") if part])
+    for variant in variants:
+        text = " ".join(variant)
+        tried: set[int] = set()
+        at = 0
+        for word in variant:
+            after = min(at + len(word) + 1, len(text))  # where this word's own arguments start
+            at += len(word) + 1
+            base = os.path.basename(word).lower()
+            found = [*rules.by_program.get(base, ()),
+                     *((rx, label) for pat, rx, label in rules.by_pattern if fnmatch.fnmatchcase(base, pat))]
+            for rx, label in found:
+                if rx.pattern.startswith(".*"):
+                    if id(rx) in tried:
+                        continue
+                    tried.add(id(rx))
+                if rx.fullmatch(text, after):
+                    return label
+    return ""
+
+
+def _shell_segments(command: str) -> tuple[list[list[str]], list[str]]:
+    """(the words of each command of a shell text, quotes removed, split at its unquoted operators and line
+    breaks; the bodies of its command substitutions, `$(...)` and backticks). A text the shell cannot split
+    (an unclosed quote) is one segment of loosely split words."""
+    subs: list[tuple[int, str]] = []
+    tokens = _shell_tokens(command, subs)
+    if tokens is None:
+        segments = [_fallback_words(command)]
+    else:
+        segments = [[]]
+        for word, is_op in tokens:
+            if is_op:
+                segments.append([])
+            else:
+                segments[-1].append(word)
+    bodies = [body for _, body in subs]
+    if "`" in command:
+        bodies.extend(command.split("`")[1::2])
+    return [seg for seg in segments if seg], bodies
+
+
+def _dollar_quote_variants(command: str) -> list[str]:
+    """The command, and the command with the `$` of `$'...'` and `$"..."` quoting dropped, so that a word quoted
+    that way is read as the same word quoted plainly."""
+    if "$'" in command or '$"' in command:
+        return [command, command.replace("$'", "'").replace('$"', '"')]
+    return [command]
+
+
+def _publish_refusal(command: str, *, quoted_text: bool = True, depth: int = 0, seen: set | None = None) -> str:
+    """The label of the no-publish rule a shell command breaks (see `_publish_rules`), '' if none.
+
+    Each command of a chain, pipe or list is matched on its own words, quotes removed (`_publish_match`). The body
+    of a command substitution is a command too, and so, with `quoted_text`, is a quoted word that holds spaces
+    (`sh -c 'git push'`, `eval "..."`, `ssh host '...'`): Claude Code matches its rules on the command's text,
+    so such text counts there as well. The caller turns `quoted_text` off for a command that only reads, whose
+    quoted words are patterns and file names. `seen` keeps a text from being read twice."""
+    rules = _publish_rules()
+    seen = set() if seen is None else seen
+    for text in _dollar_quote_variants(command):
+        if text in seen:
+            continue
+        seen.add(text)
+        segments, nested = _shell_segments(text)
+        for seg in segments:
+            label = _publish_match(seg, rules)
+            if label:
+                return label
+        if depth >= _PUBLISH_NESTING:
+            continue
+        if quoted_text:
+            nested = [*nested, *(w for seg in segments for w in seg if _has_space(w))]
+        for inner in nested:
+            label = _publish_refusal(inner, depth=depth + 1, seen=seen)
+            if label:
+                return label
+    return ""
+
+
+def _only_reads(command: str) -> bool:
+    """Whether a command is one plain reading command (grep, rg, cat, ...: hansa/helper_bash.py), with nothing
+    chained, expanded or run by it."""
+    words = _plain_words(command)
+    return bool(words) and words[0] in helper_bash.READERS and not helper_bash.refusal(command)
 
 
 def _command_refusal(
@@ -1027,10 +1173,13 @@ def _command_refusal(
     """Hard-floor refusal for one shell command; '' if clear.
 
     A plain `hansa` command that takes prose (task text, notes, reasons) is inspected without its prose words, so
-    a protected file name or a publish word quoted there is not mistaken for an action; that includes a form with
-    leading `--desk DIR` options naming this desk (`desk_root`), never one naming another desk. Every other command
+    a protected file name quoted there is not mistaken for an action; that includes a form with leading
+    `--desk DIR` options naming this desk (`desk_root`), never one naming another desk. Every other command
     is inspected whole, as before, and word by word; a command the shell cannot split is inspected by its
-    whitespace/delimiter-split tokens instead (fail closed)."""
+    whitespace/delimiter-split tokens instead (fail closed).
+
+    Pushing and publishing are refused by the Claude Code coordinator's own deny rules (`_publish_refusal`), in
+    every command but a plain hansa command on this desk, whose words are hansa's to read, not the shell's."""
     rest = _hansa_rest(command)
     if rest is not None and any(w.startswith("--") and _desk_option(w)[0] for w in rest):
         pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
@@ -1048,13 +1197,13 @@ def _command_refusal(
         return "command references a home credential folder"
     if DESTRUCTIVE_CMD_RE.search(inspected):
         return "command matches destructive system pattern"
-    m_pub = NO_PUBLISH_CMD_RE.search(inspected)
-    if m_pub is None and words:
-        # The same check on the shell's own words, a quoted value with spaces collapsed into one word
-        # (so `git -c 'k=a b' push` is seen as one option followed by `push`).
-        m_pub = NO_PUBLISH_CMD_RE.search(" ".join(re.sub(r"\s+", "_", w) for w in words))
-    if m_pub:
-        return f"publish/push command blocked by Hansa shell boundary ({_publish_kind(m_pub.group(0))}); use `hansa release`"
+    # Pushing and publishing, as the Claude Code coordinator's deny rules define them. A plain hansa command on
+    # this desk is hansa's own (its words are task text, lanes, ids and options, judged by the hansa allow-list);
+    # any other command, a hansa command on another desk or inside a chain included, is matched whole.
+    if rest is None:
+        label = _publish_refusal(command, quoted_text=not _only_reads(command))
+        if label:
+            return f"publish/push command blocked by Hansa shell boundary ({label}); use `hansa release`"
 
     reader = _reader_scope(command, cwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=no_read_roots)
     if reader is not None:
@@ -2024,6 +2173,44 @@ def classify_hansa_command(
     return Tier0Verdict("review", HANSA_NOT_ALLOWED_REASON)
 
 
+_HANSA_RELEASE_RE = re.compile(r"\bhansa\b[\s\S]*\brelease\b")
+# What a shell may put nothing for inside a word: a variable, a command substitution, a backtick pair.
+_SHELL_EXPANSION_RE = re.compile(
+    r"\$\{[^}]*\}|\$\([^()]*\)|\$[A-Za-z_][A-Za-z0-9_]*|\$[@*#?$!0-9-]|`[^`]*`")
+_READING_NESTING = 6
+
+
+def _shell_readings(command: str, depth: int = 0, seen: set | None = None) -> list[str]:
+    """A command's text as written and as a shell reads it: its words with quotes and backslashes removed
+    (`h''ansa`, `"hansa"`, `rel\\ease` and `$'hansa'` are all the plain word), joined by spaces with its operators
+    kept; the same with each expansion that may come out empty dropped from inside a word (`h${x}ansa`); and the
+    readings of every command substitution's body and of every quoted word that holds spaces (`sh -c '...'`).
+    A text the shell cannot split is read by its loosely split words (fail closed). `seen` keeps a text from
+    being read twice."""
+    seen = set() if seen is None else seen
+    if command in seen:
+        return []
+    seen.add(command)
+    out = [command]
+    nested: list[str] = []
+    for text in _dollar_quote_variants(command):
+        subs: list[tuple[int, str]] = []
+        tokens = _shell_tokens(text, subs)
+        if tokens is None:
+            words = _fallback_words(text)
+        else:
+            words = [w for w, _ in tokens]
+            nested.extend(body for _, body in subs)
+            nested.extend(w for w, is_op in tokens if not is_op and _has_space(w))
+        out.extend((" ".join(words), " ".join(_SHELL_EXPANSION_RE.sub("", w) for w in words)))
+    if "`" in command:
+        nested.extend(command.split("`")[1::2])
+    if depth < _READING_NESTING:
+        for inner in nested:
+            out.extend(_shell_readings(inner, depth + 1, seen))
+    return list(dict.fromkeys(out))
+
+
 def _untrusted_release_reason(
     command: str, *, cwd: Path | None = None, desk_root: Path | None = None, role: str = "coordinator",
 ) -> str:
@@ -2038,8 +2225,9 @@ def _untrusted_release_reason(
             return verdict.reason
         return ""
     # Anything but one plain hansa command (chained, wrapped, expanded): any `hansa ... release` in the whole text is
-    # refused (fail-closed), as an answer or a --stop could hide in it.
-    if re.search(r"\bhansa\b[\s\S]*\brelease\b", command):
+    # refused (fail-closed), as an answer or a --stop could hide in it. The text is read as written and as the
+    # shell reads it, so the two words split by quotes or backslashes are the same two words.
+    if any(_HANSA_RELEASE_RE.search(text) for text in _shell_readings(command)):
         return UNTRUSTED_RELEASE_REASON
     return ""
 
