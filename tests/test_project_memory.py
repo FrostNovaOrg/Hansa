@@ -608,6 +608,54 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertEqual(res["stats"]["byte_size"], size)
         self.assertEqual(res["applied"][0]["id"], "D-02")
 
+    def _seed_index(self, count: int, suffix: str = ""):
+        proj = resolve_project(str(self.desk_dir))
+        ops = [{"action": "add", "section": "decisions", "text": f"Decision {i}{suffix}"}
+               for i in range(count)]
+        result = apply_checkpoint(proj, ops=ops, config={"max_index_items": 100, "max_index_bytes": 32768})
+        self.assertEqual(result["status"], "saved")
+        return proj
+
+    def test_delete_one_item_from_an_oversized_index(self) -> None:
+        proj = self._seed_index(64)
+        result = apply_checkpoint(proj, ops=[{"action": "delete", "section": "decisions", "id": "D-01"}])
+        self.assertEqual(result["status"], "saved")
+        self.assertEqual(result["stats"]["item_count"], 63)
+        self.assertNotIn("[D-01]", read_index(proj))
+        # An unchanged over-limit count also permits an edit within the byte cap.
+        update = {"action": "update", "section": "decisions", "id": "D-02", "text": "Longer decision"}
+        self.assertEqual(apply_checkpoint(proj, ops=[update])["status"], "saved")
+
+    def test_shorten_one_item_in_an_oversized_index(self) -> None:
+        proj = self._seed_index(40, "界" * 60)
+        index = proj.memory_dir / "index.md"
+        old_size = index.stat().st_size
+        update = {"action": "update", "section": "decisions", "id": "D-01", "text": "Short"}
+        result = apply_checkpoint(proj, ops=[update])
+        self.assertEqual(result["status"], "saved")
+        self.assertLess(index.stat().st_size, old_size)
+        self.assertGreater(index.stat().st_size, 6144)
+        self.assertIn("Short", read_index(proj))
+        self.assertEqual(apply_checkpoint(proj, ops=[{**update, "text": "Equal"}])["status"], "saved")
+
+    def test_save_refuses_growth_of_either_overage_even_when_the_other_shrinks(self) -> None:
+        proj = self._seed_index(64, "界" * 40)
+        update = {"action": "update", "section": "decisions", "id": "D-01"}
+        add = {"action": "add", "section": "decisions", "text": "Extra"}
+        delete = {"action": "delete", "section": "decisions", "id": "D-02"}
+        before = self._memory_files(proj)
+        for ops, grows, shrinks in (
+            ([add, {**update, "text": "Short"}], "max_index_items", "max_index_bytes"),
+            ([delete, {**update, "text": "界" * 180}], "max_index_bytes", "max_index_items"),
+        ):
+            with self.subTest(grows=grows):
+                result = apply_checkpoint(proj, ops=ops, episode_summary="refused edit")
+                self.assertEqual(result["status"], "refused")
+                self.assertIn(grows, result["error"])
+                self.assertNotIn(shrinks, result["error"])
+                self.assertEqual(self._memory_files(proj), before)
+                self.assertFalse(search_memory(proj, "refused")["episodes"])
+
     def test_mcp_save_bounds_episode_fields(self) -> None:
         args = {"cwd": str(self.desk_dir), "episode_summary": "é" * 2048, "files": ["file"] * 256}
         requests = [args, {**args, "episode_summary": args["episode_summary"] + "x"},
@@ -670,6 +718,32 @@ class VendoredMemoryTest(unittest.TestCase):
         index.write_bytes(latest.read_bytes())
         self.assertIn("Newer.", self._session_start_text(self.desk_dir, {}, "conv"))
 
+    def test_short_session_start_budget_keeps_the_snapshot_to_restore(self) -> None:
+        proj = self._seed_index(1)
+        apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Second"}])
+        latest = max((proj.memory_dir / "snapshots").glob("index-*.md"))
+        (proj.memory_dir / "index.md").write_bytes(b"\xff")
+        source = f"snapshots/{latest.name}"
+        for budget, expected in ((20, "snapshot"), (len(source.encode()) + 24, source)):
+            with self.subTest(budget=budget):
+                cfg = {"excluded_paths": [], "max_session_start_bytes": budget}
+                (self.data_root / "config.json").write_text(json.dumps(cfg))
+                message = self._session_start_text(self.desk_dir, {}, "conv")
+                self.assertLessEqual(len(message.encode()), budget)
+                self.assertIn("copy", message.lower())
+                self.assertIn(expected, message)
+
+    def test_unreadable_index_without_a_snapshot_advises_restoring_from_backup(self) -> None:
+        proj = resolve_project(str(self.desk_dir))
+        (proj.memory_dir / "index.md").write_bytes(b"\xff")
+        message = self._session_start_text(self.desk_dir, {}, "conv")
+        result = self.run_mcp([self.tool_call(1, "memory_save", {"cwd": str(self.desk_dir),
+                                                                "episode_summary": "refused"})])[0]["result"]
+        self.assertTrue(result["isError"])
+        self.assertEqual(json.loads(result["content"][0]["text"])["error"], message)
+        for word in ("restore", "backup", "index.md", "could not read"):
+            self.assertIn(word, message.lower())
+
     def test_episode_retention_removes_months_from_both_search_tables(self) -> None:
         import datetime as dt
         import sqlite3
@@ -705,6 +779,56 @@ class VendoredMemoryTest(unittest.TestCase):
         for mode in ("full", "readonly"):
             with mock.patch.dict(os.environ, {"PROJECT_MEMORY_MODE": mode}):
                 self.assertEqual({r["id"] for r in search_memory(proj, "*")["episodes"]}, expected)
+
+    def test_episode_expiry_reclaims_space_in_the_live_search_database(self) -> None:
+        import datetime as dt
+        from hansa.project_memory import rebuild_search_index, store
+
+        proj = resolve_project(str(self.desk_dir))
+        episodes = proj.memory_dir / "episodes"
+        episodes.mkdir()
+        old_month = dt.date(2000, 1, 15)
+        records = [{"id": str(i), "episode_summary": f"{i} " + "old " * 900} for i in range(32)]
+        (episodes / "2000-01.jsonl").write_text("\n".join(map(json.dumps, records)) + "\n")
+        with mock.patch.object(store.dt, "date") as date:
+            date.today.return_value = old_month
+            self.assertEqual(rebuild_search_index(proj), len(records))
+        db = proj.memory_dir / "search.sqlite"
+        before = db.stat()
+        saved = apply_checkpoint(proj, episode_summary="current")
+        self.assertEqual(saved["status"], "saved")
+        self.assertEqual([e["id"] for e in search_memory(proj, "*")["episodes"]], [saved["episode_id"]])
+        after = db.stat()
+        self.assertEqual(after.st_ino, before.st_ino)
+        self.assertLess(after.st_size, before.st_size // 2)
+
+    def test_explicit_rebuild_expires_old_episode_months(self) -> None:
+        import datetime as dt
+        from hansa.project_memory import rebuild_search_index
+
+        proj = resolve_project(str(self.desk_dir))
+        episodes = proj.memory_dir / "episodes"
+        episodes.mkdir()
+        old = episodes / "2000-01.jsonl"
+        current = episodes / f"{dt.date.today():%Y-%m}.jsonl"
+        for path in (old, current):
+            path.write_text(json.dumps({"id": path.stem, "episode_summary": path.stem}) + "\n")
+        self.assertEqual(rebuild_search_index(proj), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(current.is_file())
+        self.assertEqual([e["id"] for e in search_memory(proj, "*")["episodes"]], [current.stem])
+
+    def test_orphaned_sidecar_cannot_displace_a_set_aside_database(self) -> None:
+        proj = resolve_project(str(self.desk_dir))
+        expected = set()
+        for day in range(1, 5):
+            base = f"search.sqlite.corrupt-202601{day:02d}T000000000000Z"
+            for suffix in (("", "-wal", "-shm", "-journal") if day < 4 else ("-wal", "-shm")):
+                (proj.memory_dir / (base + suffix)).write_bytes(b"set aside")
+                if day in (2, 3):
+                    expected.add(base + suffix)
+        self.assertEqual(apply_checkpoint(proj, episode_summary="current")["status"], "saved")
+        self.assertEqual({p.name for p in proj.memory_dir.glob("search.sqlite.corrupt-*")}, expected)
 
     def test_corrupt_database_retention_includes_sidecars(self) -> None:
         proj = resolve_project(str(self.desk_dir))

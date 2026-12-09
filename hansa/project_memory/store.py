@@ -21,6 +21,7 @@ MAX_EPISODE_SUMMARY_BYTES = 4096
 MAX_EPISODE_FILES = 256
 EPISODE_RETAIN_MONTHS = 12
 MAX_LOG_BYTES = 1024 * 1024
+_DB_SIDECARS = ("-wal", "-shm", "-journal")
 
 SECTION_ORDER: Tuple[str, ...] = ("decisions", "gotchas", "preferences", "active_work")
 
@@ -343,11 +344,11 @@ def _read_index_if_present(project: ProjectContext) -> Optional[str]:
         except OSError:
             latest = None
         if latest:
-            restore = f"Copy snapshots/{latest} over index.md in {project.memory_dir}."
+            restore = f"Copy newest snapshot (snapshots/{latest}) over index.md in {project.memory_dir}."
         else:
-            restore = (f"Copy the newest snapshots/index-*.md over index.md in {project.memory_dir}, "
-                       "or restore index.md from backup if there is no snapshot.")
-        advice = f"Could not read index.md. {restore}"
+            restore = (f"Restore from backup if {snapshots} has no index-*.md. "
+                       "Otherwise copy the newest snapshot over index.md.")
+        advice = f"{restore} Could not read index.md."
         raise IndexReadError(getattr(exc, "errno", None), advice) from exc
 
 
@@ -466,7 +467,7 @@ def _quarantine_db(project: ProjectContext) -> Optional[Path]:
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     target = db_path.with_name(f"search.sqlite.corrupt-{ts}")
     os.replace(db_path, target)
-    for suffix in ("-wal", "-shm", "-journal"):
+    for suffix in _DB_SIDECARS:
         side = db_path.with_name(db_path.name + suffix)
         if side.exists():
             try:
@@ -479,12 +480,11 @@ def _quarantine_db(project: ProjectContext) -> Optional[Path]:
 def _prune_quarantined_dbs(project: ProjectContext) -> None:
     # The UTC timestamp in each basename records when it was set aside. Its WAL,
     # SHM and rollback journal belong to the same copy.
-    copies: Dict[str, List[Path]] = {}
-    for path in project.memory_dir.glob("search.sqlite.corrupt-*"):
-        base = re.sub(r"-(wal|shm|journal)$", "", path.name)
-        copies.setdefault(base, []).append(path)
-    for base in sorted(copies)[:-2]:
-        for path in copies[base]:
+    files = [p for p in project.memory_dir.glob("search.sqlite.corrupt-*") if p.is_file()]
+    databases = sorted(p.name for p in files if not p.name.endswith(_DB_SIDECARS))
+    keep = {base + suffix for base in databases[-2:] for suffix in ("", *_DB_SIDECARS)}
+    for path in files:
+        if path.name not in keep:
             _unlink_quiet(path)
 
 
@@ -822,6 +822,7 @@ def apply_checkpoint(
         existing_text = _read_index_if_present(project)
         index_had_file = existing_text is not None
         sections = _parse_index(existing_text) if existing_text else {k: [] for k in SECTION_ORDER}
+        previous_items = sum(len(items) for items in sections.values())
         seq = _sync_next_seq(meta, sections)
 
         mutated_index = False
@@ -912,13 +913,15 @@ def apply_checkpoint(
             if stats["item_count"] != sum(len(items) for items in sections.values()):
                 raise ValueError("rendered index.md failed validation; nothing was written")
             if stats["over_cap"]:
+                previous_bytes = index_path.stat().st_size if index_had_file else 0
                 exceeded = []
-                if stats["item_count"] > stats["max_items"]:
+                if stats["item_count"] > max(stats["max_items"], previous_items):
                     exceeded.append(f"max_index_items ({stats['max_items']} items)")
-                if stats["byte_size"] > stats["max_bytes"]:
+                if stats["byte_size"] > max(stats["max_bytes"], previous_bytes):
                     exceeded.append(f"max_index_bytes ({stats['max_bytes']} UTF-8 bytes)")
-                error = f"index.md exceeds {' and '.join(exceeded)}. Merge or remove items first."
-                return {"status": "refused", "error": error}
+                if exceeded:
+                    error = f"index.md exceeds {' and '.join(exceeded)}. Merge or remove items first."
+                    return {"status": "refused", "error": error}
 
         record: Optional[Dict[str, Any]] = None
         if applied or episode_summary.strip():
