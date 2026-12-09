@@ -3471,6 +3471,66 @@ class Batch3HardeningTest(DeskCase):
                                             hard=hard), "a configured no-read path")
 
 
+class SecondStageRiskFloorTest(unittest.TestCase):
+    """When the full stage overturns a fast-stage ask or deny, the final risk is never lower than the fast stage's,
+    and the code-enforced risk x authorization rule decides on it."""
+
+    @staticmethod
+    def verdict(decision: str, risk: str, auth: str = "high") -> str:
+        return json.dumps({"decision": decision, "risk": risk, "authorization": auth, "reason": f"{decision}-{risk}"})
+
+    def classify(self, responses: list[str], two_stage: bool = True):
+        calls: list[str] = []
+        queue = list(responses)
+
+        async def run_stage(stage, nonce):
+            calls.append(stage)
+            return reviewer_answer(queue.pop(0), nonce), stage, 0.0
+
+        v = asyncio.run(classify_approval(run_stage, two_stage=two_stage, base_backoff_sec=0))
+        return v, calls
+
+    def test_fast_high_deny_needs_high_authorization_from_full_allow(self) -> None:
+        v, calls = self.classify([self.verdict("deny", "high"), self.verdict("allow", "medium", "medium")])
+        self.assertEqual((v.decision, v.risk, v.authorization, calls), ("deny", "high", "medium", ["fast", "full"]))
+        self.assertEqual(v.stage_reached, "full")
+        self.assertIn("risk and authorization", v.reason)
+
+    def test_fast_high_deny_overturned_keeps_high_risk(self) -> None:
+        v, calls = self.classify([self.verdict("deny", "high"), self.verdict("allow", "medium", "high")])
+        self.assertEqual((v.decision, v.risk, v.authorization, calls), ("allow", "high", "high", ["fast", "full"]))
+        self.assertEqual(v.reason, "allow-medium")  # the full stage's own reason
+
+    def test_fast_critical_ask_is_never_allowed(self) -> None:
+        v, calls = self.classify([self.verdict("ask", "critical"), self.verdict("allow", "low", "high")])
+        self.assertEqual((v.decision, v.risk, calls), ("deny", "critical", ["fast", "full"]))
+
+    def test_fast_medium_deny_overturned_keeps_medium_risk(self) -> None:
+        v, calls = self.classify([self.verdict("deny", "medium"), self.verdict("allow", "low", "medium")])
+        self.assertEqual((v.decision, v.risk, v.authorization, calls), ("allow", "medium", "medium", ["fast", "full"]))
+
+    def test_unchanged_rows(self) -> None:
+        # ask, then a full-stage deny: the full stage's deny as it is, its own risk included
+        for risk in ("low", "medium", "high", "critical"):
+            v, calls = self.classify([self.verdict("ask", risk), self.verdict("deny", "low", "low")])
+            self.assertEqual((v.decision, v.risk, v.reason, calls), ("deny", "low", "deny-low", ["fast", "full"]))
+        # a critical fast-stage deny is final: the full stage does not run
+        v, calls = self.classify([self.verdict("deny", "critical")])
+        self.assertEqual((v.decision, v.risk, calls, v.stage_reached), ("deny", "critical", ["fast"], "fast"))
+        # a fast-stage allow on medium or high risk is confirmed as before
+        v, calls = self.classify([self.verdict("allow", "medium", "high"), self.verdict("allow", "low", "medium")])
+        self.assertEqual((v.decision, v.risk, v.authorization, calls), ("allow", "medium", "medium", ["fast", "full"]))
+        v, _ = self.classify([self.verdict("allow", "high", "high"), self.verdict("allow", "high", "medium")])
+        self.assertEqual((v.decision, v.risk, v.authorization), ("deny", "high", "medium"))
+        v, _ = self.classify([self.verdict("allow", "high", "high"), self.verdict("allow", "medium", "high")])
+        self.assertEqual((v.decision, v.risk), ("allow", "high"))
+        # single-stage review: the full stage alone decides, on its own risk
+        v, calls = self.classify([self.verdict("allow", "medium", "medium")], two_stage=False)
+        self.assertEqual((v.decision, v.risk, calls, v.stage_reached), ("allow", "medium", ["full"], "full"))
+        v, calls = self.classify([self.verdict("allow", "high", "medium")], two_stage=False)
+        self.assertEqual((v.decision, calls), ("deny", ["full"]))
+
+
 class StaleReadsAndInputFileCacheTest(DeskCase):
     """An earlier read is shown to the reviewer only while its file still holds what was read, and a cached review
     is not reused once a file the command takes its input from has changed."""
