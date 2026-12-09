@@ -420,7 +420,11 @@ class CoordAntigravityTest(DeskCase):
         self._antigravity_coordinator_for_doctor()
         target = coord_antigravity.policy_path(self.desk)
         cases = (
-            ('{"auto_approve": {"ledger_ttl_sec": 1e400}}', "auto_approve.ledger_ttl_sec"),
+            ('{"auto_approve": {"ledger_ttl_sec": 1e400}}', "auto_approve.ledger_ttl_sec must be a finite "),
+            # an integer of 400 digits: too large for a float, refused rather than an OverflowError traceback
+            ('{"auto_approve": {"ledger_ttl_sec": %s}}' % ("1" + "0" * 399),
+             "auto_approve.ledger_ttl_sec must be a finite non-negative number"),
+            ('{"auto_approve": {"cache_ttl_sec": %s}}' % ("9" * 400), "auto_approve.cache_ttl_sec must be a finite "),
             ('{"auto_approve": {"max_usd_per_day": Infinity}}', "not valid JSON"),
             ('{"memory": {"min_pre_compact_score": -Infinity}}', "not valid JSON"),
         )
@@ -448,10 +452,15 @@ class CoordAntigravityTest(DeskCase):
                   ("keepalive", "max_idle_minutes"), ("keepalive", "interval_sec"),
                   ("auto_approve", "cache_ttl_sec"), ("context", "warn_tokens"))
         for section, field in fields:
-            for value in (float("inf"), float("nan"), json.loads("1e400")):
-                with self.subTest(field=field, value=value):
+            for value in (float("inf"), float("nan"), json.loads("1e400"), 10 ** 400, -(10 ** 400)):
+                with self.subTest(field=field, value=str(value)[:8]):
                     problems = validate({section: {field: value}})
-                    self.assertTrue(any(p.startswith(f"{section}.{field} ") for p in problems), problems)
+                    self.assertTrue(any(p.startswith(f"{section}.{field} must be a finite ") for p in problems),
+                                    problems)
+        # a finite value out of range keeps the plain wording
+        self.assertEqual(validate({"auto_approve": {"ledger_ttl_sec": -1}}),
+                         ["auto_approve.ledger_ttl_sec must be a non-negative number"])
+        self.assertEqual(validate({"auto_approve": {"ledger_ttl_sec": 10 ** 300}}), [])
         self.assertTrue(any(p.startswith("keepalive.ttl_sec ")
                             for p in validate({"keepalive": {"ttl_sec": float("inf"), "interval_sec": 240}})))
 
@@ -619,6 +628,7 @@ class CoordAntigravityTest(DeskCase):
             ('{"auto_approve": {"cache_ttl_sec": 900', "not valid JSON"),
             ('{"auto_approve": {"max_usd_per_day": NaN}}', "not valid JSON"),
             ('{"auto_approve": {"ledger_ttl_sec": 1e400}}', "auto_approve.ledger_ttl_sec"),  # read as infinity
+            ('{"auto_approve": {"ledger_ttl_sec": %s}}' % ("1" + "0" * 399), "auto_approve.ledger_ttl_sec"),
             ('["auto_approve"]', "JSON object"),
         )
         for text, words in cases:
@@ -697,6 +707,30 @@ class CoordAntigravityTest(DeskCase):
                 target.write_text(malformed)
                 self.assertTrue(save(self.desk, "queue"))
                 self.assertEqual(target.read_text(), malformed)
+
+    def test_busy_submit_mode_save_refuses_a_file_the_host_would_refuse(self) -> None:
+        from hansa.acp_host import runtime
+
+        target = coord_antigravity.policy_path(self.desk)
+        save = coord_antigravity.save_ui_busy_submit_mode
+        cases = (
+            ('{"x_unknown": NaN}', "not valid JSON"),
+            ('{"auto_approve": {"max_usd_per_day": Infinity}}', "not valid JSON"),
+            ('{"auto_approve": {"ledger_ttl_sec": 1e400}}', "auto_approve.ledger_ttl_sec must be a finite "),
+            ('{"auto_approve": {"ledger_ttl_sec": %s}}' % ("1" + "0" * 399), "must be a finite "),
+        )
+        for text, words in cases:
+            with self.subTest(text=text[:50]):
+                target.write_text(text, encoding="utf-8")
+                problems = save(self.desk, "queue")
+                self.assertEqual(target.read_text(encoding="utf-8"), text)  # not saved over
+                self.assertTrue(problems and all(p.startswith(target.name + ": ") for p in problems), problems)
+                self.assertIn(words, problems[0])
+                with self.assertRaises(SystemExit) as caught:
+                    runtime.checked_coordinator_policy(self.desk)
+                host_lines = [ln.strip()[2:] for ln in str(caught.exception.code).splitlines()
+                              if ln.strip().startswith("- ")]
+                self.assertEqual([p[len(target.name) + 2:] for p in problems], host_lines)  # the host's words
 
     def test_validate_policy_busy_submit_mode(self) -> None:
         validate = coord_antigravity.validate_policy

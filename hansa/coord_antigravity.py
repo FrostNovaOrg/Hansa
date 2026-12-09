@@ -144,20 +144,6 @@ def policy_path(desk: Desk) -> Path:
     return desk.state_dir / POLICY_FILE
 
 
-def policy_load_problem(desk: Desk) -> str:
-    """Return a diagnostic message if .hansa/antigravity-coordinator.json exists but is malformed JSON or not a dict."""
-    p = policy_path(desk)
-    if not p.exists():
-        return ""
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return f"cannot parse {p.name}: {exc}"
-    if not isinstance(raw, dict):
-        return f"{p.name} must contain a JSON object"
-    return ""
-
-
 def load_policy(desk: Desk) -> dict[str, Any]:
     """Load principal-owned Antigravity coordinator policy merged over DEFAULT_POLICY."""
     raw = read_json(policy_path(desk), {})
@@ -170,36 +156,63 @@ def _reject_json_constant(name: str) -> Any:
     raise ValueError(f"non-standard JSON constant {name}")  # NaN / Infinity
 
 
+def _read_policy_file(desk: Desk) -> tuple[dict[str, Any], list[str]]:
+    """The policy file's own JSON object ({} when there is no file) and the problems of the file as a whole: it
+    cannot be read, is not valid JSON (NaN and Infinity included) or is not a JSON object."""
+    try:
+        text = policy_path(desk).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, []
+    except (OSError, UnicodeDecodeError) as exc:
+        return {}, [f"the file cannot be read ({exc})"]
+    try:
+        raw = json.loads(text, parse_constant=_reject_json_constant)
+    except ValueError as exc:
+        return {}, [f"the file is not valid JSON ({exc})"]
+    if not isinstance(raw, dict):
+        return {}, ["the file must hold a JSON object ({...})"]
+    return raw, []
+
+
 def load_policy_checked(desk: Desk) -> tuple[dict[str, Any], list[str]]:
     """Read the policy file once: (the policy merged over DEFAULT_POLICY, its problems).
 
     A missing file is the defaults with no problem. A file that cannot be read, is not valid JSON or is not a
     JSON object is a problem, as is every validate_policy problem of the merged policy; with any problem the
     policy returned is the defaults, which nothing should act on."""
-    try:
-        text = policy_path(desk).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return copy.deepcopy(DEFAULT_POLICY), []
-    except (OSError, UnicodeDecodeError) as exc:
-        return copy.deepcopy(DEFAULT_POLICY), [f"the file cannot be read ({exc})"]
-    try:
-        raw = json.loads(text, parse_constant=_reject_json_constant)
-    except ValueError as exc:
-        return copy.deepcopy(DEFAULT_POLICY), [f"the file is not valid JSON ({exc})"]
-    if not isinstance(raw, dict):
-        return copy.deepcopy(DEFAULT_POLICY), ["the file must hold a JSON object ({...})"]
+    raw, problems = _read_policy_file(desk)
+    if problems:
+        return copy.deepcopy(DEFAULT_POLICY), problems
     merged = _deep_merge(DEFAULT_POLICY, raw)
     problems = validate_policy(merged)
     return (copy.deepcopy(DEFAULT_POLICY), problems) if problems else (merged, [])
 
 
+def _non_finite(val: Any) -> bool:
+    """A JSON number the reviewer and the host cannot use as one: NaN, infinity (1e400 is read as infinity), or an
+    integer too large to turn into a float (310 digits or more), which float() refuses with OverflowError."""
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    try:
+        return not math.isfinite(val)
+    except OverflowError:
+        return True
+
+
 def _is_number(val: Any) -> bool:
-    """A finite JSON number: not a boolean, and not NaN or infinity (1e400 is read as infinity)."""
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+    """A finite JSON number, not a boolean."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and not _non_finite(val)
 
 
 def _is_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
+    """A JSON integer, not a boolean, small enough to turn into a float."""
+    return isinstance(val, int) and not isinstance(val, bool) and not _non_finite(val)
+
+
+def _must(field: str, val: Any, what: str) -> str:
+    """The problem line for a number field: '<field> must be a <what>', or 'a finite <what>' for a value that is
+    a number but not a finite one."""
+    return f"{field} must be a {'finite ' if _non_finite(val) else ''}{what}"
 
 
 def _is_string_list(val: Any) -> bool:
@@ -237,10 +250,10 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         for field in ("timeout_ms", "max_context_chars", "cache_ttl_sec",
                       "consecutive_denials_stop", "window_denials_stop", "window_size"):
             if field in aa and not (_is_int(aa[field]) and aa[field] > 0):
-                problems.append(f"auto_approve.{field} must be a positive integer")
+                problems.append(_must(f"auto_approve.{field}", aa[field], "positive integer"))
         for nfield in ("max_usd_per_day", "ledger_ttl_sec"):
             if nfield in aa and not (_is_number(aa[nfield]) and aa[nfield] >= 0):
-                problems.append(f"auto_approve.{nfield} must be a non-negative number")
+                problems.append(_must(f"auto_approve.{nfield}", aa[nfield], "non-negative number"))
         for mfield in ("fast_model", "full_model"):
             val = aa.get(mfield)
             if val is not None and not isinstance(val, str):
@@ -280,10 +293,10 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
             problems.append("helpers.warm_pool must be a boolean (true or false)")
         dmt = helpers.get("default_max_turns")
         if dmt is not None and not (_is_int(dmt) and 1 <= dmt <= 200):
-            problems.append("helpers.default_max_turns must be an integer between 1 and 200")
+            problems.append(_must("helpers.default_max_turns", dmt, "integer between 1 and 200"))
         mws = helpers.get("max_wall_sec")
         if mws is not None and not (_is_number(mws) and mws > 0):
-            problems.append("helpers.max_wall_sec must be a positive number")
+            problems.append(_must("helpers.max_wall_sec", mws, "positive number"))
         for role in HELPER_ROLES:
             rc = helpers.get(role)
             if rc is None:
@@ -298,8 +311,8 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
             if rc.get("thought_level", "") not in ("", *EFFORTS[1:]):
                 problems.append(f"helpers.{role}.thought_level is not a known effort level")
             mt = rc.get("max_turns")
-            if mt is not None and (isinstance(mt, bool) or not isinstance(mt, int) or mt < 1 or mt > 200):
-                problems.append(f"helpers.{role}.max_turns must be an integer between 1 and 200")
+            if mt is not None and not (_is_int(mt) and 1 <= mt <= 200):
+                problems.append(_must(f"helpers.{role}.max_turns", mt, "integer between 1 and 200"))
 
     mem = policy.get("memory", {})
     if not isinstance(mem, dict):
@@ -311,7 +324,7 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         if "min_pre_compact_score" in mem and not (
             _is_number(mem["min_pre_compact_score"]) and mem["min_pre_compact_score"] >= 0
         ):
-            problems.append("memory.min_pre_compact_score must be a non-negative number")
+            problems.append(_must("memory.min_pre_compact_score", mem["min_pre_compact_score"], "non-negative number"))
 
     ctx = policy.get("context", {})
     if not isinstance(ctx, dict):
@@ -319,8 +332,8 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
     else:
         for cfield in ("idle_compact_tokens", "working_compact_tokens", "hard_rotate_tokens", "warn_tokens"):
             val = ctx.get(cfield)
-            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 0):
-                problems.append(f"context.{cfield} must be a non-negative integer")
+            if val is not None and not (_is_int(val) and val >= 0):
+                problems.append(_must(f"context.{cfield}", val, "non-negative integer"))
         idle_tok = ctx.get("idle_compact_tokens")
         work_tok = ctx.get("working_compact_tokens")
         rot_tok = ctx.get("hard_rotate_tokens")
@@ -344,13 +357,13 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         for wfield in ("stall_warn_sec", "stall_abort_sec", "helper_stall_abort_sec"):
             val = wd.get(wfield)
             if val is not None and not (_is_number(val) and val >= 0):
-                problems.append(f"watchdog.{wfield} must be a non-negative number")
+                problems.append(_must(f"watchdog.{wfield}", val, "non-negative number"))
         rep = wd.get("stall_repeat_sec")
         if rep is not None and not (_is_number(rep) and rep > 0):
-            problems.append("watchdog.stall_repeat_sec must be a positive number")
+            problems.append(_must("watchdog.stall_repeat_sec", rep, "positive number"))
         ret = wd.get("stall_max_retries")
-        if ret is not None and (isinstance(ret, bool) or not isinstance(ret, int) or ret < 0 or ret > 5):
-            problems.append("watchdog.stall_max_retries must be an integer between 0 and 5")
+        if ret is not None and not (_is_int(ret) and 0 <= ret <= 5):
+            problems.append(_must("watchdog.stall_max_retries", ret, "integer between 0 and 5"))
         if not isinstance(wd.get("inspect_transcript_errors", True), bool):
             problems.append("watchdog.inspect_transcript_errors must be a boolean (true or false)")
 
@@ -364,7 +377,7 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         for pfield in ("ttl_sec", "interval_sec", "max_idle_minutes"):
             val = ka.get(pfield)
             if val is not None and not (_is_number(val) and val > 0):
-                problems.append(f"keepalive.{pfield} must be a positive number")
+                problems.append(_must(f"keepalive.{pfield}", val, "positive number"))
         ttl = ka.get("ttl_sec")
         itv = ka.get("interval_sec")
         if (
@@ -374,18 +387,18 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         ):
             problems.append("keepalive.interval_sec must be smaller than keepalive.ttl_sec")
         mph = ka.get("max_pings_per_hour")
-        if mph is not None and (isinstance(mph, bool) or not isinstance(mph, int) or mph < 1 or mph > 60):
-            problems.append("keepalive.max_pings_per_hour must be an integer between 1 and 60")
+        if mph is not None and not (_is_int(mph) and 1 <= mph <= 60):
+            problems.append(_must("keepalive.max_pings_per_hour", mph, "integer between 1 and 60"))
         mct = ka.get("min_context_tokens")
-        if mct is not None and (isinstance(mct, bool) or not isinstance(mct, int) or mct < 0):
-            problems.append("keepalive.min_context_tokens must be a non-negative integer")
+        if mct is not None and not (_is_int(mct) and mct >= 0):
+            problems.append(_must("keepalive.min_context_tokens", mct, "non-negative integer"))
         if "pre_sleep_compact_tokens" in ka:
             threshold = ka["pre_sleep_compact_tokens"]
-            if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0:
-                problems.append("keepalive.pre_sleep_compact_tokens must be a non-negative integer")
+            if not (_is_int(threshold) and threshold >= 0):
+                problems.append(_must("keepalive.pre_sleep_compact_tokens", threshold, "non-negative integer"))
         scm = ka.get("stop_on_consecutive_misses")
-        if scm is not None and (isinstance(scm, bool) or not isinstance(scm, int) or scm < 0):
-            problems.append("keepalive.stop_on_consecutive_misses must be a non-negative integer")
+        if scm is not None and not (_is_int(scm) and scm >= 0):
+            problems.append(_must("keepalive.stop_on_consecutive_misses", scm, "non-negative integer"))
         pr = ka.get("prompt")
         if pr is not None and not isinstance(pr, str):
             problems.append("keepalive.prompt must be a string")
@@ -409,26 +422,24 @@ def save_policy(desk: Desk, policy: dict[str, Any]) -> list[str]:
 
 
 def save_ui_busy_submit_mode(desk: Desk, mode: str) -> list[str]:
-    """Save just the busy-submit preference, preserving the desk's other policy overrides."""
+    """Save just the busy-submit preference, preserving the desk's other policy overrides.
+
+    The file is read as the host reads it at start: a file the host would refuse is not written over, and the
+    problems returned are the host's, each after the file's name."""
     if mode not in BUSY_SUBMIT_MODES:
         return ["ui.busy_submit_mode must be 'steer' or 'queue'"]
-    if problem := policy_load_problem(desk):
-        return [problem]
     target = policy_path(desk)
+    updated, problems = _read_policy_file(desk)
+    if problems:
+        return [f"{target.name}: {problem}" for problem in problems]
     try:
-        try:
-            updated = json.loads(target.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            updated = {}
-        if not isinstance(updated, dict):
-            return [f"{target.name} must contain a JSON object"]
         ui = updated.setdefault("ui", {})
         if not isinstance(ui, dict):
-            return ["ui must be an object"]
+            return [f"{target.name}: ui must be an object"]
         ui["busy_submit_mode"] = mode
         problems = validate_policy(_deep_merge(DEFAULT_POLICY, updated))
         if problems:
-            return problems
+            return [f"{target.name}: {problem}" for problem in problems]
         desk.state_dir.mkdir(mode=0o700, exist_ok=True)
         write_json(target, updated)
         os.chmod(target, 0o600)
