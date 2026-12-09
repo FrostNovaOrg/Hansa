@@ -18,7 +18,7 @@ from .menu import language
 PYTHON_MIN = (3, 9)
 CLAUDE_MIN = (2, 1, 306)
 NODE_MIN = (22, 12, 0)
-SRT_VERSION = "0.0.79"
+SRT_VERSION = "0.0.83"
 TIMEOUT = 15
 GUIDE = "docs/getting-started.md"
 

@@ -186,7 +186,7 @@ START_RETRY = 60
 
 
 SRT_MISSING = ("hansa needs srt (Anthropic's sandbox runtime) to run a lane's setup and check commands in a "
-               "sandbox, and srt is not on the PATH. Install it with `npm install -g @anthropic-ai/sandbox-runtime@0.0.79` "
+               "sandbox, and srt is not on the PATH. Install it with `npm install -g @anthropic-ai/sandbox-runtime@0.0.83` "
                "with Node 22.12.0 or newer on that PATH (the coordinator can do this). "
                "A lane with neither a setup nor a check command needs no srt.")
 

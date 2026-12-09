@@ -320,7 +320,7 @@ with open({str(self.calls)!r}, 'a') as out:
                     self.assertEqual(rows[label]["fix"], prefix + package)
                 self.assertIn("hansa up", rows["tmux"]["need"])
                 self.assertEqual(rows["Claude Code"]["fix"], "npm install -g @anthropic-ai/claude-code@2.1.306")
-                self.assertEqual(rows["srt"]["fix"], "npm install -g @anthropic-ai/sandbox-runtime@0.0.79")
+                self.assertEqual(rows["srt"]["fix"], "npm install -g @anthropic-ai/sandbox-runtime@0.0.83")
                 self.assertEqual(rows["srt"]["state"], "fails")
                 self.assertEqual(rows["Claude login"]["state"], "fails")
                 self.assertIn("claude auth login", rows["Claude login"]["fix"])
@@ -484,8 +484,8 @@ with open({str(self.calls)!r}, 'a') as out:
                 self.assertTrue(result["ok"])
                 row = next(r for r in result["rows"] if r["name"] == "srt")
                 self.assertEqual(row["state"], "note")
-                self.assertIn("@0.0.79", row["fix"])
-        for content in ("broken JSON", "[]", '{"name": "another-package", "version": "0.0.79"}'):
+                self.assertIn("@0.0.83", row["fix"])
+        for content in ("broken JSON", "[]", '{"name": "another-package", "version": "0.0.83"}'):
             with self.subTest(content=content):
                 (self.package / "package.json").write_text(content)
                 self.assertEqual(self.rows()["srt"]["state"], "note")
@@ -734,6 +734,10 @@ with open({str(self.calls)!r}, 'a') as out:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)["ok"])
         self.assertFalse((self.tmp / ".hansa").exists())
+
+    def test_ci_srt_pin_matches_doctor_recommendation(self):
+        workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/tests.yml").read_text()
+        self.assertEqual(re.findall(r"@anthropic-ai/sandbox-runtime@(\S+)", workflow), [doctor.SRT_VERSION])
 
     def test_guide_table_matches_doctor_versions_and_stays_short(self):
         guide = (Path(__file__).resolve().parent.parent / "docs/getting-started.md").read_text()

@@ -12,7 +12,7 @@ It runs on an always-on machine you control, such as a Mac mini at home or a ren
 over SSH from wherever you are. It is not a hosted service: the desk, its keys and its logins live on that machine.
 
 - **Status:** Alpha (`0.5.0a1`): settings, commands and files may still change. Up to 0.4 the project was called Bellhop.
-- **Runs on:** macOS or Linux, with Python 3.9+, git, Claude Code, Node 22.12.0+ and srt 0.0.79; [`hansa doctor`](#quick-start) checks them all.
+- **Runs on:** macOS or Linux, with Python 3.9+, git, Claude Code, Node 22.12.0+ and srt 0.0.83; [`hansa doctor`](#quick-start) checks them all.
 - **Interfaces:** The `hansa` menu and command, and a web page over an SSH tunnel (a private link from your computer).
 
 <!-- Demo video: a short walkthrough showing a request given to the coordinator, workers running, and a release approved. -->

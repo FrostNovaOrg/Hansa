@@ -14,13 +14,13 @@
 | Git | 必须安装，没有强制的最低版本。Linux 上建议用 Git 2.32 以上：隐藏沙箱占位文件时能保留全局配置（[详情（英文）](../linux-server.md#what-a-lanes-commands-meet-in-linuxs-sandbox)）。 |
 | [Claude Code（英文）](https://code.claude.com/docs/en/overview) | 协调员插件需要 2.1.306 以上；项目的自动测试使用 2.1.307 |
 | Node | srt 需要 22.12.0 以上；项目的自动测试使用 24.22.0 |
-| srt (`@anthropic-ai/sandbox-runtime`) | 0.0.79 |
+| srt (`@anthropic-ai/sandbox-runtime`) | 0.0.83 |
 | tmux | 建议安装；用 `hansa up` 启动协调员时必须有它，没有固定版本要求 |
 
 装好 Node 和 npm 后，运行：
 
 ```sh
-npm install -g @anthropic-ai/claude-code@2.1.306 @anthropic-ai/sandbox-runtime@0.0.79
+npm install -g @anthropic-ai/claude-code@2.1.306 @anthropic-ai/sandbox-runtime@0.0.83
 ```
 
 [工具与升级（英文）](../sandbox.md#tools-and-upgrades)记录了所用版本和升级时要做的检查。

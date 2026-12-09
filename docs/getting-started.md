@@ -16,13 +16,13 @@ Install these outside the worktree, on the desk account's `PATH` when starting `
 | Git | Required; no minimum enforced. On Linux, Git 2.32+ recommended: preserves global configuration when hiding sandbox placeholders ([details](linux-server.md#what-a-lanes-commands-meet-in-linuxs-sandbox)). |
 | [Claude Code](https://code.claude.com/docs/en/overview) | 2.1.306+ for the coordinator plugin; CI uses 2.1.307 |
 | Node | 22.12.0+ for srt; CI uses 24.22.0 |
-| srt (`@anthropic-ai/sandbox-runtime`) | 0.0.79 |
+| srt (`@anthropic-ai/sandbox-runtime`) | 0.0.83 |
 | tmux | Recommended, required for `hansa up` to start the coordinator; no version pinned |
 
 With Node and npm installed:
 
 ```sh
-npm install -g @anthropic-ai/claude-code@2.1.306 @anthropic-ai/sandbox-runtime@0.0.79
+npm install -g @anthropic-ai/claude-code@2.1.306 @anthropic-ai/sandbox-runtime@0.0.83
 ```
 
 [Tools and upgrades](sandbox.md#tools-and-upgrades) records the baseline and upgrade checks.
