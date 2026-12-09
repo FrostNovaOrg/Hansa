@@ -19,7 +19,9 @@ from hansa.acp_host import hook_rpc, hook_shim, inbox_bridge, lifecycle, session
 from hansa.acp_host.asyncio_compat import LoopEvent  # noqa: E402
 from hansa.desk import Desk, default_settings  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
-from tests.kit import reviewer_answer, setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
+from tests.kit import acp_module_tests, reviewer_answer, setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
+
+load_tests = acp_module_tests(__name__)
 
 MOCK_ACP_AGENT = """
 import json, sys

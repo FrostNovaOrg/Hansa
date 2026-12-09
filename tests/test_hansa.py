@@ -15756,15 +15756,28 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(imports, [])
 
     def test_installed_tools_have_exact_versions_and_an_explicit_node(self):
-        job = dict(self.jobs)["test"]
-        self.assertRegex(job, r"uses: actions/setup-node@[0-9a-f]{40}")
-        node = re.search(r'node-version: "(\d+\.\d+\.\d+)"', job)
-        self.assertIsNotNone(node)
-        self.assertGreaterEqual(tuple(map(int, node[1].split("."))), (22, 12, 0))
-        installs = re.findall(r"npm install -g (.+)", job)
-        self.assertTrue(installs)
-        for package in " ".join(installs).split():
-            self.assertRegex(package, r"^@anthropic-ai/[\w-]+@\d+\.\d+\.\d+$")
+        root = Path(__file__).resolve().parent.parent
+        for name, job in self.jobs:
+            with self.subTest(job=name):
+                npm = re.findall(r"npm install -g (.+)", job)
+                pip = re.findall(r"\bpip install (.+)", job)
+                self.assertTrue(npm or pip)
+                if npm or "actions/setup-node@" in job:
+                    self.assertRegex(job, r"uses: actions/setup-node@[0-9a-f]{40}")
+                    node = re.search(r'node-version: "(\d+\.\d+\.\d+)"', job)
+                    self.assertIsNotNone(node)
+                    self.assertGreaterEqual(tuple(map(int, node[1].split("."))), (22, 12, 0))
+                for package in " ".join(npm).split():
+                    self.assertRegex(package, r"^@anthropic-ai/[\w-]+@\d+\.\d+\.\d+$")
+                for install in pip:
+                    words = shlex.split(install)
+                    if words[:1] == ["-r"]:
+                        self.assertEqual(len(words), 2)
+                        lines = (root / words[1]).read_text().splitlines()
+                        words = [pin for line in lines if (pin := line.partition("#")[0].strip())]
+                    self.assertTrue(words)
+                    for package in words:
+                        self.assertRegex(package, r"^[\w.-]+==\d+\.\d+\.\d+$")
         self.assertRegex(self.workflow, r"@anthropic-ai/sandbox-runtime@\d+\.\d+\.\d+")
 
     def test_push_and_manual_run_all_suites_on_ubuntu_and_macos_and_prs_on_ubuntu_only(self):
@@ -15797,15 +15810,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertIsNotNone(python)
         self.assertGreaterEqual(tuple(map(int, python.groups())), (3, 12))
         self.assertIn("python3 -m pip install -r requirements-antigravity.txt", job)
+        self.assertIn('run: python3 -c "import acp"', job)
+        for variable in ("HANSA_TESTS_NEED_PORTS", "HANSA_TESTS_NEED_UNIX_SOCKETS", "HANSA_TESTS_NEED_PROCESSES"):
+            self.assertIn(f'{variable}: "1"', job)
         self.assertNotIn("requirements-antigravity.txt", jobs["test"])
         steps = re.findall(r"run: python3 -m unittest (.+)", job)
         self.assertEqual(steps, [" ".join(self.ACP_SUITES)])
-
-    def core_test_modules(self, root, files):
-        for path in files:
-            name = ".".join(path.relative_to(root).with_suffix("").parts)
-            if name not in self.ACP_SUITES:
-                yield importlib.import_module(name)
 
     def test_ci_runs_the_suites_a_run_of_the_runner_with_no_names_runs(self):
         from tests import run_parallel
@@ -15828,7 +15838,16 @@ class WorkflowTest(unittest.TestCase):
         # A test file the suites do not reach would run nowhere: neither in a lane's check nor on GitHub's machines
         from tests import run_parallel
         root = Path(__file__).resolve().parent.parent
-        reached = {type(t) for t in run_parallel.load_tests(list(run_parallel.SUITES))}
+        selected = run_parallel.load_tests(list(run_parallel.SUITES))
+        reached = {type(t) for t in selected}
+        # Each ACP skip placeholder uses the module's fully qualified name as its test ID.
+        acp_skips = {t.id() for t in selected if isinstance(t, unittest.FunctionTestCase) and t.id() in self.ACP_SUITES}
+        try:
+            importlib.import_module("acp")
+        except Exception:  # An installed but incompatible SDK can also fail to import.
+            pass
+        else:
+            self.assertEqual(acp_skips, set(), "ACP imports, so the runner must collect the real test classes")
         files = (sorted(root.glob("tests/**/test_*.py")) + sorted(root.glob("contrib/codex/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/antigravity/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/projectmap/tests/**/test_*.py")))
@@ -15836,7 +15855,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(root / "tests/bench/test_11.py", files)
         self.assertIn(root / "contrib/projectmap/tests/test_projectmap.py", files)
         missing = []
-        for module in self.core_test_modules(root, files):
+        for path in files:
+            module = importlib.import_module(".".join(path.relative_to(root).with_suffix("").parts))
+            if module.__name__ in acp_skips:
+                continue
             for name, case in vars(module).items():
                 if (isinstance(case, type) and issubclass(case, unittest.TestCase) and case.__module__ ==
                         module.__name__ and unittest.TestLoader().getTestCaseNames(case) and
@@ -15859,7 +15881,7 @@ class WorkflowTest(unittest.TestCase):
         files = (sorted(root.glob("tests/**/test_*.py")) + sorted(root.glob("contrib/codex/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/antigravity/tests/**/test_*.py"))
                  + sorted(root.glob("contrib/projectmap/tests/**/test_*.py")))
-        modules = list(self.core_test_modules(root, files))
+        modules = [importlib.import_module(".".join(p.relative_to(root).with_suffix("").parts)) for p in files]
         self.assertIn("tests.test_changelog", [m.__name__ for m in modules])
         self.assertEqual(lacking(modules), [])
         without = types.ModuleType("tests.test_without")
