@@ -7224,6 +7224,40 @@ class DeskTest(DeskCase):
         text = "https://cache.invalid/a?token=abc&sig=1"
         self.assertEqual(self.desk.redact(text), text)
 
+    # -- Desk.redact: text glued to an address, JSON-escaped addresses, and a long punctuation run ---------------
+    def test_redact_keeps_chinese_text_glued_after_a_signed_address(self):
+        text = "下载 https://cache.invalid/a?token=demo_0123456789abcdef，然后完成。"
+        self.assertEqual(self.desk.redact(text), "下载 https://cache.invalid/a?token=[redacted]，然后完成。")
+
+    def test_redact_keeps_a_pipe_run_glued_after_a_signed_address(self):
+        text = "see https://cache.invalid/a?token=demo_0123456789abcdef|next|"
+        self.assertEqual(self.desk.redact(text), "see https://cache.invalid/a?token=[redacted]|next|")
+
+    def test_redact_keeps_an_ansi_reset_glued_after_a_signed_address(self):
+        text = "see https://cache.invalid/a?token=demo_0123456789abcdef\x1b[0m"
+        self.assertEqual(self.desk.redact(text), "see https://cache.invalid/a?token=[redacted]\x1b[0m")
+
+    def test_redact_keeps_the_backslash_of_a_quote_glued_after_a_signed_address(self):
+        text = 'json "https://cache.invalid/a?token=demo_0123456789abcdef\\"'
+        self.assertEqual(self.desk.redact(text), 'json "https://cache.invalid/a?token=[redacted]\\"')
+
+    def test_redact_reads_a_json_written_aws_signature_and_keeps_its_escaped_slashes(self):
+        text = ('json "https:\\/\\/store.invalid\\/a?X-Amz-Signature='
+                '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&X-Amz-Credential=DEMO"')
+        self.assertEqual(self.desk.redact(text),
+                         'json "https:\\/\\/store.invalid\\/a?X-Amz-Signature=[redacted]&X-Amz-Credential=DEMO"')
+
+    def test_redact_reads_a_json_written_azure_signature_and_keeps_its_escaped_slashes(self):
+        text = 'json "https:\\/\\/blob.invalid\\/c\\/a?sig=RmljdGl0aW91c0RpZ2VzdA%3D%3D&se=2099-01-01"'
+        self.assertEqual(self.desk.redact(text),
+                         'json "https:\\/\\/blob.invalid\\/c\\/a?sig=[redacted]&se=2099-01-01"')
+
+    def test_redact_does_not_slow_down_on_a_long_run_of_closing_parentheses(self):
+        text = "https://cache.invalid/a?token=abc" + ")" * 200000 + "，然后"
+        started = time.monotonic()
+        self.assertEqual(self.desk.redact(text), text)
+        self.assertLess(time.monotonic() - started, 10)  # generous: the old trailing match took minutes on this
+
     def test_redact_keeps_a_signed_looking_parameter_outside_an_address(self):
         text = "the token=demo_0123456789abcdef sits in a sentence, not in an address"
         self.assertEqual(self.desk.redact(text), text)

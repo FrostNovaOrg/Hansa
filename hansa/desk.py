@@ -3889,9 +3889,11 @@ _DISPLAY_BLOCK_CHARS = {**_DISPLAY_CHARS, ord("\t"): "\t", ord("·"): "·"}
 # with at least 16 base64url characters or percent escapes. The parameter's name, the host, the path, the other
 # parameters and the text around the address stay. Only the query is read, never the fragment. A value hansa
 # already replaced with a key's label (`[key of ...]`) is left as it is: the known keys go first.
-_SIGNED_ADDRESS = re.compile(r"https?://(?:\[key of [^\]\n]{0,200}\]|[^\s<>\"'`])+", re.IGNORECASE)
-_SCHEME = re.compile(r"(?=https?://)", re.IGNORECASE)  # where a second address starts in one run of text
-_ADDRESS_TRAILING = re.compile(r"[).,;:!?\]}]+$")
+# An address JSON writes with escaped slashes (`https:\/\/host\/path`) is read too; its slashes stay as written.
+_SIGNED_ADDRESS = re.compile(r"https?:(?://|\\/\\/)(?:\[key of [^\]\n]{0,200}\]|[^\s<>\"'`])+", re.IGNORECASE)
+_SCHEME = re.compile(r"(?=https?:(?://|\\/\\/))", re.IGNORECASE)  # where a second address starts in one run
+_TRAILING_CHARS = ").,;:!?]}"  # a sentence's punctuation after an address, kept as it is
+_VALUE_STOPS = frozenset(' "<>\\^{|}`')  # characters a query value cannot hold, besides control and non-ASCII
 _JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 _AZURE_MARKS = frozenset(("sv", "se", "sp"))
 _GOOGLE_MARKS = frozenset(("googleaccessid", "expires"))
@@ -3915,9 +3917,22 @@ def _signature_like(value: str) -> bool:
     return False
 
 
+def _value_end(value: str, escaped: bool) -> int:
+    """Where a query value ends: at the first character a query cannot hold, so text glued to the address
+    (Chinese text, a pipe, an ANSI sequence, a JSON `\\"`) stays after it; `\\/` is a slash in an address
+    JSON wrote."""
+    for i, ch in enumerate(value):
+        if escaped and ch == "\\" and value.startswith("\\/", i):
+            continue
+        if not "!" <= ch <= "~" or ch in _VALUE_STOPS:
+            return i
+    return len(value)
+
+
 def _address_host(url: str) -> str:
-    """The host of an address in lower case, without user information or port."""
-    authority = re.split(r"[/?#]", url.split("://", 1)[-1], 1)[0]
+    """The host of an address in lower case, without user information or port; a JSON-written `\\/` is a `/`."""
+    rest = re.sub(r"^https?:(?://|\\/\\/)", "", url, count=1, flags=re.IGNORECASE)
+    authority = re.split(r"[/?#]|\\/", rest, 1)[0]
     host = authority.rsplit("@", 1)[-1]
     if host.startswith("["):  # an IPv6 literal, where a port follows the bracket
         return host.split("]", 1)[0] + ("]" if "]" in host else "")
@@ -3927,31 +3942,33 @@ def _address_host(url: str) -> str:
 def _redact_address(url: str) -> str:
     """One address: the value of each signature parameter in its query replaced; the address itself when
     nothing is replaced."""
-    trailing = _ADDRESS_TRAILING.search(url)  # a sentence's period, a closing bracket or quote pair
-    suffix = trailing.group(0) if trailing else ""
-    trimmed = url[:-len(suffix)] if suffix else url
+    trimmed = url.rstrip(_TRAILING_CHARS)
+    suffix = url[len(trimmed):]
     before, hash_mark, fragment = trimmed.partition("#")
     base, question, query = before.partition("?")
     host = _address_host(base)
     if not question or not host:
         return url
+    escaped = bool(re.match(r"https?:\\/\\/", base, re.IGNORECASE))
     params = [piece.partition("=") for piece in query.split("&")]
     names = {name.lower() for name, _, _ in params}
     replaced = False
     out = []
     for name, equals, value in params:
+        end = _value_end(value, escaped)
+        head, rest = value[:end], value[end:]
         drop = False
-        if equals and not value.startswith("["):  # a key's label, already replaced
+        if equals and not head.startswith("["):  # a key's label, already replaced
             lowered = name.lower()
             if lowered in ("x-amz-signature", "x-goog-signature"):
                 drop = True
             elif lowered == "jwt":
-                drop = host.endswith("githubusercontent.com") and bool(_JWT.fullmatch(value))
+                drop = host.endswith("githubusercontent.com") and bool(_JWT.fullmatch(head))
             elif lowered in ("token", "signature", "sig"):
                 marked = ((lowered == "signature" and _GOOGLE_MARKS <= names)
                           or (lowered == "sig" and not _AZURE_MARKS.isdisjoint(names)))
-                drop = marked or _signature_like(value)
-        out.append(name + "=[redacted]" if drop else name + equals + value)
+                drop = marked or _signature_like(head)
+        out.append(name + "=[redacted]" + rest if drop else name + equals + value)
         replaced = replaced or drop
     return base + "?" + "&".join(out) + hash_mark + fragment + suffix if replaced else url
 
