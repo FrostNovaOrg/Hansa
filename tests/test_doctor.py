@@ -12,6 +12,7 @@ import textwrap
 import time
 import unittest
 from unittest.mock import patch
+import venv
 
 from hansa import cli, doctor
 from hansa.desk import Desk, desks_file, program
@@ -78,6 +79,12 @@ with open({str(self.calls)!r}, 'a') as out:
             print({version!r} + ' (Claude Code)')
         """, path)
 
+    def interpreter(self, name):
+        """A new virtual environment's Python and its site-packages: no ACP package until one is put there."""
+        root = self.tmp / name
+        venv.EnvBuilder(symlinks=True, with_pip=False).create(root)
+        return str(root / "bin" / "python3"), next(root.glob("lib/python*/site-packages"))
+
     def metadata(self, version):
         (self.package / "package.json").write_text(json.dumps(
             {"name": "@anthropic-ai/sandbox-runtime", "version": version}), encoding="utf-8")
@@ -109,16 +116,16 @@ with open({str(self.calls)!r}, 'a') as out:
             else:
                 sys.exit(2)
         """)
-        sdk = self.tmp / "acp.py"
+        python, site = self.interpreter("sdk-env")
+        sdk = site / "acp.py"
         sdk.write_text("# importable SDK fixture\n", encoding="utf-8")
-        os.environ["PYTHONPATH"] = str(self.tmp)
         for tool in ("node", "srt", "claude"):
             (self.bin / tool).unlink()
         desk = Desk(self.tmp / "desk")
         settings = {"coordinator": {"provider": "ag"}, "lanes": {}, "providers": {
             "ag": {"kind": "antigravity", "antigravity_path": str(agy)},
             "claude": {"kind": "subscription"}, "codex": {"kind": "codex"}}}
-        with patch.object(desk, "settings", return_value=settings):
+        with patch.object(desk, "settings", return_value=settings), patch.object(doctor.sys, "executable", python):
             rows = self.rows(desk=desk)
             self.assertEqual(rows["Antigravity (agy)"]["state"], "ok")
             self.assertIn("ACP", rows["Antigravity (agy)"]["found"])
@@ -140,6 +147,51 @@ with open({str(self.calls)!r}, 'a') as out:
             self.assertIn("agy acp --help", rows["Antigravity (agy)"]["found"])
             self.assertEqual(rows["Antigravity ACP SDK"]["state"], "fails")
             self.assertIn("--seed", rows["Antigravity ACP SDK"]["fix"])
+
+    def test_antigravity_checks_run_nothing_from_the_folder_doctor_runs_in(self):
+        marker = self.tmp / "planted-ran"
+        planted = f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n"
+        empty, _ = self.interpreter("empty-env")
+        installed, site = self.interpreter("sdk-env")
+        (site / "acp.py").write_text("# installed SDK fixture\n", encoding="utf-8")
+        neutral = self.tmp / "neutral"
+        neutral.mkdir()
+        # The machine running this test may or may not have the package: ask from a folder without one.
+        host_has_acp = subprocess.run([sys.executable, "-E", "-c", "import acp"], cwd=neutral, env=os.environ,
+                                      capture_output=True, timeout=60).returncode == 0
+        desk = Desk(self.tmp / "desk")
+        settings = {"coordinator": {"provider": "ag"}, "lanes": {},
+                    "providers": {"ag": {"kind": "antigravity", "antigravity_path": "agy-here"}}}
+        self.addCleanup(os.chdir, os.getcwd())
+        for layout in ("acp.py", "acp/__init__.py"):
+            folder = self.tmp / ("work-" + layout.replace("/", "-"))
+            (folder / layout).parent.mkdir(parents=True)
+            (folder / layout).write_text(planted, encoding="utf-8")
+            # A relative agy path names a program in this folder: it must not run either.
+            (folder / "agy-here").write_text(f"#!/bin/sh\ntouch {str(marker)!r}\n", encoding="utf-8")
+            (folder / "agy-here").chmod(0o755)
+            os.chdir(folder)
+            for python, expected in ((empty, "fails"), (installed, "ok"),
+                                     (sys.executable, "ok" if host_has_acp else "fails")):
+                for args in ((), ("--json",), ("--desk", str(desk.root), "--json")):
+                    with self.subTest(layout=layout, python=python, args=args), \
+                            patch.object(doctor.sys, "executable", python), \
+                            patch.object(Desk, "find", return_value=desk), \
+                            patch.object(desk, "settings", return_value=settings), \
+                            contextlib.redirect_stdout(io.StringIO()) as out, \
+                            self.assertRaises(SystemExit) as stop:
+                        # --desk is hansa's own option, before the command.
+                        cli.main([*args[:2], "doctor", "--antigravity", *args[2:]] if "--desk" in args
+                                 else ["doctor", "--antigravity", *args])
+                    code, output = stop.exception.code, out.getvalue()
+                    with self.subTest(layout=layout, python=python, args=args):
+                        self.assertFalse(marker.exists(), output)
+                        if "--json" in args:
+                            rows = {r["name"]: r for r in json.loads(output)["rows"]}
+                            self.assertEqual(rows["Antigravity ACP SDK"]["state"], expected)
+                            self.assertEqual(rows["Antigravity (agy)"]["state"], "fails")
+                            self.assertIn("not a full path", rows["Antigravity (agy)"]["found"])
+                        self.assertEqual(code, 1)
 
     def test_all_rows_and_commands_on_both_systems(self):
         for platform in ("darwin", "linux"):
