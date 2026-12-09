@@ -1412,8 +1412,8 @@ bound (or found its saved port held, below): the absolute path of
 its installation's `bin/hansa`, `--host`, `--every`, whether `--port` was given
 (and its value if so), and the variables
 that were set: `PATH`, `LANG`, every `LC_*` (including `LC_ALL`), `HANSA_CLAUDE`,
-`HANSA_TMUX`, `CLAUDE_CONFIG_DIR`, `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`
-and `TMUX_TMPDIR`. In tmux it also saves the server and session. A socket in
+`HANSA_TMUX`, `HANSA_PYTHON`, `HANSA_ANTIGRAVITY_UI`, `CLAUDE_CONFIG_DIR`, `TMPDIR`, `XDG_RUNTIME_DIR`,
+`XDG_STATE_HOME` and `TMUX_TMPDIR`. In tmux it also saves the server and session. A socket in
 tmux's own directory is saved by server name (`-L`), so tmux can recreate the
 directory after a reboot; a custom socket keeps its path (`-S`). A manual
 foreground `hansa serve --port N` works as before and updates this record.
@@ -1436,9 +1436,15 @@ finds in its own environment, the same way (`HANSA_CLAUDE`, `PATH`, then
 `~/.local/bin/claude`); the claude at `~/.local/bin/claude`, even when that
 environment names another; or the [Codex adapter](codex.md#desks-set-up-the-old-way)
 shipped inside the running hansa or inside an installation on the account's list
-(`contrib/codex/bin/claude-or-codex` there, by that path, not by its name); and
+(`contrib/codex/bin/claude-or-codex` there, by that path, not by its name);
 the program a session's recorded words name must be that claude, as
-`notify-launch` checks it. Otherwise `hansa up` starts nothing, the server
+`notify-launch` checks it; and a `HANSA_PYTHON` a record's saved variables name,
+the Python `bin/hansa` runs hansa with, must be the one `bin/hansa` picks in
+`hansa up`'s own environment (`HANSA_PYTHON`, else the installation's `.venv`,
+else `python3` on its `PATH`) or the one `hansa up` runs on: the same file, named
+in the same folder below the same folder, since a virtual environment's Python is
+a link to another's; `hansa up` then gives `bin/hansa` that accepted Python by its
+own full path, not the text the record saved. Otherwise `hansa up` starts nothing, the server
 included, and says in one sentence which record names what, for example
 `hansa up started nothing on DESK: in .../serve-start.json, the hansa it names
 (PATH) is not a hansa installation this account runs (this one, PATH, or one on
@@ -1455,7 +1461,13 @@ names (PATH) is neither the claude this shell finds (...), nor the one at
 ~/.local/bin/claude, nor hansa's own Codex adapter: if it is the claude meant,
 set PATH or HANSA_CLAUDE in the shell that runs hansa up so that it finds that
 claude`. In a crontab, set `PATH` (or `HANSA_CLAUDE`) on the line itself or
-above it.
+above it. In the same way, a record whose `HANSA_PYTHON` names another Python,
+or one that is gone, starts nothing and says `its HANSA_PYTHON names PATH, which
+is not the Python this shell runs hansa with (...)`: set `HANSA_PYTHON` to it in
+the shell that runs `hansa up`, or start the server (`hansa serve`) or the
+coordinator (`hansa coordinator`) once by hand, which saves the Python of the
+shell it starts in. `HANSA_ANTIGRAVITY_BIN` is not saved: an Antigravity
+coordinator runs the `antigravity_path` of its provider.
 
 Without `--port`, `hansa serve` tries the port in `.hansa/web-port`, where the
 page was last served. If something else holds that port, the server starts

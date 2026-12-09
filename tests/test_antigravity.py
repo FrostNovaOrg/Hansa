@@ -51,18 +51,21 @@ class AntigravitySettingsTest(DeskCase):
     def test_dependency_free_suite_loads_without_acp_and_counts_vendored_memory_once(self):
         check = """
 import importlib.util
-import sys
 import unittest
-from tests import test_hansa
+from tests import run_parallel
 from tests.test_project_memory import VendoredMemoryTest
 
 assert importlib.util.find_spec('acp') is None
 acp_suites = {'tests.test_acp_host', 'tests.test_helper_broker', 'tests.test_antigravity_e2e',
               'tests.test_coord_antigravity_acp'}
-assert not acp_suites & sys.modules.keys()
+cases = run_parallel.load_tests(list(run_parallel.SUITES))
+skips = [case for case in cases if case.id() in acp_suites or type(case).__module__ in acp_suites]
+assert sorted(case.id() for case in skips) == sorted(acp_suites)
+result = unittest.TestResult()
+unittest.TestSuite(skips).run(result)
+assert len(result.skipped) == len(skips) and all("ACP SDK is not installed" in why for _, why in result.skipped)
 loader = unittest.TestLoader()
-memory = [test.id() for suite in loader.loadTestsFromModule(test_hansa) for test in suite
-          if type(test) is VendoredMemoryTest]
+memory = [test.id() for test in cases if type(test) is VendoredMemoryTest]
 assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCase(VendoredMemoryTest)), memory
 """
         result = subprocess.run([sys.executable, "-E", "-S", "-c", check], cwd=Path(__file__).resolve().parents[1],

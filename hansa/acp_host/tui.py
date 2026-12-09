@@ -28,6 +28,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable
@@ -40,6 +41,41 @@ from . import pi_tui_available, textual_available
 from .runtime import AntigravityCoordinatorHost, capture_clipboard_image_async
 
 KEEPALIVE_ARGUMENT_HINT = "[on|off|status|30m|1h|2h|now]"
+
+
+# Terminal escape sequences, removed whole (as pi-tui's cleanHostText does): CSI (ESC [ or its 8-bit form), the string
+# commands OSC, DCS, SOS, PM and APC up to their terminator (BEL or ST), and every other ESC sequence. An unterminated
+# string command loses only its introducer; the controls left are removed one by one.
+_TERMINAL_ESCAPE_SEQUENCE_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|\x1b[ -/]*[0-~]"
+)
+# a subdivision flag (black flag, tag letters, cancel tag): its tag characters are format characters, kept here
+_SUBDIVISION_FLAG_RE = re.compile("(\U0001F3F4[\U000E0030-\U000E0039\U000E0061-\U000E007A]{1,7}\U000E007F)")
+# what a terminal would not draw as text: controls, format characters (text-direction marks, embeddings, overrides and
+# isolates; zero-width spaces; the byte-order mark ...), lone surrogates, line and paragraph separators
+_TERMINAL_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _drop_hidden_chars(text: str) -> str:
+    return "".join(ch for ch in text
+                    if ch in "\n\t\u200d" or unicodedata.category(ch) not in _TERMINAL_HIDDEN_CATEGORIES)
+
+
+def clean_terminal_text(text: Any) -> str:
+    """Text from the host or the agent (inbox posts, worker reports, notices, tool titles, the coordinator's own
+    words) as plain text for the terminal: escape sequences and the characters a terminal would not draw as text
+    removed, line endings made newlines. Kept: newline and tab, U+200D (the joiner inside emoji sequences) and
+    subdivision flags. Nothing it holds can move the cursor, clear or restyle the screen, write the clipboard or
+    reverse how a line reads. The approval confirmation shows such characters as visible escapes already
+    (approval_detail_text), so cleaning leaves it as it is."""
+    s = "" if text is None else str(text)
+    if s.isprintable():
+        return s
+    s = _TERMINAL_ESCAPE_SEQUENCE_RE.sub("", s.replace("\r\n", "\n").replace("\r", "\n"))
+    parts = _SUBDIVISION_FLAG_RE.split(s)  # the flags at the odd indices
+    return "".join(part if i % 2 else _drop_hidden_chars(part) for i, part in enumerate(parts))
 
 
 def _active_challenges(host: Any) -> list[Any]:
@@ -55,9 +91,10 @@ NESTING_NOTE = "  note: nesting cut:"
 def approval_detail_text(ch: Any) -> str:
     """One challenge as the Principal reads it before a grant; `/approval <id>` and the pi-tui approve picker show this
     same text. Every argument, one per line, uncut (principal_args_view: known keys replaced). Control and
-    text-direction characters appear as visible \\uXXXX escapes, in every field. A note line says each other way the
-    text differs from what is granted: values replaced (and how many characters they hid), JSON text shown
-    re-serialised, nesting cut."""
+    text-direction characters appear as visible \\uXXXX escapes, in every field. The tool name and cwd are JSON
+    strings, and a backslash in the other header fields is doubled, so a literal backslash-u there never reads like
+    one of those escapes. A note line says each other way the text differs from what is granted: values replaced (and
+    how many characters they hid), JSON text shown re-serialised, nesting cut."""
     escaped = 0
 
     def field(value: Any, *, as_json: bool = False, prose: bool = False) -> str:
@@ -65,8 +102,10 @@ def approval_detail_text(ch: Any) -> str:
         raw = str(value if value is not None else "")
         if as_json:
             raw = json.dumps(raw, ensure_ascii=False)
-        elif prose:
-            raw = re.sub(r"[\t\n\r\v\f]+", " ", raw)  # the reviewer's reason reads as one line of prose
+        else:
+            if prose:
+                raw = re.sub(r"[\t\n\r\v\f]+", " ", raw)  # the reviewer's reason reads as one line of prose
+            raw = raw.replace("\\", "\\\\")
         text, n = escape_hidden_chars(raw)
         escaped += n
         return text
@@ -74,7 +113,8 @@ def approval_detail_text(ch: Any) -> str:
     args, report, n_args = principal_args_view(ch.args)
     escaped += n_args
     lines = [
-        f"[approval] {field(ch.tool_call_id)} · {field(ch.role)} · {field(ch.risk)} · {field(ch.tool_name)}",
+        f"[approval] {field(ch.tool_call_id)} · {field(ch.role)} · {field(ch.risk)} · "
+        f"{field(ch.tool_name, as_json=True)}",
         f"  cwd: {field(ch.cwd, as_json=True)}",
         f"  why: {field(redact_secrets_text(str(ch.reason or '')), prose=True)}",
         f"  args ({len(args)}):" if args else "  args: none",
@@ -232,6 +272,18 @@ def _show_status(host: AntigravityCoordinatorHost, emit_fn: Callable[[str], None
     emit_fn(f"  Active helpers ({len(helpers)}): {', '.join(helpers) or 'none'}")
 
 
+def _review_failures_line(aa: dict[str, Any]) -> str:
+    """Failed reviews by kind and the latest one's kind, stage and model (kinds and names only, never commands)."""
+    counts = aa.get("review_failures") or {}
+    text = ", ".join(f"{kind} {n}" for kind, n in sorted(counts.items())) or "none"
+    last = aa.get("last_review_failure") or {}
+    if last.get("kind"):
+        text += f" · last: {last['kind']} at {last.get('stage') or 'unknown stage'}"
+        if last.get("model"):
+            text += f" ({last['model']})"
+    return f"Review failures: {text}"
+
+
 def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
     snap = host.status_snapshot()
     aa = snap["auto_approve"]
@@ -245,6 +297,7 @@ def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
     emit_fn(f"  Fallback denials: {aa['fallback_denials']} · Lockdown denials: {aa['lockdown_denials']}")
     emit_fn(f"  Timeouts: {aa['deadline_timeouts']} · Internal errors: {aa['internal_errors']} · Budget: {aa['timeout_ms']} ms")
     emit_fn(f"  Last timeout stage: {aa['last_timeout_stage'] or 'none'}")
+    emit_fn(f"  {_review_failures_line(aa)}")
     if aa["cooldown_remaining_sec"]:
         emit_fn(f"  Cooldown: {aa['cooldown_remaining_sec']}s remaining")
     warm = ", ".join(f"{stage} {state}" for stage, state in aa["classifier_warm"].items())
@@ -756,8 +809,9 @@ async def run_plain_cli(
     tty_check = is_tty or (lambda: sys.stdin.isatty() and sys.stdout.isatty())
     run_login = login_runner or run_login_process
 
+    # everything from the host or the agent reaches the terminal through these two, cleaned (clean_terminal_text)
     def write_line(msg: str) -> None:
-        sys.stdout.write(msg + "\n")
+        sys.stdout.write(clean_terminal_text(msg) + "\n")
         sys.stdout.flush()
 
     shown = ShownChallenges()
@@ -769,7 +823,7 @@ async def run_plain_cli(
             shown.note(ev)
         elif etype == "text_chunk":
             if ev.get("role") == "coordinator":
-                sys.stdout.write(str(ev.get("text") or ""))
+                sys.stdout.write(clean_terminal_text(ev.get("text") or ""))
                 sys.stdout.flush()
         elif etype in ("turn_end", "session_handoff"):
             write_line("")
@@ -1037,12 +1091,15 @@ def run_textual_tui(
             yield Footer()
 
         def _log(self, text: str | Text) -> None:
-            self.query_one("#transcript", RichLog).write(text)
+            # every line shown comes through here: text is cleaned (clean_terminal_text), a styled Text is built
+            # from cleaned text where it is made
+            self.query_one("#transcript", RichLog).write(clean_terminal_text(text) if isinstance(text, str) else text)
 
         def _refresh_status(self) -> None:
             if self.host is None:
                 return
-            self.query_one("#status_bar", Static).update(_format_status_line(desk, self.host.status_snapshot()))
+            self.query_one("#status_bar", Static).update(
+                clean_terminal_text(_format_status_line(desk, self.host.status_snapshot())))
 
         async def on_mount(self) -> None:
             self.query_one("#prompt_input", Input).focus()
@@ -1075,7 +1132,7 @@ def run_textual_tui(
 
         async def _on_host_event(self, ev: dict[str, Any]) -> None:
             etype = ev.get("type")
-            if notice := _approval_notice(ev):
+            if notice := clean_terminal_text(_approval_notice(ev)):
                 badge_end = notice.index("]") + 1
                 color = "bold red" if etype in ("approval_lockdown", "auto_approve_decision") else "bold yellow"
                 self._log(Text.assemble((notice[:badge_end], color), notice[badge_end:]))

@@ -173,14 +173,48 @@ function oneLine(str, maxLen = 140) {
   return clean.slice(0, maxLen - 1) + "…";
 }
 
-// Tool output and queued text are shown as plain text: terminal control sequences (ESC, other C0/C1 controls, DEL)
-// are dropped so a tool's output can never move the cursor or restyle the screen; tabs become spaces.
-function sanitizeTerminalText(str) {
+// Terminal escape sequences, removed whole: CSI (ESC [ or its 8-bit form), the string commands OSC, DCS, SOS, PM and
+// APC up to their terminator (BEL or ST), and every other ESC sequence. An unterminated string command loses only its
+// introducer; the controls left are removed one by one (cleanHostText).
+// eslint-disable-next-line no-control-regex
+const TERMINAL_ESCAPE_SEQUENCE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[ -/]*[0-~]/g;
+// What a terminal would not draw as text: controls, format characters (text-direction marks, embeddings, overrides and
+// isolates; zero-width spaces; the byte-order mark ...), lone surrogates and line or paragraph separators. Kept: newline
+// and tab, U+200D (the joiner inside emoji sequences) and a subdivision flag's tag sequence (group 1).
+const TERMINAL_HIDDEN_CHAR = /(\u{1F3F4}[\u{E0030}-\u{E0039}\u{E0061}-\u{E007A}]{1,7}\u{E007F})|[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu;
+
+// Text from the host (inbox posts, worker reports, notices, tool names, the coordinator's own words) as plain text:
+// escape sequences and the characters above removed, line endings made newlines, so nothing it holds can move the
+// cursor, clear or restyle the screen, write the clipboard or reverse how a line reads.
+function cleanHostText(str) {
   return String(str ?? "")
     .replace(/\r\n?/g, "\n")
-    .replace(/\t/g, "    ")
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+    .replace(TERMINAL_ESCAPE_SEQUENCE, "")
+    .replace(TERMINAL_HIDDEN_CHAR, (ch, flag) => flag ?? (ch === "\n" || ch === "\t" || ch === "\u200d" ? ch : ""));
+}
+
+// Every string in a host message cleaned (cleanHostText), keys included; built with Object.fromEntries, so a
+// "__proto__" key stays an ordinary property.
+function cleanHostValue(value) {
+  if (typeof value === "string") return cleanHostText(value);
+  if (Array.isArray(value)) return value.map(cleanHostValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [cleanHostText(k), cleanHostValue(v)]));
+  }
+  return value;
+}
+
+// A message from the host with every string cleaned, once, before anything draws it. The one exception is the text
+// of the approval confirmation: it shows such characters as visible escapes (sanitizeApprovalText), never removes them.
+function cleanHostMessage(msg) {
+  const clean = cleanHostValue(msg);
+  if (clean.type === "approval_detail" && Object.hasOwn(msg, "text")) clean.text = msg.text;
+  return clean;
+}
+
+// Tool output and queued text are shown as plain text (cleanHostText); tabs become spaces.
+function sanitizeTerminalText(str) {
+  return cleanHostText(str).replace(/\t/g, "    ");
 }
 
 // The approval confirmation shows the host's text as it is, with what a terminal would not draw as text shown as a
@@ -1713,11 +1747,12 @@ function main() {
     const items = [];
     for (const c of challenges) {
       const id = String(c?.tool_call_id || "");
-      if (!id) continue;
+      // granted and dismissed by the challenge's own ID only: a tool call ID can come back after /clear
+      if (!id || typeof c.challenge !== "string" || !c.challenge) continue;
       const risk = oneLine(c.risk, 16) || "unknown";
       items.push({
         value: id,
-        challengeId: String(c.challenge || id),
+        challengeId: c.challenge,
         label: `[${risk}] ${id.slice(0, 10)} ${oneLine(c.tool_name, 32) || "tool"}`,
         // the host already redacted args (public_args_preview); shown on the selected challenge's detail rows
         details: {
@@ -1740,7 +1775,7 @@ function main() {
     list.onSelect = (item) => openApproveConfirm(item);
     list.onDismiss = (item) => {
       closeOverlay();
-      sendJson({ type: "slash", line: `/approval dismiss ${item.value}` });
+      sendJson({ type: "slash", line: `/approval dismiss ${item.challengeId}` });
     };
     list.onCancel = () => closeOverlay();
     const newest = challenges.at(-1) || {};
@@ -2197,7 +2232,9 @@ function main() {
   }
 
   // ── Incoming Host NDJSON event handler ───────────────────────────────────
-  function handleHostMessage(msg) {
+  function handleHostMessage(rawMsg) {
+    // cleaned here, once: no block below draws a string the host sent as it arrived
+    const msg = cleanHostMessage(rawMsg);
     const t = String(msg.type || "");
 
     if (t === "boot") {
@@ -2649,6 +2686,8 @@ export {
   UserMessageBlock,
   authErrorNotice,
   clampLines,
+  cleanHostMessage,
+  cleanHostText,
   diffColorFn,
   diffLineColor,
   steerArgument,

@@ -1,8 +1,8 @@
 """Prompt-cache keepalive manager for Hansa's Antigravity ACP coordinator.
 
-Adapted from MIT-licensed prompt-cache keepalive patterns (including `luongnv89/pi-extensions`
-`cache-warm` and `noppu-labs/opencode-cache-manager`) and tailored specifically for Antigravity
-(`agy acp`) + Hansa's long-running worker orchestration:
+The keepalive uses a design informed by `noppu-labs/opencode-cache-manager` and
+`luongnv89/pi-extensions` (both MIT-licensed), tailored for Antigravity (`agy acp`)
+and Hansa's long-running worker orchestration. See THIRD_PARTY_NOTICES.md.
 
 - Antigravity's implicit prompt cache expires after ~5 minutes of idle time and is partitioned by
   both session ID and `(model, thought_level)` (verified empirically on `agy 1.5.24`: forked

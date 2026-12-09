@@ -193,3 +193,5 @@ You do not need to read hansa's code to use it.
 To change hansa, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 [MIT](LICENSE). Copyright (c) 2026 FrostNovaOrg.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party sources and licenses.

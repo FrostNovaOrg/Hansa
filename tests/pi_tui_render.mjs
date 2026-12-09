@@ -717,8 +717,8 @@ await checkStatusFooter();
   failedPlain.update({ status: "failed", output_preview: "-bash: nope: command not found\n+ trace line" });
   assert(failedPlain.render(80).filter((l) => plain(l).includes("┆")).every((l) => l.includes(`${ESC}[31m`)));
   assert.equal(m.diffLineColor("index abc"), null);
-  // control sequences in tool output are dropped, tabs become spaces
-  assert.equal(m.sanitizeTerminalText(`a${ESC}[2Jb\tc\u0007\r\nd`), "a[2Jb    c\nd");
+  // control sequences in tool output are dropped whole, tabs become spaces
+  assert.equal(m.sanitizeTerminalText(`a${ESC}[2Jb\tc\u0007\r\nd`), "ab    c\nd");
   const noisy = new m.ToolCallBlock({ tool_call_id: "d5", name: "run_command", args: {} }, () => true);
   noisy.update({ status: "completed", output_preview: `ok${ESC}]0;title\u0007 done` });
   assert(!noisy.render(80).some((l) => l.includes(`${ESC}]`) || l.includes("\u0007")));
@@ -743,7 +743,7 @@ await checkStatusFooter();
   const one = new m.PendingQueueBlock({ queuedItems: [{ id: 1, preview: `line one\nline two${ESC}[31m` }] });
   const oneLines = one.render(80);
   assert.equal(oneLines.length, 3);
-  assert.match(plain(oneLines[1]), /1\. line one line two\[31m$/);
+  assert.match(plain(oneLines[1]), /1\. line one line two$/);
 }
 
 // ── g6 (1): messages enter the transcript on their own principal turn_start, in execution order ──
@@ -1313,7 +1313,7 @@ function checkApprovePicker(overlay, previewWord, cwd, reason = "") {
   a.screen.overlay.list.setSelectedIndex(1);
   a.press("d");
   assert.equal(a.screen.overlay, null);
-  assert.deepEqual(a.sent.slice(before), [{ type: "slash", line: "/approval dismiss call-python-03" }]);
+  assert.deepEqual(a.sent.slice(before), [{ type: "slash", line: "/approval dismiss c3" }]);
   // with an id it goes straight to the host; "last" goes as the ID of the challenge shown as the newest
   a.editor.onSubmit("/approve call-older-0001");
   assert.deepEqual(a.sent.at(-1), { type: "slash", line: "/approve call-older-0001" });
@@ -1325,6 +1325,13 @@ function checkApprovePicker(overlay, previewWord, cwd, reason = "") {
     ["last", "call-older-0001", "call-python-03", "call-newer-0002"]);
   assert.deepEqual(Array.from(approve.getArgumentCompletions("l"), (i) => i.value), ["last"]);
   assert.deepEqual(Array.from(approve.getArgumentCompletions("call-n"), (i) => i.value), ["call-newer-0002"]);
+  // the picker grants and dismisses by the challenge's own ID: one listed without it is not offered
+  a.reply("status", { snapshot: { session_id: "s1", busy: false, challenges: [{ tool_call_id: "call-bare", risk: "high" }] } });
+  const sentBare = a.sent.length;
+  a.editor.onSubmit("/approve");
+  assert.equal(a.screen.overlay, null);
+  assert.match(a.transcript.children.at(-1).text, /当前没有待处理的拒绝挑战/);
+  assert.equal(a.sent.length, sentBare);
 }
 
 // ── "/approve last" sends the ID of the challenge shown as the newest when Enter is pressed, never the word ──
@@ -1778,7 +1785,7 @@ async function checkToolDetails(realComponents) {
   assert.match(notice.text, /^newest\n/);
   const [argsText, outputText] = notice.text.split("参数：\n")[1].split("\n输出：\n");
   assert.deepEqual(JSON.parse(argsText), args);
-  assert.equal(outputText, [...output.slice(0, -1), "tail    [31mplain"].join("\n"));
+  assert.equal(outputText, [...output.slice(0, -1), "tail    plain"].join("\n"));
   assert.match(mode(120), /工具详情:最近\/失败/);
   for (let width = 20; width <= 120; width++) {
     const lines = notice.render(width);
@@ -1907,6 +1914,84 @@ await checkQueuePicker(false);
 await checkToolDetails(false);
 await checkMidturnSteering(false);
 
+// ── every string from the host is cleaned where it arrives: no block draws an escape sequence, a control character or
+// a text-direction mark; ordinary, Chinese and emoji text (U+200D included) is drawn as sent ──
+{
+  const app = await launch();
+  app.reply("init", { snapshot: { session_id: "s1", busy: false, challenges: [] } });
+  // escape sequences (cursor, screen, OSC title and clipboard, DCS, 8-bit CSI), controls and invisible format characters
+  const noise = `${ESC}[2J${ESC}[H${ESC}]0;title\u0007${ESC}]52;c;eA==${ESC}\\${ESC}P1$q${ESC}\\\u009b2K${ESC}7\u0008\u000b`;
+  const marks = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200b\u200c\u200e\u200f\u2028\u2029\ufeff";
+  const dirty = (word) => `${word}${noise}${marks}-end`;
+  const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200b\u200c\u200e\u200f\u2028\u2029\ufeff]/u;
+  const LEFTOVER = /\[2J|\[H|\]0;|\]52;|\$q|2K/;
+  const drawn = (block) => {
+    const text = typeof block.render === "function" ? block.render(80).join("\n") : String(block.text);
+    // pi-tui's own styling (SGR) is the only escape left once the drawing's own colours are taken off
+    return plain(text);
+  };
+  const checkClean = (label, block, word) => {
+    assert(block, `${label}: a block was drawn`);
+    const shown = drawn(block);
+    assert(!shown.includes(ESC), `${label}: no escape sequence reaches the drawing: ${JSON.stringify(shown)}`);
+    assert(!HIDDEN.test(shown), `${label}: no control or format character is drawn: ${JSON.stringify(shown)}`);
+    assert(!LEFTOVER.test(shown), `${label}: an escape sequence is removed whole: ${JSON.stringify(shown)}`);
+    assert(shown.includes(`${word}-end`), `${label}: the text itself is drawn: ${JSON.stringify(shown)}`);
+  };
+  const last = () => app.transcript.children.at(-1);
+
+  app.reply("inbox_received", { text: `[hansa] ${dirty("post")}` });
+  assert(last() instanceof app.mod.InboxMessageBlock);
+  checkClean("inbox post", last(), "post");
+  app.reply("inbox_received", { text: `[hansa] worker report from lane a\n${dirty("report")}` });
+  checkClean("worker report", last(), "report");
+  app.reply("system_log", { level: "warn", text: dirty("log") });
+  checkClean("system_log", last(), "log");
+  app.reply("command_result", { text: dirty("result") });
+  checkClean("command_result", last(), "result");
+  app.reply("approval_challenge", { tool_call_id: dirty("call"), challenge: "uuid-n", tool_name: dirty("tool"), risk: "high" });
+  checkClean("approval notice", last(), "tool");
+  app.reply("approval_lockdown", { role: "coordinator", session_id: "s1", reason: dirty("lockdown"), challenge_ids: [dirty("id")] });
+  checkClean("lockdown notice", last(), "lockdown");
+  app.reply("auto_approve_decision", { decision: "deny", tool_name: dirty("denied"), role: "coordinator", reason: "r" });
+  checkClean("auto-review notice", last(), "denied");
+  app.reply("tool_call", { tool_call_id: "tc-dirty", role: "coordinator", name: dirty("toolname"), args: {} });
+  assert(last() instanceof app.mod.ToolCallBlock);
+  checkClean("tool name", last(), "toolname");
+  assert.equal(last().name, "toolname-end");
+  app.reply("text_chunk", { role: "coordinator", text: dirty("words") });
+  app.reply("text_chunk", { role: "coordinator", text: ` and ${dirty("more")}` });
+  const markdown = last();
+  assert.equal(markdown.constructor.name, "Markdown");
+  checkClean("coordinator text", markdown, "more");
+  assert.equal(markdown.text, "words-end and more-end");
+  app.reply("session_resumed", { session_id: "s2", title: dirty("title"),
+    replayed_messages: [{ role: "user", text: `[hansa] ${dirty("replayed")}` }, { role: "assistant", text: dirty("answer") }] });
+  checkClean("replayed inbox post", app.transcript.children.find((b) => b instanceof app.mod.InboxMessageBlock), "replayed");
+  checkClean("replayed coordinator text", last(), "answer");
+  checkClean("resume banner", app.transcript.children[0], "title");
+
+  // ordinary text is drawn as sent: Chinese, Markdown, an emoji ZWJ sequence, a subdivision flag, tabs and newlines
+  const ordinary = "协调席：**完成** 👩\u200d💻 \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}\n- `a\tb`";
+  app.reply("inbox_received", { text: `[hansa] ${ordinary}` });
+  assert.equal(last().text, `[hansa] ${ordinary}`);
+  app.reply("text_chunk", { role: "coordinator", text: ordinary });
+  assert.equal(last().text, ordinary);
+  app.reply("system_log", { text: ordinary });
+  assert.equal(last().text, ordinary);
+  assert.equal(app.mod.cleanHostText(ordinary), ordinary);
+  // line endings become newlines; an unterminated OSC loses its introducer, its words stay as text
+  assert.equal(app.mod.cleanHostText(`a\r\nb\rc${ESC}]0;open`), "a\nb\nc0;open");
+  // the approval confirmation keeps its text: it shows such characters as \uXXXX escapes, never removes them
+  const detail = app.mod.cleanHostMessage({ type: "approval_detail", id: `c${ESC}[0m1`, text: "x\u202ey" });
+  assert.deepEqual([detail.id, detail.text], ["c1", "x\u202ey"]);
+  assert.equal(app.mod.sanitizeApprovalText(detail.text), "x\\u202ey");
+  // keys are cleaned too, and a "__proto__" key stays an ordinary property
+  const odd = app.mod.cleanHostMessage(JSON.parse('{"type":"x","__proto__":{"polluted":1},"k\\u202e":"v"}'));
+  assert.equal(odd.polluted, undefined);
+  assert.deepEqual(Object.keys(odd), ["type", "__proto__", "k"]);
+}
+
 // ── g6 with pi-tui's own Editor, autocomplete and SelectList, driven by terminal byte sequences ──
 let realChecks = "skipped (no pi-tui dist path given)";
 if (real) {
@@ -1973,7 +2058,7 @@ if (real) {
   assert.equal(r.sent.length, beforeDismiss);
   r.press("d");
   assert.equal(r.screen.overlay, null);
-  assert.deepEqual(r.sent.slice(beforeDismiss), [{ type: "slash", line: "/approval dismiss toolu_01older" }]);
+  assert.deepEqual(r.sent.slice(beforeDismiss), [{ type: "slash", line: "/approval dismiss c1" }]);
 
   // a multi-line /steer typed with Ctrl+J newlines reaches the host as written
   type("/steer repair this");
