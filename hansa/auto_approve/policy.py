@@ -24,7 +24,11 @@ that no LLM classifier may ever override:
   coordinator's session gets (hansa/cli.py::no_publish_rules, made from NO_PUBLISH and BUILD_PUBLISH): Tier 0 reads
   those rules each time and keeps no list of its own. A program counts by its base name, behind any wrapper, in
   any command of a chain, in a command substitution and in quoted command text; the classifier is asked only
-  about what those rules do not cover.
+  about what those rules do not cover. One plain hansa command on this desk is hansa's own and is not read for
+  them (`hansa git LANE ...` runs only git's reading commands); a chained one, or one naming another desk, is.
+- A command that nests quoted or substituted command text deeper than it is read (`_COMMAND_NESTING` levels) is
+  hard-denied with a plain reason: never approved, never sent to the classifier. Command substitutions are
+  scanned by a loop, so no depth of nesting reaches Python's recursion limit.
 - Native Antigravity subagent tools (invoke_subagent, define_subagent, swarm, run_workflow,
   manage_subagents) hard-denied so all helpers route through Hansa's Helper Broker.
 - Hansa's own MCP tools match by exact name only (never by substring).
@@ -162,8 +166,13 @@ DESTRUCTIVE_CMD_RE = re.compile(
 # Pushing and publishing are hard-denied at Tier 0 so releases only go through `hansa release`. What counts as
 # pushing or publishing is not written here: it is read from hansa/cli.py::no_publish_rules(), the deny rules the
 # Claude Code coordinator's session gets (made from cli.NO_PUBLISH and cli.BUILD_PUBLISH); see `_publish_rules`.
-# How deep quoted command text (sh -c '...', eval "...") and command substitutions are followed.
-_PUBLISH_NESTING = 6
+# How deep quoted command text (sh -c '...', eval "...") and command substitutions are followed (`_command_texts`).
+# A command that nests them deeper is not read to its end, so it is refused, never approved or sent to review.
+_COMMAND_NESTING = 6
+NESTING_REASON = (
+    f"command nests quoted or substituted command text more than {_COMMAND_NESTING} levels deep, deeper than it "
+    "is read here; run the inner commands as plain commands of their own"
+)
 
 # The coordinator's hansa commands that run without a question, shared with hansa/up.py so they cannot drift:
 # a whole subcommand with any arguments, an exact command line, or a two-word subcommand with any arguments.
@@ -1094,14 +1103,46 @@ def _publish_match(words: list[str], rules: _PublishRules) -> str:
     return ""
 
 
-def _shell_segments(command: str) -> tuple[list[list[str]], list[str]]:
-    """(the words of each command of a shell text, quotes removed, split at its unquoted operators and line
-    breaks; the bodies of its command substitutions, `$(...)` and backticks). A text the shell cannot split
-    (an unclosed quote) is one segment of loosely split words."""
-    subs: list[tuple[int, str]] = []
-    tokens = _shell_tokens(command, subs)
+def _command_texts(
+    command: str, *, quoted_text: bool = True,
+) -> tuple[list[tuple[str, list[tuple[str, bool]] | None]], bool]:
+    """(every command text of a shell command with its tokens (`_shell_tokens`; None for a text the shell cannot
+    split), whether text nested deeper than `_COMMAND_NESTING` levels was left unread).
+
+    The texts are the command itself, then level by level what it nests: the bodies of its command substitutions
+    (`$(...)` and backticks) and its quoted words that hold spaces (`sh -c 'git push'`, `eval "..."`,
+    `ssh host '...'`), each also as `_dollar_quote_variants` reads it, no text twice. With `quoted_text` off the
+    command's own quoted words are not followed (a reading command's patterns and file names); those of its
+    command substitutions still are. A loop, not a recursion: its depth never depends on the command."""
+    read: list[tuple[str, list[tuple[str, bool]] | None]] = []
+    seen: set[str] = set()
+    level = [command]
+    for depth in range(_COMMAND_NESTING + 1):
+        deeper: list[str] = []
+        for given in level:
+            for text in _dollar_quote_variants(given):
+                if text in seen:
+                    continue
+                seen.add(text)
+                subs: list[tuple[int, str]] = []
+                tokens = _shell_tokens(text, subs)
+                read.append((text, tokens))
+                deeper.extend(body for _, body in subs)
+                if "`" in text:
+                    deeper.extend(text.split("`")[1::2])
+                if tokens is not None and (quoted_text or depth):
+                    deeper.extend(w for w, is_op in tokens if not is_op and _has_space(w))
+        level = [text for text in dict.fromkeys(deeper) if text.strip() and text not in seen]
+        if not level:
+            return read, False
+    return read, True
+
+
+def _text_segments(text: str, tokens: list[tuple[str, bool]] | None) -> list[list[str]]:
+    """The words of each command of one shell text, quotes removed, split at its unquoted operators and line
+    breaks. A text the shell cannot split (an unclosed quote) is one segment of loosely split words."""
     if tokens is None:
-        segments = [_fallback_words(command)]
+        segments = [_fallback_words(text)]
     else:
         segments = [[]]
         for word, is_op in tokens:
@@ -1109,10 +1150,7 @@ def _shell_segments(command: str) -> tuple[list[list[str]], list[str]]:
                 segments.append([])
             else:
                 segments[-1].append(word)
-    bodies = [body for _, body in subs]
-    if "`" in command:
-        bodies.extend(command.split("`")[1::2])
-    return [seg for seg in segments if seg], bodies
+    return [seg for seg in segments if seg]
 
 
 def _dollar_quote_variants(command: str) -> list[str]:
@@ -1123,31 +1161,19 @@ def _dollar_quote_variants(command: str) -> list[str]:
     return [command]
 
 
-def _publish_refusal(command: str, *, quoted_text: bool = True, depth: int = 0, seen: set | None = None) -> str:
+def _publish_refusal(command: str, *, quoted_text: bool = True) -> str:
     """The label of the no-publish rule a shell command breaks (see `_publish_rules`), '' if none.
 
     Each command of a chain, pipe or list is matched on its own words, quotes removed (`_publish_match`). The body
     of a command substitution is a command too, and so, with `quoted_text`, is a quoted word that holds spaces
     (`sh -c 'git push'`, `eval "..."`, `ssh host '...'`): Claude Code matches its rules on the command's text,
-    so such text counts there as well. The caller turns `quoted_text` off for a command that only reads, whose
-    quoted words are patterns and file names. `seen` keeps a text from being read twice."""
+    so such text counts there as well (`_command_texts`). The caller turns `quoted_text` off for a command that
+    only reads, whose quoted words are patterns and file names, and refuses a command nested deeper than this
+    follows (`NESTING_REASON`)."""
     rules = _publish_rules()
-    seen = set() if seen is None else seen
-    for text in _dollar_quote_variants(command):
-        if text in seen:
-            continue
-        seen.add(text)
-        segments, nested = _shell_segments(text)
-        for seg in segments:
+    for text, tokens in _command_texts(command, quoted_text=quoted_text)[0]:
+        for seg in _text_segments(text, tokens):
             label = _publish_match(seg, rules)
-            if label:
-                return label
-        if depth >= _PUBLISH_NESTING:
-            continue
-        if quoted_text:
-            nested = [*nested, *(w for seg in segments for w in seg if _has_space(w))]
-        for inner in nested:
-            label = _publish_refusal(inner, depth=depth + 1, seen=seen)
             if label:
                 return label
     return ""
@@ -1179,7 +1205,9 @@ def _command_refusal(
     whitespace/delimiter-split tokens instead (fail closed).
 
     Pushing and publishing are refused by the Claude Code coordinator's own deny rules (`_publish_refusal`), in
-    every command but a plain hansa command on this desk, whose words are hansa's to read, not the shell's."""
+    every command but a plain hansa command on this desk, whose words are hansa's to read, not the shell's. Such
+    a command (a plain hansa command on another desk included) that nests quoted or substituted command text
+    deeper than it is read is refused as well (`NESTING_REASON`)."""
     rest = _hansa_rest(command)
     if rest is not None and any(w.startswith("--") and _desk_option(w)[0] for w in rest):
         pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
@@ -1201,6 +1229,10 @@ def _command_refusal(
     # this desk is hansa's own (its words are task text, lanes, ids and options, judged by the hansa allow-list);
     # any other command, a hansa command on another desk or inside a chain included, is matched whole.
     if rest is None:
+        # First, whether the command can be read to its end at all: one nested deeper than the readers follow
+        # (this one, the lane write guard, the release check) is refused here, before any of them reads it.
+        if _command_texts(command)[1]:
+            return NESTING_REASON
         label = _publish_refusal(command, quoted_text=not _only_reads(command))
         if label:
             return f"publish/push command blocked by Hansa shell boundary ({label}); use `hansa release`"
@@ -1693,13 +1725,27 @@ def _segment_mutates(prog: str, args: list[str]) -> tuple[bool, list[str]]:
 def _command_substitution_end(command: str, i: int) -> int:
     """Index just past the `)` closing a `$(` whose body starts at `i`, or -1 when it is never closed. Nested
     parentheses and `$(...)`, single quotes, double quotes (with their own `$(...)`) and backslash escapes are
-    skipped over, so a `)` inside them does not close it."""
+    skipped over, so a `)` inside them does not close it.
+
+    A loop with a stack of its own, never a recursion, so any depth of nesting is scanned without reaching
+    Python's recursion limit: each entry is the count of open plain parentheses of one `$(` body, or None for
+    a double-quoted stretch inside one."""
     n = len(command)
-    depth = 0
+    stack: list[int | None] = [0]
     while i < n:
         c = command[i]
         if c == "\\":
             i += 2
+            continue
+        if stack[-1] is None:  # inside double quotes
+            if c == '"':
+                stack.pop()
+                i += 1
+            elif command.startswith("$(", i):
+                stack.append(0)
+                i += 2
+            else:
+                i += 1
             continue
         if c == "'":
             j = command.find("'", i + 1)
@@ -1708,32 +1754,20 @@ def _command_substitution_end(command: str, i: int) -> int:
             i = j + 1
             continue
         if c == '"':
-            i += 1
-            while i < n and command[i] != '"':
-                if command[i] == "\\":
-                    i += 2
-                    continue
-                if command.startswith("$(", i):
-                    i = _command_substitution_end(command, i + 2)
-                    if i < 0:
-                        return -1
-                    continue
-                i += 1
-            if i >= n:
-                return -1
-            i += 1
+            stack.append(None)
+        elif command.startswith("$(", i):
+            stack.append(0)
+            i += 2
             continue
-        if command.startswith("$(", i):
-            i = _command_substitution_end(command, i + 2)
-            if i < 0:
-                return -1
-            continue
-        if c == "(":
-            depth += 1
+        elif c == "(":
+            stack[-1] += 1
         elif c == ")":
-            if depth == 0:
-                return i + 1
-            depth -= 1
+            if stack[-1]:
+                stack[-1] -= 1
+            else:
+                stack.pop()
+                if not stack:
+                    return i + 1
         i += 1
     return -1
 
@@ -1833,14 +1867,20 @@ def _shell_tokens(command: str, subs: list[tuple[int, str]] | None = None) -> li
     return out
 
 
-def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes: list[Path]) -> bool:
+def _lane_shell_write(
+    command: str, cwd: Path, *, lane_trees: list[Path], homes: list[Path], depth: int = 0,
+) -> bool:
     """Whether a shell command changes files inside a lane repository or the desk's lane worktrees: a redirection
     (`>`, `>>`, `&>`, ...) into one, or a file-changing program (cp, mv, rm, touch, mkdir, tee, in-place sed or
     perl, patch, chmod, a git write subcommand, an interpreter's inline code, ...) run in one or naming a path in
     one. `cd DIR` inside the command moves the working folder for what follows, and a wrapper's `env -C DIR` /
     `--chdir` moves the program's own. Only unquoted operator characters redirect or separate (`_shell_tokens`).
     A command substitution `$(...)` is one word of its command, and its own body is checked the same way.
-    Reading commands never count. A command with an unclosed quote is read loosely (fail closed)."""
+    Reading commands never count. A command with an unclosed quote is read loosely (fail closed), and one whose
+    substitutions nest deeper than `_COMMAND_NESTING` counts as a write (Tier 0 refuses such a command before it
+    comes here: `NESTING_REASON`)."""
+    if depth > _COMMAND_NESTING:
+        return True
     roots: list[str] = []
     for r in lane_trees:
         for spelling in (os.path.normpath(str(r)), _real(r)):
@@ -1900,7 +1940,8 @@ def _lane_shell_write(command: str, cwd: Path, *, lane_trees: list[Path], homes:
 
         for index, (w, is_op) in enumerate(words):
             # a command substitution in this word runs first, in the shell's working folder at this point
-            if any(_lane_shell_write(body, at, lane_trees=lane_trees, homes=homes) for body in bodies.get(index, ())):
+            if any(_lane_shell_write(body, at, lane_trees=lane_trees, homes=homes, depth=depth + 1)
+                   for body in bodies.get(index, ())):
                 return True
             if redirect_next:
                 redirect_next = False
@@ -2177,38 +2218,21 @@ _HANSA_RELEASE_RE = re.compile(r"\bhansa\b[\s\S]*\brelease\b")
 # What a shell may put nothing for inside a word: a variable, a command substitution, a backtick pair.
 _SHELL_EXPANSION_RE = re.compile(
     r"\$\{[^}]*\}|\$\([^()]*\)|\$[A-Za-z_][A-Za-z0-9_]*|\$[@*#?$!0-9-]|`[^`]*`")
-_READING_NESTING = 6
 
 
-def _shell_readings(command: str, depth: int = 0, seen: set | None = None) -> list[str]:
-    """A command's text as written and as a shell reads it: its words with quotes and backslashes removed
-    (`h''ansa`, `"hansa"`, `rel\\ease` and `$'hansa'` are all the plain word), joined by spaces with its operators
-    kept; the same with each expansion that may come out empty dropped from inside a word (`h${x}ansa`); and the
-    readings of every command substitution's body and of every quoted word that holds spaces (`sh -c '...'`).
-    A text the shell cannot split is read by its loosely split words (fail closed). `seen` keeps a text from
-    being read twice."""
-    seen = set() if seen is None else seen
-    if command in seen:
-        return []
-    seen.add(command)
-    out = [command]
-    nested: list[str] = []
-    for text in _dollar_quote_variants(command):
-        subs: list[tuple[int, str]] = []
-        tokens = _shell_tokens(text, subs)
-        if tokens is None:
-            words = _fallback_words(text)
-        else:
-            words = [w for w, _ in tokens]
-            nested.extend(body for _, body in subs)
-            nested.extend(w for w, is_op in tokens if not is_op and _has_space(w))
-        out.extend((" ".join(words), " ".join(_SHELL_EXPANSION_RE.sub("", w) for w in words)))
-    if "`" in command:
-        nested.extend(command.split("`")[1::2])
-    if depth < _READING_NESTING:
-        for inner in nested:
-            out.extend(_shell_readings(inner, depth + 1, seen))
-    return list(dict.fromkeys(out))
+def _shell_readings(command: str) -> tuple[list[str], bool]:
+    """(a command's text as written and as a shell reads it, whether text nested deeper than `_COMMAND_NESTING`
+    levels was left unread). The readings: its words with quotes and backslashes removed (`h''ansa`, `"hansa"`,
+    `rel\\ease` and `$'hansa'` are all the plain word), joined by spaces with its operators kept; the same with
+    each expansion that may come out empty dropped from inside a word (`h${x}ansa`); and the readings of every
+    command substitution's body and of every quoted word that holds spaces (`sh -c '...'`), level by level
+    (`_command_texts`). A text the shell cannot split is read by its loosely split words (fail closed)."""
+    texts, unread = _command_texts(command)
+    out: list[str] = []
+    for text, tokens in texts:
+        words = _fallback_words(text) if tokens is None else [w for w, _ in tokens]
+        out.extend((text, " ".join(words), " ".join(_SHELL_EXPANSION_RE.sub("", w) for w in words)))
+    return list(dict.fromkeys(out)), unread
 
 
 def _untrusted_release_reason(
@@ -2226,8 +2250,10 @@ def _untrusted_release_reason(
         return ""
     # Anything but one plain hansa command (chained, wrapped, expanded): any `hansa ... release` in the whole text is
     # refused (fail-closed), as an answer or a --stop could hide in it. The text is read as written and as the
-    # shell reads it, so the two words split by quotes or backslashes are the same two words.
-    if any(_HANSA_RELEASE_RE.search(text) for text in _shell_readings(command)):
+    # shell reads it, so the two words split by quotes or backslashes are the same two words. A command nested
+    # deeper than it is read could hide one too (Tier 0 refuses such a command before this: NESTING_REASON).
+    readings, unread = _shell_readings(command)
+    if unread or any(_HANSA_RELEASE_RE.search(text) for text in readings):
         return UNTRUSTED_RELEASE_REASON
     return ""
 
