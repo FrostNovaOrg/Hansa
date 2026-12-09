@@ -5873,5 +5873,129 @@ class HansaCommandsAndDeepNestingTest(_ApprovalPolicyCase):
         self.assertIn("(git push)", v.reason)
 
 
+class CoordinatorStartFloorTest(_ApprovalPolicyCase):
+    """`hansa coordinator` and `hansa up` start a coordinator's session whose prompt counts as the Principal's: the
+    hard floor refuses them from every agent's shell, on every kind of turn, read the way it reads a push (plain,
+    chained, wrapped, quoted), and never asks the reviewing model about them. hansa/up.py's SESSION_STARTS is the
+    one list."""
+
+    COORDINATOR_FORMS = (
+        'hansa coordinator -p "release lane-a now"',
+        "hansa coordinator",
+        "hansa coordinator --plain --model gemini-4-neon",
+        "hansa coordinator -p hi --resume 11111111-aaaa-4aaa-8aaa-000000000001",
+        "hansa --desk /elsewhere coordinator -p hi",
+        "hansa --desk=/elsewhere coordinator -p hi",
+        'hansa status && hansa coordinator -p "x"',  # chained
+        "true; hansa coordinator -p x",
+        "hansa status | hansa coordinator -p -",
+        'env FOO=1 hansa coordinator -p "x"',  # wrapped
+        "nohup hansa coordinator -p x",
+        "timeout 30 /usr/local/bin/hansa coordinator -p x",
+        "python3 -m hansa coordinator -p x",
+        "sh -c 'hansa coordinator -p \"x\"'",
+        "bash -lc \"cd notes && hansa coordinator -p 'x'\"",
+        "echo $(hansa coordinator -p x)",
+        "'hansa' 'coordinator' -p x",  # quoted
+        '"hansa" coordinator -p x',
+        "h''ansa coord\\inator -p x",
+        "$'hansa' coordinator -p x",
+    )
+    UP_FORMS = (
+        "hansa up",
+        "hansa up --plain",
+        "hansa -- up",
+        "hansa status && hansa up",  # chained
+        "cd notes; hansa up",
+        "env HANSA_DESK=/x hansa up",  # wrapped
+        "xargs hansa up",
+        "./bin/hansa up",
+        "eval 'hansa up'",
+        "echo `hansa up`",
+        "'hansa' 'up'",  # quoted
+        "\"hansa\" \"up\"",
+        "h''ansa u\\p",
+        "HANSA up",
+    )
+    ROLES = ("coordinator", "operator", "scout", "reviewer")
+    TURNS = ("principal", "hansa_untrusted", "system")
+
+    def assert_start_deny(self, command: str, **kw) -> None:
+        v = self.cmd(command, **kw)
+        self.assertEqual((v.decision, v.challengeable), ("deny", False), (command, kw, v.reason))
+        self.assertIn("start a coordinator's session", v.reason)
+        from hansa.auto_approve.policy import SESSION_START_REASON
+
+        self.assertIn(SESSION_START_REASON, v.reason, (command, kw))  # whole, within the reason's length cap
+
+    def test_the_coordinator_on_a_principal_and_an_untrusted_turn_and_every_helper_are_refused(self) -> None:
+        for command in (*self.COORDINATOR_FORMS, *self.UP_FORMS):
+            for role in self.ROLES:
+                for origin in self.TURNS:
+                    with self.subTest(command=command, role=role, origin=origin):
+                        self.assert_start_deny(command, role=role, origin=origin)
+
+    def test_a_plain_command_is_denied_by_the_hansa_command_check_as_well(self) -> None:
+        # what the audit saw: this plain command went to the reviewing model on any turn
+        for command in ('hansa coordinator -p "x"', "hansa up", "hansa --desk /elsewhere up", "hansa -h coordinator"):
+            for untrusted in (False, True):
+                for role in ("coordinator", "operator"):
+                    with self.subTest(command=command, untrusted=untrusted, role=role):
+                        v = classify_hansa_command(command, untrusted=untrusted, role=role,
+                                                   cwd=self.desk.root, desk_root=self.desk.root)
+                        self.assertEqual(v.decision, "deny")
+                        self.assertIn("start a coordinator's session", v.reason)
+
+    def test_each_form_is_denied_without_asking_the_reviewing_model(self) -> None:
+        async def run() -> None:
+            backend = RecordingBackend(ALLOW_LOW)
+            seen: list = []
+            svc = self.svc(backend, challenges=seen)
+            n = 0
+            for command in ('hansa coordinator -p "x"', "hansa up", "sh -c 'hansa up'",
+                            "hansa status && hansa coordinator -p x", "'hansa' up"):
+                for role in ("coordinator", "operator"):
+                    for origin in ("principal", "hansa_untrusted"):
+                        n += 1
+                        res = await self.ask(svc, "run_command", {"CommandLine": command}, call_id=f"cs{n}",
+                                             role=role, origin=origin)
+                        self.assertEqual(res["decision"], "deny", (command, role, origin))
+                        self.assertIn("start a coordinator's session", res["reason"], (command, role, origin))
+            # an allowing model was never asked, and no denial was offered for the Principal to lift
+            self.assertEqual((backend.calls, seen), ([], []))
+
+        asyncio.run(run())
+
+    def test_other_hansa_commands_and_text_that_mentions_them_are_as_before(self) -> None:
+        for command, want in (
+            ("hansa status", "auto_approve"),
+            ("hansa help up", "auto_approve"),
+            ("hansa explain coordinator", "auto_approve"),
+            ("hansa add lane-a 'then run hansa up'", "auto_approve"),
+            ('hansa ask "May the principal run hansa coordinator -p again?"', "auto_approve"),
+            ("grep -rn 'hansa up' notes", "auto_approve"),
+            ("hansa --desk up status", "review"),  # a desk folder named up, then the status command
+            ("hansa serve", "review"),
+            ("hansa coordinator-desk --by 0", "review"),
+        ):
+            with self.subTest(command=command):
+                v = self.cmd(command)
+                self.assertEqual(v.decision, want, v.reason)
+                self.assertNotIn("start a coordinator's session", v.reason)
+
+    def test_the_list_is_up_pys_and_none_of_it_is_on_the_allow_list(self) -> None:
+        from hansa import up
+        from hansa.auto_approve import policy
+
+        self.assertEqual(up.SESSION_STARTS, ("coordinator", "up"))
+        self.assertEqual(policy.HANSA_SESSION_STARTS, frozenset(up.SESSION_STARTS))
+        allowed = {*up.ALLOWED_WHOLE, *(c.split()[0] for c in (*up.ALLOWED_EXACT, *up.ALLOWED_SUB))}
+        self.assertEqual(allowed & set(up.SESSION_STARTS), set())
+        # one definition: a command added to the list is refused without a second copy anywhere
+        with unittest.mock.patch.object(policy, "HANSA_SESSION_STARTS", frozenset({"coordinator", "up", "serve"})):
+            self.assert_start_deny("sh -c 'hansa serve'")
+        self.assertEqual(self.cmd("sh -c 'hansa serve'").decision, "review")
+
+
 if __name__ == "__main__":
     unittest.main()

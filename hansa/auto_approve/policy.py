@@ -26,6 +26,10 @@ that no LLM classifier may ever override:
   any command of a chain, in a command substitution and in quoted command text; the classifier is asked only
   about what those rules do not cover. One plain hansa command on this desk is hansa's own and is not read for
   them (`hansa git LANE ...` runs only git's reading commands); a chained one, or one naming another desk, is.
+- `hansa coordinator` and `hansa up`, which start a coordinator's session whose prompt counts as the Principal's
+  (hansa/up.py::SESSION_STARTS, the one list), are hard-denied for every role on every kind of turn, with any
+  options, read as a push is read: behind any wrapper, in any command of a chain, in a command substitution and
+  in quoted command text. The classifier is never asked about them.
 - A command that nests quoted or substituted command text deeper than it is read (`_COMMAND_NESTING` levels) is
   hard-denied with a plain reason: never approved, never sent to the classifier. Command substitutions are
   scanned by a loop, so no depth of nesting reaches Python's recursion limit.
@@ -79,7 +83,7 @@ from typing import Any, Iterable
 
 from .. import helper_bash
 from ..desk import answer_name
-from ..up import ALLOWED_EXACT, ALLOWED_SUB, ALLOWED_WHOLE
+from ..up import ALLOWED_EXACT, ALLOWED_SUB, ALLOWED_WHOLE, SESSION_STARTS
 
 NATIVE_SUBAGENT_TOOLS = frozenset({
     "invoke_subagent",
@@ -179,6 +183,14 @@ NESTING_REASON = (
 HANSA_ALLOWED_WHOLE = frozenset(ALLOWED_WHOLE)
 HANSA_ALLOWED_EXACT = frozenset(tuple(c.split()) for c in ALLOWED_EXACT)
 HANSA_ALLOWED_SUB = frozenset(tuple(c.split()) for c in ALLOWED_SUB)
+# The hansa commands that start a coordinator's session (up.SESSION_STARTS, the one list): the hard floor refuses
+# them for every role on every kind of turn, as plain, chained, wrapped or quoted commands (`_session_start_refusal`).
+HANSA_SESSION_STARTS = frozenset(SESSION_STARTS)
+SESSION_START_REASON = (
+    " and ".join(f"`hansa {c}`" for c in SESSION_STARTS) + " start a coordinator's session whose prompt counts as the "
+    "Principal's, so no agent runs them, in any form or turn. Report what is needed (e.g. with `hansa ask`); the "
+    "Principal starts one from their own terminal."
+)
 
 # hansa commands whose free-text arguments (task text, notes, reasons, outcomes) are prose: words quoted there
 # (a protected file name, a publish word) describe work and are not run or read by the command itself.
@@ -1179,6 +1191,54 @@ def _publish_refusal(command: str, *, quoted_text: bool = True) -> str:
     return ""
 
 
+def _hansa_command_word(rest: list[str]) -> str:
+    """hansa's command among the words after `hansa`, as hansa/cli.py's argparse finds it: the first word that is
+    not an option, a --desk (or a start of it) without `=` taking the next word as its value; '' when none."""
+    i = 0
+    while i < len(rest) and rest[i].startswith("-"):
+        is_desk, val = _desk_option(rest[i]) if rest[i].startswith("--") else (False, None)
+        i += 2 if is_desk and val is None else 1
+    return rest[i] if i < len(rest) else ""
+
+
+def _starts_session(rest: list[str]) -> bool:
+    """Whether the words after `hansa` run a command that starts a coordinator's session (up.SESSION_STARTS)."""
+    return _hansa_command_word(rest).lower() in HANSA_SESSION_STARTS
+
+
+def _session_start_match(words: list[str]) -> bool:
+    """Whether the words of one command segment run `hansa coordinator` or `hansa up` (up.SESSION_STARTS).
+
+    As `_publish_match` reads a program: every word is tried as the program, by its base name in any letter case,
+    with the words after it as its arguments, so it holds behind any wrapper (env, nice, timeout, xargs, sudo,
+    python3 -m), an assignment or a shell keyword; and the words are tried a second time with each `=` read as a
+    word break (`--desk=DIR`)."""
+    variants = [words]
+    if any("=" in w for w in words):
+        variants.append([part for w in words for part in w.split("=") if part])
+    for variant in variants:
+        for i, word in enumerate(variant):
+            if os.path.basename(word).lower() == "hansa" and _starts_session(variant[i + 1:]):
+                return True
+    return False
+
+
+def _session_start_refusal(command: str) -> bool:
+    """Whether a shell command runs `hansa coordinator` or `hansa up`, read the way `_publish_refusal` reads a
+    push: each command of a chain, pipe or list, the body of a command substitution and quoted command text
+    (`sh -c 'hansa up'`), quotes and backslashes removed. One plain hansa command is judged by its own command
+    word only, so its task text (`hansa add lane 'then hansa up'`) is not a command; a plain reading command's
+    quoted words are patterns and file names, as for a push."""
+    rest = _hansa_rest(command)
+    if rest is not None:
+        return _starts_session(rest)
+    for text, tokens in _command_texts(command, quoted_text=not _only_reads(command))[0]:
+        for seg in _text_segments(text, tokens):
+            if _session_start_match(seg):
+                return True
+    return False
+
+
 def _only_reads(command: str) -> bool:
     """Whether a command is one plain reading command (grep, rg, cat, ...: hansa/helper_bash.py), with nothing
     chained, expanded or run by it."""
@@ -1207,7 +1267,8 @@ def _command_refusal(
     Pushing and publishing are refused by the Claude Code coordinator's own deny rules (`_publish_refusal`), in
     every command but a plain hansa command on this desk, whose words are hansa's to read, not the shell's. Such
     a command (a plain hansa command on another desk included) that nests quoted or substituted command text
-    deeper than it is read is refused as well (`NESTING_REASON`)."""
+    deeper than it is read is refused as well (`NESTING_REASON`). `hansa coordinator` and `hansa up` are refused
+    in every command, plain or not (`_session_start_refusal`)."""
     rest = _hansa_rest(command)
     if rest is not None and any(w.startswith("--") and _desk_option(w)[0] for w in rest):
         pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
@@ -1236,6 +1297,10 @@ def _command_refusal(
         label = _publish_refusal(command, quoted_text=not _only_reads(command))
         if label:
             return f"publish/push command blocked by Hansa shell boundary ({label}); use `hansa release`"
+    # Starting a coordinator's session (`hansa coordinator`, `hansa up`): for every command, a plain hansa command
+    # by its own command word, any other read as a push is.
+    if _session_start_refusal(command):
+        return SESSION_START_REASON
 
     reader = _reader_scope(command, cwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=no_read_roots)
     if reader is not None:
@@ -2169,6 +2234,8 @@ def classify_hansa_command(
 ) -> Tier0Verdict | None:
     """Tier-0 verdict for one plain `hansa ...` command line; None when it is not one.
 
+    `hansa coordinator` and `hansa up` (up.SESSION_STARTS), with any options, are denied on every turn for every
+    role, as the hard floor denies them (`_session_start_refusal`).
     Principal turns: exactly hansa/up.py's allow-list is auto-approved; any other form goes to review.
     Untrusted [hansa] turns, coordinator: the same list, as Claude Code's coordinator has it (asking for, listing and
     showing releases included), but answering a release (`hansa release yes|no ...`) or stopping one (`--stop`) is
@@ -2181,6 +2248,8 @@ def classify_hansa_command(
     rest = _hansa_rest(command)
     if rest is None:
         return None
+    if _starts_session(rest):  # the hard floor's (`_command_refusal`), on any desk, turn or role
+        return Tier0Verdict("deny", SESSION_START_REASON)
     helper = (role or "").strip().lower() != "coordinator"
 
     def unread_release(words: list[str]) -> Tier0Verdict | None:

@@ -1218,6 +1218,38 @@ class AntigravityResumeFixesTest(DeskCase):
         self.assertEqual(rec["words"], ["--model", "gemini-4-hydrogen"])
         self.assertNotIn("--continue", rec["words"])
 
+    def test_cli_refuses_a_one_off_prompt_inside_a_coordinators_session_before_preparing_the_desk(self) -> None:
+        import hansa
+        from hansa import cli
+        from hansa.acp_host import runtime
+
+        self._configure_ag()
+        calls: list = []
+
+        async def fake_one_off(desk, prompt, **kw):
+            calls.append(prompt)
+            return 0
+
+        def fake_desk(*a, **kw):
+            calls.append("coordinator_desk")
+            raise AssertionError("the desk was prepared")
+
+        for name in ("HANSA_AGY_SESSION", "HANSA_COORDINATOR_PID", "HANSA_HOOK_RPC_SOCKET"):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: "1"}), \
+                    mock.patch.object(runtime, "run_one_off", fake_one_off), \
+                    mock.patch.object(cli, "coordinator_desk", fake_desk):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main(["--desk", str(self.desk.root), "coordinator", "-p", "release lane-a"])
+                self.assertIn(name, str(ctx.exception.code))
+                self.assertIn("nothing was started", str(ctx.exception.code))
+        self.assertEqual(calls, [])
+        # from a plain shell the same words start the one-off prompt, as before
+        self.assertEqual(hansa.SESSION, {})
+        with mock.patch.object(runtime, "run_one_off", fake_one_off):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["--desk", str(self.desk.root), "coordinator", "-p", "release lane-a"])
+        self.assertEqual((ctx.exception.code, calls), (0, ["release lane-a"]))
+
     # ------------------------------------------------------------------ tui.py
 
     def test_resume_lists_every_session(self) -> None:
