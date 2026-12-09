@@ -5705,174 +5705,6 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
         asyncio.run(run())
 
 
-class HansaCommandsAndDeepNestingTest(_ApprovalPolicyCase):
-    """What the push and publish rules leave to hansa (one plain hansa command on this desk), what they still read
-    (a hansa command naming another desk, a chained one), and how a command nested deeper than it is read ends:
-    as a Tier 0 denial with a plain reason, for any depth."""
-
-    ROLES = ("coordinator", "operator", "scout", "reviewer")
-    TURNS = ("principal", "hansa_untrusted", "system")
-
-    @staticmethod
-    def in_shells(command: str, levels: int) -> str:
-        """`sh -c '...'` around a command, `levels` times: each level is one quoted word that holds the next."""
-        import shlex
-
-        for _ in range(levels):
-            command = "sh -c " + shlex.quote(command)
-        return command
-
-    @staticmethod
-    def in_substitutions(command: str, levels: int) -> str:
-        return "echo " + "$(echo " * (levels - 1) + "$(" + command + ")" * levels
-
-    @staticmethod
-    def in_quoted_substitutions(command: str, levels: int) -> str:
-        for _ in range(levels):
-            command = 'echo "$(' + command + ')"'
-        return command
-
-    def assert_nesting_deny(self, command: str, **kw) -> None:
-        from hansa.auto_approve.policy import NESTING_REASON
-
-        v = self.cmd(command, **kw)
-        self.assertEqual((v.decision, v.challengeable), ("deny", False), (command[:60], kw))
-        self.assertIn(NESTING_REASON, v.reason, (command[:60], kw))
-        self.assertIn("nests", v.reason)
-        self.assertNotIn("publish/push", v.reason)
-
-    def test_hansa_git_with_a_push_word_is_approved_and_refused_by_hansa_git_itself(self) -> None:
-        from hansa import cli
-
-        for command in ("hansa git lane-a push", "hansa git lane-a push origin main",
-                        "hansa git lane-a log --grep push", f"hansa --desk {self.desk.root} git lane-a push"):
-            for origin in ("principal", "hansa_untrusted"):
-                with self.subTest(command=command, origin=origin):
-                    v = self.cmd(command, origin=origin)
-                    self.assertEqual(v.decision, "auto_approve", v.reason)
-        # what makes that approval safe: hansa git runs only git's reading commands
-        self.assertIn("push", cli.git_refused(["push"]))
-        self.assertIn("only commands that read", cli.git_refused(["push", "origin", "main"]))
-        self.assertEqual(cli.git_refused(["log", "--grep", "push"]), "")
-
-    def test_a_hansa_command_naming_another_desk_is_still_read_for_push_and_publish_text(self) -> None:
-        other = self.tmp / "other-desk"
-        other.mkdir()
-        for command in (f"hansa --desk {other} add lane-a \"then git push\"",
-                        f"hansa --desk={other} add lane-a 'text that mentions git push'",
-                        f"hansa --desk {other} ask \"Whether to run npm publish now\"",
-                        f"hansa --desk {other} add lane-a \"run /usr/bin/git lfs push origin main\""):
-            for role in self.ROLES:
-                for origin in self.TURNS:
-                    with self.subTest(command=command, role=role, origin=origin):
-                        v = self.cmd(command, role=role, origin=origin)
-                        self.assertEqual((v.decision, v.challengeable), ("deny", False))
-                        self.assertIn("publish/push", v.reason)
-        # the same text in one plain command on this desk is hansa's own; without the text, another desk is reviewed
-        for command in ("hansa add lane-a \"then git push\"", f"hansa --desk {self.desk.root} add lane-a \"then git push\""):
-            with self.subTest(command=command):
-                self.assertEqual(self.cmd(command).decision, "auto_approve")
-        v = self.cmd(f"hansa --desk {other} add lane-a \"fix the docs\"")
-        self.assertEqual((v.decision, v.reason), ("review", DESK_MISMATCH_REASON))
-        # the exception is for the whole command: chained or wrapped, a hansa command on this desk is read too
-        for command in ("true; hansa add lane-a 'then git push'", "env hansa add lane-a \"then npm publish\"",
-                        "hansa add lane-a 'then git push' | cat"):
-            with self.subTest(command=command):
-                v = self.cmd(command)
-                self.assertEqual(v.decision, "deny")
-                self.assertIn("publish/push", v.reason)
-
-    def test_text_nested_deeper_than_it_is_read_is_denied_with_a_plain_reason(self) -> None:
-        from hansa.auto_approve.policy import _COMMAND_NESTING
-
-        builders = (self.in_shells, self.in_substitutions, self.in_quoted_substitutions)
-        for build in builders:
-            for inner in ("git push origin main", "npm publish", "echo hello"):
-                for levels in (_COMMAND_NESTING + 1, _COMMAND_NESTING + 3):
-                    command = build(inner, levels)
-                    for role in self.ROLES:
-                        for origin in self.TURNS:
-                            with self.subTest(build=build.__name__, inner=inner, levels=levels, role=role,
-                                              origin=origin):
-                                self.assert_nesting_deny(command, role=role, origin=origin)
-            # as deep as it is read: a push there is still named as a push, and a harmless command is not refused
-            for levels in (1, _COMMAND_NESTING):
-                with self.subTest(build=build.__name__, levels=levels):
-                    v = self.cmd(build("git push origin main", levels))
-                    self.assertEqual(v.decision, "deny")
-                    self.assertIn("(git push)", v.reason)
-                    v = self.cmd(build("echo hello", levels))
-                    self.assertEqual(v.decision, "review", v.reason)
-        # a hansa command naming another desk and one plain reading command are read no deeper than any other
-        other = self.tmp / "other-desk"
-        other.mkdir()
-        import shlex
-
-        deep = shlex.quote(self.in_shells("echo hello", _COMMAND_NESTING + 1))
-        for command in (f"hansa --desk {other} add lane-a {deep}", f"grep -rn {deep} notes"):
-            for origin in ("principal", "hansa_untrusted"):
-                with self.subTest(command=command[:40], origin=origin):
-                    self.assert_nesting_deny(command, origin=origin)
-        # one plain hansa command on this desk is hansa's own text, however it is quoted
-        self.assertEqual(self.cmd(f"hansa add lane-a {deep}").decision, "auto_approve")
-
-    def test_a_deeply_nested_command_is_denied_without_asking_the_model(self) -> None:
-        from hansa.auto_approve.policy import NESTING_REASON, _COMMAND_NESTING
-
-        async def run() -> None:
-            backend = RecordingBackend(ALLOW_LOW)
-            seen: list = []
-            svc = self.svc(backend, challenges=seen)
-            commands = [build(inner, _COMMAND_NESTING + 1)
-                        for build in (self.in_shells, self.in_substitutions, self.in_quoted_substitutions)
-                        for inner in ("git push origin main", "echo hello")]
-            commands.append(self.in_substitutions("echo hello", sys.getrecursionlimit() * 3))
-            n = 0
-            for command in commands:
-                for origin in ("principal", "hansa_untrusted"):
-                    n += 1
-                    res = await self.ask(svc, "run_command", {"CommandLine": command}, call_id=f"deep{n}",
-                                         origin=origin)
-                    self.assertEqual(res["decision"], "deny", command[:60])
-                    self.assertIn(NESTING_REASON, res["reason"], command[:60])
-            self.assertEqual((backend.calls, seen), ([], []))
-
-        asyncio.run(run())
-
-    def test_substitutions_nested_past_the_recursion_limit_are_denied_without_raising(self) -> None:
-        from hansa.auto_approve import policy
-
-        levels = sys.getrecursionlimit() * 3
-        balanced = (self.in_substitutions("echo hello", levels), self.in_quoted_substitutions("echo hello", levels),
-                    self.in_substitutions("git push origin main", levels),
-                    "true; hansa status " + self.in_substitutions("echo hello", levels))
-        for command in balanced:
-            for role in ("coordinator", "operator", "scout"):
-                for origin in ("principal", "hansa_untrusted"):
-                    with self.subTest(command=command[:30], role=role, origin=origin):
-                        self.assert_nesting_deny(command, role=role, origin=origin)  # raises nothing
-        # the readers themselves end without raising: nothing is left to an exception caught further out
-        command = balanced[0]
-        body = command[len("echo $("):]
-        self.assertEqual(policy._command_substitution_end(body, 0), len(body))
-        self.assertEqual(policy._command_substitution_end(body[:-1], 0), -1)
-        subs: list = []
-        tokens = policy._shell_tokens(command, subs)
-        self.assertEqual(([w for w, _ in tokens][0], len(tokens), len(subs)), ("echo", 2, 1))
-        self.assertTrue(policy._command_texts(command)[1])
-        self.assertEqual(policy._publish_refusal(command), "")
-        self.assertTrue(policy._lane_shell_write(command, self.desk.root, lane_trees=[self.repo_dir],
-                                                 homes=[Path.home()]))
-        self.assertEqual(policy._untrusted_release_reason(command), UNTRUSTED_RELEASE_REASON)
-        # never closed: the shell cannot split it, so every word of it is read at once, whatever its depth
-        opened = "echo " + "$(echo " * levels
-        v = self.cmd(opened + "hello")
-        self.assertEqual(v.decision, "review", v.reason)
-        v = self.cmd(opened + "git push origin main")
-        self.assertEqual(v.decision, "deny")
-        self.assertIn("(git push)", v.reason)
-
-
 def _told_value(prompt: str) -> str:
     return re.findall(r"[0-9a-f]{32}", prompt)[-1]  # the request's one-time value is told last
 
@@ -6200,6 +6032,174 @@ class ReviewFailureTest(_ApprovalPolicyCase):
                     asyncio.run(backend.evaluate("fast", "{}", nonce=REVIEW_NONCE))
                 self.assertEqual(tuple(getattr(caught.exception, name, None) for name in ("kind", "stage", "model")),
                                  (kind, "fast", "stand-in-fast"))
+
+
+class HansaCommandsAndDeepNestingTest(_ApprovalPolicyCase):
+    """What the push and publish rules leave to hansa (one plain hansa command on this desk), what they still read
+    (a hansa command naming another desk, a chained one), and how a command nested deeper than it is read ends:
+    as a Tier 0 denial with a plain reason, for any depth."""
+
+    ROLES = ("coordinator", "operator", "scout", "reviewer")
+    TURNS = ("principal", "hansa_untrusted", "system")
+
+    @staticmethod
+    def in_shells(command: str, levels: int) -> str:
+        """`sh -c '...'` around a command, `levels` times: each level is one quoted word that holds the next."""
+        import shlex
+
+        for _ in range(levels):
+            command = "sh -c " + shlex.quote(command)
+        return command
+
+    @staticmethod
+    def in_substitutions(command: str, levels: int) -> str:
+        return "echo " + "$(echo " * (levels - 1) + "$(" + command + ")" * levels
+
+    @staticmethod
+    def in_quoted_substitutions(command: str, levels: int) -> str:
+        for _ in range(levels):
+            command = 'echo "$(' + command + ')"'
+        return command
+
+    def assert_nesting_deny(self, command: str, **kw) -> None:
+        from hansa.auto_approve.policy import NESTING_REASON
+
+        v = self.cmd(command, **kw)
+        self.assertEqual((v.decision, v.challengeable), ("deny", False), (command[:60], kw))
+        self.assertIn(NESTING_REASON, v.reason, (command[:60], kw))
+        self.assertIn("nests", v.reason)
+        self.assertNotIn("publish/push", v.reason)
+
+    def test_hansa_git_with_a_push_word_is_approved_and_refused_by_hansa_git_itself(self) -> None:
+        from hansa import cli
+
+        for command in ("hansa git lane-a push", "hansa git lane-a push origin main",
+                        "hansa git lane-a log --grep push", f"hansa --desk {self.desk.root} git lane-a push"):
+            for origin in ("principal", "hansa_untrusted"):
+                with self.subTest(command=command, origin=origin):
+                    v = self.cmd(command, origin=origin)
+                    self.assertEqual(v.decision, "auto_approve", v.reason)
+        # what makes that approval safe: hansa git runs only git's reading commands
+        self.assertIn("push", cli.git_refused(["push"]))
+        self.assertIn("only commands that read", cli.git_refused(["push", "origin", "main"]))
+        self.assertEqual(cli.git_refused(["log", "--grep", "push"]), "")
+
+    def test_a_hansa_command_naming_another_desk_is_still_read_for_push_and_publish_text(self) -> None:
+        other = self.tmp / "other-desk"
+        other.mkdir()
+        for command in (f"hansa --desk {other} add lane-a \"then git push\"",
+                        f"hansa --desk={other} add lane-a 'text that mentions git push'",
+                        f"hansa --desk {other} ask \"Whether to run npm publish now\"",
+                        f"hansa --desk {other} add lane-a \"run /usr/bin/git lfs push origin main\""):
+            for role in self.ROLES:
+                for origin in self.TURNS:
+                    with self.subTest(command=command, role=role, origin=origin):
+                        v = self.cmd(command, role=role, origin=origin)
+                        self.assertEqual((v.decision, v.challengeable), ("deny", False))
+                        self.assertIn("publish/push", v.reason)
+        # the same text in one plain command on this desk is hansa's own; without the text, another desk is reviewed
+        for command in ("hansa add lane-a \"then git push\"", f"hansa --desk {self.desk.root} add lane-a \"then git push\""):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+        v = self.cmd(f"hansa --desk {other} add lane-a \"fix the docs\"")
+        self.assertEqual((v.decision, v.reason), ("review", DESK_MISMATCH_REASON))
+        # the exception is for the whole command: chained or wrapped, a hansa command on this desk is read too
+        for command in ("true; hansa add lane-a 'then git push'", "env hansa add lane-a \"then npm publish\"",
+                        "hansa add lane-a 'then git push' | cat"):
+            with self.subTest(command=command):
+                v = self.cmd(command)
+                self.assertEqual(v.decision, "deny")
+                self.assertIn("publish/push", v.reason)
+
+    def test_text_nested_deeper_than_it_is_read_is_denied_with_a_plain_reason(self) -> None:
+        from hansa.auto_approve.policy import _COMMAND_NESTING
+
+        builders = (self.in_shells, self.in_substitutions, self.in_quoted_substitutions)
+        for build in builders:
+            for inner in ("git push origin main", "npm publish", "echo hello"):
+                for levels in (_COMMAND_NESTING + 1, _COMMAND_NESTING + 3):
+                    command = build(inner, levels)
+                    for role in self.ROLES:
+                        for origin in self.TURNS:
+                            with self.subTest(build=build.__name__, inner=inner, levels=levels, role=role,
+                                              origin=origin):
+                                self.assert_nesting_deny(command, role=role, origin=origin)
+            # as deep as it is read: a push there is still named as a push, and a harmless command is not refused
+            for levels in (1, _COMMAND_NESTING):
+                with self.subTest(build=build.__name__, levels=levels):
+                    v = self.cmd(build("git push origin main", levels))
+                    self.assertEqual(v.decision, "deny")
+                    self.assertIn("(git push)", v.reason)
+                    v = self.cmd(build("echo hello", levels))
+                    self.assertEqual(v.decision, "review", v.reason)
+        # a hansa command naming another desk and one plain reading command are read no deeper than any other
+        other = self.tmp / "other-desk"
+        other.mkdir()
+        import shlex
+
+        deep = shlex.quote(self.in_shells("echo hello", _COMMAND_NESTING + 1))
+        for command in (f"hansa --desk {other} add lane-a {deep}", f"grep -rn {deep} notes"):
+            for origin in ("principal", "hansa_untrusted"):
+                with self.subTest(command=command[:40], origin=origin):
+                    self.assert_nesting_deny(command, origin=origin)
+        # one plain hansa command on this desk is hansa's own text, however it is quoted
+        self.assertEqual(self.cmd(f"hansa add lane-a {deep}").decision, "auto_approve")
+
+    def test_a_deeply_nested_command_is_denied_without_asking_the_model(self) -> None:
+        from hansa.auto_approve.policy import NESTING_REASON, _COMMAND_NESTING
+
+        async def run() -> None:
+            backend = RecordingBackend(ALLOW_LOW)
+            seen: list = []
+            svc = self.svc(backend, challenges=seen)
+            commands = [build(inner, _COMMAND_NESTING + 1)
+                        for build in (self.in_shells, self.in_substitutions, self.in_quoted_substitutions)
+                        for inner in ("git push origin main", "echo hello")]
+            commands.append(self.in_substitutions("echo hello", sys.getrecursionlimit() * 3))
+            n = 0
+            for command in commands:
+                for origin in ("principal", "hansa_untrusted"):
+                    n += 1
+                    res = await self.ask(svc, "run_command", {"CommandLine": command}, call_id=f"deep{n}",
+                                         origin=origin)
+                    self.assertEqual(res["decision"], "deny", command[:60])
+                    self.assertIn(NESTING_REASON, res["reason"], command[:60])
+            self.assertEqual((backend.calls, seen), ([], []))
+
+        asyncio.run(run())
+
+    def test_substitutions_nested_past_the_recursion_limit_are_denied_without_raising(self) -> None:
+        from hansa.auto_approve import policy
+
+        levels = sys.getrecursionlimit() * 3
+        balanced = (self.in_substitutions("echo hello", levels), self.in_quoted_substitutions("echo hello", levels),
+                    self.in_substitutions("git push origin main", levels),
+                    "true; hansa status " + self.in_substitutions("echo hello", levels))
+        for command in balanced:
+            for role in ("coordinator", "operator", "scout"):
+                for origin in ("principal", "hansa_untrusted"):
+                    with self.subTest(command=command[:30], role=role, origin=origin):
+                        self.assert_nesting_deny(command, role=role, origin=origin)  # raises nothing
+        # the readers themselves end without raising: nothing is left to an exception caught further out
+        command = balanced[0]
+        body = command[len("echo $("):]
+        self.assertEqual(policy._command_substitution_end(body, 0), len(body))
+        self.assertEqual(policy._command_substitution_end(body[:-1], 0), -1)
+        subs: list = []
+        tokens = policy._shell_tokens(command, subs)
+        self.assertEqual(([w for w, _ in tokens][0], len(tokens), len(subs)), ("echo", 2, 1))
+        self.assertTrue(policy._command_texts(command)[1])
+        self.assertEqual(policy._publish_refusal(command), "")
+        self.assertTrue(policy._lane_shell_write(command, self.desk.root, lane_trees=[self.repo_dir],
+                                                 homes=[Path.home()]))
+        self.assertEqual(policy._untrusted_release_reason(command), UNTRUSTED_RELEASE_REASON)
+        # never closed: the shell cannot split it, so every word of it is read at once, whatever its depth
+        opened = "echo " + "$(echo " * levels
+        v = self.cmd(opened + "hello")
+        self.assertEqual(v.decision, "review", v.reason)
+        v = self.cmd(opened + "git push origin main")
+        self.assertEqual(v.decision, "deny")
+        self.assertIn("(git push)", v.reason)
 
 
 if __name__ == "__main__":
