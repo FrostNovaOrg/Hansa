@@ -457,9 +457,14 @@ class CoordAntigravityTest(DeskCase):
         return dict(host.env)
 
     def _start_host(self):
+        """A host whose start runs no agy. Its socket paths are only named, never bound (the start is stopped before
+        that, _env_at_start), so the short socket folder is a fixed name: the host is built the same way whatever
+        the length of the temporary folder the desk and TMPDIR are in."""
+        from hansa import notify
         from hansa.acp_host.runtime import AntigravityCoordinatorHost
-        return AntigravityCoordinatorHost(self.desk, enable_notify_follower=False, enable_keepalive=False,
-                                          write_status_file=False, agy_command_override=["agy-stand-in", "acp"])
+        with mock.patch.object(notify, "private_socket_dir", lambda max_filename_bytes=20: "/short-socket-dir"):
+            return AntigravityCoordinatorHost(self.desk, enable_notify_follower=False, enable_keepalive=False,
+                                              write_status_file=False, agy_command_override=["agy-stand-in", "acp"])
 
     def test_no_key_of_the_callers_reaches_the_coordinator_a_helper_or_the_reviewing_model(self) -> None:
         """The agents' environment is built from names, not from the caller's whole environment: a key or token the
