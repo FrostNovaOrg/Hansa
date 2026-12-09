@@ -812,7 +812,8 @@ for line in sys.stdin:
                 self.assertEqual(h2.driver.session_id, first)
                 self.assertEqual(h2.replayed_history[0], {"role": "user", "text": "Plan the release"})
                 self.assertFalse(any(e.get("type") in ("text_chunk", "tool_call") for e in ev2))
-                self.assertEqual(h2.driver.transcript.principal_requests, ["Plan the release"])
+                # the replayed prompt is history: it is shown in the recap, never a principal request again
+                self.assertEqual(h2.driver.transcript.principal_requests, [])
                 listed = await h2.list_resumable_sessions()
                 self.assertEqual([s["session_id"] for s in listed], [first])
                 logs: list[str] = []

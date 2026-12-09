@@ -123,11 +123,16 @@ COMMAND_TOOLS = frozenset({"run_command", "run_checks"})
 MCP_HANSA_HELPER = "mcp_hansa_helper_hansa_helper"
 MCP_MEMORY_SEARCH = "mcp_hansa_memory_memory_search"
 MCP_MEMORY_SAVE = "mcp_hansa_memory_memory_save"
-# Turns whose prompt comes from the Principal or from Hansa itself (e.g. the pre-compact memory flush),
-# never from worker inbox posts.
-# only for the coordinator's own memory_save (a pre-compact memory flush runs as a "system" turn); everything else
-# treats every non-principal origin as untrusted
-TRUSTED_TURN_ORIGINS = frozenset({"principal", "system"})
+MEMORY_TOOLS = frozenset({MCP_MEMORY_SEARCH, MCP_MEMORY_SAVE})
+# Turn origins, as the Antigravity host labels its coordinator prompts. Only PRINCIPAL_ORIGIN is trusted in general;
+# every other origin is judged as untrusted (an automated [hansa] post, a recap, a keepalive, "system", ...).
+PRINCIPAL_ORIGIN = "principal"
+# The host's pre-compact / pre-clear project-memory flush: its prompt is the host's own, so the coordinator's
+# memory_save is trusted on it, and the project-memory tools are the only tools it may call.
+MEMORY_FLUSH_ORIGIN = "hansa_memory_flush"
+# The turns on which the coordinator's memory_save is trusted. "system" is not one of them: it is no longer trusted
+# for anything.
+MEMORY_SAVE_ORIGINS = frozenset({PRINCIPAL_ORIGIN, MEMORY_FLUSH_ORIGIN})
 
 # Home credential folders and files (relative to a home folder); every role is kept from them.
 HOME_CREDENTIAL_NAMES = (
@@ -2509,6 +2514,14 @@ def _matches_allowed_prefix(command: str, prefixes: list[str]) -> bool:
     return False
 
 
+def _memory_flush_verdict(tool_name: str, turn_origin: str) -> Tier0Verdict | None:
+    """A memory flush turn may call the project-memory tools and nothing else (a hard deny, never a challenge)."""
+    if (turn_origin or "").strip().lower() != MEMORY_FLUSH_ORIGIN or tool_name in MEMORY_TOOLS:
+        return None
+    return Tier0Verdict("deny", "A project-memory flush turn may only call the project-memory tools "
+                                "(memory_search, memory_save); do this in a principal turn.")
+
+
 def _mcp_verdict(tool_name: str, role: str, turn_origin: str) -> Tier0Verdict | None:
     """Hansa's own MCP tools, matched by exact name only."""
     if tool_name == MCP_HANSA_HELPER:
@@ -2522,7 +2535,7 @@ def _mcp_verdict(tool_name: str, role: str, turn_origin: str) -> Tier0Verdict | 
     if tool_name == MCP_MEMORY_SAVE:
         if role != "coordinator":
             return Tier0Verdict("deny", f"Helpers ({role}) have read-only project memory access.")
-        if (turn_origin or "").strip().lower() not in TRUSTED_TURN_ORIGINS:
+        if (turn_origin or "").strip().lower() not in MEMORY_SAVE_ORIGINS:
             return Tier0Verdict(
                 "deny",
                 "Project memory is not saved from an automated [hansa] turn; save it in a principal turn.",
@@ -2603,9 +2616,9 @@ def _evaluate_tier0(
     norm_role = (role or "coordinator").strip().lower()
     nr = no_read_roots or []
     homes = _homes(agy_home)
-    # every turn that is not the Principal's (an automated [hansa] notification, a system prompt such as a memory
-    # flush, a keepalive, ...) is untrusted alike; only memory_save keeps "system" trusted (_mcp_verdict)
-    is_untrusted = (turn_origin or "").strip().lower() != "principal"
+    # every turn that is not the Principal's (an automated [hansa] notification, a recap, a memory flush, a keepalive,
+    # "system", ...) is untrusted alike; only the memory flush keeps memory_save trusted (_mcp_verdict)
+    is_untrusted = (turn_origin or "").strip().lower() != PRINCIPAL_ORIGIN
 
     # 1. Hard-block native Antigravity subagent / swarm / workflow tools in all Hansa roles
     if low in NATIVE_SUBAGENT_TOOLS:
@@ -2619,6 +2632,11 @@ def _evaluate_tier0(
             "deny",
             f"Helpers ({norm_role}) may not spawn subagents or call `{tool_name}`.",
         )
+
+    # 1b. A memory flush turn calls the project-memory tools only; any other tool is a hard deny on it
+    flush = _memory_flush_verdict(tool_name or "", turn_origin)
+    if flush is not None:
+        return flush
 
     # 2. Hansa's own internal MCP tools (memory & helper broker), by exact name only. Their denials are hard; an
     # approval is held until the always_ask check (7) has run.

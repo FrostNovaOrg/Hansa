@@ -43,6 +43,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 from .. import notify, plugin, up
 from ..auto_approve import AutoApprovalService, DenialChallenge
 from ..auto_approve.backends import AgyACPClassifierBackend, ClassifierBackend, HTTPClassifierBackend
+from ..auto_approve.policy import MEMORY_FLUSH_ORIGIN
 from ..auto_approve.service import DEFAULT_TIMEOUT_MS
 from ..coord_antigravity import (
     BUSY_SUBMIT_MODES,
@@ -78,6 +79,10 @@ from .helper_mcp import TOKEN_ENV as HELPER_TOKEN_ENV
 
 ANTIGRAVITY_SESSIONS_FILE = "antigravity-sessions.json"
 COORDINATOR_STATUS_FILE = "coordinator-status.json"
+# The origin of the handoff recap turn and of the post-clear status turn. Hansa writes their prompts, but they quote
+# earlier posts, helper results and `hansa status` output, so the policy judges them as it judges a [hansa] post:
+# untrusted, with no memory_save. (The memory flush turn has MEMORY_FLUSH_ORIGIN; "system" is the /compact turn's.)
+RECAP_ORIGIN = "hansa_recap"
 # The role a tool call gets when the host cannot place its session (an unknown or empty conversation id, or a
 # claimed role such as the warm pool's "standby"): read-only, never the coordinator's.
 RESTRICTED_ROLE = "scout"
@@ -1941,9 +1946,11 @@ class AntigravityCoordinatorHost:
         self._sync_effective_model()
         self._record_antigravity_session(self.driver.session_id)
 
-    async def _resolve_switch_target(self, target: str) -> tuple[str, str, list[str]]:
-        """(session id, error, candidates) for /resume TARGET: last|prev, an exact id or unique prefix (>= 6 chars)
-        among the sessions /resume lists (this desk's, archived ones left out), or a full conversation id."""
+    async def _resolve_switch_target(self, target: str, *, verb: str = "resumed") -> tuple[str, str, list[str]]:
+        """(session id, error, candidates) for /resume (or /handoff) TARGET: last|prev, an exact id or unique prefix
+        (>= 6 chars) among the sessions /resume lists (this desk's, archived ones left out), or the full id of a
+        session on this desk's list (antigravity-sessions.json). Any other id (a helper's, the reviewing model's,
+        another desk's) is refused: its replayed or handed-off history is not this desk's coordinator's."""
         t = (target or "").strip()
         current = self.driver.session_id if self.driver is not None else ""
         if not t:
@@ -1961,7 +1968,10 @@ class AntigravityCoordinatorHost:
             if len(matches) > 1:
                 return "", f"{t!r} matches {len(matches)} sessions; give more of the id", matches
         if up.CONVERSATION_ID.fullmatch(t):
-            return t, "", []
+            if any(r["id"] == t for r in self._desk_coordinator_sessions()):
+                return t, "", []
+            return "", (f"{t} is not on this desk's coordinator session list; "
+                        f"only this desk's coordinator sessions can be {verb}"), []
         return "", f"no coordinator session of this desk matches {t!r}", []
 
     async def switch_session(self, target: str) -> dict[str, Any]:
@@ -2034,7 +2044,8 @@ class AntigravityCoordinatorHost:
 
     async def _inject_session_handoff(self, handoff: dict[str, Any]) -> dict[str, Any]:
         assert self.driver is not None
-        res = await self._driver_prompt(handoff["prompt"], origin="system", what="handoff", **self._watchdog_kwargs())
+        res = await self._driver_prompt(handoff["prompt"], origin=RECAP_ORIGIN, what="handoff",
+                                        **self._watchdog_kwargs())
         self._note_turn_usage(res)
         recap = self.replayed_history = handoff["recap_messages"]
         sid = self.driver.session_id
@@ -2048,7 +2059,7 @@ class AntigravityCoordinatorHost:
             async with self._turn_lock:
                 if self.driver is None:
                     return {"ok": False, "error": "coordinator session not running"}
-                sid, error, candidates = await self._resolve_switch_target(target or "last")
+                sid, error, candidates = await self._resolve_switch_target(target or "last", verb="handed off")
                 if error:
                     return {"ok": False, "error": error, "candidates": candidates}
                 handoff = build_session_handoff(self.desk, self._session_recorded_home(sid), sid)
@@ -2308,8 +2319,9 @@ class AntigravityCoordinatorHost:
             except Exception:  # a desk write failure must not change the turn's outcome
                 pass
 
-    async def send_prompt(self, text: str, *, origin: str = "principal") -> dict[str, Any]:
-        """Run one serialized turn against the coordinator ACP session with stall watchdog & active compaction."""
+    async def send_prompt(self, text: str, *, origin: str) -> dict[str, Any]:
+        """Run one serialized turn against the coordinator ACP session with stall watchdog & active compaction.
+        `origin` has no default: every caller names who the prompt is from."""
         if origin == "principal":
             await self._preempt_keepalive()
         async with self._turn_lock:
@@ -2569,7 +2581,7 @@ class AntigravityCoordinatorHost:
         if not prompt:
             return False
         await self._emit({"type": "system_log", "text": "hansa: flushing project-memory before compaction/clear..."})
-        await self._driver_prompt(prompt, origin="system", what="memory flush", **self._watchdog_kwargs())
+        await self._driver_prompt(prompt, origin=MEMORY_FLUSH_ORIGIN, what="memory flush", **self._watchdog_kwargs())
         mark_pre_compact_flushed(self.driver.session_id)
         return True
 
@@ -2734,7 +2746,7 @@ class AntigravityCoordinatorHost:
         if snippet:
             await self._driver_prompt(
                 f"[hansa] Fresh session after clear. Current desk status:\n\n{snippet}\n\nAcknowledge briefly and await instructions.",
-                origin="system",
+                origin=RECAP_ORIGIN,
                 what="post-clear status prompt",
                 **self._watchdog_kwargs(),
             )

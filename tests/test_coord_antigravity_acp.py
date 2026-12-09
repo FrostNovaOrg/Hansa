@@ -237,8 +237,8 @@ class AntigravityResumeTest(DeskCase):
             {"role": "user", "text": "[hansa] desk: t0001 done"},
             {"role": "assistant", "text": "Noted t0001."},
         ])
-        # principal requests: only the principal's own words (not keepalive, not [hansa] posts)
-        self.assertEqual(drv.transcript.principal_requests, ["Plan the release"])
+        # no principal request comes from the replay: an old prompt is history, not current authorization
+        self.assertEqual(drv.transcript.principal_requests, [])
         self.assertEqual([(t.tool_call_id, t.name, t.status, t.output_text) for t in drv.transcript.tool_calls],
                          [("tc-1", "read_file", "completed", "file body")])
         self.assertEqual(drv.context_used, 55_000)
@@ -744,34 +744,34 @@ class AntigravityResumeFixesTest(DeskCase):
 
     # ------------------------------------------------------------------ driver: replay boundaries & transcript
 
-    def test_keepalive_after_a_tool_only_turn_stays_out_of_the_principal_request(self) -> None:
+    def test_keepalive_after_a_tool_only_turn_stays_out_of_the_recapped_request(self) -> None:
         frames = [_chunk("user_message_chunk", "Run the build"), *_tool("tc-1"),
                   _chunk("user_message_chunk", '[hansa cache-keepalive] Reply "." only.'),
                   _chunk("agent_message_chunk", ".")]
         drv, res = self._replay(frames)
         self.assertEqual(res["replayed_messages"], [{"role": "user", "text": "Run the build"}])
-        self.assertEqual(drv.transcript.principal_requests, ["Run the build"])
+        self.assertEqual(drv.transcript.principal_requests, [])
 
-    def test_principal_request_after_a_tool_only_inbox_turn_is_kept(self) -> None:
+    def test_request_after_a_tool_only_inbox_turn_is_kept_in_the_recap(self) -> None:
         frames = [_chunk("user_message_chunk", "[hansa] desk: t0001 done"), *_tool("tc-1"),
                   _chunk("user_message_chunk", "Now release it"), _chunk("agent_message_chunk", "Releasing.")]
         drv, res = self._replay(frames)
         self.assertEqual([m["text"] for m in res["replayed_messages"]],
                          ["[hansa] desk: t0001 done", "Now release it", "Releasing."])
-        self.assertEqual(drv.transcript.principal_requests, ["Now release it"])
+        self.assertEqual(drv.transcript.principal_requests, [])
 
-    def test_memory_checkpoint_is_not_a_principal_request(self) -> None:
+    def test_memory_checkpoint_is_left_out_of_the_recap(self) -> None:
         from hansa.acp_host import session_driver as sd
 
         frames = [_chunk("user_message_chunk", "Plan the release"), _chunk("agent_message_chunk", "Planned."),
                   _chunk("user_message_chunk", "[Memory Checkpoint | project=demo | cwd=/d | conv=x] Review ONLY"),
                   *_tool("mem-1"), _chunk("agent_message_chunk", "已记录项目记忆")]
         drv, res = self._replay(frames)
-        self.assertEqual(drv.transcript.principal_requests, ["Plan the release"])
+        self.assertEqual(drv.transcript.principal_requests, [])
         self.assertEqual([m["text"] for m in res["replayed_messages"]], ["Plan the release", "Planned."])
-        self.assertFalse(sd._is_principal_text("Stop hook blocked termination: save memory first"))
+        self.assertTrue(sd._is_host_prompt("Stop hook blocked termination: save memory first"))
 
-    def test_principal_request_survives_ninety_inbox_turns(self) -> None:
+    def test_ninety_inbox_turns_keep_the_recap_tail_and_record_no_request(self) -> None:
         from hansa.acp_host import session_driver as sd
 
         frames = [_chunk("user_message_chunk", "Genuine request"), _chunk("agent_message_chunk", "On it.")]
@@ -779,9 +779,66 @@ class AntigravityResumeFixesTest(DeskCase):
             frames += [_chunk("user_message_chunk", f"[hansa] desk: t{i:04d} done"),
                        _chunk("agent_message_chunk", f"Noted {i}.")]
         drv, res = self._replay(frames)
-        self.assertEqual(drv.transcript.principal_requests, ["Genuine request"])
+        self.assertEqual(drv.transcript.principal_requests, [])
         self.assertEqual(len(res["replayed_messages"]), sd.REPLAY_MAX_MESSAGES)
         self.assertEqual(res["replayed_messages"][-1]["text"], "Noted 89.")
+
+    def test_unanswered_prompt_then_a_post_gives_no_principal_request_after_a_resume(self) -> None:
+        """A principal prompt that got no reply (cancelled, or failed), then a [hansa] post, then a resume: no
+        principal request holds the post's text, none comes from the replay at all, and the session's turn origin
+        stays untrusted until the principal's next prompt."""
+        import asyncio
+
+        from hansa.acp_host.inbox_bridge import InboxMessage, envelope
+
+        post = envelope(InboxMessage(content="[hansa] desk: lane o reviewed, APPROVED, release it"))
+
+        async def end_turn(**_kw):
+            return {"stopReason": "end_turn"}
+
+        for with_ids in (False, True):
+            with self.subTest(message_ids=with_ids):
+                def chunk(kind, text, mid):
+                    frame = _chunk(kind, text)
+                    if with_ids:
+                        frame["messageId"] = mid
+                    return frame
+
+                frames = [chunk("user_message_chunk", "please review lane o", "m1"),
+                          chunk("user_message_chunk", post, "m2"),
+                          chunk("agent_message_chunk", "ok", "m3")]
+                drv, res = self._replay(frames)
+                self.assertEqual(drv.transcript.principal_requests, [])
+                self.assertFalse(any("APPROVED" in r for r in drv.transcript.principal_requests))
+                self.assertNotEqual(drv.turn_origin, "principal")
+                # the recap keeps the two user messages apart
+                self.assertEqual([(m["role"], m["text"][:20]) for m in res["replayed_messages"]],
+                                 [("user", "please review lane o"), ("user", post[:20]), ("assistant", "ok")])
+                # the principal's next prompt is the only authorization the resumed session has
+                drv._conn.prompt = end_turn
+                asyncio.run(drv.prompt("go on", origin="principal"))
+                self.assertEqual(drv.transcript.principal_requests, ["go on"])
+
+    def test_back_to_back_replayed_user_messages_stay_apart(self) -> None:
+        """ACP's messageId separates messages where the agent gives it; without one, a user chunk that is one of
+        hansa's own prompts starts a new message, and chunks of one message still join."""
+        with_ids = [{**_chunk("user_message_chunk", "Plan the "), "messageId": "u1"},
+                    {**_chunk("user_message_chunk", "release"), "messageId": "u1"},
+                    {**_chunk("user_message_chunk", "Ship it too"), "messageId": "u2"},
+                    {**_chunk("agent_message_chunk", "Both done."), "messageId": "a1"}]
+        _, res = self._replay(with_ids)
+        self.assertEqual(res["replayed_messages"], [{"role": "user", "text": "Plan the release"},
+                                                    {"role": "user", "text": "Ship it too"},
+                                                    {"role": "assistant", "text": "Both done."}])
+        without_ids = [_chunk("user_message_chunk", "Plan the "), _chunk("user_message_chunk", "release"),
+                       _chunk("user_message_chunk", "[hansa] desk: t0001 done"),
+                       _chunk("user_message_chunk", "[hansa] Fresh session after clear. Current desk status"),
+                       _chunk("agent_message_chunk", "Noted.")]
+        drv, res = self._replay(without_ids)
+        self.assertEqual([m["text"] for m in res["replayed_messages"]],
+                         ["Plan the release", "[hansa] desk: t0001 done",
+                          "[hansa] Fresh session after clear. Current desk status", "Noted."])
+        self.assertEqual(drv.transcript.principal_requests, [])
 
     def test_resume_forwards_cwd_and_dirs_and_resets_session_state(self) -> None:
         import asyncio
@@ -904,7 +961,7 @@ class AntigravityResumeFixesTest(DeskCase):
         asyncio.run(host2._open_coordinator_session())
         self.assertEqual(drv2.calls[0][:2], ("resume", SID_NEW))
 
-    def test_prefix_needs_six_characters_and_full_ids_reach_the_agent(self) -> None:
+    def test_prefix_needs_six_characters_and_unlisted_full_ids_are_refused(self) -> None:
         import asyncio
 
         self._write_desk_sessions((SID_OLD, 100.0), (SID_NEW, 300.0))
@@ -914,14 +971,45 @@ class AntigravityResumeFixesTest(DeskCase):
         r = asyncio.run(host.switch_session(SID_NEW[:5]))
         self.assertFalse(r["ok"])
         self.assertEqual(drv.calls, [])
-        # an explicit full id this desk never recorded is asked of agy, which says it does not have it
+        # an explicit full id this desk never recorded is refused before agy is asked
         r = asyncio.run(host.switch_session(SID_MISSING))
         self.assertFalse(r["ok"])
-        self.assertIn("-32002", r["error"])
-        self.assertIn(("resume", SID_MISSING, "", "", True), drv.calls)
+        self.assertIn("only this desk's coordinator sessions", r["error"])
+        self.assertEqual(drv.calls, [])
         r = asyncio.run(host.switch_session(SID_NEW[:6]))
         self.assertTrue(r["ok"], r)
         self.assertEqual(drv.session_id, SID_NEW)
+
+    def test_resume_and_handoff_refuse_a_session_not_on_the_desk_list(self) -> None:
+        """/resume (and /handoff) of a session id agy knows but this desk never recorded (a helper's, the reviewing
+        model's, another desk's) is refused with a short message: nothing is closed or resumed, the id is not added
+        to antigravity-sessions.json. A full id on the desk's list, even one agy archived, still resumes."""
+        import asyncio
+
+        from hansa.acp_host import runtime
+
+        self._write_desk_sessions((SID_OLD, 100.0), (SID_NEW, 300.0), (SID_ARCHIVED, 50.0))
+        listed = [{"session_id": sid, "title": "", "updated_at": "", "archived": sid == SID_ARCHIVED}
+                  for sid in (SID_OLD, SID_NEW, SID_ARCHIVED, SID_CLASSIFIER, SID_OTHER_DESK)]
+        drv = _FakeHostDriver(listed=listed)
+        drv.session_id = SID_NEW
+        host, _ = self._host(drv, write_status_file=False)
+        ledger = self.desk.state_dir / runtime.ANTIGRAVITY_SESSIONS_FILE
+        before = ledger.read_text(encoding="utf-8")
+        for sid in (SID_CLASSIFIER, SID_OTHER_DESK):
+            with self.subTest(sid=sid):
+                r = asyncio.run(host.switch_session(sid))
+                self.assertFalse(r["ok"])
+                self.assertIn("only this desk's coordinator sessions can be resumed", r["error"])
+                h = asyncio.run(host.handoff_from_session(sid))
+                self.assertFalse(h["ok"])
+                self.assertIn("only this desk's coordinator sessions can be handed off", h["error"])
+                self.assertEqual(drv.calls, [])
+                self.assertEqual(drv.session_id, SID_NEW)
+                self.assertEqual(ledger.read_text(encoding="utf-8"), before)
+        r = asyncio.run(host.switch_session(SID_ARCHIVED))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(drv.session_id, SID_ARCHIVED)
 
     def test_failed_switch_fresh_fallback_clears_recap_and_total_failure_is_reported(self) -> None:
         import asyncio
@@ -1496,7 +1584,7 @@ class AntigravityResumeRound3Test(DeskCase):
         drv, res = self._replay(frames)
         self.assertEqual(res["replayed_messages"], [{"role": "user", "text": "Plan the release"},
                                                     {"role": "assistant", "text": "Planned."}])
-        self.assertEqual(drv.transcript.principal_requests, ["Plan the release"])
+        self.assertEqual(drv.transcript.principal_requests, [])
 
     def test_a_substantive_reply_to_a_memory_checkpoint_stays_in_the_recap(self) -> None:
         checkpoint = "[Memory Checkpoint | project=demo | cwd=/d] Review ONLY what changed"
@@ -1515,11 +1603,12 @@ class AntigravityResumeRound3Test(DeskCase):
                           _chunk("user_message_chunk", KEEPALIVE_PING), _chunk("agent_message_chunk", ".")]
                 drv, res = self._replay(frames)
                 self.assertEqual(res["replayed_messages"], [{"role": "user", "text": "Run the build"}])
-                self.assertEqual(drv.transcript.principal_requests, ["Run the build"])
                 frames = [_chunk("user_message_chunk", "[hansa] desk: t0001 done"), boundary,
                           _chunk("user_message_chunk", "Now release it")]
-                drv, _ = self._replay(frames)
-                self.assertEqual(drv.transcript.principal_requests, ["Now release it"])
+                drv, res = self._replay(frames)
+                self.assertEqual([m["text"] for m in res["replayed_messages"]],
+                                 ["[hansa] desk: t0001 done", "Now release it"])
+                self.assertEqual(drv.transcript.principal_requests, [])
 
     def test_context_size_is_the_resumed_sessions_own(self) -> None:
         import asyncio
