@@ -425,8 +425,6 @@ def _maintenance_may_be_running(common: Path) -> bool:
     for pid in table:
         try:
             argv = _args(pid)
-            if not argv or not argv[0]:
-                return True
             if not _maintenance_command(argv):
                 continue
             cwd = proc_cwd(pid, try_lsof=False)
@@ -488,7 +486,8 @@ def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=
     except (RuntimeError, OSError):
         problems.append("git cleanup stopped early. hansa still checked for an existing info/refs to refresh. "
                         "The lane's next task clears leftover worktree files only. Check for remaining refs and notes.")
-    problems.extend(_refresh_server_info(desk, wt, common))
+    finally:
+        problems.extend(_refresh_server_info(desk, wt, common))
     return problems
 
 

@@ -11743,12 +11743,32 @@ class DeskTest(DeskCase):
         self.assertIn("worktree files", note)
         self.assertNotIn(mark, note)
 
+    def test_blocked_cleanup_refreshes_info_refs_before_propagating_an_unexpected_error(self):
+        from hansa import run, run_results
+        tid = self.desk.new_task("Edit the badge")
+        wt, base = run.prepare(self.desk, "a", self.desk.settings()["lanes"]["a"], self.desk.meta(tid))
+        sh("git", "update-server-info", cwd=wt)
+        info = self.repo / ".git" / "info" / "refs"
+        branch = f"refs/heads/task/{tid}"
+        self.assertIn(branch, info.read_text())
+        wgit = run_results.wgit
+
+        def fail_after_deletion(desk, wt, *args):
+            result = wgit(desk, wt, *args)
+            if args == ("update-ref", "-d", branch):
+                raise ValueError("after branch deletion")
+            return result
+
+        with unittest.mock.patch.object(run_results, "wgit", fail_after_deletion), self.assertRaises(ValueError):
+            run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main")
+        self.assertEqual(info.read_text(), f"{base}\trefs/heads/main\n")
+
     def test_blocked_cleanup_waits_for_a_process_whose_details_are_unreadable(self):
         from hansa import run_results
         common = (self.repo / ".git").resolve()
         with unittest.mock.patch.object(run_results, "process_table", return_value={1: ()}), \
                 unittest.mock.patch.object(run_results, "proc_cwd", return_value=str(self.repo.resolve())):
-            for cmdline, may_run in ((b"", True), (b"git\0repack\0--window=\xff\0", True), (b"other\0\xff\0", False)):
+            for cmdline, may_run in ((b"", False), (b"git\0repack\0--window=\xff\0", True), (b"other\0\xff\0", False)):
                 with self.subTest(cmdline=cmdline), unittest.mock.patch.object(Path, "read_bytes", return_value=cmdline):
                     self.assertEqual(run_results._maintenance_may_be_running(common), may_run)
             with unittest.mock.patch.object(Path, "read_bytes", return_value=b"git\0repack\0"):
