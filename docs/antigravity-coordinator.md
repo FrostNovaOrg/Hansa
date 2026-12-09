@@ -4,7 +4,7 @@ The Antigravity coordinator runs in **pi-tui** by default in an interactive term
 
 ## 1. Prerequisites & Installation
 
-The ACP host requires **Python 3.10–3.15** and `agent-client-protocol>=1.1.0`. From the Hansa checkout, create a virtual environment with pip and install the host requirements. `bin/hansa` uses the checkout’s `.venv/bin/python3` unless you set `HANSA_PYTHON`.
+The ACP host requires **Python 3.10–3.15** and `agent-client-protocol>=1.1.0`. From the Hansa checkout, create a virtual environment with pip and install the host requirements. `bin/hansa` uses the checkout’s `.venv/bin/python3` unless you set `HANSA_PYTHON`. If you set it, set it in the shell that runs `hansa up` too: `hansa up` starts nothing when a saved start names a `HANSA_PYTHON` other than the Python that shell runs hansa with.
 
 ```bash
 uv venv --seed --python 3.13 .venv
