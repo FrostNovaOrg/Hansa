@@ -48,10 +48,6 @@ SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{7,63}")
 def price_for(model: str, prices: dict):
     pr = prices.get(model) or prices.get(re.sub(r"-\d{8}$", "", model))
     if not pr:
-        base, effort = split_antigravity_model_spec(model)
-        if effort:
-            pr = prices.get(base) or prices.get(re.sub(r"-\d{8}$", "", base))
-    if not pr:
         return None
     i = pr["in"]
     cw = pr.get("cache_write", i * 1.25)
