@@ -182,10 +182,13 @@ coordinator for every command run in a Claude Code session, whatever
 `HANSA_ROLE` says there. It has three helpers: `scout` and `reviewer` only
 read (their shell runs reading commands only: `grep`, `find`, `ls`, `cat`,
 `head`, `tail`, `wc`, `stat`, `pwd`, and hansa's `show`, `diff`, `git`,
-`status`, `explain`, one at a time; a glob outside quotes in a `find` or
-`hansa` command, and a brace expansion outside quotes in any command, are
-refused because the shell would rewrite the word first, while a quoted
-pattern such as `find . -name '*.py'` passes; the rule judges a command's
+`status`, `explain`, one at a time; in a `find` or `hansa` command a pattern
+or any unusual character goes inside single quotes, as in
+`find . -name '*.py'`: outside quotes only letters, digits and
+`_ @ % + = : , . / ~ -` pass there, and a backslash only inside single
+quotes, so that the shell hands the program the words as they are written;
+the other reading programs have no option that runs or writes, so their
+words may hold globs and braces; the rule judges a command's
 words as they are written, so a shell alias or function of the user's that
 gives a reading program's name to something else is outside what it can see);
 `operator` does one hands-on job on the machine
