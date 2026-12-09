@@ -228,6 +228,7 @@ class HelperBroker:
         on_active_count: Callable[[int], None] | None = None,
         warm_pool: bool = True,
         provider_name: str = "",
+        arm_transcript: Callable[[TranscriptBuffer, Path], None] | None = None,
     ) -> None:
         self.desk = desk
         self.command_factory = command_factory
@@ -241,6 +242,8 @@ class HelperBroker:
         self._on_active_count = on_active_count
         self.warm_pool = warm_pool
         self.provider_name = provider_name
+        # sets up read hashing on each helper session's transcript as it is created (the approval service's)
+        self._arm_transcript = arm_transcript
 
         self.active_runs: dict[str, HelperSessionContext] = {}  # keyed by session_id
         self._by_run_id: dict[str, HelperSessionContext] = {}
@@ -313,6 +316,7 @@ class HelperBroker:
             on_event=self._event_callback(run_id),
             on_permission=self._wrap_permission(role),
             transcript_home=home_dir,
+            arm_transcript=self._arm_transcript,
         )
         await drv.start()
         return drv

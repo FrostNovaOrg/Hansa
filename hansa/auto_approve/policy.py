@@ -631,6 +631,27 @@ def _is_protected_path(
     return ""
 
 
+def path_is_protected(
+    raw_path: str,
+    cwd: Path,
+    *,
+    no_read_roots: list[Path] | None = None,
+    agy_home: Path | str | None = None,
+) -> bool:
+    """Whether Tier 0 protects `raw_path` (a protected name, a no-read root or a home credential folder), by the
+    same rules as `protected_action`. Hansa's own code asks this before it opens a file to compare its content
+    (a stale-read check, a cache key), so it never reads what an agent may not; anything unclear counts as protected."""
+    try:
+        homes = _homes(agy_home)
+        hard = _hard_roots(no_read_roots or [], homes)
+        return any(
+            _is_protected_path(p, Path(cwd), no_read_roots or [], hard_roots=hard)
+            for p in _expand_home(str(raw_path), homes)
+        )
+    except (OSError, ValueError, TypeError):
+        return True
+
+
 def _expand_home(word: str, homes: list[Path]) -> list[str]:
     """The shell's tilde expansion of a word, once for each home it may stand for."""
     if not word.startswith("~"):

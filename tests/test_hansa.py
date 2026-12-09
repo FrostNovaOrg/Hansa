@@ -19565,6 +19565,7 @@ from tests.test_auto_approve import (  # noqa: E402 - auto-review policy, classi
     PinnedVerdictTest,
     PushPublishSharedRulesTest,
     ReviewFailureTest,
+    StaleReadsAndInputFileCacheTest,
     Tier0PolicyPhase2Test,
     UntrustedReleaseBoundaryTest,
     UntrustedReleaseQuotedWordsTest,
