@@ -370,7 +370,7 @@ def _mins(since) -> int:
 def merge_check_busy_with(desk: Desk, m: dict, tasks: list | None = None):
     """The task that holds the lane a merging task's check waits for; None when the lane is free."""
     lane = merge_check_lane(desk.settings(), m)
-    return next((x["id"] for x in (tasks if tasks is not None else desk.tasks(with_state=True))
+    return next((x["id"] for x in (tasks if tasks is not None else desk.tasks())
                  if occupied_lane(x) == lane and lane_occupied(x) and x["id"] != m["id"]), None)
 
 
@@ -378,7 +378,7 @@ def merge_check_waits_for(desk: Desk, m: dict, tasks: list | None = None) -> str
     """The merge check on the same repository and base branch that a queued one waits for, in words ("t0123's
     merge check on lane a"); '' when it is first in line."""
     s = desk.settings()
-    x = merge_check_ahead(s, m, tasks if tasks is not None else desk.tasks(with_state=True))
+    x = merge_check_ahead(s, m, tasks if tasks is not None else desk.tasks())
     what = "merge" if ((x or {}).get("merge_check") or {}).get("plain") else "merge check"
     if x:
         return f"{x['id']}'s {what} on lane {merge_check_lane(s, x)}"
@@ -396,7 +396,7 @@ def merge_lane_wait(desk: Desk, m: dict, tasks: list | None = None) -> str:
         return ""
     if lane != m.get("lane") and lane in tried_lanes(desk):
         return "try"
-    return "slot" if slots_taken(desk.tasks(with_state=True) if tasks is None else tasks) >= s["concurrency"] else ""
+    return "slot" if slots_taken(desk.tasks() if tasks is None else tasks) >= s["concurrency"] else ""
 
 
 def merge_check_text(desk: Desk, m: dict, tasks: list | None = None, sentence: bool = False) -> str:
@@ -1243,13 +1243,24 @@ def desks_text(st: dict) -> str:
 
 def status(desk: Desk) -> dict:
     s = desk.settings()
-    tasks = desk.tasks(with_state=True)
+    tasks = desk.tasks()
     asks_problem = ""
     try:
         asks = [a for a in desk.asks(strict=True) if not a.get("closed")]
     except (OSError, ValueError):
         asks = []
         asks_problem = f"the to-dos' record cannot be read ({desk.asks_path}), so to-dos are not shown and hold nothing"
+        # Goal counts and blocked-task rows also read asks. Give them the same result for this view.
+        source = desk
+
+        class StatusDesk:
+            def asks(self):
+                return asks
+
+            def __getattr__(self, name):
+                return getattr(source, name)
+
+        desk = StatusDesk()
     targets, holds = desk.ask_merge_targets(asks, tasks)
     pst = desk.provider_state()
     ready = ready_now(desk, s)
@@ -1443,7 +1454,7 @@ def todo_list(desk: Desk, page: int = 1, state: str = "") -> dict:
 ASKS_PAGE = 20  # closed to-dos hansa ask --closed shows at a time
 
 
-def _ask_block(a: dict, goal_titles: dict, held_task=None) -> list:
+def _ask_block(a: dict, goal_titles: dict) -> list:
     """One to-do in full, for hansa ask: its head line, its text and why, each line indented."""
     when = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "?"
     head = [f"#{a['id']}"]
@@ -1452,11 +1463,8 @@ def _ask_block(a: dict, goal_titles: dict, held_task=None) -> list:
         head.append(f"closed {when(a['closed'])}" + (" by the coordinator" if a.get("closed_by") == "coordinator" else ""))
     else:
         head.append("work waits on it" if a.get("holds") else "work goes on")
-    if held_task:
-        head.append(f"{'held' if a.get('closed') else 'holds'} the merge of {held_task}"
-                    + (f" (linked to {a['holds_task']})" if held_task != a["holds_task"] else ""))
-    elif a.get("holds_task"):
-        head.append(f"linked to {a['holds_task']} (task record unavailable)")
+    if a.get("holds_task"):
+        head.append(f"{'held' if a.get('closed') else 'holds'} the merge of {a['holds_task']} and its retries")
     head.append(f"opened by hansa {when(a.get('created'))} for {a['task']} (its provider's safety check stopped it)"
                 if a.get("task") else f"asked {when(a.get('created'))}" + (f" by {a['by']}" if a.get("by") else ""))
     if a.get("goal"):
@@ -1490,12 +1498,8 @@ def asks_text(desk: Desk, closed: bool = False, page: int = 1) -> str:
         if not rows:
             return "no open to-dos for the principal (hansa ask --closed lists the closed ones)"
         out = [f"open to-dos for the principal ({len(rows)}), oldest first:"]
-        unreadable = set()
-        tasks = desk.tasks(unreadable=unreadable) if any(a.get("holds_task") for a in rows) else []
-        targets, _ = desk.ask_merge_targets(rows, tasks, unreadable=unreadable)
-        out.extend(f"task {desk.display_text(tid)}'s record could not be read" for tid in sorted(unreadable))
         for a in rows:
-            out += _ask_block(a, goal_titles, targets.get(a.get("holds_task")))
+            out += _ask_block(a, goal_titles)
         out.append('close one with its outcome: hansa ask --close N "<outcome>"')
         return "\n".join(out)
     rows = sorted((a for a in asks if a.get("closed")), key=lambda a: (a.get("closed") or 0, a["id"]), reverse=True)
@@ -1508,7 +1512,7 @@ def asks_text(desk: Desk, closed: bool = False, page: int = 1) -> str:
     out = [f"closed to-dos, newest first: page {page} of {pages}, {len(rows)} in all"
            + (f" (next: hansa ask --closed --page {page + 1})" if page < pages else "") + ":"]
     for a in rows[(page - 1) * ASKS_PAGE:page * ASKS_PAGE]:
-        out += _ask_block(a, goal_titles, a.get("held_task") or a.get("holds_task"))
+        out += _ask_block(a, goal_titles)
     return "\n".join(out)
 
 

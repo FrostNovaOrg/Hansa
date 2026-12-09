@@ -64,7 +64,7 @@ Loads only `states`, `outside` and the package. Other imports stay in functions.
 - which desk a command finds: `hansa/desk.py::Desk.find`, `hansa/desk.py::refuse_inner_desk`
 - the account's list of desks: `hansa/desk.py::listed_desks`, `hansa/cli.py::cmd_desks`
 - the account's page key and state paths denied to the coordinator: `hansa/desk.py::account_web_token`, `hansa/cli.py::account_state_paths`
-- to-dos: `hansa/desk.py::Desk.add_ask`, `Desk.merge_hold` at a merge, `Desk.ask_merge_targets` for listings
+- to-dos: `hansa/desk.py::Desk.add_ask`, `Desk.merge_hold` at a merge, `Desk.ask_merge_targets` for the status listing
 - pause or page token: `Desk.pause`, `Desk.web_token`
 - the settings history: `hansa/history.py::record`, `hansa/history.py::text`
 - what the page gets with the settings: `hansa/desk.py::public_settings`

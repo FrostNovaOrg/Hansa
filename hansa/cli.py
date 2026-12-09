@@ -1103,7 +1103,7 @@ def cmd_merge(a):
         s = desk.settings()
         at = merge_target(s, m["lane"])
         releasing = release.running_on(desk, repo)  # nor while a release runs there: it sends out what it saw
-        tasks = desk.tasks(with_state=True)
+        tasks = desk.tasks()
         if releasing or any(x["state"] == "merging" and x["id"] != a.id and merge_target(s, x.get("lane")) == at
                             for x in tasks):
             despite = bool((chk and not chk["ok"]) or (v and v["verdict"] == "does not hold") or unchecked

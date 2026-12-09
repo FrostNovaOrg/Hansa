@@ -2304,9 +2304,10 @@ continues whether or not the to-do names a task.
 
 A missing to-do record means there are no to-dos. If the file exists but
 cannot be read, `hansa merge` and `hansa status` name the file. Its to-dos
-hold nothing, and `hansa ask "<what>"` leaves the file alone. If a task
-record in a retry chain cannot be read, the merge reports the task ID. Only
-links through the readable part of the chain hold the merge.
+hold nothing, and `hansa ask "<what>"` names the file and leaves it alone.
+If the hold check cannot read a task record in a retry chain, it names the
+file and stops following that chain there. Links through the readable part
+of the chain still hold the merge.
 The principal answers in the conversation. The coordinator closes the item with
 `hansa ask --close N "<outcome>"`; an outcome is required. Workers and verifications
 cannot close to-dos. Releases still take the principal's yes or no on the page.
@@ -2314,7 +2315,8 @@ An empty to-do is refused.
 
 `hansa ask` with nothing after it lists the open to-dos in full, oldest first:
 each one's number, whether work waits on it, when it was asked and by whom, its
-goal, its whole text and why only the principal can do it.
+goal, its whole text and why only the principal can do it. A linked to-do
+names the task it was recorded for and says it holds that task and its retries.
 `hansa ask --closed` lists the closed ones with their outcomes, newest closed
 first, twenty at a time; `--page N` shows the next twenty. `hansa status` keeps
 one line for each open to-do, cut at 100 characters, marked

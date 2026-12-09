@@ -756,7 +756,7 @@ can be checked and landed separately.
 
 A missing to-do record is empty. If hansa cannot read the file, it reports
 the path and the merge continues through its usual gates. If it cannot read
-a task record while tracing a hold, it reports the task ID and follows the
+a task record while tracing a hold, it reports the file path and follows the
 links it can read up to that point.
 
 The last definite verdict (`holds`, `holds, with notes`, or `does not hold`)

@@ -360,7 +360,7 @@ def standing_verification(desk: Desk, m: dict, records: dict | None = None) -> d
         return None
     if not latest or latest.get("verdict") in DEFINITE_VERDICTS:
         return latest
-    records = records if records is not None else {v["id"]: v for v in desk.tasks(with_state=True)}
+    records = records if records is not None else {v["id"]: v for v in desk.tasks()}
     earlier = sorted((v for v in records.values() if v.get("kind") == "verify" and v.get("parent") == m["id"]
                       and int(v["id"][1:]) <= int(vid[1:])), key=lambda v: int(v["id"][1:]), reverse=True)
     unsure = latest if latest.get("verdict") else None
@@ -413,7 +413,7 @@ def earlier_verdict(desk: Desk, m: dict) -> tuple:
     earlier, seen, at = [], {m["id"]}, m
     while at.get("parent") and at["parent"] not in seen and at.get("kind") != "verify":
         try:
-            at = desk.merge_task(at["parent"])
+            at = desk.meta(at["parent"])
         except SystemExit:
             break
         if at.get("kind") == "verify":
@@ -486,7 +486,7 @@ def rounds_of(desk: Desk, m: dict) -> list:
     rounds, seen = [m], {m["id"]}
     while rounds[0].get("parent") and rounds[0]["parent"] not in seen:
         try:
-            r = desk.merge_task(rounds[0]["parent"])
+            r = desk.meta(rounds[0]["parent"])
         except SystemExit:
             break
         if r.get("kind") == "verify":
@@ -702,7 +702,7 @@ def start_merge_check(desk: Desk, tid: str, lane_name: str, lane: dict):
         entries = [{"task": tid, "onto": tip, "commit": commit, "message_note": said}]
         repeat_task_check = mc.get("recheck") and m.get("check") and not m["check"].get("ok")
         if command and not mc.get("alone") and not repeat_task_check:
-            waiting = sorted((x for x in desk.tasks(with_state=True) if x["state"] == "merging"
+            waiting = sorted((x for x in desk.tasks() if x["state"] == "merging"
                               and merge_target(s, x.get("lane")) == merge_target(s, m["lane"])
                               and merge_order(x) > merge_order(m)), key=merge_order)
             for other in waiting[:lane.get("merge_batch", LANE_MERGE_BATCH) - 1]:

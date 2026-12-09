@@ -272,7 +272,7 @@ class Dispatcher:
         change writes what it read again under the lock (Desk.change), so a list read earlier in the round cannot
         make it wrong."""
         if self.read is None or self.read[0] != self.desk.writes:
-            self.read = (self.desk.writes, self.desk.tasks(with_state=True))
+            self.read = (self.desk.writes, self.desk.tasks())
         return self.read[1]
 
     def recover_ends(self) -> None:

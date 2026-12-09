@@ -794,9 +794,9 @@ class GoalTest(DeskCase):
                 self.assertIn(target, out)
                 self.assertIn(why, out)
         self.assertEqual(self.desk.asks(), [])
-        retry = self.hansa("retry", tid, "--fresh").split()[0]
+        self.hansa("retry", tid, "--fresh")
         self.hansa("ask", "Approve", "--holds", "--task", tid)
-        self.assertIn(f"holds the merge of {retry}", self.hansa("ask"))
+        self.assertIn(f"holds the merge of {tid} and its retries", self.hansa("ask"))
 
     def test_closed_parent_can_be_linked_after_an_interrupted_retry(self):
         tid = self.desk.new_task("Review reports", lane="a", state="done")
@@ -804,19 +804,30 @@ class GoalTest(DeskCase):
         retry = self.desk.new_task("Revise reports", lane="a", parent=tid, fresh=True)
         self.desk.update(retry, created=None)  # its parent link identifies it even without a creation time
         self.hansa("ask", "Approve the revision", "--holds", "--task", tid)
-        self.assertIn(f"holds the merge of {retry}", self.hansa("ask"))
+        self.assertIn(f"holds the merge of {tid} and its retries", self.hansa("ask"))
         self.assertIn("#1", self.desk.merge_hold(retry)[0])
 
     def test_adding_a_todo_preserves_an_unreadable_record(self):
         self.desk.asks_path.write_text("[")
-        self.assertIn("could not be read", self.refused("ask", "Another question"))
+        refused = self.refused("ask", "Another question")
+        self.assertIn("could not be read", refused)
+        self.assertIn(str(self.desk.asks_path), refused)
         self.assertEqual(self.desk.asks_path.read_text(), "[")
+        task = self.desk.new_task("Review")
+        path = self.desk.tasks_dir / task / "meta.json"
+        path.write_text("{")
+        self.assertIn(str(path), self.refused("ask", "Another question", "--holds", "--task", task))
 
     def test_status_reports_unreadable_todos_with_the_path(self):
         self.hansa("goal", "add", "Reports")
-        for content in (b"{}", b"[null]", b"\xff"):
+        for content in (b'{"requests": []}', b"[null]", b"\xff"):
             with self.subTest(content=content):
                 self.desk.asks_path.write_bytes(content)
+                if content == b"\xff":
+                    with self.assertRaises(UnicodeDecodeError):
+                        self.desk.asks()
+                else:
+                    self.assertEqual(self.desk.asks(), json.loads(content))
                 shown = self.hansa("status")
                 [warning] = [line for line in shown.splitlines() if str(self.desk.asks_path) in line]
                 for words in ("cannot be read", "to-dos are not shown", "hold nothing"):
@@ -826,9 +837,10 @@ class GoalTest(DeskCase):
     def test_closing_a_linked_todo_needs_only_the_principals_answer(self):
         tid = self.desk.new_task("Export reports", lane="a")
         self.hansa("ask", "Approve reports", "--holds", "--task", tid)
-        with unittest.mock.patch.object(Desk, "tasks", side_effect=PermissionError):
+        with unittest.mock.patch.object(Desk, "tasks", side_effect=AssertionError("listed all tasks")):
+            self.assertIn(f"holds the merge of {tid} and its retries", self.hansa("ask"))
             self.hansa("ask", "--close", "1", "Reviewed")
-        self.assertIn(f"held the merge of {tid}", self.hansa("ask", "--closed"))
+            self.assertIn(f"held the merge of {tid} and its retries", self.hansa("ask", "--closed"))
 
     def test_task_close_and_cancel_leave_linked_todos_open(self):
         for n, (state, command) in enumerate((("done", "close"), ("queued", "cancel")), 1):

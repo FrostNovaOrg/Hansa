@@ -62,7 +62,7 @@ class MergeTest(DeskCase):
             with self.subTest(content=content):
                 (self.desk.tasks_dir / tid / "meta.json").write_bytes(content)
                 reason = self.refused("merge", tid)
-                self.assertIn(tid, reason)
+                self.assertIn(str(self.desk.tasks_dir / tid / "meta.json"), reason)
                 self.assertIn("could not be read", reason)
                 self.assertNotIn("to-dos", reason)
                 self.assertFalse((self.repo / f"{tid}.txt").exists())
@@ -132,9 +132,9 @@ class MergeTest(DeskCase):
         fresh = self.hansa("retry", retry, "--fresh").split()[0]
         self.finished_for_hold(fresh)
         self.assert_hold_refusal(self.refused("merge", fresh, "--despite-check"))
-        self.assertIn(f"holds the merge of {fresh}", self.hansa("ask"))
+        self.assertIn(f"holds the merge of {tid} and its retries", self.hansa("ask"))
         self.hansa("ask", "--close", "1", "Reviewed")
-        self.assertIn(f"held the merge of {fresh}", self.hansa("ask", "--closed"))
+        self.assertIn(f"held the merge of {tid} and its retries", self.hansa("ask", "--closed"))
         self.assert_hold_refusal(self.refused("merge", fresh), 2, "Review the fields")
 
     def test_todos_opened_during_check_and_in_queue_stop_both_landings(self):
@@ -164,9 +164,9 @@ class MergeTest(DeskCase):
         for tid in (parent, child):
             self.assert_hold_refusal(self.refused("merge", tid, "--despite-check"))
             self.assertEqual(self.git_out("rev-parse", "main"), tip)
-        self.assertIn(f"holds the merge of {child}", self.hansa("ask"))
+        self.assertIn(f"holds the merge of {original} and its retries", self.hansa("ask"))
         self.hansa("ask", "--close", "1", "Reviewed")
-        self.assertIn(f"held the merge of {child}", self.hansa("ask", "--closed"))
+        self.assertIn(f"held the merge of {original} and its retries", self.hansa("ask", "--closed"))
 
     def test_todo_opened_during_batch_lands_only_unheld_members(self):
         d, tasks, gates, _, _ = self.batch_queue()
@@ -200,6 +200,7 @@ class MergeTest(DeskCase):
     def test_dangling_todo_record_warns_without_being_replaced(self):
         tid = self.finished_for_hold()
         self.desk.asks_path.symlink_to(self.tmp / "unavailable-todos")
+        self.assertEqual(self.desk.asks(), [])
         self.assertIn("could not be read", self.refused("ask", "Review the sample"))
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertIn(f"{tid} merged", self.hansa("merge", tid))
@@ -255,7 +256,9 @@ class MergeTest(DeskCase):
         self.desk.update(child, parent=link)
         self.record_hold(link)
         self.desk.update(independent, parent=missing)
-        (self.desk.tasks_dir / missing / "meta.json").write_bytes(b"\xff")
+        path = self.desk.tasks_dir / missing / "meta.json"
+        path.write_text("{")  # a gap both the ordinary task listing and the hold walk can pass
+        self.assertIn(str(path), self.hansa("show", child))
         for tid in (child, independent):
             with self.subTest(tid=tid), contextlib.redirect_stderr(io.StringIO()) as err:
                 if tid == child:
@@ -263,22 +266,35 @@ class MergeTest(DeskCase):
                 else:
                     self.assertIn(f"{tid} merged", self.hansa("merge", tid))
                 self.assertEqual(len(err.getvalue().splitlines()), 1)
-                self.assertIn(missing, err.getvalue())
+                self.assertIn(str(path), err.getvalue())
                 self.assertIn("could not be read", err.getvalue())
 
-    def test_unrelated_unreadable_task_allows_merging_and_recording_a_hold(self):
-        held, bad, sparse, free = [self.finished_for_hold() for _ in range(4)]
+    def test_unreadable_task_stops_task_listings(self):
+        free = self.finished_for_hold()
+        running = self.desk.new_task("In the worktree", lane="a", state="running")
+        path = self.desk.tasks_dir / running / "meta.json"
+        write_json(path, {"id": running})
+        self.assertIn({"id": running}, self.desk.tasks())
+        path.write_bytes(b"\xff")
+        for read in (self.desk.tasks, Dispatcher(self.desk).tasks,
+                     lambda: self.hansa("status"), lambda: self.hansa("merge", free)):
+            with self.subTest(read=read), self.assertRaises(UnicodeDecodeError):
+                read()
+        self.assertEqual(self.desk.meta(free)["state"], "done")
+        self.assertFalse((self.repo / f"{free}.txt").exists())
+
+    def test_hold_refuses_retry_with_unreadable_task_outside_its_chains(self):
+        held = self.finished_for_hold()
         self.record_hold(held)
-        (self.desk.tasks_dir / bad / "meta.json").write_bytes(b"\xff")
-        write_json(self.desk.tasks_dir / sparse / "meta.json", {})
-        self.assertIn(f"holds the merge of {held}", self.hansa("ask", "Review again", "--holds", "--task", held))
-        listing = self.hansa("ask")
-        self.assertIn("#2", listing)
-        self.assertIn(bad, listing)
-        self.assertIn(sparse, listing)
-        self.assertIn("could not be read", listing)
-        self.assert_hold_refusal(self.refused("merge", held))
-        self.assertIn(f"{free} merged", self.hansa("merge", free))
+        retry = self.hansa("retry", held, "--fresh").split()[0]
+        self.finished_for_hold(retry)
+        other = self.desk.new_task("Unrelated", lane="a")
+        (self.desk.tasks_dir / other / "meta.json").write_bytes(b"\xff")
+        with unittest.mock.patch.object(Desk, "tasks", side_effect=AssertionError("listed all tasks")), \
+                unittest.mock.patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as reads:
+            self.assert_hold_refusal(self.refused("merge", retry))
+        task_paths = {call.args[0] for call in reads.call_args_list if call.args[0].name == "meta.json"}
+        self.assertEqual(task_paths, {self.desk.tasks_dir / tid / "meta.json" for tid in (held, retry)})
 
     def test_unreadable_todos_allow_merge_at_landing(self):
         tid = self.finished_for_hold()
@@ -3338,8 +3354,15 @@ class MergeTest(DeskCase):
         v3 = judged(t3, "does not hold")
         t4 = retried(t3)
         t5 = retried(t4)
+        # A sparse middle round still connects the follow-up to the older verdict.
+        path = self.desk.tasks_dir / t4 / "meta.json"
+        record = self.desk.meta(t4)
+        write_json(path, {"id": t4, "parent": t3})
+        from hansa.run import rounds_of
+        self.assertEqual([r["id"] for r in rounds_of(self.desk, self.desk.meta(t5))], [t3, t4, t5])
         self.assertIn(f"{v3}, the latest verification of an earlier round of this change, found that {t3}, an "
                       f"earlier task of this change, does not hold", refused(t5))
+        write_json(path, record)
         out = self.hansa("merge", t5, "--despite-check")  # past it, as past the task's own "does not hold"
         self.assertIn(f"{t5} merged into main", out)
         self.assertIn(f"note: {t5} changed b.py, and no verification of {t5} held; {v3} verified {t3}", out)

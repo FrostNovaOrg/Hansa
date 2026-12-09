@@ -847,7 +847,7 @@ def read_desk_record(path: Path, shape: type, default=None):
 
 
 def read_task_record(path: Path):
-    """Read an optional task for a merge or a listing, distinguishing missing from damaged records."""
+    """Read a task in a merge hold's chain, distinguishing missing from damaged records."""
     m = read_desk_record(path, dict)
     if m is not None and (m.get("id") != path.parent.name or not isinstance(m.get("state"), str)
                           or any(not isinstance(m.get(field) or "", str)
@@ -4574,10 +4574,11 @@ class Desk:
 
     def merge_task(self, tid: str) -> dict:
         """A named task must be readable to merge it or link a to-do to it."""
+        path = self._meta_path(tid)
         try:
-            m = read_task_record(self._meta_path(tid))
+            m = read_task_record(path)
         except (OSError, ValueError):
-            raise SystemExit(f"hansa: task {tid}'s record could not be read") from None
+            raise SystemExit(f"hansa: task {tid}'s record could not be read ({path})") from None
         if m is None:
             self._no_task(tid)
         return m
@@ -4615,23 +4616,15 @@ class Desk:
         """Set these fields only while the task is in one of these states; None when it has moved on."""
         return self.change(tid, lambda m: fields if m["state"] in states else None)
 
-    def tasks(self, *, strict: bool = False, with_state: bool = False, unreadable=None) -> list:
-        """Listings can show sparse records. Scheduling needs a task's ID and state. Collect gaps when requested."""
+    def tasks(self, *, strict: bool = False) -> list:
         if not self.tasks_dir.is_dir():
             return []
         out = []
         for d in sorted(self.tasks_dir.iterdir()):
             path = d / "meta.json"
-            try:
-                m = read_task_record(path) if with_state or unreadable is not None else read_desk_record(path, dict)
-            except (ValueError, OSError):
-                if strict:
-                    raise
-                m = None
-            if m is not None:
+            m = read_desk_record(path, dict) if strict else read_json(path)
+            if isinstance(m, dict):
                 out.append(m)
-            elif unreadable is not None:
-                unreadable.add(d.name)
         return out
 
     # -- provider state, asks, web token ------------------------------------
@@ -4647,24 +4640,20 @@ class Desk:
             write_json(self.state_dir / "providers.json", st)
 
     def asks(self, *, strict=False) -> list:
-        try:
-            rows = read_desk_record(self.asks_path, list)
-            if rows is None:
-                if self.asks_path.is_symlink():
-                    raise DeskRecordError(self.asks_path)
-                return []
-            if strict:
-                for a in rows:
-                    if (not isinstance(a.get("id"), int) or not isinstance(a.get("text"), str)
-                            or not a["text"].strip() or not isinstance(a.get("holds_task") or "", str)):
-                        raise DeskRecordError(self.asks_path)
-            return rows
-        except (OSError, ValueError):
-            if strict:
-                raise
+        if not strict:
+            return read_json(self.asks_path, []) or []
+        rows = read_desk_record(self.asks_path, list)
+        if rows is None:
+            if self.asks_path.is_symlink():
+                raise DeskRecordError(self.asks_path)
             return []
+        for a in rows:
+            if (not isinstance(a.get("id"), int) or not isinstance(a.get("text"), str)
+                    or not a["text"].strip() or not isinstance(a.get("holds_task") or "", str)):
+                raise DeskRecordError(self.asks_path)
+        return rows
 
-    def ask_merge_targets(self, asks: list, tasks: list, *, unreadable=None) -> tuple:
+    def ask_merge_targets(self, asks: list, tasks: list) -> tuple:
         """From a listing, find the retry to name in each to-do and the to-do numbers to show on each task."""
         from .after import latest_retries, retry_roots
         links = [a for a in asks if a.get("holds_task") and not a.get("closed")]
@@ -4673,8 +4662,6 @@ class Desk:
         by_id = {m["id"]: m for m in tasks}
         linked = {a["holds_task"] for a in links}
         roots = retry_roots([*by_id, *linked], by_id.get)
-        if unreadable is not None:
-            unreadable.update(tid for tid in roots if tid not in by_id)
         by_root = {}
         for a in links:
             if root := roots[a["holds_task"]]:
@@ -4707,7 +4694,8 @@ class Desk:
             except (SystemExit, OSError, ValueError):
                 pass
             if warn:
-                warn(f"task {self.display_text(task)}'s record could not be read. Its retry chain ends there")
+                path = self.display_text(str(self.tasks_dir / task / "meta.json"), width=None)
+                warn(f"task {self.display_text(task)}'s record could not be read ({path}). Its retry chain ends there")
             return None
 
         roots = retry_roots([tid, *(a["holds_task"] for a in links)], read)
@@ -4742,7 +4730,7 @@ class Desk:
             if task_record.get("closed") or task_record.get("error") == "closed without merging":
                 # Retry saves its child first. A closed parent may still lack the pointer to that child.
                 # Only admission needs this listing, outside the lock. Re-read the live attempt before writing.
-                children = retry_children(self.tasks(with_state=True))
+                children = retry_children(self.tasks())
         ready_then = ready_now(self)
         with self.lock():
             if goal:
@@ -4760,7 +4748,8 @@ class Desk:
             try:
                 asks = self.asks(strict=True)
             except (OSError, ValueError):
-                raise SystemExit("hansa: the to-dos' record could not be read; nothing was recorded") from None
+                raise SystemExit(f"hansa: the to-dos' record could not be read ({self.asks_path}); "
+                                 "nothing was recorded") from None
             n = max((a["id"] for a in asks), default=0) + 1
             asks.append({"id": n, "text": self.redact(text.strip()), "by": by, "created": now(), "closed": None,
                          "answer": "", "why": self.redact(why.strip()), "holds": holds, "ready_then": ready_then,
@@ -4777,15 +4766,6 @@ class Desk:
         reason = self.redact(reason.strip())
         if not reason:
             raise SystemExit("hansa: give the outcome: hansa ask --close N \"<outcome>\"")
-        # The closed row remembers the same retry the open listing showed, even after an interrupted
-        # replacement. Gather optional history outside the lock. The live pointers take precedence below.
-        from .after import latest_retry, retry_children
-        children = {}
-        if any(a.get("id") == n and a.get("holds_task") and not a.get("closed") for a in self.asks()):
-            try:
-                children = retry_children(self.tasks(with_state=True))
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
         with self.lock():
             asks = self.asks()
             a = next((a for a in asks if a.get("id") == n), None)
@@ -4796,12 +4776,6 @@ class Desk:
                                  + (f" by the coordinator: {a['reason']}" if a.get("closed_by") == "coordinator" else
                                     f": {a['answer']}" if a.get("answer") else "")
                                  + "; nothing changed")
-            if a.get("holds_task"):
-                # Remember the retry held at closure. Its history is optional to recording the principal's answer.
-                try:
-                    a["held_task"], _ = latest_retry(a["holds_task"], self.merge_task, children, follow_restored=True)
-                except (SystemExit, OSError, ValueError):
-                    pass  # the closed row can still name the original task
             a.update(closed=now(), answer="", closed_by="coordinator", reason=reason)
             write_json(self.asks_path, asks)
         self.event("ask_closed", id=n, by=by, coordinator=True, reason=reason)
