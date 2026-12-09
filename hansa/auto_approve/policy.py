@@ -23,9 +23,14 @@ that no LLM classifier may ever override:
 - A recursive read (grep -r, rg, find, ls -R, diff -r) or a folder search (grep_search, find_by_name) is hard-denied
   for every role when its folder holds, at any depth, an entry protected by name or by root, as found on disk within
   a fixed number of entries (`_folder_refusal`; a folder that cannot be listed, or too many entries, counts as
-  holding one; hidden entries count, for rg too). One that follows links (grep -R, rg -L, find -L, ls -RL, diff -r
-  without --no-dereference), or any reading command whose paths cannot be worked out, is never Tier-0 approved:
-  review (coordinator, operator), deny (scout, reviewer). A command holding a NUL byte is hard-denied.
+  holding one; hidden entries count, for rg too). Its folders are its file operands, or the working folder when it has
+  none: option values, pattern and ignore files and the search pattern never count as operands (`_reader_scope`), and
+  long options are read by any unambiguous start of their names. One that follows links (grep -R, rg -L, find -L,
+  ls -RL, diff -r without --no-dereference; grep or rg with GREP_OPTIONS or RIPGREP_CONFIG_PATH set on the command,
+  through env or in the agents' environment), or any reading command whose paths cannot be worked out, is never
+  Tier-0 approved: review (coordinator, operator), deny (scout, reviewer). The folder-search tools may follow links,
+  so their look follows each link it meets and refuses one that leads into a protected place. A command holding a
+  NUL byte is hard-denied.
 - Pushing and publishing are hard-denied for every role on every kind of turn, by the deny rules the Claude Code
   coordinator's session gets (hansa/cli.py::no_publish_rules, made from NO_PUBLISH and BUILD_PUBLISH): Tier 0 reads
   those rules each time and keeps no list of its own. A program counts by its base name, behind any wrapper, in
@@ -221,7 +226,15 @@ _GREP_LIKE = {"grep", "rg"}
 # short options that take a value: the value is a pattern (e), a file (f) or something else (the rest)
 _GREP_SHORT_VALUE = {"grep": "ABCmefdD", "rg": "ABCmefgtTjMrEd"}
 _GREP_LONG_PATTERN = ("--regexp",)
+# options whose value is a file: of patterns (--file, which gives the pattern), or of names to skip
 _GREP_LONG_FILE = ("--file", "--ignore-file", "--exclude-from")
+_GREP_LONG_RECURSIVE = ("--recursive", "--dereference-recursive")
+# grep's options that take a value only as `--color=WHEN` (every grep), and one whose separate value GNU grep takes
+# and BSD grep does not (it then reads that word as the pattern, and the word after it as a file)
+_GREP_OPTIONAL_VALUE = ("--color", "--colour")
+_GREP_PLATFORM_VALUE = ("--context",)
+# flags whose exact name starts another listed option's name, so a word naming them is not taken for that option
+_GREP_LONG_FLAGS = ("--binary",)
 _GREP_LONG_VALUE = (
     "--after-context", "--before-context", "--context", "--max-count", "--glob", "--iglob", "--type",
     "--type-not", "--type-add", "--type-clear", "--threads", "--max-columns", "--replace", "--encoding",
@@ -229,13 +242,38 @@ _GREP_LONG_VALUE = (
     "--sortr", "--max-filesize", "--path-separator", "--label", "--binary-files", "--devices", "--directories",
     "--context-separator", "--field-match-separator", "--field-context-separator", "--engine", "--dfa-size-limit",
     "--regex-size-limit", "--pre", "--pre-glob", "--hostname-bin", "--hyperlink-format", "--group-separator",
+    "--include-dir",
 )
 # Options with which a recursive grep or rg follows symbolic links inside the folders it reads: (short letters,
 # long options). grep -R (GNU) and -S (BSD), rg -L. find follows them with -L (or -follow), ls -R with -L, and a
 # recursive diff unless given --no-dereference (`_reader_scope`).
 _LINK_FOLLOWING = {"grep": ("RS", ("--dereference-recursive",)), "rg": ("L", ("--follow",))}
+# The variable that gives each of them options from outside its words (ripgrep's config file, grep's default
+# options), set on the command (`NAME=VALUE rg ...`, `env NAME=VALUE grep ...`) or in the environment the agents'
+# shells get (hansa/coord_antigravity.py::coordinator_antigravity_env passes hansa's own on): those options may
+# follow links (and make grep recursive), so the read counts as a recursive one that follows links.
+_LINK_FOLLOWING_ENV = {"grep": "GREP_OPTIONS", "rg": "RIPGREP_CONFIG_PATH"}
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# env's options that only change the environment (the first two take a variable name); any other is not read here
+_ENV_NAME_OPTIONS = ("-u", "--unset")
+_ENV_FLAGS = ("-", "-i", "--ignore-environment", "-v", "--debug")
+# ls's options that take a value: GNU's long ones and -I/-T/-w, BSD's -D (a flag in GNU, as -T and -w are in BSD:
+# the word after them is then read both ways, as a value and as a file to go down into)
+_LS_LONG_VALUE = (
+    "--block-size", "--format", "--hide", "--ignore", "--indicator-style", "--quoting-style", "--sort", "--tabsize",
+    "--time", "--time-style", "--width",
+)
+_LS_SHORT_VALUE = "DITw"
+_LS_LONG = ("--recursive", "--dereference", *_LS_LONG_VALUE)
+_DIFF_LONG = ("--recursive", "--no-dereference")
 # find's options before its paths (GNU: -H -L -P; BSD: also -E -X -d -s -x, which may be bundled).
 _FIND_GLOBAL_OPTIONS_RE = re.compile(r"-[EHLPXdsx]+")
+# GNU find's -O LEVEL and -D WHAT before its paths; BSD find's -f PATH adds a path (a word starting `-f` that names
+# a predicate is GNU's predicate; BSD would read it as -f and a path in the working folder, which is gone down into)
+_FIND_OPTIMIZE_RE = re.compile(r"-O\d*")
+_FIND_F_PREDICATES = frozenset({
+    "-false", "-fls", "-fprint", "-fprint0", "-fprintf", "-follow", "-fstype", "-files0-from", "-flags",
+})
 _FIND_NAME_PREDICATES = {
     "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname",
     "-type", "-xtype", "-maxdepth", "-mindepth", "-size", "-perm", "-user", "-group", "-uid", "-gid", "-mtime",
@@ -691,21 +729,35 @@ UNSCOPED_READ = "the paths it reads cannot be worked out"
 NUL_REASON = "command holds a NUL byte, which no shell command needs and which hides what the shell would run"
 
 
-def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope) -> str:
+def _protected_place(real: str, hard: list[tuple[str, str]]) -> str:
+    """The label of what a real path is protected as, by name or by root, or holds as a root below it; '' if none."""
+    if PROTECTED_PATH_RE.search(real):
+        return PROTECTED_PATH_LABEL
+    for label, root in hard:
+        if _real_under(real, root) or _real_under(root, real):
+            return label
+    return ""
+
+
+def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope, *, follow_links: bool = False) -> str:
     """Why a recursive read or a folder search of `folder` is refused, '' when it is not.
 
     Refused when the folder holds, at any depth, a no-read root or home credential folder (`hard`), or an entry the
     floor protects by name (PROTECTED_PATH_RE: `secrets/`, `.hansa/`, `.agents/`, a repository's `.git/config`,
     ...), looked for on disk; also when a folder in it cannot be listed, or when more than _MAX_FOLDER_ENTRIES
     entries (counted across the whole command in `scope.looked`) would have to be looked at. Hidden entries count
-    for every program, rg too: its ignore files and globs can bring them back in. Links in the folder are not
-    followed, as a recursive read that does not follow links reads them; one that follows links is never approved
-    (`_reader_scope`)."""
+    for every program, rg too: its ignore files and globs can bring them back in.
+
+    Links in the folder are not followed for a shell read, as a recursive read that does not follow links reads them
+    (one that follows links is never approved: `_reader_scope`). With `follow_links` (Antigravity's folder-search
+    tools, which may follow them) each link met is followed, within the same count of entries: one that leads into a
+    protected place, or to a folder holding one, refuses the search."""
     real = _real(folder)
     for label, root in hard:
         if _real_under(root, real):
             return f"a folder holding {label}; {NARROWER_FOLDER}"
     stack = [folder]
+    followed = {real}
     try:
         while stack:
             with os.scandir(stack.pop()) as entries:
@@ -716,7 +768,15 @@ def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope)
                                 f"protected paths; {NARROWER_FOLDER}")
                     if PROTECTED_PATH_RE.search(entry.path):
                         return f"a folder holding {PROTECTED_PATH_LABEL} at some depth; {NARROWER_FOLDER}"
-                    if entry.is_dir(follow_symlinks=False):
+                    if follow_links and entry.is_symlink():
+                        target = _real(entry.path)
+                        why = _protected_place(target, hard)
+                        if why:
+                            return f"a folder holding a link into {why}; {NARROWER_FOLDER}"
+                        if target not in followed and os.path.isdir(target):
+                            followed.add(target)
+                            stack.append(target)
+                    elif entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
     except (OSError, ValueError):
         return f"a folder that cannot be listed in full, so it may hold a protected path; {NARROWER_FOLDER}"
@@ -777,9 +837,45 @@ def _scope_one(
                     return
 
 
-def _long_opt(name: str, opts: tuple[str, ...]) -> bool:
-    """Whether long option `name` is one of `opts`, or a start of one (getopt takes those) of 4+ characters."""
-    return name in opts or (len(name) >= 4 and any(o.startswith(name) for o in opts))
+def _long_options(name: str, known: Iterable[str]) -> tuple[str, ...]:
+    """The long options of `known` one option word (its name, without `=VALUE`) names, as getopt_long reads it: its
+    exact name alone, else each option it is a start of, from `--` and one letter on (`--rec` for `--recursive`).
+    More than one is a word the program refuses as ambiguous; the caller then takes each of them (fail closed)."""
+    known = tuple(known)
+    if name in known:
+        return (name,)
+    if len(name) < 3 or not name.startswith("--"):
+        return ()
+    return tuple(o for o in known if o.startswith(name))
+
+
+def _reader_start(words: list[str]) -> tuple[int, list[str]] | None:
+    """(where the program is, the `NAME=VALUE` words set for it) of a command's words, past `NAME=VALUE` assignments
+    and one `env` that only sets or unsets variables (`env -i`, `-u NAME`, `--`); None when env is given any other
+    option (`-C DIR`, `-S STRING`, ...), which is not read here, or no program follows."""
+    sets: list[str] = []
+    i = 0
+    while i < len(words) and _ASSIGNMENT_RE.match(words[i]):
+        sets.append(words[i])
+        i += 1
+    if i < len(words) and words[i] == "env":
+        i += 1
+        options = True
+        while i < len(words):
+            w = words[i]
+            if _ASSIGNMENT_RE.match(w):
+                sets.append(w)
+                options = False
+            elif not options or not w.startswith("-"):
+                break
+            elif w == "--":
+                options = False
+            elif w in _ENV_NAME_OPTIONS:
+                i += 1  # its variable name
+            elif not (w in _ENV_FLAGS or w.startswith("--unset=") or (w.startswith("-u") and w[2:3] != "-")):
+                return None
+            i += 1
+    return (i, sets) if i < len(words) else None
 
 
 def _reader_scope(
@@ -791,11 +887,21 @@ def _reader_scope(
     allowed: list[str],
     no_read_roots: list[Path],
 ) -> _PathScope | None:
-    """Path scope of one plain reading command (hansa/helper_bash.READERS); None for any other command."""
+    """Path scope of one plain reading command (hansa/helper_bash.READERS), also behind `NAME=VALUE` assignments and
+    an `env` that only sets variables (`_reader_start`); None for any other command.
+
+    Its words are sorted into the files and folders it reads (its operands); option values and grep's or rg's search
+    pattern, which are never operands, though each one that looks like a path is checked as a path; and words that
+    may be a path or a pattern, checked against the roots only. A recursive read (grep -r, rg, find, ls -R, diff -r)
+    goes down into each operand (`_folder_refusal`), and into the working folder whenever it has none. A value the
+    program may read as a file (an option that takes a value in one grep or ls and is a flag in another) is gone
+    down into as well when it is a folder."""
     words = _plain_words(command)
-    if not words or words[0] not in helper_bash.READERS:
+    start = _reader_start(words) if words else None
+    if start is None or words[start[0]] not in helper_bash.READERS:
         return None
-    prog, args = words[0], words[1:]
+    at, sets = start
+    prog, args = words[at], words[at + 1:]
     scope = _PathScope()
     kw = dict(homes=homes, hard=hard, allowed=allowed, no_read_roots=no_read_roots, scope=scope)
     # The working folder is always read from (relative paths, or no path at all).
@@ -803,17 +909,28 @@ def _reader_scope(
     if scope.refusal:
         return scope
 
-    paths: list[str] = []
+    operands: list[str] = []  # the files and folders it reads: gone down into when recursive
+    values: list[str] = []  # values that may also be a file it reads: checked as paths, gone down into, not operands
+    files: list[str] = []  # option values and a pattern that look like paths: checked as paths only
     loose: list[str] = []  # words that may be a path or a pattern: checked against the roots, not the names
+    loose_walked: list[str] = []  # ... and gone down into (a pattern word this program may read as a file)
     recursive = False
     follows = False  # a recursive read that follows symbolic links inside its folders (_LINK_FOLLOWING)
+    for s in sets:  # a value set for it (`RIPGREP_CONFIG_PATH=FILE`) is checked as a path
+        files.extend(dict.fromkeys((s.partition("=")[2], s.rpartition("=")[2])))
+    env_name = _LINK_FOLLOWING_ENV.get(prog, "")
+    env_follows = bool(env_name) and (env_name in os.environ or any(s.partition("=")[0] == env_name for s in sets))
 
     if prog in _GREP_LIKE:
         recursive = prog == "rg"
         short_value = _GREP_SHORT_VALUE[prog]
+        follow_long = _LINK_FOLLOWING[prog][1]
+        value_long = (*_GREP_LONG_FILE, *_GREP_LONG_PATTERN, *_GREP_LONG_VALUE)
+        known = (*_GREP_LONG_RECURSIVE, *follow_long, *value_long, *_GREP_LONG_FLAGS)
         positional: list[str] = []
         pattern_given = False
         files_mode = False
+        unsure_pattern = False  # the pattern word may be a file to this program (see _GREP_PLATFORM_VALUE)
         i, end_opts = 0, False
         while i < len(args):
             w = args[i]
@@ -829,25 +946,31 @@ def _reader_scope(
                 if name == "--files":
                     files_mode = True
                     continue
-                if _long_opt(name, ("--recursive", "--dereference-recursive")):
+                opts = _long_options(name, known)
+                if any(o in _GREP_LONG_RECURSIVE for o in opts):
                     recursive = True
-                if _long_opt(name, _LINK_FOLLOWING[prog][1]):
+                if any(o in follow_long for o in opts):
                     follows = True
-                if _long_opt(name, _GREP_LONG_FILE + _GREP_LONG_PATTERN + _GREP_LONG_VALUE):
+                takes = [o for o in opts if o in value_long and not (prog == "grep" and o in _GREP_OPTIONAL_VALUE)]
+                if takes:
                     if not eq:
                         val = args[i] if i < len(args) else ""
                         i += 1
-                    if _long_opt(name, _GREP_LONG_FILE):
-                        paths.append(val)
-                        pattern_given = True
-                    elif _long_opt(name, _GREP_LONG_PATTERN):
+                        if prog == "grep" and any(o in _GREP_PLATFORM_VALUE for o in takes):
+                            unsure_pattern = True
+                    one = takes[0] if len(opts) == 1 else ""
+                    if len(opts) > 1:
+                        unsure_pattern = True  # an ambiguous word: the program refuses it; read every way
+                    if "--directories" in takes and val == "recurse":
+                        recursive = True
+                    if one in _GREP_LONG_FILE:
+                        files.append(val)  # a file of patterns or of names to skip: never an operand
+                        pattern_given = pattern_given or one == "--file"
+                    elif one in _GREP_LONG_PATTERN:
                         pattern_given = True
                         loose.append(val)
-                    else:
-                        if _long_opt(name, ("--directories",)) and val == "recurse":
-                            recursive = True
-                        if "/" in val or val.startswith("~"):
-                            loose.append(val)
+                    elif "/" in val or val.startswith("~"):
+                        (values if not one else loose).append(val)
                 elif eq:
                     loose.append(val)
                 continue
@@ -864,7 +987,7 @@ def _reader_scope(
                         val = args[i] if i < len(args) else ""
                         i += 1
                     if ch == "f":
-                        paths.append(val)
+                        files.append(val)
                         pattern_given = True
                     elif ch == "e":
                         pattern_given = True
@@ -875,73 +998,109 @@ def _reader_scope(
                         loose.append(val)
                     break
         if positional and not pattern_given and not files_mode:
+            # the search pattern: never an operand, even when it looks like a path
             pattern, positional = positional[0], positional[1:]
             if "/" in pattern or pattern.startswith(("~", ".")):
-                paths.append(pattern)
+                (values if unsure_pattern else files).append(pattern)
             else:
-                loose.append(pattern)
-        paths.extend(positional)
+                (loose_walked if unsure_pattern else loose).append(pattern)
+        operands.extend(positional)
     elif prog == "find":
         recursive = True
         i = 0
-        while i < len(args) and _FIND_GLOBAL_OPTIONS_RE.fullmatch(args[i]):  # -H -L -P ... come before the paths
-            i += 1
+        while i < len(args):  # its options before the paths
+            w = args[i]
+            if _FIND_GLOBAL_OPTIONS_RE.fullmatch(w) or _FIND_OPTIMIZE_RE.fullmatch(w):
+                i += 1
+            elif w == "-D":
+                i += 2  # GNU: what to debug
+            elif w.startswith("-f") and w not in _FIND_F_PREDICATES:
+                operands.append(w[2:] or (args[i + 1] if i + 1 < len(args) else ""))  # BSD: -f PATH
+                i += 1 if w[2:] else 2
+            else:
+                break
         while i < len(args) and not (args[i].startswith("-") or args[i] in ("(", "!", ")")):
-            paths.append(args[i])
+            operands.append(args[i])
             i += 1
         follows = any(w == "-follow" or (_FIND_GLOBAL_OPTIONS_RE.fullmatch(w) and "L" in w) for w in args)
-        while i < len(args):
+        while i < len(args):  # its expression: no word of it is a path to search
             w = args[i]
             i += 1
+            if w == "-files0-from":
+                scope.unclear = scope.unclear or UNSCOPED_READ  # the paths to search are read from a file
             if w in _FIND_NAME_PREDICATES:
                 i += 1  # its value is a name pattern, size, time, ...: not a path
                 continue
             if not w.startswith("-") and ("/" in w or w.startswith("~") or w in (".", "..")):
-                paths.append(w)
+                files.append(w)  # a file a test compares with (-newer FILE, -samefile FILE, ...)
             elif not w.startswith("-"):
                 loose.append(w)
     else:
+        known = _LS_LONG if prog == "ls" else _DIFF_LONG if prog == "diff" else ()
         end_opts = False
         no_dereference = False
-        for w in args:
+        i = 0
+        while i < len(args):
+            w = args[i]
+            i += 1
             if not end_opts and w == "--":
                 end_opts = True
                 continue
-            if not end_opts and w.startswith("-") and w != "-":
-                name, eq, val = w.partition("=")
-                short = "" if w.startswith("--") else w[1:]
-                if prog == "ls" and (name == "--recursive" or "R" in short):
-                    recursive = True
-                if prog == "ls" and (_long_opt(name, ("--dereference",)) or "L" in short):
-                    follows = True
-                if prog == "diff" and (name == "--recursive" or "r" in short):
-                    recursive = True
-                if prog == "diff" and _long_opt(name, ("--no-dereference",)):
-                    no_dereference = True
-                if (prog == "wc" and _long_opt(name, ("--files0-from",))) or (
-                        prog == "file" and (_long_opt(name, ("--files-from",)) or "f" in short)):
-                    scope.unclear = scope.unclear or UNSCOPED_READ  # it reads the names of what it reads from a file
-                if eq:
-                    paths.append(val)
-                elif not w.startswith("--") and ("/" in w or "~" in w):
-                    # a value stuck to a short option (-m/path): the rest after the letter, and from its first ~ or /
-                    paths.append(w[2:])
-                    first = min(k for k in (w.find("/"), w.find("~")) if k >= 0)
-                    paths.append(w[first:])
+            if end_opts or not w.startswith("-") or w == "-":
+                operands.append(w)
                 continue
-            paths.append(w)
+            name, eq, val = w.partition("=")
+            if w.startswith("--"):
+                opts = _long_options(name, known)
+                if "--recursive" in opts:
+                    recursive = True
+                if "--dereference" in opts:
+                    follows = True
+                if opts == ("--no-dereference",):
+                    no_dereference = True
+                if (prog == "wc" and _long_options(name, ("--files0-from",))) or (
+                        prog == "file" and _long_options(name, ("--files-from",))):
+                    scope.unclear = scope.unclear or UNSCOPED_READ  # it reads the names of what it reads from a file
+                if prog == "ls" and not eq and any(o in _LS_LONG_VALUE for o in opts):
+                    val, eq = (args[i] if i < len(args) else ""), "="
+                    i += 1
+                if eq:
+                    values.append(val)
+                continue
+            short = w[1:]
+            if prog == "ls" and "R" in short:
+                recursive = True
+            if prog == "ls" and "L" in short:
+                follows = True
+            if prog == "diff" and "r" in short:
+                recursive = True
+            if prog == "file" and "f" in short:
+                scope.unclear = scope.unclear or UNSCOPED_READ
+            at_value = next((k for k, ch in enumerate(short) if ch in _LS_SHORT_VALUE), -1) if prog == "ls" else -1
+            if at_value >= 0:
+                val = short[at_value + 1:]
+                if not val:
+                    val = args[i] if i < len(args) else ""
+                    i += 1
+                values.append(val)  # GNU reads it as the value; BSD may read it as a file (see _LS_SHORT_VALUE)
+            elif "/" in w or "~" in w:
+                # a value stuck to a short option (-m/path): the rest after the letter, and from its first ~ or /
+                values.append(w[2:])
+                first = min(k for k in (w.find("/"), w.find("~")) if k >= 0)
+                values.append(w[first:])
         # diff compares the files its links point to unless told not to
         follows = follows or (prog == "diff" and not no_dereference)
 
-    for p in paths:
-        _scope_one(p, cwd, **kw, recursive=recursive)
-        if scope.refusal:
-            return scope
-    for p in loose:
-        _scope_one(p, cwd, **kw, check_names=False, count_outside=False)
-        if scope.refusal:
-            return scope
-    if recursive and not [p for p in paths if p]:
+    if env_follows:
+        recursive = follows = True  # options from outside its words: they may follow links and make grep recursive
+    for words_of, how in ((operands, dict(recursive=recursive)), (values, dict(recursive=recursive)), (files, {}),
+                          (loose, dict(check_names=False, count_outside=False)),
+                          (loose_walked, dict(check_names=False, count_outside=False, recursive=recursive))):
+        for p in words_of:
+            _scope_one(p, cwd, **kw, **how)
+            if scope.refusal:
+                return scope
+    if recursive and not [p for p in operands if p]:
         _scope_one(str(cwd), cwd, **kw, recursive=True)
     if recursive and follows and not scope.refusal:
         # a link inside the folder may lead anywhere: never approved here (denied for the read-only helpers)
@@ -1574,7 +1733,7 @@ def protected_action(
             for expanded in _expand_home(raw, homes):
                 full = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)
                 if os.path.isdir(full):
-                    why = _folder_refusal(full, hard, looked)
+                    why = _folder_refusal(full, hard, looked, follow_links=True)
                     if why:
                         return f"cannot search {why}"
 
@@ -2795,6 +2954,13 @@ def _evaluate_tier0(
                     ))
                 else:
                     verdicts.append(Tier0Verdict("auto_approve", "Read-only command verified by helper_bash."))
+                continue
+            if scope is not None and scope.unclear:
+                # a reading command behind NAME=VALUE or env (`RIPGREP_CONFIG_PATH=FILE rg ...`): never approved here,
+                # not even by an allow_command_prefixes entry
+                verdicts.append(Tier0Verdict(
+                    "review", f"Reading command whose paths Tier 0 cannot check ({scope.unclear}) requires review.",
+                ))
                 continue
             hv = classify_hansa_command(c, untrusted=is_untrusted, cwd=ccwd, desk_root=desk_root,
                                         role=norm_role)

@@ -3455,6 +3455,9 @@ class _ApprovalPolicyCase(DeskCase):
         env = unittest.mock.patch.dict(os.environ, {"PATH": str(bin_dir)})
         env.start()
         self.addCleanup(env.stop)
+        # set where the tests run, these would make every grep or rg read count as one that follows links
+        for name in ("RIPGREP_CONFIG_PATH", "GREP_OPTIONS"):
+            os.environ.pop(name, None)
 
     def tier0(self, tool, args, *, role="coordinator", origin="principal", cwd=None, **kw):
         return evaluate_tier0(
@@ -5874,10 +5877,9 @@ class HansaCommandsAndDeepNestingTest(_ApprovalPolicyCase):
         self.assertIn("(git push)", v.reason)
 
 
-class RecursiveReadFloorTest(_ApprovalPolicyCase):
-    """Recursive reads and folder searches on the hard floor: one whose folder holds a protected entry at any depth
-    is refused for every role; one that follows links, or a reading command whose paths cannot be worked out, is
-    never approved by Tier 0; a command holding a NUL byte is refused."""
+class _RecursiveReadCase(_ApprovalPolicyCase):
+    """Shared fixture (no tests of its own): a desk holding secrets/ and .hansa/, a lane repository holding
+    .git/config, a no-read folder outside both, and helpers that expect the hard floor for every role."""
 
     ROLES = ("coordinator", "operator", "scout", "reviewer")
     TURNS = ("principal", "hansa_untrusted")
@@ -5907,6 +5909,12 @@ class RecursiveReadFloorTest(_ApprovalPolicyCase):
             for origin in self.TURNS:
                 with self.subTest(tool=tool, args=args, role=role, origin=origin):
                     self.assert_floor(self.tier0(tool, args, role=role, origin=origin, cwd=cwd, **kw), *words)
+
+
+class RecursiveReadFloorTest(_RecursiveReadCase):
+    """Recursive reads and folder searches on the hard floor: one whose folder holds a protected entry at any depth
+    is refused for every role; one that follows links, or a reading command whose paths cannot be worked out, is
+    never approved by Tier 0; a command holding a NUL byte is refused."""
 
     def test_a_recursive_read_from_the_desk_root_is_refused_for_every_role(self) -> None:
         for command in ("grep -r token .", "rg ''", "grep -rn token", "rg --hidden -uuu ''", "find . -name '*.txt'",
@@ -6043,6 +6051,176 @@ class RecursiveReadFloorTest(_ApprovalPolicyCase):
             self.assertEqual((backend.calls, seen), ([], []))
 
         asyncio.run(run())
+
+
+class RecursiveReadWordsAndLinksTest(_RecursiveReadCase):
+    """Which words of a recursive read are the folders it reads: option values, pattern files and the search pattern
+    never are, so the working folder is looked at when nothing else is; long options are read by any unambiguous
+    start of their names; ripgrep's config variable and GREP_OPTIONS count as following links; and Antigravity's
+    folder-search tools follow the links they meet."""
+
+    NARROWER = "narrower folder"
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.desk.root / "notes" / "pats").write_text("token\n", encoding="utf-8")
+        (self.repo_dir / "pats").write_text("token\n", encoding="utf-8")
+
+    def assert_approved(self, command, *, cwd=None, roles=("coordinator", "scout")) -> None:
+        for role in roles:
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd)
+                self.assertEqual(v.decision, "auto_approve", v.reason)
+
+    def assert_follows(self, command, *, cwd=None, **kw) -> None:
+        """Never approved: review for the coordinator and the operator, denied for the read-only helpers."""
+        for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
+                           ("reviewer", "deny")):
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd, **kw)
+                self.assertEqual(v.decision, want, v.reason)
+                if role in ("coordinator", "operator"):
+                    self.assertIn("follows symbolic links", v.reason)
+
+    def test_pattern_files_and_a_path_like_pattern_are_not_folders_it_reads(self) -> None:
+        for command in ("grep -r -f notes/pats", "grep -rf notes/pats", "grep -r --file=notes/pats",
+                        "grep -r --file notes/pats", "grep -r --exclude-from=notes/pats token",
+                        "grep -r --exclude-from notes/pats -e token", "rg --ignore-file notes/pats token",
+                        "rg --ignore-file=notes/pats -f notes/pats", "rg -f notes/pats",
+                        "grep -r 'a/b'", "grep -r ./token", "rg src/a", "rg .x/y"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
+        for command in ("grep -r -f pats", "grep -rn ./token", "rg --ignore-file pats token"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER, cwd=self.repo_dir)
+        # with a folder to read that holds nothing protected, they are approved as before
+        for command in ("grep -r -f notes/pats notes", "grep -r --exclude-from=notes/pats token notes",
+                        "rg --ignore-file notes/pats token notes", "grep -r ./token notes", "rg src/a notes",
+                        "grep -r --exclude '*.o' token notes"):
+            self.assert_approved(command)
+        self.assert_approved("grep -rn -f pats src", cwd=self.repo_dir)
+
+    def test_ls_and_find_option_values_are_not_folders_they_read(self) -> None:
+        for command in ("ls -R -I '*.pyc'", "ls -RI '*.pyc'", "ls -R --hide=x", "ls -R --hide x", "ls -R -w 80",
+                        "ls -R --width 80", "ls -R -T 4", "ls -RD %Y", "ls -R --sort=size",
+                        "find -newer notes/plan.md", "find -name x -newer ./notes/plan.md",
+                        "find -samefile notes/plan.md", "find -O3 -anewer notes/plan.md",
+                        "find -H -newer notes/plan.md -print"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
+        for command in ("ls -R -I '*.pyc' notes", "ls -R --hide=x notes", "ls -R -w 80 notes",
+                        "find notes -newer notes/plan.md", "find notes -name x -newer ./notes/plan.md"):
+            self.assert_approved(command)
+        # BSD find's -f PATH names a folder to search
+        self.assert_floor_for_all("run_command", {"CommandLine": "find -f . -name x"}, self.NARROWER)
+        self.assert_floor_for_all("run_command", {"CommandLine": f"find -f{self.desk.root} -name x"}, self.NARROWER,
+                                  cwd=self.repo_dir / "src")
+        self.assert_approved("find -f notes -name x")
+        # GNU find's -files0-from reads the folders to search from a file
+        for role, want in (("coordinator", "review"), ("scout", "deny")):
+            with self.subTest(role=role):
+                v = self.cmd("find notes -files0-from notes/pats", role=role)
+                self.assertEqual(v.decision, want, v.reason)
+                self.assertIn("cannot be worked out", v.reason)
+
+    def test_long_options_are_read_by_any_unambiguous_start_of_their_names(self) -> None:
+        for command in ("ls --rec", "ls --recursiv", "ls -l --recur", "diff --recur --no-dereference . notes",
+                        "diff --rec --no-deref notes ."):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
+        for command in ("ls --rec notes", "diff --recur --no-deref notes notes"):
+            self.assert_approved(command)
+        # a start of --dereference-recursive or of diff's --recursive without --no-dereference follows links
+        for command in ("grep --dereference-rec x notes", "diff --recurs notes notes"):
+            self.assert_follows(command)
+        # an option whose exact name starts a longer one is that option (grep --exclude is not --exclude-from)
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --exclude '*.o' token"}, self.NARROWER)
+
+    def test_grep_options_that_take_a_value_in_one_grep_and_not_another(self) -> None:
+        notes = self.desk.root / "notes"
+        (notes / "held").mkdir()
+        (notes / "held" / "settings.json").write_text("{}", encoding="utf-8")
+        (notes / "clean").mkdir()
+        (notes / "clean" / "a.md").write_text("token\n", encoding="utf-8")
+        # --color takes a value only as --color=WHEN: `token` is the pattern, `held` a folder it reads
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --color token held clean"}, self.NARROWER,
+                                  cwd=notes)
+        self.assert_approved("grep -r --color token clean", cwd=notes)
+        self.assert_approved("grep -r --color=always token clean", cwd=notes)
+        # BSD grep reads `--context 3 held clean` as pattern 3 and folders held and clean; GNU grep as context 3
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --context 3 held clean"}, self.NARROWER,
+                                  cwd=notes)
+        self.assert_approved("grep -r --context=3 held clean", cwd=notes)
+        self.assert_approved("grep -r --context 3 token clean", cwd=notes)
+
+    def test_ripgreps_config_variable_and_grep_options_count_as_following_links(self) -> None:
+        cfg = self.desk.root / "notes" / "rgrc"
+        cfg.write_text("--follow\n", encoding="utf-8")
+        for command in (f"RIPGREP_CONFIG_PATH={cfg} rg token src", f"env RIPGREP_CONFIG_PATH={cfg} rg token src",
+                        f"env -i RIPGREP_CONFIG_PATH={cfg} rg -n token src", "GREP_OPTIONS=-R grep -r token src",
+                        "env GREP_OPTIONS=-R grep token src/a.py", "env -- GREP_OPTIONS=-R grep -rn token src"):
+            self.assert_follows(command, cwd=self.repo_dir)
+        # not even an allow_command_prefixes entry approves one
+        v = self.cmd(f"RIPGREP_CONFIG_PATH={cfg} rg token src", cwd=self.repo_dir,
+                     allow_command_prefixes=["RIPGREP_CONFIG_PATH=" + str(cfg), "env"])
+        self.assertEqual(v.decision, "review", v.reason)
+        # over a folder holding a protected entry it is refused for every role, as without the variable
+        for command in (f"RIPGREP_CONFIG_PATH={cfg} rg token", f"env GREP_OPTIONS=-r grep token"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
+        # the value set is checked as a path
+        self.assert_floor_for_all("run_command", {"CommandLine": "RIPGREP_CONFIG_PATH=.hansa/rc rg x src"},
+                                  cwd=self.repo_dir)
+        # set in the environment the agents' shells get, every rg (or grep) read counts as following links
+        self.assert_approved("rg token src", cwd=self.repo_dir)
+        with unittest.mock.patch.dict(os.environ, {"RIPGREP_CONFIG_PATH": str(cfg)}):
+            self.assert_follows("rg token src", cwd=self.repo_dir)
+            self.assert_approved("grep -rn token src", cwd=self.repo_dir)
+        with unittest.mock.patch.dict(os.environ, {"GREP_OPTIONS": "-R"}):
+            self.assert_follows("grep token src/a.py", cwd=self.repo_dir)
+            self.assert_approved("rg token src", cwd=self.repo_dir)
+
+    def test_folder_search_tools_follow_links_into_protected_places(self) -> None:
+        notes = self.desk.root / "notes"
+        found = notes / "found"
+        found.mkdir()
+        (found / "a.md").write_text("token\n", encoding="utf-8")
+        nested = self.tmp / "elsewhere" / "deep"
+        nested.mkdir(parents=True)
+        tools = (("grep_search", "SearchPath"), ("find_by_name", "SearchDirectory"))
+
+        def search(tool, key, folder, role):
+            return self.tier0(tool, {key: str(folder), "Query": "token"}, role=role, no_read_roots=[self.no_read])
+
+        for target, what in ((self.desk.root / "secrets", "protected path"), (self.no_read, "no-read path"),
+                             (self.repo_dir, "protected path"), (self.tmp / "elsewhere", "no-read path")):
+            if target == self.tmp / "elsewhere":
+                (nested / "to-private").symlink_to(self.no_read)
+            link = found / "lnk"
+            link.symlink_to(target)
+            for tool, key in tools:
+                for role in self.ROLES:
+                    with self.subTest(target=target.name, tool=tool, role=role):
+                        v = search(tool, key, found, role)
+                        self.assert_floor(v, what, self.NARROWER)
+            link.unlink()
+            # the same folder without that link is approved for every role, as before
+            for tool, key in tools:
+                for role in self.ROLES:
+                    with self.subTest(target=target.name, tool=tool, role=role, link=False):
+                        self.assertEqual(search(tool, key, found, role).decision, "auto_approve")
+        # a link to a folder holding nothing protected, and a link back into the folder, are followed and approved
+        (found / "lnk").symlink_to(self.repo_dir / "src")
+        (found / "loop").symlink_to(found)
+        for tool, key in tools:
+            with self.subTest(tool=tool):
+                self.assertEqual(search(tool, key, found, "scout").decision, "auto_approve")
+        # what is gone down into through links counts towards the same bound
+        from hansa.auto_approve import policy
+
+        for n in range(3):
+            (self.repo_dir / "src" / f"m{n}.py").write_text("x", encoding="utf-8")
+        with unittest.mock.patch.object(policy, "_MAX_FOLDER_ENTRIES", 5):
+            self.assert_floor(search("grep_search", "SearchPath", found, "scout"), "more than 5 entries")
+        # a shell read does not follow them: the same folder read by grep -r stays approved
+        (found / "lnk").unlink()
+        (found / "lnk").symlink_to(self.desk.root / "secrets")
+        self.assert_approved("grep -r token notes/found")
 
 
 if __name__ == "__main__":
