@@ -17,7 +17,7 @@ from hansa import cli, cost  # noqa: E402
 from hansa.acp_host import runtime, tui  # noqa: E402
 from hansa.desk import write_json  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
-from tests.kit import setUpModule, skip_unless_ports, skip_unless_unix_sockets  # noqa: E402,F401
+from tests.kit import REVIEW_NONCE, setUpModule, skip_unless_ports, skip_unless_unix_sockets  # noqa: E402,F401
 
 MOCK_COORD_ACP = """
 import json, sys
@@ -168,8 +168,11 @@ for line in sys.stdin:
 
 
 class MockClassifier:
-    async def evaluate(self, stage: str, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
-        return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok"}), "mock-cls", 0.0002
+    async def evaluate(
+        self, stage: str, evidence_json: str, extra_policy: str = "", *, nonce: str
+    ) -> tuple[str, str, float]:
+        return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok",
+                           "nonce": nonce}), "mock-cls", 0.0002
 
     async def close(self) -> None:
         return None
@@ -272,20 +275,20 @@ for line in sys.stdin:
             try:
                 # Call 1 times out -> wedged proc #1 MUST be evicted & closed
                 with self.assertRaises(asyncio.TimeoutError):
-                    await asyncio.wait_for(backend.evaluate("fast", "{}"), timeout=0.35)
+                    await asyncio.wait_for(backend.evaluate("fast", "{}", nonce=REVIEW_NONCE), timeout=0.35)
                 self.assertNotIn("fast", backend._drivers)
 
                 # Call 2 spawns fresh proc #2 and succeeds in its first session
-                raw2, _, _ = await backend.evaluate("fast", "{}")
+                raw2, _, _ = await backend.evaluate("fast", "{}", nonce=REVIEW_NONCE)
                 self.assertIn("proc-2-s1", raw2)
 
                 # Call 3: same warm process, but the previous review's session is closed and a FRESH one opened
-                raw3, _, _ = await backend.evaluate("fast", "{}")
+                raw3, _, _ = await backend.evaluate("fast", "{}", nonce=REVIEW_NONCE)
                 self.assertIn("proc-2-s2", raw3)
                 self.assertIn("cls-2-1", closed_file.read_text().split())
 
                 # Call 4: proc #2 reached max_calls_per_process -> a new process
-                raw4, _, _ = await backend.evaluate("fast", "{}")
+                raw4, _, _ = await backend.evaluate("fast", "{}", nonce=REVIEW_NONCE)
                 self.assertIn("proc-3-s1", raw4)
             finally:
                 await backend.close()
@@ -388,14 +391,14 @@ for line in sys.stdin:
             try:
                 seen = []
                 for _ in range(4):  # 3 reviews per session, then a fresh one
-                    raw, _, _ = await backend.evaluate("fast", "{}")
+                    raw, _, _ = await backend.evaluate("fast", "{}", nonce=REVIEW_NONCE)
                     seen.append(json.loads(raw)["reason"])
                 self.assertEqual(seen, ["s1", "s1", "s1", "s2"])
                 used_file.write_text("150000", encoding="utf-8")  # session 2 crosses the context cap
-                raw, _, _ = await backend.evaluate("fast", "{}")
+                raw, _, _ = await backend.evaluate("fast", "{}", nonce=REVIEW_NONCE)
                 self.assertEqual(json.loads(raw)["reason"], "s2")
                 used_file.write_text("1000", encoding="utf-8")
-                raw, _, _ = await backend.evaluate("fast", "{}")
+                raw, _, _ = await backend.evaluate("fast", "{}", nonce=REVIEW_NONCE)
                 self.assertEqual(json.loads(raw)["reason"], "s3")  # rotated because of the context cap
             finally:
                 await backend.close()
@@ -570,9 +573,9 @@ for line in sys.stdin:
         class CountingClassifier(MockClassifier):
             calls = 0
 
-            async def evaluate(self, stage, evidence_json, extra_policy=""):
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
                 CountingClassifier.calls += 1
-                return await super().evaluate(stage, evidence_json, extra_policy)
+                return await super().evaluate(stage, evidence_json, extra_policy, nonce=nonce)
 
         def ev(session_id, role, command, call_id):
             return PermissionPromptEvent(

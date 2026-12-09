@@ -2824,10 +2824,11 @@ class _GatedAllowBackend:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def evaluate(self, stage, evidence_json, extra_policy=""):
+    async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
         self.entered.set()
         await self.release.wait()
-        return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok"}), "m", 0.0
+        return json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok",
+                           "nonce": nonce}), "m", 0.0
 
     async def close(self):
         return None

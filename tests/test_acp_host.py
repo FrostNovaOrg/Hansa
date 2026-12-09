@@ -19,7 +19,7 @@ from hansa.acp_host import hook_rpc, hook_shim, inbox_bridge, lifecycle, session
 from hansa.acp_host.asyncio_compat import LoopEvent  # noqa: E402
 from hansa.desk import Desk, default_settings  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
-from tests.kit import setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
+from tests.kit import reviewer_answer, setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
 
 MOCK_ACP_AGENT = """
 import json, sys
@@ -1435,10 +1435,10 @@ for line in sys.stdin:
         class SlowDeny:
             calls = 0
 
-            async def evaluate(self, stage, evidence_json, extra_policy=""):
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
                 SlowDeny.calls += 1
                 await asyncio.sleep(0.2)
-                return deny_json, "m", 0.0
+                return reviewer_answer(deny_json, nonce), "m", 0.0
 
             async def close(self):
                 return None
@@ -1552,9 +1552,9 @@ for line in sys.stdin:
         class AlwaysDeny:
             calls = 0
 
-            async def evaluate(self, stage, evidence_json, extra_policy=""):
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
                 AlwaysDeny.calls += 1
-                return deny_json, "m", 0.0
+                return reviewer_answer(deny_json, nonce), "m", 0.0
 
             async def close(self):
                 return None
@@ -1595,7 +1595,7 @@ for line in sys.stdin:
             def warm_status(self):
                 return {"fast": "ready", "full": "warming"}
 
-            async def evaluate(self, stage, evidence_json, extra_policy=""):
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
                 await asyncio.Future()
 
         async def run():
@@ -1619,10 +1619,11 @@ for line in sys.stdin:
         from hansa.acp_host.tui import _approval_notice, _handle_slash_command
 
         class Reviewer:
-            async def evaluate(self, stage, evidence_json, extra_policy=""):
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
                 approved = bool(json.loads(evidence_json).get("verified_one_time_user_approval"))
                 return json.dumps({"decision": "allow" if approved else "deny", "risk": "high",
-                                   "authorization": "high" if approved else "low", "reason": "example review"}), "m", 0.0
+                                   "authorization": "high" if approved else "low", "reason": "example review",
+                                   "nonce": nonce}), "m", 0.0
 
         async def run() -> None:
             host, events = self._autonomous_host(Reviewer(), consecutive_denials_stop=2)
@@ -2139,10 +2140,10 @@ class ACPHostHardeningTest(DeskCase):
         calls: list = []
 
         class BlockingClassifier:
-            async def evaluate(self, stage, evidence_json, extra_policy=""):
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
                 calls.append(json.loads(evidence_json).get("turn_origin"))
-                return (json.dumps({"decision": "block", "risk": "high", "authorization": "low", "reason": "no"}),
-                        "mock-cls", 0.0)
+                return (json.dumps({"decision": "block", "risk": "high", "authorization": "low", "reason": "no",
+                                    "nonce": nonce}), "mock-cls", 0.0)
 
             async def close(self):
                 return None
