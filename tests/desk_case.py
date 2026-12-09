@@ -144,9 +144,10 @@ class DeskCase(unittest.TestCase):
         # not the Claude Code session the tests may run in: a stand-in (self.session) plays one where needed,
         # and what hansa would post to an inbox is caught in a file (self.posts). Nor the hansa run they may run
         # in (the suite run by a worker): its lane's env file, which its sandbox may keep the tests' runs from
-        # reading, and its task and desk, so the tests give inside a worker what they give in the lane's check
+        # reading, and its task and desk, so the tests give inside a worker what they give in the lane's check. Nor
+        # the Antigravity coordinator's session they may run in (a helper's shell): its policy hook's socket
         for k in ("CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_ENV_FILE",
-                  "HANSA_TASK", "HANSA_DESK", "HANSA_ROLE"):
+                  "HANSA_TASK", "HANSA_DESK", "HANSA_ROLE", "HANSA_HOOK_RPC_SOCKET"):
             os.environ.pop(k, None)
         session = unittest.mock.patch.dict(hansa.SESSION, clear=True)  # what hansa took out as it was imported here
         session.start()

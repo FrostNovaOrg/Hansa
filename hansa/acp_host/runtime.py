@@ -50,6 +50,7 @@ from ..coord_antigravity import (
     coordinator_antigravity_env,
     load_policy,
     map_effort,
+    one_off_refusal,
     policy_path,
     prepare_antigravity_desk,
     resolve_antigravity_bin,
@@ -3441,7 +3442,14 @@ async def run_one_off(
     resume_session_id: str = "",
     continue_last: bool = False,
 ) -> int:
-    """Execute a single headless coordinator prompt (`hansa coordinator -p ...`) over Antigravity ACP."""
+    """Execute a single headless coordinator prompt (`hansa coordinator -p ...`) over Antigravity ACP.
+
+    Started from a shell inside a coordinator's session (coord_antigravity.one_off_refusal) it starts nothing: it
+    says why in one line on stderr and returns 1, as the prompt would count as the principal's."""
+    refused = one_off_refusal()
+    if refused:
+        print(refused, file=sys.stderr, flush=True)
+        return 1
     host = AntigravityCoordinatorHost(
         desk,
         provider_name=provider_name,
