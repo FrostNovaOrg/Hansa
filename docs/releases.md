@@ -123,6 +123,15 @@ release command became named targets) stays on the list, ticked, among the
 others, said as such with the command it had when saved, until the principal
 unticks it and saves.
 
+On the page, such a lapsed tick is neither checked nor empty (the checkbox's indeterminate state),
+with the reason in its row: ticking it again and saving makes it count for the target as it is now,
+unticking it and saving removes it. When the list holds two entries for one target, one stale and one
+that matches the target as it is, the tick counts and the row shows it checked, with no warning.
+A request the tick approved whose tick has lapsed since, before `hansa serve` looks at it again, is
+not said to go out without asking: `hansa status` and the page's Status say the approval will be
+looked at again before it goes out (then it waits for the principal's yes, or, made after merges,
+is voided).
+
 ### Answering on the page or with a one-time code
 
 The principal answers in one of two ways: on the page, or by saying

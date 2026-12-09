@@ -24,6 +24,7 @@ The desk's records beside the tasks themselves. `hansa/goals.py`: goals and prod
 ## Traps
 
 - The goals' record is append-only: ending, reopening, tying and replacing are each a new entry, and nothing already written is changed.
+- A replacement validates every decision under the desk lock before appending its entry. Replay accepts a single id or a list in `replaces`.
 - Cost must not count a run twice: a run's numbers move to its attempt record when the task is queued again. A new source of usage needs the same rule.
 - Prices are the principal's or the coordinator's (`prices` in the settings); cache prices default to multiples of the input price.
 - A rest is identified across desks by hashes only; a missing account file must leave the desk's own state working.

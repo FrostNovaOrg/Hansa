@@ -19,17 +19,21 @@ RUNS_OR_WRITES = {"rg": ("--pre", "--pre-glob", "--search-zip", "--hostname-bin"
 SHORT_RUNS_OR_WRITES = {"rg": "z", "file": "C"}
 # hansa's commands that read: the words after hansa, each alone or with what may follow it
 HANSA_READERS = {"show", "diff", "git", "status", "explain", "help", "decisions", "changelog", "cost"}
-HANSA_READING_FORMS = {"goal": ("list", "show"), "gaps": ("", "--all", "show"), "lane": ("",)}
 
 
 def refusal(command: str) -> str:
     """Why a helper may not run this command, '' when it only reads."""
     if not isinstance(command, str) or not command.strip():
         return "no command"
+    if "\0" in command:
+        return "it holds a NUL byte, which hides the end of the command"
     if any(c in command for c in "$`\n\r"):
         return "it expands or runs more than one command"
     lex = shlex.shlex(command, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
+    # `#` starts no comment: bash and zsh take it as one only at the start of a word, shlex anywhere. Treated as
+    # any other character, a `#` cannot hide a second command or a redirection behind it.
+    lex.commenters = ""
     try:
         words = list(lex)
     except ValueError:
@@ -56,9 +60,14 @@ def refusal(command: str) -> str:
     cmd, after = rest[0], rest[1:]
     if cmd in HANSA_READERS or cmd == "desks" and after in ([], ["--json"]):  # desks lists; --forget changes
         return ""
-    if cmd in HANSA_READING_FORMS and (after[0] if after else "") in HANSA_READING_FORMS[cmd]:
+    if cmd == "goal" and after and after[0] in ("list", "show"):
         return ""
-    if cmd == "notes" and (not after or after[0] != "archive"):
+    if cmd == "lane" and not after:  # lane alone lists; every subcommand changes something
+        return ""
+    if cmd == "gaps" and (not after or after == ["--all"] or (len(after) == 2 and after[0] == "show")):  # show ID
+        return ""
+    # notes lists; archive moves a section and --to picks its other file, wherever the word stands (also after --)
+    if cmd == "notes" and not any(w.startswith("-") or w == "archive" for w in after):
         return ""
     return f"hansa {cmd} {' '.join(after[:1])}".strip() + " changes something or is not a reading command"
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Sequence
 
 from . import cost, notify, release
 from .desk import Desk, event_record, now, read_json, write_json
@@ -12,6 +13,12 @@ from .states import REVIEW, UNFINISHED
 def entries(desk: Desk) -> list:
     folder = desk.state_dir / "intent"
     return [read_json(p) for p in sorted(folder.glob("*.json"), key=lambda p: int(p.stem))]
+
+
+def _replacement_ids(replaces: str | Sequence[str] | None) -> Sequence[str]:
+    if not replaces:
+        return ()
+    return (replaces,) if isinstance(replaces, str) else replaces
 
 
 def records(desk: Desk) -> tuple[dict, dict]:
@@ -45,8 +52,8 @@ def records(desk: Desk) -> tuple[dict, dict]:
                                                   "created": e["created"], "session": e.get("session")})
         elif e["event"] == "decision_added":
             decisions[e["id"]] = dict(e)
-            if e.get("replaces"):
-                decisions[e["replaces"]]["replaced_by"] = e["id"]
+            for did in _replacement_ids(e.get("replaces")):
+                decisions[did]["replaced_by"] = e["id"]
     return goals, decisions
 
 
@@ -214,8 +221,8 @@ def tied_text(desk: Desk, gid: str, done: dict) -> str:
 
 
 def decide(desk: Desk, text: str, why: str, *, gid: str | None = None, by: str = "coordinator",
-           task: str = "", replaces: str = "") -> str:
-    """gid None: a replacement keeps the goal of the decision it replaces (also an ended one); "" is no goal."""
+           task: str = "", replaces: str | Sequence[str] = "") -> str:
+    """With gid None, inherit the replaced decisions' shared goal, even if ended. An empty gid means no goal."""
     with desk.lock():
         _text(desk, text, "the decision")
         _text(desk, why, "the decision's reason")
@@ -227,18 +234,22 @@ def decide(desk: Desk, text: str, why: str, *, gid: str | None = None, by: str =
             except SystemExit as e:
                 raise SystemExit(f"{desk.redact(str(e))}; nothing was recorded") from None
         decisions = records(desk)[1]
-        if replaces:
-            old = decisions.get(replaces)
+        replaced_ids = list(dict.fromkeys(_replacement_ids(replaces)))
+        old_goals = set()
+        for did in replaced_ids:
+            old = decisions.get(did)
             if not old:
-                raise SystemExit(f"hansa: no decision {desk.redact(replaces)}; nothing was recorded")
+                raise SystemExit(f"hansa: no decision {desk.redact(did)}; nothing was recorded")
             if old.get("replaced_by"):
-                raise SystemExit(f"hansa: {replaces} was already replaced by {old['replaced_by']}; nothing was recorded")
-            if gid is None:
-                gid = old.get("goal") or ""
-        gid = gid or ""
+                raise SystemExit(f"hansa: {did} was already replaced by {old['replaced_by']}; nothing was recorded")
+            old_goals.add(old.get("goal") or "")
+        if gid is None:
+            if len(old_goals) > 1:
+                raise SystemExit("hansa: give --goal G to replace decisions with different goals. No decision was recorded.")
+            gid = next(iter(old_goals), "")
         did = f"d{len(decisions) + 1}"
         _append(desk, event="decision_added", id=did, text=text, why=why, goal=gid, by=by,
-                task=task, replaces=replaces)
+                task=task, replaces=replaced_ids if len(replaced_ids) > 1 else next(iter(replaced_ids), ""))
     return did
 
 
@@ -307,6 +318,11 @@ def added_text(g: dict) -> str:
     return f"{g['id']} recorded: {one_line(g['title'])}\n  why: {one_line(g['why']) if g.get('why') else '(none)'}"
 
 
+def _replaces_text(d: dict) -> str:
+    ids = ", ".join(_replacement_ids(d.get("replaces")))
+    return f" · replaces {ids}" if ids else ""
+
+
 def decided_text(desk: Desk, d: dict) -> str:
     """What decide recorded; the id stays the first word for scripts."""
     goal_ = records(desk)[0].get(d["goal"]) if d.get("goal") else None
@@ -314,13 +330,13 @@ def decided_text(desk: Desk, d: dict) -> str:
             + (f" [{goal_['state']}]" if goal_["state"] != "open" else "") if goal_ else "tied to no goal")
     return (f"{d['id']} recorded: {one_line(d['text'])}\n  by: {d['by']} · {tied}"
             + (f" · task: {d['task']}" if d.get("task") else "")
-            + (f" · replaces {d['replaces']}" if d.get("replaces") else ""))
+            + _replaces_text(d))
 
 
 def decision_text(d: dict) -> str:
     return (f"{d['id']} {d['text']}\n  why: {d['why']}\n  by: {d['by']} · {_when(d['created'])}"
             f" · task: {d['task'] or '(none)'} · goal: {d['goal'] or '(none)'}"
-            + (f" · replaces {d['replaces']}" if d.get("replaces") else "")
+            + _replaces_text(d)
             + (f" · replaced by {d['replaced_by']}" if d.get("replaced_by") else ""))
 
 
