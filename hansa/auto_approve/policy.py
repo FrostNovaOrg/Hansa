@@ -93,7 +93,6 @@ that no LLM classifier may ever override:
 from __future__ import annotations
 
 import fnmatch
-import functools
 import json
 import os
 import re
@@ -746,15 +745,35 @@ def _ignores_case(root: str) -> bool:
     return _volume_ignores_case(root)
 
 
-@functools.lru_cache(maxsize=256)
+# Answers of `_volume_ignores_case` kept for the life of the process: an "ignores case" answer always, a "respects
+# case" answer only for a root that existed when it was asked (one made later may sit in a case-folding folder).
+_CASE_ANSWERS: dict[str, bool] = {}
+_MAX_CASE_ANSWERS = 256
+
+
 def _volume_ignores_case(root: str) -> bool:
     """Whether the folder holding the deepest existing part of `root` (one whose name has letters) answers to that
-    name in other letter case with the same file. A part that cannot be looked at counts as ignoring case."""
+    name in other letter case with the same file. A part that cannot be looked at counts as ignoring case. The
+    answer is kept (`_CASE_ANSWERS`) unless it is "respects case" for a root that does not exist yet."""
+    kept = _CASE_ANSWERS.get(root)
+    if kept is not None:
+        return kept
+    answer, root_exists = _ask_volume_case(root)
+    if answer or root_exists:
+        if len(_CASE_ANSWERS) >= _MAX_CASE_ANSWERS:
+            _CASE_ANSWERS.clear()
+        _CASE_ANSWERS[root] = answer
+    return answer
+
+
+def _ask_volume_case(root: str) -> tuple[bool, bool]:
+    """(whether the volume of `root` ignores letter case, whether `root` itself exists), asked on disk."""
     cur = os.path.normpath(root)
+    root_exists = os.path.lexists(cur)
     while True:
         parent, name = os.path.split(cur)
         if not name:
-            return False
+            return False, root_exists
         other = name.swapcase()
         if other != name:
             try:
@@ -763,14 +782,14 @@ def _volume_ignores_case(root: str) -> bool:
                 cur = parent
                 continue
             except (OSError, ValueError):
-                return True
+                return True, root_exists
             try:
                 alt = os.lstat(os.path.join(parent, other))
             except (FileNotFoundError, NotADirectoryError):
-                return False
+                return False, root_exists
             except (OSError, ValueError):
-                return True
-            return (alt.st_dev, alt.st_ino) == (st.st_dev, st.st_ino)
+                return True, root_exists
+            return (alt.st_dev, alt.st_ino) == (st.st_dev, st.st_ino), root_exists
         cur = parent
 
 
@@ -791,13 +810,26 @@ def _holds_protected(real: str, root: str) -> bool:
 
 def _many_links(path: str) -> bool:
     """Whether `path` opens (through any link) a regular file with more than one link. Another name of such a file
-    may lie in a protected place, where the floor would see it, so it counts as protected for reading (a write to
-    one is refused on its own: `protected_action`). A path that cannot be looked at opens no such file."""
+    may lie in a protected place, where the floor would see it, so it counts as protected for reading and for any
+    command that names it (a write to one is refused on its own: `protected_action`). A path that cannot be looked
+    at opens no such file; a file on a read-only volume is not counted (`_counts_links`)."""
     try:
         st = os.stat(path)
     except (OSError, ValueError):
         return False
-    return stat.S_ISREG(st.st_mode) and st.st_nlink > 1
+    return _counts_links(path, st)
+
+
+def _counts_links(path: str, st: os.stat_result) -> bool:
+    """Whether a file with status `st` counts as hardlinked: a regular file with more than one link, unless it lies
+    on a read-only volume, where no new link to a protected file can be made (macOS mounts its system volume, with
+    /usr/bin's many-linked programs, read-only). When the volume cannot be asked, the file counts."""
+    if not (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
+        return False
+    try:
+        return not os.statvfs(path).f_flag & os.ST_RDONLY
+    except (OSError, ValueError, AttributeError):
+        return True
 
 
 def _hard_roots(no_read_roots: Iterable[Path], homes: Iterable[Path]) -> list[tuple[str, str]]:
@@ -1061,7 +1093,8 @@ def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope,
                             stack.append(target)
                     elif entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
-                    elif entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_nlink > 1:
+                    elif entry.is_file(follow_symlinks=False) and _counts_links(
+                            entry.path, entry.stat(follow_symlinks=False)):
                         return f"a folder holding {HARD_LINK_LABEL}; {NARROWER_FOLDER}"
     except (OSError, ValueError):
         return f"a folder that cannot be listed in full, so it may hold a protected path; {NARROWER_FOLDER}"

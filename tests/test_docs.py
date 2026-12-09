@@ -408,7 +408,8 @@ class DocsTest(unittest.TestCase):
         self.assertIn("Reading an unprotected symbolic link", section)
         # a hardlinked file is protected for reading too, and a path counts where the system opens it
         self.assertNotIn("Reading an unprotected link or hardlink", section)
-        for term in ("`link/../file`", "written in other letter case", "more than one link counts as protected"):
+        for term in ("`link/../file`", "written in other letter case", "more than one link counts as protected",
+                     "any command that names it", "Files on a read-only volume are not counted"):
             with self.subTest(term=term):
                 self.assertIn(term, section)
         approve = next(line for line in guide.splitlines() if line.startswith("- `/approve <id>`"))
