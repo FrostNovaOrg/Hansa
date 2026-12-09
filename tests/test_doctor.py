@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,9 @@ with open({str(self.calls)!r}, 'a') as out:
             self.assertIn("ACP", rows["Antigravity (agy)"]["found"])
             self.assertEqual(rows["Antigravity ACP SDK"]["state"], "ok")
             self.assertTrue(any(c["name"] == "agy" and c["args"] == ["acp", "--help"] for c in self.recorded()))
+            agy_folders = {c["cwd"] for c in self.recorded() if c["name"] == "agy"}
+            self.assertNotIn(os.path.realpath(os.getcwd()), {os.path.realpath(f) for f in agy_folders})
+            self.assertTrue(all("hansa-doctor-agy-" in f and not os.path.exists(f) for f in agy_folders), agy_folders)
             self.assertEqual([rows[name]["state"] for name in ("Node", "srt", "Claude Code")], ["note"] * 3)
 
             for provider, claude_state in (("claude", "fails"), ("codex", "note")):
@@ -161,15 +165,19 @@ with open({str(self.calls)!r}, 'a') as out:
                                       capture_output=True, timeout=60).returncode == 0
         desk = Desk(self.tmp / "desk")
         settings = {"coordinator": {"provider": "ag"}, "lanes": {},
-                    "providers": {"ag": {"kind": "antigravity", "antigravity_path": "agy-here"}}}
+                    "providers": {"ag": {"kind": "antigravity", "antigravity_path": ""}}}
         self.addCleanup(os.chdir, os.getcwd())
         for layout in ("acp.py", "acp/__init__.py"):
             folder = self.tmp / ("work-" + layout.replace("/", "-"))
             (folder / layout).parent.mkdir(parents=True)
             (folder / layout).write_text(planted, encoding="utf-8")
-            # A relative agy path names a program in this folder: it must not run either.
-            (folder / "agy-here").write_text(f"#!/bin/sh\ntouch {str(marker)!r}\n", encoding="utf-8")
+            # A relative agy path names a program in this folder: it must not run either. It climbs to / first,
+            # so it names that program from any folder agy might be started in.
+            (folder / "agy-here").write_text(f"#!/bin/sh\necho ran > {shlex.quote(str(marker))}\n", encoding="utf-8")
             (folder / "agy-here").chmod(0o755)
+            relative = "../" * 64 + str(folder / "agy-here").lstrip("/")
+            self.assertFalse(os.path.isabs(relative))
+            settings["providers"]["ag"]["antigravity_path"] = relative
             os.chdir(folder)
             for python, expected in ((empty, "fails"), (installed, "ok"),
                                      (sys.executable, "ok" if host_has_acp else "fails")):
@@ -192,6 +200,18 @@ with open({str(self.calls)!r}, 'a') as out:
                             self.assertEqual(rows["Antigravity (agy)"]["state"], "fails")
                             self.assertIn("not a full path", rows["Antigravity (agy)"]["found"])
                         self.assertEqual(code, 1)
+
+    def test_acp_check_ignores_the_callers_python_variables(self):
+        marker = self.tmp / "planted-ran"
+        planted = self.tmp / "on-pythonpath"
+        planted.mkdir()
+        (planted / "acp.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('ran')\n",
+                                        encoding="utf-8")
+        empty, _ = self.interpreter("empty-env")
+        with patch.dict(os.environ, {"PYTHONPATH": str(planted)}), patch.object(doctor.sys, "executable", empty):
+            rows = self.rows(antigravity=True)
+        self.assertFalse(marker.exists())
+        self.assertEqual(rows["Antigravity ACP SDK"]["state"], "fails")
 
     def test_all_rows_and_commands_on_both_systems(self):
         for platform in ("darwin", "linux"):

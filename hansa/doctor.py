@@ -328,10 +328,12 @@ def check(lang=None, *, desk=None, antigravity=False):
             row("Antigravity (agy)", "fails", tr(f"{ag_bin}: not a full path", f"{ag_bin}：不是完整路径"),
                 ag_need, ag_fix)
         else:
-            ok, error, output = run([ag_bin, "--version"])
+            # Start agy in a new empty folder, not the one doctor was run from, as the srt probe is.
+            with tempfile.TemporaryDirectory(prefix="hansa-doctor-agy-") as neutral:
+                ok, error, output = run([ag_bin, "--version"], cwd=neutral)
+                help_ok, help_error, help_text = run([ag_bin, "acp", "--help"], cwd=neutral) if ok else (False, "", "")
             found = f"{output} ({ag_bin})" if ok else f"{ag_bin}: {error}"
             if ok:
-                help_ok, help_error, help_text = run([ag_bin, "acp", "--help"])
                 ok = help_ok and bool(re.search(r"(?im)^\s*usage:\s+(?:\S+\s+)?acp(?:\s|$)", help_text))
                 if ok:
                     found += tr("; ACP subcommand available", "；支持 ACP 子命令")
