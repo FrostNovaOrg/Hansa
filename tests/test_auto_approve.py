@@ -1107,7 +1107,12 @@ class Tier0PolicyPhase2Test(DeskCase):
                 self.assertEqual(v.decision, "deny", (role, command))
 
     def test_shell_reads_outside_desk_and_repos(self) -> None:
-        for command in ("ls /usr", "cat /etc/hosts", "rg TODO /usr/include"):
+        # a small folder outside the desk and the lane: a recursive read goes down into it, and one that is not there
+        # (as /usr/include is on macOS) is not an outside read but an unsure one
+        outside = self.tmp / "outside-include"
+        outside.mkdir()
+        (outside / "a.h").write_text("TODO\n", encoding="utf-8")
+        for command in ("ls /usr", "cat /etc/hosts", f"rg TODO {outside}"):
             self.assertEqual(self.cmd(command), "review", command)
             self.assertEqual(self.cmd(command, role="operator"), "review", command)
             self.assertEqual(self.cmd(command, role="scout", cwd=self.repo_dir), "deny", command)
@@ -6053,6 +6058,85 @@ class RecursiveReadFloorTest(_RecursiveReadCase):
         asyncio.run(run())
 
 
+class RecursiveReadUnsureWordsTest(_RecursiveReadCase):
+    """A recursive read whose words are not read for sure looks at more: each program's own table of options (an
+    option not in it, an operand not on disk, a word the shell expands outside the operands: the working folder is
+    looked at too), and every word naming a folder is gone down into, whatever the reading made of it."""
+
+    NARROWER = "narrower folder"
+
+    def setUp(self) -> None:
+        super().setUp()
+        # in the lane: work/ holds held/ (with a protected entry) and clean/; the desk's notes/ holds nothing protected
+        self.work = self.repo_dir / "work"
+        self.held = self.work / "held"
+        self.clean = self.work / "clean"
+        self.held.mkdir(parents=True)
+        (self.held / "settings.json").write_text("{}", encoding="utf-8")
+        self.clean.mkdir()
+        (self.clean / "a.md").write_text("token\n", encoding="utf-8")
+
+    def assert_approved(self, command, *, cwd=None, roles=("coordinator", "scout")) -> None:
+        for role in roles:
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd)
+                self.assertEqual(v.decision, "auto_approve", v.reason)
+
+    def refused_from(self, cwd, *commands) -> None:
+        for command in commands:
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER, cwd=cwd)
+
+    def test_options_are_read_with_each_programs_own_table(self) -> None:
+        # grep's --ignore is --ignore-case (rg's --ignore a flag of its own), never rg's --ignore-file
+        self.refused_from(self.clean, "grep -r --ignore token ../held", "grep -r --ign token ../held",
+                          "rg --ignore token ../held")
+        self.assert_approved("grep -r --ignore token clean", cwd=self.work)
+        self.assert_approved("rg --ignore token clean", cwd=self.work)
+        # GNU grep's -X takes a value: `token` is then the pattern, and the working folder is searched
+        self.refused_from(self.work, "grep -r -X fgrep token", "grep -rX fgrep token", "grep -r -Xfgrep token")
+        self.assert_approved("grep -r -X fgrep token clean", cwd=self.work)
+        # find: `--` ends its options; the words after it are starting points
+        self.refused_from(self.clean, "find -- ../held -type f", "find -L -- ../held -name x")
+        self.assert_approved("find -- clean -type f", cwd=self.work)
+
+    def test_an_option_not_in_the_programs_table_looks_at_the_working_folder(self) -> None:
+        self.refused_from(self.work, "grep -r -K token clean", "grep -r --frobnicate token clean",
+                          "grep -rnK token clean", "rg --hid token clean", "rg -K token clean", "ls -R -j clean",
+                          "find clean -frobnicate", "diff -r --no-dereference -K clean clean")
+        # rg takes exact names only, the GNU tools any unambiguous start
+        self.assert_approved("rg --hidden token clean", cwd=self.work)
+        self.assert_approved("grep -r --ignore-c token clean", cwd=self.work)
+        self.assert_approved("ls -R --recurs clean", cwd=self.work)
+
+    def test_an_operand_that_is_not_there_looks_at_the_working_folder(self) -> None:
+        self.refused_from(self.work, "grep -r token missing", "rg token missing", "ls -R missing",
+                          "find missing -name x", "grep -r token clean missing", "grep -r token ''")
+        self.assert_approved("grep -r token clean", cwd=self.work)
+
+    def test_every_word_that_names_a_folder_is_looked_at(self) -> None:
+        # the pattern, a pattern given with -e, an option's value (also after `=`, or stuck to its letter) and a
+        # value in find's expression
+        self.refused_from(self.clean, "grep -r ../held .", "grep -r -e ../held .", "rg -g ../held token .",
+                          "grep -r --include=../held token .", "grep -rm../held token .", "find . -newer ../held",
+                          "rg --ignore-file ../held token .")
+        self.refused_from(self.work, "grep -r held clean", "grep -rn . clean")
+        # a quoted glob is the program's own pattern; unquoted, the shell expands it and the words after it move
+        self.assert_approved("grep -r '*' clean", cwd=self.work)
+        self.refused_from(self.work, "grep -r * clean", "grep -r token clean --include *")
+        # a brace expansion leaves its words unknown: never approved
+        for role, want in (("coordinator", "review"), ("scout", "deny")):
+            with self.subTest(role=role):
+                v = self.cmd("grep -r {x,held} clean", role=role, cwd=self.work)
+                self.assertEqual(v.decision, want, v.reason)
+                self.assertIn("brace expansion", v.reason)
+        self.assert_approved("grep -r '{x,held}' clean", cwd=self.work)
+
+    def test_searches_of_a_folder_that_holds_nothing_protected_are_still_approved(self) -> None:
+        for command in ("rg x notes", "grep -r x notes", "find notes -name '*.md'", "rg -n token notes",
+                        "grep -rn --include='*.md' token notes", "ls -R notes", "find notes -type f -newer notes"):
+            self.assert_approved(command, roles=self.ROLES)
+
+
 class RecursiveReadWordsAndLinksTest(_RecursiveReadCase):
     """Which words of a recursive read are the folders it reads: option values, pattern files and the search pattern
     never are, so the working folder is looked at when nothing else is; long options are read by any unambiguous
@@ -6146,7 +6230,10 @@ class RecursiveReadWordsAndLinksTest(_RecursiveReadCase):
         # BSD grep reads `--context 3 held clean` as pattern 3 and folders held and clean; GNU grep as context 3
         self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --context 3 held clean"}, self.NARROWER,
                                   cwd=notes)
-        self.assert_approved("grep -r --context=3 held clean", cwd=notes)
+        # with --context=3, `held` is the pattern; a pattern word that names a folder is gone down into all the same
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --context=3 held clean"}, self.NARROWER,
+                                  cwd=notes)
+        self.assert_approved("grep -r --context=3 token clean", cwd=notes)
         self.assert_approved("grep -r --context 3 token clean", cwd=notes)
 
     def test_ripgreps_config_variable_and_grep_options_count_as_following_links(self) -> None:
