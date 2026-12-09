@@ -1897,6 +1897,122 @@ for line in sys.stdin:
         self.assertTrue(any("Granted one exact-fingerprint retry for call-shown" in line for line in log), log)
         self._assert_only_the_shown_challenge_granted(registry, granted)
 
+    # escape sequences (screen, cursor, OSC title and clipboard, DCS, 8-bit CSI), controls and invisible format
+    # characters, as a post, a report, a notice, a tool title or the coordinator's text might hold them
+    _TERMINAL_NOISE = ("\x1b[2J\x1b[H\x1b]0;title\x07\x1b]52;c;eA==\x1b\\\x1bP1$q\x1b\\\x9b2K\x1b7\x08\x0b"
+                       "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200b\u200c\u200e\u200f"
+                       "\u2028\u2029\ufeff")
+    # Chinese, Markdown, an emoji ZWJ sequence, a subdivision flag, a tab
+    _ORDINARY_TEXT = ("协调席：**完成** \U0001F469\u200d\U0001F4BB "
+                      "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F `a\tb`")
+
+    def _host_events(self, word: str) -> list[dict]:
+        dirty = f"{word}{self._TERMINAL_NOISE}-end"
+        return [
+            {"type": "inbox_received", "text": f"[hansa] post {dirty}"},
+            {"type": "inbox_received", "text": f"[hansa] worker report\n{dirty}"},
+            {"type": "system_log", "text": dirty},
+            {"type": "tool_call", "role": "coordinator", "name": dirty, "title": dirty},
+            {"type": "approval_challenge", "tool_call_id": "call-dirty", "challenge": "uuid-dirty",
+             "tool_name": dirty, "risk": "high"},
+            {"type": "text_chunk", "role": "coordinator", "text": f"{dirty}\n{self._ORDINARY_TEXT}\n"},
+        ]
+
+    def _assert_terminal_clean(self, shown: str, word: str) -> None:
+        import re
+        import unicodedata
+
+        self.assertNotIn("\x1b", shown)
+        hidden = [f"U+{ord(ch):04X}" for ch in shown
+                  if ch not in "\n\t\u200d" and unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+                  and not 0xE0000 <= ord(ch) <= 0xE007F]
+        self.assertEqual(hidden, [], shown)
+        self.assertIsNone(re.search(r"\[2J|\[H|\]0;|\]52;|\$q|2K", shown), shown)  # sequences removed whole
+        self.assertGreaterEqual(shown.count(f"{word}-end"), 6, shown)
+        self.assertIn(self._ORDINARY_TEXT, shown)  # ordinary text drawn as sent
+
+    def test_clean_terminal_text_removes_escape_sequences_and_hidden_characters(self) -> None:
+        from hansa.acp_host.tui import clean_terminal_text
+
+        self.assertEqual(clean_terminal_text(f"a{self._TERMINAL_NOISE}b"), "ab")
+        self.assertEqual(clean_terminal_text(self._ORDINARY_TEXT), self._ORDINARY_TEXT)
+        self.assertEqual(clean_terminal_text("a\r\nb\rc\x1b]0;open"), "a\nb\nc0;open")  # unterminated: words stay
+        self.assertEqual(clean_terminal_text(None), "")
+        # the approval confirmation's escapes are plain text: kept as they are
+        self.assertEqual(clean_terminal_text("x\\u202ey · \\u001b"), "x\\u202ey · \\u001b")
+
+    def test_plain_cli_writes_host_text_cleaned(self) -> None:
+        """Inbox posts, worker reports, notices, tool titles and the coordinator's text reach the plain terminal
+        without escape sequences, controls or text-direction marks; Chinese text and emoji are written as sent."""
+        import contextlib
+        import io
+        from unittest import mock
+
+        from hansa.acp_host import tui
+
+        async def run():
+            reader_ready = asyncio.Event()
+            reader: dict = {}
+            FakeHost, _registry, made, _granted = self._challenge_registry_host()
+
+            def fake_reader(loop, put, stream=None):
+                reader["put"] = put
+                reader_ready.set()
+                return lambda: None
+
+            out = io.StringIO()
+            with mock.patch.object(tui, "AntigravityCoordinatorHost", FakeHost), \
+                    mock.patch.object(tui, "start_stdin_reader", fake_reader), contextlib.redirect_stdout(out):
+                cli = asyncio.create_task(tui.run_plain_cli(self.desk))
+                await asyncio.wait_for(reader_ready.wait(), timeout=10)
+                for ev in self._host_events("plain"):
+                    await made["host"].on_event(ev)
+                reader["put"](None)
+                self.assertEqual(await asyncio.wait_for(cli, timeout=10), 0)
+            return out.getvalue()
+
+        self._assert_terminal_clean(asyncio.run(run()), "plain")
+
+    def test_textual_shows_host_text_cleaned(self) -> None:
+        """Textual's transcript gets the same cleaned text as the plain terminal."""
+        from unittest import mock
+
+        try:
+            from textual.app import App
+            from textual.widgets import RichLog
+        except ImportError:
+            self.skipTest("textual is not installed")
+        from hansa.acp_host import tui
+
+        FakeHost, _registry, made, _granted = self._challenge_registry_host()
+        written: list[str] = []
+        original_write = RichLog.write
+
+        def recording_write(log_widget, content, *args, **kwargs):
+            written.append(content.plain if hasattr(content, "plain") else str(content))
+            return original_write(log_widget, content, *args, **kwargs)
+
+        async def scenario(app):
+            async with app.run_test() as pilot:
+                deadline = asyncio.get_running_loop().time() + 20
+                while not ("host" in made and app.host is made["host"]):
+                    if asyncio.get_running_loop().time() > deadline:
+                        self.fail("timed out waiting for the host")
+                    await asyncio.sleep(0.01)
+                for ev in self._host_events("textual"):
+                    await made["host"].on_event(ev)
+                await made["host"].on_event({"type": "turn_end"})
+                await pilot.pause()
+            return 0
+
+        def fake_run(app, *args, **kwargs):
+            return asyncio.run(asyncio.wait_for(scenario(app), timeout=60))
+
+        with mock.patch.object(tui, "AntigravityCoordinatorHost", FakeHost), mock.patch.object(App, "run", fake_run), \
+                mock.patch.object(RichLog, "write", recording_write):
+            self.assertEqual(tui.run_textual_tui(self.desk), 0)
+        self._assert_terminal_clean("\n".join(written), "textual")
+
     def test_approval_text_shows_every_argument_in_full_with_known_keys_replaced(self) -> None:
         """`/approval <id>` prints approval_detail_text, the text the pi-tui picker shows before a grant: every
         argument whole (past the status file's preview cap), secrets replaced, hidden characters removed."""
@@ -2006,6 +2122,32 @@ for line in sys.stdin:
                 self.assertTrue(all(ch == "\n" or ch.isprintable() for ch in marked), marked)
         self.assertNotIn("\\u", plain)
         self.assertNotIn("note:", plain)
+
+    def test_approval_header_never_shows_a_literal_backslash_u_as_an_escape(self) -> None:
+        """The tool name is a JSON string and a backslash in the other header fields is doubled, so a literal
+        backslash-u written there never reads like the \\uXXXX escape of a hidden character."""
+        from types import SimpleNamespace
+
+        from hansa.acp_host.tui import approval_detail_text
+
+        def header(**fields):
+            values = {"tool_call_id": "call-1", "challenge": "uuid-1", "role": "coordinator", "risk": "high",
+                      "tool_name": "write_file", "cwd": "/desk", "reason": "review", "args": {}, **fields}
+            text = approval_detail_text(SimpleNamespace(**values))
+            return [line for line in text.splitlines() if line.startswith(("[approval]", "  why:"))]
+
+        self.assertEqual(header(), ['[approval] call-1 · coordinator · high · "write_file"', "  why: review"])
+        literal, hidden = header(tool_name="write\\u202efile"), header(tool_name="write\u202efile")
+        self.assertEqual(literal[0], '[approval] call-1 · coordinator · high · "write\\\\u202efile"')
+        self.assertEqual(hidden[0], '[approval] call-1 · coordinator · high · "write\\u202efile"')
+        self.assertNotEqual(literal, hidden)
+        for name in ("tool_call_id", "role", "risk", "reason"):
+            with self.subTest(field=name):
+                literal, hidden = header(**{name: "a\\u202eb"}), header(**{name: "a\u202eb"})
+                self.assertNotEqual(literal, hidden)
+                self.assertIn("a\\\\u202eb", "\n".join(literal))
+                self.assertIn("a\\u202eb", "\n".join(hidden))
+                self.assertNotIn("a\\\\u202eb", "\n".join(hidden))
 
     def test_host_announces_a_challenge_with_its_own_challenge_id(self) -> None:
         """The approval_challenge event carries the record's challenge ID, the one `/approve last` names on the plain
