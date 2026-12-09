@@ -11703,7 +11703,7 @@ class DeskTest(DeskCase):
         clock = types.SimpleNamespace(monotonic=time.monotonic, sleep=finish_repack)
         commands = {1: ["git", "-c", "core.quotePath=false", "repack"], 2: ["git", "maintenance", "run"]}
         with unittest.mock.patch.object(run_results, "process_table", return_value=jobs), \
-                unittest.mock.patch.object(run_results, "proc_args", side_effect=commands.__getitem__), \
+                unittest.mock.patch.object(run_results, "_args", side_effect=commands.__getitem__), \
                 unittest.mock.patch.object(run_results, "proc_cwd", lambda pid, **kw: jobs[pid]), \
                 unittest.mock.patch.object(run_results, "time", clock):
             self.assertEqual(run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main"), [])
@@ -11718,7 +11718,44 @@ class DeskTest(DeskCase):
             info.write_text("previous advertisement\n")
             [problem] = run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main")
             self.assertIn("git update-server-info", problem)
-            self.assertEqual(info.read_text(), "previous advertisement\n")
+            self.assertEqual(info.read_text(), f"{base}\trefs/heads/main\n")
+
+    def test_blocked_cleanup_publishes_remaining_refs_when_a_ref_deletion_fails(self):
+        from hansa import run_results
+        wgit = run_results.wgit
+
+        def fail_tag_deletion(desk, wt, *args, **kwargs):
+            if args[:2] == ("update-ref", "-d") and args[2].startswith("refs/tags/"):
+                raise RuntimeError(args[2])
+            return wgit(desk, wt, *args, **kwargs)
+
+        with unittest.mock.patch.object(run_results, "wgit", fail_tag_deletion):
+            m, mark, _ = self.blocked_run(Dispatcher(self.desk), "work", "start", self.SAFETY_SHAPES[0][1])
+        refs = sh_out("git", "show-ref", "--dereference", cwd=self.repo)
+        self.assertNotIn(f"refs/heads/task/{m['id']}", refs)
+        self.assertIn(f"refs/tags/tag-{mark}", refs)
+        advertised = (self.repo / ".git" / "info" / "refs").read_text().splitlines()
+        self.assertEqual([line.split() for line in advertised], [line.split() for line in refs.splitlines()])
+        self.assertEqual(m["state"], "blocked")
+        note = m["blocked"]["note"]
+        self.assertIn("info/refs", note)
+        self.assertIn("remaining refs", note)
+        self.assertIn("worktree files", note)
+        self.assertNotIn(mark, note)
+
+    def test_blocked_cleanup_waits_for_a_process_whose_details_are_unreadable(self):
+        from hansa import run_results
+        common = (self.repo / ".git").resolve()
+        with unittest.mock.patch.object(run_results, "process_table", return_value={1: ()}), \
+                unittest.mock.patch.object(run_results, "proc_cwd", return_value=str(self.repo.resolve())):
+            for cmdline, may_run in ((b"", True), (b"git\0repack\0--window=\xff\0", True), (b"other\0\xff\0", False)):
+                with self.subTest(cmdline=cmdline), unittest.mock.patch.object(Path, "read_bytes", return_value=cmdline):
+                    self.assertEqual(run_results._maintenance_may_be_running(common), may_run)
+            with unittest.mock.patch.object(Path, "read_bytes", return_value=b"git\0repack\0"):
+                for error in (OSError, RuntimeError, ValueError):
+                    with self.subTest(error=error), unittest.mock.patch.object(
+                            run_results, "_plain_text", side_effect=error):
+                        self.assertTrue(run_results._maintenance_may_be_running(common))
 
     def test_the_end_repair_records_a_blocked_end_whose_event_was_lost(self):
         tid = self.desk.new_task("Fix the badge")

@@ -16,7 +16,7 @@ from .desk import (
     LANE_MAX_TURNS, LANE_TIMEOUT_MIN, event_log_lock, event_record, Desk, provider_entry, now,
     message_fallback, read_json, task_message, write_bytes, write_json, write_text,
 )
-from .run_processes import oom_result, oom_text, KILLED_EXITS, proc_args, proc_cwd, process_table, sweep
+from .run_processes import oom_result, oom_text, KILLED_EXITS, _args, proc_cwd, process_table, sweep
 from .run_providers import (
     CREDIT_LOW, TRIES, LIMIT_RETURNS, credit_plan_text, rest_provider, provider_rest_news, model_text,
     attempt_used_try, tries_used, adapter_of, worker_adapter, run_diagnostic, safety_stopped,
@@ -423,19 +423,27 @@ def _maintenance_may_be_running(common: Path) -> bool:
     if not table:  # the process list could not be read
         return True
     for pid in table:
-        if not _maintenance_command(proc_args(pid)):
-            continue
-        cwd = proc_cwd(pid, try_lsof=False)
-        if not cwd:  # may just have exited; look again without waiting for lsof
-            return True
-        root = Path(cwd)
-        if root == common or root.parent == common / "worktrees":
-            return True
-        gitdir = (root / ".git").resolve()
-        line, _ = _plain_text(gitdir)
-        if line and line.startswith("gitdir:"):
-            gitdir = (root / line[len("gitdir:"):].strip()).resolve()
-        if gitdir == common or gitdir.parent == common / "worktrees":
+        try:
+            argv = _args(pid)
+            if not argv or not argv[0]:
+                return True
+            if not _maintenance_command(argv):
+                continue
+            cwd = proc_cwd(pid, try_lsof=False)
+            if not cwd:  # may just have exited; look again without waiting for lsof
+                return True
+            root = Path(cwd)
+            if root == common or root.parent == common / "worktrees":
+                return True
+            gitdir = (root / ".git").resolve()
+            line, problem = _plain_text(gitdir)
+            if problem.startswith("cannot be read"):
+                return True
+            if line and line.startswith("gitdir:"):
+                gitdir = (root / line[len("gitdir:"):].strip()).resolve()
+            if gitdir == common or gitdir.parent == common / "worktrees":
+                return True
+        except (OSError, RuntimeError, ValueError):
             return True
     return False
 
@@ -444,19 +452,21 @@ def _refresh_server_info(desk: Desk, wt: Path, common: Path) -> list:
     """A host-side merge can leave a repack in another worktree, outside the blocked run's sweep.
     Git's auto-maintenance need not hold maintenance.lock or gc.pid while it writes info/refs.
     Another lane's update-server-info may also be publishing refs it read before ours were removed."""
+    problems = []
     deadline = time.monotonic() + 5
     while _maintenance_may_be_running(common):
         if time.monotonic() >= deadline:
-            return ["hansa could not confirm git maintenance had finished. If info/refs exists after maintenance, "
-                    "run git update-server-info"]
+            problems.append("hansa could not confirm git maintenance had finished. If info/refs exists after maintenance, "
+                            "run git update-server-info")
+            break
         time.sleep(0.1)
-    # Check after waiting: the repack may have just published info/refs for the first time.
-    if (common / "info" / "refs").is_file():
-        try:
+    # A repack may have published info/refs for the first time, even if maintenance is still running.
+    try:
+        if (common / "info" / "refs").is_file():
             wgit(desk, wt, "update-server-info")
-        except (RuntimeError, OSError):
-            return ["hansa could not refresh info/refs with git update-server-info"]
-    return []
+    except (RuntimeError, OSError):
+        problems.append("hansa could not refresh info/refs with git update-server-info")
+    return problems
 
 
 def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=frozenset()) -> list:
@@ -468,8 +478,22 @@ def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=
     the stash entries made on those branches dropped; notes on those commits removed, the notes ref's history with
     them; the files and folders git keeps of a commit, merge or rebase in the worktree's folder (RUN_GIT_FILES)
     removed; the worktree's HEAD reflog without a line naming those commits. Objects no ref names stay in the store
-    until git's own clean-up: other lanes write to it at the same time. Lines saying what could not be done."""
+    until git's own clean-up: other lanes write to it at the same time. Refresh an existing info/refs from the
+    remaining refs, even if cleanup stopped partway. Return lines saying what could not be done."""
+    folder = own_git_folder(desk, wt)
+    common = folder.resolve().parent.parent
     problems = []
+    try:
+        _clear_run_refs_and_files(desk, wt, tid, origin, keep, made, folder, problems)
+    except (RuntimeError, OSError):
+        problems.append("git cleanup stopped early. hansa still checked for an existing info/refs to refresh. "
+                        "The lane's next task clears leftover worktree files only. Check for remaining refs and notes.")
+    problems.extend(_refresh_server_info(desk, wt, common))
+    return problems
+
+
+def _clear_run_refs_and_files(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made,
+                              folder: Path, problems: list) -> None:
     tries = _tries_of(desk, wt, tid)
     own = set(wgit(desk, wt, "rev-list", "HEAD", *tries, "--not", origin).split()) | set(made)
     # the stash entries made on the task's branches, newest first so that the numbers below stay right
@@ -508,7 +532,6 @@ def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=
                 wgit(desk, wt, "update-ref", ref, wgit(desk, wt, "commit-tree", tree, "-m", "Notes"))
             else:
                 wgit(desk, wt, "update-ref", "-d", ref)
-    folder = own_git_folder(desk, wt)
     for name in RUN_GIT_FILES:
         (folder / name).unlink(missing_ok=True)
     for name in RUN_GIT_FOLDERS:
@@ -519,8 +542,6 @@ def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=
         kept = [x for x in lines if not set(x.split(b" ", 2)[:2]) & {c.encode() for c in own}]
         if kept != lines:
             log.write_bytes(b"".join(kept))
-    problems.extend(_refresh_server_info(desk, wt, folder.resolve().parent.parent))
-    return problems
 
 
 def _save_blocked_patches(desk: Desk, wt: Path, tid: str, branch: str, keep: str, start: str, origin: str,
@@ -674,7 +695,8 @@ def finish_block(desk: Desk, meta: dict) -> dict:
             try:
                 problems = _clear_run_git(desk, wt, tid, origin, keep, made)
             except (RuntimeError, OSError):
-                problems = ["its worktree could not be cleared; the lane's next task removes what is left there"]
+                problems = ["hansa could not clear the worktree or finish refreshing info/refs. "
+                            "Check the worktree, its refs and info/refs."]
             for problem in problems:
                 record_problem(problem)
     b.pop("patches_ready", None)
