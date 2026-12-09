@@ -17,6 +17,10 @@ Two built-in backends:
    local Ollama/vLLM) with exact token/USD estimation. API keys travel only in request headers
    (`x-goog-api-key`, `x-api-key`, `Authorization`), never in the URL, and the evidence is passed
    through secret redaction before it leaves the machine.
+
+Both backends build their prompt with `classifier.build_stage_prompt`, which tells the reviewer the request's
+one-time value (`nonce`) after the evidence, and both hand the raw answer back to `classifier.classify_approval`,
+which reads the verdict against that value. Neither backend reads a verdict itself.
 """
 from __future__ import annotations
 
@@ -38,8 +42,12 @@ WARM_UP_TIMEOUT_SEC = 20.0
 
 
 class ClassifierBackend(Protocol):
-    async def evaluate(self, stage: ReviewStage, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
-        """Return (raw_json_text, model_name, estimated_cost_usd)."""
+    async def evaluate(
+        self, stage: ReviewStage, evidence_json: str, extra_policy: str = "", *, nonce: str
+    ) -> tuple[str, str, float]:
+        """Send one review request that tells the reviewer `nonce`, the request's one-time value.
+
+        Return (raw_answer_text, model_name, estimated_cost_usd); the caller reads the verdict from the answer."""
         ...
 
     async def close(self) -> None:
@@ -218,8 +226,11 @@ class AgyACPClassifierBackend:
         except Exception:
             pass
 
-    async def evaluate(self, stage: ReviewStage, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
-        system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy)
+    async def evaluate(
+        self, stage: ReviewStage, evidence_json: str, extra_policy: str = "", *, nonce: str
+    ) -> tuple[str, str, float]:
+        # The nonce goes in the turn's prompt, never in the session's system prompt: that one stays fixed.
+        system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy, nonce=nonce)
         async with self._locks[stage]:
             if self._closed:
                 raise RuntimeError("Classifier backend is closed")
@@ -320,9 +331,12 @@ class HTTPClassifierBackend:
         }
         return os.environ.get(defaults.get(self.provider, ""), "")
 
-    def _call_sync(self, stage: ReviewStage, evidence_json: str, extra_policy: str) -> tuple[str, str, float]:
+    def _call_sync(self, stage: ReviewStage, evidence_json: str, extra_policy: str, nonce: str) -> tuple[str, str, float]:
         # Evidence leaves the machine here: redact secret-looking values first (structure is kept).
-        system_prompt, user_prompt = build_stage_prompt(redact_evidence_json(evidence_json), stage, extra_policy)
+        # The nonce is added after the redaction, in the user prompt; the system prompt stays fixed (and cached).
+        system_prompt, user_prompt = build_stage_prompt(
+            redact_evidence_json(evidence_json), stage, extra_policy, nonce=nonce
+        )
         model = self.fast_model if stage == "fast" else self.full_model
         key = self._api_key()
         max_tokens = 256 if stage == "fast" else 512
@@ -420,9 +434,11 @@ class HTTPClassifierBackend:
         )
         return text, model, cost
 
-    async def evaluate(self, stage: ReviewStage, evidence_json: str, extra_policy: str = "") -> tuple[str, str, float]:
+    async def evaluate(
+        self, stage: ReviewStage, evidence_json: str, extra_policy: str = "", *, nonce: str
+    ) -> tuple[str, str, float]:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._call_sync, stage, evidence_json, extra_policy)
+        return await loop.run_in_executor(None, self._call_sync, stage, evidence_json, extra_policy, nonce)
 
     async def close(self) -> None:
         return None
