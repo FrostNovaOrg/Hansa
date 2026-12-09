@@ -14,6 +14,7 @@ MODULE_DIR = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from hansa import session_value  # noqa: E402
 from hansa.project_memory.project import (  # noqa: E402
     ALLOWED_ROOTS_ENV,
     DEFAULT_CWD_ENV,
@@ -288,7 +289,7 @@ def _handle_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         conv_id = str(
             arguments.get("conversation_id")
             or get_active_conversation(project.key)
-            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or session_value("ANTIGRAVITY_CONVERSATION_ID")  # kept by hansa/__init__.py, not in os.environ
             or ""
         )
         res = apply_checkpoint(

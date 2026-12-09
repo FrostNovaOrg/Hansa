@@ -23,7 +23,7 @@ import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
-from . import account, after, alert, build, coord_antigravity, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
+from . import account, after, alert, antigravity_session, build, coord_antigravity, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
 from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model_name_ok, Desk, adapter_kind, coordinator_adapter_kind, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
                    LANE_FIELD_SPECS, LANE_MERGE_BATCH, TARGET_FIELD_SPECS, WATCH_TIMEOUT_MIN,
                    lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
@@ -2600,7 +2600,7 @@ def cmd_web(a):
     desk = Desk.find(a.desk)
     if session_vars():  # an ordinary Claude Code or Antigravity session: the address would be in its context
         sv = session_vars()
-        is_ag = all(k.startswith("ANTIGRAVITY_") or k == "HANSA_COORDINATOR_PID" for k in sv)
+        is_ag = antigravity_session(sv)
         who = "an Antigravity session" if is_ag else "a Claude Code session"
         starter = "Antigravity" if is_ag else "Claude Code"
         port, me = a.port or web_port(desk), Path(__file__).resolve().parent.parent / "bin" / "hansa"
