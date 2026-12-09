@@ -1224,7 +1224,14 @@ under the desk's 0700 `secrets/` folder. Services needing an encryption key, sig
 or access token get the same protection. Hansa removes the keys it knows from
 new records and displayed text, and replaces the signature value of a signed
 address it shows or records (an AWS, Azure, Google Cloud or GitHub asset
-address, or a long `token`, `signature` or `sig` parameter). Status and the
+address, or a long `token`, `signature` or `sig` parameter). It reads escaped
+slashes (`\/`), ampersands written as `\u0026`, `&amp;`, `&#38;` or `&#x26;`,
+percent-encoded parameter names and one percent-encoded address in a query value,
+and can miss signatures when parameters are separated by `;`, values are quoted
+or follow a space, a colour code interrupts the query, an address spans two
+lines or an address is nested more than one level deep. Logs of releases that
+ended before this redaction was available keep their original contents, and
+`hansa release --show` redacts signatures when it displays them. Status and the
 page show a hidden address and each entry's last result. Saving a secret scrubs
 the task, request and try files covered by `Desk.scrub` and protects later
 merges. The append-only event log

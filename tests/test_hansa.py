@@ -7312,6 +7312,19 @@ class DeskTest(DeskCase):
         self.assertEqual(self.desk.redact(text),
                          'json "https:\\/\\/blob.invalid\\/c\\/a?sig=[redacted]&se=2099-01-01"')
 
+    def test_redact_reads_a_json_written_github_jwt(self):
+        text = r'{"url":"https:\/\/assets.invalid\/demo?jwt=eyJhbGciOiJub25lIn0.ZGVtbw.bWFkZXVw"}'
+        with unittest.mock.patch("hansa.desk._GITHUB_ASSET_DOMAIN", "assets.invalid"):
+            self.assertEqual(self.desk.redact(text), r'{"url":"https:\/\/assets.invalid\/demo?jwt=[redacted]"}')
+
+    def test_redact_reads_an_escaped_slash_in_a_json_written_value(self):
+        text = r'{"url":"https:\/\/blob.invalid\/c?se=2099&sig=ab\/cdefghijklmnopqrst"}'
+        self.assertEqual(self.desk.redact(text), r'{"url":"https:\/\/blob.invalid\/c?se=2099&sig=[redacted]"}')
+
+    def test_redact_reads_an_escaped_slash_in_a_value_with_a_plain_scheme(self):
+        text = r"https://blob.invalid/c?se=2099&sig=ab\/cdefghijklmnopqrst"
+        self.assertEqual(self.desk.redact(text), "https://blob.invalid/c?se=2099&sig=[redacted]")
+
     def test_redact_does_not_slow_down_on_a_long_run_of_closing_parentheses(self):
         text = "https://cache.invalid/a?token=abc" + ")" * 200000 + "，然后"
         started = time.monotonic()
@@ -7334,12 +7347,66 @@ class DeskTest(DeskCase):
         self.assertEqual(self.desk.redact(text),
                          "https://cache.invalid/a?token=[redacted]#token=demo_fedcba9876543210")
 
-    def test_redact_reads_an_address_written_with_ampersand_entities_as_it_is(self):
-        for separator in ("&amp;", "&"):
+    def test_redact_reads_go_json_ampersands(self):
+        text = r'{"url":"https://store.invalid/a?part=1\u0026X-Amz-Signature=demo\u0026part=2"}'
+        self.assertEqual(self.desk.redact(text),
+                         r'{"url":"https://store.invalid/a?part=1\u0026X-Amz-Signature=[redacted]\u0026part=2"}')
+
+    def test_redact_reads_go_ampersands_in_plain_text(self):
+        text = r"GET https://blob.invalid/a?se=2099\u0026sig=demo"
+        self.assertEqual(self.desk.redact(text), r"GET https://blob.invalid/a?se=2099\u0026sig=[redacted]")
+
+    def test_redact_reads_html_ampersands_and_keeps_them_as_written(self):
+        for separator in ("&amp;", "&#38;", "&#x26;"):
             with self.subTest(separator=separator):
-                text = f"https://cache.invalid/a?X-Amz-Signature=abc{separator}X-Amz-Credential=DEMO"
-                self.assertEqual(self.desk.redact(text),
-                                 f"https://cache.invalid/a?X-Amz-Signature=[redacted]{separator}X-Amz-Credential=DEMO")
+                prefix = f"https://store.invalid/a?X-Amz-Date=1{separator}X-Amz-Signature="
+                suffix = f"{separator}X-Amz-Credential=DEMO#part{separator}X-Amz-Signature=fragment"
+                self.assertEqual(self.desk.redact(prefix + "demo" + suffix), prefix + "[redacted]" + suffix)
+
+    def test_redact_reads_percent_encoded_parameter_names(self):
+        for query, expected in (
+                ("X%2DAmz%2dSignature=demo", "X%2DAmz%2dSignature=[redacted]"),
+                ("tok%65n=demo_0123456789abcdef", "tok%65n=[redacted]"),
+                ("%73%69%67=demo&%73e=2099", "%73%69%67=[redacted]&%73e=2099"),
+                ("%2573ig=demo&se=2099", "%2573ig=demo&se=2099")):
+            with self.subTest(query=query):
+                base = "https://cache.invalid/a?"
+                self.assertEqual(self.desk.redact(base + query), base + expected)
+
+    def test_redact_reads_a_percent_encoded_address_in_a_query_value(self):
+        for prefix, suffix, signature in (
+                ("https://a.invalid/login?next=https%3A%2F%2Fb.invalid%2Fo%3FX-Amz-Signature%3D",
+                 "%26x%3D1&part=2", "demo"),
+                ("https://a.invalid/login?part=2&next=htt%70s%3a%2f%2fblob.invalid%2Fc%3F%2573ig%3d",
+                 "%26%2573e%3d2099%23sig%3dfragment#part", "de%6do%252F")):
+            with self.subTest(prefix=prefix):
+                replaced = prefix + "[redacted]" + suffix
+                self.assertEqual(self.desk.redact(prefix + signature + suffix), replaced)
+                self.assertEqual(self.desk.redact(replaced), replaced)
+
+    def test_redact_keeps_trailing_punctuation_before_glued_text(self):
+        text = "[包](https://cache.invalid/a?token=demo_0123456789abcdef)。"
+        self.assertEqual(self.desk.redact(text), "[包](https://cache.invalid/a?token=[redacted])。")
+
+    def test_redact_does_not_slow_down_on_long_runs_of_encoded_separators(self):
+        for separator in (r"\u0026", "&amp;", "&#38;", "&#x26;", "%26"):
+            with self.subTest(separator=separator):
+                base = ("https://a.invalid/login?next=https%3A%2F%2Fb.invalid%2Fa%3Fx%3D1" if separator == "%26"
+                        else "https://cache.invalid/a?x=1")
+                prefix = base + separator * 200000 + ("X-Amz-Signature%3D" if separator == "%26" else "X-Amz-Signature=")
+                started = time.monotonic()
+                self.assertEqual(self.desk.redact(prefix + "demo"), prefix + "[redacted]")
+                self.assertLess(time.monotonic() - started, 10)
+
+    def test_redact_keeps_unsupported_query_forms_as_written(self):
+        for query in ('x=1;X-Amz-Signature=demo', 'token="demo_0123456789abcdef"',
+                      'token= demo_0123456789abcdef', 'X-Amz-\x1b[31mSignature=demo',
+                      'x=1\n&X-Amz-Signature=demo',
+                      'next=https%3A%2F%2Fa.invalid%2Fa%3Fnext%3D'
+                      'https%253A%252F%252Fb.invalid%252Fa%253FX-Amz-Signature%253Ddemo'):
+            with self.subTest(query=query):
+                text = f"https://cache.invalid/a?{query}"
+                self.assertEqual(self.desk.redact(text), text)
 
     def test_redact_replaces_a_known_key_before_a_signed_address_value(self):
         key = "sk-demo-signed-address-123456"
