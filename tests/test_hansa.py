@@ -11687,6 +11687,39 @@ class DeskTest(DeskCase):
         self.assertEqual(len(kept), 1, sorted(f.name for f in folder.iterdir()))
         self.assertIn("moved " + mark, kept[0].read_text())
 
+    def test_blocked_cleanup_waits_for_the_repack_before_checking_for_info_refs(self):
+        from hansa import run, run_results
+        tid = self.desk.new_task("Edit the badge")
+        wt, base = run.prepare(self.desk, "a", self.desk.settings()["lanes"]["a"], self.desk.meta(tid))
+        info = self.repo / ".git" / "info" / "refs"
+        info.unlink(missing_ok=True)
+        # The first repack runs in the main checkout. The second belongs to a different repository.
+        jobs = {1: str(self.repo.resolve()), 2: str(self.tmp / "other")}
+
+        def finish_repack(_):
+            jobs.pop(1)
+            info.write_text(f"{base}\trefs/heads/task/{tid}\n")
+
+        clock = types.SimpleNamespace(monotonic=time.monotonic, sleep=finish_repack)
+        commands = {1: ["git", "-c", "core.quotePath=false", "repack"], 2: ["git", "maintenance", "run"]}
+        with unittest.mock.patch.object(run_results, "process_table", return_value=jobs), \
+                unittest.mock.patch.object(run_results, "proc_args", side_effect=commands.__getitem__), \
+                unittest.mock.patch.object(run_results, "proc_cwd", lambda pid, **kw: jobs[pid]), \
+                unittest.mock.patch.object(run_results, "time", clock):
+            self.assertEqual(run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main"), [])
+            self.assertEqual(info.read_text(), f"{base}\trefs/heads/main\n")
+            info.unlink()
+            self.assertEqual(run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main"), [])
+            self.assertFalse(info.exists())
+
+            jobs[1] = str(wt.resolve())  # another refresh in a linked worktree outlasts the wait
+            commands[1] = ["git", "update-server-info"]
+            clock.monotonic = unittest.mock.Mock(side_effect=[0, 60])
+            info.write_text("previous advertisement\n")
+            [problem] = run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main")
+            self.assertIn("git update-server-info", problem)
+            self.assertEqual(info.read_text(), "previous advertisement\n")
+
     def test_the_end_repair_records_a_blocked_end_whose_event_was_lost(self):
         tid = self.desk.new_task("Fix the badge")
         self.desk.update(tid, state="blocked", error="stopped", provider="claude", finished=time.time(),

@@ -625,8 +625,8 @@ def proc_args(pid):
         return None
 
 
-def proc_cwd(pid) -> str:
-    """A process's working folder; '' when it cannot be read. On macOS through libproc (as working_in), else lsof."""
+def proc_cwd(pid, *, try_lsof=True) -> str:
+    """A process's working folder; '' when unreadable. On macOS use libproc, optionally falling back to lsof."""
     try:
         return os.readlink(f"/proc/{pid}/cwd")
     except OSError:
@@ -640,6 +640,8 @@ def proc_cwd(pid) -> str:
             return buf.raw[152:152 + 1024].split(b"\0")[0].decode()
     except (ImportError, OSError, ValueError, UnicodeDecodeError):
         pass
+    if not try_lsof:
+        return ""
     try:
         r = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True,
                            timeout=10)

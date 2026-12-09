@@ -16,7 +16,7 @@ from .desk import (
     LANE_MAX_TURNS, LANE_TIMEOUT_MIN, event_log_lock, event_record, Desk, provider_entry, now,
     message_fallback, read_json, task_message, write_bytes, write_json, write_text,
 )
-from .run_processes import oom_result, oom_text, KILLED_EXITS, sweep
+from .run_processes import oom_result, oom_text, KILLED_EXITS, proc_args, proc_cwd, process_table, sweep
 from .run_providers import (
     CREDIT_LOW, TRIES, LIMIT_RETURNS, credit_plan_text, rest_provider, provider_rest_news, model_text,
     attempt_used_try, tries_used, adapter_of, worker_adapter, run_diagnostic, safety_stopped,
@@ -402,6 +402,63 @@ def _tries_of(desk: Desk, wt: Path, tid: str) -> list:
     return [r for r in out.splitlines() if r == f"refs/heads/task/{tid}" or r.startswith(f"refs/heads/task/{tid}-try")]
 
 
+def _maintenance_command(argv) -> bool:
+    if not argv:
+        return False
+    writers = ("maintenance", "gc", "repack", "update-server-info")
+    program = os.path.basename(argv[0])
+    if program != "git":
+        return program.startswith("git-") and program[4:] in writers
+    words = iter(argv[1:])
+    for word in words:
+        if word in ("-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+            next(words, None)
+        elif not word.startswith("-"):
+            return word in writers
+    return False
+
+
+def _maintenance_may_be_running(common: Path) -> bool:
+    table = process_table()
+    if not table:  # the process list could not be read
+        return True
+    for pid in table:
+        if not _maintenance_command(proc_args(pid)):
+            continue
+        cwd = proc_cwd(pid, try_lsof=False)
+        if not cwd:  # may just have exited; look again without waiting for lsof
+            return True
+        root = Path(cwd)
+        if root == common or root.parent == common / "worktrees":
+            return True
+        gitdir = (root / ".git").resolve()
+        line, _ = _plain_text(gitdir)
+        if line and line.startswith("gitdir:"):
+            gitdir = (root / line[len("gitdir:"):].strip()).resolve()
+        if gitdir == common or gitdir.parent == common / "worktrees":
+            return True
+    return False
+
+
+def _refresh_server_info(desk: Desk, wt: Path, common: Path) -> list:
+    """A host-side merge can leave a repack in another worktree, outside the blocked run's sweep.
+    Git's auto-maintenance need not hold maintenance.lock or gc.pid while it writes info/refs.
+    Another lane's update-server-info may also be publishing refs it read before ours were removed."""
+    deadline = time.monotonic() + 5
+    while _maintenance_may_be_running(common):
+        if time.monotonic() >= deadline:
+            return ["hansa could not confirm git maintenance had finished. If info/refs exists after maintenance, "
+                    "run git update-server-info"]
+        time.sleep(0.1)
+    # Check after waiting: the repack may have just published info/refs for the first time.
+    if (common / "info" / "refs").is_file():
+        try:
+            wgit(desk, wt, "update-server-info")
+        except (RuntimeError, OSError):
+            return ["hansa could not refresh info/refs with git update-server-info"]
+    return []
+
+
 def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=frozenset()) -> list:
     """After a blocked end: leave nothing in the lane's repository that names or holds what the task's runs made since
     `origin` (where its first try began), and the commits `made` (_made_by_run: off its branches too): the worktree
@@ -462,6 +519,7 @@ def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=
         kept = [x for x in lines if not set(x.split(b" ", 2)[:2]) & {c.encode() for c in own}]
         if kept != lines:
             log.write_bytes(b"".join(kept))
+    problems.extend(_refresh_server_info(desk, wt, folder.resolve().parent.parent))
     return problems
 
 
