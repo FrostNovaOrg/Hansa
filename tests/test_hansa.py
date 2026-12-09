@@ -5590,14 +5590,16 @@ class CoordinatorUpTest(unittest.TestCase):
                    "hansa goal add x", "hansa gaps mark n1 fixed why", "hansa ask x", "grep x f | sh", "rm -rf x",
                    "find . -delete", "find . -exec rm {} ;", "echo $(id)", "cat f > g", "hansa show t1; hansa merge t1"):
             self.assertNotEqual(helper_bash.refusal(no), "", no)
+        # rg, file and diff are no longer reading commands: every spelling is refused as one of them, options and all
+        for no in ("rg x .", "rg --pre=x p", "rg -n x f", "rg --passthru x f", "rg -- --pre f",
+                   "rg --pre=rm x f", "rg --pre rm x f", "rg --pre-glob '*.x' x f", "rg --pr=rm x f",
+                   "rg -z x f", "rg -nz x f", "rg --search-zip x f", "rg --hostname-bin=sh x f",
+                   "file x", "file f", "file -C -m x", "file --compile -m magic", "file --comp -m magic",
+                   "diff a b", "diff --p -r a b"):
+            with self.subTest(command=no):
+                self.assertIn("is not one of the reading commands", helper_bash.refusal(no), no)
         # each form that runs a program or writes a file, with why it is refused
-        for no, why in (("rg --pre=rm x f", "rg --pre runs"), ("rg --pre rm x f", "rg --pre runs"),
-                        ("rg --pre-glob '*.x' x f", "rg --pre-glob runs"), ("rg --pr=rm x f", "rg --pr runs"),
-                        ("rg -z x f", "rg -z runs"), ("rg -nz x f", "rg -nz runs"), ("rg --search-zip x f", "runs"),
-                        ("rg --hostname-bin=sh x f", "rg --hostname-bin runs"),
-                        ("file -C -m magic", "file -C runs"), ("file --compile -m magic", "file --compile runs"),
-                        ("file --comp -m magic", "file --comp runs"),
-                        ("find . -execdir rm {} +", "find runs or writes"), ("find . -ok rm {} ;", "more than one"),
+        for no, why in (("find . -execdir rm {} +", "find runs or writes"), ("find . -ok rm {} ;", "more than one"),
                         ("find . -fprint out", "find runs or writes"), ("find . -fls out", "find runs or writes"),
                         ("sort -o out f", "sort is not one of"), ("sort --compress-program=sh f", "sort is not one of"),
                         ("sed -i s/a/b/ f", "sed is not one of"), ("sed -n w/out f", "sed is not one of"),
@@ -5613,7 +5615,9 @@ class CoordinatorUpTest(unittest.TestCase):
             self.assertIn(why, helper_bash.refusal(no), no)
         self.assertIn("changes something", helper_bash.refusal("hansa desks --forget /x"))
         self.assertIn("changes something", helper_bash.refusal("hansa desks --json --forget /x"))
-        for ok in ("hansa desks", "hansa desks --json", "rg -n x f", "rg --passthru x f", "rg -- --pre f", "file f", "diff a b", "tail -n 5 f", "wc -l f",
+        # in another reading command's words a glob is still the shell's to expand, so these pass as before
+        for ok in ("hansa desks", "hansa desks --json", "grep -rn x .", "grep -rn x *.py", "ls *.md",
+                   "cat docs/*.md", "head -n 5 f", "tail -n 5 f", "wc -l *", "stat f", "pwd",
                    "hansa explain lane a", "hansa changelog a"):
             self.assertEqual(helper_bash.refusal(ok), "", ok)
         script = Path(helper_bash.__file__)
@@ -5640,6 +5644,57 @@ class CoordinatorUpTest(unittest.TestCase):
         for ok in ("cat notes#1.md", 'grep -n "# Round" plan.md', 'cat "a>b"', r"cat a\>b", "cat #notes"):
             with self.subTest(command=ok):
                 self.assertEqual(helper_bash.refusal(ok), "", ok)
+        # the words of a find or hansa command decide whether it only reads, so outside quotes only letters, digits,
+        # blanks and _ @ % + = : , . / ~ - may stand there: a pattern or a brace the shell would expand is refused
+        for no in ("find *", "find . -name *.py", "find . ?delete", "find . [-]delete", "find . -dele[t]e",
+                   "find . -delet#e", "find . -name x -{delete,print}", "hansa show t1?", "hansa notes arch*",
+                   "hansa notes {archive,plan.md} H",
+                   # braces a shell expands though they hold no plain comma or `..`: zsh takes a range whose dots
+                   # are escaped, bash reads on past a } that has no comma before it
+                   r"find . -dele{t\..t}e", r"find . -{d\..d}elete", r"hansa notes ar{c\..c}hive",
+                   "find . -name {a},-o,-delete}", "hansa notes {a},archive}",
+                   # and so is any other character outside the list, even where no shell expands it
+                   "find . -name a{2}", r"find . -name \*.py", r"find . -name \{a,b\}", "find . ! -name x",
+                   "hansa git a show HEAD^", "find . -name caf\u00e9", "find . -name a\u00a0b", "find . -name a\x0bb",
+                   # a backslash passes only inside '...': inside "..." the shell keeps some and drops others
+                   'find . -name "a\\"b"', 'find . -name "a\\b"', 'hansa git a grep -n "a\\\\b" alpha',
+                   r"hansa show t1\ "):
+            with self.subTest(command=no):
+                self.assertIn("single quotes", helper_bash.refusal(no), no)
+        self.assertIn("in a find command '*' may not stand outside quotes", helper_bash.refusal("find . -name *.py"))
+        self.assertIn("in a hansa command '^' may not stand outside quotes",
+                      helper_bash.refusal("hansa git a show HEAD^"))
+        self.assertIn("a backslash may stand only inside single quotes", helper_bash.refusal(r"find . -name \*.py"))
+        self.assertIn("a backslash may stand only inside single quotes", helper_bash.refusal('find . -name "a\\"b"'))
+        # a command that is refused for what it does keeps that reason
+        self.assertIn("changes something", helper_bash.refusal("hansa merge {a,b}"))
+        self.assertIn("find runs or writes", helper_bash.refusal("find . -name *.py -delete"))
+        # inside '...' anything may stand, inside "..." anything but a backslash; the listed characters need no quotes
+        for ok in ("find . -name '*.py'", 'find . -name "*.py"', "find . -name 'a[bc]#'", "find . -name '{a,b}'",
+                   "find . -name 'a{2}'", "find . -name '{}'", "find . '!' -name x", "find ~/src -name x",
+                   r"find . -name 'a\*b'", "find . -name 'a\\'", "find . -name \"it's*\"", "find . -name 'say \"hi\"*'",
+                   "find\t.  -type f -newer a_b@c%d+e=f:g,h.i/j~k-l", "find . -name ''", "find . -name 'caf\u00e9'",
+                   "hansa git a grep -n -e 'a.*b' alpha -- 'hansa/*.py'", "hansa git a log --format=%h -5 alpha",
+                   "hansa git a show alpha:hansa/desk.py", "hansa git a show 'HEAD^'", "hansa show t12 --report"):
+            with self.subTest(command=ok):
+                self.assertEqual(helper_bash.refusal(ok), "", ok)
+        # no other reading program has an option that runs or writes: whatever the shell makes of a word there is
+        # only read, so globs, braces and backslashes pass in those commands, quoted or not
+        for ok in ("cat a{1,2}.txt", "ls {a,b}", "grep x f{1..3}", "grep -n '{a,b}' f", r"grep -n \{a,b\} f",
+                   "grep -n 'a{2}' f", "grep -n a{2} f", "ls *.md", "grep -rn x *.py", "ls [ab]?", r"cat a\ b",
+                   'grep -n "a\\"b" f', "grep -n x f{1\\..3}", "cat {a},b}", "grep -c ! f", "ls caf\u00e9"):
+            with self.subTest(command=ok):
+                self.assertEqual(helper_bash.refusal(ok), "", ok)
+        # a find action is refused in any quoting
+        for no in ("find . -delete", "find . '-delete'", r"find . \-delete", 'find . "-delete"', "find . -'delete'",
+                   'find . "-exec" x \';\''):
+            with self.subTest(command=no):
+                self.assertNotEqual(helper_bash.refusal(no), "", no)
+        # quotes that do not close are no command, in a find command as in any other
+        for no in ("find . -name 'a", 'find . -name "a', "find . -name a\\", "find . -name 'a'\\''", "hansa show 't1",
+                   "cat 'a"):
+            with self.subTest(command=no):
+                self.assertIn("cannot be read as one command", helper_bash.refusal(no), no)
         # a NUL byte can end a command where a reader of the string does not expect it
         for no in ("cat a\x00b", "hansa show t1\x00"):
             with self.subTest(command=no):
