@@ -241,6 +241,12 @@ def clean_env(desk: Desk, recorded: dict) -> dict:
            "LOGNAME": pw.pw_name, "SHELL": os.environ.get("SHELL", pw.pw_shell),
            "TERM": os.environ.get("TERM", "dumb")}
     env.update(start_env(desk, recorded))
+    if "HANSA_PYTHON" in env:  # the Python python_problem accepted, by its full path, never the text saved
+        python = accepted_python(desk, recorded)
+        if python:
+            env["HANSA_PYTHON"] = python
+        else:
+            del env["HANSA_PYTHON"]
     return env
 
 
@@ -2077,7 +2083,8 @@ def python_named(value: str, path) -> str:
 def accepted_pythons() -> list:
     """The interpreters a desk's record may have bin/hansa run hansa with (python_problem): the one bin/hansa picks
     in this hansa's own environment (HANSA_PYTHON, else this installation's .venv, else python3 on the PATH), and
-    the one this hansa runs on (bin/hansa ran that, a relative HANSA_PYTHON's among them)."""
+    the one this hansa runs on (bin/hansa ran that, a relative HANSA_PYTHON's among them). Full paths only: hansa up
+    replays one of them (accepted_python)."""
     given = os.environ.get("HANSA_PYTHON") or ""
     if given:
         mine = python_named(given, os.environ.get("PATH"))
@@ -2085,7 +2092,7 @@ def accepted_pythons() -> list:
         venv = Path(__file__).absolute().parent.parent / ".venv" / "bin"
         mine = next((str(x) for x in (venv / "python3", venv / "python") if os.access(x, os.X_OK)), "") or \
             shutil.which("python3", path=os.environ.get("PATH", os.defpath)) or ""
-    return [x for x in (mine, sys.executable) if x]
+    return [x for x in (mine, sys.executable) if x and os.path.isabs(x)]
 
 
 def _same_python(a: str, b: str) -> bool:
@@ -2096,18 +2103,27 @@ def _same_python(a: str, b: str) -> bool:
     return _same_file(a, b) and _same_file(up_a, up_b) and _same_file(os.path.dirname(up_a), os.path.dirname(up_b))
 
 
+def accepted_python(desk: Desk, saved_env) -> str:
+    """The one of accepted_pythons a saved environment's HANSA_PYTHON names (the same file in the same place,
+    _same_python), by its own full path: what hansa up gives bin/hansa in place of the text saved (clean_env), so
+    neither a folder link on the way that is pointed elsewhere later nor a bare name that the started shell looks up
+    on a PATH of its own can make it run another. '' when it names none, or none of them."""
+    kept = start_env(desk, saved_env if isinstance(saved_env, dict) else {})
+    given = kept.get("HANSA_PYTHON") or ""  # bin/hansa takes an empty one for none
+    named = python_named(given, kept.get("PATH")) if given else ""
+    return next((x for x in accepted_pythons() if named and _same_python(named, x)), "")
+
+
 def python_problem(desk: Desk, saved_env) -> str:
     """Why a desk's record of a start is not run for the interpreter bin/hansa would run hansa with: '' when its saved
-    environment names no HANSA_PYTHON (bin/hansa picks as for any start), or names one of accepted_pythons (the same
-    file in the same place, _same_python). Guards against a record that names another interpreter, or one that is
-    gone; it goes when such records are signed."""
+    environment names no HANSA_PYTHON (bin/hansa picks as for any start), or names one of accepted_pythons
+    (accepted_python, which hansa up then replays). Guards against a record that names another interpreter, or one
+    that is gone; it goes when such records are signed."""
     kept = start_env(desk, saved_env if isinstance(saved_env, dict) else {})  # as clean_env's
     given = kept.get("HANSA_PYTHON") or ""  # bin/hansa takes an empty one for none
-    if not given:
+    if not given or accepted_python(desk, saved_env):
         return ""
-    named, mine = python_named(given, kept.get("PATH")), accepted_pythons()
-    if named and any(_same_python(named, x) for x in mine):
-        return ""
+    mine = accepted_pythons()
     return (f"its HANSA_PYTHON names {given}, which is not the Python this shell runs hansa with "
             f"({mine[0] if mine else 'none'}): if it is the Python meant, set HANSA_PYTHON to it in the shell that "
             f"runs hansa up; if not, start what it records once by hand, which records the Python of the shell it "

@@ -1412,8 +1412,8 @@ bound (or found its saved port held, below): the absolute path of
 its installation's `bin/hansa`, `--host`, `--every`, whether `--port` was given
 (and its value if so), and the variables
 that were set: `PATH`, `LANG`, every `LC_*` (including `LC_ALL`), `HANSA_CLAUDE`,
-`HANSA_TMUX`, `HANSA_PYTHON`, `CLAUDE_CONFIG_DIR`, `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`
-and `TMUX_TMPDIR`. In tmux it also saves the server and session. A socket in
+`HANSA_TMUX`, `HANSA_PYTHON`, `HANSA_ANTIGRAVITY_UI`, `CLAUDE_CONFIG_DIR`, `TMPDIR`, `XDG_RUNTIME_DIR`,
+`XDG_STATE_HOME` and `TMUX_TMPDIR`. In tmux it also saves the server and session. A socket in
 tmux's own directory is saved by server name (`-L`), so tmux can recreate the
 directory after a reboot; a custom socket keeps its path (`-S`). A manual
 foreground `hansa serve --port N` works as before and updates this record.
@@ -1443,7 +1443,8 @@ the Python `bin/hansa` runs hansa with, must be the one `bin/hansa` picks in
 `hansa up`'s own environment (`HANSA_PYTHON`, else the installation's `.venv`,
 else `python3` on its `PATH`) or the one `hansa up` runs on: the same file, named
 in the same folder below the same folder, since a virtual environment's Python is
-a link to another's. Otherwise `hansa up` starts nothing, the server
+a link to another's; `hansa up` then gives `bin/hansa` that accepted Python by its
+own full path, not the text the record saved. Otherwise `hansa up` starts nothing, the server
 included, and says in one sentence which record names what, for example
 `hansa up started nothing on DESK: in .../serve-start.json, the hansa it names
 (PATH) is not a hansa installation this account runs (this one, PATH, or one on

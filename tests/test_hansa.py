@@ -3278,6 +3278,75 @@ class UpTest(unittest.TestCase):
             self.assertEqual(launched.call_args.kwargs["env"]["HANSA_PYTHON"], str(given))
             coordinated.assert_called_once()
 
+    def server_env_on(self, recorded: dict, as_started=None) -> dict:
+        """hansa up, without tmux, on a serve record of these saved variables: the environment it starts the server's
+        bin/hansa with. as_started: called as it starts it, before bin/hansa would read that environment."""
+        from hansa import up
+        self.record(env=recorded)
+        (self.desk.state_dir / "web-port").write_text("9123")
+
+        def start(*args, **kw):
+            if as_started:
+                as_started()
+            return unittest.mock.Mock()
+        with unittest.mock.patch.object(up, "program", return_value=""), \
+                unittest.mock.patch.object(up, "server_state", side_effect=[self.gone, self.running]), \
+                unittest.mock.patch.object(up.subprocess, "Popen", side_effect=start) as launched:
+            said = self.say("up")
+        self.assertIn("server started", said)
+        return launched.call_args.kwargs["env"]
+
+    def test_up_replays_the_accepted_python_by_its_own_path_not_a_folder_link_the_record_names(self):
+        given = self.runnable(self.tmp / "py" / "bin" / "python3")  # the shell's own HANSA_PYTHON: never run here
+        other = self.runnable(self.tmp / "other" / "bin" / "python3")
+        os.environ["HANSA_PYTHON"] = str(given)
+        link = self.tmp / "linked"  # a folder link outside any desk, to the shell's Python's folder
+        link.symlink_to(self.tmp / "py", target_is_directory=True)
+
+        def pointed_elsewhere():  # after hansa up checked the record, before bin/hansa runs
+            link.unlink()
+            link.symlink_to(self.tmp / "other", target_is_directory=True)
+        env = self.server_env_on({"PATH": os.environ["PATH"], "HANSA_PYTHON": str(link / "bin" / "python3")},
+                                 pointed_elsewhere)
+        self.assertEqual(env["HANSA_PYTHON"], str(given))
+        self.assertTrue(os.path.samefile(env["HANSA_PYTHON"], given))
+        self.assertFalse(os.path.samefile(env["HANSA_PYTHON"], other))
+
+    def test_up_replays_the_accepted_python_by_its_own_path_for_a_bare_name_saved_without_a_path(self):
+        from hansa import up
+        given = self.runnable(self.tmp / "py" / "bin" / "python3")  # the shell's own HANSA_PYTHON: never run here
+        os.environ["HANSA_PYTHON"] = str(given)
+        # hansa up looks the name up on Python's default path, where it finds the shell's Python; the server's
+        # bin/hansa, started without a PATH, would look on its shell's own default, which may hold another python3
+        with unittest.mock.patch.object(up.os, "defpath", str(given.parent)):
+            env = self.server_env_on({"HANSA_PYTHON": "python3"})
+        self.assertNotIn("PATH", env)
+        self.assertEqual(env["HANSA_PYTHON"], str(given))
+
+    def test_up_all_refuses_a_listed_desks_recorded_python_that_is_not_this_shells(self):
+        from hansa import up
+        os.environ.pop("HANSA_PYTHON", None)
+        ran = self.tmp / "ran"
+        elsewhere = self.runnable(self.tmp / "opt" / "bin" / "python3")
+        elsewhere.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\n")
+        # the record's tmux only notes that it ran, so that nothing could start a real tmux server here
+        tmux = self.runnable(self.tmp / "tools" / "tmux")
+        tmux.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexit 1\n")
+        self.record(env={"PATH": os.environ["PATH"], "HANSA_TMUX": str(tmux), "HANSA_PYTHON": str(elsewhere)})
+        self.list_hansa(up.hansa_command())
+        # hansa up --all, as the menu, runs the listed desk's own installation: this hansa's bin/hansa, a process
+        # of its own that reads the desk's records
+        with self.outside_desk(), contextlib.redirect_stdout(io.StringIO()) as out, \
+                self.assertRaises(SystemExit) as failed:
+            main(["up", "--all"])
+        self.assertNotEqual(failed.exception.code, 0)
+        said = out.getvalue()
+        self.assertIn(f"Desk {self.desk.root}:", said)
+        self.assertIn(f"hansa up started nothing on {self.desk.root}: in {self.desk.state_dir / 'serve-start.json'}",
+                      said)
+        self.assertIn(f"its HANSA_PYTHON names {elsewhere}", said)
+        self.assertFalse(ran.exists())
+
     def assert_agy_not_replayed(self, cases: dict):
         """hansa up on serve records naming these HANSA_ANTIGRAVITY_BIN values (by case): the server starts as
         before, with none in its environment (an Antigravity coordinator runs its provider's antigravity_path)."""
@@ -4574,7 +4643,7 @@ class CoordinatorUpTest(unittest.TestCase):
                     self.assertNotIn("HANSA_ANTIGRAVITY_BIN", create.kwargs["env"])
                     self.assertNotIn("HANSA_ANTIGRAVITY_BIN", create.args[0][-1])  # nor in the pane's own env -i
 
-    AG_OLD ="11111111-aaaa-4aaa-8aaa-000000000001"
+    AG_OLD = "11111111-aaaa-4aaa-8aaa-000000000001"
     AG_NEW = "22222222-bbbb-4bbb-8bbb-000000000002"
 
     def antigravity_up(self, conversation, *, opens, at_look, known=()):
