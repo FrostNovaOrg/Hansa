@@ -3903,12 +3903,16 @@ _DISPLAY_BLOCK_CHARS = {**_DISPLAY_CHARS, ord("\t"): "\t", ord("·"): "·"}
 # with at least 16 base64url characters or percent escapes. The parameter's name, the host, the path, the other
 # parameters and the text around the address stay. Only the query is read, never the fragment. A value hansa
 # already replaced with a key's label (`[key of ...]`) is left as it is: the known keys go first.
-# An address JSON writes with escaped slashes (`https:\/\/host\/path`) is read too; its slashes stay as written.
+# JSON escapes and HTML entities for the query separator, percent-encoded names, and one percent-encoded address
+# in a query value are read without rewriting any of that syntax. Escaped slashes (`\/`) count as slashes.
 _SIGNED_ADDRESS = re.compile(r"https?:(?://|\\/\\/)(?:\[key of [^\]\n]{0,200}\]|[^\s<>\"'`])+", re.IGNORECASE)
 _SCHEME = re.compile(r"(?=https?:(?://|\\/\\/))", re.IGNORECASE)  # where a second address starts in one run
+_QUERY_BOUNDARY = re.compile(r"\\u0026|&(?:amp;|#38;|#[xX]26;)?|#|\Z")  # separators and the end of the query
+_PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 _TRAILING_CHARS = ").,;:!?]}"  # a sentence's punctuation after an address, kept as it is
 _VALUE_STOPS = frozenset(' "<>\\^{|}`')  # characters a query value cannot hold, besides control and non-ASCII
 _JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+_GITHUB_ASSET_DOMAIN = "githubusercontent.com"
 _AZURE_MARKS = frozenset(("sv", "se", "sp"))
 _GOOGLE_MARKS = frozenset(("googleaccessid", "expires"))
 
@@ -3933,13 +3937,12 @@ def _signature_like(value: str) -> bool:
 
 def _value_end(value: str, escaped: bool) -> int:
     """Where a query value ends: at the first character a query cannot hold, so text glued to the address
-    (Chinese text, a pipe, an ANSI sequence, a JSON `\\"`) stays after it; `\\/` is a slash in an address
-    JSON wrote."""
+    (Chinese text, a pipe, an ANSI sequence, a JSON `\\"`) stays after it. `\\/` counts as a slash."""
     for i, ch in enumerate(value):
         if escaped and ch == "\\" and value.startswith("\\/", i):
             continue
         if not "!" <= ch <= "~" or ch in _VALUE_STOPS:
-            return i
+            return len(value[:i].rstrip(_TRAILING_CHARS))
     return len(value)
 
 
@@ -3953,38 +3956,85 @@ def _address_host(url: str) -> str:
     return host.split(":", 1)[0].lower()
 
 
-def _redact_address(url: str) -> str:
-    """One address: the value of each signature parameter in its query replaced; the address itself when
-    nothing is replaced."""
+def _nested_signature_spans(value: str):
+    """Read one percent-encoded address at the start of a value and map its signature spans back to the value."""
+    # The longest supported scheme prefix is ten characters, or thirty when every character is escaped.
+    if not _SCHEME.match(urllib.parse.unquote(value[:30])):
+        return
+    offsets = []
+    parts = []
+    start = 0
+    for escape in _PERCENT_ESCAPE.finditer(value):
+        byte = int(escape[0][1:], 16)
+        # Keep escaped non-ASCII bytes inside the address and map them back to their original spelling.
+        parts.extend((value[start:escape.start()], chr(byte) if byte < 0x80 else "~"))
+        offsets.extend(range(start, escape.start()))
+        offsets.append(escape.start())
+        start = escape.end()
+    parts.append(value[start:])
+    offsets.extend(range(start, len(value) + 1))  # includes the end of the last decoded character
+    address = _SIGNED_ADDRESS.match("".join(parts))
+    if address:
+        for first, last in _signature_spans(address[0], nested=False):
+            yield offsets[first], offsets[last]
+
+
+def _signature_spans(url: str, *, nested: bool):
+    """The start and end of each signature value in one address, in order."""
     trimmed = url.rstrip(_TRAILING_CHARS)
-    suffix = url[len(trimmed):]
-    before, hash_mark, fragment = trimmed.partition("#")
-    base, question, query = before.partition("?")
+    question = trimmed.find("?")
+    if question < 0:
+        return
+    base = trimmed[:question]
     host = _address_host(base)
-    if not question or not host:
-        return url
-    escaped = bool(re.match(r"https?:\\/\\/", base, re.IGNORECASE))
-    params = [piece.partition("=") for piece in query.split("&")]
-    names = {name.lower() for name, _, _ in params}
-    replaced = False
-    out = []
-    for name, equals, value in params:
+    if not host or "#" in base:
+        return
+    escaped = "\\/" in trimmed
+    names = set()
+    params = []
+    start = question + 1
+    for boundary in _QUERY_BOUNDARY.finditer(trimmed, start):
+        name, equals, value = trimmed[start:boundary.start()].partition("=")
+        lowered = urllib.parse.unquote(name).lower()
+        names.add(lowered)
+        if equals:
+            params.append((lowered, start + len(name) + 1, value))
+        if boundary[0] in ("#", ""):
+            break
+        start = boundary.end()
+    for lowered, start, value in params:
         end = _value_end(value, escaped)
-        head, rest = value[:end], value[end:]
+        head = value[:end]
+        if head.startswith("["):  # a key's label or a signature already replaced
+            continue
         drop = False
-        if equals and not head.startswith("["):  # a key's label, already replaced
-            lowered = name.lower()
-            if lowered in ("x-amz-signature", "x-goog-signature"):
-                drop = True
-            elif lowered == "jwt":
-                drop = host.endswith("githubusercontent.com") and bool(_JWT.fullmatch(head))
-            elif lowered in ("token", "signature", "sig"):
-                marked = ((lowered == "signature" and _GOOGLE_MARKS <= names)
-                          or (lowered == "sig" and not _AZURE_MARKS.isdisjoint(names)))
-                drop = marked or _signature_like(head)
-        out.append(name + "=[redacted]" + rest if drop else name + equals + value)
-        replaced = replaced or drop
-    return base + "?" + "&".join(out) + hash_mark + fragment + suffix if replaced else url
+        if lowered in ("x-amz-signature", "x-goog-signature"):
+            drop = True
+        elif lowered == "jwt":
+            # A backslash ends the JWT, including when it starts an escaped slash.
+            head = head.partition("\\")[0]
+            end = len(head)
+            drop = host.endswith(_GITHUB_ASSET_DOMAIN) and bool(_JWT.fullmatch(head))
+        elif lowered in ("token", "signature", "sig"):
+            marked = ((lowered == "signature" and _GOOGLE_MARKS <= names)
+                      or (lowered == "sig" and not _AZURE_MARKS.isdisjoint(names)))
+            drop = marked or _signature_like(head)
+        if drop:
+            yield start, start + end
+        elif nested:
+            # The full query value can contain spaces inside a known key's label.
+            for first, last in _nested_signature_spans(value):
+                yield start + first, start + last
+
+
+def _redact_address(url: str) -> str:
+    """Rewrite only the recorded signature spans, preserving the address as it was written."""
+    parts = []
+    start = 0
+    for first, last in _signature_spans(url, nested=True):
+        parts.extend((url[start:first], "[redacted]"))
+        start = last
+    return "".join(parts) + url[start:] if parts else url
 
 
 def _redact_addresses(text: str) -> str:
