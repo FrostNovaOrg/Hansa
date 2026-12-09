@@ -852,8 +852,8 @@ class Dispatcher:
         token = SERVE_ERRORS.set(errors)
         try:
             self._tick()
-            with serve_step():  # recover interrupted note writes, including ends during setup or a task check
-                gaps.settle_queued(self.desk, self.tasks())
+            with serve_step():  # recover interrupted note writes from the round's last task snapshot
+                gaps.settle_queued(self.desk, self.read[1])
         finally:
             SERVE_ERRORS.reset(token)
         if errors:
