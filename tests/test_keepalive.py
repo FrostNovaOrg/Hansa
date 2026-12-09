@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from hansa.acp_host import lifecycle  # noqa: E402
-from hansa.acp_host.keepalive import CacheKeepaliveManager  # noqa: E402
+from hansa.acp_host.keepalive import MAX_IDLE_MINUTES, CacheKeepaliveManager  # noqa: E402
 
 WAIT_LIMIT_SEC = 5.0
 
@@ -322,6 +322,56 @@ class KeepaliveCompactionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.mgr._timer_task)
         await asyncio.wait_for(self.mgr._timer_task, WAIT_LIMIT_SEC)
 
+    async def test_worker_extension_pauses_at_idle_ceiling(self) -> None:
+        mgr = self.mgr
+        self.ping.return_value = {"ok": True, "cached_read_tokens": 1234}
+
+        async def advance(delay):
+            self.now += delay
+
+        with mock.patch.object(mgr, "_workers_active", return_value=True):
+            mgr.on_real_turn_end(200_000)
+            ceiling = self.now + MAX_IDLE_MINUTES * 60
+            self.now = ceiling - 17
+            await self.fire_timer()
+            self.assertEqual(mgr.last_cache_touch_ts, ceiling - 17)
+            with mock.patch("hansa.acp_host.keepalive.asyncio.sleep", advance):
+                await self.fire_timer()
+            status = mgr.status_dict()
+            self.assertEqual((status["state"], status["paused_reason"]), ("paused", "idle_ceiling"))
+            self.assertFalse(status["workers_extending"])
+            self.assertEqual(self.now, ceiling)
+            self.assertIn("reason=idle_ceiling", mgr.summary_text())
+            self.assertTrue(any("8 小时空闲上限" in line for line in self.logs))
+            self.compact.assert_awaited_once()
+            self.ping.assert_awaited_once()
+            self.assertIsNone(mgr._timer_task)
+
+            self.now += mgr.interval_sec
+            mgr.on_real_turn_end(200_000)
+            self.assertEqual(mgr.status_dict()["state"], "active")
+            self.assertEqual(mgr.paused_reason, "")
+            self.assertIsNotNone(mgr._timer_task)
+
+    async def test_worker_extension_continues_until_workers_finish_below_ceiling(self) -> None:
+        mgr = self.mgr
+        self.ping.return_value = {"ok": True, "cached_read_tokens": 1234}
+
+        with mock.patch.object(mgr, "_workers_active", return_value=True):
+            mgr.on_real_turn_end(200_000)
+            self.now += mgr.max_idle_minutes * 60 + mgr.interval_sec
+            await self.fire_timer()
+            status = mgr.status_dict()
+            self.assertEqual(status["state"], "active")
+            self.assertTrue(status["workers_extending"])
+            self.assertEqual(status["next_ping_in_sec"], mgr.interval_sec)
+            self.compact.assert_not_awaited()
+
+        await self.fire_timer()
+        self.assertEqual((mgr.status_dict()["state"], mgr.paused_reason), ("paused", "idle_expired"))
+        self.compact.assert_awaited_once()
+        self.ping.assert_awaited_once()
+
     async def test_wait_ends_at_idle_deadline_then_compacts_once(self) -> None:
         mgr = self.mgr
         self.assertEqual(mgr.status_dict()["max_idle_minutes"], 50)
@@ -357,7 +407,7 @@ class KeepaliveCompactionTest(unittest.IsolatedAsyncioTestCase):
     async def test_pre_sleep_eligibility_boundaries(self) -> None:
         for tokens, age, workers, paused, expected in (
             (199_999, 120, False, "", "pause:idle_expired"),
-            (200_001, 299, False, "", "pre_sleep_compact"),
+            (200_001, 299, False, "", "pre_sleep_compact:idle_expired"),
             (200_001, 300, False, "", "pause:idle_expired"),
             (200_001, 3600, False, "", "pause:idle_expired"),
             (200_001, self.now, False, "", "pause:idle_expired"),  # never touched
