@@ -2678,7 +2678,8 @@ def bad_messages(s: dict) -> list:
 
 
 def merge_hold_message(reason: str, commands: str) -> str:
-    return f"{reason}. Record the principal's answer with {commands}" if commands else ""
+    lead = f"{reason}. Record" if reason else "record"
+    return f"{lead} the principal's answer with {commands}" if commands else ""
 
 
 def task_message(ln, lane: str, tid: str, title: str) -> str:
@@ -4772,8 +4773,9 @@ class Desk:
                 targets[tid] = latest if roots.get(latest) == roots[tid] else tid
         return targets, holds
 
-    def merge_hold(self, tid: str, *, warn=None) -> tuple:
-        """Read only open links and their shared ancestry with the candidate. At landing the desk is locked."""
+    def merge_hold(self, tid: str, *, warn=None, past: bool = False) -> tuple:
+        """Read only open links and their shared ancestry with the candidate. At landing the desk is locked.
+        Return the live reason and close commands, or the past-tense note and no command for a stopped merge."""
         from .after import retry_roots
         try:
             asks = self.asks(strict=True)
@@ -4801,8 +4803,11 @@ class Desk:
         held = [a for a in links if roots.get(tid) and roots[a["holds_task"]] == roots[tid]]
         if not held:
             return "", ""
-        labels = [f"#{a['id']} {self.display_text(a['text'].splitlines()[0], width=None, quote=True)}" for a in held]
-        reason = f"{tid}'s merge is held by " + ", ".join(labels) + "; no flag overrides this"
+        labels = ", ".join(f"#{a['id']} {self.display_text(a['text'].splitlines()[0], width=None, quote=True)}"
+                           for a in held)
+        if past:
+            return f"{tid}'s merge was held by {labels}; nothing was merged then", ""
+        reason = f"{tid}'s merge is held by {labels}; no flag overrides this"
         commands = " · ".join(f'hansa ask --close {a["id"]} "<outcome>"' for a in held)
         return reason, commands
 

@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
-                   DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH,
+                   DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH, merge_hold_message,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
 from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, run_output_hidden, standing_verification,
@@ -439,7 +439,15 @@ def silent(r: dict) -> bool:
 
 def _todo_stopped_merge(r: dict) -> bool:
     return bool(r.get("held_before_check") or re.match(
-        r"^(?:its merge passed the check, but )?t[0-9]+'s merge is held by #", r.get("note") or ""))
+        r"^(?:its merge passed the check, but )?t[0-9]+'s merge (?:is|was) held by #", r.get("note") or ""))
+
+
+def _historical_merge_note(note: str) -> str:
+    # Older desks saved the live refusal, including its instructions, as the result of the attempt.
+    old = re.fullmatch(r"((?:its merge passed the check, but )?t[0-9]+'s merge) is held by (#.+); no flag "
+                       r"overrides this\. Record the principal's answer with hansa ask --close .+; nothing was merged",
+                       note)
+    return f"{old[1]} was held by {old[2]}; nothing was merged then" if old else note
 
 
 def check_interruption(r: dict) -> str:
@@ -496,7 +504,7 @@ def merge_failure_reason(r: dict) -> str:
     """The saved reason a merge stopped, including older results with advice but no note."""
     reason = (r.get("note") or r.get("conflict") or r.get("merge_error")
               or (f"the check failed (exit {r['exit']})" if r.get("exit") is not None else "the check failed"))
-    return reason.removeprefix("hansa: ")
+    return _historical_merge_note(reason.removeprefix("hansa: "))
 
 
 def recheck_step(r: dict, tid: str) -> str:
@@ -527,7 +535,8 @@ WAITED = "it waited its turn (it needed no check, and none ran), then was not me
 
 def waited_text(r: dict, *, describe=str) -> str:
     """Why a merge that waited its turn without a check was not merged (merge_check_result {waited: True})."""
-    note = str(r.get('note') or 'it could not be made').removesuffix('; nothing was merged')
+    note = _historical_merge_note(str(r.get('note') or 'it could not be made'))
+    note = note.removesuffix('; nothing was merged').removesuffix('; nothing was merged then')
     return f"{WAITED}: {describe(note)}"
 
 
@@ -568,7 +577,7 @@ def _merge_result_lines(m: dict, log: str = "") -> list:
     if interruption in ("checkout", "forbidden"):
         return [f"{'previous merge' if past else 'merge'} could not be made: "
                 + _error_text(merge_failure_reason(r).replace("nothing was merged", outcome))]
-    note = _error_text(r.get("note") or "")
+    note = _error_text(_historical_merge_note(r.get("note") or ""))
     if _todo_stopped_merge(r):
         return [f"{label} did not start: {note}" if r.get("held_before_check") else f"{label}: {note}"]
     if interruption == "setup":
@@ -1408,7 +1417,8 @@ def status(desk: Desk) -> dict:
                     "merge_check": (m.get("merge_check_result") or {}).get("ok"),
                     "merge_direct": bool((m.get("merge_check_result") or {}).get("direct")),
                     "merge_waited": bool((m.get("merge_check_result") or {}).get("waited")),
-                    "merge_note": (m.get("merge_check_result") or {}).get("note")
+                    **({"merge_held": True} if _todo_stopped_merge(m.get("merge_check_result") or {}) else {}),
+                    "merge_note": _historical_merge_note((m.get("merge_check_result") or {}).get("note") or "")
                     or f"exit {(m.get('merge_check_result') or {}).get('exit')}"}
                    for m in tasks if awaiting_review(m)],
         # failed work not put away (hansa close): the latest five, and how many there are in all
@@ -1630,6 +1640,7 @@ def status_text(st: dict) -> str:
                 + ("; check could not run (the machine's problem, not the task's)" if m.get("check_could_not_run")
                    else {True: "; check passed", False: "; check FAILED", None: ""}[m["check"]])
                 + (f"; merge: {waited_text({'note': m['merge_note']})}" if m.get("merge_waited") else
+                   f"; {m['merge_note']}" if m.get("merge_held") else
                    f"; merge could not be made ({m['merge_note']}), nothing merged" if m.get("merge_direct") else
                    f"; merge check FAILED ({m['merge_note']}), nothing merged" if m.get("merge_check") is False else "")
                 + (f"; verification {_verification_line(m['verify'])}" if m.get("verify") else "")
@@ -2154,9 +2165,9 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     if cancelling:
         meaning = "cancel requested; hansa serve will end it as cancelled within seconds"
     out = [head, f"title: {m['title']}", *task_text_lines(desk, m, full), f"meaning: {meaning}"]
-    hold = desk.merge_hold(m.get("parent", "") if verifying else tid, warn=out.append)
-    if hold[0]:
-        out.append(hold[0])
+    reason, commands = desk.merge_hold(m.get("parent", "") if verifying else tid, warn=out.append)
+    if reason and m["state"] != "merged":
+        out.append(reason)
     options = []
     if m.get("goal"):
         goal = goals.records(desk)[0].get(m["goal"], {})
@@ -2434,7 +2445,8 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
         out.append(f"usage {model}" + (f" ({len(runs)} runs, every try)" if len(runs) > 1 else "")
                    + f": in {u.get('in') or 0:,} · out {u.get('out') or 0:,} · cache read {u.get('cache_read') or 0:,}"
                    f" · cache write {u.get('cache_write') or 0:,}")
-    step = task_next_step(desk, m, heard=heard, v=v, verified_task=verified_task, hold=hold)
+    step = task_next_step(desk, m, heard=heard, v=v, verified_task=verified_task,
+                          close_hold=merge_hold_message("", commands))
     if step is not None:
         out.append("next: " + step)
     if next_step is not None:
@@ -2444,7 +2456,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     return "\n".join(out)
 
 
-def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None, hold=None) -> str | None:
+def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None, close_hold=None) -> str | None:
     """The task's next step for show and posts. Reuse the verification records when show has already read them."""
     from .run import blocked_held, blocked_next, verification_due, worker_adapter
     if m.get("blocked"):
@@ -2473,9 +2485,9 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None, ho
                 return (f"{kept}, and you can run hansa verify {m.get('parent')} to try again, "
                         f"raising the ceiling first if it was simply long ({limit})")
             return f"{kept}, and you can split the task or, if it was simply long, raise the ceiling ({limit})"
-    close_hold = ""
-    if state == "done":
-        _, close_hold = hold if hold is not None else desk.merge_hold(m.get("parent") if verifying else tid)
+    if state == "done" and close_hold is None:
+        _, commands = desk.merge_hold(m.get("parent") if verifying else tid)
+        close_hold = merge_hold_message("", commands)
     if verifying:
         if state == "done":
             if verified_task is None:

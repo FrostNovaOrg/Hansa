@@ -185,7 +185,7 @@ def _next_step(desk: Desk, tid: str) -> str:
         m = desk.meta(tid)
         hold = desk.merge_hold(m.get("parent") if m.get("kind") == "verify" else tid)
         refusal = merge_hold_message(*hold)
-        nxt = next_step(desk, m, heard=True, hold=(hold[0], refusal)) or ""
+        nxt = next_step(desk, m, heard=True, close_hold=refusal) or ""
         if refusal and refusal in nxt:
             return nxt
         if nxt and m.get("kind") == "verify" and m["state"] == "done":

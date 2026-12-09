@@ -607,7 +607,7 @@ def plain_merge(desk: Desk, tid: str, lane: dict) -> str | None:
         why = merge_landing_problem(desk, m, repo, name, tip, m["head"],  # a key saved meanwhile counts too
                                     message=merge_message(lane, m["lane"], tid, m["title"]), lane=lane)
         if why:
-            end_merge_check(desk, tid, {"ok": False, "onto": tip, "at": now(), "note": f"{why}; nothing was merged"})
+            end_merge_check(desk, tid, {"ok": False, "onto": tip, "at": now(), "note": why})
             return None
         try:
             git("merge", "--no-ff", "-m", merge_message(lane, m["lane"], tid, m["title"]), m["head"], cwd=repo,
@@ -635,9 +635,8 @@ def plain_merge(desk: Desk, tid: str, lane: dict) -> str | None:
 
 
 def _held_before_merge_check(desk: Desk, tid: str) -> bool:
-    if problem := merge_hold_problem(desk, tid):
-        end_merge_check(desk, tid, {"ok": False, "held_before_check": True, "at": now(),
-                                    "note": f"{problem}; nothing was merged"})
+    if problem := merge_hold_problem(desk, tid, past=True):
+        end_merge_check(desk, tid, {"ok": False, "held_before_check": True, "at": now(), "note": problem})
         return True
     return False
 
@@ -948,8 +947,9 @@ def landing_problem(desk: Desk, m: dict, repo, base: str, onto: str, commit: str
     return None
 
 
-def merge_hold_problem(desk: Desk, tid: str) -> str:
-    return merge_hold_message(*desk.merge_hold(tid, warn=lambda line: print(line, file=sys.stderr)))
+def merge_hold_problem(desk: Desk, tid: str, *, past: bool = False) -> str:
+    reason, commands = desk.merge_hold(tid, warn=lambda line: print(line, file=sys.stderr), past=past)
+    return reason if past else merge_hold_message(reason, commands)
 
 
 def merge_landing_problem(desk: Desk, m: dict, repo, name: str, onto: str, commit: str, *, message: str = "",
@@ -957,21 +957,21 @@ def merge_landing_problem(desk: Desk, m: dict, repo, name: str, onto: str, commi
     """Each task's own landing checks, against only what its merge adds; "" when it may land. A merge not made
     yet gives its message and lane, so that message and the lane's identity are scanned for forbidden words too;
     a merge already made (commit is the merge commit) gives neither: the range up to it holds them."""
-    if held := merge_hold_problem(desk, m["id"]):
+    if held := merge_hold_problem(desk, m["id"], past=True):
         return held
     found = landing_problem(desk, m, repo, name, onto, commit, checks=LANDING_CHECKS, message=message, lane=lane)
     if not found:
         return ""
     code, detail = found
     if code == "checkout":
-        return f"the checkout at {repo} is on {detail}, not {name}; the principal needs to switch it back"
-    if code == "uncommitted":
-        return f"the checkout at {repo} has uncommitted changes"
-    if code == "key":
-        return f"the change holds the key of {', '.join(detail)}"
-    if code == "words":
-        return words_text(desk, m["id"], detail)
-    return detail  # branch, base: their own text
+        detail = f"the checkout at {repo} is on {detail}, not {name}; the principal needs to switch it back"
+    elif code == "uncommitted":
+        detail = f"the checkout at {repo} has uncommitted changes"
+    elif code == "key":
+        detail = f"the change holds the key of {', '.join(detail)}"
+    elif code == "words":
+        detail = words_text(desk, m["id"], detail)
+    return f"{detail}; nothing was merged"
 
 
 def record_batch_landing(desk: Desk, saved: dict, journal: Path) -> dict:
@@ -1014,12 +1014,12 @@ def land_merge_batch(desk: Desk, tid: str, result: dict) -> dict:
         for entry in result["batch_commits"]:
             m = desk.meta(entry["task"])
             if m.get("lane") not in s["lanes"]:
-                why = f"lane {m.get('lane')} is no longer in settings"
+                why = f"lane {m.get('lane')} is no longer in settings; nothing was merged"
             else:
                 why = merge_landing_problem(desk, m, repo, name, entry["onto"], entry["commit"])
             if why:
                 failures[m["id"]] = {**result, "ok": False, "onto": entry["onto"], "commit": entry["commit"],
-                                       "note": f"its merge passed the check, but {why}; nothing was merged"}
+                                       "note": f"its merge passed the check, but {why}"}
         if failures:
             split_merge_batch(desk, tid, result)
             for member, failure in failures.items():
@@ -1099,10 +1099,9 @@ def land_merge(desk: Desk, tid: str, result: dict) -> dict | None:
             try:
                 git("merge", "--ff-only", "-q", result["commit"], cwd=repo, env={"HANSA_MERGING": "1"})
             except RuntimeError as e:
-                why = f"moving {name} to the checked merge failed ({str(e)[:200]})"
+                why = f"moving {name} to the checked merge failed ({str(e)[:200]}); nothing was merged"
         if why:
-            return end_merge_check(desk, tid, {**result, "ok": False, "note": f"its merge passed the check, but {why}; "
-                                                                              "nothing was merged"})
+            return end_merge_check(desk, tid, {**result, "ok": False, "note": f"its merge passed the check, but {why}"})
         m = record_merged(desk, tid, m, commit=result["commit"], repo=repo, base=name,
                           message_note=result.get("message_note") or mc.get("message_note"),
                           merge_check=None, merge_check_result=result)

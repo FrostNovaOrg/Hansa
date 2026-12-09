@@ -1952,7 +1952,8 @@ def cmd_ask(a):
                                   session=notify.session_here(), why=a.why, holds=a.holds, goal=a.goal or "",
                                   holds_task=a.task or "")
     print(f"to-do #{n} is on the principal's list; they answer in the conversation"
-          + (f". It holds the merge of {a.task} until closed" if a.task else ""))
+          + (f". It holds the merge of {a.task} until the principal has answered and you close it with their answer"
+             if a.task else ""))
 
 
 def _ask_arguments(ap, a) -> None:
@@ -4834,7 +4835,8 @@ def main(argv=None):
     p.add_argument("--why", default="", help="why only the principal can do it")
     p.add_argument("--goal", type=_record_reference, metavar="G", help="tie a new to-do to an open goal (not with --close)")
     p.add_argument("--holds", action="store_true", help="work waits on this to-do (otherwise work goes on)")
-    p.add_argument("--task", metavar="T", help="with --holds, prevent T and its retry chain from merging until closed")
+    p.add_argument("--task", metavar="T", help="with --holds, prevent T and its retry chain from merging until the "
+                                              "principal has answered and you close it with their answer")
     p.add_argument("--close", type=int, metavar="N", help="close open to-do #N of this desk with its outcome")
     p.add_argument("--closed", action="store_true", help="list the closed to-dos with their outcomes, newest first, "
                    "twenty at a time")
