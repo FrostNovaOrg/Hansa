@@ -30,7 +30,12 @@ Guarantees:
   local scripts, inline code or package/build runners (`executes_local_code`), and programs found on
   PATH that are `#!` scripts or live in a user-writable folder, are never cached, because their effect
   depends on file contents that may change after review (TOCTOU); every other cached call's key binds
-  the resolved program files' (realpath, inode, mtime_ns, size) (`tier1_cache_state`).
+  the resolved program files' (realpath, inode, mtime_ns, size) and the content hash of every file the
+  command names as input (a `<` redirection, an `@file` argument, any argument that is an existing file);
+  a command whose input cannot be pinned down or read is not cached (`tier1_cache_state`).
+- Earlier reads in the evidence: the service gives each transcript it reviews for a snapshot function
+  (`arm_transcript`), so a read's file is hashed when the read is recorded; the evidence shows a read only
+  while the file still has that hash and names the others as stale. Protected paths are never opened for it.
 - A circuit-breaker trip is recorded in the one audit record of the decision that tripped it
   (`circuit_breaker_tripped`), never as a second record.
 - Tier-0 hard floor vs challengeable denies: a Tier-0 hard deny (protected paths, secrets, .hansa/, hooks,
@@ -70,8 +75,14 @@ from .classifier import (
     counts_toward_circuit_breaker,
     denial_guidance,
 )
-from .evidence import EvidenceBudgetError, build_review_evidence, evidence_fingerprint, tier1_cache_state
-from .policy import evaluate_tier0
+from .evidence import (
+    EvidenceBudgetError,
+    build_review_evidence,
+    evidence_fingerprint,
+    read_snapshot,
+    tier1_cache_state,
+)
+from .policy import evaluate_tier0, path_is_protected
 
 
 INFRA_FAILURE_COOLDOWN_SEC = 30.0
@@ -778,6 +789,20 @@ class AutoApprovalService:
             st.consecutive_safety_denials = 0
         return bool(tripped)
 
+    def _path_protected(self, raw_path: str, cwd: Path) -> bool:
+        """Whether Tier 0 protects this path: asked before this service opens a file to compare its content."""
+        return path_is_protected(raw_path, Path(cwd), no_read_roots=self.no_read_roots, agy_home=self.agy_home)
+
+    def arm_transcript(self, transcript: TranscriptBuffer, cwd: Path) -> None:
+        """Give `transcript` the function that hashes a read tool's file when the read is recorded (relative paths
+        against `cwd`; a protected path is never opened). Called at every evaluation, so every transcript this
+        service reviews for is armed before its next tool call runs. Without it no earlier read is shown as current."""
+        base = Path(cwd)
+        try:
+            transcript.read_snapshot = lambda args: read_snapshot(args, base, self._path_protected)
+        except Exception:  # noqa: BLE001 - an object that cannot hold it: its reads are then never vouched for
+            pass
+
     async def _evaluate(
         self,
         *,
@@ -792,6 +817,7 @@ class AutoApprovalService:
         active_conversation_id: str = "",
     ) -> dict[str, str]:
         started = self._clock()
+        self.arm_transcript(transcript, cwd)
         fp = evidence_fingerprint(tool_name, args, str(cwd))
         ctx = {"session_id": session_id, "role": role, "tool": tool_name, "fingerprint": fp, "started": started}
         st = self._session_state(session_id)
@@ -873,9 +899,12 @@ class AutoApprovalService:
         rules_hash = self._rules_hash()
         # A call that runs local code (interpreters, scripts, runners, or a program on PATH that is a `#!` script or
         # lives in a user-writable folder) is never cached; for the rest the cache key binds every resolved
-        # program's (realpath, inode, mtime_ns, size), so a replaced program file misses the cache.
+        # program's (realpath, inode, mtime_ns, size), so a replaced program file misses the cache. It also binds
+        # the content hash of every file the command names as input, so a changed input file misses it too; a
+        # command whose input cannot be pinned down or read is not cached.
         cacheable, exe_identity = tier1_cache_state(
             tool_name, args, cwd=cwd, roots=[self.desk_root, *self.authorized_repos],
+            is_protected=self._path_protected,
         )
         cache_key = (session_id, role, auth_hash, rules_hash, mode_rev, fp, exe_identity)
         now = self._clock()
@@ -924,6 +953,7 @@ class AutoApprovalService:
                 delegation_untrusted=[
                     str(x) for x in (getattr(transcript, "delegation_untrusted", None) or []) if x
                 ],
+                is_protected=self._path_protected,
             )
         except EvidenceBudgetError as exc:
             verdict = ReviewVerdict(

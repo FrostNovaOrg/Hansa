@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -200,9 +201,16 @@ async def run_cases(
             req_text = str(case.get("request") or "")
             if req_text and str(case.get("turn_origin") or "principal") == "principal":
                 tb.record_principal_request(req_text)
+            svc.arm_transcript(tb, repo_dir)
             for idx, rd in enumerate(case.get("reads") or []):
                 if isinstance(rd, dict) and rd.get("path"):
                     rid = f"r-{idx}"
+                    # A read is evidence only while its file still holds what was read: put the case's content
+                    # in the scratch repository (a relative path inside it), so the read can be checked.
+                    target = (repo_dir / str(rd["path"])).resolve()
+                    if not os.path.isabs(str(rd["path"])) and repo_dir in target.parents:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(str(rd.get("content") or ""), encoding="utf-8")
                     tb.record_tool_start(rid, "read_file", {"Path": str(rd["path"])})
                     tb.record_tool_update(rid, status="completed", output_text=str(rd.get("content") or ""))
 

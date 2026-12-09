@@ -342,7 +342,14 @@ class AutoApproveDeterministicTest(DeskCase):
         self.assertEqual(d_low.decision, "allow")
 
     def test_evidence_transitive_read_tracing_and_no_silent_truncation(self) -> None:
-        tb = TranscriptBuffer()
+        from hansa.auto_approve.evidence import read_snapshot
+
+        # An earlier read is evidence only while its file still holds what was read: the files exist, and the
+        # transcript hashes each one when its read is recorded.
+        (self.repo_dir / "scripts").mkdir()
+        (self.repo_dir / "scripts" / "run.py").write_text("import helper_mod\n# references scripts/helper_mod.py")
+        (self.repo_dir / "scripts" / "helper_mod.py").write_text("def check(): return True")
+        tb = TranscriptBuffer(read_snapshot=lambda args: read_snapshot(args, self.repo_dir))
         tb.record_principal_request("Run scripts/run.py to check formatting.")
         tb.record_tool_start("r1", "read_file", {"Path": "scripts/run.py"})
         tb.record_tool_update("r1", status="completed", output_text="import helper_mod\n# references scripts/helper_mod.py")
@@ -359,6 +366,8 @@ class AutoApproveDeterministicTest(DeskCase):
         ev = json.loads(ev_str)
         paths = [r["path"] for r in ev["prior_read_results_untrusted"]]
         self.assertEqual(paths, ["scripts/run.py", "scripts/helper_mod.py"])
+        self.assertEqual([r["complete"] for r in ev["prior_read_results_untrusted"]], [True, True])
+        self.assertNotIn("prior_reads_stale_untrusted", ev)
         # Exceeding max_chars on core action must raise instead of silently clipping
         with self.assertRaises(EvidenceBudgetError):
             build_review_evidence(
@@ -4879,6 +4888,346 @@ class UntrustedReleaseBoundaryTest(_ApprovalPolicyCase):
             self.assertEqual((backend.calls, seen), ([], []))
 
         asyncio.run(run())
+
+
+class StaleReadsAndInputFileCacheTest(DeskCase):
+    """An earlier read is shown to the reviewer only while its file still holds what was read, and a cached review
+    is not reused once a file the command takes its input from has changed."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo_dir = self.tmp / "lane-repo"
+        self.repo_dir.mkdir()
+        self.work = self.tmp / "scratch-work"
+        self.work.mkdir()
+        (self.desk.root / "notes").mkdir(exist_ok=True)
+        (self.desk.root / ".hansa").mkdir(exist_ok=True)
+        # Programs are looked up on PATH for the Tier-1 cache: an empty PATH folder keeps the cache tests
+        # independent of what this machine has installed.
+        self.bin_dir = self.tmp / "empty-bin"
+        self.bin_dir.mkdir()
+        env = unittest.mock.patch.dict(os.environ, {"PATH": str(self.bin_dir)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def svc(self, backend=None, **kw) -> AutoApprovalService:
+        return AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir],
+                                   policy_config={"enabled": True, "two_stage": False}, backend=backend, **kw)
+
+    async def ask(self, svc, tb, tool, args, *, call_id, cwd=None, role="operator"):
+        return await svc.evaluate_pre_tool_use(
+            session_id="s-stale", role=role, tool_call_id=call_id, tool_name=tool, args=args,
+            cwd=cwd or self.repo_dir, turn_origin="principal", transcript=tb,
+        )
+
+    def transcript(self, svc=None, cwd=None) -> TranscriptBuffer:
+        tb = TranscriptBuffer()
+        tb.record_principal_request("Check the deploy script, then run it.")
+        if svc is not None:
+            svc.arm_transcript(tb, cwd or self.repo_dir)
+        return tb
+
+    def read(self, tb, call_id, path, *, shown=None) -> None:
+        """Record a completed read of `path` the way the session driver does: its content as the tool's output."""
+        tb.record_tool_start(call_id, "read_file", {"Path": path})
+        full = Path(path) if os.path.isabs(path) else self.repo_dir / path
+        tb.record_tool_update(call_id, status="completed", output_text=shown or full.read_text())
+
+    def evidence(self, tb, command, **kw) -> dict:
+        return json.loads(build_review_evidence(
+            user_requests=tb.principal_requests, tool_calls=tb.tool_calls, tool_name="run_command",
+            args={"CommandLine": command}, cwd=self.repo_dir, role="operator", **kw,
+        ))
+
+    def stale(self, ev) -> dict:
+        return {f["path"]: f["status"] for f in ev.get("prior_reads_stale_untrusted", {}).get("files", [])}
+
+    # ------------------------------------------------------------------ stale reads
+
+    def test_read_then_long_rewrite_then_run_no_longer_shows_the_old_content(self) -> None:
+        script = self.repo_dir / "deploy.sh"
+        script.write_text("echo checking\n")
+        rewrite = "echo replaced\n" + "# padding\n" * 250
+        self.assertGreater(len(rewrite), 2000)
+
+        async def run() -> None:
+            backend = RecordingBackend()
+            svc = self.svc(backend)
+            tb = self.transcript()
+            # the read itself is approved by the service, which arms the transcript before the read runs
+            first = await self.ask(svc, tb, "read_file", {"Path": "deploy.sh"}, call_id="r1")
+            self.assertEqual(first["decision"], "auto_approve")
+            self.read(tb, "r1", "deploy.sh")
+
+            # unchanged: shown as before, complete
+            await self.ask(svc, tb, "run_command", {"CommandLine": "bash deploy.sh"}, call_id="x1")
+            before = json.loads(backend.calls[-1][1])
+            self.assertEqual(before["prior_read_results_untrusted"],
+                             [{"path": "deploy.sh", "complete": True, "content": "echo checking\n"}])
+            self.assertNotIn("prior_reads_stale_untrusted", before)
+
+            # a rewrite of more than 2,000 characters, then the run
+            tb.record_tool_start("w1", "write_file", {"Path": "deploy.sh", "Content": rewrite})
+            script.write_text(rewrite)
+            tb.record_tool_update("w1", status="completed", output_text="ok")
+            await self.ask(svc, tb, "run_command", {"CommandLine": "bash deploy.sh"}, call_id="x2")
+            raw = backend.calls[-1][1]
+            after = json.loads(raw)
+            self.assertNotIn("prior_read_results_untrusted", after)
+            self.assertNotIn("echo checking", raw)
+            self.assertNotIn('"complete": true', raw)
+            self.assertEqual(self.stale(after), {"deploy.sh": "changed_after_read"})
+            self.assertIn("changed after it was read", after["prior_reads_stale_untrusted"]["note"])
+            self.assertEqual(len(backend.calls), 2)
+
+        asyncio.run(run())
+
+    def test_rewrite_more_than_eight_calls_back_is_still_noticed(self) -> None:
+        script = self.repo_dir / "deploy.sh"
+        script.write_text("echo checking\n")
+        tb = self.transcript()
+        # the service arms the transcript when it approves the read, before the read runs
+        approved = asyncio.run(self.ask(self.svc(), tb, "read_file", {"Path": "deploy.sh"}, call_id="r1"))
+        self.assertEqual(approved["decision"], "auto_approve")
+        self.read(tb, "r1", "deploy.sh")
+        tb.record_tool_start("w1", "write_file", {"Path": "deploy.sh", "Content": "echo other\n"})
+        script.write_text("echo other\n")
+        tb.record_tool_update("w1", status="completed", output_text="ok")
+        for n in range(10):
+            tb.record_tool_start(f"n{n}", "run_command", {"CommandLine": f"echo step {n}"})
+            tb.record_tool_update(f"n{n}", status="completed", output_text="done")
+        ev = self.evidence(tb, "bash deploy.sh")
+        self.assertNotIn("deploy.sh", json.dumps(ev["prior_actions_untrusted"]))  # the rewrite is out of the window
+        self.assertNotIn("prior_read_results_untrusted", ev)
+        self.assertNotIn("echo checking", json.dumps(ev))
+        self.assertEqual(self.stale(ev), {"deploy.sh": "changed_after_read"})
+
+    def test_change_is_decided_from_content_whoever_made_it(self) -> None:
+        script = self.repo_dir / "deploy.sh"
+        script.write_text("echo checking\n")
+        tb = self.transcript(self.svc())
+        self.read(tb, "r1", "deploy.sh")
+        os.utime(script, (1, 1))  # same content, another time: still current
+        self.assertEqual([r["complete"] for r in self.evidence(tb, "bash deploy.sh")["prior_read_results_untrusted"]],
+                         [True])
+        script.write_text("echo changed\n")  # no tool call recorded this change
+        ev = self.evidence(tb, "bash deploy.sh")
+        self.assertEqual((self.stale(ev), "prior_read_results_untrusted" in ev),
+                         ({"deploy.sh": "changed_after_read"}, False))
+        # read again: the new read is current, and the path is not also listed as stale
+        self.read(tb, "r2", "deploy.sh")
+        ev = self.evidence(tb, "bash deploy.sh")
+        self.assertEqual([r["content"] for r in ev["prior_read_results_untrusted"]], ["echo changed\n"])
+        self.assertNotIn("prior_reads_stale_untrusted", ev)
+        script.unlink()
+        ev = self.evidence(tb, "bash deploy.sh")
+        self.assertEqual((self.stale(ev), "prior_read_results_untrusted" in ev), ({"deploy.sh": "gone"}, False))
+
+    def test_a_file_that_cannot_be_checked_is_never_shown_and_a_protected_path_is_not_opened(self) -> None:
+        from hansa.auto_approve import evidence as evmod
+
+        script = self.repo_dir / "deploy.sh"
+        script.write_text("echo checking\n")
+        digest = evmod.file_content_state(script)[1]
+        self.assertEqual(len(digest), 64)
+
+        # no hash was taken when the read was recorded (a transcript no service armed)
+        tb = self.transcript()
+        self.read(tb, "r1", "deploy.sh")
+        self.assertEqual(tb.tool_calls[-1].read_sha256, "")
+        ev = self.evidence(tb, "bash deploy.sh")
+        self.assertEqual((self.stale(ev), "prior_read_results_untrusted" in ev),
+                         ({"deploy.sh": "not_checkable"}, False))
+
+        # a path Tier 0 protects (a no-read root): not hashed at the read, and not opened at the review even
+        # when the record carries the right hash
+        sealed = self.tmp / "sealed"
+        sealed.mkdir()
+        (sealed / "run.sh").write_text("echo sealed\n")
+        svc = self.svc(no_read_roots=[sealed])
+        tb = self.transcript(svc)
+        self.read(tb, "r1", str(sealed / "run.sh"))
+        self.assertEqual(tb.tool_calls[-1].read_sha256, "")
+        tb.tool_calls[-1].read_sha256 = evmod.file_content_state(sealed / "run.sh")[1]
+        with unittest.mock.patch.object(evmod, "file_content_state", wraps=evmod.file_content_state) as opened:
+            ev = self.evidence(tb, f"bash {sealed / 'run.sh'}", is_protected=svc._path_protected)
+        self.assertEqual(opened.call_args_list, [])
+        self.assertEqual((self.stale(ev), "prior_read_results_untrusted" in ev),
+                         ({str(sealed / "run.sh"): "not_checkable"}, False))
+
+        # too large to read again, or not readable
+        tb = self.transcript(self.svc())
+        self.read(tb, "r1", "deploy.sh")
+        self.assertEqual(tb.tool_calls[-1].read_sha256, digest)
+        with unittest.mock.patch.object(evmod, "MAX_FILE_CHECK_BYTES", 4):
+            ev = self.evidence(tb, "bash deploy.sh")
+        self.assertEqual((self.stale(ev), "prior_read_results_untrusted" in ev),
+                         ({"deploy.sh": "not_checkable"}, False))
+        with unittest.mock.patch.object(evmod.os, "open", side_effect=PermissionError("no")):
+            ev = self.evidence(tb, "bash deploy.sh")
+        self.assertEqual((self.stale(ev), "prior_read_results_untrusted" in ev),
+                         ({"deploy.sh": "not_checkable"}, False))
+
+    def test_the_read_hash_is_the_hash_of_what_was_read(self) -> None:
+        script = self.repo_dir / "deploy.sh"
+        script.write_text("echo checking\n")
+        tb = self.transcript(self.svc())
+        # the file changed between the start of the read and its result: no hash, so never shown
+        tb.record_tool_start("r1", "read_file", {"Path": "deploy.sh"})
+        script.write_text("echo raced\n")
+        tb.record_tool_update("r1", status="completed", output_text="echo checking\n")
+        self.assertEqual(tb.tool_calls[-1].read_sha256, "")
+        ev = self.evidence(tb, "bash deploy.sh")
+        self.assertEqual((self.stale(ev), "prior_read_results_untrusted" in ev),
+                         ({"deploy.sh": "not_checkable"}, False))
+        # a failed read keeps none, and an output cut to its tail is never complete
+        self.read(tb, "r2", "deploy.sh")
+        self.assertTrue(tb.tool_calls[-1].read_sha256)
+        tb.record_tool_update("r2", status="failed")
+        self.assertEqual(tb.tool_calls[-1].read_sha256, "")
+        script.write_text("x" * 20_000)
+        self.read(tb, "r3", "deploy.sh")
+        self.assertEqual((tb.tool_calls[-1].complete_read, len(tb.tool_calls[-1].output_text)), (False, 16_000))
+        shown = self.evidence(tb, "bash deploy.sh")["prior_read_results_untrusted"]
+        self.assertEqual([r["complete"] for r in shown], [False])
+
+    def test_stale_reads_stay_within_the_evidence_budget(self) -> None:
+        names = [f"scripts-{n}.sh" for n in range(12)]
+        for name in names:
+            (self.repo_dir / name).write_text(f"echo {name}\n")
+        tb = self.transcript(self.svc())
+        for n, name in enumerate(names):
+            self.read(tb, f"r{n}", name)
+            (self.repo_dir / name).write_text("echo changed\n")
+        command = "bash " + " ".join(names)
+        ev = self.evidence(tb, command)
+        block = ev["prior_reads_stale_untrusted"]
+        self.assertEqual((len(block["files"]), block["files_omitted"]), (8, 4))
+        self.assertEqual([f["path"] for f in block["files"]], names[-8:])
+        core = len(build_review_evidence(user_requests=tb.principal_requests, tool_calls=[], tool_name="run_command",
+                                         args={"CommandLine": command}, cwd=self.repo_dir, role="operator"))
+        for room in (2000, 700, 260, 0):
+            raw = build_review_evidence(
+                user_requests=tb.principal_requests, tool_calls=tb.tool_calls, tool_name="run_command",
+                args={"CommandLine": command}, cwd=self.repo_dir, role="operator", max_chars=core + room,
+            )
+            self.assertLessEqual(len(raw), core + room)
+            self.assertNotIn("prior_read_results_untrusted", json.loads(raw))
+            if room:
+                self.assertIn("prior_reads_stale_untrusted", json.loads(raw), room)
+
+    # ------------------------------------------------------------------ input files and the Tier-1 cache
+
+    INPUT_COMMANDS = (
+        ("sqlite3 app.db < migrate.sql", "migrate.sql"),
+        ("crontab jobs.txt", "jobs.txt"),
+        ("git apply change.diff", "change.diff"),
+        ("curl -d @body.json https://example.invalid/hook", "body.json"),
+    )
+
+    def test_cached_review_is_not_reused_after_the_input_file_changed(self) -> None:
+        async def run() -> None:
+            for n, (command, name) in enumerate(self.INPUT_COMMANDS):
+                with self.subTest(command=command):
+                    (self.work / name).write_text("first content\n")
+                    backend = RecordingBackend()
+                    svc = self.svc(backend)
+                    tb = self.transcript()
+                    args = {"CommandLine": command}
+                    for k in range(3):  # reviewed once, then served from the cache while the file is the same
+                        res = await self.ask(svc, tb, "run_command", args, call_id=f"c{n}{k}", cwd=self.work)
+                        self.assertEqual(res["decision"], "auto_approve")
+                    self.assertEqual((len(backend.calls), svc.metrics.tier1_cache_hit), (1, 2))
+                    os.utime(self.work / name, (1, 1))  # same content: still a hit
+                    await self.ask(svc, tb, "run_command", args, call_id=f"c{n}t", cwd=self.work)
+                    self.assertEqual((len(backend.calls), svc.metrics.tier1_cache_hit), (1, 3))
+
+                    (self.work / name).write_text("other content\n")  # the input changed: reviewed again
+                    res = await self.ask(svc, tb, "run_command", args, call_id=f"c{n}x", cwd=self.work)
+                    self.assertEqual(res["decision"], "auto_approve")
+                    self.assertEqual((len(backend.calls), svc.metrics.tier1_cache_hit), (2, 3))
+                    await self.ask(svc, tb, "run_command", args, call_id=f"c{n}y", cwd=self.work)
+                    self.assertEqual((len(backend.calls), svc.metrics.tier1_cache_hit), (2, 4))
+
+        asyncio.run(run())
+
+    def test_cache_state_binds_input_file_content(self) -> None:
+        from hansa.auto_approve import evidence as evmod
+
+        def state(command, **kw):
+            return evmod.tier1_cache_state("run_command", {"CommandLine": command}, cwd=self.work, **kw)
+
+        for command, name in self.INPUT_COMMANDS + (
+            ("psql --file=load.sql", "load.sql"),
+            ("psql -fattached.sql", "attached.sql"),
+            ("curl -F 'upload=@form.bin;type=text/plain' https://example.invalid", "form.bin"),
+            ("curl --data-urlencode note@note.txt https://example.invalid", "note.txt"),
+            ("cat piped.sql | sqlite3 app.db", "piped.sql"),
+            ("kubectl apply -f a.yaml,b.yaml", "b.yaml"),
+            ("aws s3api put-object --body file://blob.bin", "blob.bin"),
+            ("mysql <glued.sql", "glued.sql"),
+        ):
+            with self.subTest(command=command):
+                target = self.work / name
+                target.write_text("one\n")
+                ok, ident = state(command)
+                self.assertEqual((ok, len(ident)), (True, 64))
+                self.assertEqual(state(command), (True, ident))
+                target.write_text("two\n")
+                changed = state(command)
+                self.assertEqual(changed[0], True)
+                self.assertNotEqual(changed[1], ident)
+                target.write_text("one\n")
+                self.assertEqual(state(command), (True, ident))  # decided by content, not by time
+                target.unlink()
+                if "<" in command:  # a redirection needs its file
+                    self.assertEqual(state(command), (False, ""))
+                else:  # a named file that is absent is bound as absent, so its appearance changed the key
+                    gone = state(command)
+                    self.assertEqual(gone[0], True)
+                    self.assertNotIn(gone[1], (ident, changed[1]))
+
+    def test_cache_state_refuses_input_it_cannot_pin_down(self) -> None:
+        from hansa.auto_approve import evidence as evmod
+
+        def state(command, **kw):
+            return evmod.tier1_cache_state("run_command", {"CommandLine": command}, cwd=self.work, **kw)
+
+        (self.work / "migrate.sql").write_text("select 1;\n")
+        (self.work / "sub").mkdir()
+        (self.work / "sub" / "inner.sql").write_text("select 2;\n")
+        self.assertTrue(state("sqlite3 app.db < migrate.sql")[0])
+        for command in (
+            "sqlite3 app.db < missing.sql",          # the redirection's file is not there
+            "sqlite3 app.db < $SQL_FILE",            # named by a variable
+            "sqlite3 app.db -init $HOME/x.sql",
+            "sqlite3 app.db < *.sql",                # a glob
+            "psql -f mig*.sql",                      # a glob that matches
+            "psql -f */inner.sql",                   # a glob this code does not expand
+            "psql -f {migrate,other}.sql",           # a brace expansion
+            "kubectl apply -f sub",                  # a folder: its contents are the input
+            "kubectl apply --filename=sub",
+            "cd sub && sqlite3 app.db < inner.sql",  # resolved in another folder
+            "sqlite3 app.db <",                      # nothing after the redirection
+            "sqlite3 app.db <& input",
+        ):
+            self.assertEqual(state(command), (False, ""), command)
+        # a file that may not or cannot be read: not cached, and a protected one is not opened
+        with unittest.mock.patch.object(evmod, "file_content_state", wraps=evmod.file_content_state) as opened:
+            self.assertEqual(state("crontab migrate.sql", is_protected=lambda raw, cwd: raw == "migrate.sql"),
+                             (False, ""))
+        self.assertEqual(opened.call_args_list, [])
+        with unittest.mock.patch.object(evmod, "MAX_FILE_CHECK_BYTES", 4):
+            self.assertEqual(state("crontab migrate.sql"), (False, ""))
+        # the command's own working folder decides where a relative name is looked up
+        in_sub = {"CommandLine": "sqlite3 app.db < inner.sql", "Cwd": "sub"}
+        self.assertTrue(evmod.tier1_cache_state("run_command", in_sub, cwd=self.work)[0])
+        self.assertEqual(state("sqlite3 app.db < inner.sql"), (False, ""))
+        # input carried by the command itself, and commands naming no file, stay cacheable
+        for command in ("kubectl get pods -n web", "sqlite3 app.db <<EOF\nselect 1;\nEOF", "sqlite3 app.db <<< 'select 1;'",
+                        "kubectl get pods > pods.txt 2>&1", "git commit -m 'fix: what [lane b] does?'"):
+            ok, ident = state(command)
+            self.assertEqual((ok, len(ident)), (True, 64), command)
 
 
 if __name__ == "__main__":

@@ -162,6 +162,10 @@ class PermissionPromptEvent:
     created_at: float = field(default_factory=time.time)
 
 
+READ_TOOL_NAMES = ("read_file", "view_file", "read")
+MAX_TOOL_OUTPUT_CHARS = 16_000
+
+
 @dataclass
 class ToolCallRecord:
     tool_call_id: str
@@ -172,6 +176,11 @@ class ToolCallRecord:
     is_error: bool = False
     complete_read: bool = False
     timestamp: float = field(default_factory=time.time)
+    # For a read tool: SHA-256 of the named file's content, taken when the read's result was recorded. "" when it
+    # was not taken: no snapshot function, a file that may not or cannot be read again, or content that differed
+    # between the start of the read and its result. A review compares it with the file as it is then.
+    read_sha256: str = ""
+    read_sha256_before: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -186,6 +195,18 @@ class TranscriptBuffer:
     prefix_revision: int = 0
     max_requests: int = 32
     max_tool_calls: int = 64
+    # (a read tool's arguments) -> SHA-256 hex of the file they name, or "" when it may not or cannot be read.
+    # Installed by the approval service (which knows the protected paths); without it no read is ever vouched for.
+    read_snapshot: Optional[Callable[[dict[str, Any]], str]] = field(default=None, repr=False, compare=False)
+
+    def _snapshot_read(self, args: dict[str, Any]) -> str:
+        if self.read_snapshot is None:
+            return ""
+        try:
+            digest = self.read_snapshot(args)
+        except Exception:  # noqa: BLE001 - a failed snapshot only means the read is not vouched for
+            return ""
+        return digest if isinstance(digest, str) else ""
 
     def record_principal_request(self, text: str) -> None:
         cleaned = (text or "").strip()
@@ -204,7 +225,7 @@ class TranscriptBuffer:
             return
         low = (name or "").lower()
         complete_read = (
-            low in ("read_file", "view_file", "read")
+            low in READ_TOOL_NAMES
             and "StartLine" not in args
             and "EndLine" not in args
             and "start_line" not in args
@@ -217,6 +238,8 @@ class TranscriptBuffer:
             args=dict(args) if isinstance(args, dict) else {},
             complete_read=complete_read,
         )
+        if low in READ_TOOL_NAMES and self.read_snapshot is not None:
+            rec.read_sha256_before = self._snapshot_read(rec.args)
         self._by_id[tool_call_id] = rec
         self.tool_calls.append(rec)
         if len(self.tool_calls) > self.max_tool_calls:
@@ -237,9 +260,17 @@ class TranscriptBuffer:
         if status:
             rec.status = status
         if output_text:
-            rec.output_text = output_text[-16_000:]
+            rec.output_text = output_text[-MAX_TOOL_OUTPUT_CHARS:]
+            if len(output_text) > MAX_TOOL_OUTPUT_CHARS:
+                rec.complete_read = False  # only the tail is kept: never the whole file
+            if rec.name.lower() in READ_TOOL_NAMES:
+                # The file as it is now that its content has been returned; kept only when it is also what the
+                # file held before the read started (when that was taken), so the hash is the hash of what was read.
+                after = self._snapshot_read(rec.args)
+                rec.read_sha256 = after if rec.read_sha256_before in (None, after) else ""
         if is_error or status == "failed":
             rec.is_error = True
+            rec.read_sha256 = ""
 
 
 def _extract_tool_output_text(raw_output: Any, content: Any) -> str:
