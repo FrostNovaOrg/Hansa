@@ -2297,8 +2297,10 @@ it also prevents T from merging until the coordinator closes the to-do. Use this
 when the principal needs to see a change before it lands. No flag overrides the
 hold, even if a merge is queued or its check is running. The hold follows T's
 latest retry, including a fresh retry, and returns to a restored parent.
-Several to-dos can hold the same task. Close each one before requesting its
-merge again. Dispatch continues in every case.
+Closing or cancelling a task leaves its to-do open. Several to-dos can hold
+the same task. Close each one before requesting its merge again. If hansa
+cannot read the to-do record, it refuses the merge. Dispatch continues
+whether or not the to-do names a task.
 The principal answers in the conversation. The coordinator closes the item with
 `hansa ask --close N "<outcome>"`; an outcome is required. Workers and verifications
 cannot close to-dos. Releases still take the principal's yes or no on the page.

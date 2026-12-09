@@ -1397,8 +1397,8 @@ def status(desk: Desk) -> dict:
                      "reason": (m.get("blocked") or {}).get("reason", "safety"),
                      "action": (m.get("blocked") or {}).get("action", "human_review"),
                      "todo": (m.get("blocked") or {}).get("todo")} for m in held_blocked],
-        "asks": [{**a, "note": ask_note(a, ready), **({"held_task": targets[a["id"]]} if a.get("id") in targets else {})}
-                 for a in asks],
+        "asks": [{**a, "note": ask_note(a, ready),
+                  **({"held_task": targets[a["holds_task"]]} if a.get("holds_task") else {})} for a in asks],
         # the open releases (hansa release) and the latest that ended: the page asks the principal about each waiting one
         "releases": release.page_rows(desk, s, tasks),
         "after_merge_waiting": release.after_merge_rows(desk, s, tasks),
@@ -1470,7 +1470,7 @@ def asks_text(desk: Desk, closed: bool = False, page: int = 1) -> str:
         out = [f"open to-dos for the principal ({len(rows)}), oldest first:"]
         targets = desk.ask_merge_targets(rows)
         for a in rows:
-            out += _ask_block(a, goal_titles, targets.get(a["id"]))
+            out += _ask_block(a, goal_titles, targets.get(a.get("holds_task")))
         out.append('close one with its outcome: hansa ask --close N "<outcome>"')
         return "\n".join(out)
     rows = sorted((a for a in asks if a.get("closed")), key=lambda a: (a.get("closed") or 0, a["id"]), reverse=True)

@@ -4628,28 +4628,35 @@ class Desk:
             pass
         return []
 
-    def ask_merge_targets(self, asks: list, tasks=None) -> dict:
-        """Current task held by each linked open to-do, keyed by to-do number."""
+    def ask_merge_targets(self, asks: list, tasks=None, *, candidate=None) -> dict:
+        """Resolve linked task IDs and, at a gate, its candidate using the same snapshot of retries."""
         from .after import latest_retries
-        links = {a["id"]: a["holds_task"] for a in asks if a.get("holds_task") and not a.get("closed")}
+        links = {a["holds_task"] for a in asks if a.get("holds_task") and not a.get("closed")}
         if not links:
             return {}
-        latest = latest_retries(set(links.values()), self.tasks(strict=True) if tasks is None else tasks,
-                                follow_restored=True)
-        return {n: latest[tid][0] for n, tid in links.items()}
+        if tasks is None:
+            tasks = self.tasks(strict=True)
+        # Retry saves the child before marking the parent replaced. Compare both the candidate
+        # and each to-do at their latest retry, even if that second write was interrupted.
+        if candidate:
+            links.add(candidate)
+        latest = latest_retries(links, tasks, follow_restored=True)
+        return {tid: target for tid, (target, _) in latest.items()}
 
     def merge_hold(self, tid: str) -> tuple:
         """Reason and next step for a merge held for the principal. A landing calls this under the desk lock."""
         try:
             asks = self.asks(strict=True)
-            targets = self.ask_merge_targets(asks)
-            held = [a for a in asks if a.get("holds_task") and not a.get("closed") and targets[a["id"]] == tid]
+            targets = self.ask_merge_targets(asks, candidate=tid)
+            current = targets.get(tid, tid)
+            held = [a for a in asks if a.get("holds_task") and not a.get("closed")
+                    and targets[a["holds_task"]] == current]
             labels = [f"#{a['id']} {self.display_text(a['text'].splitlines()[0], width=None, quote=True)}" for a in held]
         except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
             return "the to-dos' record could not be read", ""
         if not held:
             return "", ""
-        reason = f"{tid}'s merge is held by " + ", ".join(labels) + "; no flag overrides this"
+        reason = f"{current}'s merge is held by " + ", ".join(labels) + "; no flag overrides this"
         commands = " · ".join(f'hansa ask --close {a["id"]} "<outcome>"' for a in held)
         return reason, commands
 
@@ -4718,7 +4725,7 @@ class Desk:
             if a.get("holds_task"):
                 # Remember the retry held at closure. Its history is optional to recording the principal's answer.
                 try:
-                    a["held_task"] = self.ask_merge_targets([a])[n]
+                    a["held_task"] = self.ask_merge_targets([a])[a["holds_task"]]
                 except (OSError, ValueError, KeyError, TypeError):
                     pass  # the closed row can still name the original task
             a.update(closed=now(), answer="", closed_by="coordinator", reason=reason)

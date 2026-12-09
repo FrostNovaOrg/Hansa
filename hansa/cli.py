@@ -1254,9 +1254,9 @@ def _refuse_verification_held(desk: Desk, m: dict, doing: str) -> None:
 def _mergeable(desk: Desk, a):
     """Everything that must hold before a merge; says why not and exits when something does not."""
     m = desk.meta(a.id)
-    _refuse_replaced(desk, m)
     if m.get("kind") != "verify" and (problem := merge_hold_problem(desk, a.id)):
         raise SystemExit(f"hansa: {problem}; nothing was merged")
+    _refuse_replaced(desk, m)
     _refuse_blocked(desk, m, "merge")
     if m.get("kind") == "verify":
         raise SystemExit(f"hansa: {a.id} is a verification of {m.get('parent')}; it is never merged. "

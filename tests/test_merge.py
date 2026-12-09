@@ -100,6 +100,10 @@ class MergeTest(DeskCase):
         self.record_hold(tid)
         retry = self.hansa("retry", tid, "Review the fields").split()[0]
         self.finished_for_hold(retry)
+        self.assert_hold_refusal(self.refused("merge", retry))
+        said = self.refused("merge", tid)
+        self.assert_hold_refusal(said)
+        self.assertIn(retry, said)
         fresh = self.hansa("retry", retry, "--fresh").split()[0]
         self.record_hold(fresh, "Review the fields")
         self.hansa("cancel", fresh)
@@ -124,6 +128,20 @@ class MergeTest(DeskCase):
             self.assertEqual(m["state"], "done")
             self.assert_hold_refusal(m["merge_check_result"]["note"], n)
         self.assertEqual(self.git_out("rev-parse", "main"), tip)
+
+    def test_held_parent_cannot_land_if_saving_its_replacement_was_interrupted(self):
+        original = self.finished_for_hold()
+        self.record_hold(original)
+        parent = self.hansa("retry", original, "--fresh").split()[0]
+        self.finished_for_hold(parent)
+        # retry saved the child, then stopped before marking the parent replaced.
+        child = self.desk.new_task("Retry the sample", parent=parent, lane="a", fresh=True)
+        self.finished_for_hold(child)
+        tip = self.git_out("rev-parse", "main")
+        for tid in (parent, child):
+            self.assert_hold_refusal(self.refused("merge", tid, "--despite-check"))
+            self.assertEqual(self.git_out("rev-parse", "main"), tip)
+        self.assertIn(f"holds the merge of {child}", self.hansa("ask"))
 
     def test_todo_opened_during_batch_lands_only_unheld_members(self):
         d, tasks, gates, _, _ = self.batch_queue()
