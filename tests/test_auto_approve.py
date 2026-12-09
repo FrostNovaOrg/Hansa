@@ -3219,7 +3219,7 @@ class Batch3HardeningTest(DeskCase):
                 self.assertNotIn("0069", res["reason"], args)
                 self.assertNotIn("Private", res["reason"], args)
             text = self.audit.read_text(encoding="utf-8")
-            self.assertNotIn("0069", text)
+            self.assertNotRegex(text, r"(?i)private-|SYNTH-TOKEN")
             self.assertNotIn("Private", text)
             self.assertGreaterEqual(len(text.splitlines()), len(calls))
 
