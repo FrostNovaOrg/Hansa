@@ -3278,11 +3278,15 @@ class UpTest(unittest.TestCase):
             self.assertEqual(launched.call_args.kwargs["env"]["HANSA_PYTHON"], str(given))
             coordinated.assert_called_once()
 
-    def server_env_on(self, recorded: dict, as_started=None) -> dict:
-        """hansa up, without tmux, on a serve record of these saved variables: the environment it starts the server's
-        bin/hansa with. as_started: called as it starts it, before bin/hansa would read that environment."""
+    def server_env_on(self, recorded, as_started=None) -> dict:
+        """hansa up, without tmux, on a serve record of these saved variables (None: no record, so this shell's): the
+        environment it starts the server's bin/hansa with. as_started: called as it starts it, before bin/hansa would
+        read that environment."""
         from hansa import up
-        self.record(env=recorded)
+        if recorded is None:
+            (self.desk.state_dir / "serve-start.json").unlink(missing_ok=True)
+        else:
+            self.record(env=recorded)
         (self.desk.state_dir / "web-port").write_text("9123")
 
         def start(*args, **kw):
@@ -3322,6 +3326,31 @@ class UpTest(unittest.TestCase):
             env = self.server_env_on({"HANSA_PYTHON": "python3"})
         self.assertNotIn("PATH", env)
         self.assertEqual(env["HANSA_PYTHON"], str(given))
+
+    def test_up_without_a_record_gives_the_server_this_shells_own_python(self):
+        given = self.runnable(self.tmp / "py" / "bin" / "python3")  # the shell's own HANSA_PYTHON: never run here
+        self.assertIsNot(type(os.environ), dict)  # hansa up hands the server part os.environ itself
+        os.environ["HANSA_PYTHON"] = str(given)
+        env = self.server_env_on(None)
+        self.assertEqual(env["HANSA_PYTHON"], str(given))
+        self.assertFalse((self.desk.state_dir / "serve-start.json").exists(), "the server was faked: nothing saved")
+        os.environ.pop("HANSA_PYTHON")  # none in the shell: none for the server, as before
+        self.assertNotIn("HANSA_PYTHON", self.server_env_on(None))
+
+    def test_accepted_pythons_are_full_paths_only(self):
+        from hansa import up
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.tmp)
+        self.runnable(self.tmp / "rel-bin" / "python3")
+        # the shell's HANSA_PYTHON by name, found through a PATH entry relative to the folder hansa up runs in: a
+        # server or coordinator started in another folder would look for it there
+        os.environ.update(HANSA_PYTHON="python3", PATH="rel-bin" + os.pathsep + os.environ["PATH"])
+        self.assertEqual(up.python_named("python3", os.environ["PATH"]), os.path.join("rel-bin", "python3"))
+        found = up.accepted_pythons()
+        self.assertTrue(found)
+        self.assertTrue(all(os.path.isabs(x) for x in found), found)
+        self.assertEqual(found, [sys.executable])
 
     def test_up_all_refuses_a_listed_desks_recorded_python_that_is_not_this_shells(self):
         from hansa import up

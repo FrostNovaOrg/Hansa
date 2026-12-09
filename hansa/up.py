@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from . import SESSION, SESSION_PREFIXES, account, notify, session_value, session_vars, without_session
@@ -2107,8 +2108,9 @@ def accepted_python(desk: Desk, saved_env) -> str:
     """The one of accepted_pythons a saved environment's HANSA_PYTHON names (the same file in the same place,
     _same_python), by its own full path: what hansa up gives bin/hansa in place of the text saved (clean_env), so
     neither a folder link on the way that is pointed elsewhere later nor a bare name that the started shell looks up
-    on a PATH of its own can make it run another. '' when it names none, or none of them."""
-    kept = start_env(desk, saved_env if isinstance(saved_env, dict) else {})
+    on a PATH of its own can make it run another. '' when it names none, or none of them. saved_env may be any
+    mapping: os.environ itself, for a server start that has no record (server_up)."""
+    kept = start_env(desk, saved_env if isinstance(saved_env, Mapping) else {})
     given = kept.get("HANSA_PYTHON") or ""  # bin/hansa takes an empty one for none
     named = python_named(given, kept.get("PATH")) if given else ""
     return next((x for x in accepted_pythons() if named and _same_python(named, x)), "")
@@ -2119,7 +2121,7 @@ def python_problem(desk: Desk, saved_env) -> str:
     environment names no HANSA_PYTHON (bin/hansa picks as for any start), or names one of accepted_pythons
     (accepted_python, which hansa up then replays). Guards against a record that names another interpreter, or one
     that is gone; it goes when such records are signed."""
-    kept = start_env(desk, saved_env if isinstance(saved_env, dict) else {})  # as clean_env's
+    kept = start_env(desk, saved_env if isinstance(saved_env, Mapping) else {})  # as clean_env's
     given = kept.get("HANSA_PYTHON") or ""  # bin/hansa takes an empty one for none
     if not given or accepted_python(desk, saved_env):
         return ""
