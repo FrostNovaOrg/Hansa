@@ -51,15 +51,32 @@ class IndexItem:
     text: str
 
 
+def _secret_rule(label: str) -> Any:
+    if label == "kv_secret":
+        return lambda m: (len(m.group(1)), "=<redacted>")  # the key is kept, the separator and value replaced
+    placeholder = f"<redacted:{label}>"
+    return lambda _m: (0, placeholder)
+
+
+# redact_text's passes, in order: (pattern, rule); rule(match) gives (how many characters at the start of the match are
+# kept, the placeholder that replaces the rest of it). Auto-approval's redaction runs these same passes and counts the
+# characters each one hides.
+REDACTION_PASSES: Tuple[Tuple[re.Pattern[str], Any], ...] = (
+    (PRIVATE_BLOCK_RE, lambda _m: (0, "[private-redacted]")),
+    *((pattern, _secret_rule(label)) for label, pattern in SECRET_PATTERNS),
+)
+
+
 def redact_text(text: str) -> str:
     if not text:
         return ""
-    cleaned = PRIVATE_BLOCK_RE.sub("[private-redacted]", text)
-    for label, pattern in SECRET_PATTERNS:
-        if label == "kv_secret":
-            cleaned = pattern.sub(lambda m: f"{m.group(1)}=<redacted>", cleaned)
-        else:
-            cleaned = pattern.sub(f"<redacted:{label}>", cleaned)
+    cleaned = text
+    for pattern, rule in REDACTION_PASSES:
+        def replace(m: re.Match[str], rule: Any = rule) -> str:
+            keep, placeholder = rule(m)
+            return m.group(0)[:keep] + placeholder
+
+        cleaned = pattern.sub(replace, cleaned)
     return cleaned
 
 

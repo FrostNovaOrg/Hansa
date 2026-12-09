@@ -17,7 +17,9 @@ from hansa import cli, cost  # noqa: E402
 from hansa.acp_host import runtime, tui  # noqa: E402
 from hansa.desk import write_json  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
-from tests.kit import REVIEW_NONCE, setUpModule, skip_unless_ports, skip_unless_unix_sockets  # noqa: E402,F401
+from tests.kit import REVIEW_NONCE, acp_module_tests, setUpModule, skip_unless_ports, skip_unless_unix_sockets  # noqa: E402,F401
+
+load_tests = acp_module_tests(__name__)
 
 MOCK_COORD_ACP = """
 import json, sys

@@ -1,4 +1,4 @@
-"""Vendored project-memory engine for Hansa Antigravity coordinator and helpers.
+"""Hansa's project-memory engine for the Antigravity coordinator and helpers.
 
 Pure Python stdlib, single-project isolated L1 (index.md) + L2 (episodes JSONL + SQLite FTS5)
 with hot-cache Stop checkpointing, readonly helper mode, and Pre-Compact / Pre-Clear flushing.

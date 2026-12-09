@@ -49,6 +49,30 @@ def in_lane_sandbox(env=os.environ) -> bool:
 IN_LANE = in_lane_sandbox()  # as the suite started, before setUpModule takes HANSA_GIT_EXCLUDES out
 
 
+def acp_module_tests(module_name):
+    """Use unittest's normal collection if the SDK imports, or report one skip for this module."""
+    try:
+        import acp  # noqa: F401
+    except Exception:  # an incompatible SDK can also fail during import
+        pass
+    else:
+        return None
+
+    def skip_module():
+        reason = "ACP SDK is not installed"
+        print(f"\n{module_name} skipped: {reason}", file=sys.stderr)
+        raise unittest.SkipTest(reason)
+
+    skip_module.__name__ = module_name  # FunctionTestCase uses the function name as the test ID
+
+    def load_tests(loader, tests, pattern):
+        if not tests.countTestCases():  # respect unittest -k
+            return tests
+        return loader.suiteClass([unittest.FunctionTestCase(skip_module)])
+
+    return load_tests
+
+
 def setUpModule():
     """Run as a lane's check, the tests meet what they meet on GitHub's machines: without the outer prelude's
     variables (LANE_GIT_ENV and an older git's GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n), but with its TMPDIR. A

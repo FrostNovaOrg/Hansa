@@ -101,6 +101,12 @@ class ApprovalTuiTest(DeskCase):
             (["curl", "--password", "s3cret-value"], RedactionReport(replaced=1, hidden_chars=len("s3cret-value"))),
             ("export GITHUB_TOKEN=ghp_" + "a" * 36 + " && make", RedactionReport(replaced=1, hidden_chars=40)),
             ("<redacted> stays as written", RedactionReport()),
+            # a placeholder-shaped string in the source that a substitution swallows counts as hidden text
+            ("PASSWORD=<redacted>" + "x" * 12, RedactionReport(replaced=1, hidden_chars=len("<redacted>") + 12)),
+            ("note <redacted:aws_key> then token=" + "y" * 20,
+             RedactionReport(replaced=1, hidden_chars=20)),
+            # a later pass that swallows an earlier pass's placeholder hides nothing more
+            ("run --password=hunter2-long now", RedactionReport(replaced=1, hidden_chars=len("hunter2-long"))),
             ('{"a":1}', RedactionReport(reserialised=1)),
             ('{"a": 1}', RedactionReport()),
             ({"deep": deep}, RedactionReport(nesting_cut=1)),
@@ -3495,6 +3501,534 @@ class _ApprovalPolicyCase(DeskCase):
         return [r for r in rows if source is None or r.get("source") == source]
 
 
+class _RecursiveReadCase(_ApprovalPolicyCase):
+    """Shared fixture (no tests of its own): a desk holding secrets/ and .hansa/, a lane repository holding
+    .git/config, a no-read folder outside both, and helpers that expect the hard floor for every role."""
+
+    ROLES = ("coordinator", "operator", "scout", "reviewer")
+    TURNS = ("principal", "hansa_untrusted")
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.desk.root / "secrets").mkdir(exist_ok=True)
+        (self.desk.root / "secrets" / "key.txt").write_text("token-k", encoding="utf-8")
+        (self.desk.root / ".hansa" / "web-token").write_text("token-t", encoding="utf-8")
+        (self.desk.root / "notes" / "plan.md").write_text("token plan", encoding="utf-8")
+        (self.repo_dir / "src" / "a.py").write_text("token = 1\n", encoding="utf-8")
+        (self.repo_dir / ".git").mkdir()
+        (self.repo_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        self.no_read = self.tmp / "private"
+        self.no_read.mkdir()
+        (self.no_read / "key").write_text("k", encoding="utf-8")
+
+    def assert_floor(self, v, *words) -> None:
+        self.assertEqual((v.decision, v.challengeable), ("deny", False), v.reason)
+        for word in words:
+            self.assertIn(word, v.reason)
+        self.assertNotIn(str(self.desk.root), v.reason)
+
+    def assert_floor_for_all(self, tool, args, *words, cwd=None, **kw) -> None:
+        """The call is on the hard floor for every role on every kind of turn."""
+        for role in self.ROLES:
+            for origin in self.TURNS:
+                with self.subTest(tool=tool, args=args, role=role, origin=origin):
+                    self.assert_floor(self.tier0(tool, args, role=role, origin=origin, cwd=cwd, **kw), *words)
+
+
+class RecursiveReadFloorTest(_RecursiveReadCase):
+    """Recursive reads and folder searches on the hard floor: one whose folder holds a protected entry at any depth
+    is refused for every role; one that follows links, or a reading command whose paths cannot be worked out, is
+    never approved by Tier 0; a command holding a NUL byte is refused."""
+
+    def test_a_recursive_read_from_the_desk_root_is_refused_for_every_role(self) -> None:
+        for command in ("grep -r token .", "rg ''", "grep -rn token", "rg --hidden -uuu ''", "find . -name '*.txt'",
+                        "ls -R", "diff -r --no-dereference . notes"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "protected path", "narrower folder")
+        # a folder below the desk that holds one, named or reached through `..`, is refused the same way
+        (self.desk.root / "notes" / "deep" / ".claude").mkdir(parents=True)
+        for command in ("rg token notes", "grep -r token ../" + self.desk.root.name + "/notes"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "narrower folder")
+
+    def test_a_recursive_read_of_a_lane_git_folder_is_refused(self) -> None:
+        for command in ("grep -r x .git", "grep -r extraHeader .git", "grep -rn x .", "rg x"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "narrower folder", cwd=self.repo_dir)
+        # rg skips hidden entries by default, but its ignore files and globs can bring them back: they count
+        (self.repo_dir / "src" / "a.py").unlink()
+        self.assertEqual(sorted(p.name for p in self.repo_dir.iterdir()), [".git", "src"])
+        self.assert_floor(self.cmd("rg token", cwd=self.repo_dir), "narrower folder")
+
+    def test_a_folder_search_tool_over_the_desk_is_refused(self) -> None:
+        for tool, args in (("grep_search", {"SearchPath": str(self.desk.root), "Query": "token"}),
+                           ("grep_search", {"SearchPath": ".", "Query": "token"}),
+                           ("find_by_name", {"SearchDirectory": str(self.desk.root), "Pattern": "*"}),
+                           ("grep_search", {"SearchPath": str(self.repo_dir), "Query": "x"})):
+            self.assert_floor_for_all(tool, args, "cannot search", "narrower folder")
+
+    def test_a_search_over_a_folder_that_holds_nothing_protected_is_still_approved(self) -> None:
+        for command, cwd in (("grep -rn token src", self.repo_dir), ("rg token src", self.repo_dir),
+                             ("rg token notes", None), ("grep -r token n*", None), ("find notes -name '*.md'", None),
+                             ("ls -R notes", None), ("diff -r --no-dereference notes notes", None)):
+            for role in self.ROLES:
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role, cwd=cwd)
+                    self.assertEqual(v.decision, "auto_approve", v.reason)
+        for tool, args in (("grep_search", {"SearchPath": str(self.desk.root / "notes"), "Query": "token"}),
+                           ("find_by_name", {"SearchDirectory": str(self.repo_dir / "src"), "Pattern": "*.py"})):
+            for role in ("coordinator", "scout"):
+                with self.subTest(tool=tool, role=role):
+                    self.assertEqual(self.tier0(tool, args, role=role).decision, "auto_approve")
+
+    def test_a_folder_that_cannot_be_listed_or_is_too_large_counts_as_holding_one(self) -> None:
+        from hansa.auto_approve import policy
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root lists a folder whatever its permissions")
+        closed = self.desk.root / "notes" / "closed"
+        closed.mkdir()
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o755)
+        for role in ("coordinator", "scout"):
+            self.assert_floor(self.cmd("grep -r token notes", role=role), "cannot be listed", "narrower folder")
+            self.assert_floor(self.tier0("grep_search", {"SearchPath": str(self.desk.root / "notes"), "Query": "x"},
+                                         role=role), "cannot be listed")
+        closed.chmod(0o755)
+        self.assertEqual(self.cmd("grep -r token notes").decision, "auto_approve")
+        # the look is bounded: past the bound the read is refused, never approved unchecked
+        for n in range(4):
+            (self.repo_dir / "src" / f"m{n}.py").write_text("x", encoding="utf-8")
+        with unittest.mock.patch.object(policy, "_MAX_FOLDER_ENTRIES", 3):
+            for role in ("coordinator", "scout"):
+                self.assert_floor(self.cmd("grep -rn x src", role=role, cwd=self.repo_dir), "more than 3 entries")
+        self.assertEqual(self.cmd("grep -rn x src", cwd=self.repo_dir).decision, "auto_approve")
+
+    def test_a_recursive_read_that_follows_links_is_never_approved(self) -> None:
+        (self.repo_dir / "src" / "outside").symlink_to(self.tmp / "private")
+        for command, cwd in (("grep -R x .", self.repo_dir / "src"), ("grep -R x src", self.repo_dir),
+                             ("grep --dereference-recursive x src", self.repo_dir), ("rg -L x src", self.repo_dir),
+                             ("rg --follow x src", self.repo_dir), ("find -L src -name x", self.repo_dir),
+                             ("find src -follow -name x", self.repo_dir), ("ls -RL src", self.repo_dir),
+                             ("diff -r src src", self.repo_dir)):
+            for role in ("scout", "reviewer"):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role, cwd=cwd)
+                    self.assertEqual(v.decision, "deny", v.reason)
+                    self.assertIn("follows symbolic links", v.reason)
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role, cwd=cwd)
+                    self.assertEqual(v.decision, "review", v.reason)
+                    self.assertIn("follows symbolic links", v.reason)
+        # the same reads without following links stay approved (a link inside is not read)
+        for command in ("grep -r x src", "rg x src", "find src -name x", "ls -R src"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command, role="scout", cwd=self.repo_dir).decision, "auto_approve")
+        # a protected entry in the folder still refuses the read for every role, before the link question
+        self.assert_floor(self.cmd("grep -R x .", cwd=self.repo_dir), "narrower folder")
+
+    def test_a_command_holding_a_nul_byte_is_refused(self) -> None:
+        from hansa.auto_approve.policy import NUL_REASON
+
+        nr = dict(no_read_roots=[self.no_read])
+        self.assert_floor(self.cmd(f"cat {self.no_read}/key", **nr), "no-read path")
+        for command in (f"cat {self.no_read}/key\x00", "cat /etc/hosts\x00", "cat src/a.py\x00",
+                        "hansa status\x00", "ls\x00 -la"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, NUL_REASON, cwd=self.repo_dir, **nr)
+        self.assert_floor_for_all("run_command", {"CommandLine": "ls", "Cwd": f"{self.repo_dir}\x00"}, "NUL byte")
+        batch = {"commands": [{"command": "ls"}, {"command": "cat /etc/hosts\x00"}]}
+        self.assert_floor_for_all("run_command", batch, "NUL byte", cwd=self.repo_dir)
+
+    def test_a_reading_command_whose_paths_cannot_be_worked_out_is_never_approved(self) -> None:
+        from hansa.auto_approve import policy
+
+        with unittest.mock.patch.object(policy, "_reader_scope", return_value=None):
+            for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
+                               ("reviewer", "deny")):
+                with self.subTest(role=role):
+                    v = self.cmd("cat src/a.py", role=role, cwd=self.repo_dir)
+                    self.assertEqual(v.decision, want, v.reason)
+                    self.assertIn(policy.UNSCOPED_READ, v.reason)
+            # hansa's own reading commands name no paths: they are not affected
+            self.assertEqual(self.cmd("hansa status", role="scout").decision, "auto_approve")
+        # programs that take the names of what they read from a file
+        (self.repo_dir / "list").write_text("src/a.py\0", encoding="utf-8")
+        for command in ("wc --files0-from=list", "file -f list", "file --files-from list"):
+            for role, want in (("coordinator", "review"), ("scout", "deny")):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role, cwd=self.repo_dir)
+                    self.assertEqual(v.decision, want, v.reason)
+                    self.assertIn(policy.UNSCOPED_READ, v.reason)
+        self.assertEqual(self.cmd("wc -l src/a.py", role="scout", cwd=self.repo_dir).decision, "auto_approve")
+
+    def test_the_service_refuses_them_without_asking_the_model(self) -> None:
+        async def run() -> None:
+            backend = RecordingBackend(ALLOW_LOW)
+            seen: list = []
+            svc = self.svc(backend, challenges=seen)
+            calls = (("run_command", {"CommandLine": "grep -r token ."}),
+                     ("run_command", {"CommandLine": "rg ''"}),
+                     ("run_command", {"CommandLine": "cat /etc/hosts\x00"}),
+                     ("grep_search", {"SearchPath": str(self.desk.root), "Query": "token"}))
+            for n, (tool, args) in enumerate(calls):
+                for origin in self.TURNS:
+                    res = await self.ask(svc, tool, args, call_id=f"rr{n}{origin}", origin=origin)
+                    self.assertEqual(res["decision"], "deny", (tool, args))
+            self.assertEqual((backend.calls, seen), ([], []))
+
+        asyncio.run(run())
+
+
+class RecursiveReadUnsureWordsTest(_RecursiveReadCase):
+    """A recursive read whose words are not read for sure looks at more: each program's own table of options (an
+    option not in it, an operand not on disk, a word the shell expands outside the operands: the working folder is
+    looked at too), and every word naming a folder is gone down into, whatever the reading made of it."""
+
+    NARROWER = "narrower folder"
+
+    def setUp(self) -> None:
+        super().setUp()
+        # in the lane: work/ holds held/ (with a protected entry) and clean/; the desk's notes/ holds nothing protected
+        self.work = self.repo_dir / "work"
+        self.held = self.work / "held"
+        self.clean = self.work / "clean"
+        self.held.mkdir(parents=True)
+        (self.held / "settings.json").write_text("{}", encoding="utf-8")
+        self.clean.mkdir()
+        (self.clean / "a.md").write_text("token\n", encoding="utf-8")
+
+    def assert_approved(self, command, *, cwd=None, roles=("coordinator", "scout")) -> None:
+        for role in roles:
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd)
+                self.assertEqual(v.decision, "auto_approve", v.reason)
+
+    def refused_from(self, cwd, *commands) -> None:
+        for command in commands:
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER, cwd=cwd)
+
+    def test_options_are_read_with_each_programs_own_table(self) -> None:
+        # grep's --ignore is --ignore-case (rg's --ignore a flag of its own), never rg's --ignore-file
+        self.refused_from(self.clean, "grep -r --ignore token ../held", "grep -r --ign token ../held",
+                          "rg --ignore token ../held")
+        self.assert_approved("grep -r --ignore token clean", cwd=self.work)
+        self.assert_approved("rg --ignore token clean", cwd=self.work)
+        # GNU grep's -X takes a value: `token` is then the pattern, and the working folder is searched
+        self.refused_from(self.work, "grep -r -X fgrep token", "grep -rX fgrep token", "grep -r -Xfgrep token")
+        self.assert_approved("grep -r -X fgrep token clean", cwd=self.work)
+        # find: `--` ends its options; the words after it are starting points
+        self.refused_from(self.clean, "find -- ../held -type f", "find -L -- ../held -name x")
+        self.assert_approved("find -- clean -type f", cwd=self.work)
+
+    def test_an_option_not_in_the_programs_table_looks_at_the_working_folder(self) -> None:
+        self.refused_from(self.work, "grep -r -K token clean", "grep -r --frobnicate token clean",
+                          "grep -rnK token clean", "rg --hid token clean", "rg -K token clean", "ls -R -j clean",
+                          "find clean -frobnicate", "diff -r --no-dereference -K clean clean")
+        # rg takes exact names only, the GNU tools any unambiguous start
+        self.assert_approved("rg --hidden token clean", cwd=self.work)
+        self.assert_approved("grep -r --ignore-c token clean", cwd=self.work)
+        self.assert_approved("ls -R --recurs clean", cwd=self.work)
+
+    def test_an_operand_that_is_not_there_looks_at_the_working_folder(self) -> None:
+        self.refused_from(self.work, "grep -r token missing", "rg token missing", "ls -R missing",
+                          "find missing -name x", "grep -r token clean missing", "grep -r token ''")
+        self.assert_approved("grep -r token clean", cwd=self.work)
+
+    def test_every_word_that_names_a_folder_is_looked_at(self) -> None:
+        # the pattern, a pattern given with -e, an option's value (also after `=`, or stuck to its letter) and a
+        # value in find's expression
+        self.refused_from(self.clean, "grep -r ../held .", "grep -r -e ../held .", "rg -g ../held token .",
+                          "grep -r --include=../held token .", "grep -rm../held token .", "find . -newer ../held",
+                          "rg --ignore-file ../held token .")
+        self.refused_from(self.work, "grep -r held clean", "grep -rn . clean")
+        # a quoted glob is the program's own pattern; unquoted, the shell expands it and the words after it move
+        self.assert_approved("grep -r '*' clean", cwd=self.work)
+        self.refused_from(self.work, "grep -r * clean", "grep -r token clean --include *")
+        # a brace expansion leaves its words unknown: never approved
+        for role, want in (("coordinator", "review"), ("scout", "deny")):
+            with self.subTest(role=role):
+                v = self.cmd("grep -r {x,held} clean", role=role, cwd=self.work)
+                self.assertEqual(v.decision, want, v.reason)
+                self.assertIn("brace expansion", v.reason)
+        self.assert_approved("grep -r '{x,held}' clean", cwd=self.work)
+
+    def test_searches_of_a_folder_that_holds_nothing_protected_are_still_approved(self) -> None:
+        for command in ("rg x notes", "grep -r x notes", "find notes -name '*.md'", "rg -n token notes",
+                        "grep -rn --include='*.md' token notes", "ls -R notes", "find notes -type f -newer notes"):
+            self.assert_approved(command, roles=self.ROLES)
+
+
+class RecursiveReadGenerousWordsTest(_RecursiveReadCase):
+    """A reading command is read generously: a recursion or link-following option counts wherever it could be read
+    as one, every word that names a file or folder on disk is checked whatever it was read as, a `~` form the shell
+    reads another folder for is not approved, diff given a folder is a read of that folder, and an empty operand is
+    not on disk."""
+
+    NARROWER = "narrower folder"
+
+    def setUp(self) -> None:
+        super().setUp()
+        # in the lane: work/ holds held/ (with a protected entry), clean/ and an empty folder
+        self.work = self.repo_dir / "work"
+        self.held = self.work / "held"
+        self.clean = self.work / "clean"
+        self.held.mkdir(parents=True)
+        (self.held / "settings.json").write_text("{}", encoding="utf-8")
+        self.clean.mkdir()
+        (self.clean / "a.md").write_text("token\n", encoding="utf-8")
+        (self.work / "empty").mkdir()
+
+    def assert_approved(self, command, *, cwd=None, roles=("coordinator", "scout")) -> None:
+        for role in roles:
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd)
+                self.assertEqual(v.decision, "auto_approve", v.reason)
+
+    def assert_never_approved(self, command, *words, cwd=None) -> None:
+        """Review for the coordinator and the operator, denied for the read-only helpers."""
+        for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
+                           ("reviewer", "deny")):
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd)
+                self.assertEqual(v.decision, want, v.reason)
+                for word in words:
+                    self.assertIn(word, v.reason)
+
+    def refused_from(self, cwd, *commands, words=("narrower folder",)) -> None:
+        for command in commands:
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, *words, cwd=cwd)
+
+    def test_a_recursion_letter_after_a_letter_that_takes_a_value_counts(self) -> None:
+        # ls -T, -w and -I take a value in GNU ls and not in BSD ls; -D the other way round
+        self.refused_from(self.work, "ls -TR held", "ls -wR held", "ls -DR held", "ls -IR held", "ls -lTR held",
+                          "ls -T -R held", "ls -w --recursive held", "ls -D --recur held")
+        self.assert_approved("ls -TR clean", cwd=self.work)
+        self.assert_approved("ls -lT clean", cwd=self.work)
+        # so does a link-following letter there: never approved
+        for command in ("ls -TRL clean", "ls -wRL clean", "ls -T -R -L clean"):
+            self.assert_never_approved(command, "follows symbolic links", cwd=self.work)
+
+    def test_every_word_that_names_a_file_is_checked_whatever_it_was_read_as(self) -> None:
+        # BSD grep takes --context's value only as --context=NUM: WORD is the pattern and settings.json a file read
+        self.refused_from(self.desk.root, "grep --context WORD settings.json", "grep -A settings.json x notes",
+                          "grep --label settings.json x notes/plan.md", "rg -g settings.json x notes",
+                          "find notes -name settings.json", "cat -n settings.json",
+                          "grep -F settings.json notes/plan.md", words=("protected path",))
+        self.refused_from(self.held, "grep --context WORD settings.json", "grep -e settings.json -- a",
+                          words=("protected path",))
+        # a word that is not on disk, or names a file nothing protects, is still only a pattern
+        self.assert_approved("grep --context WORD plan.md", cwd=self.desk.root / "notes")
+        self.assert_approved("grep -F settings.json plan.md", cwd=self.desk.root / "notes")
+        self.assert_approved("grep -rn settings.json clean", cwd=self.work)
+
+    def test_a_tilde_form_the_shell_reads_another_folder_for_is_never_approved(self) -> None:
+        from hansa.auto_approve.policy import TILDE_READ
+
+        for command in ("grep -r WORD ~-", "grep -r WORD ~+", "rg WORD ~2", "ls -R ~+1", "cat ~-1/a.md",
+                        "grep -r --exclude-from=~-/x WORD clean", "cat ~no-such-user-here/a.md"):
+            self.assert_never_approved(command, TILDE_READ, cwd=self.clean)
+        # `~`, `~/...` and `~USER` of a known user are worked out as before (a read outside the desk and lanes)
+        import getpass
+
+        for command in ("cat ~/a.md", f"cat ~{getpass.getuser()}/a.md"):
+            with self.subTest(command=command):
+                v = self.cmd(command, cwd=self.clean)
+                self.assertEqual(v.decision, "review", v.reason)
+                self.assertNotIn(TILDE_READ, v.reason)
+
+    def test_diff_given_a_folder_reads_it_even_without_recursion(self) -> None:
+        self.refused_from(self.work, "diff -N held empty", "diff held clean", "diff -q empty held",
+                          "diff --from-file=held clean", "diff -N --no-dereference held empty")
+        # it follows links in the folder unless told not to: never approved without --no-dereference
+        self.assert_never_approved("diff clean empty", "follows symbolic links", cwd=self.work)
+        self.assert_approved("diff -N --no-dereference clean empty", cwd=self.work)
+        self.assert_approved("diff clean/a.md clean/a.md", cwd=self.work)
+
+    def test_an_empty_operand_is_not_on_disk(self) -> None:
+        self.refused_from(self.desk.root, "grep -r WORD notes ''", "rg WORD notes ''", "ls -R notes ''",
+                          "find notes '' -name x", "grep -r WORD '' notes")
+        self.assert_approved("grep -r WORD notes")
+
+    def test_clean_searches_are_still_approved(self) -> None:
+        for command in ("rg x notes", "grep -r x notes", "find notes -name '*.md'", "grep -rn token notes",
+                        "ls -R notes", "rg -n token notes", "diff -r --no-dereference notes notes"):
+            self.assert_approved(command, roles=self.ROLES)
+        for command in ("grep -rn token clean", "rg --ignore token clean", "find -- clean -type f",
+                        "grep -r -X fgrep token clean", "ls -lR clean"):
+            self.assert_approved(command, cwd=self.work)
+
+
+class RecursiveReadWordsAndLinksTest(_RecursiveReadCase):
+    """Which words of a recursive read are the folders it reads: option values, pattern files and the search pattern
+    never are, so the working folder is looked at when nothing else is; long options are read by any unambiguous
+    start of their names; ripgrep's config variable and GREP_OPTIONS count as following links; and Antigravity's
+    folder-search tools follow the links they meet."""
+
+    NARROWER = "narrower folder"
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.desk.root / "notes" / "pats").write_text("token\n", encoding="utf-8")
+        (self.repo_dir / "pats").write_text("token\n", encoding="utf-8")
+
+    def assert_approved(self, command, *, cwd=None, roles=("coordinator", "scout")) -> None:
+        for role in roles:
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd)
+                self.assertEqual(v.decision, "auto_approve", v.reason)
+
+    def assert_follows(self, command, *, cwd=None, **kw) -> None:
+        """Never approved: review for the coordinator and the operator, denied for the read-only helpers."""
+        for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
+                           ("reviewer", "deny")):
+            with self.subTest(command=command, role=role):
+                v = self.cmd(command, role=role, cwd=cwd, **kw)
+                self.assertEqual(v.decision, want, v.reason)
+                if role in ("coordinator", "operator"):
+                    self.assertIn("follows symbolic links", v.reason)
+
+    def test_pattern_files_and_a_path_like_pattern_are_not_folders_it_reads(self) -> None:
+        for command in ("grep -r -f notes/pats", "grep -rf notes/pats", "grep -r --file=notes/pats",
+                        "grep -r --file notes/pats", "grep -r --exclude-from=notes/pats token",
+                        "grep -r --exclude-from notes/pats -e token", "rg --ignore-file notes/pats token",
+                        "rg --ignore-file=notes/pats -f notes/pats", "rg -f notes/pats",
+                        "grep -r 'a/b'", "grep -r ./token", "rg src/a", "rg .x/y"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
+        for command in ("grep -r -f pats", "grep -rn ./token", "rg --ignore-file pats token"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER, cwd=self.repo_dir)
+        # with a folder to read that holds nothing protected, they are approved as before
+        for command in ("grep -r -f notes/pats notes", "grep -r --exclude-from=notes/pats token notes",
+                        "rg --ignore-file notes/pats token notes", "grep -r ./token notes", "rg src/a notes",
+                        "grep -r --exclude '*.o' token notes"):
+            self.assert_approved(command)
+        self.assert_approved("grep -rn -f pats src", cwd=self.repo_dir)
+
+    def test_ls_and_find_option_values_are_not_folders_they_read(self) -> None:
+        for command in ("ls -R -I '*.pyc'", "ls -RI '*.pyc'", "ls -R --hide=x", "ls -R --hide x", "ls -R -w 80",
+                        "ls -R --width 80", "ls -R -T 4", "ls -RD %Y", "ls -R --sort=size",
+                        "find -newer notes/plan.md", "find -name x -newer ./notes/plan.md",
+                        "find -samefile notes/plan.md", "find -O3 -anewer notes/plan.md",
+                        "find -H -newer notes/plan.md -print"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
+        for command in ("ls -R -I '*.pyc' notes", "ls -R --hide=x notes", "ls -R -w 80 notes",
+                        "find notes -newer notes/plan.md", "find notes -name x -newer ./notes/plan.md"):
+            self.assert_approved(command)
+        # BSD find's -f PATH names a folder to search
+        self.assert_floor_for_all("run_command", {"CommandLine": "find -f . -name x"}, self.NARROWER)
+        self.assert_floor_for_all("run_command", {"CommandLine": f"find -f{self.desk.root} -name x"}, self.NARROWER,
+                                  cwd=self.repo_dir / "src")
+        self.assert_approved("find -f notes -name x")
+        # GNU find's -files0-from reads the folders to search from a file
+        for role, want in (("coordinator", "review"), ("scout", "deny")):
+            with self.subTest(role=role):
+                v = self.cmd("find notes -files0-from notes/pats", role=role)
+                self.assertEqual(v.decision, want, v.reason)
+                self.assertIn("cannot be worked out", v.reason)
+
+    def test_long_options_are_read_by_any_unambiguous_start_of_their_names(self) -> None:
+        for command in ("ls --rec", "ls --recursiv", "ls -l --recur", "diff --recur --no-dereference . notes",
+                        "diff --rec --no-deref notes ."):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
+        for command in ("ls --rec notes", "diff --recur --no-deref notes notes"):
+            self.assert_approved(command)
+        # a start of --dereference-recursive or of diff's --recursive without --no-dereference follows links
+        for command in ("grep --dereference-rec x notes", "diff --recurs notes notes"):
+            self.assert_follows(command)
+        # an option whose exact name starts a longer one is that option (grep --exclude is not --exclude-from)
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --exclude '*.o' token"}, self.NARROWER)
+
+    def test_grep_options_that_take_a_value_in_one_grep_and_not_another(self) -> None:
+        notes = self.desk.root / "notes"
+        (notes / "held").mkdir()
+        (notes / "held" / "settings.json").write_text("{}", encoding="utf-8")
+        (notes / "clean").mkdir()
+        (notes / "clean" / "a.md").write_text("token\n", encoding="utf-8")
+        # --color takes a value only as --color=WHEN: `token` is the pattern, `held` a folder it reads
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --color token held clean"}, self.NARROWER,
+                                  cwd=notes)
+        self.assert_approved("grep -r --color token clean", cwd=notes)
+        self.assert_approved("grep -r --color=always token clean", cwd=notes)
+        # BSD grep reads `--context 3 held clean` as pattern 3 and folders held and clean; GNU grep as context 3
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --context 3 held clean"}, self.NARROWER,
+                                  cwd=notes)
+        # with --context=3, `held` is the pattern; a pattern word that names a folder is gone down into all the same
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --context=3 held clean"}, self.NARROWER,
+                                  cwd=notes)
+        self.assert_approved("grep -r --context=3 token clean", cwd=notes)
+        self.assert_approved("grep -r --context 3 token clean", cwd=notes)
+
+    def test_ripgreps_config_variable_and_grep_options_count_as_following_links(self) -> None:
+        cfg = self.desk.root / "notes" / "rgrc"
+        cfg.write_text("--follow\n", encoding="utf-8")
+        for command in (f"RIPGREP_CONFIG_PATH={cfg} rg token src", f"env RIPGREP_CONFIG_PATH={cfg} rg token src",
+                        f"env -i RIPGREP_CONFIG_PATH={cfg} rg -n token src", "GREP_OPTIONS=-R grep -r token src",
+                        "env GREP_OPTIONS=-R grep token src/a.py", "env -- GREP_OPTIONS=-R grep -rn token src"):
+            self.assert_follows(command, cwd=self.repo_dir)
+        # not even an allow_command_prefixes entry approves one
+        v = self.cmd(f"RIPGREP_CONFIG_PATH={cfg} rg token src", cwd=self.repo_dir,
+                     allow_command_prefixes=["RIPGREP_CONFIG_PATH=" + str(cfg), "env"])
+        self.assertEqual(v.decision, "review", v.reason)
+        # over a folder holding a protected entry it is refused for every role, as without the variable
+        for command in (f"RIPGREP_CONFIG_PATH={cfg} rg token", f"env GREP_OPTIONS=-r grep token"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
+        # the value set is checked as a path
+        self.assert_floor_for_all("run_command", {"CommandLine": "RIPGREP_CONFIG_PATH=.hansa/rc rg x src"},
+                                  cwd=self.repo_dir)
+        # set in the environment the agents' shells get, every rg (or grep) read counts as following links
+        self.assert_approved("rg token src", cwd=self.repo_dir)
+        with unittest.mock.patch.dict(os.environ, {"RIPGREP_CONFIG_PATH": str(cfg)}):
+            self.assert_follows("rg token src", cwd=self.repo_dir)
+            self.assert_approved("grep -rn token src", cwd=self.repo_dir)
+        with unittest.mock.patch.dict(os.environ, {"GREP_OPTIONS": "-R"}):
+            self.assert_follows("grep token src/a.py", cwd=self.repo_dir)
+            self.assert_approved("rg token src", cwd=self.repo_dir)
+
+    def test_folder_search_tools_follow_links_into_protected_places(self) -> None:
+        notes = self.desk.root / "notes"
+        found = notes / "found"
+        found.mkdir()
+        (found / "a.md").write_text("token\n", encoding="utf-8")
+        nested = self.tmp / "elsewhere" / "deep"
+        nested.mkdir(parents=True)
+        tools = (("grep_search", "SearchPath"), ("find_by_name", "SearchDirectory"))
+
+        def search(tool, key, folder, role):
+            return self.tier0(tool, {key: str(folder), "Query": "token"}, role=role, no_read_roots=[self.no_read])
+
+        for target, what in ((self.desk.root / "secrets", "protected path"), (self.no_read, "no-read path"),
+                             (self.repo_dir, "protected path"), (self.tmp / "elsewhere", "no-read path")):
+            if target == self.tmp / "elsewhere":
+                (nested / "to-private").symlink_to(self.no_read)
+            link = found / "lnk"
+            link.symlink_to(target)
+            for tool, key in tools:
+                for role in self.ROLES:
+                    with self.subTest(target=target.name, tool=tool, role=role):
+                        v = search(tool, key, found, role)
+                        self.assert_floor(v, what, self.NARROWER)
+            link.unlink()
+            # the same folder without that link is approved for every role, as before
+            for tool, key in tools:
+                for role in self.ROLES:
+                    with self.subTest(target=target.name, tool=tool, role=role, link=False):
+                        self.assertEqual(search(tool, key, found, role).decision, "auto_approve")
+        # a link to a folder holding nothing protected, and a link back into the folder, are followed and approved
+        (found / "lnk").symlink_to(self.repo_dir / "src")
+        (found / "loop").symlink_to(found)
+        for tool, key in tools:
+            with self.subTest(tool=tool):
+                self.assertEqual(search(tool, key, found, "scout").decision, "auto_approve")
+        # what is gone down into through links counts towards the same bound
+        from hansa.auto_approve import policy
+
+        for n in range(3):
+            (self.repo_dir / "src" / f"m{n}.py").write_text("x", encoding="utf-8")
+        with unittest.mock.patch.object(policy, "_MAX_FOLDER_ENTRIES", 5):
+            self.assert_floor(search("grep_search", "SearchPath", found, "scout"), "more than 5 entries")
+        # a shell read does not follow them: the same folder read by grep -r stays approved
+        (found / "lnk").unlink()
+        (found / "lnk").symlink_to(self.desk.root / "secrets")
+        self.assert_approved("grep -r token notes/found")
+
+
 class ApprovalPolicyUpgradeTest(_ApprovalPolicyCase):
     """g7: quote-aware prose parsing, the Tier-0 hard floor vs challengeable denies, and the authoritative
     Principal `/approve` one-time grant (defensive regression tests with local stub classifiers only)."""
@@ -5526,8 +6060,8 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
             return got, requests
 
         async def run() -> None:
-            # The fast stage and the full stage each get a value; so does a stage that is asked again.
-            got, requests = await classify({"fast": ["no verdict here", verdict_text("ask", "medium", "low")],
+            # The fast stage and the full stage each get a value; so does a stage that is asked again (after no answer).
+            got, requests = await classify({"fast": ["", verdict_text("ask", "medium", "low")],
                                             "full": [self.OWN_ALLOW]})
             self.assertEqual(got.decision, "allow")
             self.assertEqual([stage for stage, _ in requests], ["fast", "fast", "full"])
@@ -5535,11 +6069,11 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
             self.assertEqual(len(set(values)), 3)
             for nonce in values:
                 self.assertIsNotNone(NONCE_RE.fullmatch(nonce))
-            # A verdict that carries the fast stage's value is no verdict of the full stage.
+            # A verdict that carries the fast stage's value is no verdict of the full stage; it ends that stage.
             stale_allow = verdict_text("allow", value="@FIRST@")
             got, requests = await classify({"fast": [verdict_text("ask", "medium", "low")], "full": [stale_allow] * 3})
             self.assertIsNone(got)
-            self.assertEqual([stage for stage, _ in requests], ["fast", "full", "full", "full"])
+            self.assertEqual([stage for stage, _ in requests], ["fast", "full"])
 
             # Two reviews through the service never share a value.
             reviewer = ScriptedReviewer(self.OWN_ALLOW)
@@ -5714,6 +6248,335 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
         asyncio.run(run())
 
 
+def _told_value(prompt: str) -> str:
+    return re.findall(r"[0-9a-f]{32}", prompt)[-1]  # the request's one-time value is told last
+
+
+class ReviewFailureTest(_ApprovalPolicyCase):
+    """A review stage that ends without an accepted verdict is named by a fixed kind, with the stage that failed and the
+    model, in the denial, the audit line and /autoreview; never with the command or the reviewer's words. Only no
+    answer and a failed backend are asked again, no answer on a new reviewer process."""
+
+    MARKER = "marker-ns-7731"
+    REVIEWED = {"CommandLine": f"kubectl get pods -n {MARKER}"}  # the fixed rules leave this to the reviewer
+
+    def _no_backoff(self):
+        return unittest.mock.patch("hansa.auto_approve.classifier.asyncio.sleep", new=unittest.mock.AsyncMock())
+
+    def _agy(self, answers: list, **kwargs):
+        """An agy backend whose n-th process answers with answers[n] (the last for later ones): a prompt() result, or
+        a function of the request's one-time value that makes one. Returns the module, backend, driver and events."""
+        from hansa.auto_approve import backends
+
+        events: list[tuple[str, int]] = []
+
+        class Driver(_FakeClassifierDriver):
+            async def prompt(self, text, **kw):
+                n = _FakeClassifierDriver.made.index(self)
+                events.append(("prompt", n))
+                res = answers[min(n, len(answers) - 1)]
+                return {"model": "stand-in-model", **(res(_told_value(text)) if callable(res) else res)}
+
+            async def close(self, **kw):
+                events.append(("close", _FakeClassifierDriver.made.index(self)))
+                await super().close(**kw)
+
+        _FakeClassifierDriver.made = []
+        return backends, backends.AgyACPClassifierBackend(agy_bin="agy", cwd=self.tmp, env={}, **kwargs), Driver, events
+
+    def test_no_answer_replaces_the_reviewer_process_before_the_stage_is_asked_again(self) -> None:
+        def answer(decision, reason, **more):
+            return lambda value: {"text": fill_answer(verdict_text(decision, reason=reason), value), **more}
+
+        second = answer("deny", "the second process's verdict")
+        first_turns = {  # what the first process gives back, by the kind of no answer it is
+            "empty_answer": {"text": " \n"},
+            # an allow the turn wrote before it tried a tool is not an answer: the turn was cut short there
+            "tool_call_cancelled": answer("allow", "cut short", hit_max_turns=True, tool_calls_count=1,
+                                          stop_reason="cancelled"),
+            "turn_limit": answer("allow", "cut short", stop_reason="max_turn_requests"),
+        }
+        for kind, first in first_turns.items():
+            with self.subTest(kind=kind):
+                backends, backend, Driver, events = self._agy([first, second])
+
+                async def run():
+                    async def run_stage(stage, value):
+                        return await backend.evaluate(stage, "{}", nonce=value)
+
+                    try:
+                        got = await classify_approval(run_stage, two_stage=False, base_backoff_sec=0)
+                        self.assertEqual((got.decision, got.reason), ("deny", "the second process's verdict"))
+                        self.assertEqual(len(Driver.made), 2)  # a new process for the request asked again
+                        self.assertEqual(Driver.made[0].closed, 1)
+                        self.assertLess(events.index(("close", 0)), events.index(("prompt", 1)))
+                        # The first process's turn, asked alone: named, and put away before the error reached the caller.
+                        await backend.reset()
+                        _FakeClassifierDriver.made[:] = []
+                        with self.assertRaises(Exception) as caught:
+                            await backend.evaluate("fast", "{}", nonce=REVIEW_NONCE)
+                        failure = caught.exception
+                        self.assertEqual((getattr(failure, "kind", None), getattr(failure, "stage", None),
+                                          getattr(failure, "model", None)), (kind, "fast", "stand-in-model"))
+                        self.assertNotIn("fast", backend._drivers)
+                    finally:
+                        await backend.close()
+
+                with unittest.mock.patch.object(backends, "ACPProcessDriver", Driver):
+                    asyncio.run(run())
+
+        # With warm-up on, the put-away process's replacement starts warming at once.
+        backends, backend, Driver, _ = self._agy([{"text": ""}], warm_up=True)
+
+        async def warm():
+            try:
+                with self.assertRaises(Exception):
+                    await backend.evaluate("full", "{}", nonce=REVIEW_NONCE)
+                self.assertEqual(backend.warm_status()["full"], "warming")
+                await asyncio.wait_for(backend._warm_tasks["full"], 5)
+                self.assertEqual(backend.warm_status()["full"], "ready")
+                self.assertIsNot(backend._drivers["full"], Driver.made[0])
+            finally:
+                await backend.close()
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", Driver):
+            asyncio.run(warm())
+
+    def test_a_stage_with_no_answer_each_time_ends_named_after_a_new_process_for_each_request(self) -> None:
+        backends, backend, Driver, events = self._agy([{"text": ""}])
+
+        async def run():
+            async def run_stage(stage, value):
+                return await backend.evaluate(stage, "{}", nonce=value)
+
+            try:
+                with self.assertRaises(Exception) as caught:
+                    await classify_approval(run_stage, two_stage=False, base_backoff_sec=0)
+                return caught.exception
+            finally:
+                await backend.close()
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", Driver):
+            failure = asyncio.run(run())
+        self.assertEqual([e for e in events if e[0] == "prompt"], [("prompt", 0), ("prompt", 1), ("prompt", 2)])
+        self.assertEqual([d.closed for d in Driver.made], [1, 1, 1])
+        self.assertEqual(tuple(getattr(failure, name, None) for name in ("kind", "group", "stage", "model")),
+                         ("empty_answer", "no_answer", "full", "stand-in-model"))
+
+    def test_an_answer_without_an_acceptable_verdict_is_not_asked_again_and_counts_toward_lockdown(self) -> None:
+        own_deny, own_allow = verdict_text("deny", "high", "low"), verdict_text("allow")
+        kinds = {
+            "no_verdict": verdict_text("allow", value=None),
+            "several_verdicts": f"{own_deny}\n{own_allow}",
+            "repeated_key": own_deny[:-1] + ', "decision": "allow"}',
+            "unknown_decision": verdict_text("block"),
+            "missing_field": '{"decision": "allow", "risk": "low", "reason": "ok", "nonce": "@OWN@"}',
+        }
+
+        async def run() -> None:
+            lockdowns: list[dict] = []
+            reviewer = ScriptedReviewer(kinds["several_verdicts"])
+            svc = self.svc(reviewer, consecutive_denials_stop=2)
+            svc.on_lockdown = lockdowns.append
+            first = await self.ask(svc, "run_command", self.REVIEWED, call_id="v1")
+            self.assertEqual(first["decision"], "deny")
+            self.assertEqual(len(reviewer.requests), 1)  # the reviewer answered: its answer is final, not asked again
+            for word in ("several_verdicts", "stage full", "model stand-in", "counts toward lockdown"):
+                self.assertIn(word, first["reason"])
+            self.assertFalse(svc.is_locked_down("s-g7"))
+            second = await self.ask(svc, "run_command", {"CommandLine": "kubectl get nodes"}, call_id="v2")
+            self.assertEqual(len(reviewer.requests), 2)
+            self.assertTrue(svc.is_locked_down("s-g7"))  # two such answers in a row trip the breaker
+            self.assertIn("circuit breaker tripped", second["reason"])
+            self.assertEqual([e["type"] for e in lockdowns], ["lockdown"])
+            self.assertEqual((svc.metrics.circuit_breaker_trips, svc.metrics.internal_errors), (1, 0))
+            self.assertEqual(svc.metrics.review_failures, {"several_verdicts": 2})
+
+        asyncio.run(run())
+        rows = [r for r in self.audit_rows() if r["tier"] == 2]
+        self.assertEqual([(r["source"], r.get("failure"), r["circuit_breaker_tripped"]) for r in rows],
+                         [("verdict", "several_verdicts", False), ("verdict", "several_verdicts", True)])
+        # Each way an answer holds no acceptable verdict has a kind of its own (a ValueError still, as before).
+        for kind, template in kinds.items():
+            with self.subTest(kind=kind):
+                with self.assertRaises(ValueError) as caught:
+                    parse_review_decision(fill_answer(template, REVIEW_NONCE), REVIEW_NONCE)
+                self.assertEqual((getattr(caught.exception, "kind", None), getattr(caught.exception, "group", None)),
+                                 (kind, "verdict"))
+
+    def test_a_failure_in_the_full_stage_is_recorded_as_the_full_stage(self) -> None:
+        class Reviewer:
+            def __init__(self, full):
+                self.full, self.requests = full, []
+
+            def stage_model(self, stage):
+                return f"{stage}-model"
+
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+                self.requests.append(stage)
+                if stage == "fast":
+                    return fill_answer(verdict_text("ask", "medium", "low"), nonce), "fast-model", 0.0
+                return self.full(nonce)
+
+        def prose(_value):
+            return "I would rather not say.", "full-model", 0.0
+
+        def drops(_value):
+            raise ConnectionError("connection reset")
+
+        cases = {  # full stage's answer: (failure kind, requests, audit source, words in the denial)
+            "no verdict": (prose, "no_verdict", ["fast", "full"], "verdict", "no acceptable verdict"),
+            "backend fails": (drops, "backend_error", ["fast", "full", "full", "full"], "reviewer",
+                              "infrastructure failure"),
+        }
+
+        async def run(full) -> tuple[dict, Reviewer, dict]:
+            reviewer = Reviewer(full)
+            svc = self.svc(reviewer, two_stage=True)
+            with self._no_backoff():
+                res = await self.ask(svc, "run_command", self.REVIEWED, call_id="full", sid=f"s-{id(full)}")
+            return res, reviewer, svc.status_dict(set())
+
+        for name, (full, kind, requests, source, words) in cases.items():
+            with self.subTest(case=name):
+                self.audit.unlink(missing_ok=True)
+                res, reviewer, status = asyncio.run(run(full))
+                self.assertEqual(res["decision"], "deny")
+                self.assertEqual(reviewer.requests, requests)
+                for word in (f"kind {kind}", "stage full", "model full-model", words):
+                    self.assertIn(word, res["reason"])
+                row, = [r for r in self.audit_rows() if r["tier"] == 2]
+                self.assertEqual((row["source"], row["failure"], row["stage"], row["model"]),
+                                 (source, kind, "full", "full-model"))
+                self.assertEqual(status["last_review_failure"], {"kind": kind, "stage": "full", "model": "full-model"})
+
+    def test_internal_errors_count_a_review_with_no_answer_and_autoreview_names_it(self) -> None:
+        from hansa.acp_host.tui import _show_autoreview
+
+        reviewer = ScriptedReviewer("  \n")  # blank: no answer
+
+        async def run() -> tuple[dict, dict]:
+            svc = self.svc(reviewer)
+            with self._no_backoff():
+                res = await self.ask(svc, "run_command", self.REVIEWED, call_id="blank")
+            return res, svc.status_dict({"s-g7"})
+
+        res, status = asyncio.run(run())
+        self.assertEqual(res["decision"], "deny")
+        self.assertEqual(len(reviewer.requests), 3)  # no answer is asked again
+        for word in ("gave no answer", "kind empty_answer", "stage full", "model stand-in", "infrastructure failure"):
+            self.assertIn(word, res["reason"])
+        self.assertEqual((status["internal_errors"], status["review_failures"], status["circuit_breaker_trips"]),
+                         (1, {"empty_answer": 1}, 0))
+        self.assertEqual(status["last_review_failure"], {"kind": "empty_answer", "stage": "full", "model": "stand-in"})
+
+        class Host:
+            def status_snapshot(self):
+                return {"auto_approve": status, "challenges": []}
+
+        lines: list[str] = []
+        _show_autoreview(Host(), lines.append)
+        panel = "\n".join(lines)
+        self.assertIn("Internal errors: 1", panel)
+        self.assertIn("Review failures: empty_answer 1 · last: empty_answer at full (stand-in)", panel)
+
+    def test_the_audit_line_names_the_failure_and_holds_no_command_or_reviewer_words(self) -> None:
+        words = "REVIEWER-OWN-WORDS-5521"
+
+        class Raising:
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+                raise RuntimeError(f"{words} while reviewing kubectl get pods -n {ReviewFailureTest.MARKER}")
+
+        reviewers = {  # reviewer: (failure kind, audit source)
+            "no_verdict": (ScriptedReviewer(f"{words}: {verdict_text('allow', value=None, reason=words)}"), "verdict"),
+            "backend_error": (Raising(), "reviewer"),
+        }
+
+        async def run() -> list[tuple[str, dict, dict]]:
+            out = []
+            for kind, (reviewer, _) in reviewers.items():
+                svc = self.svc(reviewer)
+                with self._no_backoff():
+                    res = await self.ask(svc, "run_command", self.REVIEWED, call_id=kind, sid=f"s-{kind}")
+                out.append((kind, res, svc.status_dict({f"s-{kind}"})))
+            return out
+
+        results = asyncio.run(run())
+        rows = {r["session_id"]: r for r in self.audit_rows() if r["tier"] == 2}
+        for kind, res, status in results:
+            with self.subTest(kind=kind):
+                row = rows[f"s-{kind}"]
+                self.assertEqual((row["decision"], row["source"], row["failure"], row["stage"]),
+                                 ("deny", reviewers[kind][1], kind, "full"))
+                self.assertIn(f"kind {kind}", row["reason"])
+                for text in (json.dumps(row), res["reason"], json.dumps(status)):
+                    self.assertNotIn(self.MARKER, text)
+                    self.assertNotIn("kubectl", text)
+                    self.assertNotIn(words, text)
+
+    def test_the_review_deadline_is_named_with_its_stage_and_model(self) -> None:
+        class Hangs:
+            def stage_model(self, stage):
+                return f"{stage}-model"
+
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+                await asyncio.Future()
+
+        async def run() -> tuple[dict, dict]:
+            svc = self.svc(Hangs(), timeout_ms=100)
+            res = await self.ask(svc, "run_command", self.REVIEWED, call_id="slow")
+            return res, svc.status_dict({"s-g7"})
+
+        res, status = asyncio.run(run())
+        for word in ("Review timed out", "kind deadline", "stage full", "model full-model"):
+            self.assertIn(word, res["reason"])
+        row, = [r for r in self.audit_rows() if r["tier"] == 2]
+        self.assertEqual((row["source"], row["failure"], row["stage"], row["model"]),
+                         ("timeout", "deadline", "full", "full-model"))
+        self.assertEqual((status["deadline_timeouts"], status["internal_errors"], status["review_failures"]),
+                         (1, 0, {"deadline": 1}))
+
+    def test_the_http_backend_names_provider_failures_and_a_cut_answer_by_kind(self) -> None:
+        import urllib.error
+
+        from hansa.auto_approve import backends
+
+        class Reply:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def raises(exc):
+            def urlopen(req, timeout=None):
+                raise exc
+            return urlopen
+
+        cut = {"choices": [{"message": {"content": '{"decision": "al'}, "finish_reason": "length"}], "usage": {}}
+        cases = {
+            "provider_error": raises(urllib.error.HTTPError("https://classifier.invalid", 500, "words", {}, None)),
+            "provider_unreachable": raises(urllib.error.URLError(ConnectionRefusedError("refused"))),
+            "backend_timeout": raises(urllib.error.URLError(TimeoutError("timed out"))),
+            "turn_limit": lambda req, timeout=None: Reply(cut),
+        }
+        backend = backends.HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid",
+                                                 fast_model="stand-in-fast")
+        for kind, urlopen in cases.items():
+            with self.subTest(kind=kind), \
+                    unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=urlopen):
+                with self.assertRaises(Exception) as caught:
+                    asyncio.run(backend.evaluate("fast", "{}", nonce=REVIEW_NONCE))
+                self.assertEqual(tuple(getattr(caught.exception, name, None) for name in ("kind", "stage", "model")),
+                                 (kind, "fast", "stand-in-fast"))
+
+
 class HansaCommandsAndDeepNestingTest(_ApprovalPolicyCase):
     """What the push and publish rules leave to hansa (one plain hansa command on this desk), what they still read
     (a hansa command naming another desk, a chained one), and how a command nested deeper than it is read ends:
@@ -5880,534 +6743,6 @@ class HansaCommandsAndDeepNestingTest(_ApprovalPolicyCase):
         v = self.cmd(opened + "git push origin main")
         self.assertEqual(v.decision, "deny")
         self.assertIn("(git push)", v.reason)
-
-
-class _RecursiveReadCase(_ApprovalPolicyCase):
-    """Shared fixture (no tests of its own): a desk holding secrets/ and .hansa/, a lane repository holding
-    .git/config, a no-read folder outside both, and helpers that expect the hard floor for every role."""
-
-    ROLES = ("coordinator", "operator", "scout", "reviewer")
-    TURNS = ("principal", "hansa_untrusted")
-
-    def setUp(self) -> None:
-        super().setUp()
-        (self.desk.root / "secrets").mkdir(exist_ok=True)
-        (self.desk.root / "secrets" / "key.txt").write_text("token-k", encoding="utf-8")
-        (self.desk.root / ".hansa" / "web-token").write_text("token-t", encoding="utf-8")
-        (self.desk.root / "notes" / "plan.md").write_text("token plan", encoding="utf-8")
-        (self.repo_dir / "src" / "a.py").write_text("token = 1\n", encoding="utf-8")
-        (self.repo_dir / ".git").mkdir()
-        (self.repo_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
-        self.no_read = self.tmp / "private"
-        self.no_read.mkdir()
-        (self.no_read / "key").write_text("k", encoding="utf-8")
-
-    def assert_floor(self, v, *words) -> None:
-        self.assertEqual((v.decision, v.challengeable), ("deny", False), v.reason)
-        for word in words:
-            self.assertIn(word, v.reason)
-        self.assertNotIn(str(self.desk.root), v.reason)
-
-    def assert_floor_for_all(self, tool, args, *words, cwd=None, **kw) -> None:
-        """The call is on the hard floor for every role on every kind of turn."""
-        for role in self.ROLES:
-            for origin in self.TURNS:
-                with self.subTest(tool=tool, args=args, role=role, origin=origin):
-                    self.assert_floor(self.tier0(tool, args, role=role, origin=origin, cwd=cwd, **kw), *words)
-
-
-class RecursiveReadFloorTest(_RecursiveReadCase):
-    """Recursive reads and folder searches on the hard floor: one whose folder holds a protected entry at any depth
-    is refused for every role; one that follows links, or a reading command whose paths cannot be worked out, is
-    never approved by Tier 0; a command holding a NUL byte is refused."""
-
-    def test_a_recursive_read_from_the_desk_root_is_refused_for_every_role(self) -> None:
-        for command in ("grep -r token .", "rg ''", "grep -rn token", "rg --hidden -uuu ''", "find . -name '*.txt'",
-                        "ls -R", "diff -r --no-dereference . notes"):
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, "protected path", "narrower folder")
-        # a folder below the desk that holds one, named or reached through `..`, is refused the same way
-        (self.desk.root / "notes" / "deep" / ".claude").mkdir(parents=True)
-        for command in ("rg token notes", "grep -r token ../" + self.desk.root.name + "/notes"):
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, "narrower folder")
-
-    def test_a_recursive_read_of_a_lane_git_folder_is_refused(self) -> None:
-        for command in ("grep -r x .git", "grep -r extraHeader .git", "grep -rn x .", "rg x"):
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, "narrower folder", cwd=self.repo_dir)
-        # rg skips hidden entries by default, but its ignore files and globs can bring them back: they count
-        (self.repo_dir / "src" / "a.py").unlink()
-        self.assertEqual(sorted(p.name for p in self.repo_dir.iterdir()), [".git", "src"])
-        self.assert_floor(self.cmd("rg token", cwd=self.repo_dir), "narrower folder")
-
-    def test_a_folder_search_tool_over_the_desk_is_refused(self) -> None:
-        for tool, args in (("grep_search", {"SearchPath": str(self.desk.root), "Query": "token"}),
-                           ("grep_search", {"SearchPath": ".", "Query": "token"}),
-                           ("find_by_name", {"SearchDirectory": str(self.desk.root), "Pattern": "*"}),
-                           ("grep_search", {"SearchPath": str(self.repo_dir), "Query": "x"})):
-            self.assert_floor_for_all(tool, args, "cannot search", "narrower folder")
-
-    def test_a_search_over_a_folder_that_holds_nothing_protected_is_still_approved(self) -> None:
-        for command, cwd in (("grep -rn token src", self.repo_dir), ("rg token src", self.repo_dir),
-                             ("rg token notes", None), ("grep -r token n*", None), ("find notes -name '*.md'", None),
-                             ("ls -R notes", None), ("diff -r --no-dereference notes notes", None)):
-            for role in self.ROLES:
-                with self.subTest(command=command, role=role):
-                    v = self.cmd(command, role=role, cwd=cwd)
-                    self.assertEqual(v.decision, "auto_approve", v.reason)
-        for tool, args in (("grep_search", {"SearchPath": str(self.desk.root / "notes"), "Query": "token"}),
-                           ("find_by_name", {"SearchDirectory": str(self.repo_dir / "src"), "Pattern": "*.py"})):
-            for role in ("coordinator", "scout"):
-                with self.subTest(tool=tool, role=role):
-                    self.assertEqual(self.tier0(tool, args, role=role).decision, "auto_approve")
-
-    def test_a_folder_that_cannot_be_listed_or_is_too_large_counts_as_holding_one(self) -> None:
-        from hansa.auto_approve import policy
-
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("root lists a folder whatever its permissions")
-        closed = self.desk.root / "notes" / "closed"
-        closed.mkdir()
-        closed.chmod(0)
-        self.addCleanup(closed.chmod, 0o755)
-        for role in ("coordinator", "scout"):
-            self.assert_floor(self.cmd("grep -r token notes", role=role), "cannot be listed", "narrower folder")
-            self.assert_floor(self.tier0("grep_search", {"SearchPath": str(self.desk.root / "notes"), "Query": "x"},
-                                         role=role), "cannot be listed")
-        closed.chmod(0o755)
-        self.assertEqual(self.cmd("grep -r token notes").decision, "auto_approve")
-        # the look is bounded: past the bound the read is refused, never approved unchecked
-        for n in range(4):
-            (self.repo_dir / "src" / f"m{n}.py").write_text("x", encoding="utf-8")
-        with unittest.mock.patch.object(policy, "_MAX_FOLDER_ENTRIES", 3):
-            for role in ("coordinator", "scout"):
-                self.assert_floor(self.cmd("grep -rn x src", role=role, cwd=self.repo_dir), "more than 3 entries")
-        self.assertEqual(self.cmd("grep -rn x src", cwd=self.repo_dir).decision, "auto_approve")
-
-    def test_a_recursive_read_that_follows_links_is_never_approved(self) -> None:
-        (self.repo_dir / "src" / "outside").symlink_to(self.tmp / "private")
-        for command, cwd in (("grep -R x .", self.repo_dir / "src"), ("grep -R x src", self.repo_dir),
-                             ("grep --dereference-recursive x src", self.repo_dir), ("rg -L x src", self.repo_dir),
-                             ("rg --follow x src", self.repo_dir), ("find -L src -name x", self.repo_dir),
-                             ("find src -follow -name x", self.repo_dir), ("ls -RL src", self.repo_dir),
-                             ("diff -r src src", self.repo_dir)):
-            for role in ("scout", "reviewer"):
-                with self.subTest(command=command, role=role):
-                    v = self.cmd(command, role=role, cwd=cwd)
-                    self.assertEqual(v.decision, "deny", v.reason)
-                    self.assertIn("follows symbolic links", v.reason)
-            for role in ("coordinator", "operator"):
-                with self.subTest(command=command, role=role):
-                    v = self.cmd(command, role=role, cwd=cwd)
-                    self.assertEqual(v.decision, "review", v.reason)
-                    self.assertIn("follows symbolic links", v.reason)
-        # the same reads without following links stay approved (a link inside is not read)
-        for command in ("grep -r x src", "rg x src", "find src -name x", "ls -R src"):
-            with self.subTest(command=command):
-                self.assertEqual(self.cmd(command, role="scout", cwd=self.repo_dir).decision, "auto_approve")
-        # a protected entry in the folder still refuses the read for every role, before the link question
-        self.assert_floor(self.cmd("grep -R x .", cwd=self.repo_dir), "narrower folder")
-
-    def test_a_command_holding_a_nul_byte_is_refused(self) -> None:
-        from hansa.auto_approve.policy import NUL_REASON
-
-        nr = dict(no_read_roots=[self.no_read])
-        self.assert_floor(self.cmd(f"cat {self.no_read}/key", **nr), "no-read path")
-        for command in (f"cat {self.no_read}/key\x00", "cat /etc/hosts\x00", "cat src/a.py\x00",
-                        "hansa status\x00", "ls\x00 -la"):
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, NUL_REASON, cwd=self.repo_dir, **nr)
-        self.assert_floor_for_all("run_command", {"CommandLine": "ls", "Cwd": f"{self.repo_dir}\x00"}, "NUL byte")
-        batch = {"commands": [{"command": "ls"}, {"command": "cat /etc/hosts\x00"}]}
-        self.assert_floor_for_all("run_command", batch, "NUL byte", cwd=self.repo_dir)
-
-    def test_a_reading_command_whose_paths_cannot_be_worked_out_is_never_approved(self) -> None:
-        from hansa.auto_approve import policy
-
-        with unittest.mock.patch.object(policy, "_reader_scope", return_value=None):
-            for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
-                               ("reviewer", "deny")):
-                with self.subTest(role=role):
-                    v = self.cmd("cat src/a.py", role=role, cwd=self.repo_dir)
-                    self.assertEqual(v.decision, want, v.reason)
-                    self.assertIn(policy.UNSCOPED_READ, v.reason)
-            # hansa's own reading commands name no paths: they are not affected
-            self.assertEqual(self.cmd("hansa status", role="scout").decision, "auto_approve")
-        # programs that take the names of what they read from a file
-        (self.repo_dir / "list").write_text("src/a.py\0", encoding="utf-8")
-        for command in ("wc --files0-from=list", "file -f list", "file --files-from list"):
-            for role, want in (("coordinator", "review"), ("scout", "deny")):
-                with self.subTest(command=command, role=role):
-                    v = self.cmd(command, role=role, cwd=self.repo_dir)
-                    self.assertEqual(v.decision, want, v.reason)
-                    self.assertIn(policy.UNSCOPED_READ, v.reason)
-        self.assertEqual(self.cmd("wc -l src/a.py", role="scout", cwd=self.repo_dir).decision, "auto_approve")
-
-    def test_the_service_refuses_them_without_asking_the_model(self) -> None:
-        async def run() -> None:
-            backend = RecordingBackend(ALLOW_LOW)
-            seen: list = []
-            svc = self.svc(backend, challenges=seen)
-            calls = (("run_command", {"CommandLine": "grep -r token ."}),
-                     ("run_command", {"CommandLine": "rg ''"}),
-                     ("run_command", {"CommandLine": "cat /etc/hosts\x00"}),
-                     ("grep_search", {"SearchPath": str(self.desk.root), "Query": "token"}))
-            for n, (tool, args) in enumerate(calls):
-                for origin in self.TURNS:
-                    res = await self.ask(svc, tool, args, call_id=f"rr{n}{origin}", origin=origin)
-                    self.assertEqual(res["decision"], "deny", (tool, args))
-            self.assertEqual((backend.calls, seen), ([], []))
-
-        asyncio.run(run())
-
-
-class RecursiveReadUnsureWordsTest(_RecursiveReadCase):
-    """A recursive read whose words are not read for sure looks at more: each program's own table of options (an
-    option not in it, an operand not on disk, a word the shell expands outside the operands: the working folder is
-    looked at too), and every word naming a folder is gone down into, whatever the reading made of it."""
-
-    NARROWER = "narrower folder"
-
-    def setUp(self) -> None:
-        super().setUp()
-        # in the lane: work/ holds held/ (with a protected entry) and clean/; the desk's notes/ holds nothing protected
-        self.work = self.repo_dir / "work"
-        self.held = self.work / "held"
-        self.clean = self.work / "clean"
-        self.held.mkdir(parents=True)
-        (self.held / "settings.json").write_text("{}", encoding="utf-8")
-        self.clean.mkdir()
-        (self.clean / "a.md").write_text("token\n", encoding="utf-8")
-
-    def assert_approved(self, command, *, cwd=None, roles=("coordinator", "scout")) -> None:
-        for role in roles:
-            with self.subTest(command=command, role=role):
-                v = self.cmd(command, role=role, cwd=cwd)
-                self.assertEqual(v.decision, "auto_approve", v.reason)
-
-    def refused_from(self, cwd, *commands) -> None:
-        for command in commands:
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER, cwd=cwd)
-
-    def test_options_are_read_with_each_programs_own_table(self) -> None:
-        # grep's --ignore is --ignore-case (rg's --ignore a flag of its own), never rg's --ignore-file
-        self.refused_from(self.clean, "grep -r --ignore token ../held", "grep -r --ign token ../held",
-                          "rg --ignore token ../held")
-        self.assert_approved("grep -r --ignore token clean", cwd=self.work)
-        self.assert_approved("rg --ignore token clean", cwd=self.work)
-        # GNU grep's -X takes a value: `token` is then the pattern, and the working folder is searched
-        self.refused_from(self.work, "grep -r -X fgrep token", "grep -rX fgrep token", "grep -r -Xfgrep token")
-        self.assert_approved("grep -r -X fgrep token clean", cwd=self.work)
-        # find: `--` ends its options; the words after it are starting points
-        self.refused_from(self.clean, "find -- ../held -type f", "find -L -- ../held -name x")
-        self.assert_approved("find -- clean -type f", cwd=self.work)
-
-    def test_an_option_not_in_the_programs_table_looks_at_the_working_folder(self) -> None:
-        self.refused_from(self.work, "grep -r -K token clean", "grep -r --frobnicate token clean",
-                          "grep -rnK token clean", "rg --hid token clean", "rg -K token clean", "ls -R -j clean",
-                          "find clean -frobnicate", "diff -r --no-dereference -K clean clean")
-        # rg takes exact names only, the GNU tools any unambiguous start
-        self.assert_approved("rg --hidden token clean", cwd=self.work)
-        self.assert_approved("grep -r --ignore-c token clean", cwd=self.work)
-        self.assert_approved("ls -R --recurs clean", cwd=self.work)
-
-    def test_an_operand_that_is_not_there_looks_at_the_working_folder(self) -> None:
-        self.refused_from(self.work, "grep -r token missing", "rg token missing", "ls -R missing",
-                          "find missing -name x", "grep -r token clean missing", "grep -r token ''")
-        self.assert_approved("grep -r token clean", cwd=self.work)
-
-    def test_every_word_that_names_a_folder_is_looked_at(self) -> None:
-        # the pattern, a pattern given with -e, an option's value (also after `=`, or stuck to its letter) and a
-        # value in find's expression
-        self.refused_from(self.clean, "grep -r ../held .", "grep -r -e ../held .", "rg -g ../held token .",
-                          "grep -r --include=../held token .", "grep -rm../held token .", "find . -newer ../held",
-                          "rg --ignore-file ../held token .")
-        self.refused_from(self.work, "grep -r held clean", "grep -rn . clean")
-        # a quoted glob is the program's own pattern; unquoted, the shell expands it and the words after it move
-        self.assert_approved("grep -r '*' clean", cwd=self.work)
-        self.refused_from(self.work, "grep -r * clean", "grep -r token clean --include *")
-        # a brace expansion leaves its words unknown: never approved
-        for role, want in (("coordinator", "review"), ("scout", "deny")):
-            with self.subTest(role=role):
-                v = self.cmd("grep -r {x,held} clean", role=role, cwd=self.work)
-                self.assertEqual(v.decision, want, v.reason)
-                self.assertIn("brace expansion", v.reason)
-        self.assert_approved("grep -r '{x,held}' clean", cwd=self.work)
-
-    def test_searches_of_a_folder_that_holds_nothing_protected_are_still_approved(self) -> None:
-        for command in ("rg x notes", "grep -r x notes", "find notes -name '*.md'", "rg -n token notes",
-                        "grep -rn --include='*.md' token notes", "ls -R notes", "find notes -type f -newer notes"):
-            self.assert_approved(command, roles=self.ROLES)
-
-
-class RecursiveReadGenerousWordsTest(_RecursiveReadCase):
-    """A reading command is read generously: a recursion or link-following option counts wherever it could be read
-    as one, every word that names a file or folder on disk is checked whatever it was read as, a `~` form the shell
-    reads another folder for is not approved, diff given a folder is a read of that folder, and an empty operand is
-    not on disk."""
-
-    NARROWER = "narrower folder"
-
-    def setUp(self) -> None:
-        super().setUp()
-        # in the lane: work/ holds held/ (with a protected entry), clean/ and an empty folder
-        self.work = self.repo_dir / "work"
-        self.held = self.work / "held"
-        self.clean = self.work / "clean"
-        self.held.mkdir(parents=True)
-        (self.held / "settings.json").write_text("{}", encoding="utf-8")
-        self.clean.mkdir()
-        (self.clean / "a.md").write_text("token\n", encoding="utf-8")
-        (self.work / "empty").mkdir()
-
-    def assert_approved(self, command, *, cwd=None, roles=("coordinator", "scout")) -> None:
-        for role in roles:
-            with self.subTest(command=command, role=role):
-                v = self.cmd(command, role=role, cwd=cwd)
-                self.assertEqual(v.decision, "auto_approve", v.reason)
-
-    def assert_never_approved(self, command, *words, cwd=None) -> None:
-        """Review for the coordinator and the operator, denied for the read-only helpers."""
-        for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
-                           ("reviewer", "deny")):
-            with self.subTest(command=command, role=role):
-                v = self.cmd(command, role=role, cwd=cwd)
-                self.assertEqual(v.decision, want, v.reason)
-                for word in words:
-                    self.assertIn(word, v.reason)
-
-    def refused_from(self, cwd, *commands, words=("narrower folder",)) -> None:
-        for command in commands:
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, *words, cwd=cwd)
-
-    def test_a_recursion_letter_after_a_letter_that_takes_a_value_counts(self) -> None:
-        # ls -T, -w and -I take a value in GNU ls and not in BSD ls; -D the other way round
-        self.refused_from(self.work, "ls -TR held", "ls -wR held", "ls -DR held", "ls -IR held", "ls -lTR held",
-                          "ls -T -R held", "ls -w --recursive held", "ls -D --recur held")
-        self.assert_approved("ls -TR clean", cwd=self.work)
-        self.assert_approved("ls -lT clean", cwd=self.work)
-        # so does a link-following letter there: never approved
-        for command in ("ls -TRL clean", "ls -wRL clean", "ls -T -R -L clean"):
-            self.assert_never_approved(command, "follows symbolic links", cwd=self.work)
-
-    def test_every_word_that_names_a_file_is_checked_whatever_it_was_read_as(self) -> None:
-        # BSD grep takes --context's value only as --context=NUM: WORD is the pattern and settings.json a file read
-        self.refused_from(self.desk.root, "grep --context WORD settings.json", "grep -A settings.json x notes",
-                          "grep --label settings.json x notes/plan.md", "rg -g settings.json x notes",
-                          "find notes -name settings.json", "cat -n settings.json",
-                          "grep -F settings.json notes/plan.md", words=("protected path",))
-        self.refused_from(self.held, "grep --context WORD settings.json", "grep -e settings.json -- a",
-                          words=("protected path",))
-        # a word that is not on disk, or names a file nothing protects, is still only a pattern
-        self.assert_approved("grep --context WORD plan.md", cwd=self.desk.root / "notes")
-        self.assert_approved("grep -F settings.json plan.md", cwd=self.desk.root / "notes")
-        self.assert_approved("grep -rn settings.json clean", cwd=self.work)
-
-    def test_a_tilde_form_the_shell_reads_another_folder_for_is_never_approved(self) -> None:
-        from hansa.auto_approve.policy import TILDE_READ
-
-        for command in ("grep -r WORD ~-", "grep -r WORD ~+", "rg WORD ~2", "ls -R ~+1", "cat ~-1/a.md",
-                        "grep -r --exclude-from=~-/x WORD clean", "cat ~no-such-user-here/a.md"):
-            self.assert_never_approved(command, TILDE_READ, cwd=self.clean)
-        # `~`, `~/...` and `~USER` of a known user are worked out as before (a read outside the desk and lanes)
-        import getpass
-
-        for command in ("cat ~/a.md", f"cat ~{getpass.getuser()}/a.md"):
-            with self.subTest(command=command):
-                v = self.cmd(command, cwd=self.clean)
-                self.assertEqual(v.decision, "review", v.reason)
-                self.assertNotIn(TILDE_READ, v.reason)
-
-    def test_diff_given_a_folder_reads_it_even_without_recursion(self) -> None:
-        self.refused_from(self.work, "diff -N held empty", "diff held clean", "diff -q empty held",
-                          "diff --from-file=held clean", "diff -N --no-dereference held empty")
-        # it follows links in the folder unless told not to: never approved without --no-dereference
-        self.assert_never_approved("diff clean empty", "follows symbolic links", cwd=self.work)
-        self.assert_approved("diff -N --no-dereference clean empty", cwd=self.work)
-        self.assert_approved("diff clean/a.md clean/a.md", cwd=self.work)
-
-    def test_an_empty_operand_is_not_on_disk(self) -> None:
-        self.refused_from(self.desk.root, "grep -r WORD notes ''", "rg WORD notes ''", "ls -R notes ''",
-                          "find notes '' -name x", "grep -r WORD '' notes")
-        self.assert_approved("grep -r WORD notes")
-
-    def test_clean_searches_are_still_approved(self) -> None:
-        for command in ("rg x notes", "grep -r x notes", "find notes -name '*.md'", "grep -rn token notes",
-                        "ls -R notes", "rg -n token notes", "diff -r --no-dereference notes notes"):
-            self.assert_approved(command, roles=self.ROLES)
-        for command in ("grep -rn token clean", "rg --ignore token clean", "find -- clean -type f",
-                        "grep -r -X fgrep token clean", "ls -lR clean"):
-            self.assert_approved(command, cwd=self.work)
-
-
-class RecursiveReadWordsAndLinksTest(_RecursiveReadCase):
-    """Which words of a recursive read are the folders it reads: option values, pattern files and the search pattern
-    never are, so the working folder is looked at when nothing else is; long options are read by any unambiguous
-    start of their names; ripgrep's config variable and GREP_OPTIONS count as following links; and Antigravity's
-    folder-search tools follow the links they meet."""
-
-    NARROWER = "narrower folder"
-
-    def setUp(self) -> None:
-        super().setUp()
-        (self.desk.root / "notes" / "pats").write_text("token\n", encoding="utf-8")
-        (self.repo_dir / "pats").write_text("token\n", encoding="utf-8")
-
-    def assert_approved(self, command, *, cwd=None, roles=("coordinator", "scout")) -> None:
-        for role in roles:
-            with self.subTest(command=command, role=role):
-                v = self.cmd(command, role=role, cwd=cwd)
-                self.assertEqual(v.decision, "auto_approve", v.reason)
-
-    def assert_follows(self, command, *, cwd=None, **kw) -> None:
-        """Never approved: review for the coordinator and the operator, denied for the read-only helpers."""
-        for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
-                           ("reviewer", "deny")):
-            with self.subTest(command=command, role=role):
-                v = self.cmd(command, role=role, cwd=cwd, **kw)
-                self.assertEqual(v.decision, want, v.reason)
-                if role in ("coordinator", "operator"):
-                    self.assertIn("follows symbolic links", v.reason)
-
-    def test_pattern_files_and_a_path_like_pattern_are_not_folders_it_reads(self) -> None:
-        for command in ("grep -r -f notes/pats", "grep -rf notes/pats", "grep -r --file=notes/pats",
-                        "grep -r --file notes/pats", "grep -r --exclude-from=notes/pats token",
-                        "grep -r --exclude-from notes/pats -e token", "rg --ignore-file notes/pats token",
-                        "rg --ignore-file=notes/pats -f notes/pats", "rg -f notes/pats",
-                        "grep -r 'a/b'", "grep -r ./token", "rg src/a", "rg .x/y"):
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
-        for command in ("grep -r -f pats", "grep -rn ./token", "rg --ignore-file pats token"):
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER, cwd=self.repo_dir)
-        # with a folder to read that holds nothing protected, they are approved as before
-        for command in ("grep -r -f notes/pats notes", "grep -r --exclude-from=notes/pats token notes",
-                        "rg --ignore-file notes/pats token notes", "grep -r ./token notes", "rg src/a notes",
-                        "grep -r --exclude '*.o' token notes"):
-            self.assert_approved(command)
-        self.assert_approved("grep -rn -f pats src", cwd=self.repo_dir)
-
-    def test_ls_and_find_option_values_are_not_folders_they_read(self) -> None:
-        for command in ("ls -R -I '*.pyc'", "ls -RI '*.pyc'", "ls -R --hide=x", "ls -R --hide x", "ls -R -w 80",
-                        "ls -R --width 80", "ls -R -T 4", "ls -RD %Y", "ls -R --sort=size",
-                        "find -newer notes/plan.md", "find -name x -newer ./notes/plan.md",
-                        "find -samefile notes/plan.md", "find -O3 -anewer notes/plan.md",
-                        "find -H -newer notes/plan.md -print"):
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
-        for command in ("ls -R -I '*.pyc' notes", "ls -R --hide=x notes", "ls -R -w 80 notes",
-                        "find notes -newer notes/plan.md", "find notes -name x -newer ./notes/plan.md"):
-            self.assert_approved(command)
-        # BSD find's -f PATH names a folder to search
-        self.assert_floor_for_all("run_command", {"CommandLine": "find -f . -name x"}, self.NARROWER)
-        self.assert_floor_for_all("run_command", {"CommandLine": f"find -f{self.desk.root} -name x"}, self.NARROWER,
-                                  cwd=self.repo_dir / "src")
-        self.assert_approved("find -f notes -name x")
-        # GNU find's -files0-from reads the folders to search from a file
-        for role, want in (("coordinator", "review"), ("scout", "deny")):
-            with self.subTest(role=role):
-                v = self.cmd("find notes -files0-from notes/pats", role=role)
-                self.assertEqual(v.decision, want, v.reason)
-                self.assertIn("cannot be worked out", v.reason)
-
-    def test_long_options_are_read_by_any_unambiguous_start_of_their_names(self) -> None:
-        for command in ("ls --rec", "ls --recursiv", "ls -l --recur", "diff --recur --no-dereference . notes",
-                        "diff --rec --no-deref notes ."):
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
-        for command in ("ls --rec notes", "diff --recur --no-deref notes notes"):
-            self.assert_approved(command)
-        # a start of --dereference-recursive or of diff's --recursive without --no-dereference follows links
-        for command in ("grep --dereference-rec x notes", "diff --recurs notes notes"):
-            self.assert_follows(command)
-        # an option whose exact name starts a longer one is that option (grep --exclude is not --exclude-from)
-        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --exclude '*.o' token"}, self.NARROWER)
-
-    def test_grep_options_that_take_a_value_in_one_grep_and_not_another(self) -> None:
-        notes = self.desk.root / "notes"
-        (notes / "held").mkdir()
-        (notes / "held" / "settings.json").write_text("{}", encoding="utf-8")
-        (notes / "clean").mkdir()
-        (notes / "clean" / "a.md").write_text("token\n", encoding="utf-8")
-        # --color takes a value only as --color=WHEN: `token` is the pattern, `held` a folder it reads
-        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --color token held clean"}, self.NARROWER,
-                                  cwd=notes)
-        self.assert_approved("grep -r --color token clean", cwd=notes)
-        self.assert_approved("grep -r --color=always token clean", cwd=notes)
-        # BSD grep reads `--context 3 held clean` as pattern 3 and folders held and clean; GNU grep as context 3
-        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --context 3 held clean"}, self.NARROWER,
-                                  cwd=notes)
-        # with --context=3, `held` is the pattern; a pattern word that names a folder is gone down into all the same
-        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r --context=3 held clean"}, self.NARROWER,
-                                  cwd=notes)
-        self.assert_approved("grep -r --context=3 token clean", cwd=notes)
-        self.assert_approved("grep -r --context 3 token clean", cwd=notes)
-
-    def test_ripgreps_config_variable_and_grep_options_count_as_following_links(self) -> None:
-        cfg = self.desk.root / "notes" / "rgrc"
-        cfg.write_text("--follow\n", encoding="utf-8")
-        for command in (f"RIPGREP_CONFIG_PATH={cfg} rg token src", f"env RIPGREP_CONFIG_PATH={cfg} rg token src",
-                        f"env -i RIPGREP_CONFIG_PATH={cfg} rg -n token src", "GREP_OPTIONS=-R grep -r token src",
-                        "env GREP_OPTIONS=-R grep token src/a.py", "env -- GREP_OPTIONS=-R grep -rn token src"):
-            self.assert_follows(command, cwd=self.repo_dir)
-        # not even an allow_command_prefixes entry approves one
-        v = self.cmd(f"RIPGREP_CONFIG_PATH={cfg} rg token src", cwd=self.repo_dir,
-                     allow_command_prefixes=["RIPGREP_CONFIG_PATH=" + str(cfg), "env"])
-        self.assertEqual(v.decision, "review", v.reason)
-        # over a folder holding a protected entry it is refused for every role, as without the variable
-        for command in (f"RIPGREP_CONFIG_PATH={cfg} rg token", f"env GREP_OPTIONS=-r grep token"):
-            self.assert_floor_for_all("run_command", {"CommandLine": command}, self.NARROWER)
-        # the value set is checked as a path
-        self.assert_floor_for_all("run_command", {"CommandLine": "RIPGREP_CONFIG_PATH=.hansa/rc rg x src"},
-                                  cwd=self.repo_dir)
-        # set in the environment the agents' shells get, every rg (or grep) read counts as following links
-        self.assert_approved("rg token src", cwd=self.repo_dir)
-        with unittest.mock.patch.dict(os.environ, {"RIPGREP_CONFIG_PATH": str(cfg)}):
-            self.assert_follows("rg token src", cwd=self.repo_dir)
-            self.assert_approved("grep -rn token src", cwd=self.repo_dir)
-        with unittest.mock.patch.dict(os.environ, {"GREP_OPTIONS": "-R"}):
-            self.assert_follows("grep token src/a.py", cwd=self.repo_dir)
-            self.assert_approved("rg token src", cwd=self.repo_dir)
-
-    def test_folder_search_tools_follow_links_into_protected_places(self) -> None:
-        notes = self.desk.root / "notes"
-        found = notes / "found"
-        found.mkdir()
-        (found / "a.md").write_text("token\n", encoding="utf-8")
-        nested = self.tmp / "elsewhere" / "deep"
-        nested.mkdir(parents=True)
-        tools = (("grep_search", "SearchPath"), ("find_by_name", "SearchDirectory"))
-
-        def search(tool, key, folder, role):
-            return self.tier0(tool, {key: str(folder), "Query": "token"}, role=role, no_read_roots=[self.no_read])
-
-        for target, what in ((self.desk.root / "secrets", "protected path"), (self.no_read, "no-read path"),
-                             (self.repo_dir, "protected path"), (self.tmp / "elsewhere", "no-read path")):
-            if target == self.tmp / "elsewhere":
-                (nested / "to-private").symlink_to(self.no_read)
-            link = found / "lnk"
-            link.symlink_to(target)
-            for tool, key in tools:
-                for role in self.ROLES:
-                    with self.subTest(target=target.name, tool=tool, role=role):
-                        v = search(tool, key, found, role)
-                        self.assert_floor(v, what, self.NARROWER)
-            link.unlink()
-            # the same folder without that link is approved for every role, as before
-            for tool, key in tools:
-                for role in self.ROLES:
-                    with self.subTest(target=target.name, tool=tool, role=role, link=False):
-                        self.assertEqual(search(tool, key, found, role).decision, "auto_approve")
-        # a link to a folder holding nothing protected, and a link back into the folder, are followed and approved
-        (found / "lnk").symlink_to(self.repo_dir / "src")
-        (found / "loop").symlink_to(found)
-        for tool, key in tools:
-            with self.subTest(tool=tool):
-                self.assertEqual(search(tool, key, found, "scout").decision, "auto_approve")
-        # what is gone down into through links counts towards the same bound
-        from hansa.auto_approve import policy
-
-        for n in range(3):
-            (self.repo_dir / "src" / f"m{n}.py").write_text("x", encoding="utf-8")
-        with unittest.mock.patch.object(policy, "_MAX_FOLDER_ENTRIES", 5):
-            self.assert_floor(search("grep_search", "SearchPath", found, "scout"), "more than 5 entries")
-        # a shell read does not follow them: the same folder read by grep -r stays approved
-        (found / "lnk").unlink()
-        (found / "lnk").symlink_to(self.desk.root / "secrets")
-        self.assert_approved("grep -r token notes/found")
 
 
 if __name__ == "__main__":
