@@ -251,6 +251,13 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
                       "consecutive_denials_stop", "window_denials_stop", "window_size"):
             if field in aa and not (_is_int(aa[field]) and aa[field] > 0):
                 problems.append(_must(f"auto_approve.{field}", aa[field], "positive integer"))
+        # the review service counts denials over its last max(10, window_size) reviews, so a larger
+        # window_denials_stop could never trip the breaker
+        wstop, wsize = aa.get("window_denials_stop", 10), aa.get("window_size", 50)
+        if _is_int(wstop) and wstop > 0 and _is_int(wsize) and wsize > 0 and wstop > max(10, wsize):
+            problems.append(
+                f"auto_approve.window_denials_stop must not be larger than auto_approve.window_size "
+                f"(or 10 when window_size is smaller): {wstop} > {max(10, wsize)}, so it could never stop the reviews")
         for nfield in ("max_usd_per_day", "ledger_ttl_sec"):
             if nfield in aa and not (_is_number(aa[nfield]) and aa[nfield] >= 0):
                 problems.append(_must(f"auto_approve.{nfield}", aa[nfield], "non-negative number"))

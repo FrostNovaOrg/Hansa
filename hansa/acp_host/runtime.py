@@ -1623,7 +1623,8 @@ class AntigravityCoordinatorHost:
 
         aa_cfg = self.policy.get("auto_approve") if isinstance(self.policy.get("auto_approve"), dict) else {}
         aa_timeout_sec = max(1.0, float(aa_cfg.get("timeout_ms") or DEFAULT_TIMEOUT_MS) / 1000.0)
-        self.env = coordinator_antigravity_env(self.desk, self.provider)
+        # built from the policy checked at the start, never from a second reading of the file
+        self.env = coordinator_antigravity_env(self.desk, self.provider, policy=self.policy)
         self.env["HANSA_HOOK_RPC_SOCKET"] = str(self.hook_rpc_socket)
         # the helper RPC token is never in the agents' environment, even one inherited from the caller's
         self.env.pop(HELPER_TOKEN_ENV, None)
@@ -3089,8 +3090,9 @@ class AntigravityCoordinatorHost:
 
     def _refreshed_env(self) -> dict[str, str]:
         """The coordinator environment rebuilt from the desk and provider (the account may have changed), keeping
-        this launch's own hook socket, hook timeout and coordinator pid. Never carries the helper RPC token."""
-        env = coordinator_antigravity_env(self.desk, self.provider)
+        this launch's own hook socket, hook timeout and coordinator pid. Never carries the helper RPC token.
+        Uses the policy checked at the host's start: an edit to the file since then does not change it."""
+        env = coordinator_antigravity_env(self.desk, self.provider, policy=self.policy)
         env.pop(HELPER_TOKEN_ENV, None)
         for key in ("HANSA_HOOK_RPC_SOCKET", "HANSA_HOOK_RPC_TIMEOUT"):
             if self.env.get(key):

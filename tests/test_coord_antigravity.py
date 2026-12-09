@@ -427,6 +427,8 @@ class CoordAntigravityTest(DeskCase):
             ('{"auto_approve": {"cache_ttl_sec": %s}}' % ("9" * 400), "auto_approve.cache_ttl_sec must be a finite "),
             ('{"auto_approve": {"max_usd_per_day": Infinity}}', "not valid JSON"),
             ('{"memory": {"min_pre_compact_score": -Infinity}}', "not valid JSON"),
+            ('{"auto_approve": {"window_denials_stop": 60, "window_size": 40}}',
+             "auto_approve.window_denials_stop must not be larger than auto_approve.window_size"),
         )
         for text, words in cases:
             with self.subTest(text=text):
@@ -607,6 +609,9 @@ class CoordAntigravityTest(DeskCase):
             ({"memory": {"min_pre_compact_score": "1"}}, "memory.min_pre_compact_score"),
             ({"watchdog": {"inspect_transcript_errors": None}}, "watchdog.inspect_transcript_errors"),
             ({"keepalive": {"enabled": None}}, "keepalive.enabled"),
+            ({"auto_approve": {"window_denials_stop": 51}}, "auto_approve.window_denials_stop"),
+            ({"auto_approve": {"window_denials_stop": 30, "window_size": 20}}, "auto_approve.window_denials_stop"),
+            ({"auto_approve": {"window_denials_stop": 11, "window_size": 1}}, "auto_approve.window_denials_stop"),
         )
         for policy, field in bad:
             with self.subTest(policy=policy):
@@ -614,6 +619,13 @@ class CoordAntigravityTest(DeskCase):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertTrue(problems[0].startswith(field + " "), problems)
                 self.assertIn("must", problems[0])
+                if "window_denials_stop" in field:
+                    self.assertIn("auto_approve.window_size", problems[0])  # names both fields
+        # the service counts over the last max(10, window_size) reviews: up to that many can trip it
+        for aa in ({"window_denials_stop": 50}, {"window_denials_stop": 20, "window_size": 20},
+                   {"window_denials_stop": 10, "window_size": 1}):
+            with self.subTest(aa=aa):
+                self.assertEqual(validate({"auto_approve": aa}), [])
 
     def test_host_refuses_to_start_on_a_policy_file_it_would_misread(self) -> None:
         import asyncio
@@ -630,6 +642,9 @@ class CoordAntigravityTest(DeskCase):
             ('{"auto_approve": {"ledger_ttl_sec": 1e400}}', "auto_approve.ledger_ttl_sec"),  # read as infinity
             ('{"auto_approve": {"ledger_ttl_sec": %s}}' % ("1" + "0" * 399), "auto_approve.ledger_ttl_sec"),
             ('["auto_approve"]', "JSON object"),
+            # more denials than the review service's window holds: the breaker could never trip
+            ('{"auto_approve": {"window_denials_stop": 51}}', "auto_approve.window_denials_stop"),
+            ('{"auto_approve": {"window_denials_stop": 11, "window_size": 5}}', "auto_approve.window_size"),
         )
         for text, words in cases:
             with self.subTest(text=text):
@@ -680,6 +695,24 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(host.policy["auto_approve"]["always_ask_patterns"], ["git push"])
         self.assertEqual(host.policy["auto_approve"]["window_size"], 50)  # the defaults fill what the file leaves out
         self.assertEqual(host.busy_submit_mode, "queue")
+
+    def test_the_environment_rebuilt_after_a_login_uses_the_policy_checked_at_the_start(self) -> None:
+        """The agents' environment comes from the host's checked policy: a file edited after the start (here to a
+        value the start would refuse) does not change the HOME rebuilt when the account is refreshed."""
+        self._antigravity_coordinator_for_doctor()
+        ag_home = Path(self.desk.settings()["providers"]["ag"]["antigravity_home"])
+        (ag_home / ".gemini").mkdir()
+        host_home = self.tmp / "real-host-home"
+        (host_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        target = coord_antigravity.policy_path(self.desk)
+        target.write_text(json.dumps({"use_provider_home": False}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(host_home)}):
+            host = self._follower_off_host()
+            host.env = {"HANSA_HOOK_RPC_SOCKET": "/run/h.sock"}
+            self.assertEqual(host._refreshed_env()["HOME"], str(host_home))
+            target.write_text('{"use_provider_home": "false"}', encoding="utf-8")
+            self.assertIs(host.policy["use_provider_home"], False)
+            self.assertEqual(host._refreshed_env()["HOME"], str(host_home))
 
     def test_busy_submit_mode_saves_only_the_raw_ui_override(self) -> None:
         from stat import S_IMODE
