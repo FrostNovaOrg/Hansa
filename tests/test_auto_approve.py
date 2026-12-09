@@ -5364,6 +5364,65 @@ class StaleReadsAndInputFileCacheTest(DeskCase):
                 target.unlink()
                 self.assertTrue(self.cache_state(f"crontab '{name}'")[0])  # matches nothing, names nothing
 
+    def test_a_glob_whose_folder_is_protected_is_not_listed(self) -> None:
+        from hansa.auto_approve import evidence as evmod
+
+        sealed = self.work / "sealed"
+        sealed.mkdir()
+        (sealed / "notes.txt").write_text("not sql\n")
+
+        def guard(raw, cwd):  # protects the folder itself, not a pattern inside it
+            return os.path.normpath(os.path.join(str(cwd), raw)) == str(sealed)
+
+        self.assertFalse(guard("sealed/*.sql", self.work))
+        with unittest.mock.patch.object(evmod, "_glob_matches", wraps=evmod._glob_matches) as listed:
+            self.assertEqual(self.cache_state("psql -f sealed/*.sql", guard), (False, ""))
+        self.assertEqual(listed.call_args_list, [])
+        # the same glob in an ordinary folder that matches nothing is listed, and cacheable
+        (self.work / "open").mkdir()
+        self.assertTrue(self.cache_state("psql -f open/*.sql", guard)[0])
+
+    def test_a_tilde_input_is_bound_with_the_agent_s_home(self) -> None:
+        from hansa.auto_approve import evidence as evmod
+
+        own_home, agent_home = self.tmp / "own-home", self.tmp / "agent-home"
+        own_home.mkdir()
+        (agent_home / "proj").mkdir(parents=True)
+        (agent_home / "jobs.txt").write_text("first\n")
+        (agent_home / "proj" / "jobs.txt").write_text("first\n")
+        home = unittest.mock.patch.dict(os.environ, {"HOME": str(own_home)})
+        home.start()
+        self.addCleanup(home.stop)
+
+        def state(args, agy_home):
+            return evmod.tier1_cache_state("run_command", args, cwd=self.work, is_protected=path_is_protected,
+                                           agy_home=agy_home)
+
+        # through the service: the agent's shell runs with another HOME, so its `~` is not one known folder and
+        # the call is reviewed every time
+        async def run(agy_home) -> tuple[int, int]:
+            backend = RecordingBackend()
+            svc = self.svc(backend, agy_home=agy_home)
+            tb = self.transcript()
+            args = {"CommandLine": "crontab ~/jobs.txt"}
+            for k, content in enumerate(("first\n", "first\n", "second\n", "second\n")):
+                (agent_home / "jobs.txt").write_text(content)
+                res = await self.ask(svc, tb, "run_command", args, call_id=f"t{k}", cwd=self.work)
+                self.assertEqual(res["decision"], "auto_approve")
+            return len(backend.calls), svc.metrics.tier1_cache_hit
+
+        self.assertEqual(asyncio.run(run(agent_home)), (4, 0))
+        # the agent's shell runs with another HOME: its `~` is not one known folder, so nothing is cached
+        for args in ({"CommandLine": "crontab ~/jobs.txt"}, {"CommandLine": "crontab -u me ~"},
+                     {"CommandLine": "crontab jobs.txt", "Cwd": "~/proj"}):
+            self.assertEqual(state(args, agent_home), (False, ""), args)
+        # one home (the agent runs with hansa's own): `~` is expanded with it, and a change there is noticed
+        os.environ["HOME"] = str(agent_home)
+        ok, ident = state({"CommandLine": "crontab ~/jobs.txt"}, agent_home)
+        self.assertEqual((ok, len(ident)), (True, 64))
+        self.assertEqual(asyncio.run(run(agent_home)), (2, 2))
+        self.assertTrue(state({"CommandLine": "crontab jobs.txt", "Cwd": "~/proj"}, None)[0])
+
     def test_the_path_guard_is_a_required_argument(self) -> None:
         import inspect
 

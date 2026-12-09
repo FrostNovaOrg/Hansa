@@ -757,11 +757,24 @@ def _glob_matches(full: str) -> bool | None:
     return False
 
 
-def _input_candidate_state(cand: str, cwd: Path, guard: PathGuard) -> tuple[str, str]:
-    """(kind, digest) of one candidate as the shell would resolve it in `cwd` (`~` expanded): ("file", sha256),
-    ("absent", ""), or ("dir" | "unknown", "") when the command's input cannot be pinned down (a folder, a glob
-    that matches or cannot be decided, a `~` form this code cannot expand, a protected, hard-linked, oversized or
-    unreadable file).
+def _expand_tilde(word: str, homes: list[Path]) -> str | None:
+    """The shell's tilde expansion of `word` in the agent's shell; None when it cannot be known here: `~` or `~/...`
+    while the agent's home is not one known folder (hansa's own HOME and the agent's differ, or neither is known),
+    and `~+`, `~-` or `~name` of no known user."""
+    if not word.startswith("~"):
+        return word
+    head = word[1:].partition("/")[0]
+    if not head:
+        return str(homes[0]) + word[1:] if len(homes) == 1 else None
+    expanded = os.path.expanduser(word)  # `~name`: that user's own home, whatever HOME is
+    return None if expanded.startswith("~") else expanded
+
+
+def _input_candidate_state(cand: str, cwd: Path, guard: PathGuard, homes: list[Path]) -> tuple[str, str]:
+    """(kind, digest) of one candidate as the shell would resolve it in `cwd` (`~` expanded with the agent's home,
+    `homes`): ("file", sha256), ("absent", ""), or ("dir" | "unknown", "") when the command's input cannot be
+    pinned down (a folder, a glob that matches or cannot be decided, a `~` form whose expansion is not known here,
+    a protected, hard-linked, oversized or unreadable file).
 
     The guard is asked first, so a protected candidate is never stat'ed, listed or opened. A candidate with glob
     characters is "absent" only when the glob matches nothing and no file has that literal name either (the shell
@@ -770,11 +783,9 @@ def _input_candidate_state(cand: str, cwd: Path, guard: PathGuard) -> tuple[str,
         return "absent", ""
     if _is_guarded(guard, cand, cwd):
         return "unknown", ""
-    path = cand
-    if cand.startswith("~"):
-        path = os.path.expanduser(cand)
-        if path.startswith("~"):
-            return "unknown", ""  # `~+`, `~-`, `~name` of no known user: the shell's expansion is not known here
+    path = _expand_tilde(cand, homes)
+    if path is None:
+        return "unknown", ""
     full = path if os.path.isabs(path) else os.path.join(str(cwd), path)
     if any(ch in path for ch in _GLOB_CHARS):
         pattern = os.path.normpath(full)
@@ -789,7 +800,7 @@ def _input_candidate_state(cand: str, cwd: Path, guard: PathGuard) -> tuple[str,
     return file_content_state(full)
 
 
-def _input_files_identity(text: str, cwd: Path, guard: PathGuard) -> list[list[str]] | None:
+def _input_files_identity(text: str, cwd: Path, guard: PathGuard, homes: list[Path]) -> list[list[str]] | None:
     """The state of every file one shell command line may take its input from, for the Tier-1 cache key; None when
     that cannot be pinned down (the call is then not cached).
 
@@ -837,7 +848,7 @@ def _input_files_identity(text: str, cwd: Path, guard: PathGuard) -> list[list[s
         if kind == "file":
             if any(ch in w for ch in _GLOB_CHARS):
                 return None
-            state, digest = _input_candidate_state(w, cwd, guard)
+            state, digest = _input_candidate_state(w, cwd, guard, homes)
             if state != "file":
                 return None
             files += 1
@@ -850,7 +861,7 @@ def _input_files_identity(text: str, cwd: Path, guard: PathGuard) -> list[list[s
         if cands is None:
             return None
         for cand in cands:
-            state, digest = _input_candidate_state(cand, cwd, guard)
+            state, digest = _input_candidate_state(cand, cwd, guard, homes)
             if state == "absent":
                 identity.append([cand, "absent"])
             elif state == "file":
@@ -872,6 +883,7 @@ def tier1_cache_state(
     cwd: Path | str | None = None,
     roots: list[Path | str] | None = None,
     is_protected: PathGuard,
+    agy_home: Path | str | None = None,
 ) -> tuple[bool, str]:
     """(may a Tier-1 cache serve this call, identity of the programs it runs and the files it reads).
 
@@ -886,7 +898,9 @@ def tier1_cache_state(
     `<` redirection, an `@file` argument, any argument naming an existing file), each resolved in that command's
     own working folder, so the same command misses the cache once such a file's content changed. A command whose
     input cannot be pinned down or read (see there) is not cacheable. `is_protected` (required) is the guard asked
-    before a path is looked at: Tier 0's protected paths, with the configured no-read roots."""
+    before a path is looked at: Tier 0's protected paths, with the configured no-read roots. `agy_home` is the HOME
+    the agent's shell runs with: a `~` input or working folder is expanded with it when it is hansa's own home too
+    (or not given), and is not cacheable when the two differ (the shell's `~` is then not one known folder)."""
     import shutil
 
     if (tool_name or "").lower() not in _CMD_TOOLS:
@@ -929,12 +943,17 @@ def tier1_cache_state(
             except OSError:
                 return False, ""
             identity.append([w, real, st.st_ino, st.st_mtime_ns, st.st_size])
-    from .policy import _command_cwd, _extract_command_items, _homes
+    from .policy import _extract_command_items, _homes
 
     base_cwd = Path(cwd) if cwd else Path.cwd()
-    homes = _homes()
+    homes = _homes(agy_home)
     for text, raw_cwd in _extract_command_items(safe_args):
-        inputs = _input_files_identity(text, _command_cwd(raw_cwd, base_cwd, homes), is_protected)
+        expanded_cwd = _expand_tilde(raw_cwd, homes) if raw_cwd else ""
+        if expanded_cwd is None:
+            return False, ""
+        cmd_cwd = Path(os.path.normpath(expanded_cwd if os.path.isabs(expanded_cwd) else
+                                        os.path.join(str(base_cwd), expanded_cwd))) if expanded_cwd else base_cwd
+        inputs = _input_files_identity(text, cmd_cwd, is_protected, homes)
         if inputs is None:
             return False, ""
         identity.append(["inputs", raw_cwd, inputs])

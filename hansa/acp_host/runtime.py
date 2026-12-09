@@ -1658,21 +1658,7 @@ class AntigravityCoordinatorHost:
             )
 
             # 3. Start Pseudo-Subagent Helper Broker + background warm pool
-            self.helper_broker = HelperBroker(
-                desk=self.desk,
-                command_factory=lambda _role: self._build_acp_command(process_per_session=True),
-                base_env=self.env,
-                hook_rpc_socket=str(self.hook_rpc_socket),
-                authorized_repos=self.repos,
-                policy=self.policy,
-                coordinator_model=self.model,
-                on_event=self._handle_driver_event,
-                on_permission=self._handle_permission,
-                on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
-                warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
-                provider_name=self.provider_name,
-                arm_transcript=self._arm_transcript,
-            )
+            self.helper_broker = self._create_helper_broker()
             self.helper_broker.schedule_warm_up()
 
             # 4. Start Context Lifecycle Manager & Prompt-Cache Keepalive Manager
@@ -1746,6 +1732,24 @@ class AntigravityCoordinatorHost:
             on_permission=self._handle_permission,
             transcript_home=home_dir,
             pause_watchdog_fn=self._should_pause_coordinator_watchdog,
+            arm_transcript=self._arm_transcript,
+        )
+
+    def _create_helper_broker(self) -> HelperBroker:
+        return HelperBroker(
+            desk=self.desk,
+            command_factory=lambda _role: self._build_acp_command(process_per_session=True),
+            base_env=self.env,
+            hook_rpc_socket=str(self.hook_rpc_socket),
+            authorized_repos=self.repos,
+            policy=self.policy,
+            coordinator_model=self.model,
+            on_event=self._handle_driver_event,
+            on_permission=self._handle_permission,
+            on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
+            warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
+            provider_name=self.provider_name,
+            # each helper session's transcript gets read hashing as it is created, as the coordinator's does
             arm_transcript=self._arm_transcript,
         )
 

@@ -906,7 +906,7 @@ class AutoApprovalService:
         # command whose input cannot be pinned down or read is not cached.
         cacheable, exe_identity = tier1_cache_state(
             tool_name, args, cwd=cwd, roots=[self.desk_root, *self.authorized_repos],
-            is_protected=self._path_protected,
+            is_protected=self._path_protected, agy_home=self.agy_home,
         )
         cache_key = (session_id, role, auth_hash, rules_hash, mode_rev, fp, exe_identity)
         now = self._clock()

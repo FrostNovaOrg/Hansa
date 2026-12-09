@@ -2309,12 +2309,17 @@ class ACPHostHardeningTest(DeskCase):
             async def start(self):
                 return {}
 
-        broker = hb.HelperBroker(desk=self.desk, command_factory=lambda _r: [], base_env={}, hook_rpc_socket="",
-                                 authorized_repos=[], policy={}, coordinator_model="gemini-4-neon", warm_pool=False,
-                                 arm_transcript=host._arm_transcript)
+        # the broker the host itself creates hands it to every helper driver it spawns
+        broker = host._create_helper_broker()
         with mock.patch.object(hb, "ACPProcessDriver", FakeDriver):
             asyncio.run(broker._spawn_driver("operator", "run-1", self.desk.root))
-        self.assertEqual(made[-1]["arm_transcript"], host._arm_transcript)
+        arm = made[-1]["arm_transcript"]
+        self.assertTrue(callable(arm))
+        helper_tb = session_driver.TranscriptBuffer()
+        arm(helper_tb, self.desk.root)
+        helper_tb.record_tool_start("h1", "view_file", {"AbsolutePath": str(note)})
+        helper_tb.record_tool_update("h1", status="completed", output_text="plan v1\n")
+        self.assertEqual(helper_tb.tool_calls[-1].read_sha256, hashlib.sha256(b"plan v1\n").hexdigest())
 
     def test_rt15_every_non_principal_origin_is_untrusted_for_approval(self) -> None:
         """A system turn (or any other non-principal one) is judged exactly like an untrusted [hansa] turn: a cold
