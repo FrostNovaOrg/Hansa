@@ -2870,7 +2870,7 @@ class AntigravityWebSettingsSyncTest(DeskCase):
         import asyncio
 
         target = coord_antigravity.policy_path(self.desk)
-        target.write_text('{"ui":{"busy_submit_mode":"invalid"}}')
+        target.write_text('{"ui":{}}')
         host, _, events = self._host()
         self.assertEqual(host.busy_submit_mode, "steer")
         self.assertEqual(host.status_snapshot()["busy_submit_mode"], "steer")

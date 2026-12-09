@@ -165,8 +165,52 @@ def load_policy(desk: Desk) -> dict[str, Any]:
     return _deep_merge(DEFAULT_POLICY, raw)
 
 
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")  # NaN / Infinity
+
+
+def load_policy_checked(desk: Desk) -> tuple[dict[str, Any], list[str]]:
+    """Read the policy file once: (the policy merged over DEFAULT_POLICY, its problems).
+
+    A missing file is the defaults with no problem. A file that cannot be read, is not valid JSON or is not a
+    JSON object is a problem, as is every validate_policy problem of the merged policy; with any problem the
+    policy returned is the defaults, which nothing should act on."""
+    try:
+        text = policy_path(desk).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return copy.deepcopy(DEFAULT_POLICY), []
+    except (OSError, UnicodeDecodeError) as exc:
+        return copy.deepcopy(DEFAULT_POLICY), [f"the file cannot be read ({exc})"]
+    try:
+        raw = json.loads(text, parse_constant=_reject_json_constant)
+    except ValueError as exc:
+        return copy.deepcopy(DEFAULT_POLICY), [f"the file is not valid JSON ({exc})"]
+    if not isinstance(raw, dict):
+        return copy.deepcopy(DEFAULT_POLICY), ["the file must hold a JSON object ({...})"]
+    merged = _deep_merge(DEFAULT_POLICY, raw)
+    problems = validate_policy(merged)
+    return (copy.deepcopy(DEFAULT_POLICY), problems) if problems else (merged, [])
+
+
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_string_list(val: Any) -> bool:
+    return isinstance(val, list) and all(isinstance(item, str) for item in val)
+
+
 def validate_policy(policy: dict[str, Any]) -> list[str]:
-    """Validate Antigravity coordinator policy dict; returns list of human-readable errors."""
+    """Validate Antigravity coordinator policy dict; returns list of human-readable errors.
+
+    Covers every field the coordinator host and its command reviewer read, with its type and range, so a
+    value of the wrong type is refused here (doctor, the settings save, the host's start) rather than met
+    later as a failed review or a silently changed safety setting. A field left out of the file takes its
+    default; an explicit null is a wrong type wherever the reader would not treat it as the default."""
     problems: list[str] = []
     if not isinstance(policy, dict):
         return ["antigravity policy must be an object"]
@@ -185,34 +229,59 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
     else:
         if aa.get("backend", "agy_acp") not in ("agy_acp", "http"):
             problems.append("auto_approve.backend must be 'agy_acp' or 'http'")
-        if not isinstance(aa.get("warm_up", True), bool):
-            problems.append("auto_approve.warm_up must be a boolean")
+        for bfield in ("enabled", "two_stage", "warm_up"):
+            if not isinstance(aa.get(bfield, True), bool):
+                problems.append(f"auto_approve.{bfield} must be a boolean (true or false)")
         for field in ("timeout_ms", "max_context_chars", "cache_ttl_sec",
                       "consecutive_denials_stop", "window_denials_stop", "window_size"):
-            val = aa.get(field)
-            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0):
+            if field in aa and not (_is_int(aa[field]) and aa[field] > 0):
                 problems.append(f"auto_approve.{field} must be a positive integer")
-        budget = aa.get("max_usd_per_day")
-        if budget is not None and (isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget < 0):
-            problems.append("auto_approve.max_usd_per_day must be a non-negative number")
+        for nfield in ("max_usd_per_day", "ledger_ttl_sec"):
+            if nfield in aa and not (_is_number(aa[nfield]) and aa[nfield] >= 0):
+                problems.append(f"auto_approve.{nfield} must be a non-negative number")
         for mfield in ("fast_model", "full_model"):
             val = aa.get(mfield)
-            if val and not model_name_ok(val):
+            if val is not None and not isinstance(val, str):
+                problems.append(f"auto_approve.{mfield} must be a string")
+            elif val and not model_name_ok(val):
                 problems.append(f"auto_approve.{mfield} is not a valid model name")
         for lfield in ("fast_thought_level", "full_thought_level"):
             val = aa.get(lfield, "")
             if val not in ("", "low", "medium", "high", "xhigh"):
                 problems.append(f"auto_approve.{lfield} must be one of low, medium, high, xhigh")
+        if not isinstance(aa.get("extra_policy", ""), str):
+            problems.append("auto_approve.extra_policy must be a string")
+        for lfield in ("always_ask_patterns", "allow_command_prefixes"):
+            if not _is_string_list(aa.get(lfield, [])):
+                problems.append(f"auto_approve.{lfield} must be a list of strings")
         http = aa.get("http", {})
         if not isinstance(http, dict):
             problems.append("auto_approve.http must be an object")
-        elif http.get("provider", "gemini") not in ("gemini", "anthropic", "openai_compatible"):
-            problems.append("auto_approve.http.provider must be gemini, anthropic, or openai_compatible")
+        else:
+            if http.get("provider", "gemini") not in ("gemini", "anthropic", "openai_compatible"):
+                problems.append("auto_approve.http.provider must be gemini, anthropic, or openai_compatible")
+            for sfield in ("base_url", "api_key_env"):
+                if not isinstance(http.get(sfield, ""), str):
+                    problems.append(f"auto_approve.http.{sfield} must be a string")
+            for mfield in ("fast_model", "full_model"):
+                val = http.get(mfield)
+                if val is not None and not isinstance(val, str):
+                    problems.append(f"auto_approve.http.{mfield} must be a string")
+                elif val and not model_name_ok(val):
+                    problems.append(f"auto_approve.http.{mfield} is not a valid model name")
 
     helpers = policy.get("helpers", {})
     if not isinstance(helpers, dict):
         problems.append("helpers must be an object")
     else:
+        if not isinstance(helpers.get("warm_pool", True), bool):
+            problems.append("helpers.warm_pool must be a boolean (true or false)")
+        dmt = helpers.get("default_max_turns")
+        if dmt is not None and not (_is_int(dmt) and 1 <= dmt <= 200):
+            problems.append("helpers.default_max_turns must be an integer between 1 and 200")
+        mws = helpers.get("max_wall_sec")
+        if mws is not None and not (_is_number(mws) and mws > 0):
+            problems.append("helpers.max_wall_sec must be a positive number")
         for role in HELPER_ROLES:
             rc = helpers.get(role)
             if rc is None:
@@ -220,13 +289,27 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
             if not isinstance(rc, dict):
                 problems.append(f"helpers.{role} must be an object")
                 continue
-            if rc.get("model") and not model_name_ok(rc["model"]):
+            if rc.get("model") is not None and not isinstance(rc["model"], str):
+                problems.append(f"helpers.{role}.model must be a string")
+            elif rc.get("model") and not model_name_ok(rc["model"]):
                 problems.append(f"helpers.{role}.model is not a valid model name")
             if rc.get("thought_level", "") not in ("", *EFFORTS[1:]):
                 problems.append(f"helpers.{role}.thought_level is not a known effort level")
             mt = rc.get("max_turns")
             if mt is not None and (isinstance(mt, bool) or not isinstance(mt, int) or mt < 1 or mt > 200):
                 problems.append(f"helpers.{role}.max_turns must be an integer between 1 and 200")
+
+    mem = policy.get("memory", {})
+    if not isinstance(mem, dict):
+        problems.append("memory must be an object")
+    else:
+        for bfield in ("enabled", "pre_compact_flush"):
+            if not isinstance(mem.get(bfield, True), bool):
+                problems.append(f"memory.{bfield} must be a boolean (true or false)")
+        if "min_pre_compact_score" in mem and not (
+            _is_number(mem["min_pre_compact_score"]) and mem["min_pre_compact_score"] >= 0
+        ):
+            problems.append("memory.min_pre_compact_score must be a non-negative number")
 
     ctx = policy.get("context", {})
     if not isinstance(ctx, dict):
@@ -266,18 +349,16 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
         ret = wd.get("stall_max_retries")
         if ret is not None and (isinstance(ret, bool) or not isinstance(ret, int) or ret < 0 or ret > 5):
             problems.append("watchdog.stall_max_retries must be an integer between 0 and 5")
-        ins = wd.get("inspect_transcript_errors")
-        if ins is not None and not isinstance(ins, bool):
-            problems.append("watchdog.inspect_transcript_errors must be a boolean")
+        if not isinstance(wd.get("inspect_transcript_errors", True), bool):
+            problems.append("watchdog.inspect_transcript_errors must be a boolean (true or false)")
 
     ka = policy.get("keepalive", {})
     if not isinstance(ka, dict):
         problems.append("keepalive must be an object")
     else:
         for bfield in ("enabled", "extend_while_workers_active"):
-            val = ka.get(bfield)
-            if val is not None and not isinstance(val, bool):
-                problems.append(f"keepalive.{bfield} must be a boolean")
+            if not isinstance(ka.get(bfield, True), bool):
+                problems.append(f"keepalive.{bfield} must be a boolean (true or false)")
         for pfield in ("ttl_sec", "interval_sec", "max_idle_minutes"):
             val = ka.get(pfield)
             if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0):

@@ -241,6 +241,8 @@ Owned by the principal (`0600`) under `<desk>/.hansa/antigravity-coordinator.jso
 }
 ```
 
+The coordinator checks this file each time it starts, whether as the TUI, the plain CLI or `hansa coordinator -p`. If the file is missing, the coordinator uses the defaults above. It does not start if the file is not valid JSON or not a JSON object. It also does not start if a field holds a value of the wrong type or out of range, for example `"cache_ttl_sec": "15m"` or `"enabled": "false"` (a string, not `false`). In that case it prints the file's path and one line for each problem, naming the field and what it must be. To fix it, correct those values or remove the file to use the defaults, then start again. `hansa doctor` runs the same checks, and so does saving the input mode from the TUI or the web page.
+
 ### Key Safeguards
 - **Host-enforced context budgeting**: `agy acp` ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE`, so Hansa strips it and enforces `idle_compact_tokens` (60s idle), `working_compact_tokens` (immediate between-turn flush + `/compact`), and `hard_rotate_tokens` (fallback `/clear` session rotation only if `/compact` fails or fails to shrink below the threshold; set `0` to disable).
 - **Model-wait stall watchdog**: tracks silent gaps only while waiting for the model (pausing during tool execution and active `hansa_helper` runs), tails `transcript.jsonl` read-only for hidden `ERROR_MESSAGE` retries, and retries at most once strictly when `0` tool calls have started in the turn.

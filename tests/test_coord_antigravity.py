@@ -514,6 +514,116 @@ class CoordAntigravityTest(DeskCase):
         ok_disabled["watchdog"]["stall_abort_sec"] = 0
         self.assertEqual(coord_antigravity.validate_policy(ok_disabled), [])
 
+    def test_validate_policy_checks_every_field_the_host_and_the_reviewer_read(self) -> None:
+        validate = coord_antigravity.validate_policy
+        self.assertEqual(validate(coord_antigravity.DEFAULT_POLICY), [])
+        good = {"auto_approve": {"enabled": False, "two_stage": False, "extra_policy": "Be strict.",
+                                 "always_ask_patterns": ["git push"], "allow_command_prefixes": ["ls"],
+                                 "ledger_ttl_sec": 0, "http": {"base_url": "", "api_key_env": "KEY_ENV"}},
+                "helpers": {"warm_pool": False, "default_max_turns": 30, "max_wall_sec": 600},
+                "memory": {"enabled": False, "pre_compact_flush": False, "min_pre_compact_score": 0.5}}
+        self.assertEqual(validate(good), [])
+        bad = (
+            ({"auto_approve": {"enabled": "false"}}, "auto_approve.enabled"),
+            ({"auto_approve": {"enabled": None}}, "auto_approve.enabled"),
+            ({"auto_approve": {"two_stage": 1}}, "auto_approve.two_stage"),
+            ({"auto_approve": {"cache_ttl_sec": "15m"}}, "auto_approve.cache_ttl_sec"),
+            ({"auto_approve": {"cache_ttl_sec": None}}, "auto_approve.cache_ttl_sec"),
+            ({"auto_approve": {"consecutive_denials_stop": "three"}}, "auto_approve.consecutive_denials_stop"),
+            ({"auto_approve": {"window_size": 0}}, "auto_approve.window_size"),
+            ({"auto_approve": {"ledger_ttl_sec": -1}}, "auto_approve.ledger_ttl_sec"),
+            ({"auto_approve": {"ledger_ttl_sec": "60"}}, "auto_approve.ledger_ttl_sec"),
+            ({"auto_approve": {"max_usd_per_day": None}}, "auto_approve.max_usd_per_day"),
+            ({"auto_approve": {"extra_policy": ["x"]}}, "auto_approve.extra_policy"),
+            ({"auto_approve": {"always_ask_patterns": "git push"}}, "auto_approve.always_ask_patterns"),
+            ({"auto_approve": {"always_ask_patterns": [1]}}, "auto_approve.always_ask_patterns"),
+            ({"auto_approve": {"allow_command_prefixes": None}}, "auto_approve.allow_command_prefixes"),
+            ({"auto_approve": {"fast_model": 5}}, "auto_approve.fast_model"),
+            ({"auto_approve": {"http": {"base_url": 1}}}, "auto_approve.http.base_url"),
+            ({"auto_approve": {"http": {"api_key_env": []}}}, "auto_approve.http.api_key_env"),
+            ({"auto_approve": {"http": {"full_model": {}}}}, "auto_approve.http.full_model"),
+            ({"helpers": {"warm_pool": "yes"}}, "helpers.warm_pool"),
+            ({"helpers": {"default_max_turns": "24"}}, "helpers.default_max_turns"),
+            ({"helpers": {"max_wall_sec": -5}}, "helpers.max_wall_sec"),
+            ({"helpers": {"scout": {"model": 3}}}, "helpers.scout.model"),
+            ({"memory": []}, "memory"),
+            ({"memory": {"enabled": "no"}}, "memory.enabled"),
+            ({"memory": {"pre_compact_flush": 0}}, "memory.pre_compact_flush"),
+            ({"memory": {"min_pre_compact_score": "1"}}, "memory.min_pre_compact_score"),
+            ({"watchdog": {"inspect_transcript_errors": None}}, "watchdog.inspect_transcript_errors"),
+            ({"keepalive": {"enabled": None}}, "keepalive.enabled"),
+        )
+        for policy, field in bad:
+            with self.subTest(policy=policy):
+                problems = validate(policy)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(field + " "), problems)
+                self.assertIn("must", problems[0])
+
+    def test_host_refuses_to_start_on_a_policy_file_it_would_misread(self) -> None:
+        import asyncio
+
+        from hansa.acp_host import runtime, tui
+
+        target = coord_antigravity.policy_path(self.desk)
+        cases = (
+            ('{"auto_approve": {"cache_ttl_sec": "15m"}}', "auto_approve.cache_ttl_sec"),
+            ('{"auto_approve": {"consecutive_denials_stop": "three"}}', "auto_approve.consecutive_denials_stop"),
+            ('{"auto_approve": {"enabled": "false"}}', "auto_approve.enabled"),
+            ('{"auto_approve": {"cache_ttl_sec": 900', "not valid JSON"),
+            ('{"auto_approve": {"max_usd_per_day": NaN}}', "not valid JSON"),
+            ('["auto_approve"]', "JSON object"),
+        )
+        for text, words in cases:
+            with self.subTest(text=text):
+                target.write_text(text, encoding="utf-8")
+                with self.assertRaises(SystemExit) as caught:
+                    self._follower_off_host()
+                message = str(caught.exception.code)
+                self.assertIn(words, message)
+                self.assertIn(str(target), message)
+                self.assertIn("remove the file", message)
+                # each problem on its own line, after the file's
+                lines = message.splitlines()
+                self.assertTrue(any(line.lstrip().startswith("- ") and words in line for line in lines), lines)
+
+                # the one-off prompt never reaches the host's start; no frontend opens
+                started = mock.AsyncMock()
+                with mock.patch.object(runtime.AntigravityCoordinatorHost, "start", started), \
+                        self.assertRaises(SystemExit) as one_off:
+                    asyncio.run(runtime.run_one_off(self.desk, "hello"))
+                self.assertIn(words, str(one_off.exception.code))
+                started.assert_not_awaited()
+                with mock.patch.object(tui, "run_plain_cli") as plain, \
+                        mock.patch.object(tui, "pi_tui_available") as pi_probe, \
+                        self.assertRaises(SystemExit) as launched:
+                    tui.launch_tui(self.desk, plain=True)
+                self.assertIn(words, str(launched.exception.code))
+                plain.assert_not_called()
+                pi_probe.assert_not_called()
+
+        two = '{"auto_approve": {"cache_ttl_sec": "15m", "consecutive_denials_stop": "three"}}'
+        target.write_text(two, encoding="utf-8")
+        with self.assertRaises(SystemExit) as caught:
+            self._follower_off_host()
+        problem_lines = [ln for ln in str(caught.exception.code).splitlines() if ln.lstrip().startswith("- ")]
+        self.assertEqual(len(problem_lines), 2, problem_lines)
+
+    def test_host_starts_with_no_policy_file_or_a_valid_one(self) -> None:
+        target = coord_antigravity.policy_path(self.desk)
+        self.assertFalse(target.exists())
+        host = self._follower_off_host()
+        self.assertEqual(host.policy["auto_approve"], coord_antigravity.DEFAULT_POLICY["auto_approve"])
+        target.write_text(json.dumps({"auto_approve": {"cache_ttl_sec": 600, "consecutive_denials_stop": 2,
+                                                       "always_ask_patterns": ["git push"]},
+                                      "ui": {"busy_submit_mode": "queue"}}), encoding="utf-8")
+        host = self._follower_off_host()
+        self.assertEqual(host.policy["auto_approve"]["cache_ttl_sec"], 600)
+        self.assertEqual(host.policy["auto_approve"]["consecutive_denials_stop"], 2)
+        self.assertEqual(host.policy["auto_approve"]["always_ask_patterns"], ["git push"])
+        self.assertEqual(host.policy["auto_approve"]["window_size"], 50)  # the defaults fill what the file leaves out
+        self.assertEqual(host.busy_submit_mode, "queue")
+
     def test_busy_submit_mode_saves_only_the_raw_ui_override(self) -> None:
         from stat import S_IMODE
 
