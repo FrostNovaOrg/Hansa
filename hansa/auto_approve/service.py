@@ -33,6 +33,11 @@ Guarantees:
   the resolved program files' (realpath, inode, mtime_ns, size) (`tier1_cache_state`).
 - A circuit-breaker trip is recorded in the one audit record of the decision that tripped it
   (`circuit_breaker_tripped`), never as a second record.
+- A Tier-2 review that ends without an accepted verdict is named by kind (classifier.FAILURE_KINDS), with the stage
+  that failed and the model, in the denial message, the audit record (`failure`, `stage`, `model`) and the status
+  counts (`review_failures`, `last_review_failure`); never with the command, its arguments or the reviewer's words.
+  An answer without an acceptable verdict counts toward the circuit breaker like a model deny; no answer, a failed
+  backend and an internal failure count as internal errors and toward the retry cooldown; the deadline as a timeout.
 - Tier-0 hard floor vs challengeable denies: a Tier-0 hard deny (protected paths, secrets, .hansa/, hooks,
   settings writes, lane-repo edits, publish/push, native subagents, read-only helper limits, an untrusted turn's
   release answer (`hansa release yes|no`), release stop (`--stop`), `hansa release` in a non-plain shell command or
@@ -63,12 +68,14 @@ from .audit import AuditError, write_audit_record
 from .backends import ClassifierBackend, HTTPClassifierBackend
 from .challenges import ChallengeRegistry, DenialChallenge, OneTimeGrant
 from .classifier import (
+    ReviewFailure,
     ReviewPhase,
     ReviewStage,
     ReviewVerdict,
     classify_approval,
     counts_toward_circuit_breaker,
     denial_guidance,
+    safe_model_name,
 )
 from .evidence import EvidenceBudgetError, build_review_evidence, evidence_fingerprint, tier1_cache_state
 from .policy import evaluate_tier0
@@ -150,6 +157,8 @@ class ApprovalMetrics:
     audit_failures: int = 0
     principal_grants: int = 0
     alerts: dict[str, int] = field(default_factory=dict)
+    # Tier-2 reviews that ended without an accepted verdict, by kind (classifier.FAILURE_KINDS)
+    review_failures: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -170,6 +179,7 @@ class ApprovalMetrics:
             "audit_failures": self.audit_failures,
             "principal_grants": self.principal_grants,
             "alerts": dict(self.alerts),
+            "review_failures": dict(self.review_failures),
         }
 
 
@@ -232,6 +242,7 @@ class AutoApprovalService:
         self._mode_revision: int = 0
         self._eval_lock = LoopLock()
         self._last_timeout_stage = ""
+        self._last_review_failure: dict[str, str] = {}  # kind, stage, model of the latest failed review
 
     # ------------------------------------------------------------------ state helpers
 
@@ -298,6 +309,7 @@ class AutoApprovalService:
             "timeout_ms": self._timeout_ms(),
             "cooldown_remaining_sec": max(0, math.ceil(retry_after - self._clock())),
             "last_timeout_stage": self._last_timeout_stage,
+            "last_review_failure": dict(self._last_review_failure),
             "classifier_warm": warm_status() if callable(warm_status) else {},
             "mode": "lockdown" if locked else "tier0_only" if fallback else "autonomous",
             "fallback_reason": FALLBACK_MESSAGES.get(fallback, ""),
@@ -753,6 +765,59 @@ class AutoApprovalService:
                 self._eval_lock.release()
         except asyncio.TimeoutError as exc:
             raise _DeadlineExceeded(stage, timeout_ms) from exc
+        except (ReviewFailure, _ClassifierFallback):
+            raise
+        except Exception as exc:  # noqa: BLE001 - hansa's own review code failed: named, with the stage it was in
+            raise ReviewFailure("internal_error", stage=stage) from exc
+
+    def _stage_model(self, stage: str) -> str:
+        """The model the backend names for a stage ('' if it names none)."""
+        fn = getattr(self.backend, "stage_model", None)
+        if stage not in ("fast", "full") or not callable(fn):
+            return ""
+        try:
+            return safe_model_name(fn(stage))
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _note_review_failure(self, kind: str, stage: str, model: str) -> dict[str, str]:
+        """Count one failed Tier-2 review by kind and keep it as the latest; return its audit fields."""
+        self.metrics.review_failures[kind] = self.metrics.review_failures.get(kind, 0) + 1
+        self._last_review_failure = {"kind": kind, "stage": stage, "model": model}
+        return {"failure": kind}
+
+    def _failed_review_verdict(self, st: SessionApprovalState, failure: ReviewFailure) -> ReviewVerdict:
+        """The deny of a review stage that ended without an accepted verdict (not the deadline: see _evaluate).
+
+        Its reason names the failure's kind, stage and model only, never the command or the reviewer's words. An
+        answer without an acceptable verdict is source "verdict": it counts toward lockdown like the reviewer's own
+        deny. No answer, a failed backend and an internal failure are infrastructure failures (source "reviewer"):
+        counted as internal errors and toward the retry cooldown, never toward lockdown."""
+        failure.at(failure.stage, self._stage_model(failure.stage))  # a model for a failure the backend named none for
+        label = failure.label()
+        if failure.group == "verdict":
+            st.infra_failures = 0  # the reviewer answered: its infrastructure works
+            st.infra_retry_after = 0.0
+            source = "verdict"
+            reason = f"The reviewer's answer held no acceptable verdict ({label})."
+        else:
+            self.metrics.internal_errors += 1
+            st.infra_failures += 1
+            if st.infra_failures >= 2:
+                st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
+            source = "reviewer"
+            what = {"no_answer": "The reviewer gave no answer", "backend": "The reviewer backend failed"}.get(
+                failure.group, "Auto-review failed inside hansa")
+            reason = f"{what} ({label}). Action denied without a safety verdict."
+        return ReviewVerdict(
+            decision="deny",
+            risk="high",
+            authorization="unknown",
+            reason=reason,
+            source=source,
+            stage_reached=failure.stage,  # type: ignore[arg-type]
+            model=failure.model,
+        )
 
     def _fallback_deny(self, kind: str, ctx: dict[str, Any] | None = None) -> dict[str, str]:
         why = FALLBACK_MESSAGES[kind]
@@ -907,7 +972,7 @@ class AutoApprovalService:
 
         # ---- Tier 2: Build reasoning-blind evidence & run two-stage classifier ----
         verdict: ReviewVerdict
-        timeout_details = {}
+        failure_details: dict[str, Any] = {}  # timeout_ms and the failure kind of a review without a verdict
         try:
             evidence_json = build_review_evidence(
                 user_requests=list(transcript.principal_requests),
@@ -954,29 +1019,26 @@ class AutoApprovalService:
             except _DeadlineExceeded as exc:
                 self.metrics.deadline_timeouts += 1
                 self._last_timeout_stage = exc.stage
-                timeout_details["timeout_ms"] = exc.timeout_ms
+                failure_details["timeout_ms"] = exc.timeout_ms
                 st.infra_failures += 1
                 if st.infra_failures >= 2:
                     st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
+                deadline = ReviewFailure("deadline", stage=exc.stage, model=self._stage_model(exc.stage))
+                failure_details.update(self._note_review_failure("deadline", exc.stage, deadline.model))
                 verdict = ReviewVerdict(
                     decision="deny",
                     risk="high",
                     authorization="unknown",
-                    reason=f"{exc} Action denied without a safety verdict.",
+                    reason=(f"Review timed out during {exc.stage} (budget {exc.timeout_ms} ms; {deadline.label()}). "
+                            "Action denied without a safety verdict."),
                     source="timeout",
                     stage_reached=exc.stage,
+                    model=deadline.model,
                 )
-            except Exception as exc:  # noqa: BLE001
-                st.infra_failures += 1
-                if st.infra_failures >= 2:
-                    st.infra_retry_after = self._clock() + INFRA_FAILURE_COOLDOWN_SEC
-                verdict = ReviewVerdict(
-                    decision="deny",
-                    risk="high",
-                    authorization="unknown",
-                    reason=f"Reviewer unavailable or returned invalid response ({type(exc).__name__}).",
-                    source="reviewer",
-                )
+            except Exception as exc:  # noqa: BLE001 - _run_classifier names its failures; anything else is internal
+                failure = exc if isinstance(exc, ReviewFailure) else ReviewFailure("internal_error")
+                verdict = self._failed_review_verdict(st, failure)
+                failure_details.update(self._note_review_failure(failure.kind, failure.stage, failure.model))
 
         # ---- TOCTOU stillCurrent() verification ----
         still_current = (
@@ -1011,7 +1073,7 @@ class AutoApprovalService:
             "authorization": verdict.authorization,
             "source": verdict.source,
             "stage": verdict.stage_reached,
-            **timeout_details,
+            **failure_details,
             "model": verdict.model,
             "cost_usd": round(verdict.cost_usd, 6),
             "override_used": False,

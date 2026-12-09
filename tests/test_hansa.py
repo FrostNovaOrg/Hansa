@@ -19271,7 +19271,7 @@ from tests.test_coord_antigravity import CoordAntigravityTest  # noqa: E402 - An
 from tests.test_auto_approve import (  # noqa: E402 - auto-review policy, classifier and terminal notices
     ApprovalPolicyFifthRoundTest, ApprovalPolicyFollowUpTest, ApprovalPolicyFourthRoundTest, ApprovalPolicySixthRoundTest,
     ApprovalPolicyThirdRoundTest, ApprovalPolicyUpgradeTest, ApprovalTuiTest, AutoApproveDeterministicTest,
-    Batch3HardeningTest, ClassifierBackendResetTest, PinnedVerdictTest, Tier0PolicyPhase2Test,
+    Batch3HardeningTest, ClassifierBackendResetTest, PinnedVerdictTest, ReviewFailureTest, Tier0PolicyPhase2Test,
     UntrustedReleaseBoundaryTest,
 )
 from tests.test_keepalive import KeepaliveCompactionTest, KeepaliveTimerTest, LifecycleTimerTest  # noqa: E402 - session timers
