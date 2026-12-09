@@ -22,15 +22,57 @@ from tests.kit import setUpModule  # noqa: E402,F401
 class CoordAntigravityTest(DeskCase):
 
     def test_antigravity_session_prefix_is_stripped(self) -> None:
-        self.assertTrue(hansa.session_var("ANTIGRAVITY_CSRF_TOKEN"))
-        self.assertTrue(hansa.session_var("ANTIGRAVITY_LS_ADDRESS"))
-        self.assertTrue(hansa.session_var("ANTIGRAVITY_CONVERSATION_ID"))
+        # agy's three session variables, by name: not every ANTIGRAVITY_*
+        for k in ("ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CONVERSATION_ID",
+                  "HANSA_COORDINATOR_PID"):
+            self.assertTrue(hansa.session_var(k), k)
+        for k in ("ANTIGRAVITY_EDITOR_HINT", "ANTIGRAVITY_", "ANTIGRAVITY_CSRF_TOKEN_OLD"):
+            self.assertFalse(hansa.session_var(k), k)
         cleaned = hansa.without_session({
             "PATH": "/usr/bin",
             "ANTIGRAVITY_CSRF_TOKEN": "secret-token",
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+            "ANTIGRAVITY_CONVERSATION_ID": "conv",
+            "ANTIGRAVITY_EDITOR_HINT": "1",
             "CLAUDE_CODE_SESSION_ID": "abc",
         })
-        self.assertEqual(cleaned, {"PATH": "/usr/bin"})
+        self.assertEqual(cleaned, {"PATH": "/usr/bin", "ANTIGRAVITY_EDITOR_HINT": "1"})
+
+    def test_antigravity_wording_follows_the_same_names(self) -> None:
+        from hansa import run
+        for names in (["ANTIGRAVITY_CSRF_TOKEN"], ["ANTIGRAVITY_CONVERSATION_ID", "HANSA_COORDINATOR_PID"],
+                      ["HANSA_COORDINATOR_PID"]):
+            self.assertTrue(hansa.antigravity_session(names), names)
+            self.assertIn("inside an Antigravity session", run.serve_session_text(names))
+        for names in ([], ["CLAUDECODE"], ["ANTIGRAVITY_CSRF_TOKEN", "CLAUDE_PID"], ["ANTIGRAVITY_EDITOR_HINT"]):
+            self.assertFalse(hansa.antigravity_session(names), names)
+        self.assertIn("inside a Claude Code session", run.serve_session_text(["ANTIGRAVITY_CSRF_TOKEN", "CLAUDE_PID"]))
+
+    def test_another_antigravity_variable_is_no_session(self) -> None:
+        """A terminal of the principal's own that holds some other ANTIGRAVITY_* variable: hansa web runs there,
+        and the variable stays in hansa's environment and reaches what hansa starts; agy's own three do not."""
+        import subprocess
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("HANSA_ROLE", "HANSA_TASK") and not hansa.session_var(k)}
+        env["ANTIGRAVITY_EDITOR_HINT"] = "1"
+        r = subprocess.run([str(REPO_ROOT / "bin" / "hansa"), "--desk", str(self.desk.root), "web"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("/#t=", r.stdout)
+        self.assertNotIn("session", r.stderr)
+        agy = {"ANTIGRAVITY_CSRF_TOKEN": "tok", "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+               "ANTIGRAVITY_CONVERSATION_ID": "conv"}
+        out = subprocess.run([sys.executable, "-c", "import hansa, json, os, subprocess; print(json.dumps("
+                              "[hansa.SESSION, hansa.session_vars(), os.environ.get('ANTIGRAVITY_EDITOR_HINT'), "
+                              "subprocess.run(['env'], capture_output=True, text=True).stdout]))"],
+                             env={**env, **agy, "PYTHONPATH": str(REPO_ROOT)}, capture_output=True, text=True,
+                             timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        kept, names, own, child = json.loads(out.stdout)
+        self.assertEqual((kept, names, own), (agy, sorted(agy), "1"))
+        self.assertIn("\nANTIGRAVITY_EDITOR_HINT=1\n", "\n" + child)
+        for k in agy:
+            self.assertNotIn(f"\n{k}=", "\n" + child)
 
     def test_split_card_rules_stays_under_24kb_cap(self) -> None:
         card_text = (REPO_ROOT / "hansa" / "card.md").read_text(encoding="utf-8")

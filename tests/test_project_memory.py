@@ -44,6 +44,15 @@ class VendoredMemoryTest(unittest.TestCase):
         self._env.start()
         self.addCleanup(self._env.stop)
 
+    def test_the_hook_reads_agys_conversation_id_that_hansa_took_out_of_its_environment(self) -> None:
+        import hansa
+        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        with mock.patch.dict(hansa.SESSION, {"ANTIGRAVITY_CONVERSATION_ID": "conv-kept"}):
+            self.assertEqual(agy_hook._extract_conv_id({}), "conv-kept")
+            self.assertEqual(agy_hook._extract_conv_id({"conversationId": "given"}), "given")
+        with mock.patch.dict(hansa.SESSION, {}, clear=True):
+            self.assertEqual(agy_hook._extract_conv_id({}), "default")
+
     def test_in_repo_memory_save_search_and_redact(self) -> None:
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
         self.assertEqual(proj.storage_mode, "in_repo")
