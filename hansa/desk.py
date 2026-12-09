@@ -3951,7 +3951,9 @@ def _nested_signature_spans(value: str):
     parts = []
     start = 0
     for escape in _PERCENT_ESCAPE.finditer(value):
-        parts.extend((value[start:escape.start()], chr(int(escape[0][1:], 16))))
+        byte = int(escape[0][1:], 16)
+        # Keep escaped non-ASCII bytes inside the address and map them back to their original spelling.
+        parts.extend((value[start:escape.start()], chr(byte) if byte < 0x80 else "~"))
         offsets.extend(range(start, escape.start()))
         offsets.append(escape.start())
         start = escape.end()
@@ -3995,6 +3997,9 @@ def _signature_spans(url: str, *, nested: bool):
         if lowered in ("x-amz-signature", "x-goog-signature"):
             drop = True
         elif lowered == "jwt":
+            # A backslash ends the JWT, including when it starts an escaped slash.
+            head = head.partition("\\")[0]
+            end = len(head)
             drop = host.endswith(_GITHUB_ASSET_DOMAIN) and bool(_JWT.fullmatch(head))
         elif lowered in ("token", "signature", "sig"):
             marked = ((lowered == "signature" and _GOOGLE_MARKS <= names)
@@ -4003,7 +4008,8 @@ def _signature_spans(url: str, *, nested: bool):
         if drop:
             yield start, start + end
         elif nested:
-            for first, last in _nested_signature_spans(head):
+            # The full query value can contain spaces inside a known key's label.
+            for first, last in _nested_signature_spans(value):
                 yield start + first, start + last
 
 

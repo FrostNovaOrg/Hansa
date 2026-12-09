@@ -7317,6 +7317,11 @@ class DeskTest(DeskCase):
         with unittest.mock.patch("hansa.desk._GITHUB_ASSET_DOMAIN", "assets.invalid"):
             self.assertEqual(self.desk.redact(text), r'{"url":"https:\/\/assets.invalid\/demo?jwt=[redacted]"}')
 
+    def test_redact_keeps_the_escaped_slash_after_a_github_jwt(self):
+        text = r"https://assets.invalid/a?jwt=aaa.bbb.ccc\/tail"
+        with unittest.mock.patch("hansa.desk._GITHUB_ASSET_DOMAIN", "assets.invalid"):
+            self.assertEqual(self.desk.redact(text), r"https://assets.invalid/a?jwt=[redacted]\/tail")
+
     def test_redact_reads_an_escaped_slash_in_a_json_written_value(self):
         text = r'{"url":"https:\/\/blob.invalid\/c?se=2099&sig=ab\/cdefghijklmnopqrst"}'
         self.assertEqual(self.desk.redact(text), r'{"url":"https:\/\/blob.invalid\/c?se=2099&sig=[redacted]"}')
@@ -7383,6 +7388,22 @@ class DeskTest(DeskCase):
                 replaced = prefix + "[redacted]" + suffix
                 self.assertEqual(self.desk.redact(prefix + signature + suffix), replaced)
                 self.assertEqual(self.desk.redact(replaced), replaced)
+
+    def test_redact_reads_a_nested_signature_after_a_known_key(self):
+        key = "demo-aws-key-123456"
+        self.desk.write_key("aws", key)
+        base = "https://a.invalid/l?next=https%3A%2F%2Fb.invalid%2Fo%3Fk%3D"
+        self.assertEqual(self.desk.redact(f"{base}{key}%26X-Amz-Signature%3Ddemo"),
+                         f"{base}[key of aws]%26X-Amz-Signature%3D[redacted]")
+
+    def test_redact_keeps_percent_encoded_non_ascii_bytes_in_a_nested_path(self):
+        prefix = "https://a.invalid/l?next=https%3A%2F%2Fb.invalid%2Fcitt%C3%A0%3FX-Amz-Signature%3D"
+        self.assertEqual(self.desk.redact(prefix + "demo"), prefix + "[redacted]")
+
+    def test_redact_replaces_percent_encoded_non_ascii_bytes_in_a_nested_signature(self):
+        prefix = "https://a.invalid/l?next=https%3A%2F%2Fb.invalid%2Fo%3FX-Amz-Signature%3D"
+        suffix = "%26x%3D1"
+        self.assertEqual(self.desk.redact(prefix + "demo%FFtail" + suffix), prefix + "[redacted]" + suffix)
 
     def test_redact_keeps_trailing_punctuation_before_glued_text(self):
         text = "[包](https://cache.invalid/a?token=demo_0123456789abcdef)。"
