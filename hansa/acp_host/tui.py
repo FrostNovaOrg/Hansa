@@ -272,6 +272,18 @@ def _show_status(host: AntigravityCoordinatorHost, emit_fn: Callable[[str], None
     emit_fn(f"  Active helpers ({len(helpers)}): {', '.join(helpers) or 'none'}")
 
 
+def _review_failures_line(aa: dict[str, Any]) -> str:
+    """Failed reviews by kind and the latest one's kind, stage and model (kinds and names only, never commands)."""
+    counts = aa.get("review_failures") or {}
+    text = ", ".join(f"{kind} {n}" for kind, n in sorted(counts.items())) or "none"
+    last = aa.get("last_review_failure") or {}
+    if last.get("kind"):
+        text += f" · last: {last['kind']} at {last.get('stage') or 'unknown stage'}"
+        if last.get("model"):
+            text += f" ({last['model']})"
+    return f"Review failures: {text}"
+
+
 def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
     snap = host.status_snapshot()
     aa = snap["auto_approve"]
@@ -285,6 +297,7 @@ def _show_autoreview(host: AntigravityCoordinatorHost, emit_fn: Any) -> None:
     emit_fn(f"  Fallback denials: {aa['fallback_denials']} · Lockdown denials: {aa['lockdown_denials']}")
     emit_fn(f"  Timeouts: {aa['deadline_timeouts']} · Internal errors: {aa['internal_errors']} · Budget: {aa['timeout_ms']} ms")
     emit_fn(f"  Last timeout stage: {aa['last_timeout_stage'] or 'none'}")
+    emit_fn(f"  {_review_failures_line(aa)}")
     if aa["cooldown_remaining_sec"]:
         emit_fn(f"  Cooldown: {aa['cooldown_remaining_sec']}s remaining")
     warm = ", ".join(f"{stage} {state}" for stage, state in aa["classifier_warm"].items())

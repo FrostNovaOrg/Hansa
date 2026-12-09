@@ -19550,10 +19550,23 @@ from tests.test_price_catalog import CatalogTest, PriceCatalogPageTest  # noqa: 
 from tests.test_project_memory import DeskCaseMemoryIsolationTest, VendoredMemoryTest  # noqa: E402 - project memory
 from tests.test_coord_antigravity import CoordAntigravityTest  # noqa: E402 - Antigravity coordinator settings
 from tests.test_auto_approve import (  # noqa: E402 - auto-review policy, classifier and terminal notices
-    ApprovalPolicyFifthRoundTest, ApprovalPolicyFollowUpTest, ApprovalPolicyFourthRoundTest, ApprovalPolicySixthRoundTest,
-    ApprovalPolicyThirdRoundTest, ApprovalPolicyUpgradeTest, ApprovalTuiTest, AutoApproveDeterministicTest,
-    Batch3HardeningTest, ClassifierBackendResetTest, HansaCommandsAndDeepNestingTest, PinnedVerdictTest,
-    PushPublishSharedRulesTest, Tier0PolicyPhase2Test, UntrustedReleaseBoundaryTest, UntrustedReleaseQuotedWordsTest,
+    ApprovalPolicyFifthRoundTest,
+    ApprovalPolicyFollowUpTest,
+    ApprovalPolicyFourthRoundTest,
+    ApprovalPolicySixthRoundTest,
+    ApprovalPolicyThirdRoundTest,
+    ApprovalPolicyUpgradeTest,
+    ApprovalTuiTest,
+    AutoApproveDeterministicTest,
+    Batch3HardeningTest,
+    ClassifierBackendResetTest,
+    HansaCommandsAndDeepNestingTest,
+    PinnedVerdictTest,
+    PushPublishSharedRulesTest,
+    ReviewFailureTest,
+    Tier0PolicyPhase2Test,
+    UntrustedReleaseBoundaryTest,
+    UntrustedReleaseQuotedWordsTest,
 )
 from tests.test_keepalive import KeepaliveCompactionTest, KeepaliveTimerTest, LifecycleTimerTest  # noqa: E402 - session timers
 from tests.test_web_ux import (  # noqa: E402 - web page interactions and styles

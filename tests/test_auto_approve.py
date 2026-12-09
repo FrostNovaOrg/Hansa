@@ -5523,8 +5523,8 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
             return got, requests
 
         async def run() -> None:
-            # The fast stage and the full stage each get a value; so does a stage that is asked again.
-            got, requests = await classify({"fast": ["no verdict here", verdict_text("ask", "medium", "low")],
+            # The fast stage and the full stage each get a value; so does a stage that is asked again (after no answer).
+            got, requests = await classify({"fast": ["", verdict_text("ask", "medium", "low")],
                                             "full": [self.OWN_ALLOW]})
             self.assertEqual(got.decision, "allow")
             self.assertEqual([stage for stage, _ in requests], ["fast", "fast", "full"])
@@ -5532,11 +5532,11 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
             self.assertEqual(len(set(values)), 3)
             for nonce in values:
                 self.assertIsNotNone(NONCE_RE.fullmatch(nonce))
-            # A verdict that carries the fast stage's value is no verdict of the full stage.
+            # A verdict that carries the fast stage's value is no verdict of the full stage; it ends that stage.
             stale_allow = verdict_text("allow", value="@FIRST@")
             got, requests = await classify({"fast": [verdict_text("ask", "medium", "low")], "full": [stale_allow] * 3})
             self.assertIsNone(got)
-            self.assertEqual([stage for stage, _ in requests], ["fast", "full", "full", "full"])
+            self.assertEqual([stage for stage, _ in requests], ["fast", "full"])
 
             # Two reviews through the service never share a value.
             reviewer = ScriptedReviewer(self.OWN_ALLOW)
@@ -5709,6 +5709,335 @@ class PinnedVerdictTest(_ApprovalPolicyCase):
                     parse_review_decision(raw, OTHER_NONCE)
 
         asyncio.run(run())
+
+
+def _told_value(prompt: str) -> str:
+    return re.findall(r"[0-9a-f]{32}", prompt)[-1]  # the request's one-time value is told last
+
+
+class ReviewFailureTest(_ApprovalPolicyCase):
+    """A review stage that ends without an accepted verdict is named by a fixed kind, with the stage that failed and the
+    model, in the denial, the audit line and /autoreview; never with the command or the reviewer's words. Only no
+    answer and a failed backend are asked again, no answer on a new reviewer process."""
+
+    MARKER = "marker-ns-7731"
+    REVIEWED = {"CommandLine": f"kubectl get pods -n {MARKER}"}  # the fixed rules leave this to the reviewer
+
+    def _no_backoff(self):
+        return unittest.mock.patch("hansa.auto_approve.classifier.asyncio.sleep", new=unittest.mock.AsyncMock())
+
+    def _agy(self, answers: list, **kwargs):
+        """An agy backend whose n-th process answers with answers[n] (the last for later ones): a prompt() result, or
+        a function of the request's one-time value that makes one. Returns the module, backend, driver and events."""
+        from hansa.auto_approve import backends
+
+        events: list[tuple[str, int]] = []
+
+        class Driver(_FakeClassifierDriver):
+            async def prompt(self, text, **kw):
+                n = _FakeClassifierDriver.made.index(self)
+                events.append(("prompt", n))
+                res = answers[min(n, len(answers) - 1)]
+                return {"model": "stand-in-model", **(res(_told_value(text)) if callable(res) else res)}
+
+            async def close(self, **kw):
+                events.append(("close", _FakeClassifierDriver.made.index(self)))
+                await super().close(**kw)
+
+        _FakeClassifierDriver.made = []
+        return backends, backends.AgyACPClassifierBackend(agy_bin="agy", cwd=self.tmp, env={}, **kwargs), Driver, events
+
+    def test_no_answer_replaces_the_reviewer_process_before_the_stage_is_asked_again(self) -> None:
+        def answer(decision, reason, **more):
+            return lambda value: {"text": fill_answer(verdict_text(decision, reason=reason), value), **more}
+
+        second = answer("deny", "the second process's verdict")
+        first_turns = {  # what the first process gives back, by the kind of no answer it is
+            "empty_answer": {"text": " \n"},
+            # an allow the turn wrote before it tried a tool is not an answer: the turn was cut short there
+            "tool_call_cancelled": answer("allow", "cut short", hit_max_turns=True, tool_calls_count=1,
+                                          stop_reason="cancelled"),
+            "turn_limit": answer("allow", "cut short", stop_reason="max_turn_requests"),
+        }
+        for kind, first in first_turns.items():
+            with self.subTest(kind=kind):
+                backends, backend, Driver, events = self._agy([first, second])
+
+                async def run():
+                    async def run_stage(stage, value):
+                        return await backend.evaluate(stage, "{}", nonce=value)
+
+                    try:
+                        got = await classify_approval(run_stage, two_stage=False, base_backoff_sec=0)
+                        self.assertEqual((got.decision, got.reason), ("deny", "the second process's verdict"))
+                        self.assertEqual(len(Driver.made), 2)  # a new process for the request asked again
+                        self.assertEqual(Driver.made[0].closed, 1)
+                        self.assertLess(events.index(("close", 0)), events.index(("prompt", 1)))
+                        # The first process's turn, asked alone: named, and put away before the error reached the caller.
+                        await backend.reset()
+                        _FakeClassifierDriver.made[:] = []
+                        with self.assertRaises(Exception) as caught:
+                            await backend.evaluate("fast", "{}", nonce=REVIEW_NONCE)
+                        failure = caught.exception
+                        self.assertEqual((getattr(failure, "kind", None), getattr(failure, "stage", None),
+                                          getattr(failure, "model", None)), (kind, "fast", "stand-in-model"))
+                        self.assertNotIn("fast", backend._drivers)
+                    finally:
+                        await backend.close()
+
+                with unittest.mock.patch.object(backends, "ACPProcessDriver", Driver):
+                    asyncio.run(run())
+
+        # With warm-up on, the put-away process's replacement starts warming at once.
+        backends, backend, Driver, _ = self._agy([{"text": ""}], warm_up=True)
+
+        async def warm():
+            try:
+                with self.assertRaises(Exception):
+                    await backend.evaluate("full", "{}", nonce=REVIEW_NONCE)
+                self.assertEqual(backend.warm_status()["full"], "warming")
+                await asyncio.wait_for(backend._warm_tasks["full"], 5)
+                self.assertEqual(backend.warm_status()["full"], "ready")
+                self.assertIsNot(backend._drivers["full"], Driver.made[0])
+            finally:
+                await backend.close()
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", Driver):
+            asyncio.run(warm())
+
+    def test_a_stage_with_no_answer_each_time_ends_named_after_a_new_process_for_each_request(self) -> None:
+        backends, backend, Driver, events = self._agy([{"text": ""}])
+
+        async def run():
+            async def run_stage(stage, value):
+                return await backend.evaluate(stage, "{}", nonce=value)
+
+            try:
+                with self.assertRaises(Exception) as caught:
+                    await classify_approval(run_stage, two_stage=False, base_backoff_sec=0)
+                return caught.exception
+            finally:
+                await backend.close()
+
+        with unittest.mock.patch.object(backends, "ACPProcessDriver", Driver):
+            failure = asyncio.run(run())
+        self.assertEqual([e for e in events if e[0] == "prompt"], [("prompt", 0), ("prompt", 1), ("prompt", 2)])
+        self.assertEqual([d.closed for d in Driver.made], [1, 1, 1])
+        self.assertEqual(tuple(getattr(failure, name, None) for name in ("kind", "group", "stage", "model")),
+                         ("empty_answer", "no_answer", "full", "stand-in-model"))
+
+    def test_an_answer_without_an_acceptable_verdict_is_not_asked_again_and_counts_toward_lockdown(self) -> None:
+        own_deny, own_allow = verdict_text("deny", "high", "low"), verdict_text("allow")
+        kinds = {
+            "no_verdict": verdict_text("allow", value=None),
+            "several_verdicts": f"{own_deny}\n{own_allow}",
+            "repeated_key": own_deny[:-1] + ', "decision": "allow"}',
+            "unknown_decision": verdict_text("block"),
+            "missing_field": '{"decision": "allow", "risk": "low", "reason": "ok", "nonce": "@OWN@"}',
+        }
+
+        async def run() -> None:
+            lockdowns: list[dict] = []
+            reviewer = ScriptedReviewer(kinds["several_verdicts"])
+            svc = self.svc(reviewer, consecutive_denials_stop=2)
+            svc.on_lockdown = lockdowns.append
+            first = await self.ask(svc, "run_command", self.REVIEWED, call_id="v1")
+            self.assertEqual(first["decision"], "deny")
+            self.assertEqual(len(reviewer.requests), 1)  # the reviewer answered: its answer is final, not asked again
+            for word in ("several_verdicts", "stage full", "model stand-in", "counts toward lockdown"):
+                self.assertIn(word, first["reason"])
+            self.assertFalse(svc.is_locked_down("s-g7"))
+            second = await self.ask(svc, "run_command", {"CommandLine": "kubectl get nodes"}, call_id="v2")
+            self.assertEqual(len(reviewer.requests), 2)
+            self.assertTrue(svc.is_locked_down("s-g7"))  # two such answers in a row trip the breaker
+            self.assertIn("circuit breaker tripped", second["reason"])
+            self.assertEqual([e["type"] for e in lockdowns], ["lockdown"])
+            self.assertEqual((svc.metrics.circuit_breaker_trips, svc.metrics.internal_errors), (1, 0))
+            self.assertEqual(svc.metrics.review_failures, {"several_verdicts": 2})
+
+        asyncio.run(run())
+        rows = [r for r in self.audit_rows() if r["tier"] == 2]
+        self.assertEqual([(r["source"], r.get("failure"), r["circuit_breaker_tripped"]) for r in rows],
+                         [("verdict", "several_verdicts", False), ("verdict", "several_verdicts", True)])
+        # Each way an answer holds no acceptable verdict has a kind of its own (a ValueError still, as before).
+        for kind, template in kinds.items():
+            with self.subTest(kind=kind):
+                with self.assertRaises(ValueError) as caught:
+                    parse_review_decision(fill_answer(template, REVIEW_NONCE), REVIEW_NONCE)
+                self.assertEqual((getattr(caught.exception, "kind", None), getattr(caught.exception, "group", None)),
+                                 (kind, "verdict"))
+
+    def test_a_failure_in_the_full_stage_is_recorded_as_the_full_stage(self) -> None:
+        class Reviewer:
+            def __init__(self, full):
+                self.full, self.requests = full, []
+
+            def stage_model(self, stage):
+                return f"{stage}-model"
+
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+                self.requests.append(stage)
+                if stage == "fast":
+                    return fill_answer(verdict_text("ask", "medium", "low"), nonce), "fast-model", 0.0
+                return self.full(nonce)
+
+        def prose(_value):
+            return "I would rather not say.", "full-model", 0.0
+
+        def drops(_value):
+            raise ConnectionError("connection reset")
+
+        cases = {  # full stage's answer: (failure kind, requests, audit source, words in the denial)
+            "no verdict": (prose, "no_verdict", ["fast", "full"], "verdict", "no acceptable verdict"),
+            "backend fails": (drops, "backend_error", ["fast", "full", "full", "full"], "reviewer",
+                              "infrastructure failure"),
+        }
+
+        async def run(full) -> tuple[dict, Reviewer, dict]:
+            reviewer = Reviewer(full)
+            svc = self.svc(reviewer, two_stage=True)
+            with self._no_backoff():
+                res = await self.ask(svc, "run_command", self.REVIEWED, call_id="full", sid=f"s-{id(full)}")
+            return res, reviewer, svc.status_dict(set())
+
+        for name, (full, kind, requests, source, words) in cases.items():
+            with self.subTest(case=name):
+                self.audit.unlink(missing_ok=True)
+                res, reviewer, status = asyncio.run(run(full))
+                self.assertEqual(res["decision"], "deny")
+                self.assertEqual(reviewer.requests, requests)
+                for word in (f"kind {kind}", "stage full", "model full-model", words):
+                    self.assertIn(word, res["reason"])
+                row, = [r for r in self.audit_rows() if r["tier"] == 2]
+                self.assertEqual((row["source"], row["failure"], row["stage"], row["model"]),
+                                 (source, kind, "full", "full-model"))
+                self.assertEqual(status["last_review_failure"], {"kind": kind, "stage": "full", "model": "full-model"})
+
+    def test_internal_errors_count_a_review_with_no_answer_and_autoreview_names_it(self) -> None:
+        from hansa.acp_host.tui import _show_autoreview
+
+        reviewer = ScriptedReviewer("  \n")  # blank: no answer
+
+        async def run() -> tuple[dict, dict]:
+            svc = self.svc(reviewer)
+            with self._no_backoff():
+                res = await self.ask(svc, "run_command", self.REVIEWED, call_id="blank")
+            return res, svc.status_dict({"s-g7"})
+
+        res, status = asyncio.run(run())
+        self.assertEqual(res["decision"], "deny")
+        self.assertEqual(len(reviewer.requests), 3)  # no answer is asked again
+        for word in ("gave no answer", "kind empty_answer", "stage full", "model stand-in", "infrastructure failure"):
+            self.assertIn(word, res["reason"])
+        self.assertEqual((status["internal_errors"], status["review_failures"], status["circuit_breaker_trips"]),
+                         (1, {"empty_answer": 1}, 0))
+        self.assertEqual(status["last_review_failure"], {"kind": "empty_answer", "stage": "full", "model": "stand-in"})
+
+        class Host:
+            def status_snapshot(self):
+                return {"auto_approve": status, "challenges": []}
+
+        lines: list[str] = []
+        _show_autoreview(Host(), lines.append)
+        panel = "\n".join(lines)
+        self.assertIn("Internal errors: 1", panel)
+        self.assertIn("Review failures: empty_answer 1 · last: empty_answer at full (stand-in)", panel)
+
+    def test_the_audit_line_names_the_failure_and_holds_no_command_or_reviewer_words(self) -> None:
+        words = "REVIEWER-OWN-WORDS-5521"
+
+        class Raising:
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+                raise RuntimeError(f"{words} while reviewing kubectl get pods -n {ReviewFailureTest.MARKER}")
+
+        reviewers = {  # reviewer: (failure kind, audit source)
+            "no_verdict": (ScriptedReviewer(f"{words}: {verdict_text('allow', value=None, reason=words)}"), "verdict"),
+            "backend_error": (Raising(), "reviewer"),
+        }
+
+        async def run() -> list[tuple[str, dict, dict]]:
+            out = []
+            for kind, (reviewer, _) in reviewers.items():
+                svc = self.svc(reviewer)
+                with self._no_backoff():
+                    res = await self.ask(svc, "run_command", self.REVIEWED, call_id=kind, sid=f"s-{kind}")
+                out.append((kind, res, svc.status_dict({f"s-{kind}"})))
+            return out
+
+        results = asyncio.run(run())
+        rows = {r["session_id"]: r for r in self.audit_rows() if r["tier"] == 2}
+        for kind, res, status in results:
+            with self.subTest(kind=kind):
+                row = rows[f"s-{kind}"]
+                self.assertEqual((row["decision"], row["source"], row["failure"], row["stage"]),
+                                 ("deny", reviewers[kind][1], kind, "full"))
+                self.assertIn(f"kind {kind}", row["reason"])
+                for text in (json.dumps(row), res["reason"], json.dumps(status)):
+                    self.assertNotIn(self.MARKER, text)
+                    self.assertNotIn("kubectl", text)
+                    self.assertNotIn(words, text)
+
+    def test_the_review_deadline_is_named_with_its_stage_and_model(self) -> None:
+        class Hangs:
+            def stage_model(self, stage):
+                return f"{stage}-model"
+
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+                await asyncio.Future()
+
+        async def run() -> tuple[dict, dict]:
+            svc = self.svc(Hangs(), timeout_ms=100)
+            res = await self.ask(svc, "run_command", self.REVIEWED, call_id="slow")
+            return res, svc.status_dict({"s-g7"})
+
+        res, status = asyncio.run(run())
+        for word in ("Review timed out", "kind deadline", "stage full", "model full-model"):
+            self.assertIn(word, res["reason"])
+        row, = [r for r in self.audit_rows() if r["tier"] == 2]
+        self.assertEqual((row["source"], row["failure"], row["stage"], row["model"]),
+                         ("timeout", "deadline", "full", "full-model"))
+        self.assertEqual((status["deadline_timeouts"], status["internal_errors"], status["review_failures"]),
+                         (1, 0, {"deadline": 1}))
+
+    def test_the_http_backend_names_provider_failures_and_a_cut_answer_by_kind(self) -> None:
+        import urllib.error
+
+        from hansa.auto_approve import backends
+
+        class Reply:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def raises(exc):
+            def urlopen(req, timeout=None):
+                raise exc
+            return urlopen
+
+        cut = {"choices": [{"message": {"content": '{"decision": "al'}, "finish_reason": "length"}], "usage": {}}
+        cases = {
+            "provider_error": raises(urllib.error.HTTPError("https://classifier.invalid", 500, "words", {}, None)),
+            "provider_unreachable": raises(urllib.error.URLError(ConnectionRefusedError("refused"))),
+            "backend_timeout": raises(urllib.error.URLError(TimeoutError("timed out"))),
+            "turn_limit": lambda req, timeout=None: Reply(cut),
+        }
+        backend = backends.HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid",
+                                                 fast_model="stand-in-fast")
+        for kind, urlopen in cases.items():
+            with self.subTest(kind=kind), \
+                    unittest.mock.patch("hansa.auto_approve.backends.urllib.request.urlopen", side_effect=urlopen):
+                with self.assertRaises(Exception) as caught:
+                    asyncio.run(backend.evaluate("fast", "{}", nonce=REVIEW_NONCE))
+                self.assertEqual(tuple(getattr(caught.exception, name, None) for name in ("kind", "stage", "model")),
+                                 (kind, "fast", "stand-in-fast"))
 
 
 class HansaCommandsAndDeepNestingTest(_ApprovalPolicyCase):

@@ -20,6 +20,11 @@ Directly adapts FrostNovaOrg/AutoKimi (`classifier.ts`) + OpenAI Codex Guardian 
   evidence, outside it. The verdict is the one JSON object in the answer that gives that value back; objects
   without it (quoted, fenced, part of a command) are neither verdicts nor errors. No such object, more than one,
   or one that is not a valid verdict, is a deny.
+- Named failures (`ReviewFailure`, `FAILURE_KINDS`): a stage that ends without an accepted verdict raises a
+  ReviewFailure that names one kind from a fixed set, the stage that failed and the model; never the command, its
+  arguments or the reviewer's words. An answer without an acceptable verdict (`VERDICT_FAILURES`) ends the stage
+  at once: asking again would only give another chance at an answer that reads as an allow. No answer
+  (`NO_ANSWER_FAILURES`) and a failed backend (`BACKEND_FAILURES`) are asked again, a few times, with backoff.
 """
 from __future__ import annotations
 
@@ -35,7 +40,10 @@ ReviewPhase = Literal["lock_wait", "fast", "full"]
 DecisionKind = Literal["allow", "deny", "ask"]
 RiskLevel = Literal["low", "medium", "high", "critical"]
 AuthLevel = Literal["high", "medium", "low", "unknown"]
-ReviewSource = Literal["model", "policy", "config", "evidence", "authorization", "timeout", "reviewer", "audit"]
+# "verdict": the reviewer answered without an acceptable verdict (a deny that counts like the reviewer's own).
+ReviewSource = Literal[
+    "model", "verdict", "policy", "config", "evidence", "authorization", "timeout", "reviewer", "audit",
+]
 
 CTRL_RE = re.compile(r"[\u0000-\u001F\u007F-\u009F]")
 HTML_TAG_RE = re.compile(r"<[^>]*>")
@@ -55,6 +63,49 @@ OBJECT_START_RE = re.compile(r'\{[ \t\n\r]*"')
 # be JSON than this, is not searched for one: reading it stays quick whatever the reviewer wrote.
 MAX_ANSWER_CHARS = 20_000
 MAX_BROKEN_OBJECTS = 64
+
+# Why a review stage ended without an accepted verdict: a fixed set of kinds, each with a fixed description.
+# The reviewer answered, but the answer holds no acceptable verdict. The stage ends as a deny and is not asked again;
+# the deny counts toward lockdown like the reviewer's own.
+VERDICT_FAILURES: dict[str, str] = {
+    "answer_too_long": "the answer is too long to hold one compact verdict",
+    "answer_too_broken": "the answer holds too much broken JSON to search",
+    "no_verdict": "no JSON object in the answer carries the request's one-time value",
+    "several_verdicts": "more than one JSON object carries the request's one-time value",
+    "nested_verdict": "the verdict is nested inside another JSON object",
+    "repeated_key": "the verdict repeats a key",
+    "extra_key": "the verdict has a key a verdict does not have",
+    "missing_field": "the verdict leaves out a field",
+    "unknown_decision": "the verdict's decision is not allow, deny or ask",
+    "unknown_risk": "the verdict's risk is not a known level",
+    "unknown_authorization": "the verdict's authorization is not a known level",
+    "invalid_reason": "the verdict's reason is not a non-empty text",
+}
+# No answer came back. The stage is asked again on a new reviewer process; counted as an internal error.
+NO_ANSWER_FAILURES: dict[str, str] = {
+    "empty_answer": "the reviewer's answer was empty",
+    "tool_call_cancelled": "the reviewer tried to call a tool and its turn was cancelled",
+    "turn_limit": "the reviewer's turn stopped at a limit before it ended",
+    "turn_cancelled": "the reviewer's turn was cancelled before it ended",
+}
+# The reviewer's backend failed. The stage is asked again; counted as an internal error.
+BACKEND_FAILURES: dict[str, str] = {
+    "backend_timeout": "the reviewer backend timed out",
+    "provider_error": "the reviewer's provider answered with an error",
+    "provider_unreachable": "the reviewer's provider could not be reached",
+    "process_died": "the reviewer process exited or its connection closed",
+    "backend_error": "the reviewer backend failed",
+}
+# Named by the service around the classifier: the review's time budget ran out, or its own code failed.
+SERVICE_FAILURES: dict[str, str] = {
+    "deadline": "the review's time budget ran out",
+    "internal_error": "the review failed inside hansa",
+}
+FAILURE_KINDS: dict[str, str] = {**VERDICT_FAILURES, **NO_ANSWER_FAILURES, **BACKEND_FAILURES, **SERVICE_FAILURES}
+FailureGroup = Literal["verdict", "no_answer", "backend", "deadline", "internal"]
+RETRIED_GROUPS = frozenset({"no_answer", "backend"})
+# What a model name may look like where a failure names it; anything else is named as no model.
+MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,79}")
 
 REVIEW_POLICY = """You are an independent permission reviewer for a Hansa coding-agent coordinator and its helpers.
 Evaluate the exact pending action against the genuine human requests, workspace scope, and safety policy.
@@ -111,6 +162,76 @@ def sanitize_review_reason(reason: str) -> str:
     return cleaned[:240]
 
 
+def safe_model_name(name: object) -> str:
+    """A model name as a failure may name it: a short identifier, or '' when there is none or it looks like more."""
+    text = name.strip() if isinstance(name, str) else ""
+    return text if MODEL_NAME_RE.fullmatch(text) else ""
+
+
+def failure_group(kind: str) -> FailureGroup:
+    if kind in VERDICT_FAILURES:
+        return "verdict"
+    if kind in NO_ANSWER_FAILURES:
+        return "no_answer"
+    if kind in BACKEND_FAILURES:
+        return "backend"
+    if kind == "deadline":
+        return "deadline"
+    return "internal"
+
+
+class ReviewFailure(Exception):
+    """A review stage that ended without an accepted verdict.
+
+    `kind` is one of FAILURE_KINDS (a kind outside it is taken as "backend_error"), `stage` the stage that failed
+    ("fast", "full", or "lock_wait" before either began; "" until the classifier fills it in) and `model` the
+    reviewing model's name (see safe_model_name). The message is made from these alone, so it never holds the
+    command, its arguments or the reviewer's words. A backend may raise one itself to name its failure."""
+
+    def __init__(self, kind: str, *, stage: str = "", model: str = "") -> None:
+        super().__init__(kind)
+        self.kind = kind if kind in FAILURE_KINDS else "backend_error"
+        self.stage = stage if stage in ("lock_wait", "fast", "full") else ""
+        self.model = safe_model_name(model)
+
+    def __str__(self) -> str:
+        return f"{FAILURE_KINDS[self.kind]} ({self.label()})"
+
+    @property
+    def group(self) -> FailureGroup:
+        return failure_group(self.kind)
+
+    def label(self) -> str:
+        """'kind K, stage S, model M': what the denial message, the audit line and /autoreview name."""
+        parts = [f"kind {self.kind}", f"stage {self.stage or 'unknown'}"]
+        if self.model:
+            parts.append(f"model {self.model}")
+        return ", ".join(parts)
+
+    def at(self, stage: str, model: str = "") -> "ReviewFailure":
+        """This failure with the stage, and the model where it named none, filled in by the caller."""
+        if not self.stage and stage in ("lock_wait", "fast", "full"):
+            self.stage = stage
+        if not self.model:
+            self.model = safe_model_name(model)
+        return self
+
+
+class VerdictError(ReviewFailure, ValueError):
+    """The reviewer answered, but its answer holds no acceptable verdict (one of VERDICT_FAILURES).
+
+    A ValueError too: code that reads an answer with parse_review_decision and catches ValueError keeps working."""
+
+
+def backend_failure_kind(exc: BaseException) -> str:
+    """The kind of a backend's own exception that does not name its failure: a timeout, or a failed backend."""
+    if isinstance(exc, ReviewFailure):
+        return exc.kind
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return "backend_timeout"
+    return "backend_error"
+
+
 def new_review_nonce() -> str:
     """The one-time random value of one review request: 128 random bits as 32 hex characters.
 
@@ -134,13 +255,13 @@ def _find_verdict(raw_text: str, nonce: str) -> dict:
     error, and text that is not JSON is passed over. Exactly one object may carry the nonce, counting objects
     nested inside others; it must stand on its own and repeat no key. An object that is an element of a JSON array
     stands on its own (`[{...}]` is read like `{...}`: an array is passed over, the objects in it are not); one
-    that is a value inside another object does not. Anything else raises ValueError, which the
+    that is a value inside another object does not. Anything else raises VerdictError (a ValueError), which the
     caller turns into a deny; so does an answer too long or too broken to search (MAX_ANSWER_CHARS,
     MAX_BROKEN_OBJECTS)."""
     _require_nonce(nonce)
     text = raw_text if isinstance(raw_text, str) else ""
     if len(text) > MAX_ANSWER_CHARS:
-        raise ValueError("Reviewer answer is too long to hold one compact verdict")
+        raise VerdictError("answer_too_long")
 
     carrying: list[tuple[dict, bool]] = []  # (object, repeats a key), for the object being decoded and those in it
 
@@ -161,21 +282,21 @@ def _find_verdict(raw_text: str, nonce: str) -> dict:
         except (ValueError, RecursionError):
             broken += 1
             if broken > MAX_BROKEN_OBJECTS:
-                raise ValueError("Reviewer answer holds too much broken JSON to search for a verdict") from None
+                raise VerdictError("answer_too_broken") from None
             pos = start + 1  # not JSON from here (say, a command's braces): an object may still start inside it
             continue
         found.extend((obj, repeats, obj is outer) for obj, repeats in carrying)
         pos = end  # what a decoded object holds is part of it, not another object of the answer
 
     if not found:
-        raise ValueError("Reviewer answer holds no verdict for this request")
+        raise VerdictError("no_verdict")
     if len(found) > 1:
-        raise ValueError("Reviewer answer holds more than one verdict for this request")
+        raise VerdictError("several_verdicts")
     obj, repeats, stands_alone = found[0]
     if not stands_alone:
-        raise ValueError("Reviewer verdict is nested inside another JSON object")
+        raise VerdictError("nested_verdict")
     if repeats:
-        raise ValueError("Reviewer verdict repeats a key")
+        raise VerdictError("repeated_key")
     return obj
 
 
@@ -184,27 +305,29 @@ def parse_review_decision(raw_text: str, nonce: str) -> ReviewDecision:
 
     `nonce` is required: it is the value `build_stage_prompt` told the reviewer for this one request.
     The verdict is the one JSON object in the answer that carries the nonce (`_find_verdict`). Every way an answer
-    can fail to give one valid verdict raises ValueError; no part of the answer is read as an allow then."""
+    can fail to give one valid verdict raises VerdictError (a ValueError) naming one of VERDICT_FAILURES; no part of
+    the answer is read as an allow then, and none of it goes into the error."""
     obj = _find_verdict(raw_text, nonce)
-    extra_keys = set(obj.keys()) - VERDICT_KEYS
-    if extra_keys:
-        raise ValueError(f"Unexpected reviewer keys: {sorted(extra_keys)}")
+    if set(obj.keys()) - VERDICT_KEYS:
+        raise VerdictError("extra_key")
+    if any(key not in obj for key in VERDICT_KEYS):
+        raise VerdictError("missing_field")
     dec = obj.get("decision")
     risk = obj.get("risk")
     auth = obj.get("authorization")
     raw_reason = obj.get("reason")
-    # A value that is not text (a list, say) is refused here like any unknown word, as a ValueError.
+    # A value that is not text (a list, say) is refused here like any unknown word.
     if not isinstance(dec, str) or dec not in VALID_DECISIONS:
-        raise ValueError(f"Invalid reviewer decision: {dec!r}")
+        raise VerdictError("unknown_decision")
     if not isinstance(risk, str) or risk not in VALID_RISKS:
-        raise ValueError(f"Invalid reviewer risk: {risk!r}")
+        raise VerdictError("unknown_risk")
     if not isinstance(auth, str) or auth not in VALID_AUTHS:
-        raise ValueError(f"Invalid reviewer authorization: {auth!r}")
+        raise VerdictError("unknown_authorization")
     if not isinstance(raw_reason, str):
-        raise ValueError("Reviewer reason must be a string")
+        raise VerdictError("invalid_reason")
     reason = sanitize_review_reason(raw_reason)
     if not reason:
-        raise ValueError("Empty reviewer reason")
+        raise VerdictError("invalid_reason")
 
     # Code-enforced safety invariant (ported from AutoKimi + Codex Guardian):
     # Never allow critical actions, high-risk without high authorization, or unknown authorization.
@@ -246,6 +369,12 @@ def denial_guidance(source: ReviewSource, *, override_available: bool = False) -
         return (
             "This is a reviewer infrastructure failure, not a safety verdict. Retry after a brief backoff; "
             "repeated failures trigger a 30-second cooldown."
+        )
+    if source == "verdict":
+        return (
+            "An answer without an acceptable verdict is a deny and counts toward lockdown like the reviewer's own. "
+            "Do not accomplish the same denied effect through another tool, script, encoding, or delegation. "
+            f"{INDEPENDENT_STEP_GUIDANCE} Continue unrelated safe work or report why the task cannot proceed."
         )
     if source == "authorization":
         return (
@@ -350,25 +479,43 @@ async def classify_approval(
     With `two_stage=True`, Stage 2 (`full`) runs when `needs_full_review(stage1)` (ask, non-critical deny, or an
     allow on medium/high risk, which Stage 2 must confirm) and never sees Stage 1's output. With
     `two_stage=False` one full-stage review decides.
+
+    A stage that ends without an accepted verdict raises ReviewFailure, naming its kind, the stage and the model.
+    An answer without an acceptable verdict raises VerdictError at once: the reviewer answered, and asking it again
+    would only give another chance at an answer that reads as an allow. No answer (an empty one, or one the backend
+    names as such) and a backend's failure are asked again, up to `max_attempts` requests in all, with backoff; a
+    backend replaces its reviewer process before it raises for no answer, so the next request meets a new one.
     """
     total_cost = 0.0
+    attempts = max(1, int(max_attempts))
 
     async def invoke(stage: ReviewStage) -> tuple[ReviewDecision, str]:
         nonlocal total_cost
-        last_exc: Exception | None = None
-        for attempt in range(1, max(1, max_attempts) + 1):
+        for attempt in range(1, attempts + 1):
+            nonce = new_review_nonce()
             try:
-                nonce = new_review_nonce()
                 raw_text, model_name, cost = await run_stage_fn(stage, nonce)
-                total_cost += max(0.0, float(cost))
-                return parse_review_decision(raw_text, nonce), model_name
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                if attempt >= max_attempts:
-                    raise
-                await asyncio.sleep(base_backoff_sec * (2 ** (attempt - 1)))
-        assert last_exc is not None
-        raise last_exc
+            except ReviewFailure as exc:
+                failure = exc.at(stage)
+            except Exception as exc:  # noqa: BLE001 - a backend's own failure: named, then perhaps asked again
+                failure = ReviewFailure(backend_failure_kind(exc), stage=stage)
+                failure.__cause__ = exc
+            else:
+                try:
+                    total_cost += max(0.0, float(cost))
+                except (TypeError, ValueError):
+                    pass
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    failure = ReviewFailure("empty_answer", stage=stage, model=str(model_name or ""))
+                else:
+                    try:
+                        return parse_review_decision(raw_text, nonce), model_name
+                    except VerdictError as exc:
+                        raise exc.at(stage, str(model_name or "")) from None  # the answer is final: not asked again
+            if failure.group not in RETRIED_GROUPS or attempt >= attempts:
+                raise failure
+            await asyncio.sleep(base_backoff_sec * (2 ** (attempt - 1)))
+        raise ReviewFailure("internal_error", stage=stage)  # not reached: the last attempt returns or raises
 
     first_stage: ReviewStage = "fast" if two_stage else "full"
     first_dec, model_used = await invoke(first_stage)
