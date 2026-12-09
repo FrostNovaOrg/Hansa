@@ -15,7 +15,9 @@ sys.path.insert(0, str(REPO_ROOT))
 from hansa.acp_host import helper_broker, hook_rpc  # noqa: E402
 from hansa.coord_antigravity import DEFAULT_POLICY  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
-from tests.kit import setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
+from tests.kit import acp_module_tests, setUpModule, skip_unless_unix_sockets  # noqa: E402,F401
+
+load_tests = acp_module_tests(__name__)
 
 MOCK_HELPER_ACP = """
 import json, sys

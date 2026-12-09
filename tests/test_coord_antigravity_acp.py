@@ -13,7 +13,9 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from hansa import coord_antigravity  # noqa: E402
 from tests.desk_case import DeskCase  # noqa: E402
-from tests.kit import setUpModule  # noqa: E402,F401
+from tests.kit import acp_module_tests, setUpModule  # noqa: E402,F401
+
+load_tests = acp_module_tests(__name__)
 
 
 # Coordinator session ids of this desk (agy acp gives UUIDs) and ones agy lists that are not the desk's.
