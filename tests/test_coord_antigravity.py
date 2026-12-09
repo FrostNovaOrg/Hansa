@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+import venv
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -485,9 +486,13 @@ class CoordAntigravityTest(DeskCase):
         s["lanes"]["a"]["providers"] = ["ag"]
         self.assertEqual(self.desk.save_settings(s), [])
 
-        sdk = self.tmp / "acp.py"
+        # doctor asks its own interpreter, isolated from PYTHON* variables: give it one whose packages are known.
+        sdk_env = self.tmp / "sdk-env"
+        venv.EnvBuilder(symlinks=True, with_pip=False).create(sdk_env)
+        sdk = next(sdk_env.glob("lib/python*/site-packages")) / "acp.py"
         sdk.write_text("# working ACP SDK fixture\n", encoding="utf-8")
-        with mock.patch.dict(os.environ, {"PYTHONPATH": str(self.tmp)}), \
+        python = mock.patch.object(doctor.sys, "executable", str(sdk_env / "bin" / "python3"))
+        with python, \
                 mock.patch.object(acp_host, "pi_tui_available", return_value=False), \
                 mock.patch.object(acp_host, "textual_available", return_value=False):
             res = doctor.check("en", desk=self.desk)
@@ -499,7 +504,7 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(by_name["Antigravity policy"]["state"], "ok")
         self.assertIn("320k/380k/440k", by_name["Antigravity policy"]["found"])
 
-        with mock.patch.dict(os.environ, {"PYTHONPATH": str(self.tmp)}), \
+        with python, \
                 mock.patch.object(acp_host, "pi_tui_available", return_value=True), \
                 mock.patch.object(acp_host, "textual_available", return_value=False):
             res_pi = doctor.check("en", desk=self.desk)
@@ -507,9 +512,9 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(by_name_pi["Antigravity TUI"]["state"], "ok")
         self.assertIn("pi-tui", by_name_pi["Antigravity TUI"]["found"])
 
-        # A module on the import path can still fail during import.
+        # An installed package can still fail during import.
         sdk.write_text("raise ImportError('broken ACP SDK fixture')\n", encoding="utf-8")
-        with mock.patch.dict(os.environ, {"PYTHONPATH": str(self.tmp)}):
+        with python:
             res_no_acp = doctor.check("zh", antigravity=True)
         by_name2 = {r["name"]: r for r in res_no_acp["rows"]}
         self.assertEqual(by_name2["Antigravity ACP SDK"]["state"], "fails")
