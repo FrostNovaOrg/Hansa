@@ -343,6 +343,8 @@ def safety_stop(at, sid):
     open("committed.txt", "w").write("committed " + mark + "\n")
     subprocess.run(["git", "add", "committed.txt"], check=True)
     subprocess.run(["git", "commit", "-q", "-m", "commit " + mark], check=True)
+    # Publish the task branch as a repack can while it still points at the run's commit.
+    subprocess.run(["git", "update-server-info"], check=True)
     if said.get("git"):  # "git": a stash, a note, a branch and a tag on its commit, and a message left in git's folder
         open("stashed.txt", "w").write("stashed " + mark + "\n")
         subprocess.run(["git", "stash", "push", "-q", "-u", "-m", "stash " + mark], check=True)
