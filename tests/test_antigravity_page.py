@@ -404,7 +404,8 @@ class AntigravityPageTest(DeskCase):
                 self.assertEqual(json.loads(policy_path.read_bytes()), {**override, "ui": {**override["ui"], **body}})
                 self.assertEqual(self.desk.settings_path.read_bytes(), settings_before)
 
-        for content, fragment in ((b"{bad", "cannot parse"), (b"[]", "JSON object"), (b'{"ui": []}', "ui must")):
+        for content, fragment in ((b"{bad", "not valid JSON"), (b"[]", "JSON object"), (b'{"ui": []}', "ui must"),
+                                  (b'{"x": NaN}', "not valid JSON")):
             with self.subTest(content=content):
                 policy_path.write_bytes(content)
                 code, reply, _ = self.settings_post(path, {"busy_submit_mode": "queue"}, {})
