@@ -386,30 +386,24 @@ def check(lang=None, *, desk=None, antigravity=False):
             pi_fix if not pi_ok else req_fix)
 
         if desk is not None:
-            load_err = coord_antigravity.policy_load_problem(desk)
-            if load_err:
-                row("Antigravity policy", "fails", load_err,
+            # read as the coordinator's host reads it at start, so doctor fails on what the host refuses
+            pol, probs = coord_antigravity.load_policy_checked(desk)
+            ctx = pol.get("context") if isinstance(pol.get("context"), dict) else {}
+            aa = pol.get("auto_approve") if isinstance(pol.get("auto_approve"), dict) else {}
+            if probs:
+                row("Antigravity policy", "fails", "; ".join(probs),
                     tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"),
                     tr(f"Fix {coord_antigravity.policy_path(desk)}", f"请修正 {coord_antigravity.policy_path(desk)}"))
             else:
-                pol = coord_antigravity.load_policy(desk)
-                probs = coord_antigravity.validate_policy(pol)
-                ctx = pol.get("context") if isinstance(pol.get("context"), dict) else {}
-                aa = pol.get("auto_approve") if isinstance(pol.get("auto_approve"), dict) else {}
-                if probs:
-                    row("Antigravity policy", "fails", "; ".join(probs),
-                        tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"),
-                        tr(f"Fix {coord_antigravity.policy_path(desk)}", f"请修正 {coord_antigravity.policy_path(desk)}"))
-                else:
-                    idle_k = int(ctx.get("idle_compact_tokens") if ctx.get("idle_compact_tokens") is not None else 320_000) // 1000
-                    work_k = int(ctx.get("working_compact_tokens") if ctx.get("working_compact_tokens") is not None else 380_000) // 1000
-                    rot_k = int(ctx.get("hard_rotate_tokens") if ctx.get("hard_rotate_tokens") is not None else 440_000) // 1000
-                    summary = tr(
-                        f"backend={aa.get('backend', 'agy_acp')}, ctx={idle_k}k/{work_k}k/{rot_k}k",
-                        f"分类器后端={aa.get('backend', 'agy_acp')}，上下文阈值={idle_k}k/{work_k}k/{rot_k}k",
-                    )
-                    row("Antigravity policy", "ok", summary,
-                        tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"))
+                idle_k = int(ctx.get("idle_compact_tokens") if ctx.get("idle_compact_tokens") is not None else 320_000) // 1000
+                work_k = int(ctx.get("working_compact_tokens") if ctx.get("working_compact_tokens") is not None else 380_000) // 1000
+                rot_k = int(ctx.get("hard_rotate_tokens") if ctx.get("hard_rotate_tokens") is not None else 440_000) // 1000
+                summary = tr(
+                    f"backend={aa.get('backend', 'agy_acp')}, ctx={idle_k}k/{work_k}k/{rot_k}k",
+                    f"分类器后端={aa.get('backend', 'agy_acp')}，上下文阈值={idle_k}k/{work_k}k/{rot_k}k",
+                )
+                row("Antigravity policy", "ok", summary,
+                    tr("valid .hansa/antigravity-coordinator.json", "有效的 .hansa/antigravity-coordinator.json"))
 
     # Keep installation order stable for both people and agents.
     order = [

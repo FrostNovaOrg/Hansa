@@ -38,7 +38,7 @@ from ..auto_approve.challenges import escape_hidden_chars, find_challenge, princ
 from ..auto_approve.evidence import REDACT_MAX_DEPTH, redact_secrets_text
 from ..desk import Desk, read_json
 from . import pi_tui_available, textual_available
-from .runtime import AntigravityCoordinatorHost, capture_clipboard_image_async
+from .runtime import AntigravityCoordinatorHost, capture_clipboard_image_async, checked_coordinator_policy
 
 KEEPALIVE_ARGUMENT_HINT = "[on|off|status|30m|1h|2h|now]"
 
@@ -1263,6 +1263,8 @@ def launch_tui(
     continue_last: bool = False,
 ) -> int:
     """Launch the Antigravity coordinator TUI (`@earendil-works/pi-tui` preferred, else Textual, else plain CLI)."""
+    # the host's own policy check, made before any frontend opens: a refusal is a few lines on this terminal
+    checked_coordinator_policy(desk)
     pref = os.environ.get("HANSA_ANTIGRAVITY_UI", "").strip().lower()
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
     forced_pi = pref in ("pi", "pi-tui")

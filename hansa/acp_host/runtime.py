@@ -48,8 +48,9 @@ from ..coord_antigravity import (
     BUSY_SUBMIT_MODES,
     assert_not_cross_account_root,
     coordinator_antigravity_env,
-    load_policy,
+    load_policy_checked,
     map_effort,
+    one_off_refusal,
     policy_path,
     prepare_antigravity_desk,
     resolve_antigravity_bin,
@@ -438,6 +439,25 @@ def _reject_json_constant(name: str) -> Any:
     raise ValueError(f"non-standard JSON constant {name}")  # NaN / Infinity: not a settings file hansa wrote
 
 
+def checked_coordinator_policy(desk: Desk) -> dict[str, Any]:
+    """The desk's coordinator policy (antigravity-coordinator.json merged over the defaults); a missing file is
+    the defaults. A file that is not valid JSON, not a JSON object, or holds a value the host or the command
+    reviewer would misread raises SystemExit, whose message names the file, each problem on its own line and the
+    fix: the coordinator starts with nothing guessed rather than with a reviewer that fails or a safety setting
+    that is silently off."""
+    policy, problems = load_policy_checked(desk)
+    if not problems:
+        return policy
+    lines = [
+        "hansa: the Antigravity coordinator did not start: its policy file has "
+        + ("a problem." if len(problems) == 1 else f"{len(problems)} problems."),
+        f"  file: {policy_path(desk)}",
+        *(f"  - {problem}" for problem in problems),
+        "  Fix the file as listed, or remove the file to use the defaults; then start again.",
+    ]
+    raise SystemExit("\n".join(lines))
+
+
 def desk_coordinator_spec(s: dict[str, Any]) -> tuple[str, str, str] | None:
     """(provider, model, thought_level) the desk's settings choose for the coordinator, normalized as the host's own
     start normalizes them (coordinator.* falling back to the provider's; 'max' -> 'xhigh'; a legacy '<model>-high'
@@ -524,7 +544,8 @@ class AntigravityCoordinatorHost:
         raw_effort = effort_override or co.get("effort") or self.provider.get("effort") or ""
         self.model, self.thought_level = split_antigravity_model_spec(raw_model, raw_effort)
         self._last_policy_bytes = self._policy_file_bytes()
-        self.policy = load_policy(desk)
+        # Every way of starting the host builds one: a policy file it would misread stops it here, before anything runs
+        self.policy = checked_coordinator_policy(desk)
         if not isinstance(self.policy.get("ui"), dict):
             self.policy["ui"] = {}
         mode = self.policy["ui"].get("busy_submit_mode", "steer")
@@ -1616,7 +1637,8 @@ class AntigravityCoordinatorHost:
 
         aa_cfg = self.policy.get("auto_approve") if isinstance(self.policy.get("auto_approve"), dict) else {}
         aa_timeout_sec = max(1.0, float(aa_cfg.get("timeout_ms") or DEFAULT_TIMEOUT_MS) / 1000.0)
-        self.env = coordinator_antigravity_env(self.desk, self.provider)
+        # built from the policy checked at the start, never from a second reading of the file
+        self.env = coordinator_antigravity_env(self.desk, self.provider, policy=self.policy)
         self.env["HANSA_HOOK_RPC_SOCKET"] = str(self.hook_rpc_socket)
         # the helper RPC token is never in the agents' environment, even one inherited from the caller's
         self.env.pop(HELPER_TOKEN_ENV, None)
@@ -1679,20 +1701,7 @@ class AntigravityCoordinatorHost:
                     "Inspect with /approval, then run /autoreview unlock if review should resume.")}))
 
             # 3. Start Pseudo-Subagent Helper Broker + background warm pool
-            self.helper_broker = HelperBroker(
-                desk=self.desk,
-                command_factory=lambda _role: self._build_acp_command(process_per_session=True),
-                base_env=self.env,
-                hook_rpc_socket=str(self.hook_rpc_socket),
-                authorized_repos=self.repos,
-                policy=self.policy,
-                coordinator_model=self.model,
-                on_event=self._handle_driver_event,
-                on_permission=self._handle_permission,
-                on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
-                warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
-                provider_name=self.provider_name,
-            )
+            self.helper_broker = self._create_helper_broker()
             self.helper_broker.schedule_warm_up()
 
             # 4. Start Context Lifecycle Manager & Prompt-Cache Keepalive Manager
@@ -1766,7 +1775,32 @@ class AntigravityCoordinatorHost:
             on_permission=self._handle_permission,
             transcript_home=home_dir,
             pause_watchdog_fn=self._should_pause_coordinator_watchdog,
+            arm_transcript=self._arm_transcript,
         )
+
+    def _create_helper_broker(self) -> HelperBroker:
+        return HelperBroker(
+            desk=self.desk,
+            command_factory=lambda _role: self._build_acp_command(process_per_session=True),
+            base_env=self.env,
+            hook_rpc_socket=str(self.hook_rpc_socket),
+            authorized_repos=self.repos,
+            policy=self.policy,
+            coordinator_model=self.model,
+            on_event=self._handle_driver_event,
+            on_permission=self._handle_permission,
+            on_active_count=lambda n: self.lifecycle.set_active_helpers(n) if self.lifecycle else None,
+            warm_pool=bool((self.policy.get("helpers") or {}).get("warm_pool", True)),
+            provider_name=self.provider_name,
+            # each helper session's transcript gets read hashing as it is created, as the coordinator's does
+            arm_transcript=self._arm_transcript,
+        )
+
+    def _arm_transcript(self, transcript: Any, cwd: Path) -> None:
+        """Set up read hashing on a session transcript as soon as a driver creates it (the approval service's
+        `arm_transcript`), so even the first read of a session is hashed when it starts."""
+        if self.auto_approve is not None:
+            self.auto_approve.arm_transcript(transcript, cwd)
 
     async def _respawn_coordinator_driver(self) -> None:
         dropped = self._reset_steering("coordinator respawned")
@@ -3091,8 +3125,9 @@ class AntigravityCoordinatorHost:
 
     def _refreshed_env(self) -> dict[str, str]:
         """The coordinator environment rebuilt from the desk and provider (the account may have changed), keeping
-        this launch's own hook socket, hook timeout and coordinator pid. Never carries the helper RPC token."""
-        env = coordinator_antigravity_env(self.desk, self.provider)
+        this launch's own hook socket, hook timeout and coordinator pid. Never carries the helper RPC token.
+        Uses the policy checked at the host's start: an edit to the file since then does not change it."""
+        env = coordinator_antigravity_env(self.desk, self.provider, policy=self.policy)
         env.pop(HELPER_TOKEN_ENV, None)
         for key in ("HANSA_HOOK_RPC_SOCKET", "HANSA_HOOK_RPC_TIMEOUT"):
             if self.env.get(key):
@@ -3463,7 +3498,14 @@ async def run_one_off(
     resume_session_id: str = "",
     continue_last: bool = False,
 ) -> int:
-    """Execute a single headless coordinator prompt (`hansa coordinator -p ...`) over Antigravity ACP."""
+    """Execute a single headless coordinator prompt (`hansa coordinator -p ...`) over Antigravity ACP.
+
+    Started from a shell inside a coordinator's session (coord_antigravity.one_off_refusal) it starts nothing: it
+    says why in one line on stderr and returns 1, as the prompt would count as the principal's."""
+    refused = one_off_refusal()
+    if refused:
+        print(refused, file=sys.stderr, flush=True)
+        return 1
     host = AntigravityCoordinatorHost(
         desk,
         provider_name=provider_name,
