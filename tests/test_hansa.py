@@ -15811,11 +15811,15 @@ class WorkflowTest(unittest.TestCase):
         self.assertGreaterEqual(tuple(map(int, python.groups())), (3, 12))
         self.assertIn("python3 -m pip install -r requirements-antigravity.txt", job)
         self.assertIn('run: python3 -c "import acp"', job)
+        self.assertRegex(job, r"(?m)^        working-directory: hansa/acp_host/pi_tui\n"
+                              r"        run: npm ci --ignore-scripts$")
         for variable in ("HANSA_TESTS_NEED_PORTS", "HANSA_TESTS_NEED_UNIX_SOCKETS", "HANSA_TESTS_NEED_PROCESSES"):
             self.assertIn(f'{variable}: "1"', job)
+        self.assertRegex(job, r'(?m)^      HANSA_TESTS_NEED_PI_TUI: "1"$')
+        self.assertNotRegex(job, r"(?m)^ +(?:- +)?(?:if|continue-on-error):")
         self.assertNotIn("requirements-antigravity.txt", jobs["test"])
         steps = re.findall(r"run: python3 -m unittest (.+)", job)
-        self.assertEqual(steps, [" ".join(self.ACP_SUITES)])
+        self.assertEqual(steps, [" ".join((*self.ACP_SUITES, "tests.test_antigravity_page"))])
 
     def test_ci_runs_the_suites_a_run_of_the_runner_with_no_names_runs(self):
         from tests import run_parallel
