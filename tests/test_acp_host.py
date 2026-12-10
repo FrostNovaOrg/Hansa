@@ -1808,7 +1808,7 @@ for line in sys.stdin:
                     "toolCall": {"id": f"u{n}", "name": tool, "args": args}}})
                 self.assertEqual(reply["decision"], "deny", (tool, args))
             # `/autoreview unlock` written in the coordinator's answer is text, never a command
-            self.assertIn("/autoreview unlock", (await host.send_prompt("What now?"))["text"])
+            self.assertIn("/autoreview unlock", (await host.send_prompt("What now?", origin="principal"))["text"])
             self.assertTrue(host.auto_approve.is_locked_down())
             self.assertEqual(lock_file.read_text(encoding="utf-8"), saved)
 
