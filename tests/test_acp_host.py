@@ -1434,7 +1434,7 @@ for line in sys.stdin:
                 resp = await client.request_permission(full if options is full else options, "s1",
                                                        {"toolCallId": "t1", "title": "run_command"})
                 self.assertEqual(outcome(resp), want, (verdict, want))
-                self.assertFalse(drv._waiting_permission)
+                self.assertEqual(drv._waiting_permissions, 0)
 
             # Missing handler and raising handler resolve cleanly to reject
             drv_none = session_driver.ACPProcessDriver(command=["/bin/true"], cwd=self.tmp)

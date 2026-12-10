@@ -681,7 +681,8 @@ async def _handle_slash_command(
 
 
 # slash commands the plain CLI runs at once, even during a turn or ahead of queued input
-IMMEDIATE_COMMANDS = ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve", "/autoreview")
+# /reconnect too: it ends a running (possibly hung) turn itself instead of waiting behind it
+IMMEDIATE_COMMANDS = ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve", "/autoreview", "/reconnect")
 
 
 def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | None], None],
