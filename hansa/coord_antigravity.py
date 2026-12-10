@@ -6,8 +6,10 @@ Prepares a Hansa desk for running the coordinator over Antigravity ACP:
   never silently truncates rules past its 24,000-byte per-file cap.
 - Generates .agents/rules/hansa-project.md using Antigravity's @[label](path) import syntax.
 - Initializes <desk>/.agents/memory/ for vendored project-memory (in_repo isolated mode).
-- Merges hansa's own named groups into <desk>/.agents/hooks.json (the principal's groups stay; a file it cannot
-  read stops the start): PreToolUse / PreInvocation (mid-turn steering) -> ACP Host Hook RPC shim and
+- Writes hansa's own named groups into <desk>/.agents/hooks.json. The start is refused while that file holds any
+  other group, is a symbolic link or cannot be read, and while a .agents/hooks.json in a folder above the desk holds
+  any group or cannot be read (agy runs those too): PreToolUse / PreInvocation (mid-turn steering) -> ACP Host Hook
+  RPC shim (PreToolUse through a sh wrapper that denies when the Python part fails) and
   SessionStart / PostToolUse / Stop -> vendored project memory, each through `bin/hansa agy-hook`; the groups are
   taken out again as the last running host exits (release_antigravity_desk).
 - Loads and validates principal-owned <desk>/.hansa/antigravity-coordinator.json policy.
@@ -620,6 +622,15 @@ class HooksFileError(StartRefused):
     """<desk>/.agents/hooks.json is there but not in the form hansa merges its groups into: the start stops."""
 
 
+class HookGroupsError(HooksFileError):
+    """A hook group agy would run beside hansa's: another group in <desk>/.agents/hooks.json, or any group (or a file
+    that cannot be read) in a .agents/hooks.json of a folder above the desk. The start stops; no file is changed."""
+
+
+class HooksLinkError(HooksFileError):
+    """<desk>/.agents/hooks.json is a symbolic link: the start stops, and neither the link nor its target changes."""
+
+
 class HookCheckError(StartRefused):
     """The policy hook hansa writes did not deny a sample tool call when run with no socket: the start stops."""
 
@@ -677,6 +688,34 @@ def hook_launcher() -> str:
     return str(Path(__file__).resolve().parent.parent / "bin" / "hansa")
 
 
+# What the PreToolUse wrapper prints in the Python part's place when that part exits non-zero, prints nothing or
+# prints anything but a decision (no Python, an import error, a crash before the shim could answer): agy lets a tool
+# call through on all of those, and only an explicit deny stops it.
+POLICY_HOOK_FALLBACK = {
+    "decision": "deny",
+    "reason": "The Hansa policy hook failed before it could answer (its Python part did not start, failed or "
+              "printed no decision). The tool call was denied (fail-closed); tell the principal.",
+}
+# The PreToolUse hook's POSIX sh wrapper: $1 bin/hansa, $2 the hook's timeout (passed on, so the shim's deadline
+# stays below it), $3 the deny above. The Python part's output is passed on only when it starts as the shim's
+# decision does; otherwise the wrapper prints the deny. Either way it exits 0. No single quote in it.
+POLICY_HOOK_WRAPPER = ('out=$("$1" agy-hook policy pre-tool-use "$2") || out=""; '
+                       'case $out in "{\\"decision\\": \\""*) printf "%s\\n" "$out" ;; '
+                       '*) printf "%s\\n" "$3" ;; esac')
+POLICY_HOOK_NAME = "hansa-policy-hook"  # the wrapper's $0
+
+
+def policy_hook_inner(launcher: str | None = None, hook_timeout_sec: int = 65) -> str:
+    """The Python part of the policy hook, as the wrapper runs it."""
+    return shlex.join([launcher or hook_launcher(), "agy-hook", "policy", "pre-tool-use",
+                       str(_policy_hook_timeout(hook_timeout_sec))])
+
+
+def _policy_hook_timeout(hook_timeout_sec: int) -> int:
+    """The PreToolUse hook's timeout as hooks.json gives it (never under 15 seconds)."""
+    return max(15, int(hook_timeout_sec))
+
+
 def render_hooks_json(
     *,
     desk_root: Path,
@@ -685,13 +724,19 @@ def render_hooks_json(
     hook_timeout_sec: int = 65,
 ) -> dict[str, Any]:
     """hansa's own hook groups for <desk>/.agents/hooks.json (HOOK_GROUPS): PreToolUse / PreInvocation to the policy
-    hook and SessionStart / PostToolUse / Stop to project memory, each through `bin/hansa agy-hook` (a command for
-    agy's hooks, not a guard: a shell that can run the hook scripts can run it too).
+    hook and SessionStart / PostToolUse / Stop to project memory, each through `bin/hansa agy-hook`. PreToolUse runs
+    it inside a /bin/sh wrapper (POLICY_HOOK_WRAPPER) that prints a deny when the Python part fails; the others fail
+    open. The policy refuses `hansa agy-hook` in an agent's commands in the forms it can read; run by agy as a hook it
+    gives nothing beyond what running the hook scripts gives.
     No socket path is written: each agy finds its host's socket in its own environment (HANSA_HOOK_RPC_SOCKET)."""
     run = launcher or hook_launcher()
+    pre_timeout = _policy_hook_timeout(hook_timeout_sec)
 
     def cmd(kind: str, event: str) -> str:
         return shlex.join([run, "agy-hook", kind, event])
+
+    pre_tool_use = shlex.join(["/bin/sh", "-c", POLICY_HOOK_WRAPPER, POLICY_HOOK_NAME, run, str(pre_timeout),
+                               json.dumps(POLICY_HOOK_FALLBACK, ensure_ascii=False)])
 
     hooks: dict[str, Any] = {}
     # PreInvocation: mid-turn principal steering before every model call (fail-open, short deadline). Antigravity's
@@ -703,8 +748,8 @@ def render_hooks_json(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": cmd("policy", "pre-tool-use"),
-                        "timeout": max(15, int(hook_timeout_sec)),
+                        "command": pre_tool_use,
+                        "timeout": pre_timeout,
                     }
                 ],
             }
@@ -786,10 +831,79 @@ def _hooks_problem(path: Path) -> tuple[dict[str, Any], str]:
     return data, ""
 
 
+def _names(names: list[str]) -> str:
+    return ", ".join(json.dumps(n, ensure_ascii=False) for n in names)
+
+
+def _parent_hooks_files(root: Path) -> list[Path]:
+    """.agents/hooks.json in every folder above the desk, up to /: the folders of the desk's path as written and of
+    its real path (agy runs in the folder's real path), each folder once, named as first met."""
+    out: list[Path] = []
+    seen: set[str] = set()
+    for base in (Path(os.path.abspath(root)), Path(os.path.realpath(root))):
+        for parent in base.parents:
+            real = os.path.realpath(parent)
+            if real not in seen:
+                seen.add(real)
+                out.append(parent / ".agents" / "hooks.json")
+    return out
+
+
+def _parent_hooks_problem(path: Path) -> str:
+    """Why the .agents/hooks.json of a folder above the desk stops a start ('' when it is not there, or holds no
+    group): agy merges every group of such a file into the desk's and runs them first."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    except OSError as exc:
+        return f"it cannot be checked ({type(exc).__name__}), so hansa cannot tell which groups agy would run from it"
+    try:
+        text = path.read_text(encoding="utf-8")  # through a link, as agy reads it
+    except IsADirectoryError:
+        return "it is a folder, so hansa cannot tell what agy makes of it"
+    except UnicodeDecodeError:
+        return "it is not UTF-8 text, so hansa cannot tell which groups agy would run from it"
+    except OSError as exc:
+        why = "permission denied" if isinstance(exc, PermissionError) else type(exc).__name__
+        return f"it cannot be read ({why}), so hansa cannot tell which groups agy would run from it"
+    if not text.strip():
+        return ""
+    try:
+        data = json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_pairs_kept)
+    except ValueError:
+        return "it is not valid JSON, so hansa cannot tell which groups agy would run from it"
+    if not isinstance(data, dict):
+        return "it is not a JSON object, so hansa cannot tell which groups agy would run from it"
+    if data:
+        return f"it holds the group{'s' if len(data) > 1 else ''} {_names(list(data))}"
+    return ""
+
+
+def _link_refusal(path: Path) -> HooksLinkError:
+    try:
+        target = os.readlink(path)
+    except OSError as exc:
+        target = f"(its target cannot be read: {type(exc).__name__})"
+    return HooksLinkError("\n".join([
+        f"hansa: the Antigravity coordinator did not start: {path} is a symbolic link, and hansa writes its hooks "
+        "and sets the file's mode only in a file of the desk's own .agents/ folder, never through a link.",
+        f"  link: {path} -> {target}",
+        f"  leads to: {os.path.realpath(path)}",
+        "  Replace the link with a plain file (or move it out of .agents/); then start again. "
+        "hansa changed neither the link nor the file it leads to.",
+    ]))
+
+
 def read_hooks_file(desk: Desk) -> dict[str, Any]:
-    """The groups in <desk>/.agents/hooks.json ({} when there is none). A file hansa cannot merge its own groups into
-    raises HooksFileError, whose message names the file, why, and what to do; the file is left as it is."""
+    """The groups in <desk>/.agents/hooks.json ({} when there is none): only hansa's own (HOOK_GROUPS). The start
+    stops, with every file left as it is, when that file is a symbolic link (HooksLinkError), cannot be merged into
+    (HooksFileError), or holds a group that is not hansa's, and when a .agents/hooks.json in a folder above the
+    desk holds any group or cannot be read (HookGroupsError): agy runs all those groups beside hansa's, and one of
+    them could change the command that runs after hansa approved another, or the output the model sees."""
     path = desk.root / ".agents" / "hooks.json"
+    if path.is_symlink():
+        raise _link_refusal(path)
     data, problem = _hooks_problem(path)
     if problem:
         raise HooksFileError("\n".join([
@@ -799,6 +913,24 @@ def read_hooks_file(desk: Desk) -> dict[str, Any]:
             "group; each group must be a JSON object of hook event lists.",
             "  Fix the file, or move it out of .agents/ and add its groups back later; then start again. "
             "hansa wrote none of its files under .agents/.",
+        ]))
+    found: list[str] = []
+    others = [name for name in data if name not in HOOK_GROUPS]
+    if others:
+        found.append(f"  {path}: the group{'s' if len(others) > 1 else ''} {_names(others)} "
+                     f"{'are' if len(others) > 1 else 'is'} not hansa's")
+    for above in _parent_hooks_files(desk.root):
+        said = _parent_hooks_problem(above)
+        if said:
+            found.append(f"  {above}: {said}")
+    if found:
+        raise HookGroupsError("\n".join([
+            "hansa: the Antigravity coordinator did not start: agy runs every hook group in the desk's "
+            ".agents/hooks.json and in each folder above it, and a group that is not hansa's could change the "
+            "command that runs after hansa approved another, or the output the model sees.",
+            *found,
+            f"  hansa starts only when its own groups ({', '.join(HOOK_GROUPS)}) are the only ones: move the other "
+            "groups, or these files, out of .agents/; then start again. hansa changed none of these files.",
         ]))
     return data
 
@@ -818,21 +950,43 @@ _HOOK_CHECK_UNKEYED = ("HANSA_HOOK_RPC_TIMEOUT", "HANSA_COORDINATOR_PID")
 _hook_checks_passed: dict[tuple[Any, ...], float] = {}
 
 
-def policy_hook_command(launcher: str | None = None) -> str:
-    """The policy hook's command as hooks.json holds it (PreToolUse of hansa-auto-approve)."""
-    return render_hooks_json(desk_root=Path("."), launcher=launcher, enable_memory=False)[
-        "hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
+def policy_hook_command(launcher: str | None = None, hook_timeout_sec: int = 65) -> str:
+    """The policy hook's command as hooks.json holds it (PreToolUse of hansa-auto-approve: the sh wrapper)."""
+    return render_hooks_json(desk_root=Path("."), launcher=launcher, enable_memory=False,
+                             hook_timeout_sec=hook_timeout_sec)["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0][
+        "command"]
 
 
-def check_policy_hook(command: str, *, cwd: Path, env: dict[str, str] | None = None) -> None:
-    """Run the policy hook's command (as hooks.json holds it) once, as agy would through /bin/sh, with no socket and a
-    sample tool call; it must print a deny. A hook that exits silently, fails, hangs or allows (no usable Python, an
-    import error, a launcher that lost its exec bit) raises HookCheckError, whose message names the command and what
-    it did: a start with such a hook would leave every tool call to what agy does with a broken hook."""
+def _run_hook_once(command: str, run_env: dict[str, str], cwd: Path) -> tuple[Any, str]:
+    """Run a hook command through /bin/sh with the sample tool call: (its answer, or None, and what it did)."""
     import subprocess
 
+    try:
+        r = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(HOOK_CHECK_REQUEST), capture_output=True,
+                           text=True, errors="replace", env=run_env, cwd=str(cwd), timeout=HOOK_CHECK_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        return None, f"it gave no answer within {HOOK_CHECK_TIMEOUT_SEC:g} seconds"
+    except OSError as exc:
+        return None, f"it could not be run ({type(exc).__name__}: {exc})"
+    try:
+        answer = json.loads(r.stdout)
+    except ValueError:
+        answer = None
+    out = " ".join(r.stdout.split())[:200] or "nothing"
+    err = " ".join(r.stderr.split())[-300:]
+    return answer, f"it exited with status {r.returncode} and printed {out}" + (f" (stderr: {err})" if err else "")
+
+
+def check_policy_hook(launcher: str | None = None, hook_timeout_sec: int = 65, *, cwd: Path,
+                      env: dict[str, str] | None = None) -> None:
+    """Run the policy hook's command (as hooks.json holds it: policy_hook_command) once, as agy would through
+    /bin/sh, with no socket and a sample tool call; it must print the shim's own deny. A hook whose Python part exits
+    silently, fails, hangs or allows (no usable Python, an import error, a launcher that lost its exec bit) raises
+    HookCheckError, whose message names the command and what its Python part did: the wrapper would deny every tool
+    call in its place, and a coordinator that can run nothing is no start."""
     import time
 
+    command = policy_hook_command(launcher, hook_timeout_sec)
     run_env = without_session(dict(os.environ if env is None else env))
     for name in HOOK_CHECK_DROPPED:
         run_env.pop(name, None)
@@ -840,25 +994,15 @@ def check_policy_hook(command: str, *, cwd: Path, env: dict[str, str] | None = N
     passed = _hook_checks_passed.get(key)
     if passed is not None and time.monotonic() - passed < HOOK_CHECK_REUSE_SEC:
         return
-    what = ""
-    try:
-        r = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(HOOK_CHECK_REQUEST), capture_output=True,
-                           text=True, errors="replace", env=run_env, cwd=str(cwd), timeout=HOOK_CHECK_TIMEOUT_SEC)
-    except subprocess.TimeoutExpired:
-        what = f"it gave no answer within {HOOK_CHECK_TIMEOUT_SEC:g} seconds"
-    except OSError as exc:
-        what = f"it could not be run ({type(exc).__name__}: {exc})"
-    else:
-        try:
-            answer = json.loads(r.stdout)
-        except ValueError:
-            answer = None
-        if isinstance(answer, dict) and answer.get("decision") == "deny":
-            _hook_checks_passed[key] = time.monotonic()
-            return
-        out = " ".join(r.stdout.split())[:200] or "nothing"
-        err = " ".join(r.stderr.split())[-300:]
-        what = f"it exited with status {r.returncode} and printed {out}" + (f" (stderr: {err})" if err else "")
+    answer, what = _run_hook_once(command, run_env, cwd)
+    if isinstance(answer, dict) and answer.get("decision") == "deny" and answer != POLICY_HOOK_FALLBACK:
+        _hook_checks_passed[key] = time.monotonic()
+        return
+    if answer == POLICY_HOOK_FALLBACK:  # the wrapper answered: say what its Python part did
+        inner = policy_hook_inner(launcher, hook_timeout_sec)
+        _, did = _run_hook_once(inner, run_env, cwd)
+        what = (f"its Python part ({inner}) did not answer, so its wrapper denied in its place: "
+                f"{did.replace('it ', '', 1)}")
     raise HookCheckError("\n".join([
         "hansa: the Antigravity coordinator did not start: its policy hook did not deny a sample tool call when "
         "run with no socket, so it could not be trusted to stop a tool call either.",
@@ -934,6 +1078,8 @@ def release_antigravity_desk(desk: Desk, user: str) -> bool:
         if users:
             return False
         path = desk.root / ".agents" / "hooks.json"
+        if path.is_symlink():  # made a link while the host ran: neither the link nor what it leads to is changed
+            return False
         data, problem = _hooks_problem(path)
         if problem or not any(name in data for name in HOOK_GROUPS):
             return False
@@ -947,14 +1093,21 @@ def release_antigravity_desk(desk: Desk, user: str) -> bool:
 
 def _without_group_other_write(path: Path) -> int | None:
     """Take group and other write permission off a file hansa wrote, keeping the rest of its mode. Its mode before,
-    when that changed it; else None."""
+    when that changed it; else None. A symbolic link is never followed: neither it nor what it leads to changes."""
     try:
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if mode & 0o022:
-            os.chmod(path, mode & ~0o022)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None  # a link (ELOOP), gone, or unreadable
+    try:
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISREG(st.st_mode) and mode & 0o022:
+            os.fchmod(fd, mode & ~0o022)
             return mode
     except OSError:
         pass
+    finally:
+        os.close(fd)
     return None
 
 
@@ -993,8 +1146,9 @@ def prepare_antigravity_desk(
     """Prepare <desk>/.agents/{rules,memory,hooks.json} for an Antigravity ACP coordinator run.
 
     Writes only hansa's own files and groups: its rule files (the card's parts, with parts beyond the current count
-    removed, and hansa-project.md) and its hook groups (HOOK_GROUPS) merged into hooks.json beside the principal's.
-    A hooks.json hansa cannot merge into stops the start (HooksFileError) before anything is written, and so does a
+    removed, and hansa-project.md) and its hook groups (HOOK_GROUPS) into hooks.json. A hooks.json hansa cannot merge
+    into, one that is a link or holds another group, or a folder above the desk whose .agents/hooks.json holds any
+    group (read_hooks_file) stops the start before anything is written, and so does a
     policy hook that does not deny a sample call with no socket (HookCheckError, check_policy_hook, run in hook_env:
     the agents' environment). The host is recorded as a user of the groups ("hooks_user");
     release_antigravity_desk takes them out again as it exits."""
@@ -1006,7 +1160,7 @@ def prepare_antigravity_desk(
         enable_memory=enable_memory,
         hook_timeout_sec=hook_timeout_sec,
     )
-    check_policy_hook(policy_hook_command(launcher), cwd=desk.root, env=hook_env)
+    check_policy_hook(launcher, hook_timeout_sec, cwd=desk.root, env=hook_env)
 
     agents_dir = desk.root / ".agents"
     rules_dir = agents_dir / "rules"
@@ -1051,10 +1205,6 @@ def prepare_antigravity_desk(
         if loose is not None and loose & 0o022:
             notices.append(f"hansa: {hooks_path} could be written by its group or others (mode {loose:04o}); hansa "
                            f"took that write permission off (now {loose & ~0o022:04o}), as hansa's hooks are in it.")
-        others = [name for name in existing if name not in HOOK_GROUPS]
-        if others:
-            notices.append(f"hansa: {hooks_path} keeps hook groups that are not hansa's, and they run beside "
-                           f"hansa's hooks: {', '.join(json.dumps(n, ensure_ascii=False) for n in others)}.")
         _save_hook_users(desk, [*_live_hook_users(desk),
                                 {"id": user, "pid": os.getpid(), "start": proc_start(os.getpid())}])
 
@@ -1065,7 +1215,7 @@ def prepare_antigravity_desk(
         "rules_files": sorted(written_names | {PROJECT_RULE_FILE}),
         "hooks_path": str(hooks_path),
         "hooks_user": user,
-        # lines for the terminal at the start: a mode hansa changed, the groups kept that are not hansa's
+        # lines for the terminal at the start: a mode hansa changed
         "notices": notices,
         "memory_dir": str(agents_dir / "memory") if enable_memory else "",
         "card_append_prompt": antigravity_runtime_delta_prompt(desk),

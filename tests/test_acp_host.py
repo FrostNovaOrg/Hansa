@@ -588,7 +588,155 @@ class ACPHostCoreTest(DeskCase):
         self.assertGreater(hook_shim.RPC_TIMEOUT_SEC, 45.0)
         self.assertTrue(all(t > 45.0 for t in FakeSock.timeouts))
         self.assertEqual(hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": "3"}), hook_shim.RPC_TIMEOUT_SEC)
-        self.assertEqual(hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": "70"}), 70.0)
+        self.assertEqual(hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": "70"}, 80), 70.0)
+        # with no hook timeout given, a longer override still ends before agy's default 65 s
+        self.assertEqual(hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": "70"}), 60.0)
+
+    def test_the_policy_hook_denies_and_exits_0_whatever_fails_inside_it(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}
+        env = {"HANSA_HOOK_RPC_SOCKET": "/fake/hansa.sock"}
+        # an exception anywhere inside handle_pre_tool_use, also outside the RPC call itself
+        for name in ("_call_rpc", "_meta", "_rpc_timeout"):
+            with self.subTest(raises=name), mock.patch.object(hook_shim, name, side_effect=RuntimeError("boom")):
+                res = hook_shim.handle_pre_tool_use(payload, env=env)
+                self.assertEqual(res["decision"], "deny")
+                self.assertIn("RuntimeError", res["reason"])
+
+        def run(argv, **patches) -> tuple:
+            out = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                for name, value in patches.items():
+                    stack.enter_context(mock.patch.object(hook_shim, name, value))
+                stack.enter_context(mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))))
+                stack.enter_context(contextlib.redirect_stdout(out))
+                code = hook_shim.launch(argv)
+            return code, out.getvalue()
+
+        failures = {"raises": mock.Mock(side_effect=RuntimeError("boom")),
+                    "interrupted": mock.Mock(side_effect=KeyboardInterrupt()),
+                    "answers nothing": mock.Mock(return_value=None),
+                    "answers an unknown decision": mock.Mock(return_value={"decision": "allow"})}
+        for label, handler in failures.items():
+            with self.subTest(handle_pre_tool_use=label):
+                code, out = run(["policy", "pre-tool-use", "65"], handle_pre_tool_use=handler)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out)["decision"], "deny")
+        with self.subTest(main="raises"):
+            code, out = run(["policy", "pre-tool-use"], main=mock.Mock(side_effect=MemoryError()))
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["decision"], "deny")
+            self.assertIn("MemoryError", json.loads(out)["reason"])
+        with self.subTest(stdin="unreadable"), mock.patch.object(sys, "stdin", None):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(hook_shim.main(["pre-tool-use"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["decision"], "deny")
+        # the other hooks still fail open: an exception in pre-invocation answers {}, the memory hooks raise as before
+        with self.subTest(event="pre-invocation"):
+            code, out = run(["policy", "pre-invocation"], _roundtrip=mock.Mock(side_effect=RuntimeError("boom")))
+            self.assertEqual((code, json.loads(out)), (0, {}))
+        with self.subTest(event="memory"), mock.patch("hansa.project_memory.agy_hook.main",
+                                                      side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                hook_shim.launch(["memory", "stop"])
+
+    def test_the_policy_hook_denies_when_hansa_cannot_be_imported(self) -> None:
+        import subprocess
+
+        code = ("import runpy, sys; sys.modules['hansa.acp_host.hook_shim'] = None; "
+                "sys.argv[1:] = ['agy-hook', 'policy', 'pre-tool-use', '65']; "
+                "runpy.run_module('hansa', run_name='__main__', alter_sys=True)")
+        r = subprocess.run([sys.executable, "-c", code], input="{}", capture_output=True, text=True,
+                           cwd=REPO_ROOT, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["decision"], "deny")
+        # a memory hook that cannot import fails as before (agy goes on without it)
+        code = code.replace("'policy', 'pre-tool-use', '65'", "'memory', 'stop'")
+        r = subprocess.run([sys.executable, "-c", code], input="{}", capture_output=True, text=True,
+                           cwd=REPO_ROOT, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.stdout, "")
+
+    def test_a_host_that_answers_after_the_shims_deadline_is_a_deny_before_agys_timeout(self) -> None:
+        import time
+        from unittest import mock
+
+        class SlowSock:
+            """A host that takes its time: each read waits out the time the shim gave it, then times out."""
+            given: list = []
+
+            def __init__(self, *_a):
+                self._t = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def settimeout(self, t):
+                SlowSock.given.append(t)
+                self._t = t
+
+            def connect(self, _path):
+                return None
+
+            def sendall(self, _data):
+                return None
+
+            def shutdown(self, _how):
+                return None
+
+            def recv(self, _n):
+                time.sleep(self._t)
+                raise socket.timeout("timed out")
+
+        env = {"HANSA_HOOK_RPC_SOCKET": "/fake/hansa.sock", "HANSA_HOOK_RPC_TIMEOUT": "500"}
+        hook_timeout = 3  # agy's timeout for the hook; the shim must answer before it
+        started = time.monotonic()
+        with mock.patch.object(hook_shim.socket, "socket", SlowSock):
+            res = hook_shim.handle_pre_tool_use({}, env=env, hook_timeout=hook_timeout)
+        took = time.monotonic() - started
+        self.assertEqual(res["decision"], "deny")
+        self.assertLess(took, hook_timeout)
+        self.assertTrue(SlowSock.given and max(SlowSock.given) <= hook_shim._hook_deadline(hook_timeout))
+
+    def test_the_shims_deadline_stays_below_the_hook_timeout_hansa_writes(self) -> None:
+        import shlex
+
+        from hansa import coord_antigravity
+        from hansa.acp_host import runtime
+
+        overrides = [None, "", "3", "55", "64.9", "70", "119", "1e9", "inf", "-inf", "nan", "-5", "x"]
+        for hook_timeout_sec in (1, 14, 15, 16, 30, 65, 66, 120, 1000, 10_000_000):
+            pre = coord_antigravity.render_hooks_json(desk_root=Path("."), launcher="/x/bin/hansa",
+                                                      hook_timeout_sec=hook_timeout_sec)[
+                "hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]
+            passed = shlex.split(pre["command"])[5]  # the timeout the wrapper hands the Python part
+            for override in overrides:
+                env = {} if override is None else {"HANSA_HOOK_RPC_TIMEOUT": override}
+                with self.subTest(hook_timeout_sec=hook_timeout_sec, override=override):
+                    deadline = hook_shim._rpc_timeout(env, passed)
+                    self.assertGreater(deadline, 0)
+                    self.assertLessEqual(deadline, pre["timeout"] - min(hook_shim.HOOK_DEADLINE_MARGIN_SEC,
+                                                                         pre["timeout"] / 2))
+        # the host's own values: the review's deadline < the shim's (as the host sets it) < the hook's
+        for timeout_ms in (1, 45_000, 50_000, 100_000, 999_999, 10_000_000):
+            with self.subTest(timeout_ms=timeout_ms):
+                shim, hook = runtime.hook_timeouts({"auto_approve": {"timeout_ms": timeout_ms}})
+                pre = coord_antigravity.render_hooks_json(desk_root=Path("."), launcher="/x/bin/hansa",
+                                                          hook_timeout_sec=hook)[
+                    "hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]
+                deadline = hook_shim._rpc_timeout({"HANSA_HOOK_RPC_TIMEOUT": str(shim)},
+                                                  shlex.split(pre["command"])[5])
+                self.assertLess(max(1.0, timeout_ms / 1000), deadline)
+                self.assertEqual(deadline, shim)  # the host's value is not cut ...
+                self.assertLess(deadline, pre["timeout"])  # ... and still ends before agy's timeout
+        self.assertEqual(runtime.hook_timeouts({}), (55.0, 65))
 
     def test_hook_rpc_roundtrip(self) -> None:
         skip_unless_unix_sockets(self)
@@ -2179,6 +2327,68 @@ for line in sys.stdin:
                 mock.patch.object(RichLog, "write", recording_write):
             self.assertEqual(tui.run_textual_tui(self.desk), 0)
         self._assert_terminal_clean("\n".join(written), "textual")
+
+    def test_textual_shows_a_refused_start_once_and_exits_1(self) -> None:
+        """The Textual frontend: a StartRefused from the host's constructor or from its start is printed once on the
+        terminal after the app closes, with no traceback, and the launch exits 1."""
+        import contextlib
+        import io
+        from unittest import mock
+
+        try:
+            from textual.app import App
+        except ImportError:
+            self.skipTest("textual is not installed")
+        from hansa import coord_antigravity
+        from hansa.acp_host import tui
+
+        message = ("hansa: the Antigravity coordinator did not start: agy runs every hook group in the desk's "
+                   ".agents/hooks.json and in each folder above it\n  /d/.agents/hooks.json: the group \"x\" is not "
+                   "hansa's")
+        made: dict = {}
+
+        class FakeHost:
+            raise_in = ""
+
+            def __init__(self, desk, **kw):
+                if FakeHost.raise_in == "constructor":
+                    raise coord_antigravity.HookGroupsError(message)
+                self.closed = 0
+                made["host"] = self
+
+            async def start(self):
+                raise coord_antigravity.HookCheckError(message)
+
+            async def close(self):
+                self.closed += 1
+
+        async def scenario(app):
+            async with app.run_test() as pilot:
+                deadline = asyncio.get_running_loop().time() + 20
+                while not app.start_refusal:
+                    if asyncio.get_running_loop().time() > deadline:
+                        self.fail("timed out waiting for the refusal")
+                    await asyncio.sleep(0.01)
+                await pilot.pause()
+            return app.return_value
+
+        def fake_run(app, *args, **kwargs):
+            return asyncio.run(asyncio.wait_for(scenario(app), timeout=60))
+
+        for where in ("constructor", "start"):
+            with self.subTest(raised_in=where):
+                made.clear()
+                FakeHost.raise_in = where
+                err = io.StringIO()
+                with mock.patch.object(tui, "AntigravityCoordinatorHost", FakeHost), \
+                        mock.patch.object(App, "run", fake_run), contextlib.redirect_stderr(err):
+                    self.assertEqual(tui.run_textual_tui(self.desk), 1)
+                self.assertEqual(err.getvalue(), message + "\n")
+                self.assertNotIn("Traceback", err.getvalue())
+                if where == "start":
+                    self.assertEqual(made["host"].closed, 1)
+                else:
+                    self.assertNotIn("host", made)
 
     def test_approval_text_shows_every_argument_in_full_with_known_keys_replaced(self) -> None:
         """`/approval <id>` prints approval_detail_text, the text the pi-tui picker shows before a grant: every
@@ -6909,9 +7119,10 @@ class UIBridgeHardeningTest(DeskCase):
                 node_ignores_shutdown=False, connect_timeout=5.0, client_frames=(), frames_after_init=(),
                 host_cancel=None, host_list=None, quit_when=None, frame_hook=None, drain_hook=None,
                 host_prompt=None, is_tty=None, login_runner=None, ack_suspend=True,
-                clipboard_probe=None, clipboard_poll_interval=0):
+                clipboard_probe=None, clipboard_poll_interval=0, host_init=None):
         """Run _run_pi_tui_async with a fake Node process and host; the real UIBridgeServer serves the fake
-        frontend's connection through its own reader loop. Returns (result or exception, record)."""
+        frontend's connection through its own reader loop. Returns (result or exception, record). host_init: called
+        as the host is built (it may raise, as the real host's constructor does)."""
         from unittest import mock
 
         from hansa.acp_host import tui
@@ -6941,6 +7152,8 @@ class UIBridgeHardeningTest(DeskCase):
 
         class FakeHost:
             def __init__(self, desk, **kw):
+                if host_init is not None:
+                    host_init()
                 self.replayed_history = []
                 self.on_event = kw["on_event"]
                 rec["host"] = self
@@ -7250,9 +7463,10 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertIn("agy acp is not reachable", err.getvalue())
         self.assertFalse(any(f.get("type") == "init" for f in rec["frames"]))
 
-    def test_a05_a_refused_start_is_one_message_with_no_traceback_and_exit_status_1(self) -> None:
-        """A refusal the host's start raises (the hook check, a hooks.json or policy file it cannot read): the
-        frontend gets the message once and closes, the terminal gets it once after, with no traceback."""
+    def test_a_refused_start_is_one_message_with_no_traceback_and_exit_status_1(self) -> None:
+        """A refusal the host's start or its constructor raises (the hook check, a hooks.json or policy file it
+        cannot read or will not run beside): the frontend gets the message once and closes, the terminal gets it once
+        after, with no traceback."""
         import contextlib
         import io
         import logging
@@ -7261,9 +7475,15 @@ class UIBridgeHardeningTest(DeskCase):
 
         message = ("hansa: the Antigravity coordinator did not start: its policy hook did not deny a sample tool "
                    "call when run with no socket\n  command: /x/bin/hansa agy-hook policy pre-tool-use")
+        built = ("hansa: the Antigravity coordinator did not start: agy runs every hook group in the desk's "
+                 ".agents/hooks.json and in each folder above it\n  /d/.agents/hooks.json: the group \"x\" is not "
+                 "hansa's")
 
         async def refused(host):
             raise coord_antigravity.HookCheckError(message)
+
+        def refused_to_build():
+            raise coord_antigravity.HookGroupsError(built)
 
         class Kept(logging.Handler):
             def __init__(self) -> None:
@@ -7276,20 +7496,24 @@ class UIBridgeHardeningTest(DeskCase):
         kept = Kept()
         logging.getLogger("asyncio").addHandler(kept)
         self.addCleanup(logging.getLogger("asyncio").removeHandler, kept)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            result, rec = self._launch(host_start=refused)
-            import gc
-            gc.collect()  # a task whose exception nobody read would be reported now
-        self.assertEqual(result, 1)
-        logs = [f["text"] for f in rec["frames"] if f.get("type") == "system_log"]
-        self.assertEqual(logs, [message])
-        self.assertIn({"type": "shutdown"}, rec["frames"])
-        self.assertFalse(any(f.get("type") == "init" for f in rec["frames"]))
-        self.assertEqual(err.getvalue(), message + "\n")
-        self.assertNotIn("Traceback", err.getvalue())
-        self.assertEqual([r.getMessage() for r in kept.records], [])
-        self.assertEqual(rec["closed"], 1)
+        for where, said, launch, closed in (("start", message, {"host_start": refused}, 1),
+                                            ("constructor", built, {"host_init": refused_to_build}, 0)):
+            with self.subTest(raised_in=where):
+                kept.records.clear()
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    result, rec = self._launch(**launch)
+                    import gc
+                    gc.collect()  # a task whose exception nobody read would be reported now
+                self.assertEqual(result, 1)
+                logs = [f["text"] for f in rec["frames"] if f.get("type") == "system_log"]
+                self.assertEqual(logs, [said])
+                self.assertIn({"type": "shutdown"}, rec["frames"])
+                self.assertFalse(any(f.get("type") == "init" for f in rec["frames"]))
+                self.assertEqual(err.getvalue(), said + "\n")
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertEqual([r.getMessage() for r in kept.records], [])
+                self.assertEqual(rec["closed"], closed)  # a host that was never built has nothing to close
 
     def test_a05_node_exiting_before_it_connects_raises_a_start_error(self) -> None:
         result, rec = self._launch(node_exit_code=3)
@@ -10483,7 +10707,7 @@ class MidTurnSteeringTest(DeskCase):
             seen.append(("inv", payload))
             return sentinel
 
-        def fake_pre(payload, env=None):
+        def fake_pre(payload, env=None, hook_timeout=None):
             seen.append(("pre", payload))
             return {"decision": "deny", "reason": "r"}
 

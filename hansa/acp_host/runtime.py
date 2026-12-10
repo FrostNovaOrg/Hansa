@@ -55,7 +55,6 @@ from ..coord_antigravity import (
     one_off_refusal,
     policy_path,
     check_policy_hook,
-    policy_hook_command,
     prepare_antigravity_desk,
     read_hooks_file,
     release_antigravity_desk,
@@ -516,7 +515,19 @@ def check_start_hooks(desk: Desk, policy: dict[str, Any] | None = None, provider
     s = desk.settings()
     provider = provider_entry(s, provider_name or s["coordinator"]["provider"])
     env = coordinator_antigravity_env(desk, provider, policy=pol)
-    check_policy_hook(policy_hook_command(), cwd=desk.root, env=env)
+    check_policy_hook(None, hook_timeouts(pol)[1], cwd=desk.root, env=env)
+
+
+def hook_timeouts(policy: dict[str, Any]) -> tuple[float, int]:
+    """(the shim's RPC deadline the host gives its agents, HANSA_HOOK_RPC_TIMEOUT; the PreToolUse hook's timeout in
+    hooks.json). They nest strictly: the review service's total deadline (auto_approve.timeout_ms, 45 s by default) <
+    the shim's (at least 55 s) < the hook's (10 s more), so the service answers first and a slow review is a deny,
+    never a hook timeout, which agy would let through. The shim also keeps its deadline below the hook's timeout
+    itself (hook_shim._rpc_timeout), whatever HANSA_HOOK_RPC_TIMEOUT says."""
+    aa_cfg = policy.get("auto_approve") if isinstance(policy.get("auto_approve"), dict) else {}
+    aa_timeout_sec = max(1.0, float(aa_cfg.get("timeout_ms") or DEFAULT_TIMEOUT_MS) / 1000.0)
+    shim_timeout_sec = max(hook_shim.RPC_TIMEOUT_SEC, aa_timeout_sec + 10.0)
+    return shim_timeout_sec, int(shim_timeout_sec) + 10
 
 
 def desk_coordinator_spec(s: dict[str, Any]) -> tuple[str, str, str] | None:
@@ -1746,17 +1757,13 @@ class AntigravityCoordinatorHost:
         else:
             self.agy_bin = self._agy_command_override[0]
 
-        aa_cfg = self.policy.get("auto_approve") if isinstance(self.policy.get("auto_approve"), dict) else {}
-        aa_timeout_sec = max(1.0, float(aa_cfg.get("timeout_ms") or DEFAULT_TIMEOUT_MS) / 1000.0)
         # built from the policy checked at the start, never from a second reading of the file
         self.env = coordinator_antigravity_env(self.desk, self.provider, policy=self.policy)
         self.env["HANSA_HOOK_RPC_SOCKET"] = str(self.hook_rpc_socket)
         # the helper RPC token is never in the agents' environment, even one inherited from the caller's
         self.env.pop(HELPER_TOKEN_ENV, None)
-        # Timeouts nest strictly: service total deadline (timeout_ms, default 45s) < hook shim socket
-        # timeout (>= 55s) < Antigravity hook process timeout, so the service always answers first
-        # and a slow classifier resolves to a fail-closed `deny`, never a hook timeout.
-        shim_timeout_sec = max(hook_shim.RPC_TIMEOUT_SEC, aa_timeout_sec + 10.0)
+        # Timeouts nest strictly (hook_timeouts): service total deadline < hook shim deadline < agy's hook timeout
+        shim_timeout_sec, hook_timeout_sec = hook_timeouts(self.policy)
         self.env["HANSA_HOOK_RPC_TIMEOUT"] = str(shim_timeout_sec)
         if self._enable_notify_follower:
             # Expose Host PID so child `hansa` commands (add/verify/cancel/status) recognize this
@@ -1768,16 +1775,17 @@ class AntigravityCoordinatorHost:
 
         # No per-process socket path in the shared .agents/hooks.json: each agy acp subprocess receives its own
         # HANSA_HOOK_RPC_SOCKET via self.env, so concurrent `-p` invocations never clobber a running interactive
-        # coordinator's RPC socket. hansa's hook groups are merged beside the principal's and taken out on close().
+        # coordinator's RPC socket. hansa's hook groups are written (no other group may be in the file) and taken
+        # out on close().
         prep = prepare_antigravity_desk(
             self.desk,
             enable_memory=bool(self.policy.get("memory", {}).get("enabled", True)),
-            hook_timeout_sec=int(shim_timeout_sec) + 10,
+            hook_timeout_sec=hook_timeout_sec,
             hook_env=self.env,  # the policy hook is checked in the agents' environment (its socket left out)
         )
         self._hooks_user = str(prep.get("hooks_user") or "")
         self.card_append_prompt = str(prep.get("card_append_prompt") or "")
-        # for the terminal: a hooks.json mode hansa changed, the hook groups kept that are not hansa's
+        # for the terminal: a hooks.json mode hansa changed
         self.start_notices = [str(n) for n in prep.get("notices") or []]
 
         try:
