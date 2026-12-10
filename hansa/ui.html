@@ -681,6 +681,7 @@ const T = ZH ? {
   antigravityEffort:"模型名用 agy 的 id，例如 gemini-4-neon-high：以级别（-low、-medium、-high、-xhigh）结尾的名称自带思考强度，此时不再传入任务的思考强度。",
   antigravityHomeKept:"hansa 会自动让其他服务商上的工作智能体读不到这个目录，只有这家服务商的 agy 运行才会打开它。",
   coordinatorNoAntigravity:"不可选：协调员的会话是 Claude Code，不能用 Antigravity",
+  antigravityNextClaude:"下次启动时，协调员将使用 Claude Code。",
   autoReviewModes:{autonomous:"自主运行", tier0_only:"仅限第 0 层", lockdown:"已锁定", unknown:"等待状态"},
   autoReviewTiers:(a, d, cache, a2, d2) => `第 0 层 ${a} 放行 / ${d} 拒绝 · 第 1 层 ${cache} 命中 · 第 2 层 ${a2} 放行 / ${d2} 拒绝`,
   autoReviewLockdown:(since, role, denials) => `协调席及所有助手自 ${since} 起锁定` + (role ? `（由 ${role} 触发）` : "") + ` · 锁定后拒绝 ${denials} 次`,
@@ -948,6 +949,7 @@ const T = ZH ? {
   antigravityEffort:"Model names are agy's ids, such as gemini-4-neon-high: a name that ends in a level (-low, -medium, -high, -xhigh) carries its effort, and the task's effort is then not passed.",
   antigravityHomeKept:"hansa keeps this folder from workers on other providers by itself: only this provider's agy runs open it.",
   coordinatorNoAntigravity:"not offered: the coordinator's session is Claude Code, not Antigravity",
+  antigravityNextClaude:"The coordinator will use Claude Code at the next start.",
   autoReviewModes:{autonomous:"Autonomous", tier0_only:"Tier 0 only", lockdown:"Lockdown", unknown:"Awaiting status"},
   autoReviewTiers:(a, d, cache, a2, d2) => `Tier 0 ${a} allow / ${d} deny · Tier 1 ${cache} hits · Tier 2 ${a2} allow / ${d2} deny`,
   autoReviewLockdown:(since, role, denials) => `Coordinator and all helpers locked since ${since}` + (role ? ` (tripped by ${role})` : "") + ` · ${denials} lockdown denials`,
@@ -2552,7 +2554,7 @@ function pingAnswer(check) {
   const word = check.ok ? "OK" : "✗", detail = fieldText(check, "detail");
   return check.ok && /^\s*ok[.!]?\s*$/i.test(detail || "") ? word : `${word} ${detail}`;
 }
-let agStatusData = null, agStatusFlight = null;
+let agStatusData = null, agStatusFlight = null, agNextClaude = false;
 function buildAntigravityCard(ag) {
   const agLive = ag && ag.running && ag.status ? ag.status : null;
   if (!agLive) return null;
@@ -2606,14 +2608,37 @@ function buildAntigravityCard(ag) {
     return Object.hasOwn(T, label) ? T[label] : T.seat_helper;
   }).join(ZH ? "、" : ", ")}` : "";
   const stateSub = [helperNote, kaNote].filter(Boolean).join(" · ") || (ZH ? "通过终端 TUI 交互" : "Interact via terminal TUI");
-  return h("div", {id:"status-antigravity"}, dashboardPanel(title, "status", helpers.length,
+  return dashboardPanel(title, "status", helpers.length,
     h("div", {class:"metric-grid"},
       summaryCard(ZH ? "模型" : "Model", `${agLive.model || "?"} (${thoughtLabel})`, agLive.provider || "antigravity", "status"),
       summaryCard(ZH ? "上下文" : "Context", ctxText, limitNote, highCtx ? "error" : "status"),
       summaryCard(ZH ? "自动批准" : "Auto-approval", mode, tierCounts, reviewNotes.length ? "security" : "check"),
       summaryCard(ZH ? "运行状态" : "State", stallText, stateSub,
         stall.stalled ? "error" : "check")),
-    reviewNotes.map(note => h("div", {class:"field-note"}, note))));
+    reviewNotes.map(note => h("div", {class:"field-note"}, note)));
+}
+function renderAntigravityCard() {
+  const root = $("#tab-status"), slot = root.querySelector("#status-antigravity");
+  const card = buildAntigravityCard(agStatusData);
+  if (!card) { slot?.remove(); return; }
+  const note = agNextClaude ? h("p", {class:"field-note"}, T.antigravityNextClaude) : null;
+  if (slot) slot.replaceChildren(...shown([note, card]));
+  else root.querySelector("#status-picture")?.before(h("div", {id:"status-antigravity"}, note, card));
+}
+function pollAntigravityStatus(st) {
+  agNextClaude = st.next_coordinator_kind === "claude";
+  if (st.antigravity_coordinator !== true) {
+    agStatusData = null;
+    agStatusFlight = null;
+    return;
+  }
+  if (agStatusFlight) return;
+  const flight = api("/api/antigravity-status").catch(() => null).then(reply => {
+    if (agStatusFlight !== flight) return;
+    agStatusData = reply?.running ? reply : null;
+    renderAntigravityCard();
+  }).finally(() => { if (agStatusFlight === flight) agStatusFlight = null; });
+  agStatusFlight = flight;
 }
 async function renderStatus(force) {
   ensureOutsideRule();  // Ping and top-ups stay disabled until the rule arrives
@@ -2668,11 +2693,15 @@ async function renderStatus(force) {
   part("clear", clearLine(st.mod, st.clear_line), st.mod && st.mod.clear && st.mod.clear.warn);
   setStatusParts(statusFacts = parts);
   keepStatusDrafts(st);
+  pollAntigravityStatus(st);
   // Check after the fetch: focus may have entered while the request was in flight.
   // Leave fields and their selection in place while editing; redraw lists for other controls.
   const root = $("#tab-status"), active = document.activeElement;
   const inStatus = root.contains(active);
-  if (force !== true && inStatus && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return events.status === "fulfilled";
+  if (force !== true && inStatus && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) {
+    renderAntigravityCard();
+    return events.status === "fulfilled";
+  }
   keepPrincipalDetails(st);
   const restoreFocus = keepStatusFocus(root);
   const t = st.last_24h;
@@ -2686,35 +2715,9 @@ async function renderStatus(force) {
         h("div", {class:"principal-actions"}, h("button", {disabled:SETTINGS_LOCKED, "data-outside-action":"", "data-status-focus":`top-up:${p.name}`,
           onclick:() => topUpProvider(p.name)}, T.toppedUp))))) : null) : null;
   statusPicture = h("div", {id:"status-picture"}, pipelineStrip(st), laneTracks(st), atWorkSection(st.at_work));
-  if (st.antigravity_coordinator !== true) {
-    agStatusData = null;
-    agStatusFlight = null;
-  } else if (!agStatusFlight) {
-    const flight = api("/api/antigravity-status").then(reply => {
-      if (agStatusFlight !== flight) return;
-      agStatusData = reply && reply.running ? reply : null;
-      const curRoot = $("#tab-status"), curActive = document.activeElement;
-      if (curRoot && curRoot.contains(curActive) && ["INPUT", "TEXTAREA", "SELECT"].includes(curActive.tagName)) return;
-      const slot = $("#status-antigravity"), pic = $("#status-picture");
-      const fresh = buildAntigravityCard(agStatusData);
-      if (slot && fresh) slot.replaceWith(fresh);
-      else if (slot && !fresh) slot.remove();
-      else if (!slot && fresh && pic && pic.parentNode) pic.parentNode.insertBefore(fresh, pic);
-    }).catch(() => {
-      if (agStatusFlight !== flight) return;
-      agStatusData = null;
-      const curRoot = $("#tab-status"), curActive = document.activeElement;
-      if (curRoot && curRoot.contains(curActive) && ["INPUT", "TEXTAREA", "SELECT"].includes(curActive.tagName)) return;
-      const slot = $("#status-antigravity");
-      if (slot) slot.remove();
-    }).finally(() => { if (agStatusFlight === flight) agStatusFlight = null; });
-    agStatusFlight = flight;
-  }
-  const agCard = buildAntigravityCard(agStatusData);
-  $("#tab-status").replaceChildren(...shown([
+  root.replaceChildren(...shown([
     pageHeading(T.status, T.statusIntro, h("div", {}, statusPill(T.autoUpdates, "", "reload"), h("p", {class:"field-note"}, T.refreshNote))),
     principal,
-    agCard,
     statusPicture,
     h("div", {class:"metric-caption"}, T.last24h),
     h("div", {class:"metric-grid", "aria-label":T.last24h},
@@ -2758,6 +2761,7 @@ async function renderStatus(force) {
       ? h("div", {class:"bad", role:"alert"}, String(events.reason.message || events.reason))
       : ev.length ? eventList(ev.slice(0, 20)) : emptyState(T.noEvents, T.noEventsNote, "status"))
   ]));
+  renderAntigravityCard();
   statusShown = true;
   restoreFocus();
   return events.status === "fulfilled";

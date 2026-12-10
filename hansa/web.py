@@ -29,7 +29,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import alert, coord_antigravity, cost, disk, gaps, goals, history, notes, page_messages, pictures, price_catalog, release, run, views
+from . import alert, coord_antigravity, cost, disk, gaps, goals, history, notes, notify, page_messages, pictures, price_catalog, release, run, up, views
 from .desk import Desk, KeyScrubError, SettingsError, account_web_token, compact_settings, coordinator_adapter_kind, event_record, lane_warnings, public_settings, read_json, settings_saved_only_by
 from .run import CHECK_PROVIDER_TIMEOUT, check_provider
 from .run_providers import run_output_hidden
@@ -307,9 +307,7 @@ def _antigravity_busy_submit_mode(policy: dict) -> str:
 
 
 def _antigravity_status(desk: Desk) -> dict:
-    from .notify import live_antigravity_status
-
-    live = live_antigravity_status(desk)
+    live = notify.live_antigravity_status(desk)
     policy = coord_antigravity.load_policy(desk)
     aa = policy.get("auto_approve")
     aa = aa if isinstance(aa, dict) else {}
@@ -326,7 +324,7 @@ def _coordinator_reach(desk: Desk, before: dict, s: dict) -> dict:
     """For the page's note after a save that changed the coordinator's or the helpers' settings, its provider's or the
     compaction thresholds. For Antigravity the page uses the session kind and whether the running host's provider
     entry changed model or effort. For Claude Code it uses plugin.reach and the state of the helper definitions."""
-    from . import notify, plugin
+    from . import plugin
     from .cli import helpers_state
     try:
         changed_providers = s.get("providers") != before.get("providers")
@@ -699,7 +697,8 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
                     return self._send(404, {"error": "note unavailable"})
             if url.path == "/api/status":
                 status = views.status(desk)
-                status["antigravity_coordinator"] = _antigravity_coordinator(desk.settings())
+                status["antigravity_coordinator"] = notify.live_antigravity_status(desk) is not None
+                status["next_coordinator_kind"] = up.desk_coordinator_kind(desk)
                 return self._send(200, status, conditional=True)
             if url.path == "/api/antigravity-status":
                 return self._send(200, _antigravity_status(desk))
