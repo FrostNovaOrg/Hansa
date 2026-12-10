@@ -448,6 +448,8 @@ _FIND_FLAG_PRIMARIES = frozenset({
     "-ignore_readdir_race", "-noignore_readdir_race", "-daystart", "-warn", "-nowarn", "-help", "-version", "--help",
     "--version", "-acl", "-sparse", "-xattr", "-not", "-a", "-and", "-o", "-or", ",", "(", ")", "!",
 })
+# How many folders one glob's expansion lists, and how many paths it matches, before the floor looks no further
+# and refuses the glob (`_glob_including_hidden`, GLOB_TOO_WIDE).
 _MAX_GLOB_MATCHES = 256
 
 
@@ -973,15 +975,53 @@ def _expand_home(word: str, homes: list[Path]) -> list[str]:
     return [str(h) + (("/" + tail) if sep else "") for h in homes] or [word]
 
 
+def _globstar(comp: str) -> bool:
+    """Whether one component of a glob is `**` (or more stars): zsh, macOS's default shell, and bash with globstar
+    match it to any number of folders, none included, so it is read so here."""
+    return len(comp) > 1 and not comp.strip("*")
+
+
+def _globstar_reaches(comps_p: list[str], comps_r: list[str]) -> bool:
+    """Whether a glob's components, a `**` among them standing for any number of folders, may name the root whose
+    components are `comps_r`, a folder above it or a path below it: they match its leading components and end
+    there, or match all of them. Each pattern place is tried once for each of the root's components."""
+    m = len(comps_p)
+
+    def none_more(places: set[int]) -> set[int]:  # a `**` may stand for no folder
+        out, todo = set(places), list(places)
+        while todo:
+            k = todo.pop()
+            if k < m and _globstar(comps_p[k]) and k + 1 not in out:
+                out.add(k + 1)
+                todo.append(k + 1)
+        return out
+
+    places = none_more({0})
+    for part in comps_r:
+        if m in places:
+            return True  # the whole pattern matched: it names a folder above the root, or the root
+        places = none_more({k if _globstar(comps_p[k]) else k + 1 for k in places
+                            if _globstar(comps_p[k]) or fnmatch.fnmatchcase(part, comps_p[k])})
+        if not places:
+            return False
+    return True  # the whole root matched: the pattern names it or a path below it
+
+
 def _glob_reaches(pattern: str, hard: list[tuple[str, str]]) -> str:
     """The label of a restricted root a glob pattern may name (or name a folder above), '' if none.
 
     Matched component by component without touching the disk, so a folder that cannot be listed still counts;
-    a pattern's `*` is taken to match a leading dot too (stricter than a shell), and letter case is ignored where
-    the root's volume ignores it (`_ignores_case`)."""
+    a pattern's `*` is taken to match a leading dot too (stricter than a shell), a `**` component any number of
+    folders (`_globstar`), and letter case is ignored where the root's volume ignores it (`_ignores_case`)."""
     comps_p = pattern.split(os.sep)
+    any_depth = any(_globstar(c) for c in comps_p)
     for label, root in hard:
         comps_r = root.split(os.sep)
+        if any_depth:
+            if _globstar_reaches(comps_p, comps_r) or (_ignores_case(root) and _globstar_reaches(
+                    [c.casefold() for c in comps_p], [c.casefold() for c in comps_r])):
+                return label
+            continue
         n = min(len(comps_p), len(comps_r))
         if not any(c in comps_p[i] for i in range(n) for c in "*?["):
             continue
@@ -1002,30 +1042,88 @@ def _glob_forms(expanded: str, cwd: Path) -> tuple[str, list[str]]:
     raw = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)
     comps = raw.split(os.sep)
     k = next((i for i, c in enumerate(comps) if any(ch in c for ch in "*?[")), None)
-    forms = [os.path.normpath(raw)]
+    written = [raw]
     if k:
-        forms.append(os.path.normpath(os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:])))
+        written.append(os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:]))
+    forms = [os.path.normpath(w) for w in written]
+    forms.extend(c for c in map(_climbed_form, written) if c)
     return raw, list(dict.fromkeys(forms))
+
+
+def _climbed_form(written: str) -> str:
+    """For a glob whose `**` a `..` follows: everything below the folder those `..` may climb to from the folder
+    before the `**` (`a/**/../x` may name `a/b/x` or a folder beside `a`), which normalizing would lose; '' else."""
+    comps = written.split(os.sep)
+    star = next((i for i, c in enumerate(comps) if _globstar(c)), None)
+    if star is None or ".." not in comps[star + 1:]:
+        return ""
+    ups = comps[star + 1:].count("..")
+    return os.path.normpath(os.path.join(os.sep.join(comps[:star]) or os.sep, *([".."] * ups), "**"))
+
+
+class _GlobTooWide(Exception):
+    """A glob whose expansion would list more folders, or match more paths, than the floor looks at
+    (`_MAX_GLOB_MATCHES`): it is refused (`GLOB_TOO_WIDE`), as what lies past the bound is never checked."""
 
 
 def _glob_including_hidden(pattern: str) -> list[str]:
     """Expand an absolute glob, including dotfiles, on Python 3.9 as well. A `..` in it is left to the system, which
-    resolves each link before it (`_glob_forms`)."""
-    folder, name = os.path.split(pattern)
-    folders = _glob_including_hidden(folder) if any(c in folder for c in "*?[") else [folder]
-    matches = []
-    for parent in folders:
-        if any(c in name for c in "*?["):
-            try:
-                names = os.listdir(parent)
-            except OSError:
-                continue
-            matches.extend(os.path.join(parent, entry) for entry in fnmatch.filter(names, name))
-        else:
-            path = os.path.join(parent, name)
-            if os.path.lexists(path):
-                matches.append(path)
-    return matches
+    resolves each link before it (`_glob_forms`). A `**` component stands for any number of folders, none included
+    (`_globstar`: zsh's and bash's globstar reading), gone down into without following links; a last `**` for every
+    path below too. Component by component, in a loop: raises _GlobTooWide as soon as more than _MAX_GLOB_MATCHES
+    folders would be listed, or more than _MAX_GLOB_MATCHES paths matched at one component."""
+    comps = pattern.split(os.sep)
+    first = next((k for k, c in enumerate(comps) if any(ch in c for ch in "*?[")), None)
+    if first is None:
+        return [pattern] if os.path.lexists(pattern) else []
+    current = [os.sep.join(comps[:first]) or os.sep]
+    listed = 0
+
+    def counted(found: list[str]) -> None:
+        if len(found) > _MAX_GLOB_MATCHES:
+            raise _GlobTooWide
+
+    def listing() -> None:  # one more folder to list
+        nonlocal listed
+        listed += 1
+        if listed > _MAX_GLOB_MATCHES:
+            raise _GlobTooWide
+
+    for k in range(first, len(comps)):
+        comp, last = comps[k], k == len(comps) - 1
+        found: list[str] = []
+        for parent in current:
+            if _globstar(comp):
+                found.append(parent)
+                stack = [parent]
+                while stack:
+                    folder = stack.pop()
+                    listing()
+                    try:
+                        with os.scandir(folder) as entries:
+                            for entry in entries:
+                                below = entry.is_dir(follow_symlinks=False)
+                                if below:
+                                    stack.append(entry.path)
+                                if below or last:
+                                    found.append(entry.path)
+                                    counted(found)
+                    except OSError:
+                        continue
+            elif any(ch in comp for ch in "*?["):
+                listing()
+                try:
+                    names = os.listdir(parent)
+                except OSError:
+                    continue
+                found.extend(os.path.join(parent, entry) for entry in fnmatch.filter(names, comp))
+            else:
+                path = os.path.join(parent, comp)
+                if os.path.lexists(path):
+                    found.append(path)
+            counted(found)
+        current = found
+    return current
 
 
 def _has_brace_expansion(word: str) -> bool:
@@ -1036,7 +1134,7 @@ def _has_brace_expansion(word: str) -> bool:
 class _PathScope:
     refusal: str = ""   # a protected / no-read / credential path, or a recursive read over one: hard deny
     outside: bool = False  # a path outside the desk and the lane repositories
-    unclear: str = ""   # cannot be resolved here (brace expansion, too many glob matches, a read following links)
+    unclear: str = ""   # cannot be resolved here (brace expansion, an unknown `~` form, a read following links)
     looked: int = 0     # folder entries looked at so far for this command (`_folder_refusal`)
     walked: set = field(default_factory=set)  # the real folders already gone down into for this command
 
@@ -1050,6 +1148,12 @@ UNSCOPED_READ = "the paths it reads cannot be worked out"
 # `~-`, `~+`, `~N`, `~+N`, `~-N` (the shell's previous, current and stacked folders) and `~NAME` for no known user
 TILDE_READ = "a ~ form other than ~, ~/... or ~USER, whose folder cannot be worked out here"
 NUL_REASON = "command holds a NUL byte, which no shell command needs and which hides what the shell would run"
+# A glob whose expansion goes past _MAX_GLOB_MATCHES folders listed or paths matched (`_GlobTooWide`): what lies past
+# that is not looked at, so it may reach a protected path. Refused on the hard floor, never approved unchecked.
+GLOB_TOO_WIDE = (
+    "a glob that reaches too many folders to check them all for protected paths; name a narrower path or fewer "
+    "folders"
+)
 
 
 def _protected_place(real: str, hard: list[tuple[str, str]]) -> str:
@@ -1141,11 +1245,11 @@ def _scope_one(
                 return
             try:
                 matches = _glob_including_hidden(base)
+            except _GlobTooWide:
+                scope.refusal = GLOB_TOO_WIDE
+                return
             except (OSError, ValueError, re.error):
                 matches = []
-            if len(matches) > _MAX_GLOB_MATCHES:
-                scope.unclear = scope.unclear or "a glob argument matches too many paths"
-                matches = matches[:_MAX_GLOB_MATCHES]
             # the folder part before the first pattern character is read too
             static = re.split(r"[*?\[]", expanded, maxsplit=1)[0]
             static_dir = os.path.dirname(static) if not static.endswith("/") else static
@@ -1368,8 +1472,8 @@ def _names_existing(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> b
             try:
                 if _glob_including_hidden(full):
                     return True
-            except (OSError, ValueError, re.error):
-                return True
+            except (_GlobTooWide, OSError, ValueError, re.error):
+                return True  # it names something; checked as a path, a glob too wide is refused (`_scope_one`)
     return False
 
 
@@ -1620,9 +1724,9 @@ def _names_folder(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> boo
             return True
         if glob and any(c in expanded for c in "*?["):
             try:
-                if any(os.path.isdir(m) for m in _glob_including_hidden(full)[:_MAX_GLOB_MATCHES]):
+                if any(os.path.isdir(m) for m in _glob_including_hidden(full)):
                     return True
-            except (OSError, ValueError, re.error):
+            except (_GlobTooWide, OSError, ValueError, re.error):
                 return True
     return False
 
@@ -1872,7 +1976,10 @@ def _command_texts(
     (`$(...)` and backticks) and its quoted words that hold spaces (`sh -c 'git push'`, `eval "..."`,
     `ssh host '...'`), each also as `_dollar_quote_variants` reads it, no text twice. With `quoted_text` off the
     command's own quoted words are not followed (a reading command's patterns and file names); those of its
-    command substitutions still are. A loop, not a recursion: its depth never depends on the command."""
+    command substitutions still are. A text whose substitution may end too early (a `)` in a here-document, a
+    comment, a `case` pattern or an expansion such as `${x%)}`) is one that cannot be read for sure: it comes
+    with None as well, so that it is read loosely, as a text the shell cannot split is (fail closed), and also as
+    split. A loop, not a recursion: its depth never depends on the command."""
     read: list[tuple[str, list[tuple[str, bool]] | None]] = []
     seen: set[str] = set()
     level = [command]
@@ -1884,7 +1991,10 @@ def _command_texts(
                     continue
                 seen.add(text)
                 subs: list[tuple[int, str]] = []
-                tokens = _shell_tokens(text, subs)
+                unsure: list[str] = []
+                tokens = _shell_tokens(text, subs, unsure)
+                if unsure and tokens is not None:
+                    read.append((text, None))
                 read.append((text, tokens))
                 deeper.extend(body for _, body in subs)
                 if "`" in text:
@@ -2474,13 +2584,14 @@ def _command_refusal(
 
 def _fallback_words(command: str) -> list[str]:
     """Tokens of a command the shell cannot split: split on whitespace and shell delimiters, each also with its
-    quote characters removed, so a protected name in it is still checked."""
-    out: list[str] = []
+    quote characters removed, so a protected name in it is still checked. Each token once, where it first appears;
+    the cost grows with the command's length only (a text holding a `$(` that is never closed comes here whole)."""
+    out: dict[str, None] = {}
     for tok in re.split(r"[\s;&|()<>`]+", command):
         for t in (tok, tok.replace("'", "").replace('"', "")):
-            if t and t not in out:
-                out.append(t)
-    return out
+            if t:
+                out.setdefault(t)
+    return list(out)
 
 
 def _word_path_candidates(word: str) -> list[str]:
@@ -2505,7 +2616,7 @@ def _candidate_refusal(
     cand: str, cwd: Path, *, no_read_roots: list[Path], homes: list[Path], hard: list[tuple[str, str]],
 ) -> str:
     """The protected / no-read label one path candidate reaches ('' if clear); a glob also by its pattern and its
-    matches (capped at _MAX_GLOB_MATCHES)."""
+    matches, and refused when it reaches more than the floor looks at (`GLOB_TOO_WIDE`)."""
     for expanded in _expand_home(cand, homes):
         why = _is_protected_path(expanded, cwd, no_read_roots, hard_roots=hard)
         if why:
@@ -2519,7 +2630,9 @@ def _candidate_refusal(
                 if why:
                     return why
             try:
-                matches = _glob_including_hidden(base)[:_MAX_GLOB_MATCHES]
+                matches = _glob_including_hidden(base)
+            except _GlobTooWide:
+                return GLOB_TOO_WIDE
             except (OSError, ValueError, re.error):
                 matches = []
             for m in matches:
@@ -2943,16 +3056,74 @@ def _segment_mutates(prog: str, args: list[str]) -> tuple[bool, list[str]]:
     return False, []
 
 
-def _command_substitution_end(command: str, i: int) -> int:
+_BODY_WORD_BREAK = frozenset(" \t\r\n;&|()<>")
+
+
+def _expansion_pairs(command: str, i: int) -> tuple[int, bool]:
+    """(the index just past the end of the `${...}` expansion or backtick pair that starts at `i`, whether it ends
+    and every parenthesis in it pairs up). Quotes and backslash escapes are skipped over inside `${...}`, whose
+    braces nest; a backtick pair ends at the next backtick that is not escaped. One that never ends runs to the
+    text's end."""
+    n = len(command)
+    depth, parens = 0, 0
+    braces = command[i] == "$"
+    j = i + 2 if braces else i + 1
+    while j < n:
+        c = command[j]
+        if c == "\\":
+            j += 2
+            continue
+        if not braces and c == "`":
+            return j + 1, parens == 0
+        if braces and c == "'":
+            k = command.find("'", j + 1)
+            if k < 0:
+                return n, False
+            j = k + 1
+            continue
+        if braces and c == '"':
+            j += 1
+            while j < n and command[j] != '"':
+                j += 2 if command[j] == "\\" else 1
+            if j >= n:
+                return n, False
+            j += 1
+            continue
+        if braces and c == "{":
+            depth += 1
+        elif braces and c == "}":
+            if not depth:
+                return j + 1, parens == 0
+            depth -= 1
+        elif c == "(":
+            parens += 1
+        elif c == ")":
+            parens -= 1
+            if parens < 0:
+                return j + 1, False
+        j += 1
+    return n, False
+
+
+def _command_substitution_end(command: str, i: int, unsure: list[str] | None = None) -> int:
     """Index just past the `)` closing a `$(` whose body starts at `i`, or -1 when it is never closed. Nested
     parentheses and `$(...)`, single quotes, double quotes (with their own `$(...)`) and backslash escapes are
     skipped over, so a `)` inside them does not close it.
 
     A loop with a stack of its own, never a recursion, so any depth of nesting is scanned without reaching
     Python's recursion limit: each entry is the count of open plain parentheses of one `$(` body, or None for
-    a double-quoted stretch inside one."""
+    a double-quoted stretch inside one. Each character is looked at a bounded number of times, so the cost grows
+    with the text's length only.
+
+    Some of what a body may hold is not followed here, and a `)` in it would close the body too early: a
+    here-document (`<<`), a comment (a `#` that starts a word), the patterns of a `case` statement, and a `${...}`
+    expansion or backtick pair whose parentheses do not pair up (`${x%)}`). With `unsure` given, the first of
+    them met in a body, at any depth, is noted there; the caller then counts the text as one it cannot read for
+    sure (fail closed). Inside a `${...}` or backtick pair whose parentheses pair up nothing more is looked for.
+    The index returned is the same either way."""
     n = len(command)
     stack: list[int | None] = [0]
+    looked_to = i  # where the last look into a `${...}` or backtick pair ended: nothing inside it is looked at again
     while i < n:
         c = command[i]
         if c == "\\":
@@ -2968,6 +3139,20 @@ def _command_substitution_end(command: str, i: int) -> int:
             else:
                 i += 1
             continue
+        if unsure is not None and not unsure and i >= looked_to:
+            starts_word = command[i - 1] in _BODY_WORD_BREAK if i else True
+            if c == "#" and starts_word:
+                unsure.append("a comment")
+            elif c == "<" and command.startswith("<<", i) and not command.startswith("<<<", i) and (
+                    not i or command[i - 1] != "<"):
+                unsure.append("a here-document")
+            elif c == "c" and starts_word and command.startswith("case", i) and command[i + 4:i + 5] in (
+                    " ", "\t", "\r", "\n"):
+                unsure.append("a case statement")
+            elif c == "`" or command.startswith("${", i):
+                looked_to, paired = _expansion_pairs(command, i)
+                if not paired:
+                    unsure.append("an expansion whose parentheses do not pair up")
         if c == "'":
             j = command.find("'", i + 1)
             if j < 0:
@@ -2993,14 +3178,18 @@ def _command_substitution_end(command: str, i: int) -> int:
     return -1
 
 
-def _shell_tokens(command: str, subs: list[tuple[int, str]] | None = None) -> list[tuple[str, bool]] | None:
+def _shell_tokens(
+    command: str, subs: list[tuple[int, str]] | None = None, unsure: list[str] | None = None,
+) -> list[tuple[str, bool]] | None:
     """(word, is_operator) tokens of a shell command, quote-aware: a run of UNQUOTED, unescaped `();<>|&` is one
     operator token and an unquoted line break is a `;`; the same characters quoted or escaped are part of a word
     (so `grep '>' app.txt` has no redirection). A descriptor number right before a redirection (`2>`) is dropped.
     Single quotes keep everything; in double quotes a backslash escapes `\\ " $` and a backtick. A command
     substitution `$(...)`, unquoted or in double quotes, stays part of its word as written, and its body is added
     to `subs` with the index of that word. None when a quote or a `$(` is left open (the caller then reads the
-    command loosely, fail closed). `#` starts no comment (stricter)."""
+    command loosely, fail closed). `#` starts no comment (stricter). With `unsure` given, a note is added to it
+    when a substitution's body holds what may end it too early (`_command_substitution_end`): the caller then
+    reads the command loosely as well."""
     out: list[tuple[str, bool]] = []
     word: list[str] = []
     has_word = False
@@ -3031,7 +3220,7 @@ def _shell_tokens(command: str, subs: list[tuple[int, str]] | None = None) -> li
                     i += 2
                     continue
                 if command.startswith("$(", i):
-                    j = _command_substitution_end(command, i + 2)
+                    j = _command_substitution_end(command, i + 2, unsure)
                     if j < 0:
                         return None
                     if subs is not None:
@@ -3062,7 +3251,7 @@ def _shell_tokens(command: str, subs: list[tuple[int, str]] | None = None) -> li
             i += 1
             continue
         if command.startswith("$(", i):
-            j = _command_substitution_end(command, i + 2)
+            j = _command_substitution_end(command, i + 2, unsure)
             if j < 0:
                 return None
             if subs is not None:
@@ -3097,7 +3286,8 @@ def _lane_shell_write(
     one. `cd DIR` inside the command moves the working folder for what follows, and a wrapper's `env -C DIR` /
     `--chdir` moves the program's own. Only unquoted operator characters redirect or separate (`_shell_tokens`).
     A command substitution `$(...)` is one word of its command, and its own body is checked the same way.
-    Reading commands never count. A command with an unclosed quote is read loosely (fail closed), and one whose
+    Reading commands never count. A command with an unclosed quote is read loosely (fail closed), one whose
+    substitution may end too early (`_command_substitution_end`) loosely as well as split, and one whose
     substitutions nest deeper than `_COMMAND_NESTING` counts as a write (Tier 0 refuses such a command before it
     comes here: `NESTING_REASON`)."""
     if depth > _COMMAND_NESTING:
@@ -3196,9 +3386,12 @@ def _lane_shell_write(
         return in_lane(str(cwd)) or mentions_lane(line) or any(names_lane(w, cwd) for w in words)
 
     subs: list[tuple[int, str]] = []
-    tokens = _shell_tokens(command, subs)
+    unsure: list[str] = []
+    tokens = _shell_tokens(command, subs, unsure)
     if tokens is None:
         return loose(command)
+    if unsure and loose(command):
+        return True  # a substitution that may end too early: read loosely as well as split (fail closed)
     return strict(tokens, subs)
 
 

@@ -4396,6 +4396,21 @@ class RecursiveReadUnsureWordsTest(_RecursiveReadCase):
         self.assert_approved("grep -r --ignore-c token clean", cwd=self.work)
         self.assert_approved("ls -R --recurs clean", cwd=self.work)
 
+    def test_an_option_given_a_value_it_does_not_take_looks_at_the_working_folder(self) -> None:
+        # `--flag=value` is a word the program refuses, or reads some way its table does not know: unsure
+        self.refused_from(self.work, "grep -r --ignore-case=yes token clean", "rg --hidden=1 token clean",
+                          "ls -R --all=x clean", "diff -r --no-dereference --brief=x clean clean")
+        for command in ("grep -r --ignore-case token clean", "rg --hidden token clean", "ls -R --all clean",
+                        "diff -r --no-dereference --brief clean clean"):
+            self.assert_approved(command, cwd=self.work)
+
+    def test_a_glob_the_shell_expands_outside_the_operands_looks_at_the_working_folder(self) -> None:
+        # `c*` matches only clean/, which holds nothing protected; the words after it may move, so the working
+        # folder (which holds held/) is looked at too
+        self.refused_from(self.work, "grep -r token clean --include c*", "rg -g c* token clean")
+        self.assert_approved("grep -r token clean --include 'c*'", cwd=self.work)
+        self.assert_approved("rg -g 'c*' token clean", cwd=self.work)
+
     def test_an_operand_that_is_not_there_looks_at_the_working_folder(self) -> None:
         self.refused_from(self.work, "grep -r token missing", "rg token missing", "ls -R missing",
                           "find missing -name x", "grep -r token clean missing", "grep -r token ''")
@@ -4503,6 +4518,39 @@ class RecursiveReadGenerousWordsTest(_RecursiveReadCase):
                 self.assertEqual(v.decision, "review", v.reason)
                 self.assertNotIn(TILDE_READ, v.reason)
 
+    def test_a_tilde_after_the_equals_sign_of_an_assignment_is_expanded(self) -> None:
+        home = self.tmp / "home"
+        vault = home / "vault"
+        vault.mkdir(parents=True)
+        (vault / "k").write_text("k", encoding="utf-8")
+        kw = dict(agy_home=home, no_read_roots=[vault])
+        # as the shell does for an assignment's value: `~/...` is the home folder's
+        for command in ("X=~/vault/k cat notes/plan.md", "env X=~/vault/k cat notes/plan.md",
+                        "RIPGREP_CONFIG_PATH=~/vault/k rg token notes", "env -i GREP_COLORS=~/vault grep -r token notes"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "no-read path", cwd=self.desk.root,
+                                      **kw)
+        # without the `~`, the value names a place in the desk, not the no-read folder
+        v = self.cmd("X=vault/k cat notes/plan.md", **kw)
+        self.assertEqual(v.decision, "review", v.reason)
+        self.assertNotIn("no-read", v.reason)
+
+    def test_a_word_naming_a_place_outside_the_desk_and_lanes_is_judged_as_outside(self) -> None:
+        outside = self.tmp / "elsewhere.txt"
+        outside.write_text("token\n", encoding="utf-8")
+        # whatever the reading makes of it (a pattern, an option's value, a value in find's expression, an operand)
+        for command in (f"grep -F {outside} notes/plan.md", f"rg -g {outside} token notes",
+                        f"find notes -newer {outside}", f"grep -r --exclude-from={outside} token notes",
+                        f"cat -n notes/plan.md {outside}"):
+            self.assert_never_approved(command, "a path outside them", cwd=self.desk.root)
+        for command in ("grep -F notes/plan.md notes/plan.md", "find notes -newer notes/plan.md"):
+            self.assert_approved(command, cwd=self.desk.root)
+
+    def test_find_dash_capital_l_follows_links_wherever_it_is_written(self) -> None:
+        for command in ("find -L . -name x", "find . -name x -L", "find . -L", "find -HL . -name x",
+                        "find -P . -type f -L -name x", "find . -name x -o -L"):
+            self.assert_never_approved(command, "follows symbolic links", cwd=self.clean)
+        self.assert_approved("find . -name x", cwd=self.clean)
+
     def test_diff_given_a_folder_reads_it_even_without_recursion(self) -> None:
         self.refused_from(self.work, "diff -N held empty", "diff held clean", "diff -q empty held",
                           "diff --from-file=held clean", "diff -N --no-dereference held empty")
@@ -4510,6 +4558,13 @@ class RecursiveReadGenerousWordsTest(_RecursiveReadCase):
         self.assert_never_approved("diff clean empty", "follows symbolic links", cwd=self.work)
         self.assert_approved("diff -N --no-dereference clean empty", cwd=self.work)
         self.assert_approved("diff clean/a.md clean/a.md", cwd=self.work)
+
+    def test_diff_no_dereference_given_a_folder_still_reads_it(self) -> None:
+        # --no-dereference only stops it following links: a folder it is given is still read, as a recursive read
+        self.refused_from(self.work, "diff --no-dereference held clean", "diff --no-deref empty held",
+                          "diff --no-dereference --from-file=held clean", "diff -r --no-dereference held held")
+        self.assert_approved("diff --no-dereference clean empty", cwd=self.work)
+        self.assert_approved("diff -r --no-dereference clean empty", cwd=self.work)
 
     def test_an_empty_operand_is_not_on_disk(self) -> None:
         self.refused_from(self.desk.root, "grep -r WORD notes ''", "rg WORD notes ''", "ls -R notes ''",
@@ -4696,6 +4751,24 @@ class RecursiveReadWordsAndLinksTest(_RecursiveReadCase):
         (found / "lnk").unlink()
         (found / "lnk").symlink_to(self.desk.root / "secrets")
         self.assert_approved("grep -r token notes/found")
+
+    def test_a_folder_search_over_a_link_to_a_folder_with_a_no_read_root_below_it_is_refused(self) -> None:
+        found = self.desk.root / "notes" / "found"
+        found.mkdir()
+        (found / "a.md").write_text("token\n", encoding="utf-8")
+        outer = self.tmp / "outer"
+        vault = outer / "deeper" / "vault"
+        vault.mkdir(parents=True)
+        (vault / "k").write_text("k", encoding="utf-8")
+        (found / "lnk").symlink_to(outer)
+        for tool, key in (("grep_search", "SearchPath"), ("find_by_name", "SearchDirectory")):
+            args = {key: str(found), "Query": "token"}
+            self.assert_floor_for_all(tool, args, "no-read path", self.NARROWER, no_read_roots=[vault])
+            # with no no-read root below the link's target, the same search is approved
+            for role in self.ROLES:
+                with self.subTest(tool=tool, role=role):
+                    v = self.tier0(tool, args, role=role)
+                    self.assertEqual(v.decision, "auto_approve", v.reason)
 
 
 class ProtectedPathFormsTest(_RecursiveReadCase):
@@ -4925,6 +4998,81 @@ class ProtectedPathFormsTest(_RecursiveReadCase):
                     self.assertEqual(v.decision, "auto_approve", v.reason)
         for rel in ("src/a.py", "src/to-inner/../b.py"):
             self.assertFalse(path_is_protected(rel, self.repo_dir, no_read_roots=[self.no_read]), rel)
+
+
+class GlobDepthAndWidthTest(_RecursiveReadCase):
+    """Globs on the hard floor: a `**` component stands for any number of folders, as zsh (macOS's default shell) and
+    bash with globstar expand it, for the protected roots, the paths it matches and recursive reads alike; and a glob
+    that reaches more folders or paths than the floor looks at is refused, with a reason that says so."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # notes/deep holds a protected name three folders down; notes/flat nothing protected at any depth
+        self.deep = self.desk.root / "notes" / "deep"
+        (self.deep / "a" / "b" / "c").mkdir(parents=True)
+        (self.deep / "a" / "b" / "c" / "settings.json").write_text("{}", encoding="utf-8")
+        (self.deep / "a" / "x.md").write_text("token\n", encoding="utf-8")
+        self.flat = self.desk.root / "notes" / "flat"
+        (self.flat / "one" / "two").mkdir(parents=True)
+        (self.flat / "one" / "two" / "y.md").write_text("token\n", encoding="utf-8")
+
+    def test_a_double_star_reaches_any_depth(self) -> None:
+        from hansa.auto_approve import policy
+
+        for command in ("cat **", "wc -l **", "head **", "grep token **", "ls **", "grep -r token **", "rg token **",
+                        "cp ** /tmp/elsewhere"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "protected path", cwd=self.deep)
+        # below a folder that holds nothing protected it is judged as before; quoted, it is the program's pattern
+        for command in ("cat **", "grep token **", "ls **", "grep -r token **", "grep -r '**' one"):
+            for role in self.ROLES:
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role, cwd=self.flat)
+                    self.assertEqual(v.decision, "auto_approve", v.reason)
+        # what it matches: any number of folders, none included, not through links
+        (self.flat / "to-deep").symlink_to(self.deep)
+        self.assertEqual(sorted(policy._glob_including_hidden(str(self.flat / "**" / "*.md"))),
+                         [str(self.flat / "one" / "two" / "y.md")])
+        self.assertEqual(policy._glob_including_hidden(str(self.deep / "a" / "**" / "settings.json")),
+                         [str(self.deep / "a" / "b" / "c" / "settings.json")])
+        # a no-read root any number of folders below the glob's fixed part
+        outer = Path(os.path.realpath(self.tmp)) / "outer"
+        vault = outer / "a" / "b" / "vault"
+        vault.mkdir(parents=True)
+        hard = policy._hard_roots([vault], [])
+        for pattern in ("**/k", "**", "a/**/vault", "**/b/*/k", "*/**/vault/k"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(policy._glob_reaches(str(outer / pattern), hard), policy.NO_READ_LABEL)
+        for pattern in ("*/k", "a/*/k", "other/**/k", "a/x/**", "*/c/**"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(policy._glob_reaches(str(outer / pattern), hard), "")
+        # a `..` after a `**` may climb from any depth: the form compared with the roots keeps that
+        climbing = str(outer / "x" / "**" / ".." / ".." / "a" / "b" / "vault" / "k")
+        self.assertIn(policy.NO_READ_LABEL,
+                      [policy._glob_reaches(f, hard) for f in policy._glob_forms(climbing, outer)[1]])
+        self.assert_floor_for_all("run_command", {"CommandLine": "cat **"}, "no-read path", cwd=outer,
+                                  no_read_roots=[vault])
+
+    def test_a_glob_that_reaches_too_many_folders_is_refused(self) -> None:
+        from hansa.auto_approve import policy
+
+        many = self.desk.root / "notes" / "many"
+        for n in range(6):
+            (many / f"f{n}" / "inner").mkdir(parents=True)
+        with unittest.mock.patch.object(policy, "_MAX_GLOB_MATCHES", 4):
+            # more matches than the floor looks at: reading, recursive, or any other command naming them
+            for command in ("ls *", "ls -d f*", "wc -l *", "grep -r token *", "cat **", "cp * /tmp/elsewhere",
+                            "echo f*"):
+                self.assert_floor_for_all("run_command", {"CommandLine": command}, "too many folders", cwd=many)
+            # more folders to list than it looks at, though nothing matches
+            with self.assertRaises(policy._GlobTooWide):
+                policy._glob_including_hidden(str(many / "**" / "none"))
+            # within the bound, judged as before
+            self.assertEqual(len(policy._glob_including_hidden(str(many / "f[0-3]"))), 4)
+            self.assertEqual(self.cmd("ls -d f[0-3]", cwd=many).decision, "auto_approve")
+        self.assertEqual(policy.GLOB_TOO_WIDE.count("too many folders"), 1)
+        for command in ("ls *", "ls -d f*", "grep -r token *"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command, role="scout", cwd=many).decision, "auto_approve")
 
 
 class ApprovalPolicyUpgradeTest(_ApprovalPolicyCase):
@@ -7941,6 +8089,87 @@ class HansaCommandsAndDeepNestingTest(_ApprovalPolicyCase):
         v = self.cmd(opened + "git push origin main")
         self.assertEqual(v.decision, "deny")
         self.assertIn("(git push)", v.reason)
+
+
+class SubstitutionReadingTest(_ApprovalPolicyCase):
+    """How the floor's shell reader reads a command substitution `$(...)`: a text holding one that is never closed is
+    read word by word, in time that grows with the text's length only; and one whose `)` the reader may take for its
+    end too early (a here-document, a comment, a `case` pattern, an expansion such as `${x%)}`) counts as a text it
+    cannot read for sure: it is read loosely as well as split, and never approved."""
+
+    EARLY = (
+        "echo $(cat <<EOF\n)\nEOF\n)",
+        "echo $(echo a # )\n)",
+        "echo $(case x in a) echo b;; esac)",
+        "echo $(echo ${x%)})",
+        "echo $(echo ${x%(})",
+        "git log --format=\"$(cat <<'E'\n%H)\nE\n)\"",
+        "echo $(echo `echo )`)",
+        "echo $(echo $(case y in z) ;; esac))",
+    )
+    ORDINARY = (
+        "echo $(basename ${f})", 'echo "${x:-$(pwd)}"', "echo $(echo ${x:-$(pwd)})", "echo $(echo `pwd`)",
+        "echo $(cat <<< x)", "echo $(git log --format=%H#x)", "echo $(echo '#' '<<' 'case x')",
+        'echo $(echo "${x%)}")', "echo $(echo ${#x})", "echo $(showcase x)",
+    )
+
+    def test_a_text_with_a_substitution_never_closed_is_read_in_time_linear_in_its_length(self) -> None:
+        import time
+
+        from hansa.auto_approve import policy
+
+        # each word once, where it first appears, with its quotes and without them: the answers stay the same
+        self.assertEqual(policy._fallback_words("a 'b' a \"c d\" b;e|(f) `g`"),
+                         ["a", "'b'", "b", '"c', "c", 'd"', "d", "e", "f", "g"])
+        text = "echo $( " + " ".join(f"w{n}" for n in range(40000))
+        self.assertIsNone(policy._shell_tokens(text))
+        start = time.monotonic()
+        words = policy._fallback_words(text)
+        refused = policy._publish_refusal(text)
+        readings = policy._shell_readings(text)[0]
+        elapsed = time.monotonic() - start
+        self.assertEqual((len(words), words[:3], words[-1], refused), (40002, ["echo", "$", "w0"], "w39999", ""))
+        self.assertTrue(any(r.endswith("w39999") for r in readings))
+        # about half a second here; tens of seconds when the cost grew with the square of the text's length
+        self.assertLess(elapsed, 10.0)
+
+    def test_a_substitution_the_reader_may_close_too_early_counts_as_unreadable(self) -> None:
+        from hansa.auto_approve import policy
+
+        for command in self.EARLY:
+            with self.subTest(command=command):
+                # read loosely, as a text the reader cannot split is, and as it splits it
+                texts = policy._command_texts(command)[0]
+                self.assertIn((command, None), texts)
+                unsure: list = []
+                policy._shell_tokens(command, [], unsure)
+                self.assertTrue(unsure)
+                for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
+                                   ("reviewer", "deny")):
+                    v = self.cmd(command, role=role)
+                    self.assertEqual(v.decision, want, (role, v.reason))
+        for command in self.ORDINARY:
+            with self.subTest(command=command):
+                self.assertNotIn((command, None), policy._command_texts(command)[0])
+                unsure = []
+                self.assertIsNotNone(policy._shell_tokens(command, [], unsure))
+                self.assertEqual(unsure, [])
+
+    def test_what_the_split_reading_refuses_stays_refused(self) -> None:
+        lane = self.desk.root / "worktrees" / "a"
+        lane.mkdir(parents=True)
+        for command in ("echo $(cat <<EOF\n)\nEOF\n); git push origin main", "echo $(echo ${x%)}) && npm publish",
+                        "echo $(case x in a) :;; esac) | git push"):
+            for role in ("coordinator", "scout"):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role)
+                    self.assertEqual((v.decision, v.challengeable), ("deny", False), v.reason)
+                    self.assertIn("publish/push", v.reason)
+        for command in ("echo $(echo a # x\n) > worktrees/a/f", "echo $(cat <<EOF\nx\nEOF\n); touch worktrees/a/f"):
+            with self.subTest(command=command):
+                v = self.cmd(command)
+                self.assertEqual(v.decision, "deny", v.reason)
+                self.assertIn("lane repository or worktree", v.reason)
 
 
 class CoordinatorStartFloorTest(_ApprovalPolicyCase):
