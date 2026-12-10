@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import sys
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 MODULE_DIR = Path(__file__).resolve().parent
@@ -19,24 +18,27 @@ from hansa.project_memory.project import (  # noqa: E402
     ALLOWED_ROOTS_ENV,
     DEFAULT_CWD_ENV,
     allowed_roots_from_env,
-    get_data_root,
     load_config,
     path_within_roots,
     resolve_project,
 )
-from hansa.project_memory.store import apply_checkpoint, search_memory  # noqa: E402
+from hansa.project_memory.store import (  # noqa: E402
+    MAX_EPISODE_FILES, MAX_EPISODE_SUMMARY_BYTES, IndexReadError, append_log, apply_checkpoint, search_memory,
+)
 from hansa.project_memory.trigger import get_active_conversation  # noqa: E402
 
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+MAX_LINE_BYTES = 1024 * 1024
 
 
 class _ParseError(Exception):
-    """A frame that is not a valid JSON-RPC message; answered with -32700/-32600, never fatal."""
+    """A framing or JSON-RPC error. Stop when the next frame cannot be located."""
 
-    def __init__(self, message: str, mode: str, code: int = -32700) -> None:
+    def __init__(self, message: str, mode: str, code: int = -32700, *, stop: bool = False) -> None:
         super().__init__(message)
         self.mode = mode
         self.code = code
+        self.stop = stop
 
 
 def _memory_mode() -> str:
@@ -82,11 +84,12 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "episode_summary": {
                     "type": "string",
-                    "description": "1-2 sentence summary of what was accomplished/decided (stored in L2 episodes).",
+                    "description": f"1-2 sentence summary for the L2 episode, up to {MAX_EPISODE_SUMMARY_BYTES} UTF-8 bytes.",
                 },
                 "files": {
                     "type": "array",
                     "items": {"type": "string"},
+                    "maxItems": MAX_EPISODE_FILES,
                     "description": "Relevant file paths touched or discussed.",
                 },
                 "ops": {
@@ -148,23 +151,28 @@ TOOLS: List[Dict[str, Any]] = [
 
 
 def _log(msg: str) -> None:
-    if _memory_mode() != "full":
-        return  # readonly/off servers never write files
-    try:
-        log_dir = get_data_root() / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        ts = dt.datetime.now(dt.timezone.utc).isoformat()
-        with open(log_dir / "mcp.log", "a", encoding="utf-8") as fh:
-            fh.write(f"[{ts}] {msg}\n")
-    except Exception:
-        pass
+    append_log("mcp.log", msg)
+
+
+def _read_line(stdin: BinaryIO, mode: str) -> bytes:
+    line = stdin.readline(MAX_LINE_BYTES + 2)  # room for CRLF
+    ending = 2 if line.endswith(b"\r\n") else int(line.endswith(b"\n"))
+    if len(line) - ending > MAX_LINE_BYTES:
+        message = f"Request line exceeds {MAX_LINE_BYTES} bytes."
+        if mode == "ndjson" and line.lstrip().lower().startswith(b"content-length:"):
+            # Its body may contain newlines. Never dispatch it as a new request.
+            raise _ParseError(message, "lsp", stop=True)
+        while line and not line.endswith(b"\n"):
+            line = stdin.readline(MAX_LINE_BYTES)
+        raise _ParseError(message, mode)
+    return line
 
 
 def _read_message() -> Tuple[Optional[Dict[str, Any]], str]:
     """Read one JSON-RPC message (NDJSON or Content-Length framed)."""
     stdin = sys.stdin.buffer
     while True:
-        line = stdin.readline()
+        line = _read_line(stdin, "ndjson")
         if not line:
             return None, "ndjson"
         stripped = line.strip()
@@ -176,13 +184,20 @@ def _read_message() -> Tuple[Optional[Dict[str, Any]], str]:
             except ValueError:
                 raise _ParseError("invalid Content-Length header", "lsp") from None
             # Consume remaining headers until blank line
+            header_error = None
             while True:
-                hdr = stdin.readline()
+                try:
+                    hdr = _read_line(stdin, "lsp")
+                except _ParseError as exc:
+                    header_error = exc
+                    continue
                 if not hdr or hdr.strip() == b"":
                     break
             if length < 0 or length > MAX_MESSAGE_BYTES:
                 raise _ParseError("Content-Length out of range", "lsp")
             body = stdin.read(length)
+            if header_error:
+                raise header_error
             return _decode_message(body, "lsp"), "lsp"
         # Any other non-blank line is one NDJSON message (malformed ones get a parse error reply).
         return _decode_message(stripped, "ndjson"), "ndjson"
@@ -292,18 +307,21 @@ def _handle_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             or session_value("ANTIGRAVITY_CONVERSATION_ID")  # kept by hansa/__init__.py, not in os.environ
             or ""
         )
-        res = apply_checkpoint(
-            project,
-            ops=ops,
-            episode_summary=summary,
-            files=[str(f) for f in files],
-            skip=skip,
-            conversation_id=conv_id,
-            config=cfg,
-        )
+        try:
+            res = apply_checkpoint(
+                project,
+                ops=ops,
+                episode_summary=summary,
+                files=files,
+                skip=skip,
+                conversation_id=conv_id,
+                config=cfg,
+            )
+        except IndexReadError as exc:
+            return _error_result("refused", exc.strerror)
         return {
             "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
-            "isError": False,
+            "isError": res.get("status") == "refused",
         }
 
     query = arguments.get("query")
@@ -387,6 +405,8 @@ def main() -> int:
                 {"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": str(exc)[:300]}},
                 mode=exc.mode,
             )
+            if exc.stop:
+                break
             continue
         except Exception as exc:
             _log(f"read error: {exc}")

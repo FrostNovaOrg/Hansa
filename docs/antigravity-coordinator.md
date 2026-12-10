@@ -255,6 +255,33 @@ Owned by the principal (`0600`) under `<desk>/.hansa/antigravity-coordinator.jso
 
 The coordinator checks this file each time it starts, whether as the TUI, the plain CLI or `hansa coordinator -p`. If the file is missing, the coordinator uses the defaults above. It does not start if the file is not valid JSON or not a JSON object. It also does not start if a field holds a value of the wrong type or out of range, for example `"cache_ttl_sec": "15m"`, `"enabled": "false"` (a string, not `false`) or a number that is not finite, such as `1e400` or an integer of 310 digits or more (the message then says the field must be a finite number). It also refuses a `window_denials_stop` larger than the window the reviewer counts denials in (`window_size`, or 10 if `window_size` is smaller), since such a limit could never stop the reviews. In that case it prints the file's path and one line for each problem, naming the field and what it must be. To fix it, correct those values or remove the file to use the defaults, then start again. `hansa doctor` runs the same checks, and so does saving the input mode from the TUI or the web page: a file the coordinator would refuse is not saved over. The agents' environment (such as `use_provider_home`) is built from the values checked at the start, including when it is rebuilt after a login, so an edit to the file while the coordinator runs does not change it; restart the coordinator to use it.
 
+### Project memory
+
+`memory_save` checks the completed batch of edits before writing it. The default limits for
+`index.md` are 60 items (`max_index_items`) and 6,144 UTF-8 bytes (`max_index_bytes`),
+including headings. Set either value in `$PROJECT_MEMORY_HOME/config.json` (the default home
+is `~/.agent-memory`). A batch is refused if it increases the item count past the item limit
+or the byte size past the byte limit. If an existing index is already over either limit,
+you can repair it one save at a time. For example, deleting one item from a 64-item index
+is allowed even though 63 items remain. Each measure that ends over its limit must stay
+the same or decrease during the batch.
+An `episode_summary` can contain up to 4,096 UTF-8 bytes and `files` can list up to 256 paths.
+The memory MCP server accepts request lines up to 1 MiB, excluding the line ending.
+Content-Length frames retain their 8 MiB body limit.
+
+| Stored data | Retention |
+|---|---|
+| Monthly `episodes/YYYY-MM.jsonl` and `search.sqlite` | Each episode save or search-index rebuild expires months older than the current local calendar month and its 11 predecessors. SQLite reclaims the space from expired records. If the database is busy, the next episode save retries cleanup. |
+| `search.sqlite.corrupt-*` | Keep the two newest set-aside database files and their matching WAL, SHM and rollback journal files. Remove older copies and orphaned sidecars. |
+| `logs/mcp.log` and `logs/hook.log` | Each rotates before an append would exceed 1 MiB. Its previous log is kept as `.log.1`. |
+| Runtime `.<conversation>.lock` | A writable session start removes locks last acquired more than 24 hours ago when it can acquire them immediately. |
+| Index snapshots and runtime `*.json` | Keep the latest 10 snapshots by default (`snapshot_retain`). A writable session start removes runtime JSON files older than seven days. |
+
+If session start or a save reports that `index.md` could not be read, go to the memory
+directory named in the message. If the file mode prevents reading or writing, run
+`chmod u+rw index.md` first. Copy the named `snapshots/index-*.md` over `index.md`.
+Snapshot names sort by UTC timestamp. If there is no snapshot, restore `index.md` from backup.
+
 ### Key Safeguards
 - **Host-enforced context budgeting**: `agy acp` ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE`, so Hansa strips it and enforces `idle_compact_tokens` (60s idle), `working_compact_tokens` (immediate between-turn flush + `/compact`), and `hard_rotate_tokens` (fallback `/clear` session rotation only if `/compact` fails or fails to shrink below the threshold; set `0` to disable).
 - **Model-wait stall watchdog**: tracks silent gaps only while waiting for the model (pausing during tool execution and active `hansa_helper` runs), tails `transcript.jsonl` read-only for hidden `ERROR_MESSAGE` retries, and retries at most once strictly when `0` tool calls have started in the turn.
