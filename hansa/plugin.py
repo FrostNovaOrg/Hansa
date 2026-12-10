@@ -436,36 +436,43 @@ def _antigravity_live(desk: Desk, session: dict) -> dict:
 
 
 def _antigravity_compaction_status(desk: Desk, session) -> dict:
-    """The running host's limits, or the checked policy for the next Antigravity start."""
-    from .notify import live_antigravity_status
+    """Verified live limits, or the checked policy for the next Antigravity start."""
+    from . import notify
 
     pid = _running_session_pid(session)
     if pid is None:
-        # The restart record may be missing. Even an out-of-date snapshot can identify a process that still runs.
+        for follower in notify.live_records(desk):
+            if notify.antigravity_socket(follower.get("socket")):
+                pid = _running_session_pid(follower.get("session"))
+                if pid is not None:
+                    break
+    if pid is None:
+        # Even an out-of-date snapshot can identify a process that still runs.
         saved = _read(desk.state_dir / up.COORDINATOR_STATUS, {})
         if isinstance(saved, dict):
             pid = _running_session_pid({"pid": saved.get("pid"), "start": saved.get("pid_start") or saved.get("start")})
     if pid is not None:
         start = up.proc_start(pid)
-        snapshot = live_antigravity_status(desk, pid, start) if start else None
-        context = None
+        snapshot = notify.live_antigravity_status(desk, pid, start) if start else None
         if snapshot is not None and (snapshot.get("pid_start") or snapshot.get("start")) == start:
             context = snapshot.get("context_limits")
-        return {"context_live": True, "context": context if isinstance(context, dict) else {}}
-
-    if up.desk_coordinator_kind(desk) != "antigravity":
+            if isinstance(context, dict) and all(type(context.get(key)) is int and context[key] >= 0
+                                                 for _, key in ANTIGRAVITY_LIMITS):
+                return {"context_live": True, "context": context}
+    elif up.desk_coordinator_kind(desk) != "antigravity":
         return {}
     from .acp_host.runtime import checked_coordinator_policy
     from .coord_antigravity import DEFAULT_POLICY
 
+    next_start = {"context_live": False, "context_unknown": pid is not None}
     try:
         context = checked_coordinator_policy(desk)["context"]
     except SystemExit as error:
         problem = _escaped(" ".join(desk.redact(str(error)).split()))
-        return {"context_live": False, "context": {}, "context_problem": problem}
+        return {**next_start, "context": {}, "context_problem": problem}
     limits = {key: DEFAULT_POLICY["context"][key] if context[key] is None else context[key]
               for _, key in ANTIGRAVITY_LIMITS}
-    return {"context_live": False, "context": limits}
+    return {**next_start, "context": limits}
 
 
 def status(desk: Desk) -> dict | None:
@@ -615,13 +622,17 @@ def settings_line(s: dict, st: dict | None, *, desk: Desk | None = None) -> str:
         session = rec.get("session") if rec.get("coordinator_kind") == "antigravity" else None
         ag = _antigravity_compaction_status(desk, session)
     if "context_live" in ag:
+        unknown = ag.get("context_unknown")
+        running = "coordinator's compaction (running Antigravity ACP host): "
+        notice = running + "limits are not known. " if unknown else ""
         if problem := ag.get("context_problem"):
+            if unknown:
+                return f"{notice}The next start will be refused. {problem}"
             return f"coordinator's compaction (Antigravity): the next start will be refused. {problem}"
         live = ag["context_live"]
-        source = "running Antigravity ACP host" if live else "Antigravity ACP policy for the next start"
+        policy = "Antigravity ACP policy for the next start"
+        heading = running if live else (f"{notice}{policy}: " if unknown else f"coordinator's compaction ({policy}): ")
         limits = ag["context"].copy()
-        if any(type(limits.get(key)) is not int or limits[key] < 0 for _, key in ANTIGRAVITY_LIMITS):
-            return f"coordinator's compaction ({source}): live limits unavailable"
         explicit = s.get("coordinator_compact")
         if not live and isinstance(explicit, dict):
             thresholds = compact_settings(s)
@@ -630,7 +641,7 @@ def settings_line(s: dict, st: dict | None, *, desk: Desk | None = None) -> str:
                     limits[policy_key] = min(thresholds[desk_key], limits[policy_key])
         summary = [f"{label} at {limits[key]:,} tokens" if limits[key] else f"{label} disabled"
                    for label, key in ANTIGRAVITY_LIMITS]
-        return f"coordinator's compaction ({source}): " + "; ".join(summary)
+        return heading + "; ".join(summary)
     if not st:
         return ""
     notify_session = st.get("kind") == "notify"
@@ -727,7 +738,7 @@ def launch_plan(desk: Desk, words: list, config_dir: str = "") -> dict:
         return out
 
 
-def reach(s: dict, st: dict | None, *, before: dict | None = None) -> dict:
+def reach(s: dict, st: dict | None) -> dict:
     """When the page's coordinator settings in s reach the coordinator's session st (status()), as the mod decides it
     at each turn (hooks/register.js: wanted), from what start.json recorded: hansa cannot see what the mod sent.
     session: 'mod' (hansa coordinator started it with the mod and recorded what the page held then), 'start' (hansa
@@ -742,11 +753,7 @@ def reach(s: dict, st: dict | None, *, before: dict | None = None) -> dict:
     For 'mod' and 'launched', model and effort: 'turn' (the mod
     sends the page's from the session's next turn), 'same' (the page holds what it held at the start: the mod sends
     nothing, so the session is on what it started with) or 'start' (a provider on another endpoint or login, a cleared
-    effort, or a value the mod would not send: it waits for the next start). For 'antigravity', 'turn' also covers
-    applying while idle, 'same' compares with live values when available, and 'start' covers a provider switch,
-    a cleared effort with no default, an invalid value, or no running coordinator. When comparing a save with
-    'before', a cleared effort is 'unchanged' if the host sees the same resolved coordinator settings.
-    Other sessions get None for both fields.
+    effort, or a value the mod would not send: it waits for the next start). Other sessions get None for both fields.
     provider, model (its provider's when the page left it
     blank) and effort: the page's now; at_start: what the page held at the start, started: what the session started
     with, each {provider, model, effort} or None."""
@@ -756,38 +763,11 @@ def reach(s: dict, st: dict | None, *, before: dict | None = None) -> dict:
            "page_effort": effort, "at_start": None, "started": None}
     if not st:
         return out
+    if st.get("kind") == "antigravity":
+        return {**out, "session": "antigravity"}
     at = {k: st.get(f"page_{k}") for k in STARTED_WITH}
     whole = bool(at["provider"]) and bool(at["model"]) and at["effort"] is not None
     started = {k: st.get(k) for k in STARTED_WITH}
-    if st.get("kind") == "antigravity":
-        from .acp_host.runtime import desk_coordinator_spec
-        from .coord_antigravity import map_effort
-
-        running = bool(st.get("started") and st.get("running", True))
-        out.update(session="antigravity", model="start", effort="start", running=running,
-                   at_start=at if whole else None,
-                   started=started if all(isinstance(v, str) for v in started.values()) else None)
-        if not running or not started["provider"]:
-            return out
-        if provider != started["provider"]:
-            out["model_why"] = "provider"
-            return out
-        if model_name_ok(model):
-            current_model = st.get("live_model") or at["model"] or started["model"]
-            out["model"] = "same" if model == current_model else "turn"
-        else:
-            out["model_why"] = "value"
-        spec = desk_coordinator_spec(s)
-        if spec is not None and (level := spec[2]):
-            if (not effort and before is not None and spec == desk_coordinator_spec(before)
-                    and page_coordinator(before)["effort"]):
-                out["effort"] = "unchanged"
-            else:
-                current_effort = st.get("live_effort")
-                if current_effort is None:
-                    current_effort = at["effort"] if at["effort"] is not None else started["effort"]
-                out["effort"] = "same" if level == map_effort(current_effort or "") else "turn"
-        return out
     if st.get("kind") == "notify":
         # hansa up's launcher started it with the mod and handed over what the page held then: as hansa coordinator's
         if not st.get("mod"):

@@ -322,30 +322,31 @@ def _antigravity_status(desk: Desk) -> dict:
 
 def _coordinator_reach(desk: Desk, before: dict) -> dict:
     """For the page's note after a save that changed the coordinator's or the helpers' settings, its provider's or the
-    working threshold: when they reach the
-    desk's coordinator session (plugin.reach: session, model, effort), whether the page's coordinator model (its
-    provider's when left blank) moved with this save (moved), and whether the helper definitions hold the helpers'
-    new values (cli.helpers_state: helpers, why). {} when no such setting changed; never raises (the save is made)."""
+    compaction thresholds. For Antigravity the page uses one note, with the session kind and whether the resolved model
+    moved. For Claude Code it also uses when settings reach the session (plugin.reach) and whether the helper
+    definitions hold the new values (cli.helpers_state). {} when no relevant setting changed; the save is already made."""
     from . import plugin
     from .cli import helpers_state
     try:
         s = desk.settings()
         keys = ("coordinator", "helpers_model", "helpers_effort", "providers")
         st = plugin.status(desk)
-        if not st and _antigravity_coordinator(s):
+        ag = (st or {}).get("kind") == "antigravity" or _antigravity_coordinator(s) or _antigravity_coordinator(before)
+        if ag:
             st = {"kind": "antigravity"}
-        ag = (st or {}).get("kind") == "antigravity"
         changed_limits = (s.get("coordinator_compact") != before.get("coordinator_compact") if ag else
                           compact_settings(s)["working_at"] != compact_settings(before)["working_at"])
         if not changed_limits and all(s.get(k) == before.get(k) for k in keys):
             return {}
-        r = plugin.reach(s, st, before=before)
-        was = plugin.reach(before, None)
+        r = plugin.reach(s, st)
+        was = plugin.page_coordinator(before)
+        moved = (r["provider"], r["page_model"]) != (was["provider"], was["model"])
+        if ag:
+            return {"session": r["session"], "moved": moved}
         h = helpers_state(desk, s)
         return {"session": r["session"], "model": r["model"], "effort": r["effort"],
-                **({"running": r["running"]} if ag else {}),
                 "model_why": r.get("model_why", ""),
-                "moved": (r["provider"], r["page_model"]) != (was["provider"], was["page_model"]),
+                "moved": moved,
                 "helpers": h["state"], "why": h["why"]}
     except Exception:  # noqa: BLE001 - the page says what is true in every case
         return {}

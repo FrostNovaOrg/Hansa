@@ -79,7 +79,7 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
         for extra in ("main.mjs~", "node_modules/package.json", "._package.json"):
             self.assertFalse(shipped(prefix / extra), extra)
 
-    def test_antigravity_page_changes_wait_for_next_start_and_compaction_uses_live_limits(self):
+    def test_antigravity_next_start_compaction_combines_page_and_policy_limits(self):
         from hansa import coord_antigravity
 
         s = self.ag_settings()
@@ -104,14 +104,6 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
         line = plugin.settings_line(s, plugin.status(self.desk))
         for words in ("idle at 180,000", "working disabled", "hard rotate at 440,000"):
             self.assertIn(words, line)
-        updated = self.desk.settings()
-        updated["coordinator"].update(model="gemini-4-hydrogen", effort="high")
-        reach = plugin.reach(updated, st)
-        self.assertEqual((reach["session"], reach["model"], reach["effort"]), ("antigravity", "start", "start"))
-        saved = web._save_settings(self.desk, {"settings": updated})
-        self.assertTrue(saved["ok"], saved)
-        self.assertEqual(saved["coordinator_reach"]["session"], "antigravity")
-        self.assertEqual(saved["coordinator_reach"]["effort"], "start")
 
     def test_live_snapshot_rejects_stale_timestamps_and_checks_process_start(self):
         path = self.desk.state_dir / "coordinator-status.json"
@@ -161,8 +153,9 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
             self.assertIn(words, running)
         write_json(path, {**snapshot, "start": "different-process"})
         unavailable = self.compaction_line()
-        self.assertIn("live limits unavailable", unavailable)
-        self.assertNotIn("180,000", unavailable)
+        for words in ("limits are not known", "next start", "idle at 180,000", "working at 300,000"):
+            self.assertIn(words, unavailable)
+        self.assertNotIn("320,000", unavailable)
         write_json(path, snapshot)
         with unittest.mock.patch.object(up, "alive", return_value=False), \
              unittest.mock.patch.object(notify, "alive", return_value=False):
@@ -211,11 +204,11 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
                 write_json(status, {**snapshot, **invalid})
                 line = self.compaction_line()
                 self.assertIn("running Antigravity", line)
-                self.assertIn("live limits unavailable", line)
-                self.assertNotIn("next start", line)
+                self.assertIn("limits are not known", line)
+                self.assertIn("next start", line)
                 self.assertNotIn("285,000", line)
         status.unlink()
-        self.assertIn("live limits unavailable", self.compaction_line())
+        self.assertIn("limits are not known", self.compaction_line())
 
     def test_status_falls_back_to_the_live_snapshot_without_the_restart_record(self):
         s = self.ag_settings()
@@ -235,7 +228,36 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
                 self.assertIn("working at 285,000", line)
             name.unlink(missing_ok=True)
         write_json(path, {**snapshot, "updated_at": time.time() - 180})
-        self.assertIn("live limits unavailable", self.compaction_line())
+        self.assertIn("limits are not known", self.compaction_line())
+
+    def test_status_reports_unknown_running_limits_with_only_a_live_follower(self):
+        from hansa import coord_antigravity
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        write_json(coord_antigravity.policy_path(self.desk), {"context": {"working_compact_tokens": 390_000}})
+        _, follower = self.coordinator_status_record("busy")
+        session = follower["session"]
+        socket = f"coord-acp-{session['pid']}.sock"
+        path = self.desk.state_dir / up.COORDINATOR_STATUS
+        for name in (socket, AntigravityCoordinatorHost._compact_socket_name(self.desk.state_dir, socket)):
+            notify._write_record(self.desk, follower["key"], {**follower, "socket": str(self.tmp / name)})
+            for snapshot in ({"start": "previous-host"}, None):
+                with self.subTest(socket=name, snapshot=snapshot):
+                    if snapshot is None:
+                        path.unlink()
+                    else:
+                        write_json(path, {**session, **snapshot, "updated_at": time.time(), "context_limits": {
+                            "idle_compact_tokens": 180_000, "working_compact_tokens": 285_000,
+                            "hard_rotate_tokens": 400_000,
+                        }})
+                    self.assertIn("at work since", self.hansa("status"))
+                    line = self.compaction_line()
+                    for words in ("running Antigravity", "limits are not known", "next start", "working at 390,000"):
+                        self.assertIn(words, line)
+                    self.assertNotIn("285,000", line)
 
     def test_status_reports_the_policy_problem_that_refuses_the_next_start(self):
         from hansa import coord_antigravity
@@ -273,7 +295,7 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
     def test_explain_says_when_a_manual_antigravity_effort_stays(self):
         self.assert_antigravity_effort_guidance("explain")
 
-    def test_page_polls_for_the_antigravity_coordinator_and_localizes_its_status_and_save(self):
+    def test_page_polls_for_the_antigravity_coordinator_and_localizes_its_status(self):
         if not shutil.which("node"):
             self.skipTest("needs node to run the page's script")
         s = self.ag_settings()
@@ -284,7 +306,6 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
         s["coordinator"]["provider"] = "ag"
         self.assertEqual(self.desk.save_settings(s), [])
         self.assertTrue(web._antigravity_coordinator(s))
-        outcome = web._coordinator_reach(self.desk, {**s, "coordinator": {"provider": "default"}})
         snapshot = {"running": True, "status": {"model": "gemini-4-neon", "active_helpers": [{"role": "scout"}],
                     "context_limits": {"idle_compact_tokens": 500, "working_compact_tokens": 0},
                     "keepalive": {"state": "paused", "paused_reason": "cache_misses"}}}
@@ -300,19 +321,12 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
       const card = ids["#status-antigravity"].textContent;
       for (const part of zh ? ["调研助手", "连续未命中缓存", "500 / 停用"] : ["scout", "consecutive cache misses", "500 / disabled"])
         check(card.includes(part), "missing status text: " + part);
-      run('S.coordinator.effort = "high"');
-      settingsPostReply = {ok:true, coordinator_reach:given.reach};
-      await run("saveSettings()");
-      const feedback = run("settingsSaveState.textContent");
-      for (const part of [zh ? "下次启动" : "next start", "/model", "/effort"])
-        check(feedback.includes(part), "missing save feedback: " + part);
-      check(!feedback.includes(zh ? "下一轮" : "next turn"), "save promised a next-turn change");
 '''
         marker = '    } else throw new Error("unknown regression scenario: " + ask);'
         script = self.tmp / "acp-status-page.js"
         script.write_text(self.PAGE_HARNESS.replace(marker, scenario + marker), encoding="utf-8")
         replies = {"/api/status": worker_status, "/api/settings": public_settings(self.desk),
-                   "/api/antigravity-status": snapshot, "reach": outcome}
+                   "/api/antigravity-status": snapshot}
         page = Path(__file__).resolve().parents[1] / "hansa" / "ui.html"
         for lang in ("en", "zh"):
             with self.subTest(lang=lang):
