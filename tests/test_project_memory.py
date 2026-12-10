@@ -522,11 +522,17 @@ class VendoredMemoryTest(unittest.TestCase):
         return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
 
     @staticmethod
-    def tool_call(req_id: int, name: str, arguments: dict) -> str:
+    def tool_call(req_id: int | str, name: str, arguments: dict) -> str:
         return json.dumps({
             "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         })
+
+    def replies_by_id(self, replies, expected_ids):
+        # JSON distinguishes booleans from numbers, which Python dict keys do not.
+        self.assertCountEqual([json.dumps(r["id"]) for r in replies],
+                              [json.dumps(request_id) for request_id in expected_ids])
+        return {r["id"]: r["result"] for r in replies}
 
     def test_mcp_cwd_confined_to_allowed_roots(self) -> None:
         outside = self.tmp / "elsewhere"
@@ -540,18 +546,18 @@ class VendoredMemoryTest(unittest.TestCase):
                 self.tool_call(1, "memory_save", {**save, "cwd": str(outside)}),
                 self.tool_call(2, "memory_search", {"query": "*", "cwd": str(link)}),
                 self.tool_call(3, "memory_search", {"query": "*", "cwd": str(self.desk_dir / ".." / "elsewhere")}),
-                self.tool_call(4, "memory_save", {**save, "cwd": str(self.desk_dir)}),
+                self.tool_call("1", "memory_save", {**save, "cwd": str(self.desk_dir)}),
                 self.tool_call(5, "memory_search", {"query": "Confined"}),  # defaults to PROJECT_MEMORY_DEFAULT_CWD
             ],
             {**allowed, "PROJECT_MEMORY_DEFAULT_CWD": str(self.desk_dir)},
         )
-        by_id = {r["id"]: r["result"] for r in out}
+        by_id = self.replies_by_id(out, [1, 2, 3, "1", 5])
         for denied in (1, 2, 3):
-            self.assertTrue(by_id[denied]["isError"], denied)
+            self.assertIs(by_id[denied]["isError"], True, denied)
             self.assertIn("denied", by_id[denied]["content"][0]["text"])
             self.assertIn("HANSA_MEMORY_ALLOWED_ROOTS", by_id[denied]["content"][0]["text"])
-        self.assertFalse(by_id[4]["isError"])
-        self.assertEqual(json.loads(by_id[4]["content"][0]["text"])["status"], "saved")
+        self.assertIs(by_id["1"]["isError"], False)
+        self.assertEqual(json.loads(by_id["1"]["content"][0]["text"])["status"], "saved")
         found = json.loads(by_id[5]["content"][0]["text"])
         self.assertEqual([m["text"] for m in found["index_matches"]], ["Confined save."])
         # Nothing was written for the refused path.
@@ -562,7 +568,7 @@ class VendoredMemoryTest(unittest.TestCase):
             [self.tool_call(6, "memory_search", {"query": "*"})],
             {**allowed, "PROJECT_MEMORY_DEFAULT_CWD": str(outside)},
         )
-        self.assertTrue(out[0]["result"]["isError"])
+        self.assertIs(self.replies_by_id(out, [6])[6]["isError"], True)
 
     def test_session_start_escapes_wrapper_tags(self) -> None:
         from hansa.project_memory import build_session_start_context, index_stats
@@ -797,6 +803,20 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertEqual(res["stats"]["byte_size"], size)
         self.assertEqual(res["applied"][0]["id"], "D-02")
 
+    def test_refused_save_leaves_search_database_untouched(self) -> None:
+        proj = self._seed_index(1)
+        db = proj.memory_dir / "search.sqlite"
+        wal = db.with_name("search.sqlite-wal")
+
+        def database_contents():
+            return db.read_bytes(), wal.read_bytes() if wal.exists() else None
+
+        before = database_contents()
+        result = apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Extra"}],
+                                  episode_summary="Refused", config={"max_index_items": 1})
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(database_contents(), before)
+
     def _seed_index(self, count: int, suffix: str = ""):
         proj = resolve_project(str(self.desk_dir))
         ops = [{"action": "add", "section": "decisions", "text": f"Decision {i}{suffix}"}
@@ -899,6 +919,10 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertTrue(result["isError"])
         advice = json.loads(result["content"][0]["text"])["error"]
         self.assertIn(advice, message)
+        skipped = self.run_mcp([self.tool_call(2, "memory_save", {"cwd": str(self.desk_dir),
+                                                                 "skip": True})])[0]["result"]
+        self.assertIs(skipped["isError"], True)
+        self.assertEqual(json.loads(skipped["content"][0]["text"])["error"], advice)
         latest = max((proj.memory_dir / "snapshots").glob("index-*.md"))
         self.assertIn(latest.name, advice)
         for word in ("could not read", "index.md", "copy", "snapshots/"):
@@ -1067,6 +1091,17 @@ class VendoredMemoryTest(unittest.TestCase):
                 self.assertLess(path.stat().st_size, 1048576)
                 self.assertEqual(previous.read_bytes(), b"x" * 1048576)
 
+    def test_runtime_lock_refreshes_timestamp_while_held(self) -> None:
+        import time
+        from hansa.project_memory import trigger
+
+        path = trigger._state_dir(self.data_root) / ".used.lock"
+        path.touch()
+        os.utime(path, (1, 1))
+        earliest = int(time.time())
+        with trigger._runtime_lock("used", self.data_root):
+            self.assertGreaterEqual(path.stat().st_mtime, earliest)
+
     def test_session_start_prunes_only_old_idle_runtime_locks(self) -> None:
         import time
         from hansa.project_memory import trigger
@@ -1076,10 +1111,14 @@ class VendoredMemoryTest(unittest.TestCase):
         idle.touch()
         recent.touch()
         with trigger._runtime_lock("held", self.data_root):
-            old = time.time() - 2 * 86400
+            now = int(time.time())
+            old = now - 86400 - 1
+            recent_time = now - 86400
+            os.utime(recent, (recent_time, recent_time))
             for path in (idle, held):
                 os.utime(path, (old, old))
-            agy_hook.handle_session_start({"cwd": str(self.desk_dir)})
+            with mock.patch.object(time, "time", return_value=now):
+                agy_hook.handle_session_start({"cwd": str(self.desk_dir)})
             self.assertFalse(idle.exists())
             self.assertTrue(recent.exists())
             self.assertTrue(held.exists())
@@ -1426,17 +1465,17 @@ class VendoredMemoryTest(unittest.TestCase):
             [
                 self.tool_call(1, "memory_save", {**save, "cwd": str(outside)}),
                 self.tool_call(2, "memory_search", {"query": "*", "cwd": str(outside)}),
-                self.tool_call(3, "memory_save", {"ops": [{"action": "add", "section": "decisions",
-                                                           "text": "Desk fact."}]}),
+                self.tool_call("1", "memory_save", {"ops": [{"action": "add", "section": "decisions",
+                                                             "text": "Desk fact."}]}),
                 self.tool_call(4, "memory_search", {"query": "fact", "cwd": str(self.desk_dir / "sub" / "..")}),
             ],
             env,
         )
-        by_id = {r["id"]: r["result"] for r in out}
+        by_id = self.replies_by_id(out, [1, 2, "1", 4])
         for denied in (1, 2):
-            self.assertTrue(by_id[denied]["isError"], denied)
+            self.assertIs(by_id[denied]["isError"], True, denied)
             self.assertIn("denied", by_id[denied]["content"][0]["text"])
-        self.assertFalse(by_id[3]["isError"])
+        self.assertIs(by_id["1"]["isError"], False)
         found = json.loads(by_id[4]["content"][0]["text"])
         self.assertEqual([m["text"] for m in found["index_matches"]], ["Desk fact."])
         self.assertFalse((self.data_root / "projects").exists())
@@ -1446,7 +1485,7 @@ class VendoredMemoryTest(unittest.TestCase):
             [self.tool_call(5, "memory_search", {"query": "*", "cwd": str(outside)})],
             {**env, "HANSA_MEMORY_ALLOWED_ROOTS": str(outside)},
         )
-        self.assertFalse(out[0]["result"]["isError"])
+        self.assertIs(self.replies_by_id(out, [5])[5]["isError"], False)
 
     def _git_worktrees(self) -> tuple:
         """main repo + two linked worktrees (desk-wt, sibling-wt) in the test's tmp."""
@@ -1480,11 +1519,11 @@ class VendoredMemoryTest(unittest.TestCase):
         ]
         for env in ({"PROJECT_MEMORY_DEFAULT_CWD": str(wt)}, {"HANSA_MEMORY_ALLOWED_ROOTS": str(wt)}):
             with self.subTest(env=sorted(env)):
-                by_id = {r["id"]: r["result"] for r in self.run_mcp(calls, env)}
+                by_id = self.replies_by_id(self.run_mcp(calls, env), [1, 2, 3, 4])
                 for denied in (1, 2, 3):
-                    self.assertTrue(by_id[denied]["isError"], denied)
+                    self.assertIs(by_id[denied]["isError"], True, denied)
                     self.assertIn("denied", by_id[denied]["content"][0]["text"])
-                self.assertFalse(by_id[4]["isError"])
+                self.assertIs(by_id[4]["isError"], False)
         self.assertNotIn("Sibling write.", read_index(resolve_project(str(wt))))
 
     def test_checkpoint_prompt_cwd_is_accepted_by_mcp(self) -> None:
@@ -2361,17 +2400,32 @@ class VendoredMemoryTest(unittest.TestCase):
 
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
 
-        def check_lock(path, content):
+        expected = [proj.memory_dir / "meta.json", proj.memory_dir / "index.md"]
+        staged = []
+        published = []
+
+        def check_lock(path, operation):
             with (proj.memory_dir / ".lock").open("rb") as fh:
-                with self.assertRaises(BlockingIOError, msg=f"project lock missing while staging {path.name}"):
+                with self.assertRaises(BlockingIOError, msg=f"project lock missing while {operation} {path.name}"):
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def stage(path, content):
+            check_lock(path, "staging")
+            staged.append(path)
             return mock.DEFAULT
 
-        with mock.patch.object(store, "_stage_text", side_effect=check_lock, wraps=store._stage_text) as stage:
+        def replace(src, dst):
+            if dst in expected:
+                check_lock(dst, "publishing")
+                published.append(dst)
+            return mock.DEFAULT
+
+        with mock.patch.object(store, "_stage_text", side_effect=stage, wraps=store._stage_text), \
+                mock.patch.object(os, "replace", side_effect=replace, wraps=os.replace):
             apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Locked."}],
                              conversation_id="c")
-        self.assertCountEqual([call.args[0] for call in stage.call_args_list],
-                              [proj.memory_dir / "meta.json", proj.memory_dir / "index.md"])
+        self.assertCountEqual(staged, expected)
+        self.assertCountEqual(published, expected)
 
     def test_invalid_render_writes_nothing(self) -> None:
         from hansa.project_memory import store
@@ -2482,10 +2536,10 @@ class VendoredMemoryTest(unittest.TestCase):
         ])
         errors = [r for r in out if r.get("id") is None]
         self.assertEqual([e["error"]["code"] for e in errors], [-32700, -32600, -32600, -32700])
-        by_id = {r["id"]: r for r in out if r.get("id") is not None}
-        self.assertEqual(by_id[7]["result"], {})
-        self.assertFalse(by_id[8]["result"]["isError"])
-        self.assertIn("tools", by_id[9]["result"])
+        by_id = self.replies_by_id([r for r in out if r.get("id") is not None], [7, 8, 9])
+        self.assertEqual(by_id[7], {})
+        self.assertIs(by_id[8]["isError"], False)
+        self.assertIn("tools", by_id[9])
 
     def test_evaluate_stop_holds_runtime_lock(self) -> None:
         from hansa.project_memory import trigger
@@ -2510,7 +2564,7 @@ class VendoredMemoryTest(unittest.TestCase):
         seen: list[tuple[str, bool]] = []
 
         def lock_is_held() -> bool:
-            with open(lock_path, "a", encoding="utf-8") as fh:
+            with lock_path.open("rb") as fh:
                 try:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -2528,14 +2582,22 @@ class VendoredMemoryTest(unittest.TestCase):
             seen.append(("save", lock_is_held()))
             return real_save(state, data_root)
 
+        def replace(src, dst):
+            if dst == lock_path.parent / "conv-lock2.json":
+                seen.append(("replace", lock_is_held()))
+            return mock.DEFAULT
+
         record_tool_use("conv-lock2", "write_file", {"Path": "a.py"}, data_root=self.data_root)
         with mock.patch.object(trigger, "load_runtime_state", load), \
-                mock.patch.object(trigger, "save_runtime_state", save):
+                mock.patch.object(trigger, "save_runtime_state", save), \
+                mock.patch.object(os, "replace", side_effect=replace, wraps=os.replace):
             evaluate_stop(proj, conversation_id="conv-lock2", data_root=self.data_root)
         self.assertIn(("load", True), seen)
         self.assertIn(("save", True), seen)
         self.assertNotIn(("load", False), seen)
         self.assertNotIn(("save", False), seen)
+        self.assertIn(("replace", True), seen)
+        self.assertNotIn(("replace", False), seen)
 
     def test_corrupt_runtime_state_values_do_not_crash_hooks(self) -> None:
         from hansa.project_memory import load_runtime_state
